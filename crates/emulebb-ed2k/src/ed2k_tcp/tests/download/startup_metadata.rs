@@ -42,7 +42,7 @@ async fn active_download_applies_callback_but_rejects_outbound_firewall_ack() {
         let now = chrono::Utc::now();
         let mut firewall = kad_firewall.lock().await;
         firewall.begin_tcp_recheck(now);
-        firewall.add_tcp_firewall_check_ip(peer_addr.ip(), now);
+        assert!(firewall.try_begin_tcp_firewall_probe(peer_addr.ip(), now));
     }
     let (callback_sessions, mut callback_inbox) = ed2k_callback_session_channel();
     let established_context = Ed2kEstablishedPeerContext {

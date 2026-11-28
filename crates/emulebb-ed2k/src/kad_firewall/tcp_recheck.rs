@@ -1,7 +1,7 @@
 //! TCP firewall recheck verdict layer for [`KadFirewallState`].
 //!
 //! eMule rechecks whether its eD2k/Kad TCP port is reachable by asking open Kad
-//! v6+ helpers to TCP-connect back to it (`KADEMLIA2_FIREWALLED2_REQ`). A helper
+//! v7+ helpers to TCP-connect back to it (`KADEMLIA2_FIREWALLED2_REQ`). A helper
 //! that connects back signals `OP_KAD_FWTCPCHECK_ACK` (oracle
 //! `CPrefs::IncFirewalled`); two such open acks settle the verdict as open
 //! (oracle `GetFirewalled`: `m_uFirewalled >= 2`). Otherwise, once the round
@@ -12,7 +12,7 @@
 //! This lives in a child module so it can extend the parent `KadFirewallState`
 //! (accessing its private fields) while keeping each file within budget.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -38,13 +38,14 @@ impl KadFirewallState {
         if self.active_tcp_round.is_some() {
             return;
         }
-        // Oracle SetFirewalled(): m_bLastFirewallState = (m_uFirewalled < 2).
-        self.tcp_firewall_last_state = self.tcp_open_acks < TCP_FIREWALL_OPEN_THRESHOLD;
+        // Retain the last settled state while fresh probes are in flight.
+        self.tcp_firewall_last_state = self.tcp_firewalled_verdict.unwrap_or(true);
         self.tcp_open_acks = 0;
         self.tcp_recheck_active = true;
         self.last_tcp_check_started_at = Some(started_at);
         self.active_tcp_round = Some(TcpFirewallCheckRound {
             active_helpers: HashSet::new(),
+            tcp_open_helpers: HashMap::new(),
             completed_checks: 0,
         });
     }
@@ -89,6 +90,18 @@ impl KadFirewallState {
         if !self.is_tcp_firewall_check_ip(ip, now) {
             return false;
         }
+        let Some(counted) = self
+            .active_tcp_round
+            .as_mut()
+            .and_then(|round| round.tcp_open_helpers.get_mut(&ip))
+        else {
+            return false;
+        };
+        // WHY: one helper can reconnect repeatedly. Its UDP address report
+        // has a different lifetime and cannot spend this TCP proof slot.
+        if std::mem::replace(counted, true) {
+            return false;
+        }
         self.tcp_open_acks = self.tcp_open_acks.saturating_add(1);
         self.last_helper_ip = Some(ip.to_string());
         self.last_tcp_check_completed_at = Some(now);
@@ -129,15 +142,17 @@ impl KadFirewallState {
     /// open threshold: the node is TCP-firewalled. No-op if the threshold was
     /// already reached or no round is in flight.
     pub fn finish_tcp_recheck(&mut self, completed_at: DateTime<Utc>) {
-        if self.tcp_open_acks >= TCP_FIREWALL_OPEN_THRESHOLD {
-            return;
-        }
-        if self.active_tcp_round.is_none() && self.last_tcp_check_started_at.is_none() {
+        if !self.tcp_recheck_in_progress() {
             return;
         }
         self.tcp_firewalled_verdict = Some(true);
+        self.cancel_tcp_recheck();
+        self.last_tcp_check_completed_at = Some(completed_at);
+    }
+
+    /// Retire a stopped or unsent round while preserving its previous verdict.
+    pub fn cancel_tcp_recheck(&mut self) {
         self.tcp_recheck_active = false;
         self.active_tcp_round = None;
-        self.last_tcp_check_completed_at = Some(completed_at);
     }
 }

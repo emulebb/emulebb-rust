@@ -424,7 +424,7 @@ fn tcp_firewall_recheck_tracks_up_to_four_helper_responses() {
             assert!(state.tcp_recheck_active);
         } else {
             assert_eq!(outcome, FirewalledResponseOutcome::Completed);
-            assert!(!state.tcp_recheck_active);
+            assert!(state.tcp_recheck_active);
         }
     }
 
@@ -466,16 +466,51 @@ fn tcp_recheck_settles_open_after_two_open_acks() {
     state.begin_tcp_recheck(now);
     assert!(state.tcp_recheck_in_progress());
     // Probed helpers are accepted as firewall-check responders.
-    state.add_tcp_firewall_check_ip(helper_a, now);
-    state.add_tcp_firewall_check_ip(helper_b, now);
+    assert!(state.try_begin_tcp_firewall_probe(helper_a, now));
+    assert!(state.try_begin_tcp_firewall_probe(helper_b, now));
 
     // First open ack: not enough yet (threshold is 2), verdict still unknown.
     assert!(state.record_tcp_open_ack(helper_a, now));
     assert_eq!(state.tcp_firewalled(), None);
+    assert!(!state.record_tcp_open_ack(helper_a, now));
     // Second open ack: settles "open" (not firewalled) immediately.
     assert!(state.record_tcp_open_ack(helper_b, now));
     assert_eq!(state.tcp_firewalled(), Some(false));
     assert!(!state.tcp_recheck_in_progress());
+    assert!(!state.record_tcp_open_ack(helper_b, now));
+}
+
+#[test]
+fn tcp_recheck_keeps_callback_slots_after_the_udp_reports_finish() {
+    use std::net::IpAddr;
+
+    let mut state = KadFirewallState::default();
+    let now = Utc.with_ymd_and_hms(2026, 4, 3, 10, 0, 0).unwrap();
+    let failed: IpAddr = "192.0.2.5".parse().unwrap();
+    state.begin_tcp_recheck(now);
+    assert!(state.try_begin_tcp_firewall_probe(failed, now));
+    state.record_tcp_firewall_probe_failed(failed, "send failed");
+    assert!(!state.record_tcp_open_ack(failed, now));
+    let helpers = [20, 21, 22, 23].map(|last| IpAddr::from([203, 0, 113, last]));
+    let reported: IpAddr = "198.51.100.44".parse().unwrap();
+    for ip in helpers {
+        assert!(state.try_begin_tcp_firewall_probe(ip, now));
+        assert_ne!(
+            state.record_firewalled_response(ip, reported, now),
+            FirewalledResponseOutcome::Ignored
+        );
+    }
+    assert!(state.tcp_recheck_in_progress());
+    assert_eq!(state.tcp_firewalled(), None);
+    assert!(state.record_tcp_open_ack(helpers[0], now));
+    assert!(state.record_tcp_open_ack(helpers[1], now));
+    assert_eq!(state.tcp_firewalled(), Some(false));
+
+    state.begin_tcp_recheck(now);
+    assert!(!state.record_tcp_open_ack(helpers[0], now));
+    state.cancel_tcp_recheck();
+    state.finish_tcp_recheck(now);
+    assert_eq!(state.tcp_firewalled(), Some(false));
 }
 
 #[test]
@@ -520,8 +555,8 @@ fn tcp_recheck_reports_last_state_while_in_flight() {
 
     // First recheck converges open.
     state.begin_tcp_recheck(t0);
-    state.add_tcp_firewall_check_ip(helper_a, t0);
-    state.add_tcp_firewall_check_ip(helper_b, t0);
+    assert!(state.try_begin_tcp_firewall_probe(helper_a, t0));
+    assert!(state.try_begin_tcp_firewall_probe(helper_b, t0));
     state.record_tcp_open_ack(helper_a, t0);
     state.record_tcp_open_ack(helper_b, t0);
     assert_eq!(state.tcp_firewalled(), Some(false));
