@@ -13,7 +13,7 @@ fn request(hash: u8, size: Option<u64>) -> DownloadJobRequest {
 
 #[test]
 fn download_size_is_bounded_at_admission_and_metadata_discovery() {
-    let mut store = MetadataStore::in_memory().unwrap();
+    let store = MetadataStore::in_memory().unwrap();
     let rejected = request(0x61, Some(ED2K_MAX_FILE_SIZE + 1));
     assert!(store.admit_download_job(&rejected).is_err());
     assert!(
