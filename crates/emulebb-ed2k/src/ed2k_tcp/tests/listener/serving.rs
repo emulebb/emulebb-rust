@@ -910,7 +910,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
     // RSA-verify our identity to the listener so it credits our user hash
     // (B2: credits are attributed only to a verified secure-ident peer).
     let peer_secure_ident = test_peer_secure_ident();
-    complete_peer_secure_ident_with_listener(&mut stream, &peer_secure_ident).await;
+    complete_peer_secure_ident_with_listener(&mut stream, &peer_secure_ident, None).await;
 
     let manifest = transfer_runtime.manifest(job.token).await.unwrap();
     stream

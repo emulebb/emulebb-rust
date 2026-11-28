@@ -18,6 +18,46 @@ async fn close_hello_session(mut stream: TcpStream) {
 }
 
 #[tokio::test]
+async fn accepted_connection_verifies_secure_ident_v2_against_its_local_address() {
+    use crate::ed2k_tcp::identity::CRYPT_CIP_REMOTECLIENT;
+
+    let mut runtime = ListenerTestRuntime::new(
+        "secure-ident-v2-listener",
+        listener_hello_identity(),
+        [0x42; 16],
+        0x1234,
+    )
+    .await;
+    let peer = peer_hello_identity();
+    let ident = Ed2kSecureIdent::generate().unwrap();
+    let SocketAddr::V4(local) = runtime.peer_addr else {
+        unreachable!()
+    };
+    let server = runtime.spawn_listener_connections(1);
+    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer).await;
+    stream
+        .write_all(&encode_packet(OP_EMULEPROT, super::OP_SIGNATURE, &[0]))
+        .await
+        .unwrap();
+    complete_peer_secure_ident_with_listener(
+        &mut stream,
+        &ident,
+        Some((CRYPT_CIP_REMOTECLIENT, *local.ip())),
+    )
+    .await;
+    close_hello_session(stream).await;
+    server.await.unwrap();
+    assert_eq!(
+        runtime
+            .transfer_runtime
+            .pinned_secure_ident_public_key(peer.user_hash)
+            .unwrap()
+            .as_deref(),
+        Some(ident.public_key_der()),
+    );
+}
+
+#[tokio::test]
 async fn accepted_inbound_tcp_connection_records_kad_firewall_ack() {
     let mut runtime = ListenerTestRuntime::new(
         "ed2k-listener-kad-firewall-ack",

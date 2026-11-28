@@ -147,6 +147,11 @@ pub(super) fn handle_signature(
                 peer_addr,
                 external_ip,
             );
+            if verification
+                == crate::ed2k_tcp::identity::PeerSecureIdentVerificationOutcome::Ignored
+            {
+                return;
+            }
             let mut verified = verification.verified();
             if verification.newly_verified()
                 && let (Some(user_hash), Some(public_key)) = (

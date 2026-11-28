@@ -441,7 +441,7 @@ fn emule_info_decode_preserves_stock_capability_tags() {
     assert!(!profile.supports_source_exchange);
     assert_eq!(profile.extended_requests_version, Some(2));
     assert!(profile.accepts_comments);
-    assert!(profile.supports_secure_ident);
+    assert_eq!(profile.secure_ident, Some(3));
     assert!(!profile.supports_preview);
 }
 

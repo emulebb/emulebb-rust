@@ -83,7 +83,10 @@ fn apply_emule_info_profile(
     session_state.remote_source_exchange_version = profile.source_exchange_version;
     session_state.remote_supports_source_exchange = profile.supports_source_exchange;
     session_state.remote_supports_source_exchange2 = false;
-    session_state.remote_supports_secure_ident = profile.supports_secure_ident;
+    if let Some(secure_ident) = profile.secure_ident {
+        session_state.peer_secure_ident.peer_sec_ident = secure_ident;
+        session_state.remote_supports_secure_ident = secure_ident != 0;
+    }
     tracing::debug!(
         "applied OP_EMULEINFO profile: udp_port={} udp_version={}",
         profile.udp_port,
@@ -917,6 +920,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         secure_ident,
                         &mut session_state,
                         transfer_runtime,
+                        hello_identity,
                         &packet.payload,
                     );
                 }

@@ -184,6 +184,7 @@ pub(super) async fn exchange_probe(
                 options.secure_ident,
                 &mut state,
                 runtime,
+                options.hello_identity,
                 &packet.payload,
             ),
             (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {

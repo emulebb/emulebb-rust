@@ -394,6 +394,7 @@ pub(super) async fn connect_peer_and_exchange_hello(
 pub(super) async fn complete_peer_secure_ident_with_listener(
     stream: &mut TcpStream,
     peer_secure_ident: &Ed2kSecureIdent,
+    challenge_ip: Option<(u8, Ipv4Addr)>,
 ) {
     // 1) Listener probes us with KEY_AND_SIGNATURE_NEEDED + its challenge.
     let probe = read_until_opcode(stream, OP_EMULEPROT, OP_SECIDENTSTATE).await;
@@ -425,7 +426,11 @@ pub(super) async fn complete_peer_secure_ident_with_listener(
             OP_EMULEPROT,
             OP_SIGNATURE,
             &peer_secure_ident
-                .signature_payload(&listener_public_key, listener_challenge)
+                .signature_payload_with_challenge_ip(
+                    &listener_public_key,
+                    listener_challenge,
+                    challenge_ip,
+                )
                 .unwrap(),
         ))
         .await

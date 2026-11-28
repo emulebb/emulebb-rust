@@ -7,12 +7,13 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 
+use crate::ed2k_tcp::identity::{PeerSecureIdentVerificationOutcome, secure_ident_receiver_ipv4};
 use crate::ed2k_tcp::{
     ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_SIGNATURE_NEEDED,
-    Ed2kSecureIdent, Ed2kTransport, OP_EMULEPROT, OP_PUBLICKEY, begin_secure_ident_probe,
-    decode_public_key_payload, decode_secident_state, decode_signature_payload,
-    dump_ed2k_tcp_download_meta, encode_packet, try_send_secure_ident_signature,
-    verify_peer_secure_ident_signature,
+    Ed2kHelloIdentity, Ed2kSecureIdent, Ed2kTransport, OP_EMULEPROT, OP_PUBLICKEY,
+    begin_secure_ident_probe, decode_public_key_payload, decode_secident_state,
+    decode_signature_payload, dump_ed2k_tcp_download_meta, encode_packet,
+    try_send_secure_ident_signature, verify_peer_secure_ident_signature,
 };
 
 use crate::ed2k_transfer::Ed2kTransferRuntime;
@@ -95,15 +96,13 @@ pub(super) async fn handle_public_key(
 
 /// OP_SIGNATURE: RSA-verify the uploader's signature against the challenge we
 /// issued and record the verified/unverified verdict in the diagnostic dump.
-/// We have no learned external IP on this outbound path, so a V2 REMOTECLIENT
-/// signature verifies only when the peer could know its own IP (eMule behaves
-/// the same when LocalIP is unknown).
 pub(super) fn handle_signature(
     transport: &Ed2kTransport,
     peer_addr: SocketAddr,
     secure_ident: &Ed2kSecureIdent,
     session_state: &mut DownloadSessionState,
     transfer_runtime: &Ed2kTransferRuntime,
+    hello_identity: Ed2kHelloIdentity,
     payload: &[u8],
 ) {
     match decode_signature_payload(payload) {
@@ -125,8 +124,11 @@ pub(super) fn handle_signature(
                 &mut session_state.peer_secure_ident,
                 &signature,
                 peer_addr,
-                None,
+                secure_ident_receiver_ipv4(hello_identity, transport.stream.local_addr().ok()),
             );
+            if verification == PeerSecureIdentVerificationOutcome::Ignored {
+                return;
+            }
             let mut verified = verification.verified();
             if verification.newly_verified()
                 && let (Some(user_hash), Some(public_key)) = (

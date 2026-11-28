@@ -1174,6 +1174,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 // the peer's udp_version, mirroring eMule's GetUDPVersion() > 3.
                 if let Ok(profile) = decode_emule_info_profile(&packet.payload) {
                     peer_extended_requests.apply_info(&profile);
+                    if let Some(secure_ident) = profile.secure_ident {
+                        peer_secure_ident.peer_sec_ident = secure_ident;
+                        peer_supports_secure_ident = secure_ident != 0;
+                    }
                     peer_upload_identity.udp_version = profile.udp_version;
                     if peer_upload_identity.udp_port.is_none() && profile.udp_port != 0 {
                         peer_upload_identity.udp_port = Some(profile.udp_port);
@@ -1205,6 +1209,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 );
                 if let Ok(profile) = decode_emule_info_profile(&packet.payload) {
                     peer_extended_requests.apply_info(&profile);
+                    if let Some(secure_ident) = profile.secure_ident {
+                        peer_secure_ident.peer_sec_ident = secure_ident;
+                        peer_supports_secure_ident = secure_ident != 0;
+                    }
                     profile.apply_upload_version(&mut peer_upload_identity);
                     let _ = upload_queue
                         .refresh_peer_state(transfer_runtime, &peer_upload_identity)
@@ -1241,7 +1249,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     &mut peer_secure_ident,
                     &mut peer_upload_identity,
                     transfer_runtime,
-                    reachability.get(),
+                    super::super::identity::secure_ident_receiver_ipv4(
+                        response_identity,
+                        transport.stream.local_addr().ok(),
+                    ),
                     &packet.payload,
                 );
                 let _ = upload_queue

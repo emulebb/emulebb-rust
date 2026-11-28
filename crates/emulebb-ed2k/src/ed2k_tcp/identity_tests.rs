@@ -440,6 +440,76 @@ fn oversized_restored_pin_cannot_replace_an_admitted_wire_key() {
 }
 
 #[test]
+fn secure_ident_v2_requires_negotiation_and_a_real_receiver_address() {
+    let us = ident();
+    let peer = ident();
+    let challenge = 0x1234_5678;
+    let peer_addr = "198.51.100.7:4662".parse().unwrap();
+    let local: SocketAddr = "192.0.2.12:4662".parse().unwrap();
+    let local_ip: Ipv4Addr = "192.0.2.12".parse().unwrap();
+    let high_id_ip: Ipv4Addr = "203.0.113.80".parse().unwrap();
+    let mut identity = Ed2kHelloIdentity {
+        user_hash: [0x11; 16],
+        client_id: 42,
+        tcp_port: 4662,
+        udp_port: 4672,
+        server_ip: u32::from_le_bytes([192, 0, 2, 40]),
+        server_port: 4661,
+        connect_options: 0,
+        direct_udp_callback: false,
+    };
+    assert_eq!(
+        secure_ident_receiver_ipv4(identity, Some(local)),
+        Some(local_ip)
+    );
+    assert_eq!(secure_ident_receiver_ipv4(identity, None), None);
+    identity.client_id = u32::from_le_bytes(high_id_ip.octets());
+    assert_eq!(
+        secure_ident_receiver_ipv4(identity, Some(local)),
+        Some(high_id_ip)
+    );
+    identity.server_port = 0;
+    assert_eq!(
+        secure_ident_receiver_ipv4(identity, Some(local)),
+        Some(local_ip)
+    );
+
+    let mut state = Ed2kPeerSecureIdentState {
+        peer_public_key: Some(peer.public_key_der().to_vec()),
+        challenge_for: Some(challenge),
+        peer_sec_ident: 1,
+        ..Default::default()
+    };
+    let v2 = peer_sign(
+        &peer,
+        us.public_key_der(),
+        challenge,
+        Some((CRYPT_CIP_REMOTECLIENT, local_ip.octets())),
+    );
+    assert_eq!(
+        verify_peer_secure_ident_signature(&us, &mut state, &v2, peer_addr, Some(local_ip)),
+        PeerSecureIdentVerificationOutcome::Ignored,
+    );
+    assert!(!state.peer_signature_received);
+    let v1 = peer_sign(&peer, us.public_key_der(), challenge, None);
+    assert_eq!(
+        verify_peer_secure_ident_signature(&us, &mut state, &v1, peer_addr, None),
+        PeerSecureIdentVerificationOutcome::Verified,
+    );
+
+    state.peer_sec_ident = 3;
+    state.signature_verification_attempt = None;
+    assert_eq!(
+        verify_peer_secure_ident_signature(&us, &mut state, &v2, peer_addr, None),
+        PeerSecureIdentVerificationOutcome::Ignored,
+    );
+    assert_eq!(
+        verify_peer_secure_ident_signature(&us, &mut state, &v2, peer_addr, Some(local_ip)),
+        PeerSecureIdentVerificationOutcome::Verified,
+    );
+}
+
+#[test]
 fn outbound_signature_v2_selected_for_v2_only_peer() {
     let our_ip = Ipv4Addr::new(203, 0, 113, 9);
     let peer_ip = Ipv4Addr::new(198, 51, 100, 7);
