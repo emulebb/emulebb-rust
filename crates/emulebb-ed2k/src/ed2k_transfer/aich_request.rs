@@ -2,7 +2,10 @@
 
 use std::{
     net::SocketAddr,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -12,7 +15,10 @@ use emulebb_metadata::JobToken;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
-use super::{Ed2kPieceState, Ed2kTransferRuntime, Ed2kTransferState, decode_aich_hash_hex};
+use super::{
+    Ed2kPieceState, Ed2kResumeManifest, Ed2kTransferRuntime, Ed2kTransferState,
+    decode_aich_hash_hex,
+};
 
 #[derive(Debug)]
 pub(super) struct RecoveryRequest {
@@ -25,6 +31,17 @@ pub(super) struct RecoveryRequest {
     peer: SocketAddr,
     peer_hash: Option<[u8; 16]>,
     pub(super) deadline: Instant,
+    part_revoked: AtomicBool,
+}
+
+impl RecoveryRequest {
+    pub(super) fn matches_manifest(&self, manifest: &Ed2kResumeManifest) -> bool {
+        !self.part_revoked.load(Ordering::Relaxed)
+            && self.token == manifest.token
+            && self.size == manifest.file_size
+            && self.generation == manifest.aich_trust_generation
+            && manifest.pieces.get(self.piece.piece_index as usize) == Some(&self.piece)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -98,15 +115,25 @@ impl Ed2kTransferRuntime {
             peer,
             peer_hash,
             deadline: now + Duration::from_secs(60),
+            part_revoked: AtomicBool::new(false),
         });
         let mut active = self.aich_requests.0.lock();
         active.retain(|weak| weak.upgrade().is_some_and(|entry| entry.deadline > now));
-        if active.iter().filter_map(Weak::upgrade).any(|entry| {
-            (entry.token == token && entry.piece.piece_index == u32::from(part))
+        for entry in active.iter().filter_map(Weak::upgrade) {
+            let same_job = entry.token.job_id == token.job_id;
+            let current_part = same_job && entry.matches_manifest(&manifest);
+            if same_job && !current_part {
+                // WHY: an obsolete snapshot cannot hold the part or regain
+                // authority if progress returns to the same shape. The peer
+                // slot remains held until its outstanding wire reply retires.
+                entry.part_revoked.store(true, Ordering::Relaxed);
+            }
+            if (current_part && entry.piece.piece_index == u32::from(part))
                 || entry.peer == peer
                 || (peer_hash.is_some() && peer_hash == entry.peer_hash)
-        }) {
-            return Ok(None);
+            {
+                return Ok(None);
+            }
         }
         active.push(Arc::downgrade(&record));
         Ok(Some(AichRecoveryPermit(record)))

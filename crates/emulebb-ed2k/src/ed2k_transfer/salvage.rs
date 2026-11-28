@@ -75,12 +75,7 @@ impl Ed2kTransferRuntime {
         // WHY: an answer can wait behind ordinary block writes, a replacement
         // job, or a new AICH decision. Its request describes exactly the job,
         // identity generation and corrupt progress which authorized that read.
-        if permit.expired()
-            || manifest.token != token
-            || manifest.file_size != request.size
-            || manifest.aich_trust_generation != request.generation
-            || manifest.pieces.get(usize::from(part)) != Some(&request.piece)
-        {
+        if permit.expired() || !request.matches_manifest(&manifest) {
             return Ok(None);
         }
 

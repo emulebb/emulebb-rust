@@ -85,6 +85,10 @@ async fn exercise_recovery(answer_request: bool) {
         assert_eq!(request.part, 0);
         assert_eq!(request.master_hash, trusted_root);
         if answer_request {
+            let wrong_file = emulebb_kad_proto::Ed2kHash([0; 16]);
+            let mismatched =
+                crate::ed2k_tcp::encode_aich_recovery_answer(&wrong_file, 0, trusted_root, &proof);
+            stream.write_all(&mismatched).await.unwrap();
             let response =
                 crate::ed2k_tcp::encode_aich_recovery_answer(&file_hash, 0, trusted_root, &proof);
             stream.write_all(&response).await.unwrap();
