@@ -1021,6 +1021,7 @@ pub(crate) async fn scan_shared_directory_roots(
         let mut root_files = Vec::new();
         let mut inaccessible_roots = Vec::new();
         let mut skipped_intake_count = 0;
+        let check_exclusions = metadata.delivery_output_exclusions_present()?;
         for root in roots {
             let root_path = PathBuf::from(&root.path);
             let watermark = metadata.shared_root_scan_watermark(&root_path)?;
@@ -1032,14 +1033,21 @@ pub(crate) async fn scan_shared_directory_roots(
             match collect_shared_directory_files_with_policy(&root_path, &mut collected, &policy) {
                 Ok(skipped) => {
                     skipped_intake_count += skipped;
-                    let members = collected
-                        .iter()
-                        .map(|file| ScannedRootMember {
+                    let mut members = Vec::with_capacity(collected.len());
+                    files.reserve(collected.len());
+                    for file in collected {
+                        // WHY: both outputs derive from the same path decision.
+                        // New reservations after the planning check are fenced
+                        // again by ingestion and the root membership commit.
+                        if check_exclusions && metadata.delivery_output_is_excluded(&file.path)? {
+                            continue;
+                        }
+                        members.push(ScannedRootMember {
                             path: file.path.clone(),
                             source_fingerprint: file.source_fingerprint.clone(),
-                        })
-                        .collect();
-                    files.extend(collected);
+                        });
+                        files.push(file);
+                    }
                     root_files.push(ScannedRootSnapshot {
                         root: root_path,
                         watermark,
@@ -1173,22 +1181,6 @@ async fn scan_shared_files(core: &EmulebbCore) -> Result<SharedScanResult> {
     // worker thread.
     let mut result =
         scan_shared_directory_roots(roots, policy, core.metadata_store.clone()).await?;
-    // WHY: Interrupted direct-copy outputs can retain ordinary final names.
-    // Keep them out of both the reload plan and root membership snapshots.
-    result.files.retain(|file| {
-        !core
-            .metadata_store
-            .delivery_output_is_excluded(&file.path)
-            .unwrap_or(true)
-    });
-    for root in &mut result.root_files {
-        root.files.retain(|file| {
-            !core
-                .metadata_store
-                .delivery_output_is_excluded(&file.path)
-                .unwrap_or(true)
-        });
-    }
     result
         .files
         .sort_by(|left, right| left.path.cmp(&right.path));
