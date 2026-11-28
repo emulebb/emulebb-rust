@@ -7,7 +7,6 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use emulebb_metadata::{
     MetadataVerifiedLocalContent, NativeFileFingerprint, NativeFileIdentity, NativeFileTimestamp,
-    NativePath,
 };
 
 use super::hashset::build_md4_and_aich_hashsets_from_reader_with_progress;
@@ -273,7 +272,7 @@ pub(super) fn prepare_local_ingest(
             md4_hashset_count,
             aich_root,
             aich_hashset_count,
-            path: NativePath::from(source_path).display_path(),
+            path: crate::long_path::normal_path_display(source_path),
         },
     })
 }

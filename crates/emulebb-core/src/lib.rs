@@ -6836,7 +6836,7 @@ fn local_share_from_summary(
         size_bytes: summary.file_size,
         part_count: ed2k_part_count(summary.file_size),
         aich_root: summary.aich_root,
-        path: normal_path_display(&summary.path),
+        path: summary.path,
         priority: "normal".to_string(),
         auto_upload_priority: false,
         all_time_uploaded_bytes: 0,
