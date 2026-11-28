@@ -310,6 +310,16 @@ async fn reserved_partial_is_excluded_from_scan_and_direct_share() {
     fs::write(&other, b"complete bytes").unwrap();
     let scan = scan_shared_files(&core).await.unwrap();
     assert_eq!(names(scan.files), vec!["complete.bin"]);
+    let root_snapshot = scan
+        .root_files
+        .iter()
+        .find(|entry| entry.root == root)
+        .unwrap();
+    assert_eq!(root_snapshot.files.len(), 1);
+    assert_eq!(
+        root_snapshot.files[0].path.file_name().unwrap(),
+        "complete.bin"
+    );
     assert!(
         core.share_local_file(LocalShareCreate {
             path: partial.display().to_string(),

@@ -275,6 +275,12 @@ impl MetadataStore {
         is_excluded(&conn, path)
     }
 
+    /// Scan planning hint. Publication still checks the current reservations.
+    pub fn delivery_output_exclusions_present(&self) -> Result<bool> {
+        let conn = self.connection()?;
+        has_exclusions(&conn)
+    }
+
     /// A retained reservation indicates an interrupted direct-copy attempt.
     pub fn has_delivery_reservation(&self, job_id: JobId, id: Uuid) -> Result<bool> {
         Ok(self.connection()?.query_row(
