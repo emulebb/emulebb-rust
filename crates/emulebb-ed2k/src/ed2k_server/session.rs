@@ -631,6 +631,29 @@ impl ServerSession {
         self.offer_files_capability_snapshot.is_some()
     }
 
+    pub(super) fn apply_legacy_server_offer_limits(
+        &mut self,
+        soft_files: Option<u32>,
+        hard_files: Option<u32>,
+    ) {
+        if soft_files.is_none() && hard_files.is_none() {
+            return;
+        }
+        self.server_soft_files = soft_files.unwrap_or(self.server_soft_files);
+        self.server_hard_files = hard_files.unwrap_or(self.server_hard_files);
+        // WHY: a server can identify itself after IDCHANGE. Reopen a legacy
+        // pump stopped by the fallback budget without resetting its published
+        // hashes or its last on-wire pacing deadline.
+        if self.login_accepted
+            && matches!(self.offer_files_pacing, OfferFilesPacingMode::Legacy { .. })
+            && !self.offer_files_publish_requested
+            && self.offer_files_batch_limit() > 0
+            && self.has_publishable_offer_files()
+        {
+            self.request_offer_files_publish();
+        }
+    }
+
     fn lock_offer_files_capability(&mut self, advertisement: OfferFilesCapabilityAdvertisement) {
         self.offer_files_negotiation_deadline = None;
         self.offer_files_pacing = match advertisement {

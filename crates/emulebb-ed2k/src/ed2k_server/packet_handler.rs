@@ -237,6 +237,7 @@ pub(super) async fn handle_server_packet(
                     ident.name.as_deref(),
                     ident.description.as_deref(),
                 );
+                session.apply_legacy_server_offer_limits(ident.soft_files, ident.hard_files);
                 session
                     .observe_offer_files_capability(ident.offer_files_capability.clone())
                     .await;
@@ -546,6 +547,8 @@ pub(super) fn decode_callback_request(payload: &[u8]) -> Result<Option<CallbackR
 pub(super) struct DecodedServerIdent {
     pub(super) name: Option<String>,
     pub(super) description: Option<String>,
+    pub(super) soft_files: Option<u32>,
+    pub(super) hard_files: Option<u32>,
     pub(super) offer_files_capability: OfferFilesCapabilityAdvertisement,
 }
 
@@ -561,6 +564,8 @@ fn decode_server_ident_snapshot_with_encoding(
         DecodedServerIdent {
             name: None,
             description: None,
+            soft_files: None,
+            hard_files: None,
             offer_files_capability: OfferFilesCapabilityAdvertisement::Invalid(format!(
                 "malformed OP_SERVERIDENT: {error:#}"
             )),
@@ -606,6 +611,8 @@ fn decode_server_ident_details_with_encoding(
         return Ok(DecodedServerIdent {
             name: None,
             description: None,
+            soft_files: None,
+            hard_files: None,
             offer_files_capability: OfferFilesCapabilityAdvertisement::Absent,
         });
     }
@@ -620,6 +627,7 @@ fn decode_server_ident_details_with_encoding(
     let mut min_interval_ms = None;
     let mut soft_files = None;
     let mut hard_files = None;
+    let mut limit_errors = Vec::new();
     for _ in 0..tag_count {
         let (tag, rest) = decode_tag_details(cursor, encoding)?;
         cursor = rest;
@@ -634,18 +642,12 @@ fn decode_server_ident_details_with_encoding(
                     description = Some(value);
                 }
             }
-            DecodedTagName::Numeric(ST_SOFTFILES) => set_capability_value(
-                &mut soft_files,
-                &tag,
-                "ST_SOFTFILES",
-                &mut capability_errors,
-            ),
-            DecodedTagName::Numeric(ST_HARDFILES) => set_capability_value(
-                &mut hard_files,
-                &tag,
-                "ST_HARDFILES",
-                &mut capability_errors,
-            ),
+            DecodedTagName::Numeric(ST_SOFTFILES) => {
+                set_capability_value(&mut soft_files, &tag, "ST_SOFTFILES", &mut limit_errors)
+            }
+            DecodedTagName::Numeric(ST_HARDFILES) => {
+                set_capability_value(&mut hard_files, &tag, "ST_HARDFILES", &mut limit_errors)
+            }
             DecodedTagName::Text(tag_name) if tag_name == "offerfiles_v" => {
                 capability_seen = true;
                 set_capability_value(&mut version, &tag, "offerfiles_v", &mut capability_errors);
@@ -671,6 +673,8 @@ fn decode_server_ident_details_with_encoding(
             _ => {}
         }
     }
+    let valid_limits = limit_errors.is_empty();
+    capability_errors.extend(limit_errors);
     let offer_files_capability = if !capability_seen {
         OfferFilesCapabilityAdvertisement::Absent
     } else if !capability_errors.is_empty() {
@@ -691,6 +695,8 @@ fn decode_server_ident_details_with_encoding(
     Ok(DecodedServerIdent {
         name,
         description,
+        soft_files: soft_files.filter(|_| valid_limits),
+        hard_files: hard_files.filter(|_| valid_limits),
         offer_files_capability,
     })
 }

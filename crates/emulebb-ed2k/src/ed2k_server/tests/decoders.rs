@@ -146,12 +146,19 @@ fn server_ident_parser_keeps_legacy_when_capability_is_absent() {
     push_exact_numeric_u32_tag(&mut payload, ST_SOFTFILES, 1_000);
     push_exact_numeric_u32_tag(&mut payload, ST_HARDFILES, 2_000);
 
+    let ident = decode_server_ident_details(&payload).unwrap();
     assert_eq!(
-        decode_server_ident_details(&payload)
-            .unwrap()
-            .offer_files_capability,
+        ident.offer_files_capability,
         OfferFilesCapabilityAdvertisement::Absent
     );
+    assert_eq!(ident.soft_files, Some(1_000));
+    assert_eq!(ident.hard_files, Some(2_000));
+
+    payload[22..26].copy_from_slice(&3u32.to_le_bytes());
+    push_exact_numeric_u32_tag(&mut payload, ST_SOFTFILES, 1);
+    let ambiguous = decode_server_ident_details(&payload).unwrap();
+    assert_eq!(ambiguous.soft_files, None);
+    assert_eq!(ambiguous.hard_files, None);
 }
 
 #[test]

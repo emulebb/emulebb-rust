@@ -700,14 +700,13 @@ async fn legacy_soft_budget_sends_200_then_150_and_resets_for_a_new_epoch() {
     let _peer = peer_task.await.unwrap();
     let mut session = super::ServerSession::from_stream_for_test(server_stream, peer_addr);
     session.configure_offer_files_capability(false);
-    session.server_soft_files = 350;
-    session.server_hard_files = 5_000;
+    session.login_accepted = true;
     let shared_catalog = Arc::new(RwLock::new(IndexedSharedCatalog::from_entries(
         (0..1_000).map(shared_entry).collect(),
     )));
 
     assert_eq!(session.offer_files_batch_limit(), 200);
-    assert_eq!(session.offer_files_new_candidate_limit(), 350);
+    assert_eq!(session.offer_files_new_candidate_limit(), 200);
 
     let first =
         send_offer_files_advertisement(&mut session, &shared_catalog, crate::test_bind_ip(), 4662)
@@ -717,12 +716,15 @@ async fn legacy_soft_budget_sends_200_then_150_and_resets_for_a_new_epoch() {
     assert_eq!(first.published_entries, 200);
     assert_eq!(first.pending_entries, 800);
     assert_eq!(session.offer_files_distinct_published_hashes.len(), 200);
-    assert_eq!(session.offer_files_new_candidate_limit(), 150);
+    assert_eq!(session.offer_files_new_candidate_limit(), 0);
     session.finish_offer_files_batch(
         first.entries_sent,
         first.pending_entries,
         first.skipped_duplicate_batch,
     );
+    assert!(!session.offer_files_publish_requested);
+    session.apply_legacy_server_offer_limits(Some(350), Some(5_000));
+    assert_eq!(session.offer_files_new_candidate_limit(), 150);
     assert!(session.offer_files_publish_requested);
 
     let second =
