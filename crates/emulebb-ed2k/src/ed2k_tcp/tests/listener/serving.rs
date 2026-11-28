@@ -56,6 +56,10 @@ async fn held_inbound_buddy_expires_unless_received_activity_is_valid() {
         .await
         .unwrap();
     stream
+        .write_all(&encode_packet(OP_EMULEPROT, OP_SIGNATURE, &[]))
+        .await
+        .unwrap();
+    stream
         .write_all(&encode_packet(OP_EMULEPROT, OP_EMULEINFO, &[0]))
         .await
         .unwrap();

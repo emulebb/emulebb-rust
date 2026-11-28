@@ -110,6 +110,8 @@ pub(super) async fn handle_public_key(
 /// record the verdict, and sync it onto the upload identity so credit only
 /// benefits a verified peer (IS_IDENTIFIED) and a FAILED verify marks the peer
 /// IS_IDBADGUY (its upload score is zeroed, not merely denied the credit).
+/// Returns whether the frame decoded so malformed signatures cannot renew a
+/// held buddy's receive lease.
 #[expect(
     clippy::too_many_arguments,
     reason = "flat protocol or runtime boundary"
@@ -123,7 +125,7 @@ pub(super) fn handle_signature(
     transfer_runtime: &Ed2kTransferRuntime,
     external_ip: Option<Ipv4Addr>,
     payload: &[u8],
-) {
+) -> bool {
     match decode_signature_payload(payload) {
         Ok(signature) => {
             if let Some(user_hash) = peer_upload_identity.user_hash {
@@ -136,7 +138,7 @@ pub(super) fn handle_signature(
                         peer_secure_ident.peer_ident_verified = false;
                         peer_upload_identity.ident_verified = false;
                         peer_upload_identity.ident_bad_guy = false;
-                        return;
+                        return true;
                     }
                 }
             }
@@ -150,7 +152,7 @@ pub(super) fn handle_signature(
             if verification
                 == crate::ed2k_tcp::identity::PeerSecureIdentVerificationOutcome::Ignored
             {
-                return;
+                return true;
             }
             let mut verified = verification.verified();
             if verification.newly_verified()
@@ -200,6 +202,7 @@ pub(super) fn handle_signature(
             if verified && verification.newly_verified() {
                 peer_secure_ident.verified_user_hash = peer_upload_identity.user_hash;
             }
+            true
         }
         Err(error) => {
             dump_ed2k_tcp_listener_meta(
@@ -208,6 +211,7 @@ pub(super) fn handle_signature(
                 "secure_ident_signature_invalid",
                 || format!("error={error:#}"),
             );
+            false
         }
     }
 }

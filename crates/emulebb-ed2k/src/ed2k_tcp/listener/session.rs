@@ -1242,7 +1242,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 .await?;
             }
             (OP_EMULEPROT, OP_SIGNATURE) => {
-                secure_ident::handle_signature(
+                valid_buddy_activity = secure_ident::handle_signature(
                     &transport,
                     peer_addr,
                     secure_ident,
