@@ -277,6 +277,9 @@ impl Ed2kTransferRuntime {
         keep_running: impl Fn() -> bool + Send + Sync + 'static,
     ) -> anyhow::Result<Option<usize>> {
         let keep_running = Arc::new(keep_running);
+        let started = std::time::Instant::now();
+        let mut root_retries = 0;
+        let mut stripe_retries = 0;
         loop {
             if !keep_running() {
                 return Ok(None);
@@ -357,6 +360,7 @@ impl Ed2kTransferRuntime {
             }
             if self.category_root_epoch.load(Ordering::Acquire) != root_epoch {
                 drop(catalog);
+                root_retries += 1;
                 continue;
             }
             if !self
@@ -364,12 +368,20 @@ impl Ed2kTransferRuntime {
                 .publish_full_rebuild(&stripes, &mut catalog, &mut rebuilt)
             {
                 drop(catalog);
+                stripe_retries += 1;
                 continue;
             }
             self.category_root_dirty.store(false, Ordering::Release);
             drop(catalog);
             self.note_shared_catalog_entries_changed();
             self.notify_shared_publish_demand_changed();
+            tracing::info!(
+                completed_entries = count,
+                root_retries,
+                stripe_retries,
+                elapsed_ms = started.elapsed().as_millis(),
+                "published rebuilt share catalog"
+            );
             return Ok(Some(count));
         }
     }

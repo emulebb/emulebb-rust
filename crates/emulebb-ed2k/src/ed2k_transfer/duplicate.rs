@@ -15,25 +15,30 @@ pub(super) struct PresentSharedSource {
 pub(super) fn first_present_source(
     shared_files: Vec<MetadataCurrentSharedFile>,
 ) -> Option<PresentSharedSource> {
-    for shared_file in shared_files {
-        let Some(expected_fingerprint) = shared_file.source_fingerprint else {
-            continue;
-        };
-        let path = crate::long_path::long_path(&shared_file.source_path);
-        let current_fingerprint = super::ingest::native_file_fingerprint(&path);
-        if expected_fingerprint.size_bytes == shared_file.file_size
-            && current_fingerprint
-                .as_ref()
-                .is_some_and(|current| expected_fingerprint.safely_matches(current))
-        {
-            return Some(PresentSharedSource {
-                path,
-                metadata_path: shared_file.source_path,
-                fingerprint: expected_fingerprint,
-            });
-        }
-    }
-    None
+    shared_files.into_iter().find_map(|shared_file| {
+        present_source(
+            shared_file.source_path,
+            shared_file.file_size,
+            shared_file.source_fingerprint,
+        )
+    })
+}
+
+pub(super) fn present_source(
+    metadata_path: PathBuf,
+    file_size: u64,
+    fingerprint: Option<NativeFileFingerprint>,
+) -> Option<PresentSharedSource> {
+    let fingerprint = fingerprint?;
+    let path = crate::long_path::long_path(&metadata_path);
+    let current = super::ingest::native_file_fingerprint(&path)?;
+    (fingerprint.size_bytes == file_size && fingerprint.safely_matches(&current)).then_some(
+        PresentSharedSource {
+            path,
+            metadata_path,
+            fingerprint,
+        },
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

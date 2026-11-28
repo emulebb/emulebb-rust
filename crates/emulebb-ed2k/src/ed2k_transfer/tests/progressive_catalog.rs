@@ -73,7 +73,7 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
         );
     }
 
-    let copy_path = root.join("catalog-2-copy.bin");
+    let copy_path = root.join("copy-of-catalog-2.bin");
     std::fs::write(&copy_path, [2, 2]).unwrap();
     let mut copy = metadata
         .active_local_content_by_hash(&format!("{:032x}", 2))
@@ -87,7 +87,7 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
             .admit_local_path_to_root(
                 &root,
                 &copy_path,
-                std::path::Path::new("catalog-2-copy.bin"),
+                std::path::Path::new("copy-of-catalog-2.bin"),
                 &copy.fingerprint,
             )
             .unwrap()
@@ -102,6 +102,15 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
     }
     drop(metadata);
     let metadata = MetadataStore::open(&database_path).unwrap();
+    let duplicate_hash = format!("{:032x}", 2);
+    let first_sources = metadata
+        .first_catalog_rebuild_sources(&[duplicate_hash.as_str()])
+        .unwrap();
+    assert_eq!(
+        first_sources[&duplicate_hash].source_path,
+        root.join("catalog-2.bin"),
+        "the batched lookup must see the stale preferred path first"
+    );
 
     let runtime = Ed2kTransferRuntime::load_or_create_with_metadata_and_config_catalog_mode(
         &root,
@@ -125,7 +134,7 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
     );
     let visible = runtime.share_entries().await.unwrap();
     assert_eq!(visible.len(), 1);
-    assert_eq!(visible[0].display_name, "catalog-2-copy.bin");
+    assert_eq!(visible[0].display_name, "copy-of-catalog-2.bin");
     assert_eq!(
         runtime
             .hydrate_initial_shared_catalog_page(1)
@@ -176,10 +185,44 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
             .entry_by_hash(&format!("{:032x}", 2).parse().unwrap())
             .unwrap()
             .display_name,
-        "catalog-2-copy.bin"
+        "copy-of-catalog-2.bin"
     );
     drop(guard);
     assert_eq!(runtime.hydrate_shared_catalog().await.unwrap(), 0);
+    assert_eq!(runtime.refresh_complete_shared_catalog().await.unwrap(), 2);
+    let disabled_hash = format!("{:032x}", 3);
+    let disabled = disabled_hash.parse::<Ed2kHash>().unwrap();
+    let policy_metadata = runtime.metadata.clone();
+    let eligibility = runtime.share_eligibility.clone();
+    let checkpoints = std::sync::atomic::AtomicUsize::new(0);
+    assert_eq!(
+        runtime
+            .refresh_complete_shared_catalog_while(move || {
+                // The first two checkpoints precede the attempt and its
+                // first page. The third runs after that page was verified
+                // and before the catalog can be published.
+                if checkpoints.fetch_add(1, Ordering::AcqRel) == 2 {
+                    let _stripe = eligibility.begin_mutation(&[disabled.0]).unwrap();
+                    policy_metadata
+                        .set_library_sharing_enabled(&disabled_hash, false)
+                        .unwrap();
+                }
+                true
+            })
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    let catalog = catalog.read().await;
+    assert_eq!(
+        catalog
+            .entry_by_hash(&duplicate_hash.parse().unwrap())
+            .unwrap()
+            .display_name,
+        "copy-of-catalog-2.bin"
+    );
+    assert!(catalog.entry_by_hash(&disabled).is_none());
+    drop(catalog);
     drop(runtime);
     std::fs::remove_dir_all(root).ok();
 }
