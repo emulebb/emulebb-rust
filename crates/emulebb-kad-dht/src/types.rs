@@ -480,13 +480,16 @@ impl SourceResult {
                     TagValue::U8(v) => tcp_port = (*v).into(),
                     _ => {}
                 },
-                TagName::Short(n) if *n == tag_name::SOURCEUPORT => match &tag.value {
-                    TagValue::UInt(v) | TagValue::U64(v) => udp_port = *v as u16,
-                    TagValue::U16(v) => udp_port = *v,
-                    TagValue::U32(v) => udp_port = *v as u16,
-                    TagValue::U8(v) => udp_port = (*v).into(),
-                    _ => {}
-                },
+                TagName::Short(n) if *n == tag_name::SOURCEUPORT && udp_port == 0 => {
+                    udp_port = match tag.value {
+                        TagValue::UInt(v) | TagValue::U64(v) => u16::try_from(v).ok(),
+                        TagValue::U32(v) => u16::try_from(v).ok(),
+                        TagValue::U16(v) => Some(v),
+                        TagValue::U8(v) => Some(u16::from(v)),
+                        _ => None,
+                    }
+                    .unwrap_or_default();
+                }
                 TagName::Short(n) if *n == tag_name::ENCRYPTION => match &tag.value {
                     TagValue::UInt(v) if u8::try_from(*v).is_ok() => {
                         obfuscation_options = Some(*v as u8)
@@ -875,6 +878,30 @@ mod tests {
             assert_eq!(result.size, Some(123));
             assert!(result.aich_candidate.is_none());
         }
+    }
+
+    #[test]
+    fn source_result_uses_the_first_valid_advertised_udp_port() {
+        let file = Ed2kHash([1; 16]);
+        let peer = Ed2kHash([2; 16]);
+        let mut tags = vec![
+            Tag::new_short(tag_name::SOURCEIP, TagValue::U32(0xc000_0201)),
+            Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(4662)),
+            Tag::new_short(tag_name::SOURCEUPORT, TagValue::U64(65_537)),
+            Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(0)),
+        ];
+        assert_eq!(
+            SourceResult::from_tags(file, peer, tags.clone())
+                .unwrap()
+                .udp_port,
+            4662
+        );
+        tags.push(Tag::new_short(tag_name::SOURCEUPORT, TagValue::U32(4672)));
+        tags.push(Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(9999)));
+        assert_eq!(
+            SourceResult::from_tags(file, peer, tags).unwrap().udp_port,
+            4672
+        );
     }
 
     #[test]

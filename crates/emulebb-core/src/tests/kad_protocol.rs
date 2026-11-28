@@ -176,11 +176,21 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                     },
                     publisher_id,
                 );
-                if udp_port.is_none() {
-                    tags.retain(|tag| tag.name != TagName::Short(tag_name::SOURCEUPORT));
-                } else if id == 1 {
-                    let port = tags.iter_mut().find(|tag| tag.name == TagName::Short(tag_name::SOURCEUPORT)).unwrap();
-                    port.value = TagValue::U64(u64::from(advertised_port));
+                match id {
+                    1 | 2 => {
+                        let value = if id == 1 { u64::from(advertised_port) } else { 65_537 };
+                        if let Some(port) = tags.iter_mut().find(|tag| tag.name == TagName::Short(tag_name::SOURCEUPORT)) {
+                            port.value = TagValue::U64(value);
+                        } else {
+                            tags.push(Tag::new_short(tag_name::SOURCEUPORT, TagValue::U64(value)));
+                        }
+                    }
+                    _ => {}
+                }
+                if id != 1 {
+                    let source_type = tags.iter().position(|tag| tag.name == TagName::Short(tag_name::SOURCETYPE)).unwrap();
+                    let source_type = tags.remove(source_type);
+                    tags.push(source_type);
                 }
                 let publish = KadPacket::PublishSourceReq(PublishSourceReq { target, publisher_id, tags });
                 peer.send_to(&publish.encode().unwrap(), dht_addr).await.unwrap();
@@ -206,7 +216,8 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
             });
             peer.send_to(&search.encode().unwrap(), dht_addr).await.unwrap();
             // The store loop processes these packets in order. Any acknowledgment
-            // for either refused publication would precede the search response.
+            // for either refused publication would precede the search response,
+            // even when the relay is advertised before the source type.
             let KadPacket::SearchRes(reply) = receive_kad_response(&peer, dht_addr).await else {
                 panic!("refused relay publications must be silent before the search response");
             };
