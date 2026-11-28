@@ -110,6 +110,7 @@ pub struct SharedFileIgnoreRuleUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct SharedDirectoryReloadProgress {
     pub phase: String,
+    pub error_code: Option<String>,
     pub running: bool,
     pub pending: bool,
     pub scanned_count: usize,
@@ -218,6 +219,7 @@ impl Default for SharedDirectoryReloadProgress {
     fn default() -> Self {
         Self {
             phase: "idle".to_string(),
+            error_code: None,
             running: false,
             pending: false,
             scanned_count: 0,
@@ -1300,6 +1302,7 @@ impl ReloadPlanStats {
     ) -> SharedDirectoryReloadProgress {
         SharedDirectoryReloadProgress {
             phase: phase.to_string(),
+            error_code: None,
             running,
             pending,
             scanned_count: self.scanned_count,
@@ -2426,14 +2429,50 @@ async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }
-    let bootstrap = bootstrap_initial_publish_catalog(&core).await?;
+    record_reload_progress(&core, |progress| {
+        *progress = SharedDirectoryReloadProgress {
+            phase: "scanning".to_string(),
+            updated_at: Some(current_time_s()),
+            ..SharedDirectoryReloadProgress::default()
+        };
+    });
+    let result = run_shared_directories_reload_pass(&core).await;
+    if result.is_err() {
+        // WHY: keep the terminal result under the execution gate so a newer
+        // pass cannot start and have its progress overwritten by this failure.
+        record_reload_progress(&core, |progress| {
+            progress.phase = "failed".to_string();
+            progress.error_code = Some("SCAN_FAILED".to_string());
+            finish_reload_progress(progress);
+        });
+    }
+    result
+}
+
+fn finish_reload_progress(progress: &mut SharedDirectoryReloadProgress) {
+    progress.active.clear();
+    progress.upcoming.clear();
+    progress.active_hash_count = 0;
+    progress.read_rate_bytes_per_sec = 0;
+    for disk in &mut progress.disks {
+        disk.active_count = 0;
+        disk.queued_count = 0;
+        disk.current_path = None;
+        disk.current_name = None;
+        disk.current_stage = None;
+    }
+    progress.updated_at = Some(current_time_s());
+}
+
+async fn run_shared_directories_reload_pass(core: &EmulebbCore) -> Result<()> {
+    let bootstrap = bootstrap_initial_publish_catalog(core).await?;
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }
-    record_reload_progress(&core, |diagnostics| {
+    record_reload_progress(core, |diagnostics| {
         diagnostics.phase = "scanning".to_string();
     });
-    let scan = scan_shared_files(&core).await?;
+    let scan = scan_shared_files(core).await?;
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }
@@ -2450,7 +2489,7 @@ async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
         .await??;
     }
     let root_files = scan.root_files;
-    record_reload_progress(&core, |diagnostics| {
+    record_reload_progress(core, |diagnostics| {
         diagnostics.phase = "planning".to_string();
         diagnostics.scanned_count = scanned;
         diagnostics.skipped_intake_count = skipped_intake_count;
@@ -2458,12 +2497,12 @@ async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
     // Incremental skip: a file with a safely matching native fingerprint is NOT
     // re-hashed, so a restart over an unchanged
     // library finishes near-instantly and `hashingCount` stays ~0.
-    let mut plan = plan_incremental_reload(&core, scan.files).await?;
+    let mut plan = plan_incremental_reload(core, scan.files).await?;
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }
     plan.stats.skipped_intake_count = skipped_intake_count;
-    record_reload_progress(&core, |diagnostics| {
+    record_reload_progress(core, |diagnostics| {
         *diagnostics = plan.stats.clone().into_diagnostics(
             "hashing",
             true,
@@ -2481,7 +2520,7 @@ async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
 
     for reused in plan.reused_shares {
         register_monitor_shared_hash(
-            &core,
+            core,
             reused.source_path,
             &reused.file_hash,
             reused.source_fingerprint,
@@ -2489,12 +2528,12 @@ async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
         .await;
     }
 
-    hash_reload_targets(&core, plan.to_hash).await;
+    hash_reload_targets(core, plan.to_hash).await;
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }
     tracing::info!("shared-directory reload committing root memberships");
-    persist_scanned_roots(&core, root_files).await?;
+    persist_scanned_roots(core, root_files).await?;
     tracing::info!("shared-directory reload committed root memberships");
     // WHY: shutdown must join the durable root transaction, but starting a full
     // catalog rebuild afterward delays profile release for an unused cache.
@@ -2503,7 +2542,7 @@ async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
         return Ok(());
     }
     let background_core = core.clone();
-    record_reload_progress(&core, |diagnostics| {
+    record_reload_progress(core, |diagnostics| {
         diagnostics.phase = "rebuilding".to_string();
         diagnostics.updated_at = Some(current_time_s());
     });
@@ -2518,19 +2557,9 @@ async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
     {
         return Ok(());
     }
-    record_reload_progress(&core, |diagnostics| {
+    record_reload_progress(core, |diagnostics| {
         diagnostics.phase = "idle".to_string();
-        diagnostics.active.clear();
-        diagnostics.upcoming.clear();
-        diagnostics.active_hash_count = 0;
-        for disk in &mut diagnostics.disks {
-            disk.active_count = 0;
-            disk.queued_count = 0;
-            disk.current_path = None;
-            disk.current_name = None;
-            disk.current_stage = None;
-        }
-        diagnostics.updated_at = Some(current_time_s());
+        finish_reload_progress(diagnostics);
         if let Some(bootstrap) = bootstrap.as_ref() {
             merge_initial_publish_progress(diagnostics, bootstrap);
         }

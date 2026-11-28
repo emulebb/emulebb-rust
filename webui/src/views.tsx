@@ -201,7 +201,7 @@ function startupStageRows(
     { label: "Core", status: lifecycle === "running" ? "complete" : lifecycle, detail: lifecycle },
     {
       label: "Shared scan",
-      status: reload.running ? (reload.phase === "rebuilding" ? "Rebuilding catalog" : (reload.phase ?? "active")) : "complete",
+      status: scanPhaseLabel(reload) ?? (reload.running ? (reload.phase ?? "active") : "complete"),
       detail: `${reload.scannedCount ?? 0} scanned`
     },
     {
@@ -1285,9 +1285,19 @@ export function SharingView(props: {
   );
 }
 
-function sharingRunState(reload: NonNullable<LibraryScan["reloadProgress"]>, hashingCount: number): string {
+function scanPhaseLabel(reload: NonNullable<LibraryScan["reloadProgress"]>): string | undefined {
+  if (reload.phase === "failed") {
+    return "Scan failed";
+  }
   if (reload.running && reload.phase === "rebuilding") {
     return "Rebuilding catalog";
+  }
+}
+
+function sharingRunState(reload: NonNullable<LibraryScan["reloadProgress"]>, hashingCount: number): string {
+  const label = scanPhaseLabel(reload);
+  if (label) {
+    return label;
   }
   if (reload.pending) {
     return "queued";
