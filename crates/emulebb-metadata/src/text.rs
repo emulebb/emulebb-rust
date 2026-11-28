@@ -1,4 +1,15 @@
-use unicode_normalization::UnicodeNormalization;
+use std::borrow::Cow;
+
+use unicode_normalization::{UnicodeNormalization, is_nfc};
+
+/// Canonical Unicode comparison for stock profile filenames.
+pub fn canonical_profile_filename(value: &str) -> Cow<'_, str> {
+    if is_nfc(value) {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(value.nfc().collect())
+    }
+}
 
 pub fn normalize_search_text(value: &str) -> String {
     value

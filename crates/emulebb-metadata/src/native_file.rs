@@ -22,7 +22,8 @@ pub enum NativeFileIdentity {
 impl NativeFileIdentity {
     const STORAGE_VERSION: u8 = 1;
 
-    pub(crate) fn storage_bytes(self) -> Vec<u8> {
+    /// Versioned native identity key for exact storage comparisons.
+    pub fn storage_bytes(self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(18);
         bytes.push(Self::STORAGE_VERSION);
         match self {
@@ -175,7 +176,8 @@ impl NativeFileFingerprint {
         self == current
     }
 
-    pub(crate) fn storage_bytes(&self) -> Vec<u8> {
+    /// Versioned representation of an exact native fingerprint.
+    pub fn storage_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(59);
         bytes.push(Self::STORAGE_VERSION);
         match self.identity {

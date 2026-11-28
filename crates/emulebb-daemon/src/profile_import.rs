@@ -13,16 +13,47 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::DaemonProfile;
 
+mod associations;
+use associations::{AliasResolution, ArchiveAssociations, NameMatch};
+
 struct ImportCounts {
     imported_known_files: usize,
     skipped_native_known_files: usize,
     merged_shared_roots: usize,
 }
 
+#[derive(Default)]
+struct PathCounts {
+    exact: usize,
+    normalized: usize,
+    unmatched: usize,
+    conflicting: usize,
+    ambiguous: usize,
+    changed: usize,
+    unavailable: usize,
+}
+
+impl PathCounts {
+    fn accept(&mut self, kind: NameMatch) {
+        match kind {
+            NameMatch::Exact => self.exact += 1,
+            NameMatch::Normalized => self.normalized += 1,
+        }
+    }
+}
+
+type ImportedPath = (
+    MetadataFileImportRecord,
+    PathBuf,
+    emulebb_metadata::NativeFileFingerprint,
+    emulebb_metadata::NativeFileIdentityEvidence,
+);
+
 /// The read-only archive, live destination, and mode shared by bounded merge batches.
 struct ExchangeMerge<'a> {
     source: &'a rusqlite::Connection,
     metadata: &'a MetadataStore,
+    associations: ArchiveAssociations,
     hashes_only: bool,
 }
 
@@ -181,6 +212,11 @@ pub struct ProfileImportApplySummary {
     recovery_rejection_reasons: BTreeMap<String, usize>,
     unmatched_paths: usize,
     conflicting_paths: usize,
+    exact_paths: usize,
+    normalized_paths: usize,
+    ambiguous_paths: usize,
+    changed_metadata_paths: usize,
+    unavailable_paths: usize,
 }
 
 pub fn apply_profile_import(
@@ -220,6 +256,7 @@ pub fn apply_profile_import(
     } else {
         validate_shared_roots(header.shared_roots)?
     };
+    let associations = ArchiveAssociations::prepare(&source)?;
     let metadata = profile.open_metadata_store()?;
     let mut total = ImportCounts {
         imported_known_files: 0,
@@ -229,6 +266,7 @@ pub fn apply_profile_import(
     let merger = ExchangeMerge {
         source: &source,
         metadata: &metadata,
+        associations,
         hashes_only,
     };
     let mut query = source.prepare(
@@ -246,8 +284,7 @@ pub fn apply_profile_import(
     let mut batch_bytes = 0usize;
     let mut count = 0usize;
     let mut paths_batch: Vec<i64> = Vec::new();
-    let mut unmatched_paths = 0;
-    let mut conflicting_paths = 0;
+    let mut path_counts = PathCounts::default();
     while let Some(row) = rows.next()? {
         let record = row
             .get_ref(0)?
@@ -264,8 +301,7 @@ pub fn apply_profile_import(
                 &mut batch,
                 &mut total,
                 &mut paths_batch,
-                &mut unmatched_paths,
-                &mut conflicting_paths,
+                &mut path_counts,
             )?;
             batch_bytes = 0;
         }
@@ -284,8 +320,7 @@ pub fn apply_profile_import(
                 &mut batch,
                 &mut total,
                 &mut paths_batch,
-                &mut unmatched_paths,
-                &mut conflicting_paths,
+                &mut path_counts,
             )?;
             batch_bytes = 0;
         }
@@ -296,14 +331,18 @@ pub fn apply_profile_import(
             &mut batch,
             &mut total,
             &mut paths_batch,
-            &mut unmatched_paths,
-            &mut conflicting_paths,
+            &mut path_counts,
         )?;
     }
     ensure!(count > 0, "profile exchange contains no known files");
     let mut summary = apply_summary(manifest_path, total);
-    summary.unmatched_paths = unmatched_paths;
-    summary.conflicting_paths = conflicting_paths;
+    summary.unmatched_paths = path_counts.unmatched;
+    summary.conflicting_paths = path_counts.conflicting;
+    summary.exact_paths = path_counts.exact;
+    summary.normalized_paths = path_counts.normalized;
+    summary.ambiguous_paths = path_counts.ambiguous;
+    summary.changed_metadata_paths = path_counts.changed;
+    summary.unavailable_paths = path_counts.unavailable;
     let mut sets = source.prepare(
         "SELECT CASE WHEN typeof(root) = 'blob' AND octet_length(root) = 20 THEN root END,
                 CASE WHEN typeof(size_bytes) = 'integer' THEN size_bytes END
@@ -434,8 +473,7 @@ impl ExchangeMerge<'_> {
         batch: &mut Vec<ProfileImportKnownFile>,
         total: &mut ImportCounts,
         paths: &mut Vec<i64>,
-        unmatched: &mut usize,
-        conflicts: &mut usize,
+        path_counts: &mut PathCounts,
     ) -> Result<()> {
         let source = self.source;
         let metadata = self.metadata;
@@ -455,7 +493,7 @@ impl ExchangeMerge<'_> {
                         continue;
                     }
                     Err(error) if error.is::<MetadataContentConflict>() => {
-                        *conflicts += 1;
+                        path_counts.conflicting += 1;
                         continue;
                     }
                     Ok(false) => {}
@@ -476,24 +514,33 @@ impl ExchangeMerge<'_> {
                     archive_path_fits(path),
                     "profile exchange alias exceeds native path length"
                 );
-                let path = emulebb_ed2k::long_path::long_path(Path::new(path));
-                let identity = std::fs::File::open(&path).ok().and_then(|file| {
-                    emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime::opened_source_identity(&file)
-                        .ok()
-                });
-                let Some((fingerprint, evidence)) = identity else {
-                    *unmatched += 1;
-                    continue;
-                };
-                let size = fingerprint.size_bytes;
-                if size != entry.file_size
-                    || fingerprint.modified.seconds != entry.modified_s
-                    || path.file_name().and_then(|n| n.to_str())
-                        != Some(entry.display_name.as_str())
-                {
-                    *unmatched += 1;
-                    continue;
-                }
+                let (path, fingerprint, evidence, kind) =
+                    match self.associations.resolve(path, id, &entry)? {
+                        AliasResolution::Matched {
+                            path,
+                            fingerprint,
+                            evidence,
+                            kind,
+                        } => (path, fingerprint, evidence, kind),
+                        AliasResolution::Unmatched => {
+                            path_counts.unmatched += 1;
+                            continue;
+                        }
+                        AliasResolution::Unavailable => {
+                            path_counts.unmatched += 1;
+                            path_counts.unavailable += 1;
+                            continue;
+                        }
+                        AliasResolution::Changed => {
+                            path_counts.unmatched += 1;
+                            path_counts.changed += 1;
+                            continue;
+                        }
+                        AliasResolution::Ambiguous => {
+                            path_counts.ambiguous += 1;
+                            continue;
+                        }
+                    };
                 let file_bytes = hex_hash_budget(entry.md4_hashset.len(), 16)
                     + hex_hash_budget(entry.aich_hashset.len(), 20)
                     + entry.file_hash.len()
@@ -502,21 +549,21 @@ impl ExchangeMerge<'_> {
                     + entry.aich_root.as_ref().map_or(0, String::len)
                     + path.as_os_str().len();
                 if !files.is_empty() && bytes + file_bytes > KNOWN_BATCH_BYTES {
-                    accept_live_batch(metadata, &mut files, total, conflicts)?;
+                    accept_live_batch(metadata, &mut files, total, path_counts)?;
                     bytes = 0;
                 }
                 bytes += file_bytes;
-                files.push((entry.clone(), path, fingerprint, evidence));
+                files.push((kind, (entry.clone(), path, fingerprint, evidence)));
                 if files.len() >= 128 {
-                    accept_live_batch(metadata, &mut files, total, conflicts)?;
+                    accept_live_batch(metadata, &mut files, total, path_counts)?;
                     bytes = 0;
                 }
             }
             if !found {
-                *unmatched += 1;
+                path_counts.unmatched += 1;
             }
         }
-        accept_live_batch(metadata, &mut files, total, conflicts)?;
+        accept_live_batch(metadata, &mut files, total, path_counts)?;
         if !shared_roots.is_empty() {
             let roots = emulebb_core::consolidate_shared_directory_roots(
                 metadata
@@ -534,31 +581,37 @@ impl ExchangeMerge<'_> {
 
 fn accept_live_batch(
     metadata: &MetadataStore,
-    files: &mut Vec<(
-        MetadataFileImportRecord,
-        PathBuf,
-        emulebb_metadata::NativeFileFingerprint,
-        emulebb_metadata::NativeFileIdentityEvidence,
-    )>,
+    candidates: &mut Vec<(NameMatch, ImportedPath)>,
     total: &mut ImportCounts,
-    conflicts: &mut usize,
+    counts: &mut PathCounts,
 ) -> Result<()> {
-    // Fast path commits one bounded batch; conflicts retry individually so one
-    // rejected record cannot discard valid neighbors or overwrite live state.
-    match metadata.accept_imported_local_files(files) {
-        Ok(()) => total.imported_known_files += files.len(),
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let (matches, files): (Vec<_>, Vec<_>) = candidates.drain(..).unzip();
+    // Fast path commits one bounded batch. Retry conflicts individually so
+    // one rejected record cannot overwrite accepted data or discard neighbors.
+    match metadata.accept_imported_local_files(&files) {
+        Ok(()) => {
+            total.imported_known_files += files.len();
+            for kind in matches {
+                counts.accept(kind);
+            }
+        }
         Err(error) if error.is::<MetadataContentConflict>() => {
-            for file in files.drain(..) {
+            for (kind, file) in matches.into_iter().zip(files) {
                 match metadata.accept_imported_local_files(&[file]) {
-                    Ok(()) => total.imported_known_files += 1,
-                    Err(error) if error.is::<MetadataContentConflict>() => *conflicts += 1,
+                    Ok(()) => {
+                        total.imported_known_files += 1;
+                        counts.accept(kind);
+                    }
+                    Err(error) if error.is::<MetadataContentConflict>() => counts.conflicting += 1,
                     Err(error) => return Err(error.context("failed to persist imported content")),
                 }
             }
         }
         Err(error) => return Err(error.context("failed to persist imported content batch")),
     }
-    files.clear();
     Ok(())
 }
 
@@ -744,6 +797,11 @@ fn apply_summary(manifest_path: &Path, summary: ImportCounts) -> ProfileImportAp
         merged_shared_roots: summary.merged_shared_roots,
         unmatched_paths: 0,
         conflicting_paths: 0,
+        exact_paths: 0,
+        normalized_paths: 0,
+        ambiguous_paths: 0,
+        changed_metadata_paths: 0,
+        unavailable_paths: 0,
         imported_recovery_sets: 0,
         rejected_recovery_sets: 0,
         recovery_rejection_reasons: BTreeMap::new(),
@@ -753,6 +811,166 @@ fn apply_summary(manifest_path: &Path, summary: ImportCounts) -> ProfileImportAp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn name_test_archive(path: &Path) -> rusqlite::Connection {
+        let source = rusqlite::Connection::open(path).unwrap();
+        source.execute_batch(
+            "CREATE TABLE header(value TEXT);
+             CREATE TABLE known_files(id INTEGER PRIMARY KEY,record TEXT,md4 BLOB,aich BLOB);
+             CREATE TABLE file_paths(path TEXT PRIMARY KEY,known_file_id INTEGER);
+             CREATE TABLE recovery_sets(root BLOB,size_bytes INTEGER);
+             CREATE TABLE recovery_parts(root BLOB,size_bytes INTEGER,part_index INTEGER,leaves BLOB);",
+        ).unwrap();
+        source.execute("INSERT INTO header VALUES (?1)", [serde_json::json!({
+            "schema":MANIFEST_SCHEMA,"targetPlatform":NativePath::platform(),"source":{},"sharedRoots":[]
+        }).to_string()]).unwrap();
+        source
+    }
+
+    fn insert_name_fixture(
+        source: &rusqlite::Connection,
+        id: i64,
+        name: &str,
+        hash: u8,
+        root: Option<[u8; 20]>,
+        path: Option<&Path>,
+    ) {
+        let record = serde_json::json!({
+            "fileHash":hex::encode([hash;16]),"displayName":name,"fileSize":1024,
+            "modifiedS":1700000000,"aichRoot":root.map(hex::encode),"uploadPriority":"normal",
+            "autoUploadPriority":false,"allTimeUploadedBytes":0,"allTimeUploadRequests":0,
+            "allTimeUploadAccepts":0,"lastUploadRequestedAtSeconds":null
+        });
+        source
+            .execute(
+                "INSERT INTO known_files VALUES (?1,?2,X'',X'')",
+                rusqlite::params![id, record.to_string()],
+            )
+            .unwrap();
+        if let Some(path) = path {
+            source
+                .execute(
+                    "INSERT INTO file_paths VALUES (?1,?2)",
+                    rusqlite::params![path.to_str().unwrap(), id],
+                )
+                .unwrap();
+        }
+    }
+
+    fn name_fixture_file(path: &Path, bytes: u64) {
+        let file = std::fs::File::create(path).unwrap();
+        file.set_len(bytes).unwrap();
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn archive_reuses_unique_nfc_stock_hashes_and_preserves_the_native_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("profile.sqlite");
+        let source = name_test_archive(&archive);
+        let normalized = temp.path().join("Cafe\u{0301}.bin");
+        let exact = temp.path().join("Plain.bin");
+        let changed = temp.path().join("Changed.bin");
+        let missing = temp.path().join("Missing.bin");
+        name_fixture_file(&normalized, 1024);
+        name_fixture_file(&exact, 1024);
+        name_fixture_file(&changed, 1025);
+        let master = [0x77; 20];
+        insert_name_fixture(
+            &source,
+            1,
+            "Caf\u{e9}.bin",
+            1,
+            Some(master),
+            Some(&normalized),
+        );
+        insert_name_fixture(&source, 2, "Plain.bin", 2, None, Some(&exact));
+        insert_name_fixture(&source, 3, "Changed.bin", 3, None, Some(&changed));
+        insert_name_fixture(&source, 4, "Missing.bin", 4, None, Some(&missing));
+        source
+            .execute(
+                "INSERT INTO recovery_sets VALUES(?1,1024)",
+                [master.as_slice()],
+            )
+            .unwrap();
+        source
+            .execute(
+                "INSERT INTO recovery_parts VALUES(?1,1024,0,?1)",
+                [master.as_slice()],
+            )
+            .unwrap();
+        drop(source);
+        let original = std::fs::read(&archive).unwrap();
+        let profile = DaemonProfile::load_for_import(temp.path().join("target")).unwrap();
+
+        for _ in 0..2 {
+            let output = apply_profile_import(&profile, &archive, false).unwrap();
+            assert_eq!((output.exact_paths, output.normalized_paths), (1, 1));
+            assert_eq!(
+                (output.changed_metadata_paths, output.unavailable_paths),
+                (1, 1)
+            );
+            assert_eq!(output.ambiguous_paths, 0);
+            assert_eq!(output.imported_recovery_sets, 1);
+        }
+        let metadata = profile.open_metadata_store().unwrap();
+        let native_path = emulebb_ed2k::long_path::long_path(&normalized);
+        let instance = metadata.local_file_instance(&native_path).unwrap().unwrap();
+        assert_eq!(instance.path, native_path);
+        assert_eq!(instance.path.file_name(), normalized.file_name());
+        assert_eq!(instance.file_hash, hex::encode([1; 16]));
+        assert_eq!(
+            metadata
+                .aich_recovery_part(&hex::encode(master), 1024, 0)
+                .unwrap(),
+            Some(master.to_vec())
+        );
+        assert_eq!(std::fs::read(&archive).unwrap(), original);
+    }
+
+    #[test]
+    fn archive_quarantines_canonical_and_native_alias_conflicts_before_binding() {
+        for normalized_first in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let archive = temp.path().join("profile.sqlite");
+            let source = name_test_archive(&archive);
+            let ambiguous = temp.path().join("\u{212b}.bin");
+            let primary = temp.path().join("Cafe\u{0301}.bin");
+            let alias = temp.path().join("Alias.bin");
+            let incompatible = temp.path().join("1.bin");
+            name_fixture_file(&ambiguous, 1024);
+            name_fixture_file(&primary, 1024);
+            name_fixture_file(&incompatible, 1024);
+            std::fs::hard_link(&primary, &alias).unwrap();
+
+            let (first, second) = if normalized_first { (1, 2) } else { (2, 1) };
+            insert_name_fixture(&source, first, "Caf\u{e9}.bin", 1, None, Some(&primary));
+            insert_name_fixture(&source, second, "Alias.bin", 2, None, Some(&alias));
+            insert_name_fixture(&source, 3, "\u{c5}.bin", 3, None, Some(&ambiguous));
+            insert_name_fixture(&source, 4, "A\u{30a}.bin", 4, None, None);
+            insert_name_fixture(&source, 5, "\u{2460}.bin", 5, None, Some(&incompatible));
+            drop(source);
+            let profile = DaemonProfile::load_for_import(temp.path().join("target")).unwrap();
+            let output = apply_profile_import(&profile, &archive, false).unwrap();
+            assert_eq!(output.ambiguous_paths, 3);
+            assert_eq!(output.imported_known_files, 0);
+            let metadata = profile.open_metadata_store().unwrap();
+            for path in [ambiguous, primary, alias, incompatible] {
+                let native_path = emulebb_ed2k::long_path::long_path(&path);
+                assert!(
+                    metadata
+                        .local_file_instance(&native_path)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
 
     #[test]
     fn archive_row_limits_reject_structural_fields_before_copying() {
@@ -1150,18 +1368,20 @@ mod tests {
         };
         let evidence =
             emulebb_metadata::NativeFileIdentityEvidence::new(fingerprint.identity, None).unwrap();
-        let mut files = vec![(file, temp.path().join("sample.bin"), fingerprint, evidence)];
+        let mut files = vec![(
+            NameMatch::Exact,
+            (file, temp.path().join("sample.bin"), fingerprint, evidence),
+        )];
         let mut counts = ImportCounts {
             imported_known_files: 0,
             skipped_native_known_files: 0,
             merged_shared_roots: 0,
         };
-        let mut conflicts = 0;
-        let error =
-            accept_live_batch(&metadata, &mut files, &mut counts, &mut conflicts).unwrap_err();
+        let mut paths = PathCounts::default();
+        let error = accept_live_batch(&metadata, &mut files, &mut counts, &mut paths).unwrap_err();
         assert!(format!("{error:#}").contains("injected storage failure"));
         assert!(!error.is::<MetadataContentConflict>());
-        assert_eq!(conflicts, 0);
+        assert_eq!(paths.conflicting, 0);
         assert_eq!(counts.imported_known_files, 0);
         assert_eq!(
             connection
