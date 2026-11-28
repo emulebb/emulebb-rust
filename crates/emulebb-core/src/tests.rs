@@ -38,24 +38,20 @@ async fn configure_test_shared_root(core: &EmulebbCore, file: &Path) {
     let root = file.parent().unwrap();
     // WHY: this fixture bypasses the API, but must retain its canonical root
     // invariant so mixed Windows separators do not create a different key.
-    let path = emulebb_ed2k::long_path::normal_path_display(std::fs::canonicalize(root).unwrap());
-    core.state.lock().await.shared_directories = vec![SharedDirectoryRoot {
-        path: path.clone(),
+    let canonical = std::fs::canonicalize(root).unwrap();
+    let path = emulebb_ed2k::long_path::normal_path(&canonical).into_owned();
+    let descriptor = emulebb_metadata::MetadataSharedDirectoryRoot {
+        path,
         watch_enabled: false,
         monitor_owned: false,
         shareable: true,
         accessible: true,
-    }];
+    };
     core.metadata_store
         .clone()
-        .replace_shared_directory_roots(&[emulebb_metadata::MetadataSharedDirectoryRoot {
-            path,
-            watch_enabled: false,
-            monitor_owned: false,
-            shareable: true,
-            accessible: true,
-        }])
+        .replace_shared_directory_roots(std::slice::from_ref(&descriptor))
         .unwrap();
+    core.state.lock().await.shared_directories = vec![descriptor];
 }
 
 #[test]

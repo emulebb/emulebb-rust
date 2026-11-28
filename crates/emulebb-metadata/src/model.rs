@@ -34,7 +34,7 @@ impl MetadataIndexedFileOrigin {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataSharedDirectoryRoot {
-    pub path: String,
+    pub path: std::path::PathBuf,
     pub watch_enabled: bool,
     pub monitor_owned: bool,
     pub shareable: bool,

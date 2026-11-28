@@ -1,5 +1,6 @@
 use super::kad::kad_charge;
 use super::*;
+use emulebb_metadata::MetadataSharedDirectoryRoot;
 use std::sync::atomic::Ordering;
 
 pub(super) fn setup() -> (MetadataStore, Arc<Mutex<CoreState>>, Arc<PersistenceOwner>) {
@@ -46,21 +47,15 @@ async fn root_sql_failure_keeps_state_and_serving_then_retry_succeeds() {
     let path = root.join("copy.bin");
     std::fs::write(&path, b"root failure serving evidence").unwrap();
     let mut roots_store = store.clone();
-    let root_row = crate::SharedDirectoryRoot {
-        path: root.to_string_lossy().into_owned(),
+    let root_row = MetadataSharedDirectoryRoot {
+        path: root.clone(),
         watch_enabled: false,
         monitor_owned: false,
         shareable: true,
         accessible: true,
     };
     roots_store
-        .replace_shared_directory_roots(&[emulebb_metadata::MetadataSharedDirectoryRoot {
-            path: root_row.path.clone(),
-            watch_enabled: false,
-            monitor_owned: false,
-            shareable: true,
-            accessible: true,
-        }])
+        .replace_shared_directory_roots(std::slice::from_ref(&root_row))
         .unwrap();
     let runtime = Arc::new(
         emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime::load_or_create_with_metadata(
@@ -139,8 +134,8 @@ async fn cancelled_root_deletion_reconciles_memberships_and_preserves_payload() 
         .create_library_root(&root, false, true)
         .unwrap()
         .unwrap();
-    let descriptor = crate::SharedDirectoryRoot {
-        path: emulebb_metadata::NativePath::from(root.as_path()).display_path(),
+    let descriptor = MetadataSharedDirectoryRoot {
+        path: root.clone(),
         watch_enabled: false,
         monitor_owned: false,
         accessible: true,
@@ -236,8 +231,8 @@ async fn cancelled_watch_edit_publishes_only_addressed_root_without_scan() {
     let base = crate::unique_runtime_dir("root-watch-owner");
     let roots: Vec<_> = ["alpha", "beta"]
         .into_iter()
-        .map(|name| crate::SharedDirectoryRoot {
-            path: base.join(name).to_string_lossy().into_owned(),
+        .map(|name| MetadataSharedDirectoryRoot {
+            path: base.join(name),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
@@ -246,18 +241,7 @@ async fn cancelled_watch_edit_publishes_only_addressed_root_without_scan() {
         .collect();
     core.metadata_store
         .clone()
-        .replace_shared_directory_roots(
-            &roots
-                .iter()
-                .map(|root| emulebb_metadata::MetadataSharedDirectoryRoot {
-                    path: root.path.clone(),
-                    watch_enabled: root.watch_enabled,
-                    monitor_owned: root.monitor_owned,
-                    shareable: root.shareable,
-                    accessible: root.accessible,
-                })
-                .collect::<Vec<_>>(),
-        )
+        .replace_shared_directory_roots(&roots)
         .unwrap();
     core.state.lock().await.shared_directories = roots.clone();
     let id = core.metadata_store.library_root_page(0, 100).unwrap().items[0].id;
@@ -308,7 +292,7 @@ async fn managed_root_watch_edit_preserves_ownership_and_missing_id_is_absent() 
     core.metadata_store
         .clone()
         .replace_implicit_shared_directory_roots(&[emulebb_metadata::MetadataSharedDirectoryRoot {
-            path: incoming.to_string_lossy().into_owned(),
+            path: incoming,
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
@@ -521,38 +505,30 @@ async fn explicit_root_continuation_reconciles_each_removed_root() {
     let base = crate::unique_runtime_dir("multi-root-owner");
     let roots: Vec<_> = ["one", "two"]
         .into_iter()
-        .map(|name| crate::SharedDirectoryRoot {
-            path: base.join(name).to_string_lossy().into_owned(),
+        .map(|name| MetadataSharedDirectoryRoot {
+            path: base.join(name),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
             accessible: true,
         })
         .collect();
-    let rows: Vec<_> = roots
-        .iter()
-        .map(|root| emulebb_metadata::MetadataSharedDirectoryRoot {
-            path: root.path.clone(),
-            watch_enabled: false,
-            monitor_owned: false,
-            shareable: true,
-            accessible: true,
-        })
-        .collect();
-    store.clone().replace_shared_directory_roots(&rows).unwrap();
+    store
+        .clone()
+        .replace_shared_directory_roots(&roots)
+        .unwrap();
     let mut conn = rusqlite::Connection::open_with_flags(&uri, flags).unwrap();
     let tx = conn.transaction().unwrap();
     for (index, root) in roots.iter().enumerate() {
         let hash = [u8::try_from(index + 1).unwrap(); 16];
         tx.execute("INSERT INTO known_files(ed2k_hash,size_bytes,display_name,first_seen_at_s,last_seen_at_s,updated_at_s) VALUES(?1,1,'sample',0,0,0)", [&hash[..]]).unwrap();
         let known_id = tx.last_insert_rowid();
-        let path =
-            emulebb_metadata::NativePath::from(std::path::Path::new(&root.path).join("sample"));
+        let path = emulebb_metadata::NativePath::from(root.path.join("sample"));
         let display = path.display_path();
         tx.execute("INSERT INTO local_paths(display_path,native_path,search_key,sort_key,file_name_search_key,platform) VALUES(?1,?2,?1,?1,?1,?3)", rusqlite::params![display, path.storage_bytes(), emulebb_metadata::NativePath::platform()]).unwrap();
         let path_id = tx.last_insert_rowid();
         tx.execute("INSERT INTO local_file_instances(path_id,known_file_id,size_bytes,native_identity,verified_fingerprint,verified_at_s) VALUES(?1,?2,1,x'01',x'01',0)", rusqlite::params![path_id, known_id]).unwrap();
-        let root_native = emulebb_metadata::NativePath::from(std::path::Path::new(&root.path));
+        let root_native = emulebb_metadata::NativePath::from(root.path.as_path());
         let root_id: i64 = tx.query_row("SELECT r.id FROM shared_directory_roots r JOIN local_paths p ON p.id=r.path_id WHERE p.platform=?1 AND p.native_path=?2", rusqlite::params![emulebb_metadata::NativePath::platform(), root_native.storage_bytes()], |row| row.get(0)).unwrap();
         tx.execute("INSERT INTO shared_file_memberships(root_id,path_id,known_file_id,relative_path,first_seen_at_s,last_seen_at_s) VALUES(?1,?2,?3,'sample',0,0)", rusqlite::params![root_id,path_id,known_id]).unwrap();
     }

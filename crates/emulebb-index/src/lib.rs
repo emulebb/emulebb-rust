@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use emulebb_metadata::{
@@ -35,7 +35,7 @@ pub struct IndexedFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexedSharedDirectoryRoot {
-    pub path: String,
+    pub path: PathBuf,
     pub watch_enabled: bool,
     pub monitor_owned: bool,
     pub shareable: bool,
@@ -208,7 +208,7 @@ mod tests {
         let mut index = FileIndex::in_memory().unwrap();
         index
             .replace_shared_directory_roots(&[IndexedSharedDirectoryRoot {
-                path: "/tmp/sample".to_string(),
+                path: "/tmp/sample".into(),
                 watch_enabled: false,
                 monitor_owned: false,
                 shareable: true,
@@ -218,6 +218,6 @@ mod tests {
 
         let roots = index.shared_directory_roots().unwrap();
         assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].path, "/tmp/sample");
+        assert_eq!(roots[0].path, Path::new("/tmp/sample"));
     }
 }

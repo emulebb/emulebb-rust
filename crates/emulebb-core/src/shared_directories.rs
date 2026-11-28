@@ -7,7 +7,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use emulebb_ed2k::ed2k_transfer::LocalIngestProgressEvent;
 use emulebb_ed2k::long_path::{long_path, normal_path_display};
-use emulebb_index::IndexedSharedDirectoryRoot;
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{
     MetadataRootScanWatermark, MetadataSharedDirectoryRoot, MetadataStore, NativeFileFingerprint,
@@ -20,7 +19,7 @@ use walkdir::WalkDir;
 mod root_paths;
 pub(crate) use root_paths::SharedRootPaths;
 
-/// Runtime descriptor used by library scanning and native subscriptions.
+/// Display representation of a configured library root.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedDirectoryRoot {
@@ -43,7 +42,7 @@ pub fn consolidate_shared_directory_roots(
     let mut combined: Vec<(MetadataSharedDirectoryRoot, PathBuf)> = Vec::new();
     let mut paths = SharedRootPaths::default();
     for root in roots {
-        let native = long_path(Path::new(&root.path));
+        let native = long_path(&root.path);
         let eligible = root.shareable && root.accessible;
         if combined.iter().any(|(parent_root, parent)| {
             (!eligible || (parent_root.shareable && parent_root.accessible))
@@ -254,13 +253,15 @@ impl Default for SharedDirectoryReloadProgress {
     }
 }
 
-pub(crate) fn shared_directory_from_index(root: IndexedSharedDirectoryRoot) -> SharedDirectoryRoot {
-    SharedDirectoryRoot {
-        path: normal_path_display(&root.path),
-        watch_enabled: root.watch_enabled,
-        monitor_owned: false,
-        shareable: root.shareable,
-        accessible: root.accessible,
+impl From<&MetadataSharedDirectoryRoot> for SharedDirectoryRoot {
+    fn from(root: &MetadataSharedDirectoryRoot) -> Self {
+        Self {
+            path: normal_path_display(&root.path),
+            watch_enabled: root.watch_enabled,
+            monitor_owned: root.monitor_owned,
+            shareable: root.shareable,
+            accessible: root.accessible,
+        }
     }
 }
 
@@ -273,7 +274,7 @@ fn root_sql_failure(error: anyhow::Error) -> anyhow::Error {
 
 pub(crate) async fn implicit_shared_directory_roots(
     core: &EmulebbCore,
-) -> Result<Vec<SharedDirectoryRoot>> {
+) -> Result<Vec<MetadataSharedDirectoryRoot>> {
     use crate::shared_dir_monitor::RootSqlResult;
     let mut slot = core.shared_root_sql.lock().await;
     if core.lifecycle_state_name() != "running" {
@@ -311,30 +312,22 @@ pub(crate) async fn implicit_shared_directory_roots(
         .expect("implicit root read is installed")
         .await;
     slot.take();
-    let roots = match result {
-        Ok(Ok(RootSqlResult::Descriptors(roots))) => roots,
+    match result {
+        Ok(Ok(RootSqlResult::Descriptors(roots))) => Ok(roots),
         Ok(Ok(RootSqlResult::Mutation(_))) => unreachable!(),
-        Ok(Err(error)) => return Err(root_sql_failure(error)),
+        Ok(Err(error)) => Err(root_sql_failure(error)),
         Err(error) => {
             core.shared_root_fault
                 .store(true, std::sync::atomic::Ordering::Release);
             tracing::warn!(%error, "shared root database worker failed");
-            return Err(crate::persistence_owner::PersistenceError::Worker.into());
+            Err(crate::persistence_owner::PersistenceError::Worker.into())
         }
-    };
-    Ok(roots
-        .into_iter()
-        .map(|root| SharedDirectoryRoot {
-            path: root.path,
-            watch_enabled: root.watch_enabled,
-            monitor_owned: root.monitor_owned,
-            shareable: root.shareable,
-            accessible: root.accessible,
-        })
-        .collect())
+    }
 }
 
-pub(crate) async fn root_descriptors(core: &EmulebbCore) -> Result<Vec<SharedDirectoryRoot>> {
+pub(crate) async fn root_descriptors(
+    core: &EmulebbCore,
+) -> Result<Vec<MetadataSharedDirectoryRoot>> {
     let mut roots = implicit_shared_directory_roots(core).await?;
     roots.extend(core.state.lock().await.shared_directories.clone());
     Ok(roots)
@@ -342,7 +335,7 @@ pub(crate) async fn root_descriptors(core: &EmulebbCore) -> Result<Vec<SharedDir
 
 pub(crate) async fn effective_shared_directory_roots(
     core: &EmulebbCore,
-) -> Result<Vec<SharedDirectoryRoot>> {
+) -> Result<Vec<MetadataSharedDirectoryRoot>> {
     let roots = root_descriptors(core).await?;
     let crate::shared_dir_monitor::RootIoResult::Inspected(roots) =
         crate::shared_dir_monitor::run_root_io(
@@ -651,12 +644,13 @@ impl SharedFileIgnorePolicy {
     }
 
     pub(crate) fn should_ignore(&self, path: &Path, metadata: &Metadata) -> bool {
-        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+        let file_name = path.file_name().unwrap_or_default();
         metadata.len() == 0
             || metadata.len() > MAX_EMULE_FILE_SIZE
             || has_windows_ignored_file_attributes(metadata)
-            || self.custom_patterns.is_match(file_name.as_ref())
-            || self.should_ignore_file_name(&file_name)
+            // On Unix, GlobSet can distinguish native bytes from literal U+FFFD.
+            || self.custom_patterns.is_match(Path::new(file_name))
+            || self.should_ignore_file_name(&file_name.to_string_lossy())
     }
 
     fn should_ignore_file_name(&self, file_name: &str) -> bool {
@@ -996,10 +990,14 @@ async fn scan_initial_publish_cohort(core: &EmulebbCore) -> Result<Vec<ScannedSh
     tokio::task::spawn_blocking(move || -> Result<Vec<ScannedSharedFile>> {
         let mut candidates = Vec::new();
         for (root, _) in roots.into_iter().filter(|(_, observed)| *observed) {
-            collect_initial_publish_candidates(Path::new(&root.path), &mut candidates, &policy)
-                .with_context(|| {
-                    format!("failed to scan initial publish candidates in {}", root.path)
-                })?;
+            collect_initial_publish_candidates(&root.path, &mut candidates, &policy).with_context(
+                || {
+                    format!(
+                        "failed to scan initial publish candidates in {}",
+                        root.path.display()
+                    )
+                },
+            )?;
         }
         Ok(select_initial_publish_cohort(candidates))
     })
@@ -1012,7 +1010,7 @@ async fn scan_initial_publish_cohort(core: &EmulebbCore) -> Result<Vec<ScannedSh
 /// pool via `spawn_blocking`, so async callers never run the (potentially large)
 /// recursive filesystem walk on a runtime worker thread.
 pub(crate) async fn scan_shared_directory_roots(
-    roots: Vec<SharedDirectoryRoot>,
+    roots: Vec<MetadataSharedDirectoryRoot>,
     policy: Arc<SharedFileIgnorePolicy>,
     metadata: MetadataStore,
 ) -> Result<SharedScanResult> {
@@ -1023,7 +1021,7 @@ pub(crate) async fn scan_shared_directory_roots(
         let mut skipped_intake_count = 0;
         let check_exclusions = metadata.delivery_output_exclusions_present()?;
         for root in roots {
-            let root_path = PathBuf::from(&root.path);
+            let root_path = root.path;
             let watermark = metadata.shared_root_scan_watermark(&root_path)?;
             if !std::fs::metadata(long_path(&root_path)).is_ok_and(|metadata| metadata.is_dir()) {
                 inaccessible_roots.push(root_path);
@@ -1055,7 +1053,7 @@ pub(crate) async fn scan_shared_directory_roots(
                     });
                 }
                 Err(error) => {
-                    tracing::warn!(root = %root.path, %error, "shared root scan failed");
+                    tracing::warn!(root = %root_path.display(), %error, "shared root scan failed");
                     inaccessible_roots.push(root_path);
                 }
             }

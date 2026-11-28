@@ -1,6 +1,7 @@
 //! Cached library root resources; reads never inspect the filesystem.
 use crate::{EmulebbCore, LibraryReply};
 use anyhow::{Result, ensure};
+use emulebb_metadata::MetadataLibraryRootPage;
 use serde::Serialize;
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -51,7 +52,7 @@ pub(crate) enum Query {
 }
 pub(crate) enum Value {
     Root(Option<LibraryRoot>),
-    Page(LibraryRootPage),
+    Page(MetadataLibraryRootPage),
 }
 
 impl EmulebbCore {
@@ -83,6 +84,21 @@ impl EmulebbCore {
         after: i64,
         limit: usize,
     ) -> Result<LibraryReply<LibraryRootPage>> {
+        Ok(self
+            .native_library_root_page(after, limit)
+            .await?
+            .map(|page| LibraryRootPage {
+                roots: page.items.into_iter().map(Into::into).collect(),
+                total: page.total,
+                next_id: page.next_id,
+            }))
+    }
+
+    pub(crate) async fn native_library_root_page(
+        &self,
+        after: i64,
+        limit: usize,
+    ) -> Result<LibraryReply<MetadataLibraryRootPage>> {
         ensure!(after >= 0, "root continuation must be nonnegative");
         ensure!(
             (1..=100).contains(&limit),

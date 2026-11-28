@@ -20,7 +20,8 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
 
-use crate::shared_directories::{SharedDirectoryRoot, load_shared_file_ignore_policy};
+use crate::shared_directories::load_shared_file_ignore_policy;
+use emulebb_metadata::MetadataSharedDirectoryRoot;
 
 /// Coalescing window for a bounded raw-event batch. Verified source ingestion
 /// remains responsible for detecting writes that continue during hashing.
@@ -382,7 +383,7 @@ pub(crate) struct SharedDirMonitor {
 }
 
 impl SharedDirMonitor {
-    fn matches(&self, roots: &[SharedDirectoryRoot], ids: &[(PathBuf, i64)]) -> bool {
+    fn matches(&self, roots: &[MetadataSharedDirectoryRoot], ids: &[(PathBuf, i64)]) -> bool {
         if self.watcher.is_none()
             || self.native_faulted.load(Ordering::Acquire)
             || self.binding_ids.as_slice() != ids
@@ -392,7 +393,7 @@ impl SharedDirMonitor {
         let mut expected = roots
             .iter()
             .filter(|root| root.watch_enabled && root.accessible)
-            .map(|root| monitor_shared_key(Path::new(&root.path)))
+            .map(|root| monitor_shared_key(&root.path))
             .collect::<Vec<_>>();
         let mut actual = self
             .watched_roots
@@ -452,7 +453,7 @@ impl Drop for SharedDirMonitor {
 /// paths. Returns `None` when no accessible root opts into watching. Failed
 /// subscriptions retain an owned consumer so their loss notices are persisted.
 pub(crate) fn start_monitor<F, Fut>(
-    roots: &[SharedDirectoryRoot],
+    roots: &[MetadataSharedDirectoryRoot],
     apply: F,
 ) -> Option<SharedDirMonitor>
 where
@@ -501,24 +502,25 @@ where
         if !root.watch_enabled || !root.accessible {
             continue;
         }
-        let path = Path::new(&root.path);
-        match watcher.watch(path, RecursiveMode::Recursive) {
+        // WHY: notify passes the supplied path to native Windows registration,
+        // which needs verbatim spelling for roots beyond MAX_PATH.
+        let path = long_path(&root.path);
+        match watcher.watch(&path, RecursiveMode::Recursive) {
             Ok(()) => {
-                watched_roots.push(path.to_path_buf());
+                watched_roots.push(path);
                 tracing::info!(
-                    root = %root.path,
+                    root = %root.path.display(),
                     "watching shared directory for auto-pickup",
                 );
             }
             Err(error) => {
-                error_ingress
-                    .try_send_actions([MonitorAction::ScanRequired(vec![path.to_path_buf()])]);
+                error_ingress.try_send_actions([MonitorAction::ScanRequired(vec![path])]);
                 // Graceful degradation: one unwatchable root (vanished path, or
                 // on Linux the inotify watch limit on a huge recursive tree) must
                 // not crash the daemon. Log and continue; that root degrades to
                 // scan-on-demand via reload_shared_directories.
                 tracing::warn!(
-                    root = %root.path,
+                    root = %root.path.display(),
                     error = %error,
                     "failed to watch shared directory; degrading it to scan-on-demand",
                 );
@@ -632,19 +634,16 @@ async fn run_consumer<F, Fut>(
 use emulebb_ed2k::ed2k_transfer::{
     Ed2kSharedSourceInvalidation, Ed2kSharedSourceInvalidationSignal,
 };
-use emulebb_ed2k::long_path::{long_path, normal_path_display};
+use emulebb_ed2k::long_path::long_path;
 
 use crate::EmulebbCore;
 use crate::shared_directories::{forget_stale_shares, register_monitor_shared_hash};
 
 /// Canonical key for the `monitor_shared_hashes` source-path -> hash map.
 ///
-/// The live watcher reports raw paths (it watches the raw configured root),
-/// while the startup reload walks the root through [`long_path`] and so sees the
-/// verbatim (`\\?\`) form. Both the auto-share/auto-remove sites here and the
-/// reload registration route their path through [`long_path`] (idempotent: a
-/// verbatim path stays verbatim) so a startup share and a later live Remove of
-/// the same file resolve to the SAME key regardless of which side observed it.
+/// Watch registration and scanning use [`long_path`]. Normalize event paths at
+/// intake as well so an ordinary or verbatim Windows spelling reaches the
+/// same registered source.
 fn monitor_shared_key(path: &Path) -> PathBuf {
     long_path(path)
 }
@@ -788,7 +787,7 @@ async fn run_shared_root_health_worker(
     };
     let mut root_availability = roots
         .into_iter()
-        .map(|root| (PathBuf::from(root.path), root.accessible))
+        .map(|root| (root.path, root.accessible))
         .collect::<HashMap<_, _>>();
     let mut pending_rejoin = HashMap::new();
     let mut root_check = tokio::time::interval_at(
@@ -851,21 +850,25 @@ pub(crate) enum RootIoRequest {
         Arc<tokio::sync::Mutex<Option<SharedDirMonitor>>>,
         tokio::sync::OwnedMutexGuard<()>,
     ),
-    Inspect(Vec<SharedDirectoryRoot>),
-    InspectDelivery(Vec<SharedDirectoryRoot>, PathBuf, NativeFileFingerprint),
+    Inspect(Vec<MetadataSharedDirectoryRoot>),
+    InspectDelivery(
+        Vec<MetadataSharedDirectoryRoot>,
+        PathBuf,
+        NativeFileFingerprint,
+    ),
     Canonical(Vec<String>),
 }
 
 pub(crate) enum RootIoResult {
     #[cfg(target_os = "linux")]
     WatchesRefreshed(usize),
-    Inspected(Vec<(SharedDirectoryRoot, bool)>),
-    Canonical(Vec<String>),
+    Inspected(Vec<(MetadataSharedDirectoryRoot, bool)>),
+    Canonical(Vec<PathBuf>),
 }
 
 pub(crate) enum RootSqlResult {
     Mutation(bool),
-    Descriptors(Vec<emulebb_metadata::MetadataSharedDirectoryRoot>),
+    Descriptors(Vec<MetadataSharedDirectoryRoot>),
 }
 
 pub(crate) async fn run_root_io(
@@ -910,32 +913,13 @@ pub(crate) async fn run_root_io(
                 ))
             }
             RootIoRequest::Inspect(roots) => {
-                let roots = crate::shared_directories::consolidate_shared_directory_roots(
-                    roots
-                        .into_iter()
-                        .map(|root| emulebb_metadata::MetadataSharedDirectoryRoot {
-                            path: root.path,
-                            watch_enabled: root.watch_enabled,
-                            monitor_owned: root.monitor_owned,
-                            shareable: root.shareable,
-                            accessible: root.accessible,
-                        }),
-                );
+                let roots = crate::shared_directories::consolidate_shared_directory_roots(roots);
                 Ok(RootIoResult::Inspected(
                     roots
                         .into_iter()
                         .map(|root| {
-                            let observed = long_path(Path::new(&root.path)).is_dir();
-                            (
-                                SharedDirectoryRoot {
-                                    path: root.path,
-                                    watch_enabled: root.watch_enabled,
-                                    monitor_owned: root.monitor_owned,
-                                    shareable: root.shareable,
-                                    accessible: root.accessible,
-                                },
-                                observed,
-                            )
+                            let observed = long_path(&root.path).is_dir();
+                            (root, observed)
                         })
                         .collect(),
                 ))
@@ -962,7 +946,7 @@ async fn root_availability_snapshot(core: &EmulebbCore) -> anyhow::Result<HashMa
     };
     Ok(roots
         .into_iter()
-        .map(|(root, observed)| (PathBuf::from(root.path), observed))
+        .map(|(root, observed)| (root.path, observed))
         .collect())
 }
 
@@ -1083,10 +1067,7 @@ async fn reconcile_root_availability(
     {
         let mut state = core.state.lock().await;
         for root in &mut state.shared_directories {
-            if let Some((_, accessible)) = changed
-                .iter()
-                .find(|(path, _)| normal_path_display(path) == root.path)
-            {
+            if let Some((_, accessible)) = changed.iter().find(|(path, _)| path == &root.path) {
                 root.accessible = *accessible;
                 root.shareable = *accessible;
             }
@@ -1305,7 +1286,7 @@ pub(crate) async fn prepare_ingest_roots(
             if !root.shareable || !root.accessible || !observed {
                 continue;
             }
-            let root_path = PathBuf::from(root.path);
+            let root_path = root.path;
             let normalized = long_path(&root_path);
             if let Ok(relative) = path.strip_prefix(&normalized)
                 && !relative.as_os_str().is_empty()
@@ -1360,8 +1341,8 @@ async fn admit_verified_path(
             if !root.shareable || !observed || (!root.accessible && !recover_observed_root) {
                 continue;
             }
-            let root_path = PathBuf::from(&root.path);
-            let normalized_root = long_path(&root_path);
+            let root_path = &root.path;
+            let normalized_root = long_path(root_path);
             let Ok(relative) = path.strip_prefix(&normalized_root) else {
                 continue;
             };
@@ -1369,7 +1350,7 @@ async fn admit_verified_path(
                 .ed2k_transfers
                 .admit_monitored_shared_path(
                     file_hash,
-                    &root_path,
+                    root_path,
                     path,
                     relative,
                     fingerprint,
@@ -1435,10 +1416,10 @@ async fn watched_root_identities(core: &EmulebbCore) -> anyhow::Result<Vec<(Path
     let mut roots = Vec::new();
     let mut after = 0;
     loop {
-        let page = core.library_root_page(after, 100).await?;
-        for root in &page.value().roots {
+        let page = core.native_library_root_page(after, 100).await?;
+        for root in &page.value().items {
             if root.watch_enabled {
-                roots.push((monitor_shared_key(Path::new(&root.path)), root.id.parse()?));
+                roots.push((monitor_shared_key(&root.path), root.id));
             }
         }
         match page.value().next_id {
@@ -2088,7 +2069,6 @@ mod tests {
     }
 
     use super::*;
-    use emulebb_metadata::MetadataSharedDirectoryRoot;
     use notify::Event;
     use notify::event::{CreateKind, Flag, RemoveKind};
     use std::future::{Future, poll_fn};
@@ -2098,8 +2078,8 @@ mod tests {
     #[test]
     fn unwatched_roots_do_not_create_a_native_monitor() {
         let monitor = start_monitor(
-            &[SharedDirectoryRoot {
-                path: std::env::temp_dir().display().to_string(),
+            &[MetadataSharedDirectoryRoot {
+                path: std::env::temp_dir(),
                 watch_enabled: false,
                 monitor_owned: false,
                 shareable: true,
@@ -2108,6 +2088,89 @@ mod tests {
             |_| async { panic!("an unwatched root must not deliver actions") },
         );
         assert!(monitor.is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_subscription_retains_verbatim_long_root() {
+        use std::os::windows::ffi::OsStrExt;
+
+        let base = crate::unique_runtime_dir("long-watched-root");
+        let mut root = base.join("Cafe\u{301}-\u{1f680}");
+        while root.as_os_str().encode_wide().count() <= 260 {
+            root.push("recursive-shared-root-segment");
+        }
+        let verbatim = long_path(&root);
+        std::fs::create_dir_all(&verbatim).unwrap();
+
+        let mut monitor = start_monitor(
+            &[MetadataSharedDirectoryRoot {
+                path: root,
+                watch_enabled: true,
+                monitor_owned: false,
+                shareable: true,
+                accessible: true,
+            }],
+            |_| async {},
+        )
+        .unwrap();
+        assert_eq!(monitor.watched_roots, [verbatim]);
+        monitor.stop().await.unwrap();
+        std::fs::remove_dir_all(long_path(&base)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn watch_identity_and_health_distinguish_roots_with_the_same_display_label() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let base = crate::unique_runtime_dir("native-watch-roots");
+        let native = base.join(OsString::from_vec(b"shared-\xff".to_vec()));
+        let literal = base.join(r"shared-\xFF");
+        for path in [&native, &literal] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let roots = [&native, &literal].map(|path| MetadataSharedDirectoryRoot {
+            path: path.to_path_buf(),
+            watch_enabled: true,
+            monitor_owned: false,
+            shareable: true,
+            accessible: true,
+        });
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap();
+        core.metadata_store
+            .clone()
+            .replace_shared_directory_roots(&roots)
+            .unwrap();
+        core.state.lock().await.shared_directories = roots.to_vec();
+        let watched = watched_root_identities(&core).await.unwrap();
+        assert_eq!(watched.len(), 2);
+        for (path, id) in watched {
+            assert_eq!(
+                core.metadata_store.library_root(id).unwrap().unwrap().path,
+                path
+            );
+        }
+
+        let mut availability = root_availability_snapshot(&core).await.unwrap();
+        assert_eq!(availability.len(), 2);
+        assert!(availability.values().all(|accessible| *accessible));
+        std::fs::remove_dir(&native).unwrap();
+        reconcile_root_availability(&core, &mut availability, &mut HashMap::new(), false)
+            .await
+            .unwrap();
+
+        {
+            let state = core.state.lock().await;
+            assert_eq!(state.shared_directories[0].path, native);
+            assert!(!state.shared_directories[0].accessible);
+            assert_eq!(state.shared_directories[1].path, literal);
+            assert!(state.shared_directories[1].accessible);
+        }
+        core.drain_persistence().await.unwrap();
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]
@@ -2172,8 +2235,8 @@ mod tests {
         let signal = Arc::clone(&observed);
         let expected = target.clone();
         let mut monitor = start_monitor(
-            &[SharedDirectoryRoot {
-                path: root.to_string_lossy().into_owned(),
+            &[MetadataSharedDirectoryRoot {
+                path: root.clone(),
                 accessible: true,
                 watch_enabled: true,
                 monitor_owned: false,
@@ -2498,10 +2561,10 @@ mod tests {
             .unwrap();
         let missing: Vec<_> = roots
             .iter()
-            .filter(|item| !long_path(Path::new(&item.path)).is_dir())
+            .filter(|item| !long_path(&item.path).is_dir())
             .collect();
         assert_eq!(missing.len(), 1);
-        assert_eq!(long_path(Path::new(&missing[0].path)), long_path(&root));
+        assert_eq!(long_path(&missing[0].path), long_path(&root));
         assert!(core.metadata_store.shared_directory_roots().unwrap()[0].accessible);
         let (entered, entered_rx) = tokio::sync::oneshot::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
@@ -2577,8 +2640,8 @@ mod tests {
     }
 
     async fn configure_test_shared_root(core: &EmulebbCore, root: &Path) {
-        core.state.lock().await.shared_directories = vec![SharedDirectoryRoot {
-            path: root.display().to_string(),
+        core.state.lock().await.shared_directories = vec![MetadataSharedDirectoryRoot {
+            path: root.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
@@ -2587,7 +2650,7 @@ mod tests {
         let mut metadata = core.metadata_store.clone();
         metadata
             .replace_shared_directory_roots(&[MetadataSharedDirectoryRoot {
-                path: root.display().to_string(),
+                path: root.to_path_buf(),
                 watch_enabled: false,
                 monitor_owned: false,
                 shareable: true,

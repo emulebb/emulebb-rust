@@ -1,6 +1,6 @@
 //! Root reads share the existing ordered SQL worker and retain their reply quota.
 use super::*;
-use crate::library_roots::{LibraryRootPage, Query, Value};
+use crate::library_roots::{Query, Value};
 
 // A page holds at most 32 KiB of native path bytes, or one path up to 64 KiB.
 // This covers native storage, escaped display/JSON projection, vector backing
@@ -10,14 +10,7 @@ pub(super) const RESULT_BYTES: usize = 1024 * 1024;
 pub(super) fn load(store: &MetadataStore, query: &Query) -> anyhow::Result<Value> {
     Ok(match query {
         Query::Get(id) => Value::Root(store.library_root(*id)?.map(Into::into)),
-        Query::Page { after, limit } => {
-            let page = store.library_root_page(*after, *limit)?;
-            Value::Page(LibraryRootPage {
-                roots: page.items.into_iter().map(Into::into).collect(),
-                total: page.total,
-                next_id: page.next_id,
-            })
-        }
+        Query::Page { after, limit } => Value::Page(store.library_root_page(*after, *limit)?),
     })
 }
 

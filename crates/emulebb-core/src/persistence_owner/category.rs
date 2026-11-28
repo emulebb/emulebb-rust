@@ -2,7 +2,8 @@
 use super::*;
 use crate::Category;
 use emulebb_ed2k::ed2k_transfer::CategoryCacheMutation;
-use emulebb_metadata::MetadataCategory;
+use emulebb_metadata::{MetadataCategory, MetadataSharedDirectoryRoot};
+use std::path::PathBuf;
 
 pub(super) const CATEGORY_PROBE_BYTES: usize = 256 * 1024;
 
@@ -61,7 +62,7 @@ pub(crate) struct CategorySharingContext {
 
 pub(crate) enum CategoryCommand {
     CreateRoot {
-        path: String,
+        path: PathBuf,
         watch_enabled: bool,
         sharing: CategorySharingContext,
         reload: crate::shared_directories::ReloadReservation,
@@ -95,7 +96,7 @@ pub(crate) enum CategoryCommand {
 }
 
 pub(super) enum CategoryDbCommand {
-    CreateRoot(String, bool),
+    CreateRoot(PathBuf, bool),
     DeleteRoot(i64),
     PatchRootWatch(i64, bool),
     PatchDownload {
@@ -153,12 +154,9 @@ pub(super) fn execute(
         CategoryDbCommand::CreateRoot(path, watch_enabled) => {
             let mut roots = crate::shared_directories::SharedRootPaths::default();
             store
-                .create_library_root_with_overlap(
-                    std::path::Path::new(&path),
-                    watch_enabled,
-                    true,
-                    |left, right| roots.overlap(left, right),
-                )
+                .create_library_root_with_overlap(&path, watch_enabled, true, |left, right| {
+                    roots.overlap(left, right)
+                })
                 .map(CategoryWrite::RootCreated)
         }
         CategoryDbCommand::DeleteRoot(id) => store
@@ -290,7 +288,7 @@ impl CategoryCommand {
 impl PersistenceOwner {
     pub(crate) async fn create_root(
         &self,
-        path: String,
+        path: PathBuf,
         watch_enabled: bool,
         core: &crate::EmulebbCore,
     ) -> Result<Option<emulebb_metadata::MetadataLibraryRoot>, PersistenceError> {
@@ -440,9 +438,8 @@ pub(super) async fn process(
                     .lock()
                     .await
                     .shared_directories
-                    .push(crate::SharedDirectoryRoot {
-                        path: emulebb_metadata::NativePath::from(root.path.as_path())
-                            .display_path(),
+                    .push(MetadataSharedDirectoryRoot {
+                        path: root.path.clone(),
                         watch_enabled: root.watch_enabled,
                         monitor_owned: false,
                         shareable: root.shareable,
@@ -485,13 +482,11 @@ pub(super) async fn process(
                 }
             }
             if let emulebb_metadata::MetadataLibraryRootDelete::Deleted(root) = &result {
-                let display =
-                    emulebb_metadata::NativePath::from(root.path.as_path()).display_path();
                 state
                     .lock()
                     .await
                     .shared_directories
-                    .retain(|cached| cached.path != display);
+                    .retain(|cached| cached.path != root.path);
                 let clean_epoch = mutation.finish();
                 sharing.root_change.watch_changed();
                 let lease = request
@@ -540,10 +535,8 @@ pub(super) async fn process(
                 }
             }
             if let Some(root) = &root {
-                let display =
-                    emulebb_metadata::NativePath::from(root.path.as_path()).display_path();
                 for cached in &mut state.lock().await.shared_directories {
-                    if cached.path == display {
+                    if cached.path == root.path {
                         cached.watch_enabled = root.watch_enabled;
                     }
                 }

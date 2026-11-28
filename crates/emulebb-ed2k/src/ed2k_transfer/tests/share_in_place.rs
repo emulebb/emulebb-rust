@@ -476,7 +476,7 @@ async fn root_member_upload_withdraws_changed_path_without_erasing_hash_cache() 
     let mut metadata = runtime.metadata.clone();
     metadata
         .replace_shared_directory_roots(&[MetadataSharedDirectoryRoot {
-            path: shared_root.to_string_lossy().into_owned(),
+            path: shared_root.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
@@ -570,7 +570,7 @@ async fn complete_local_file_never_creates_a_transfer() {
     let mut metadata = runtime.metadata.clone();
     metadata
         .replace_shared_directory_roots(&[MetadataSharedDirectoryRoot {
-            path: shared_root.to_string_lossy().into_owned(),
+            path: shared_root.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,

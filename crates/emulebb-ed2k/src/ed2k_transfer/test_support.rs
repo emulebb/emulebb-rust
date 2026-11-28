@@ -64,7 +64,7 @@ pub(crate) async fn admit_local_share(runtime: &Ed2kTransferRuntime, root: &Path
     let mut metadata = runtime.metadata.clone();
     metadata
         .replace_shared_directory_roots(&[MetadataSharedDirectoryRoot {
-            path: root.to_string_lossy().into_owned(),
+            path: root.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,

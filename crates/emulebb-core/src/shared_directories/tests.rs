@@ -101,24 +101,18 @@ fn scratch_dir(label: &str) -> PathBuf {
 }
 
 async fn configure_test_root(core: &EmulebbCore, root: &Path) {
-    let path = root.display().to_string();
-    core.state.lock().await.shared_directories = vec![SharedDirectoryRoot {
-        path: path.clone(),
+    let descriptor = MetadataSharedDirectoryRoot {
+        path: root.to_path_buf(),
         watch_enabled: false,
         monitor_owned: false,
         shareable: true,
         accessible: true,
-    }];
+    };
     core.metadata_store
         .clone()
-        .replace_shared_directory_roots(&[emulebb_metadata::MetadataSharedDirectoryRoot {
-            path,
-            watch_enabled: false,
-            monitor_owned: false,
-            shareable: true,
-            accessible: true,
-        }])
+        .replace_shared_directory_roots(std::slice::from_ref(&descriptor))
         .unwrap();
+    core.state.lock().await.shared_directories = vec![descriptor];
 }
 
 #[tokio::test]
@@ -130,14 +124,14 @@ async fn watched_child_keeps_its_policy_without_duplicate_hash_planning() {
     for child_first in [false, true] {
         let mut roots = vec![
             emulebb_metadata::MetadataSharedDirectoryRoot {
-                path: parent.display().to_string(),
+                path: parent.clone(),
                 watch_enabled: false,
                 monitor_owned: false,
                 shareable: true,
                 accessible: true,
             },
             emulebb_metadata::MetadataSharedDirectoryRoot {
-                path: child.display().to_string(),
+                path: child.clone(),
                 watch_enabled: true,
                 monitor_owned: false,
                 shareable: true,
@@ -152,18 +146,8 @@ async fn watched_child_keeps_its_policy_without_duplicate_hash_planning() {
         let retained = consolidate_shared_directory_roots(roots);
         assert_eq!(retained.len(), 2);
         assert_eq!(retained.iter().filter(|root| root.watch_enabled).count(), 1);
-        let roots = retained
-            .into_iter()
-            .map(|root| SharedDirectoryRoot {
-                path: root.path,
-                watch_enabled: root.watch_enabled,
-                monitor_owned: root.monitor_owned,
-                shareable: root.shareable,
-                accessible: root.accessible,
-            })
-            .collect();
         let scan = scan_shared_directory_roots(
-            roots,
+            retained,
             Arc::new(SharedFileIgnorePolicy::default()),
             metadata,
         )
@@ -449,7 +433,7 @@ fn unavailable_configured_parent_still_covers_its_children() {
     let roots =
         consolidate_shared_directory_roots([parent.join("Child"), parent.clone()].map(|path| {
             MetadataSharedDirectoryRoot {
-                path: path.display().to_string(),
+                path,
                 watch_enabled: false,
                 monitor_owned: false,
                 shareable: false,
@@ -457,7 +441,7 @@ fn unavailable_configured_parent_still_covers_its_children() {
             }
         }));
     assert_eq!(roots.len(), 1);
-    assert_eq!(Path::new(&roots[0].path), parent);
+    assert_eq!(roots[0].path, parent);
     fs::remove_dir_all(temp).ok();
 }
 
@@ -492,7 +476,7 @@ fn consolidation_preserves_explicit_roots_beneath_ignored_directories() {
     for pair in [[&temp, &child], [&child, &temp]] {
         let roots =
             consolidate_shared_directory_roots(pair.map(|path| MetadataSharedDirectoryRoot {
-                path: path.display().to_string(),
+                path: path.to_path_buf(),
                 watch_enabled: false,
                 monitor_owned: false,
                 shareable: true,
@@ -541,14 +525,14 @@ fn unavailable_parent_does_not_hide_an_available_child() {
     fs::create_dir_all(&child).unwrap();
     let roots = consolidate_shared_directory_roots([
         MetadataSharedDirectoryRoot {
-            path: parent.display().to_string(),
+            path: parent.clone(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
             accessible: false,
         },
         MetadataSharedDirectoryRoot {
-            path: child.display().to_string(),
+            path: child.clone(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
@@ -1314,26 +1298,16 @@ async fn root_scan_keeps_successful_membership_separate_from_offline_root() {
     fs::write(available.join("Sample.bin"), b"sample").unwrap();
     let offline = available.join("missing-root");
     let mut metadata = MetadataStore::in_memory().unwrap();
-    metadata
-        .replace_shared_directory_roots(&[&available, &offline].map(|path| {
-            MetadataSharedDirectoryRoot {
-                path: path.to_string_lossy().into_owned(),
-                watch_enabled: false,
-                monitor_owned: false,
-                shareable: true,
-                accessible: true,
-            }
-        }))
-        .unwrap();
     let roots = [&available, &offline]
-        .map(|path| SharedDirectoryRoot {
-            path: path.to_string_lossy().into_owned(),
+        .map(|path| MetadataSharedDirectoryRoot {
+            path: path.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
             accessible: true,
         })
         .to_vec();
+    metadata.replace_shared_directory_roots(&roots).unwrap();
     let scan =
         scan_shared_directory_roots(roots, Arc::new(SharedFileIgnorePolicy::default()), metadata)
             .await
@@ -1417,6 +1391,26 @@ fn shared_scan_applies_custom_patterns_and_removable_defaults() {
     assert_eq!(skipped, 3);
     assert_eq!(names(output), vec!["desktop.ini", "public.bin"]);
     fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn custom_ignore_distinguishes_native_bytes_from_a_replacement_character() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let root = scratch_dir("native-ignore-name");
+    let unicode = root.join("sample-\u{fffd}.bin");
+    let native = root.join(OsString::from_vec(b"sample-\xff.bin".to_vec()));
+    fs::write(&unicode, b"Unicode file name").unwrap();
+    fs::write(&native, b"native file name").unwrap();
+
+    let policy = SharedFileIgnorePolicy::new(vec!["*-\u{fffd}.bin".into()], vec![]).unwrap();
+    let mut output = Vec::new();
+    let skipped = collect_shared_directory_files_with_policy(&root, &mut output, &policy).unwrap();
+    assert_eq!(skipped, 1);
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].path, native);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1567,8 +1561,8 @@ async fn empty_catalog_bootstrap_makes_files_publishable_before_full_scan() {
     }
     let core =
         EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap()).unwrap();
-    core.state.lock().await.shared_directories = vec![SharedDirectoryRoot {
-        path: root.display().to_string(),
+    core.state.lock().await.shared_directories = vec![MetadataSharedDirectoryRoot {
+        path: root.clone(),
         watch_enabled: false,
         monitor_owned: false,
         shareable: true,
@@ -1577,7 +1571,7 @@ async fn empty_catalog_bootstrap_makes_files_publishable_before_full_scan() {
     core.metadata_store
         .clone()
         .replace_shared_directory_roots(&[emulebb_metadata::MetadataSharedDirectoryRoot {
-            path: root.display().to_string(),
+            path: root.clone(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,

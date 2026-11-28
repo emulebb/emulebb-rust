@@ -482,7 +482,7 @@ fn validate_manifest(manifest: ProfileImportManifest) -> Result<ValidatedImport>
         );
         let accessible = path.is_dir();
         shared_roots.push(MetadataSharedDirectoryRoot {
-            path: root.path,
+            path: root.path.into(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: accessible,

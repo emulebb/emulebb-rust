@@ -46,7 +46,7 @@ fn configure_roots(runtime: &Ed2kTransferRuntime, roots: &[&Path]) {
     let rows = roots
         .iter()
         .map(|root| MetadataSharedDirectoryRoot {
-            path: root.to_string_lossy().into_owned(),
+            path: root.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,

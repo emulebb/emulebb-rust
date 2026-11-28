@@ -299,7 +299,7 @@ fn register_shared_test_job(store: &MetadataStore, id: crate::JobId) {
     let mut roots = store.clone();
     roots
         .replace_shared_directory_roots(&[crate::MetadataSharedDirectoryRoot {
-            path: root.to_string_lossy().into_owned(),
+            path: root.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
@@ -955,7 +955,7 @@ fn failed_partial_projection_rolls_back_shared_path_withdrawal() {
     let path = root.join("sample.bin");
     store
         .replace_shared_directory_roots(&[crate::MetadataSharedDirectoryRoot {
-            path: root.to_string_lossy().into_owned(),
+            path: root.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,

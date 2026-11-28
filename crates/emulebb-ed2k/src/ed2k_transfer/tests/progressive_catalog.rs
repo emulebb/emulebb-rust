@@ -30,7 +30,7 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
     let mut metadata = MetadataStore::open(&database_path).unwrap();
     metadata
         .replace_shared_directory_roots(&[MetadataSharedDirectoryRoot {
-            path: root.to_string_lossy().into_owned(),
+            path: root.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
@@ -238,7 +238,7 @@ async fn byte_capped_catalog_pages_advance_past_rejected_candidate_without_skipp
     let mut metadata = MetadataStore::open(&database_path).unwrap();
     metadata
         .replace_shared_directory_roots(&[MetadataSharedDirectoryRoot {
-            path: root.to_string_lossy().into_owned(),
+            path: root.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,

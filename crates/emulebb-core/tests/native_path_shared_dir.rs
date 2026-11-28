@@ -77,6 +77,124 @@ async fn non_utf8_shared_path_survives_restart_rename_and_delete() {
     let _ = fs::remove_dir_all(&runtime_dir);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unicode_alias_to_native_root_survives_restart_without_merging_display_sibling() {
+    use std::{
+        ffi::OsString,
+        os::unix::{ffi::OsStringExt, fs::symlink},
+    };
+
+    let runtime = unique_test_dir("native-root-restart");
+    let transfer_root = runtime.join("transfers");
+    let metadata_path = runtime.join("metadata.sqlite");
+    let native = runtime.join(OsString::from_vec(b"shared-\xff".to_vec()));
+    let literal = runtime.join(r"shared-\xFF");
+    let alias = runtime.join("shared-alias");
+    fs::create_dir(&native).unwrap();
+    fs::create_dir(&literal).unwrap();
+    symlink(&native, &alias).unwrap();
+    fs::write(native.join("native.bin"), b"native root payload").unwrap();
+    fs::write(literal.join("literal.bin"), b"literal root payload").unwrap();
+
+    let open = || {
+        EmulebbCore::new(
+            "test",
+            FileIndex::open(&metadata_path).unwrap(),
+            &transfer_root,
+        )
+        .unwrap()
+    };
+    let (native_id, literal_id) = {
+        let core = open();
+        let native_root = core
+            .create_library_root(alias.to_str().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        let literal_root = core
+            .create_library_root(literal.to_str().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(native_root.path, native.canonicalize().unwrap());
+        assert_eq!(literal_root.path, literal.canonicalize().unwrap());
+        let shared = core.shared_directories().await;
+        assert_eq!(shared.roots.len(), 2);
+        assert_eq!(shared.roots[0].path, shared.roots[1].path);
+        wait_for_detached_reload(&core).await;
+        core.drain_persistence().await.unwrap();
+        (native_root.id, literal_root.id)
+    };
+
+    // A restart must use the saved target, even after the alias is removed.
+    fs::remove_file(alias).unwrap();
+    let core = open();
+    let shares = core.reload_shared_directories().await.unwrap();
+    let mut names = shares
+        .iter()
+        .map(|share| share.name.as_str())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, ["literal.bin", "native.bin"]);
+
+    core.patch_library_root_watch(native_id, true)
+        .await
+        .unwrap()
+        .unwrap();
+    let shared = core.shared_directories().await;
+    assert!(shared.roots[0].watch_enabled);
+    assert!(!shared.roots[1].watch_enabled);
+
+    assert!(matches!(
+        core.delete_library_root(native_id).await.unwrap(),
+        emulebb_metadata::MetadataLibraryRootDelete::Deleted(_)
+    ));
+    let shared = core.shared_directories().await;
+    assert_eq!(shared.roots.len(), 1);
+    assert!(!shared.roots[0].watch_enabled);
+    assert!(
+        core.library_root(literal_id)
+            .await
+            .unwrap()
+            .value()
+            .is_some()
+    );
+
+    core.drain_persistence().await.unwrap();
+    drop(core);
+    fs::remove_dir_all(runtime).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_incoming_root_scans_the_saved_path_and_ignores_its_display_sibling() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let runtime = unique_test_dir("native-incoming-root");
+    let native = runtime.join(OsString::from_vec(b"incoming-\xff".to_vec()));
+    let literal = runtime.join(r"incoming-\xFF");
+    fs::create_dir(&native).unwrap();
+    fs::create_dir(&literal).unwrap();
+    fs::write(native.join("native.bin"), b"incoming root payload").unwrap();
+    fs::write(literal.join("literal.bin"), b"unconfigured root payload").unwrap();
+
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::open(runtime.join("metadata.sqlite")).unwrap(),
+        runtime.join("transfers"),
+    )
+    .unwrap()
+    .with_incoming_dir(native);
+    let shares = core.reload_shared_directories().await.unwrap();
+    assert_eq!(shares.len(), 1);
+    assert_eq!(shares[0].name, "native.bin");
+
+    core.drain_persistence().await.unwrap();
+    drop(core);
+    fs::remove_dir_all(runtime).unwrap();
+}
+
 async fn wait_for_detached_reload(core: &EmulebbCore) {
     for _ in 0..600 {
         let progress = core.shared_directories().await.reload_progress;

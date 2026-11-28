@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     ProfileLeaseGuard,
     model::{MetadataIndexedFile, MetadataIndexedFileOrigin, MetadataSharedDirectoryRoot},
-    native_path::{NativePath, current_platform},
+    native_path::{NativePath, current_platform, path_from_row},
     schema::{SCHEMA_ID, SCHEMA_SQL, SCHEMA_VERSION},
     text::{normalize_path_key, normalize_search_text},
 };
@@ -568,7 +568,7 @@ impl MetadataStore {
             params![origin],
         )?;
         for root in roots {
-            let path_id = upsert_local_path(tx, Path::new(&root.path))?;
+            let path_id = upsert_local_path(tx, &root.path)?;
             tx.execute(
                 r#"
                 INSERT INTO shared_directory_roots(
@@ -622,7 +622,7 @@ impl MetadataStore {
         let conn = self.connection()?;
         let mut stmt = conn.prepare(
             r#"
-            SELECT local_paths.display_path,
+            SELECT local_paths.platform, local_paths.native_path,
                    shared_directory_root_origins.monitor_owned,
                    shared_directory_root_origins.shareable,
                    shared_directory_root_origins.accessible,
@@ -638,11 +638,11 @@ impl MetadataStore {
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(MetadataSharedDirectoryRoot {
-                path: row.get(0)?,
-                monitor_owned: row.get::<_, i64>(1)? != 0,
-                shareable: row.get::<_, i64>(2)? != 0,
-                accessible: row.get::<_, i64>(3)? != 0,
-                watch_enabled: row.get::<_, i64>(4)? != 0,
+                path: path_from_row(row, 0, 1)?,
+                monitor_owned: row.get::<_, i64>(2)? != 0,
+                shareable: row.get::<_, i64>(3)? != 0,
+                accessible: row.get::<_, i64>(4)? != 0,
+                watch_enabled: row.get::<_, i64>(5)? != 0,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -659,7 +659,7 @@ impl MetadataStore {
         conn: &rusqlite::Connection,
     ) -> Result<Vec<MetadataSharedDirectoryRoot>> {
         let mut stmt = conn.prepare(
-            "SELECT p.display_path, r.monitor_owned, r.shareable, r.accessible, r.watch_enabled
+            "SELECT p.platform, p.native_path, r.monitor_owned, r.shareable, r.accessible, r.watch_enabled
              FROM shared_directory_roots r
              JOIN local_paths p ON p.id=r.path_id
              JOIN shared_directory_root_origins o ON o.root_id=r.id
@@ -668,11 +668,11 @@ impl MetadataStore {
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(MetadataSharedDirectoryRoot {
-                path: row.get(0)?,
-                monitor_owned: row.get::<_, i64>(1)? != 0,
-                shareable: row.get::<_, i64>(2)? != 0,
-                accessible: row.get::<_, i64>(3)? != 0,
-                watch_enabled: row.get::<_, i64>(4)? != 0,
+                path: path_from_row(row, 0, 1)?,
+                monitor_owned: row.get::<_, i64>(2)? != 0,
+                shareable: row.get::<_, i64>(3)? != 0,
+                accessible: row.get::<_, i64>(4)? != 0,
+                watch_enabled: row.get::<_, i64>(5)? != 0,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1226,14 +1226,14 @@ mod tests {
         store
             .replace_shared_directory_roots(&[
                 MetadataSharedDirectoryRoot {
-                    path: "/tmp/alpha".to_string(),
+                    path: "/tmp/alpha".into(),
                     watch_enabled: false,
                     monitor_owned: false,
                     shareable: true,
                     accessible: true,
                 },
                 MetadataSharedDirectoryRoot {
-                    path: "/tmp/beta".to_string(),
+                    path: "/tmp/beta".into(),
                     watch_enabled: false,
                     monitor_owned: false,
                     shareable: true,
@@ -1243,11 +1243,11 @@ mod tests {
             .unwrap();
         let roots = store.shared_directory_roots().unwrap();
         assert_eq!(roots.len(), 2);
-        assert_eq!(roots[0].path, "/tmp/alpha");
+        assert_eq!(roots[0].path, Path::new("/tmp/alpha"));
 
         store
             .replace_shared_directory_roots(&[MetadataSharedDirectoryRoot {
-                path: "/tmp/beta".to_string(),
+                path: "/tmp/beta".into(),
                 watch_enabled: false,
                 monitor_owned: false,
                 shareable: true,
@@ -1256,12 +1256,12 @@ mod tests {
             .unwrap();
         let roots = store.shared_directory_roots().unwrap();
         assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].path, "/tmp/beta");
+        assert_eq!(roots[0].path, Path::new("/tmp/beta"));
     }
 
     fn library_root_config(path: &Path, watch_enabled: bool) -> MetadataSharedDirectoryRoot {
         MetadataSharedDirectoryRoot {
-            path: path.to_string_lossy().into_owned(),
+            path: path.to_path_buf(),
             watch_enabled,
             monitor_owned: false,
             shareable: true,
@@ -1694,7 +1694,7 @@ mod tests {
     #[test]
     fn explicit_and_implicit_roots_keep_independent_ownership() {
         let mut store = MetadataStore::in_memory().unwrap();
-        let path = "/tmp/overlapping-root".to_string();
+        let path = PathBuf::from("/tmp/overlapping-root");
         let explicit = MetadataSharedDirectoryRoot {
             path: path.clone(),
             watch_enabled: false,
