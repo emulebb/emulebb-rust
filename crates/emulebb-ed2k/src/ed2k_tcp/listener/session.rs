@@ -386,6 +386,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     let result: Result<()> = async {
         loop {
         let now = tokio::time::Instant::now();
+        if buddy_hold.as_ref().is_some_and(|hold| hold.liveness.receive_deadline() <= now) {
+            break Ok(());
+        }
         let mut read_timeout = listener_session_read_timeout(
             upload_queue.read_timeout(),
             buddy_hold.as_ref(),
@@ -415,15 +418,19 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 relay = hold.relay_rx.recv() => {
                     match relay {
                         Some(frame) => {
-                            transport
-                                .write_all_diagnostic(
+                            let written = tokio::time::timeout_at(
+                                deadline,
+                                transport.write_all_diagnostic(
                                     "listener",
                                     peer_addr,
                                     "buddy_callback_relay",
                                     &frame,
-                                )
-                                .await
-                                .with_context(|| {
+                                ),
+                            ).await;
+                            let Ok(written) = written else {
+                                break Ok(());
+                            };
+                            written.with_context(|| {
                                 format!("failed to relay OP_CALLBACK to buddy {peer_addr}")
                             })?;
                             continue;
@@ -458,8 +465,12 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 transport.write_all_diagnostic("listener", peer_addr, "peer_browse_request", &frame).await?;
                 continue;
             }
-            Ok(Ok(None)) => read_ready_packet(&mut transport, deadline, "listener", peer_addr)
-                .await.with_context(|| format!("failed to read eD2k packet from {peer_addr}"))?,
+            Ok(Ok(None)) => match read_ready_packet(&mut transport, deadline, "listener", peer_addr).await {
+                Ok(packet) => packet,
+                // A normal buddy expiry must not contribute to TCP error bans.
+                Err(error) if buddy_hold.is_some() && error.is::<tokio::time::error::Elapsed>() => break Ok(()),
+                Err(error) => return Err(error).with_context(|| format!("failed to read eD2k packet from {peer_addr}")),
+            },
             Ok(Err(error)) => return Err(error).with_context(|| format!("failed to read eD2k packet from {peer_addr}")),
             Err(_) if buddy_hold.is_some() => break Ok(()),
             Err(_) => match upload_queue.poll_on_timeout(transfer_runtime, &mut transport, peer_addr, last_packet_at.elapsed()).await? {
@@ -475,9 +486,6 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             break Ok(());
         };
         last_packet_at = tokio::time::Instant::now();
-        if let Some(hold) = buddy_hold.as_mut() {
-            hold.liveness.record_received(last_packet_at);
-        }
         if session_phase != PeerSessionPhase::Established {
             pre_establishment_frames = pre_establishment_frames.saturating_add(1);
             pre_establishment_bytes = pre_establishment_bytes
@@ -507,6 +515,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             supports_large_files: peer_supports_large_files,
             extended_requests_version: peer_extended_requests.version,
         };
+        // WHY: upload idle time tracks framing, but a buddy lease is renewed
+        // only by recognized input that made it through its packet handler.
+        let mut valid_buddy_activity = true;
         match (packet.protocol, packet.opcode) {
             (OP_EDONKEYPROT, OP_HELLO) => {
                 let hello_profile = decode_hello_profile(&packet.payload)?;
@@ -1175,6 +1186,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     if profile.accepts_comments && peer_accept_comment_version == 0 {
                         peer_accept_comment_version = 1;
                     }
+                } else {
+                    valid_buddy_activity = false;
                 }
                 let _ = upload_queue
                     .refresh_peer_state(transfer_runtime, &peer_upload_identity)
@@ -1196,6 +1209,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     let _ = upload_queue
                         .refresh_peer_state(transfer_runtime, &peer_upload_identity)
                         .await;
+                } else {
+                    valid_buddy_activity = false;
                 }
             }
             (OP_EMULEPROT, OP_SECIDENTSTATE) => {
@@ -1291,6 +1306,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 notify::handle_chat_captcha_result(&transport, peer_addr, &packet.payload)?;
             }
             (OP_EMULEPROT, OP_PORTTEST) => {
+                valid_buddy_activity = packet.payload.is_empty();
                 debug!(
                     "received eMule OP_PORTTEST from {peer_addr} transport={}",
                     transport.mode.as_str()
@@ -1341,6 +1357,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 );
             }
             (OP_EMULEPROT, OP_BUDDYPING) => {
+                if !packet.payload.is_empty() {
+                    continue;
+                }
                 dump_ed2k_tcp_listener_meta(
                     peer_addr,
                     Some(transport.mode),
@@ -1374,6 +1393,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 }
             }
             (OP_EMULEPROT, OP_BUDDYPONG) => {
+                if !packet.payload.is_empty() {
+                    continue;
+                }
                 notify::handle_buddy_pong(&transport, peer_addr, buddy_hold.is_some());
             }
             (OP_EMULEPROT, OP_FILEDESC) => {
@@ -1447,7 +1469,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 // This listener branch has no admitted download request. A
                 // response cannot resolve a newer same-hash job and authorize
                 // salvage; ticketed downloads use their captured session token.
-
+                continue;
             }
             (OP_EMULEPROT, OP_PEERCACHE_QUERY)
             | (OP_EMULEPROT, OP_PEERCACHE_ANSWER)
@@ -1461,6 +1483,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     packet.opcode,
                     packet.payload.len()
                 );
+                continue;
             }
             _ => {
                 if tolerates_unknown_established_opcode(packet.protocol) {
@@ -1492,6 +1515,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 );
                 break Ok(());
             }
+        }
+        if valid_buddy_activity && let Some(hold) = buddy_hold.as_mut() {
+            hold.liveness.record_received(last_packet_at);
         }
         }
     }

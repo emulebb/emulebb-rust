@@ -179,7 +179,7 @@ macro_rules! handle_connection_test {
             $kad_firewall:expr,
             $secure_ident:expr,
             $transfer_runtime:expr,
-            $hello_identity:expr $(,)?
+            $hello_identity:expr $(, $buddy_registry:expr)? $(,)?
         ) => {
         super::handle_connection(
             super::Ed2kSessionSource::Inbound($stream),
@@ -192,12 +192,14 @@ macro_rules! handle_connection_test {
                 transfer_runtime: $transfer_runtime,
                 hello_identity: $hello_identity,
                 reachability: &crate::reachability::ReachabilityRuntimeAuthority::new().reader(),
-                buddy_registry: &crate::buddy_socket::BuddySocketRegistry::new(),
+                buddy_registry: handle_connection_test!(@registry $($buddy_registry)?),
                 port_test_registry: &crate::PortTestRegistry::new(),
                 callback_sessions: callback_session_handle_for_test(),
             },
         )
     };
+    (@registry $registry:expr) => { $registry };
+    (@registry) => { &crate::buddy_socket::BuddySocketRegistry::new() };
 }
 
 fn callback_session_handle_for_test() -> Ed2kCallbackSessionHandle {

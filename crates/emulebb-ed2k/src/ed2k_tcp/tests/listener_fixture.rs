@@ -75,6 +75,7 @@ pub(super) struct ListenerTestRuntime {
     hello_identity: Ed2kHelloIdentity,
     pub(super) peer_addr: SocketAddr,
     pub(super) transfer_runtime: Arc<Ed2kTransferRuntime>,
+    pub(super) buddy_registry: crate::buddy_socket::BuddySocketRegistry,
 }
 
 impl ListenerTestRuntime {
@@ -110,6 +111,7 @@ impl ListenerTestRuntime {
             hello_identity,
             peer_addr,
             transfer_runtime,
+            buddy_registry: crate::buddy_socket::BuddySocketRegistry::new(),
         }
     }
 
@@ -242,6 +244,7 @@ impl ListenerTestRuntime {
         let kad_firewall = Arc::clone(&self.kad_firewall);
         let secure_ident = Arc::clone(&self.secure_ident);
         let hello_identity = self.hello_identity;
+        let buddy_registry = self.buddy_registry.clone();
 
         tokio::spawn(async move {
             let mut sessions = Vec::with_capacity(connection_count);
@@ -252,6 +255,7 @@ impl ListenerTestRuntime {
                 let server_state = Arc::clone(&server_state);
                 let kad_firewall = Arc::clone(&kad_firewall);
                 let secure_ident = Arc::clone(&secure_ident);
+                let buddy_registry = buddy_registry.clone();
                 sessions.push(tokio::spawn(async move {
                     handle_connection_test!(
                         stream,
@@ -262,6 +266,7 @@ impl ListenerTestRuntime {
                         &secure_ident,
                         &transfer_runtime,
                         hello_identity,
+                        &buddy_registry,
                     )
                     .await
                 }));

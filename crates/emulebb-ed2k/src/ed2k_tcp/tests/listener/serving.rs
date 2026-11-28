@@ -4,6 +4,80 @@ use crate::ed2k_transfer::Ed2kTransferState;
 const LARGE_BROWSE_FILES: usize = 100_000;
 const BROWSE_FIXTURE_FILE_SIZE: u64 = 32;
 
+#[tokio::test]
+async fn held_inbound_buddy_expires_unless_received_activity_is_valid() {
+    use crate::buddy_socket::ExpectedInboundBuddy;
+
+    let mut runtime = ListenerTestRuntime::new(
+        "held-inbound-buddy",
+        listener_hello_identity(),
+        [0x3c; 16],
+        0x1122_3344,
+    )
+    .await;
+    let peer = peer_hello_identity();
+    let ip = test_bind_ip();
+    runtime
+        .buddy_registry
+        .set_expected_inbound(ExpectedInboundBuddy {
+            ip,
+            user_hash: peer.user_hash,
+            buddy_id: NodeId::from_bytes([0x25; 16]),
+        });
+    let task = runtime.spawn_listener_connections(2);
+    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer).await;
+    assert!(runtime.buddy_registry.has_inbound());
+
+    // Disable automatic clock advances while the real socket is pending.
+    let (clock_guard, clock_release) = std::sync::mpsc::channel::<()>();
+    let clock_task = tokio::task::spawn_blocking(move || clock_release.recv());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(20 * 60)).await;
+    stream
+        .write_all(&encode_packet(OP_EMULEPROT, OP_BUDDYPONG, &[]))
+        .await
+        .unwrap();
+    stream
+        .write_all(&encode_packet(OP_EMULEPROT, OP_EMULEINFO, &[0]))
+        .await
+        .unwrap();
+    read_until_opcode(&mut stream, OP_EMULEPROT, OP_EMULEINFOANSWER).await;
+    tokio::time::advance(Duration::from_secs(20 * 60)).await;
+    assert!(runtime.buddy_registry.has_inbound());
+
+    // The invalid INFO still gets the legacy reply, which also proves both
+    // earlier invalid frames were consumed before the next clock advance.
+    stream
+        .write_all(&encode_packet(OP_EMULEPROT, OP_BUDDYPONG, &[1]))
+        .await
+        .unwrap();
+    stream
+        .write_all(&encode_packet(OP_EMULEPROT, 0xFD, &[]))
+        .await
+        .unwrap();
+    stream
+        .write_all(&encode_packet(OP_EMULEPROT, OP_EMULEINFO, &[0]))
+        .await
+        .unwrap();
+    read_until_opcode(&mut stream, OP_EMULEPROT, OP_EMULEINFOANSWER).await;
+    tokio::time::advance(Duration::from_secs(5 * 60 + 1)).await;
+    tokio::time::resume();
+    drop(clock_guard);
+    let _ = clock_task.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut Vec::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!runtime.buddy_registry.has_inbound());
+
+    let mut successor = connect_peer_and_exchange_hello(runtime.peer_addr, peer).await;
+    assert!(runtime.buddy_registry.has_inbound());
+    successor.shutdown().await.unwrap();
+    successor.read_to_end(&mut Vec::new()).await.unwrap();
+    task.await.unwrap();
+    assert!(!runtime.buddy_registry.has_inbound());
+}
+
 async fn large_browse_publisher(root: &std::path::Path) -> Arc<Ed2kTransferRuntime> {
     use emulebb_metadata::{MetadataSharedDirectoryRoot, MetadataStore, NativePath};
     use rusqlite::params;
