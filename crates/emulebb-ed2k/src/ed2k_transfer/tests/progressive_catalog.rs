@@ -195,23 +195,25 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
     let policy_metadata = runtime.metadata.clone();
     let eligibility = runtime.share_eligibility.clone();
     let checkpoints = std::sync::atomic::AtomicUsize::new(0);
+    let rebuilt = runtime
+        .rebuild_complete_shared_catalog(move || {
+            // The first two checkpoints precede the attempt and its
+            // first page. The third runs after that page was verified
+            // and before the catalog can be published.
+            if checkpoints.fetch_add(1, Ordering::AcqRel) == 2 {
+                let _stripe = eligibility.begin_mutation(&[disabled.0]).unwrap();
+                policy_metadata
+                    .set_library_sharing_enabled(&disabled_hash, false)
+                    .unwrap();
+            }
+            true
+        })
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        runtime
-            .refresh_complete_shared_catalog_while(move || {
-                // The first two checkpoints precede the attempt and its
-                // first page. The third runs after that page was verified
-                // and before the catalog can be published.
-                if checkpoints.fetch_add(1, Ordering::AcqRel) == 2 {
-                    let _stripe = eligibility.begin_mutation(&[disabled.0]).unwrap();
-                    policy_metadata
-                        .set_library_sharing_enabled(&disabled_hash, false)
-                        .unwrap();
-                }
-                true
-            })
-            .await
-            .unwrap(),
-        Some(1)
+        (rebuilt.count, rebuilt.full_passes, rebuilt.repaired_hashes),
+        (1, 1, 1)
     );
     let catalog = catalog.read().await;
     assert_eq!(

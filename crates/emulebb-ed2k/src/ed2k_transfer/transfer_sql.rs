@@ -406,7 +406,7 @@ pub(super) fn completed_catalog_page_from_metadata_store(
     let mut session_verify = Duration::ZERO;
     let mut stale_copy_fallbacks = 0;
     let mut entries = Vec::with_capacity(candidate_count);
-    for mut entry in candidates {
+    for entry in candidates {
         let Some(candidate) = sources.remove(&entry.file_hash) else {
             continue;
         };
@@ -436,18 +436,11 @@ pub(super) fn completed_catalog_page_from_metadata_store(
             continue;
         };
         let verify_started = Instant::now();
-        let admitted = metadata
-            .mark_session_verified_local_path(&source.metadata_path, &source.fingerprint)?;
+        let entry = admit_catalog_source(metadata, entry, source)?;
         session_verify += verify_started.elapsed();
-        if !admitted {
-            continue;
+        if let Some(entry) = entry {
+            entries.push(entry);
         }
-        if let Some(name) =
-            emulebb_metadata::NativePath::from(source.path.as_path()).display_file_name()
-        {
-            entry.display_name = name;
-        }
-        entries.push(entry);
     }
     Ok(CompletedCatalogPage {
         entries,
@@ -459,6 +452,58 @@ pub(super) fn completed_catalog_page_from_metadata_store(
         native_verify,
         session_verify,
     })
+}
+
+fn admit_catalog_source(
+    metadata: &MetadataStore,
+    mut entry: Ed2kSharedEntry,
+    source: super::duplicate::PresentSharedSource,
+) -> Result<Option<Ed2kSharedEntry>> {
+    if !metadata.mark_session_verified_local_path(&source.metadata_path, &source.fingerprint)? {
+        return Ok(None);
+    }
+    if let Some(name) =
+        emulebb_metadata::NativePath::from(source.path.as_path()).display_file_name()
+    {
+        entry.display_name = name;
+    }
+    Ok(Some(entry))
+}
+
+pub(super) enum CatalogHashProjection {
+    Entry(Option<Box<Ed2kSharedEntry>>),
+    NeedsFullRebuild,
+}
+
+/// Recheck a changed hash for a private rebuild. The caller still needs to
+/// publish against the root epoch and stripe generations observed before this read.
+pub(super) fn reproject_catalog_hash(
+    metadata: &MetadataStore,
+    hash: emulebb_kad_proto::Ed2kHash,
+) -> Result<CatalogHashProjection> {
+    let text = hash.to_string();
+    if metadata.library_sharing_enabled(&text)? == Some(true) {
+        if let Some(entry) = metadata.active_local_catalog_entry(&text)?
+            && let Some(source) = super::duplicate::first_present_source(
+                metadata.current_shared_files_by_hash(&text)?,
+            )
+            && let Some(entry) =
+                admit_catalog_source(metadata, shared_entry_from_catalog_entry(entry)?, source)?
+        {
+            return Ok(CatalogHashProjection::Entry(Some(Box::new(entry))));
+        }
+        if metadata.download_payload_candidate(&text)?.is_some() {
+            // WHY: the retained payload worker owns filesystem probe
+            // capacity and shutdown accounting.
+            return Ok(CatalogHashProjection::NeedsFullRebuild);
+        }
+    }
+    Ok(CatalogHashProjection::Entry(
+        metadata
+            .partial_share_for_category_reconciliation(&text)?
+            .map(Ed2kSharedEntry::from_partial_share)
+            .map(Box::new),
+    ))
 }
 
 pub(super) fn shared_entry_from_catalog_entry(

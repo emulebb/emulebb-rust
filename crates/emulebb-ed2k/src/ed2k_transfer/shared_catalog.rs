@@ -3,6 +3,7 @@
 use std::{
     str::FromStr,
     sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
 };
 
 use crate::PopularHash;
@@ -10,7 +11,20 @@ use emulebb_kad_proto::Ed2kHash;
 
 use super::{
     Ed2kMediaMetadata, Ed2kResumeManifest, Ed2kSharedCatalog, Ed2kSharedEntry, Ed2kTransferRuntime,
+    catalog::CatalogRebuildChanges, transfer_sql::CatalogHashProjection,
 };
+
+pub(super) struct CatalogRebuild {
+    pub(super) count: usize,
+    pub(super) full_passes: usize,
+    pub(super) repaired_hashes: usize,
+}
+
+enum CatalogRepair {
+    Cancelled,
+    NeedsFullRebuild,
+    Ready(super::IndexedSharedCatalog),
+}
 
 /// Marks a root transaction in progress until its durable/cache publication ends.
 pub struct CategoryRootMutation {
@@ -276,19 +290,32 @@ impl Ed2kTransferRuntime {
         &self,
         keep_running: impl Fn() -> bool + Send + Sync + 'static,
     ) -> anyhow::Result<Option<usize>> {
+        Ok(self
+            .rebuild_complete_shared_catalog(keep_running)
+            .await?
+            .map(|result| result.count))
+    }
+
+    pub(super) async fn rebuild_complete_shared_catalog(
+        &self,
+        keep_running: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> anyhow::Result<Option<CatalogRebuild>> {
         let keep_running = Arc::new(keep_running);
-        let started = std::time::Instant::now();
+        let started = Instant::now();
+        let mut full_passes = 0;
         let mut root_retries = 0;
         let mut stripe_retries = 0;
-        loop {
+        let mut repaired_hashes = 0;
+        'rebuild: loop {
             if !keep_running() {
                 return Ok(None);
             }
             let root_epoch = self.stable_category_root_epoch().await;
-            let Some(stripes) = self.share_eligibility.full_rebuild_snapshot()? else {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let Some(mut stripes) = self.share_eligibility.full_rebuild_snapshot()? else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             };
+            full_passes += 1;
             let metadata = self.metadata.clone();
             let worker_running = Arc::clone(&keep_running);
             let rebuilt = tokio::task::spawn_blocking(move || {
@@ -353,36 +380,100 @@ impl Ed2kTransferRuntime {
                 after_job = Some(cursor);
                 tokio::task::yield_now().await;
             }
-            let count = rebuilt.completed_verified_len();
-            let mut catalog = self.shared_catalog.write().await;
-            if !keep_running() {
-                return Ok(None);
-            }
-            if self.category_root_epoch.load(Ordering::Acquire) != root_epoch {
-                drop(catalog);
-                root_retries += 1;
-                continue;
-            }
-            if !self
-                .share_eligibility
-                .publish_full_rebuild(&stripes, &mut catalog, &mut rebuilt)
-            {
+            let mut repairs_remaining = 2;
+            let count = loop {
+                let count = rebuilt.completed_verified_len();
+                let mut catalog = self.shared_catalog.write().await;
+                if !keep_running() {
+                    return Ok(None);
+                }
+                if self.category_root_epoch.load(Ordering::Acquire) != root_epoch {
+                    root_retries += 1;
+                    continue 'rebuild;
+                }
+                if self
+                    .share_eligibility
+                    .publish_full_rebuild(&stripes, &mut catalog, &mut rebuilt)
+                {
+                    self.category_root_dirty.store(false, Ordering::Release);
+                    break count;
+                }
                 drop(catalog);
                 stripe_retries += 1;
-                continue;
-            }
-            self.category_root_dirty.store(false, Ordering::Release);
-            drop(catalog);
+                if repairs_remaining == 0 {
+                    continue 'rebuild;
+                }
+                // An in-flight mutation can finish with exact evidence. Keep
+                // the private catalog briefly while it releases its stripe.
+                let repair_deadline = Instant::now() + Duration::from_millis(500);
+                let hashes = loop {
+                    if !keep_running() {
+                        return Ok(None);
+                    }
+                    if self.category_root_epoch.load(Ordering::Acquire) != root_epoch {
+                        root_retries += 1;
+                        continue 'rebuild;
+                    }
+                    match self.share_eligibility.full_rebuild_changes(&stripes)? {
+                        CatalogRebuildChanges::Known { snapshot, hashes } => {
+                            stripes = snapshot;
+                            break hashes;
+                        }
+                        CatalogRebuildChanges::Busy if Instant::now() < repair_deadline => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        CatalogRebuildChanges::Busy | CatalogRebuildChanges::Unknown => {
+                            continue 'rebuild;
+                        }
+                    }
+                };
+                repairs_remaining -= 1;
+                let changed_count = hashes.len();
+                let metadata = self.metadata.clone();
+                let worker_running = Arc::clone(&keep_running);
+                let repaired = tokio::task::spawn_blocking(move || {
+                    for hash in hashes {
+                        if !worker_running() {
+                            return Ok(CatalogRepair::Cancelled);
+                        }
+                        match super::transfer_sql::reproject_catalog_hash(&metadata, hash)? {
+                            CatalogHashProjection::Entry(entry) => {
+                                rebuilt.upsert_verified(hash, entry.map(|entry| *entry));
+                            }
+                            CatalogHashProjection::NeedsFullRebuild => {
+                                return Ok(CatalogRepair::NeedsFullRebuild);
+                            }
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(CatalogRepair::Ready(rebuilt))
+                })
+                .await??;
+                match repaired {
+                    CatalogRepair::Cancelled => return Ok(None),
+                    CatalogRepair::NeedsFullRebuild => continue 'rebuild,
+                    CatalogRepair::Ready(repaired) => {
+                        repaired_hashes += changed_count;
+                        rebuilt = repaired;
+                    }
+                }
+            };
             self.note_shared_catalog_entries_changed();
             self.notify_shared_publish_demand_changed();
+            let result = CatalogRebuild {
+                count,
+                full_passes,
+                repaired_hashes,
+            };
             tracing::info!(
-                completed_entries = count,
+                completed_entries = result.count,
+                full_passes = result.full_passes,
                 root_retries,
                 stripe_retries,
+                repaired_hashes = result.repaired_hashes,
                 elapsed_ms = started.elapsed().as_millis(),
                 "published rebuilt share catalog"
             );
-            return Ok(Some(count));
+            return Ok(Some(result));
         }
     }
 
