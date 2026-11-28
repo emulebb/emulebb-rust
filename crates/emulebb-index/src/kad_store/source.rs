@@ -156,9 +156,8 @@ fn source_udp_port_tag_value(tag: &Tag) -> Option<u16> {
         TagValue::U8(value) => u64::from(value),
         _ => return None,
     };
-    // Stock takes the low 16 bits for indexing while retaining the original tag.
-    let port = (value & u64::from(u16::MAX)) as u16;
-    (port != 0).then_some(port)
+    // Do not turn an out-of-range advertised value into a different endpoint.
+    u16::try_from(value).ok().filter(|port| *port != 0)
 }
 
 pub(super) fn source_entry_id(publisher_id: NodeId) -> Ed2kHash {
