@@ -17,7 +17,7 @@ async fn followup_scan_requests_preserve_active_pass_progress() {
     })
     .await
     .unwrap();
-    for phase in ["scanning", "planning", "hashing"] {
+    for phase in ["scanning", "planning", "hashing", "rebuilding"] {
         record_reload_progress(&core, |progress| {
             progress.phase = phase.into();
             progress.scanned_count = 123;
