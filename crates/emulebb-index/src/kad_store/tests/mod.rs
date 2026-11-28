@@ -653,6 +653,80 @@ fn keyword_aich_publisher_and_result_bounds_are_deterministic() {
 }
 
 #[test]
+fn keyword_filename_votes_lead_matching_and_survive_sqlite_restore() {
+    let target = NodeId::from_bytes([1; 16]);
+    let hash = Ed2kHash::from_bytes([2; 16]);
+    let first = Ipv4Addr::new(192, 0, 2, 1);
+    let second = Ipv4Addr::new(192, 0, 2, 2);
+    let third = Ipv4Addr::new(192, 0, 2, 3);
+    let sender = NodeId::from_bytes([9; 16]);
+    let mut store = KadLocalStore::new(config());
+    let publish = |store: &mut KadLocalStore, ip, name, size, time| {
+        store.record_keyword_publish_batch(
+            target,
+            &[PublishEntry {
+                hash,
+                tags: vec![Tag::filename(name), Tag::filesize(size)],
+            }],
+            ip,
+            ts(time),
+        );
+    };
+    let request = |payload: Vec<u8>| SearchKeyReq {
+        target,
+        start_position: if payload.is_empty() { 0 } else { 0x8000 },
+        restrictive_payload: payload,
+    };
+    let filenames = |store: &mut KadLocalStore, query: &SearchKeyReq, time| {
+        store
+            .keyword_search_response(sender, query, 10, ts(time))
+            .into_iter()
+            .flat_map(|reply| reply.results)
+            .filter_map(|result| super::stock_first_filename(&result.tags).map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    publish(&mut store, first, "Release.ISO", 123, 1);
+    publish(&mut store, second, "release.iso", 123, 2);
+    publish(&mut store, third, "Alternate.mp3", 123, 4);
+    // An equal hash at another size has its own names and publisher evidence.
+    publish(&mut store, first, "Separate.txt", 456, 5);
+    publish(&mut store, second, "Separate.txt", 456, 5);
+    let by_word = request(restrictive_string_payload("release"));
+    let by_extension = request(restrictive_meta_string_payload("iso", tag_name::FILEFORMAT));
+    let minority = request(restrictive_string_payload("alternate"));
+    assert_eq!(filenames(&mut store, &by_word, 6), ["Release.ISO"]);
+    assert_eq!(filenames(&mut store, &by_extension, 6), ["Release.ISO"]);
+    assert!(filenames(&mut store, &minority, 6).is_empty());
+
+    let database = emulebb_metadata::MetadataStore::in_memory().unwrap();
+    let cache = crate::metadata_from_publish_snapshot(&store.publish_snapshot(ts(6))).unwrap();
+    database.replace_kad_publish_cache(&cache).unwrap();
+    drop(store);
+    let snapshot =
+        crate::publish_snapshot_from_metadata(database.load_kad_publish_cache().unwrap()).unwrap();
+    let mut restored = KadLocalStore::new(config());
+    restored.merge_publish_snapshot(snapshot, ts(7));
+    assert_eq!(filenames(&mut restored, &by_word, 7), ["Release.ISO"]);
+    assert_eq!(filenames(&mut restored, &by_extension, 7), ["Release.ISO"]);
+
+    // One publisher changes its vote. Republish replaces it exactly once.
+    publish(&mut restored, second, "alternate.MP3", 123, 10);
+    publish(&mut restored, second, "alternate.MP3", 123, 11);
+    assert!(filenames(&mut restored, &by_word, 12).is_empty());
+    assert_eq!(filenames(&mut restored, &minority, 12), ["Alternate.mp3"]);
+    publish(&mut restored, third, "Alternate.mp3", 123, 54);
+    let reply = restored
+        .keyword_search_response(sender, &minority, 10, ts(72))
+        .unwrap();
+    let tags = &reply.results[0].tags;
+    assert_eq!(super::stock_first_filename(tags), Some("Alternate.mp3"));
+    assert!(tags.iter().any(|tag| {
+        tag.name == TagName::Short(tag_name::PUBLISHINFO)
+            && matches!(tag.value, TagValue::U32(bits) if bits >> 16 == 0x0101)
+    }));
+}
+
+#[test]
 fn keyword_aich_provenance_is_not_reconstructed_from_snapshot_tags() {
     let mut store = KadLocalStore::new(config());
     let target = NodeId::from_bytes([1; 16]);

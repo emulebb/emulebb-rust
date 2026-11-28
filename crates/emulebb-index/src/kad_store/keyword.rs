@@ -3,12 +3,18 @@
 //! specific to keyword->file publishes. The `KadLocalStore` orchestrator in the
 //! parent owns the entry vector and drives these helpers.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use emulebb_kad_proto::{Ed2kHash, NodeId, Tag, TagName, TagValue, tag_name};
+
+use crate::kad_publish_snapshot::{
+    KadKeywordPublisherName, MAX_KEYWORD_FILENAME_BYTES, MAX_KEYWORD_PUBLISHERS,
+};
 
 use super::entry_store::{DedupEntry, TimedEntry};
 use super::size_tags::{
@@ -19,43 +25,69 @@ use super::size_tags::{
 /// `PUBLISHPOINTSSPERSUBNET`, Entry.cpp `RecalcualteTrustValue`).
 const PUBLISH_POINTS_PER_SUBNET: f32 = 10.0;
 
-/// Stock `CKeyEntry::MergeIPsAndFilenames` keeps at most 100 publishing IPs for
-/// one keyword/file entry.
-const STOCK_MAX_KEYWORD_PUBLISHERS: usize = 100;
-
 /// A Kad BSOB tag carries one byte of length. Stock keeps the AICH result body
 /// below 250 bytes, which permits eleven `<popularity, 20-byte-root>` records:
 /// `1 + 11 * 21 = 232`; twelve would require 253 bytes.
 const STOCK_MAX_AICH_RESULT_HASHES: usize = 11;
 
+pub(super) type KeywordPublishKey = (NodeId, Ed2kHash, u64);
+
+#[derive(Debug, Clone)]
+struct PublisherFilename {
+    name: Arc<str>,
+    folded: String,
+    since: DateTime<Utc>,
+}
+
+impl PublisherFilename {
+    fn new(name: &str, since: DateTime<Utc>) -> Option<Self> {
+        (!name.is_empty() && name.len() <= MAX_KEYWORD_FILENAME_BYTES).then(|| Self {
+            name: Arc::from(name),
+            folded: name.to_lowercase(),
+            since,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct KeywordPublisher {
     last_seen: DateTime<Utc>,
-    file_name: Option<String>,
+    filename: Option<PublisherFilename>,
     aich_root: Option<[u8; 20]>,
 }
 
-/// Per-keyword-entry publish diversity: the distinct publisher IPs and file
-/// names observed for one `(target, file_hash)` entry, mirroring the oracle
-/// `CKeyEntry` `m_pliPublishingIPs` / `m_listFileNames`. Live (not persisted):
-/// rebuilt as republishes arrive.
 #[derive(Debug, Clone, Default)]
 struct KeywordDiversity {
     publishers: HashMap<Ipv4Addr, KeywordPublisher>,
+    leader: Option<Arc<str>>,
+    distinct_names: u32,
 }
 
-/// Tracks publish diversity per keyword entry plus a global per-/24 publish
-/// counter, so the `FT_PUBLISHINFO` search-result tag can report real
-/// name/publisher counts and the oracle anti-spam trust value instead of a
-/// fabricated constant. Mirrors `CKeyEntry` publish tracking +
-/// `s_mapGlobalPublishIPs` (Entry.cpp). In-memory only; a restart resets it and
-/// it rebuilds from the next republish cycle (a restored-but-unrefreshed entry
-/// falls back to the single-publisher floor when it emits its tag).
+impl KeywordDiversity {
+    fn refresh_names(&mut self) {
+        let mut variants = HashMap::new();
+        for (&ip, publisher) in &self.publishers {
+            if let Some(filename) = &publisher.filename {
+                let (votes, first) = variants
+                    .entry(&filename.folded)
+                    .or_insert((0u8, (filename.since, ip, &filename.name)));
+                *votes += 1;
+                *first = (*first).min((filename.since, ip, &filename.name));
+            }
+        }
+        self.distinct_names = u32::try_from(variants.len()).expect("bounded publisher count");
+        self.leader = variants
+            .into_iter()
+            .min_by_key(|(folded, (votes, first))| (Reverse(*votes), first.0, *folded))
+            .map(|(_, (_, (_, _, name)))| Arc::clone(name));
+    }
+}
+
+/// Bounded publisher evidence for each indexed target, hash and size. Filename
+/// votes survive a cache restart. AICH roots still require a live observation.
 #[derive(Debug, Clone, Default)]
 pub(super) struct KeywordPublishTracker {
-    entries: HashMap<(NodeId, Ed2kHash), KeywordDiversity>,
-    /// Global count of (entry, publisher-IP) associations per /24 subnet — the
-    /// divisor in the oracle trust formula (`s_mapGlobalPublishIPs[ip & ~0xFF]`).
+    entries: HashMap<KeywordPublishKey, KeywordDiversity>,
     global_subnet_counts: HashMap<[u8; 3], u32>,
 }
 
@@ -65,88 +97,147 @@ fn subnet24(ip: Ipv4Addr) -> [u8; 3] {
 }
 
 impl KeywordPublishTracker {
-    /// Record one publish of `(target, file_hash)` from `publisher_ip` carrying
-    /// its current filename and optional AICH root. A refresh replaces the
-    /// publisher's old claim, including removing an old root when the new
-    /// publish omits or malforms it.
     pub(super) fn record(
         &mut self,
-        target: NodeId,
-        file_hash: Ed2kHash,
-        publisher_ip: Ipv4Addr,
-        file_name: Option<String>,
+        key: KeywordPublishKey,
+        ip: Ipv4Addr,
+        filename: Option<&str>,
         aich_root: Option<[u8; 20]>,
         observed_at: DateTime<Utc>,
     ) {
-        let diversity = self.entries.entry((target, file_hash)).or_default();
-        if let Some(publisher) = diversity.publishers.get_mut(&publisher_ip) {
-            publisher.last_seen = observed_at;
-            publisher.file_name = file_name.filter(|name| !name.is_empty());
-            publisher.aich_root = aich_root;
-            return;
-        }
+        let observation = KeywordPublisher {
+            last_seen: observed_at,
+            filename: filename.and_then(|filename| PublisherFilename::new(filename, observed_at)),
+            aich_root,
+        };
+        self.update(key, ip, observation, false);
+    }
 
-        if diversity.publishers.len() >= STOCK_MAX_KEYWORD_PUBLISHERS
-            && let Some(evicted_ip) = diversity
-                .publishers
-                .iter()
-                .min_by_key(|(ip, publisher)| (publisher.last_seen, **ip))
-                .map(|(ip, _)| *ip)
-        {
-            diversity.publishers.remove(&evicted_ip);
-            decrement_subnet_count(&mut self.global_subnet_counts, evicted_ip);
-        }
-
-        if diversity
-            .publishers
-            .insert(
-                publisher_ip,
+    pub(super) fn restore(
+        &mut self,
+        key: KeywordPublishKey,
+        votes: Vec<KadKeywordPublisherName>,
+        ttl: Duration,
+        now: DateTime<Utc>,
+    ) {
+        for vote in votes.into_iter().take(MAX_KEYWORD_PUBLISHERS) {
+            if vote.first_seen > vote.last_seen || ttl_expired(vote.last_seen, ttl, now) {
+                continue;
+            }
+            let Some(filename) = PublisherFilename::new(&vote.name, vote.first_seen) else {
+                continue;
+            };
+            self.update(
+                key,
+                vote.publisher,
                 KeywordPublisher {
-                    last_seen: observed_at,
-                    file_name: file_name.filter(|name| !name.is_empty()),
-                    aich_root,
+                    last_seen: vote.last_seen,
+                    filename: Some(filename),
+                    aich_root: None,
                 },
-            )
-            .is_none()
-        {
-            *self
-                .global_subnet_counts
-                .entry(subnet24(publisher_ip))
-                .or_insert(0) += 1;
+                true,
+            );
         }
+        if let Some(diversity) = self.entries.get_mut(&key) {
+            diversity.refresh_names();
+        }
+    }
+
+    fn update(
+        &mut self,
+        key: KeywordPublishKey,
+        ip: Ipv4Addr,
+        mut observation: KeywordPublisher,
+        restoring: bool,
+    ) {
+        let diversity = self.entries.entry(key).or_default();
+        if let Some(previous) = diversity.publishers.get_mut(&ip) {
+            if restoring || previous.last_seen > observation.last_seen {
+                return;
+            }
+            if let (Some(current), Some(old)) = (&mut observation.filename, &previous.filename)
+                && current.folded == old.folded
+            {
+                current.since = old.since;
+            }
+            *previous = observation;
+        } else {
+            if diversity.publishers.len() >= MAX_KEYWORD_PUBLISHERS
+                && let Some(evicted) = diversity
+                    .publishers
+                    .iter()
+                    .min_by_key(|(ip, publisher)| (publisher.last_seen, **ip))
+                    .map(|(&ip, _)| ip)
+            {
+                diversity.publishers.remove(&evicted);
+                decrement_subnet_count(&mut self.global_subnet_counts, evicted);
+            }
+            diversity.publishers.insert(ip, observation);
+            *self.global_subnet_counts.entry(subnet24(ip)).or_insert(0) += 1;
+        }
+        if !restoring {
+            diversity.refresh_names();
+        }
+    }
+
+    pub(super) fn snapshot_names(&self, key: KeywordPublishKey) -> Vec<KadKeywordPublisherName> {
+        let Some(entry) = self.entries.get(&key) else {
+            return Vec::new();
+        };
+        let mut votes = entry
+            .publishers
+            .iter()
+            .filter_map(|(&ip, publisher)| {
+                let filename = publisher.filename.as_ref()?;
+                Some(KadKeywordPublisherName {
+                    publisher: ip,
+                    name: Arc::clone(&filename.name),
+                    first_seen: filename.since,
+                    last_seen: publisher.last_seen,
+                })
+            })
+            .collect::<Vec<_>>();
+        votes.sort_unstable_by_key(|vote| vote.publisher);
+        votes
+    }
+
+    pub(super) fn leading_filename<'a>(
+        &'a self,
+        entry: &'a StoredKeywordPublish,
+    ) -> Option<&'a str> {
+        self.entries
+            .get(&entry.key())
+            .and_then(|diversity| diversity.leader.as_deref())
+            .or_else(|| stock_first_filename(&entry.tags))
     }
 
     /// Expire individual publishers even when another publisher refreshed the
     /// enclosing stored file entry. This prevents stale AICH roots and
     /// `PUBLISHINFO` counts surviving for the full lifetime of a newer publish.
     pub(super) fn prune_expired(&mut self, ttl: Duration, now: DateTime<Utc>) {
-        let keys = self.entries.keys().copied().collect::<Vec<_>>();
-        for key in keys {
-            let expired = self
-                .entries
-                .get(&key)
-                .into_iter()
-                .flat_map(|entry| &entry.publishers)
-                .filter(|(_, publisher)| publisher.last_seen + ttl <= now)
-                .map(|(ip, _)| *ip)
-                .collect::<Vec<_>>();
-            if let Some(entry) = self.entries.get_mut(&key) {
-                for ip in &expired {
-                    entry.publishers.remove(ip);
+        let subnet_counts = &mut self.global_subnet_counts;
+        self.entries.retain(|_, entry| {
+            let before = entry.publishers.len();
+            entry.publishers.retain(|&ip, publisher| {
+                if ttl_expired(publisher.last_seen, ttl, now) {
+                    decrement_subnet_count(subnet_counts, ip);
+                    return false;
                 }
+                true
+            });
+            if entry.publishers.len() != before {
+                entry.refresh_names();
             }
-            for ip in expired {
-                decrement_subnet_count(&mut self.global_subnet_counts, ip);
-            }
-        }
+            !entry.publishers.is_empty()
+        });
     }
 
     /// Drop every tracked entry whose key is not in `live_keys`, releasing its
     /// global /24 bookkeeping (oracle `CleanUpTrackedPublishers` /
     /// `AdjustGlobalPublishTracking(ip, false)` on expiry / eviction). Keeps the
     /// global counter consistent with the surviving entry set.
-    pub(super) fn retain_keys(&mut self, live_keys: &HashSet<(NodeId, Ed2kHash)>) {
-        let dropped: Vec<(NodeId, Ed2kHash)> = self
+    pub(super) fn retain_keys(&mut self, live_keys: &HashSet<KeywordPublishKey>) {
+        let dropped: Vec<KeywordPublishKey> = self
             .entries
             .keys()
             .filter(|key| !live_keys.contains(*key))
@@ -168,21 +259,14 @@ impl KeywordPublishTracker {
     /// entries from busy — spammy — /24s score low). An entry with no live
     /// tracking (e.g. restored from cache, not yet republished) falls back to
     /// the single-trusted-publisher floor `(1, 1, 1000)`.
-    fn publish_info(&self, target: NodeId, file_hash: Ed2kHash) -> (u32, u32, u32) {
-        let Some(diversity) = self.entries.get(&(target, file_hash)) else {
+    fn publish_info(&self, key: KeywordPublishKey) -> (u32, u32, u32) {
+        let Some(diversity) = self.entries.get(&key) else {
             return (1, 1, 1000);
         };
         if diversity.publishers.is_empty() {
             return (1, 1, 1000);
         }
-        let names = (diversity
-            .publishers
-            .values()
-            .filter_map(|publisher| publisher.file_name.as_deref())
-            .collect::<HashSet<_>>()
-            .len()
-            .max(1)
-            % 256) as u32;
+        let names = diversity.distinct_names.max(1);
         let publishers = (diversity.publishers.len() % 256) as u32;
         let trust_times_100 = (self.trust(diversity) * 100.0) as u32;
         (names, publishers, trust_times_100)
@@ -202,12 +286,12 @@ impl KeywordPublishTracker {
 
     fn is_trusted(&self, entry: &StoredKeywordPublish) -> bool {
         self.entries
-            .get(&(entry.target, entry.file_hash))
+            .get(&entry.key())
             .is_none_or(|diversity| diversity.publishers.is_empty() || self.trust(diversity) >= 1.0)
     }
 
-    fn aich_roots(&self, target: NodeId, file_hash: Ed2kHash) -> Vec<([u8; 20], u8)> {
-        let Some(diversity) = self.entries.get(&(target, file_hash)) else {
+    fn aich_roots(&self, key: KeywordPublishKey) -> Vec<([u8; 20], u8)> {
+        let Some(diversity) = self.entries.get(&key) else {
             return Vec::new();
         };
         let mut popularity = HashMap::<[u8; 20], u8>::new();
@@ -228,6 +312,12 @@ impl KeywordPublishTracker {
         roots.truncate(STOCK_MAX_AICH_RESULT_HASHES);
         roots
     }
+}
+
+fn ttl_expired(observed_at: DateTime<Utc>, ttl: Duration, now: DateTime<Utc>) -> bool {
+    now.signed_duration_since(observed_at)
+        .to_std()
+        .is_ok_and(|age| age >= ttl)
 }
 
 fn decrement_subnet_count(counts: &mut HashMap<[u8; 3], u32>, ip: Ipv4Addr) {
@@ -257,8 +347,15 @@ pub(super) struct StoredKeywordPublish {
     pub(super) observed_at: DateTime<Utc>,
     pub(super) target: NodeId,
     pub(super) file_hash: Ed2kHash,
+    pub(super) size: u64,
     pub(super) tags: Vec<Tag>,
     pub(super) dedup_key: String,
+}
+
+impl StoredKeywordPublish {
+    pub(super) fn key(&self) -> KeywordPublishKey {
+        (self.target, self.file_hash, self.size)
+    }
 }
 
 impl TimedEntry for StoredKeywordPublish {
@@ -324,7 +421,7 @@ pub(super) fn keyword_result_tags(
     tracker: &KeywordPublishTracker,
 ) -> Vec<Tag> {
     let mut tags = Vec::new();
-    if let Some(name) = stock_first_filename(&entry.tags) {
+    if let Some(name) = tracker.leading_filename(entry) {
         tags.push(Tag::filename(name));
     }
     if let Some(size) = stock_first_keyword_source_file_size(&entry.tags).filter(|size| *size > 0) {
@@ -342,7 +439,7 @@ pub(super) fn keyword_result_tags(
     }
 
     tags.push(keyword_publish_info_tag(entry, tracker));
-    let roots = tracker.aich_roots(entry.target, entry.file_hash);
+    let roots = tracker.aich_roots(entry.key());
     if !roots.is_empty() {
         tags.push(keyword_aich_result_tag(&roots));
     }
@@ -353,7 +450,7 @@ fn keyword_publish_info_tag(entry: &StoredKeywordPublish, tracker: &KeywordPubli
     // 32-bit tag: <namecount u8><publishers u8><trust*100 u16> (oracle
     // CKeyEntry::WriteTagList). Computed from tracked publish diversity, not a
     // fabricated constant.
-    let (names, publishers, trust_times_100) = tracker.publish_info(entry.target, entry.file_hash);
+    let (names, publishers, trust_times_100) = tracker.publish_info(entry.key());
     let value = ((names & 0xFF) << 24)
         | ((publishers & 0xFF) << 16)
         | (trust_times_100.min(0xFFFF) & 0xFFFF);
@@ -391,12 +488,6 @@ fn keyword_aich_result_tag(roots: &[([u8; 20], u8)]) -> Tag {
 
 pub(super) fn stock_keyword_file_size(tags: &[Tag]) -> Option<u64> {
     stock_first_keyword_source_file_size(tags).filter(|size| *size > 0)
-}
-
-/// The first stock filename in a publish tag set, for publisher-diversity
-/// name tracking (`m_listFileNames`).
-pub(super) fn stock_keyword_first_filename(tags: &[Tag]) -> Option<String> {
-    stock_first_filename(tags)
 }
 
 pub(super) fn has_stock_keyword_filename(tags: &[Tag]) -> bool {

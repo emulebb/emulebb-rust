@@ -28,8 +28,7 @@ use entry_store::{purge_expired, upsert_entry};
 use keyword::{
     KeywordPublishTracker, KeywordResultPage, STOCK_MAX_KEYWORD_ENTRIES, StoredKeywordPublish,
     has_stock_keyword_filename, keyword_dedup_key, keyword_result_tags, stock_aich_publish_hash,
-    stock_keyword_file_size, stock_keyword_first_filename, stock_keyword_publish_decision,
-    stock_stored_keyword_publish_tags,
+    stock_keyword_file_size, stock_keyword_publish_decision, stock_stored_keyword_publish_tags,
 };
 use notes::{
     StoredNotesPublish, has_stock_note_tags, notes_dedup_key, notes_result_tags,
@@ -179,6 +178,7 @@ impl KadLocalStore {
                     observed_at,
                     target,
                     file_hash: entry.hash,
+                    size,
                     tags: stock_stored_keyword_publish_tags(&entry.tags),
                     dedup_key,
                 },
@@ -186,10 +186,9 @@ impl KadLocalStore {
             // Track this publisher IP + filename for the FT_PUBLISHINFO tag
             // (oracle CKeyEntry publish tracking).
             self.keyword_tracker.record(
-                target,
-                entry.hash,
+                (target, entry.hash, size),
                 publisher_ip,
-                stock_keyword_first_filename(&entry.tags),
+                stock_first_filename(&entry.tags),
                 stock_aich_publish_hash(&entry.tags),
                 observed_at,
             );
@@ -201,10 +200,10 @@ impl KadLocalStore {
     /// Prune the keyword publish tracker to the surviving entry set (after any
     /// purge / capacity eviction), keeping its global /24 counter consistent.
     fn reconcile_keyword_tracker(&mut self) {
-        let live_keys: std::collections::HashSet<(NodeId, Ed2kHash)> = self
+        let live_keys = self
             .keyword_entries
             .iter()
-            .map(|entry| (entry.target, entry.file_hash))
+            .map(StoredKeywordPublish::key)
             .collect();
         self.keyword_tracker.retain_keys(&live_keys);
     }
@@ -389,10 +388,10 @@ impl KadLocalStore {
             if entry.target != request.target {
                 continue;
             }
-            let Some(filename) = stock_first_filename(&entry.tags) else {
+            let Some(filename) = tracker.leading_filename(entry) else {
                 continue;
             };
-            match restrictive_search.matches(&filename, &entry.tags, &mut budget) {
+            match restrictive_search.matches(filename, &entry.tags, &mut budget) {
                 Ok(false) => continue,
                 Ok(true) => {}
                 Err(reason) => {
@@ -509,6 +508,7 @@ impl KadLocalStore {
                     file_hash: entry.file_hash,
                     tags: entry.tags.clone(),
                     load: None,
+                    publisher_names: self.keyword_tracker.snapshot_names(entry.key()),
                 })
                 .collect(),
             source_publishes: self
@@ -564,11 +564,19 @@ impl KadLocalStore {
                     observed_at: entry.observed_at,
                     target: entry.target,
                     file_hash: entry.file_hash,
+                    size,
                     tags: stock_stored_keyword_publish_tags(&entry.tags),
                     dedup_key,
                 },
             );
+            self.keyword_tracker.restore(
+                (entry.target, entry.file_hash, size),
+                entry.publisher_names,
+                self.config.keyword_ttl,
+                now,
+            );
         }
+        self.reconcile_keyword_tracker();
         for entry in snapshot.source_publishes {
             let source_udp_port = stock_source_udp_port(&entry.tags, entry.source_udp_port);
             if entry.observed_at + self.config.source_ttl <= now

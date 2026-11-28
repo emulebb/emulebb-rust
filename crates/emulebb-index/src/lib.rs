@@ -13,8 +13,9 @@ mod snoop_queue;
 
 pub use emulebb_metadata::MetadataIndexedFileOrigin as IndexedFileOrigin;
 pub use kad_publish_snapshot::{
-    KadKeywordPublishSnapshot, KadNotePublishSnapshot, KadPublishCacheSnapshot,
-    KadSourcePublishSnapshot, metadata_from_publish_snapshot, publish_snapshot_from_metadata,
+    KadKeywordPublishSnapshot, KadKeywordPublisherName, KadNotePublishSnapshot,
+    KadPublishCacheSnapshot, KadSourcePublishSnapshot, metadata_from_publish_snapshot,
+    publish_snapshot_from_metadata,
 };
 pub use kad_store::{KadLocalStore, KadLocalStoreConfig};
 pub use snoop_model::{SnoopEntry, SnoopQueueConfig};
