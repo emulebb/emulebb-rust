@@ -8,16 +8,10 @@ use emulebb_metadata::{
     MetadataAichRecoverySet, MetadataContentConflict, MetadataFileImportRecord,
     MetadataSharedDirectoryRoot, MetadataStore, NativePath,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::DaemonProfile;
 
-#[derive(Debug)]
-struct ValidatedImport {
-    known_files: Vec<MetadataFileImportRecord>,
-    shared_roots: Vec<MetadataSharedDirectoryRoot>,
-}
 struct ImportCounts {
     imported_known_files: usize,
     skipped_native_known_files: usize,
@@ -33,23 +27,34 @@ struct ExchangeMerge<'a> {
 
 const MANIFEST_SCHEMA: &str = "emulebb.profile-exchange.v2";
 const ED2K_PART_SIZE: u64 = 9_728_000;
+const MAX_FILE_SIZE: u64 = 0x40_0000_0000;
+const MAX_MD4_BYTES: usize = (MAX_FILE_SIZE / ED2K_PART_SIZE + 1) as usize * 16;
+const MAX_AICH_BYTES: usize = MAX_FILE_SIZE.div_ceil(ED2K_PART_SIZE) as usize * 20;
+const MAX_RECOVERY_PART_BYTES: usize = 53 * 20;
+const MAX_ARCHIVE_SQLITE_ROW_BYTES: i32 = 8 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RECORD_BYTES: usize = 64 * 1024;
+const MAX_SHARED_ROOTS: usize = 1_024;
+// Preserve Windows extended paths, including three-byte UTF-8 BMP characters.
+const MAX_PATH_BYTES: usize = 32_767 * 3;
+const KNOWN_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const UPLOAD_PRIORITIES: &[&str] = &["auto", "verylow", "low", "normal", "high", "release"];
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProfileImportManifest {
+#[serde(rename_all = "camelCase")]
+struct ArchiveHeader {
     schema: String,
-    generated_at_utc: String,
     target_platform: String,
-    source: Value,
+    #[serde(rename = "source", deserialize_with = "deserialize_source_object")]
+    _source: (),
+    #[serde(deserialize_with = "deserialize_shared_roots")]
     shared_roots: Vec<ProfileImportRoot>,
-    known_files: Vec<ProfileImportKnownFile>,
-    summary: Value,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProfileImportRoot {
+    #[serde(deserialize_with = "deserialize_archive_path")]
     path: String,
     origin: String,
 }
@@ -61,8 +66,10 @@ struct ProfileImportKnownFile {
     display_name: String,
     file_size: u64,
     modified_s: i64,
+    #[serde(default)]
     md4_hashset: Vec<String>,
     aich_root: Option<String>,
+    #[serde(default)]
     aich_hashset: Vec<String>,
     upload_priority: String,
     auto_upload_priority: bool,
@@ -70,6 +77,96 @@ struct ProfileImportKnownFile {
     all_time_upload_requests: u64,
     all_time_upload_accepts: u64,
     last_upload_requested_at_seconds: Option<i64>,
+}
+
+fn deserialize_shared_roots<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ProfileImportRoot>, D::Error> {
+    struct Roots;
+    impl<'de> de::Visitor<'de> for Roots {
+        type Value = Vec<ProfileImportRoot>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MAX_SHARED_ROOTS} shared roots")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut roots = Vec::new();
+            for _ in 0..MAX_SHARED_ROOTS {
+                let Some(root) = seq.next_element()? else {
+                    return Ok(roots);
+                };
+                roots.push(root);
+            }
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("too many shared roots"));
+            }
+            Ok(roots)
+        }
+    }
+    deserializer.deserialize_seq(Roots)
+}
+
+fn deserialize_source_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    struct SourceObject;
+    impl<'de> de::Visitor<'de> for SourceObject {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an archive source object")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while map
+                .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(())
+        }
+    }
+    deserializer.deserialize_map(SourceObject)
+}
+
+fn archive_path_fits(path: &str) -> bool {
+    path.len() <= MAX_PATH_BYTES && (!cfg!(windows) || path.encode_utf16().count() <= 32_767)
+}
+
+fn deserialize_archive_path<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    struct NativePathText;
+    impl de::Visitor<'_> for NativePathText {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "a native path of at most {MAX_PATH_BYTES} UTF-8 bytes")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<String, E> {
+            if !archive_path_fits(value) {
+                return Err(E::custom("oversized shared-root path"));
+            }
+            Ok(value.to_owned())
+        }
+    }
+    deserializer.deserialize_str(NativePathText)
+}
+
+fn archive_hash_blob<'row>(
+    row: &'row rusqlite::Row<'_>,
+    column: usize,
+    width: usize,
+    error: &'static str,
+) -> Result<&'row [u8]> {
+    let bytes = row.get_ref(column)?.as_blob().context(error)?;
+    ensure!(bytes.len().is_multiple_of(width), "{error}");
+    Ok(bytes)
+}
+
+// Each stored hash owns its hex bytes and String slot. The validation scratch
+// for one file adds at most the original packed bytes.
+fn hex_hash_budget(count: usize, width: usize) -> usize {
+    count * (2 * width + std::mem::size_of::<String>())
 }
 
 #[derive(Debug, Serialize)]
@@ -91,19 +188,38 @@ pub fn apply_profile_import(
     manifest_path: &Path,
     hashes_only: bool,
 ) -> Result<ProfileImportApplySummary> {
-    use rusqlite::{Connection, OpenFlags};
+    use rusqlite::{Connection, OpenFlags, limits::Limit};
     let source = Connection::open_with_flags(manifest_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    source.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_ARCHIVE_SQLITE_ROW_BYTES)?;
     source.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-8192; BEGIN")?;
-    let header: String = source.query_row("SELECT value FROM header", [], |row| row.get(0))?;
-    let mut header: Value = serde_json::from_str(&header)?;
+    // WHY: octet_length on a table column can check on-disk size before
+    // fetching the value. SQLite and Rust both see only admitted field bytes.
+    let header: ArchiveHeader = {
+        let text: String = source
+            .query_row(
+                "SELECT CASE WHEN typeof(value) = 'text' AND octet_length(value) <= ?1
+                         THEN value END FROM header",
+                [MAX_HEADER_BYTES as i64],
+                |row| row.get(0),
+            )
+            .context("profile exchange header must be text no larger than 4 MiB")?;
+        serde_json::from_str(&text).map_err(|_| {
+            anyhow::anyhow!("invalid profile exchange header or shared-root limits exceeded")
+        })?
+    };
     ensure!(
-        header["schema"] == "emulebb.profile-exchange.v2",
+        header.schema == MANIFEST_SCHEMA,
         "unsupported profile exchange format"
     );
-    if hashes_only {
-        header["targetPlatform"] = Value::from(NativePath::platform());
-        header["sharedRoots"] = serde_json::json!([]);
-    }
+    ensure!(
+        hashes_only || header.target_platform == NativePath::platform(),
+        "profile import targets a different platform"
+    );
+    let mut shared_roots = if hashes_only {
+        Vec::new()
+    } else {
+        validate_shared_roots(header.shared_roots)?
+    };
     let metadata = profile.open_metadata_store()?;
     let mut total = ImportCounts {
         imported_known_files: 0,
@@ -115,8 +231,17 @@ pub fn apply_profile_import(
         metadata: &metadata,
         hashes_only,
     };
-    let mut query = source.prepare("SELECT record,md4,aich,id FROM known_files ORDER BY id")?;
-    let mut rows = query.query([])?;
+    let mut query = source.prepare(
+        "SELECT CASE WHEN typeof(record) = 'text' AND octet_length(record) <= ?1 THEN record END,
+                CASE WHEN typeof(md4) = 'blob' AND octet_length(md4) <= ?2 THEN md4 END,
+                CASE WHEN typeof(aich) = 'blob' AND octet_length(aich) <= ?3 THEN aich END,
+                id FROM known_files ORDER BY id",
+    )?;
+    let mut rows = query.query(rusqlite::params![
+        MAX_RECORD_BYTES as i64,
+        MAX_MD4_BYTES as i64,
+        MAX_AICH_BYTES as i64
+    ])?;
     let mut batch = Vec::new();
     let mut batch_bytes = 0usize;
     let mut count = 0usize;
@@ -124,27 +249,18 @@ pub fn apply_profile_import(
     let mut unmatched_paths = 0;
     let mut conflicting_paths = 0;
     while let Some(row) = rows.next()? {
-        let record: String = row.get(0)?;
-        let mut record_bytes = record.len();
-        ensure!(record.len() <= 65536, "oversized known-file record");
-        let mut record: Value = serde_json::from_str(&record)?;
-        for (column, key, width) in [(1, "md4Hashset", 16), (2, "aichHashset", 20)] {
-            let packed: Vec<u8> = row.get(column)?;
-            record_bytes += packed.len();
-            ensure!(
-                packed.len().is_multiple_of(width) && packed.len() <= 1_000_000,
-                "invalid packed hashset"
-            );
-            record[key] = serde_json::to_value(
-                packed
-                    .chunks_exact(width)
-                    .map(hex::encode)
-                    .collect::<Vec<_>>(),
-            )?;
-        }
-        if batch_bytes + record_bytes > 4 * 1024 * 1024 && !batch.is_empty() {
+        let record = row
+            .get_ref(0)?
+            .as_str()
+            .context("known-file record must be text no larger than 64 KiB")?;
+        let md4 = archive_hash_blob(row, 1, 16, "invalid or oversized packed MD4 hashset")?;
+        let aich = archive_hash_blob(row, 2, 20, "invalid or oversized packed AICH hashset")?;
+        let record_bytes = record.len()
+            + hex_hash_budget(md4.len() / 16, 16)
+            + hex_hash_budget(aich.len() / 20, 20);
+        if batch_bytes + record_bytes > KNOWN_BATCH_BYTES && !batch.is_empty() {
             merger.merge_batch(
-                &mut header,
+                &mut shared_roots,
                 &mut batch,
                 &mut total,
                 &mut paths_batch,
@@ -153,6 +269,10 @@ pub fn apply_profile_import(
             )?;
             batch_bytes = 0;
         }
+        let mut record: ProfileImportKnownFile = serde_json::from_str(record)
+            .map_err(|_| anyhow::anyhow!("invalid known-file record JSON"))?;
+        record.md4_hashset = md4.chunks_exact(16).map(hex::encode).collect();
+        record.aich_hashset = aich.chunks_exact(20).map(hex::encode).collect();
         let id: i64 = row.get(3)?;
         paths_batch.push(id);
         batch.push(record);
@@ -160,7 +280,7 @@ pub fn apply_profile_import(
         count += 1;
         if batch.len() == 128 {
             merger.merge_batch(
-                &mut header,
+                &mut shared_roots,
                 &mut batch,
                 &mut total,
                 &mut paths_batch,
@@ -172,7 +292,7 @@ pub fn apply_profile_import(
     }
     if !batch.is_empty() {
         merger.merge_batch(
-            &mut header,
+            &mut shared_roots,
             &mut batch,
             &mut total,
             &mut paths_batch,
@@ -184,32 +304,58 @@ pub fn apply_profile_import(
     let mut summary = apply_summary(manifest_path, total);
     summary.unmatched_paths = unmatched_paths;
     summary.conflicting_paths = conflicting_paths;
-    let mut sets =
-        source.prepare("SELECT root,size_bytes FROM recovery_sets ORDER BY root,size_bytes")?;
+    let mut sets = source.prepare(
+        "SELECT CASE WHEN typeof(root) = 'blob' AND octet_length(root) = 20 THEN root END,
+                CASE WHEN typeof(size_bytes) = 'integer' THEN size_bytes END
+         FROM recovery_sets ORDER BY 1, 2",
+    )?;
     let mut sets = sets.query([])?;
-    let mut leaves_query=source.prepare("SELECT part_index,leaves FROM recovery_parts WHERE root=?1 AND size_bytes=?2 ORDER BY part_index")?;
+    let mut leaves_query = source.prepare(
+        "SELECT part_index,
+                CASE WHEN typeof(leaves) = 'blob' AND octet_length(leaves) <= ?3 THEN leaves END
+         FROM recovery_parts WHERE root = ?1 AND size_bytes = ?2 ORDER BY part_index",
+    )?;
     let mut recovery_batch = Vec::new();
     let mut recovery_bytes = 0usize;
     while let Some(row) = sets.next()? {
-        let root: Vec<u8> = row.get(0)?;
-        let size: i64 = row.get(1)?;
-        if !metadata.has_live_aich_content(&root, size)? {
+        let recovery_identity = (|| -> Result<([u8; 20], i64)> {
+            let root = row.get_ref(0)?.as_blob().context("invalid recovery root")?;
+            let size: i64 = row.get(1).context("invalid recovery size")?;
+            ensure!(
+                size > 0 && size as u64 <= MAX_FILE_SIZE,
+                "invalid recovery size"
+            );
+            Ok((root.try_into()?, size))
+        })();
+        let (master, size) = match recovery_identity {
+            Ok(identity) => identity,
+            Err(error) => {
+                reject_recovery(&mut summary, error);
+                continue;
+            }
+        };
+        if !metadata.has_live_aich_content(&master, size)? {
             continue;
         }
         let result = (|| -> Result<MetadataAichRecoverySet> {
-            ensure!(size > 0 && size <= 0x4000000000, "invalid recovery size");
-            let master: [u8; 20] = root.as_slice().try_into()?;
-            let mut leaves = leaves_query.query(rusqlite::params![root, size])?;
+            let mut leaves = leaves_query.query(rusqlite::params![
+                master.as_slice(),
+                size,
+                MAX_RECOVERY_PART_BYTES as i64,
+            ])?;
             let mut parts = Vec::new();
             while let Some(row) = leaves.next()? {
                 let index: i64 = row.get(0)?;
                 ensure!(
-                    index == parts.len() as i64 && index < (size + 9_727_999) / 9_728_000,
+                    index == parts.len() as i64
+                        && (index as u64) < (size as u64).div_ceil(ED2K_PART_SIZE),
                     "invalid recovery part index"
                 );
-                let packed: Vec<u8> = row.get(1)?;
-                ensure!(packed.len() <= 1060, "oversized recovery part");
-                parts.push(packed);
+                let packed = row
+                    .get_ref(1)?
+                    .as_blob()
+                    .context("invalid or oversized recovery part")?;
+                parts.push(packed.to_vec());
             }
             let roots = emulebb_ed2k::ed2k_transfer::validate_aich_recovery_set(
                 size as u64,
@@ -225,8 +371,11 @@ pub fn apply_profile_import(
         })();
         match result {
             Ok(entry) => {
-                let bytes =
-                    entry.parts.iter().map(Vec::len).sum::<usize>() + entry.part_roots.len() * 20;
+                // A valid single set may exceed the normal batch budget.
+                // Part geometry bounds it independently (one file <= 256 GiB).
+                let bytes = entry.parts.iter().map(Vec::len).sum::<usize>()
+                    + entry.parts.len() * std::mem::size_of::<Vec<u8>>()
+                    + entry.part_roots.len() * 20;
                 if !recovery_batch.is_empty() && recovery_bytes + bytes > 8 * 1024 * 1024 {
                     flush_recovery_batch(&metadata, &mut recovery_batch, &mut summary)?;
                     recovery_bytes = 0;
@@ -282,8 +431,8 @@ fn flush_recovery_batch(
 impl ExchangeMerge<'_> {
     fn merge_batch(
         &self,
-        header: &mut Value,
-        batch: &mut Vec<Value>,
+        shared_roots: &mut Vec<MetadataSharedDirectoryRoot>,
+        batch: &mut Vec<ProfileImportKnownFile>,
         total: &mut ImportCounts,
         paths: &mut Vec<i64>,
         unmatched: &mut usize,
@@ -292,13 +441,14 @@ impl ExchangeMerge<'_> {
         let source = self.source;
         let metadata = self.metadata;
         let hashes_only = self.hashes_only;
-        let value = serde_json::json!({"schema":MANIFEST_SCHEMA,"generatedAtUtc":"exchange", "targetPlatform":header["targetPlatform"],"source":header["source"],"sharedRoots":header["sharedRoots"],"knownFiles":std::mem::take(batch),"summary":{}});
-        let mut validated = validate_manifest(serde_json::from_value(value)?)?;
+        let known_files = validate_known_files(std::mem::take(batch))?;
         let mut files = Vec::new();
         let mut bytes = 0;
-        let mut query =
-            source.prepare("SELECT path FROM file_paths WHERE known_file_id=?1 ORDER BY path")?;
-        for (entry, id) in validated.known_files.drain(..).zip(paths.drain(..)) {
+        let mut query = source.prepare(
+            "SELECT CASE WHEN typeof(path) = 'text' AND octet_length(path) <= ?2 THEN path END
+             FROM file_paths WHERE known_file_id = ?1 ORDER BY 1",
+        )?;
+        for (entry, id) in known_files.into_iter().zip(paths.drain(..)) {
             if hashes_only {
                 match metadata.enrich_live_import(&entry) {
                     Ok(true) => {
@@ -316,9 +466,18 @@ impl ExchangeMerge<'_> {
                 }
             }
             let mut found = false;
-            for row in query.query_map([id], |r| r.get::<_, String>(0))? {
+            let mut aliases = query.query(rusqlite::params![id, MAX_PATH_BYTES as i64])?;
+            while let Some(row) = aliases.next()? {
                 found = true;
-                let path = emulebb_ed2k::long_path::long_path(&PathBuf::from(row?));
+                let path = row
+                    .get_ref(0)?
+                    .as_str()
+                    .context("profile exchange alias must be a bounded native path")?;
+                ensure!(
+                    archive_path_fits(path),
+                    "profile exchange alias exceeds native path length"
+                );
+                let path = emulebb_ed2k::long_path::long_path(Path::new(path));
                 let identity = std::fs::File::open(&path).ok().and_then(|file| {
                     emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime::opened_source_identity(&file)
                         .ok()
@@ -336,9 +495,20 @@ impl ExchangeMerge<'_> {
                     *unmatched += 1;
                     continue;
                 }
-                bytes += entry.md4_hashset.len() * 16 + entry.aich_hashset.len() * 20;
+                let file_bytes = hex_hash_budget(entry.md4_hashset.len(), 16)
+                    + hex_hash_budget(entry.aich_hashset.len(), 20)
+                    + entry.file_hash.len()
+                    + entry.display_name.len()
+                    + entry.upload_priority.len()
+                    + entry.aich_root.as_ref().map_or(0, String::len)
+                    + path.as_os_str().len();
+                if !files.is_empty() && bytes + file_bytes > KNOWN_BATCH_BYTES {
+                    accept_live_batch(metadata, &mut files, total, conflicts)?;
+                    bytes = 0;
+                }
+                bytes += file_bytes;
                 files.push((entry.clone(), path, fingerprint, evidence));
-                if files.len() >= 128 || bytes >= 4 * 1024 * 1024 {
+                if files.len() >= 128 {
                     accept_live_batch(metadata, &mut files, total, conflicts)?;
                     bytes = 0;
                 }
@@ -348,18 +518,17 @@ impl ExchangeMerge<'_> {
             }
         }
         accept_live_batch(metadata, &mut files, total, conflicts)?;
-        if !validated.shared_roots.is_empty() {
+        if !shared_roots.is_empty() {
             let roots = emulebb_core::consolidate_shared_directory_roots(
                 metadata
                     .shared_directory_roots()?
                     .into_iter()
-                    .chain(validated.shared_roots),
+                    .chain(shared_roots.drain(..)),
             );
             let mut writer = metadata.clone();
             writer.replace_shared_directory_roots(&roots)?;
             total.merged_shared_roots += roots.len();
         }
-        header["sharedRoots"] = serde_json::json!([]);
         Ok(())
     }
 }
@@ -394,38 +563,12 @@ fn accept_live_batch(
     Ok(())
 }
 
-fn validate_manifest(manifest: ProfileImportManifest) -> Result<ValidatedImport> {
-    ensure!(
-        manifest.schema == MANIFEST_SCHEMA,
-        "unsupported profile import schema {:?}",
-        manifest.schema
-    );
-    ensure!(
-        manifest.target_platform == NativePath::platform(),
-        "profile import targets platform {:?}, current platform is {:?}",
-        manifest.target_platform,
-        NativePath::platform()
-    );
-    ensure!(
-        !manifest.generated_at_utc.trim().is_empty(),
-        "profile import generatedAtUtc must not be empty"
-    );
-    ensure!(
-        manifest.source.is_object(),
-        "profile import source must be an object"
-    );
-    ensure!(
-        manifest.summary.is_object(),
-        "profile import summary must be an object"
-    );
-    ensure!(
-        !manifest.known_files.is_empty(),
-        "profile import must contain at least one known file"
-    );
-
+fn validate_known_files(
+    files: Vec<ProfileImportKnownFile>,
+) -> Result<Vec<MetadataFileImportRecord>> {
     let mut identities = HashSet::new();
-    let mut known_files = Vec::with_capacity(manifest.known_files.len());
-    for file in manifest.known_files {
+    let mut known_files = Vec::with_capacity(files.len());
+    for file in files {
         validate_known_file(&file)?;
         let identity = (
             file.file_hash.to_ascii_lowercase(),
@@ -453,33 +596,29 @@ fn validate_manifest(manifest: ProfileImportManifest) -> Result<ValidatedImport>
             last_upload_requested_at_s: file.last_upload_requested_at_seconds,
         });
     }
+    Ok(known_files)
+}
 
+fn validate_shared_roots(
+    roots: Vec<ProfileImportRoot>,
+) -> Result<Vec<MetadataSharedDirectoryRoot>> {
     let mut root_paths = HashSet::new();
-    let mut shared_roots = Vec::with_capacity(manifest.shared_roots.len());
-    for root in manifest.shared_roots {
+    let mut shared_roots = Vec::with_capacity(roots.len());
+    for root in roots {
         ensure!(
             !root.origin.trim().is_empty(),
             "shared-root origin must not be empty"
         );
         let path = Path::new(&root.path);
-        ensure!(
-            path.is_absolute(),
-            "shared root must be absolute: {:?}",
-            root.path
-        );
+        ensure!(path.is_absolute(), "shared root must be absolute");
         ensure!(
             !path
                 .components()
                 .any(|component| component == Component::ParentDir),
-            "shared root must not contain traversal: {:?}",
-            root.path
+            "shared root must not contain traversal"
         );
         let root_identity = emulebb_ed2k::long_path::long_path(path);
-        ensure!(
-            root_paths.insert(root_identity),
-            "duplicate shared root: {:?}",
-            root.path
-        );
+        ensure!(root_paths.insert(root_identity), "duplicate shared root");
         let accessible = path.is_dir();
         shared_roots.push(MetadataSharedDirectoryRoot {
             path: root.path.into(),
@@ -490,10 +629,7 @@ fn validate_manifest(manifest: ProfileImportManifest) -> Result<ValidatedImport>
         });
     }
 
-    Ok(ValidatedImport {
-        known_files,
-        shared_roots,
-    })
+    Ok(shared_roots)
 }
 
 fn validate_known_file(file: &ProfileImportKnownFile) -> Result<()> {
@@ -503,7 +639,10 @@ fn validate_known_file(file: &ProfileImportKnownFile) -> Result<()> {
         "known-file name must not be empty"
     );
     ensure!(file.file_size > 0, "known-file size must be positive");
-    i64::try_from(file.file_size).context("known-file size exceeds SQLite range")?;
+    ensure!(
+        file.file_size <= MAX_FILE_SIZE,
+        "known-file size exceeds supported eD2K geometry"
+    );
     ensure!(file.modified_s > 0, "known-file mtime must be positive");
     ensure!(
         file.md4_hashset.len() == expected_md4_hash_count(file.file_size),
@@ -555,8 +694,7 @@ fn validate_known_file(file: &ProfileImportKnownFile) -> Result<()> {
     }
     ensure!(
         UPLOAD_PRIORITIES.contains(&file.upload_priority.as_str()),
-        "unsupported upload priority {:?}",
-        file.upload_priority
+        "unsupported upload priority"
     );
     i64::try_from(file.all_time_uploaded_bytes)
         .context("uploaded-byte total exceeds SQLite range")?;
@@ -616,6 +754,80 @@ fn apply_summary(manifest_path: &Path, summary: ImportCounts) -> ProfileImportAp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_row_limits_reject_structural_fields_before_copying() {
+        for (update, limit, expected) in [
+            (
+                "UPDATE header SET value=printf('%.*c',?1,'x')",
+                MAX_HEADER_BYTES + 1,
+                "header must be text",
+            ),
+            (
+                "UPDATE known_files SET record=printf('%.*c',?1,'x')",
+                MAX_RECORD_BYTES + 1,
+                "known-file record must be text",
+            ),
+            (
+                "UPDATE known_files SET md4=zeroblob(?1)",
+                MAX_MD4_BYTES + 16,
+                "oversized packed MD4 hashset",
+            ),
+            (
+                "UPDATE known_files SET aich=zeroblob(?1)",
+                MAX_AICH_BYTES + 20,
+                "oversized packed AICH hashset",
+            ),
+            ("UPDATE known_files SET aich=?1", 1, "packed AICH hashset"),
+            (
+                "UPDATE file_paths SET path=printf('%.*c',?1,'x')",
+                MAX_PATH_BYTES + 1,
+                "bounded native path",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let artifact = temp.path().join("admission.sqlite");
+            let source = rusqlite::Connection::open(&artifact).unwrap();
+            source.execute_batch("CREATE TABLE file_paths(path TEXT PRIMARY KEY,known_file_id INTEGER); CREATE TABLE header(value TEXT); CREATE TABLE known_files(id INTEGER PRIMARY KEY,record TEXT,md4 BLOB,aich BLOB); CREATE TABLE recovery_sets(root BLOB,size_bytes INTEGER); CREATE TABLE recovery_parts(root BLOB,size_bytes INTEGER,part_index INTEGER,leaves BLOB); INSERT INTO file_paths VALUES ('missing.bin',1);").unwrap();
+            let header = serde_json::json!({"schema":MANIFEST_SCHEMA,"targetPlatform":NativePath::platform(),"source":{},"sharedRoots":[]});
+            source
+                .execute("INSERT INTO header VALUES (?1)", [header.to_string()])
+                .unwrap();
+            let record = serde_json::json!({"fileHash":"11".repeat(16),"displayName":"Sample.bin","fileSize":1024,"modifiedS":1700000000i64,"aichRoot":null,"uploadPriority":"normal","autoUploadPriority":false,"allTimeUploadedBytes":0,"allTimeUploadRequests":0,"allTimeUploadAccepts":0,"lastUploadRequestedAtSeconds":null});
+            source
+                .execute(
+                    "INSERT INTO known_files VALUES (1,?1,X'',X'')",
+                    [record.to_string()],
+                )
+                .unwrap();
+            source.execute(update, [limit as i64]).unwrap();
+            let profile = DaemonProfile::load_for_import(temp.path().join("target")).unwrap();
+            let error = apply_profile_import(&profile, &artifact, true).unwrap_err();
+            assert!(error.to_string().contains(expected), "{update}: {error:#}");
+        }
+    }
+
+    #[test]
+    fn archive_header_bounds_shared_root_count_and_utf8_path_bytes() {
+        let root = serde_json::json!({"path":"sample","origin":"test"});
+        let mut header = serde_json::json!({"schema":MANIFEST_SCHEMA,"targetPlatform":NativePath::platform(),"source":{},"sharedRoots":vec![root.clone(); MAX_SHARED_ROOTS]});
+        assert!(serde_json::from_value::<ArchiveHeader>(header.clone()).is_ok());
+        header["sharedRoots"].as_array_mut().unwrap().push(root);
+        assert!(
+            serde_json::from_value::<ArchiveHeader>(header.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("too many shared roots")
+        );
+        header["sharedRoots"] =
+            serde_json::json!([{"path":"a".repeat(MAX_PATH_BYTES + 1),"origin":"test"}]);
+        assert!(
+            serde_json::from_value::<ArchiveHeader>(header)
+                .unwrap_err()
+                .to_string()
+                .contains("oversized shared-root path")
+        );
+    }
 
     #[test]
     fn sqlite_import_streams_100k_aliases_without_payload_paths() {
@@ -734,6 +946,20 @@ mod tests {
             .unwrap();
         let summary = apply_profile_import(&profile, &artifact, true).unwrap();
         assert_eq!(summary.rejected_recovery_sets, 1);
+        source
+            .execute(
+                "UPDATE recovery_parts SET leaves=zeroblob(?1)",
+                [MAX_ARCHIVE_SQLITE_ROW_BYTES + 1],
+            )
+            .unwrap();
+        let summary = apply_profile_import(&profile, &artifact, true).unwrap();
+        assert_eq!(summary.rejected_recovery_sets, 1);
+        assert!(
+            summary
+                .recovery_rejection_reasons
+                .keys()
+                .any(|reason| reason.contains("oversized recovery part"))
+        );
         let native = MetadataStore::open(profile.metadata_path()).unwrap();
         assert_eq!(
             native.aich_recovery_part(&master, 1024, 0).unwrap(),
@@ -766,9 +992,8 @@ mod tests {
         let metadata = MetadataStore::open(&database).unwrap();
         let connection = rusqlite::Connection::open(&database).unwrap();
         connection.execute_batch("CREATE TRIGGER reject_write BEFORE INSERT ON verified_local_content BEGIN SELECT RAISE(FAIL, 'injected storage failure'); END;").unwrap();
-        let file = validate_manifest(manifest_with_roots(&[]))
+        let file = validate_known_files(vec![small_file()])
             .unwrap()
-            .known_files
             .pop()
             .unwrap();
         let fingerprint = emulebb_metadata::NativeFileFingerprint {
@@ -804,22 +1029,14 @@ mod tests {
         );
     }
 
-    fn manifest_with_roots(paths: &[&str]) -> ProfileImportManifest {
-        ProfileImportManifest {
-            schema: MANIFEST_SCHEMA.to_string(),
-            generated_at_utc: "2026-10-23T00:00:00Z".to_string(),
-            target_platform: NativePath::platform().to_string(),
-            source: serde_json::json!({}),
-            shared_roots: paths
-                .iter()
-                .map(|path| ProfileImportRoot {
-                    path: (*path).to_string(),
-                    origin: "test".to_string(),
-                })
-                .collect(),
-            known_files: vec![small_file()],
-            summary: serde_json::json!({}),
-        }
+    fn import_roots(paths: &[&str]) -> Vec<ProfileImportRoot> {
+        paths
+            .iter()
+            .map(|path| ProfileImportRoot {
+                path: (*path).to_string(),
+                origin: "test".to_string(),
+            })
+            .collect()
     }
 
     #[test]
@@ -831,9 +1048,8 @@ mod tests {
 
     #[test]
     fn hash_only_manifest_needs_no_shared_roots() {
-        let imported = validate_manifest(manifest_with_roots(&[])).unwrap();
-        assert!(imported.shared_roots.is_empty());
-        assert_eq!(imported.known_files.len(), 1);
+        assert!(validate_shared_roots(Vec::new()).unwrap().is_empty());
+        assert_eq!(validate_known_files(vec![small_file()]).unwrap().len(), 1);
     }
 
     #[test]
@@ -902,7 +1118,7 @@ mod tests {
             "/shared/../escape"
         };
 
-        let error = validate_manifest(manifest_with_roots(&[root]))
+        let error = validate_shared_roots(import_roots(&[root]))
             .unwrap_err()
             .to_string();
 
@@ -915,12 +1131,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let upper = temp.path().join("Missing");
         let lower = temp.path().join("missing");
-        let validated = validate_manifest(manifest_with_roots(&[
+        let validated = validate_shared_roots(import_roots(&[
             upper.to_str().unwrap(),
             lower.to_str().unwrap(),
         ]))
         .unwrap();
-        let roots = emulebb_core::consolidate_shared_directory_roots(validated.shared_roots);
+        let roots = emulebb_core::consolidate_shared_directory_roots(validated);
         assert_eq!(roots.len(), 2);
         assert!(roots.iter().all(|root| !root.accessible));
     }
