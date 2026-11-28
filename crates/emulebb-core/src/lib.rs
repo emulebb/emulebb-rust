@@ -550,6 +550,7 @@ pub struct EmulebbCore {
     /// This is deliberately separate from tracing so REST can report why hashing
     /// is active without exposing operator file paths or names.
     shared_directory_reload_progress: Arc<std::sync::Mutex<SharedDirectoryReloadProgress>>,
+    shared_file_ignore_cache: Arc<shared_directories::SharedFileIgnoreCache>,
     /// Serializes synchronous and detached shared-directory reload execution.
     /// Detached requests still coalesce through the running/pending flags below,
     /// while this gate prevents either API from overlapping catalog persistence.
@@ -809,6 +810,7 @@ impl EmulebbCore {
             shared_directory_reload_progress: Arc::new(std::sync::Mutex::new(
                 SharedDirectoryReloadProgress::default(),
             )),
+            shared_file_ignore_cache: Arc::default(),
             shared_reload_gate: Arc::new(Mutex::new(())),
             shared_reload_running: Arc::new(AtomicBool::new(false)),
             shared_reload_pending: Arc::new(AtomicBool::new(false)),

@@ -1,6 +1,9 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    sync::{
+        Arc, Mutex, MutexGuard, TryLockError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -33,6 +36,7 @@ type StorageInitializer = Box<dyn FnOnce() -> Result<InitialProfileStorage>>;
 #[derive(Debug, Clone)]
 pub struct MetadataStore {
     pub(crate) conn: Arc<Mutex<Connection>>,
+    ignore_rules_revision: Arc<AtomicU64>,
     // WHY: close the connection before releasing its process profile lease.
     // Clones retain both handles; independent profile connections share the lease.
     _profile_lease: Option<Arc<ProfileLeaseGuard>>,
@@ -93,6 +97,7 @@ impl MetadataStore {
         // initialization, including all early-error exits below.
         let mut store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            ignore_rules_revision: Arc::default(),
             _profile_lease: profile_lease,
             initialized_new_schema: false,
         };
@@ -676,28 +681,31 @@ impl MetadataStore {
 
     pub fn add_shared_file_ignore_pattern(&self, pattern: &str) -> Result<()> {
         let conn = self.connection()?;
-        conn.execute(
+        let changed = conn.execute(
             "INSERT OR IGNORE INTO shared_file_ignore_patterns(pattern, created_at_s) VALUES (?1, ?2)",
             params![pattern, unix_s()],
         )?;
+        if changed != 0 {
+            self.ignore_rules_revision.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
     pub fn remove_shared_file_ignore_pattern(&self, pattern: &str) -> Result<bool> {
-        let removed = self.connection()?.execute(
+        let conn = self.connection()?;
+        let removed = conn.execute(
             "DELETE FROM shared_file_ignore_patterns WHERE pattern = ?1",
             params![pattern],
         )?;
+        if removed != 0 {
+            self.ignore_rules_revision.fetch_add(1, Ordering::Release);
+        }
         Ok(removed != 0)
     }
 
     pub fn shared_file_ignore_patterns(&self) -> Result<Vec<String>> {
         let conn = self.connection()?;
-        let mut stmt = conn
-            .prepare_cached("SELECT pattern FROM shared_file_ignore_patterns ORDER BY pattern")?;
-        let rows = stmt.query_map([], |row| row.get(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        read_ignore_rule_values(&conn, CUSTOM_IGNORE_RULES)
     }
 
     pub fn set_shared_default_ignore_rule_enabled(
@@ -707,11 +715,11 @@ impl MetadataStore {
     ) -> Result<()> {
         anyhow::ensure!(!rule_key.trim().is_empty(), "rule key must not be empty");
         let conn = self.connection()?;
-        if enabled {
+        let changed = if enabled {
             conn.execute(
                 "DELETE FROM shared_default_ignore_overrides WHERE rule_key = ?1",
                 params![rule_key],
-            )?;
+            )?
         } else {
             conn.execute(
                 r#"
@@ -720,19 +728,32 @@ impl MetadataStore {
                 ON CONFLICT(rule_key) DO UPDATE SET enabled = 0, updated_at_s = excluded.updated_at_s
                 "#,
                 params![rule_key, unix_s()],
-            )?;
+            )?
+        };
+        if changed != 0 {
+            self.ignore_rules_revision.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }
 
     pub fn disabled_shared_default_ignore_rules(&self) -> Result<Vec<String>> {
         let conn = self.connection()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT rule_key FROM shared_default_ignore_overrides WHERE enabled = 0 ORDER BY rule_key",
-        )?;
-        let rows = stmt.query_map([], |row| row.get(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        read_ignore_rule_values(&conn, DISABLED_DEFAULT_IGNORE_RULES)
+    }
+
+    /// Revision of ignore rules written through this profile connection and its clones.
+    pub fn shared_ignore_rules_revision(&self) -> u64 {
+        self.ignore_rules_revision.load(Ordering::Acquire)
+    }
+
+    /// Read the rules and the cache revision under the same connection guard.
+    pub fn shared_ignore_rules_snapshot(&self) -> Result<(u64, Vec<String>, Vec<String>)> {
+        let conn = self.connection()?;
+        Ok((
+            self.shared_ignore_rules_revision(),
+            read_ignore_rule_values(&conn, CUSTOM_IGNORE_RULES)?,
+            read_ignore_rule_values(&conn, DISABLED_DEFAULT_IGNORE_RULES)?,
+        ))
     }
 
     pub fn table_count(&self, table_name: &str) -> Result<i64> {
@@ -748,6 +769,18 @@ impl MetadataStore {
             })
             .with_context(|| format!("failed to count {table_name}"))
     }
+}
+
+const CUSTOM_IGNORE_RULES: &str =
+    "SELECT pattern FROM shared_file_ignore_patterns ORDER BY pattern";
+const DISABLED_DEFAULT_IGNORE_RULES: &str =
+    "SELECT rule_key FROM shared_default_ignore_overrides WHERE enabled = 0 ORDER BY rule_key";
+
+fn read_ignore_rule_values(conn: &Connection, sql: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
 }
 
 /// Reconcile aggregate root and membership eligibility after origin changes.

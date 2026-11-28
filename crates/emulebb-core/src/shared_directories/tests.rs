@@ -129,9 +129,13 @@ async fn watched_child_keeps_its_policy_without_duplicate_hash_planning() {
                 accessible: root.accessible,
             })
             .collect();
-        let scan = scan_shared_directory_roots(roots, SharedFileIgnorePolicy::default(), metadata)
-            .await
-            .unwrap();
+        let scan = scan_shared_directory_roots(
+            roots,
+            Arc::new(SharedFileIgnorePolicy::default()),
+            metadata,
+        )
+        .await
+        .unwrap();
         assert_eq!(scan.files.len(), 1);
         assert_eq!(scan.root_files.len(), 2);
         assert!(scan.root_files.iter().all(|root| root.files.len() == 1));
@@ -1287,9 +1291,10 @@ async fn root_scan_keeps_successful_membership_separate_from_offline_root() {
             accessible: true,
         })
         .to_vec();
-    let scan = scan_shared_directory_roots(roots, SharedFileIgnorePolicy::default(), metadata)
-        .await
-        .unwrap();
+    let scan =
+        scan_shared_directory_roots(roots, Arc::new(SharedFileIgnorePolicy::default()), metadata)
+            .await
+            .unwrap();
     assert_eq!(scan.root_files.len(), 1);
     assert_eq!(scan.root_files[0].files.len(), 1);
     assert_eq!(scan.files.len(), 1);
@@ -1377,6 +1382,55 @@ fn custom_ignore_patterns_reject_paths_and_exact_file_names() {
     assert!(validate_shared_file_ignore_pattern("C:/Shared/private.bin").is_err());
     assert!(validate_shared_file_ignore_pattern("private.bin").is_err());
     assert!(validate_shared_file_ignore_pattern("[").is_err());
+}
+
+#[test]
+fn compiled_ignore_policy_reuses_unchanged_rules_and_invalidates_after_edits() {
+    let root = scratch_dir("ignore-policy-cache");
+    let file = root.join("sample.private.bin");
+    fs::write(&file, b"sample").unwrap();
+    let info = fs::metadata(&file).unwrap();
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let original = load_shared_file_ignore_policy(&core).unwrap();
+    assert!(!original.should_ignore(&file, &info));
+    assert!(Arc::ptr_eq(
+        &original,
+        &load_shared_file_ignore_policy(&core.clone()).unwrap()
+    ));
+
+    let writer = core.metadata_store.clone();
+    writer
+        .add_shared_file_ignore_pattern("*.private.bin")
+        .unwrap();
+    let custom = load_shared_file_ignore_policy(&core).unwrap();
+    assert!(custom.should_ignore(&file, &info));
+    assert!(!original.should_ignore(&file, &info));
+    writer
+        .add_shared_file_ignore_pattern("*.private.bin")
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &custom,
+        &load_shared_file_ignore_policy(&core).unwrap()
+    ));
+
+    writer
+        .remove_shared_file_ignore_pattern("*.private.bin")
+        .unwrap();
+    writer
+        .set_shared_default_ignore_rule_enabled("noise.desktop-ini", false)
+        .unwrap();
+    let relaxed = load_shared_file_ignore_policy(&core).unwrap();
+    assert!(!relaxed.should_ignore(&file, &info));
+    assert!(!relaxed.should_ignore_file_name("desktop.ini"));
+    writer
+        .set_shared_default_ignore_rule_enabled("noise.desktop-ini", true)
+        .unwrap();
+    assert!(
+        load_shared_file_ignore_policy(&core)
+            .unwrap()
+            .should_ignore_file_name("desktop.ini")
+    );
+    fs::remove_dir_all(root).ok();
 }
 
 #[test]

@@ -1011,7 +1011,7 @@ async fn scan_initial_publish_cohort(core: &EmulebbCore) -> Result<Vec<ScannedSh
 /// recursive filesystem walk on a runtime worker thread.
 pub(crate) async fn scan_shared_directory_roots(
     roots: Vec<SharedDirectoryRoot>,
-    policy: SharedFileIgnorePolicy,
+    policy: Arc<SharedFileIgnorePolicy>,
     metadata: MetadataStore,
 ) -> Result<SharedScanResult> {
     tokio::task::spawn_blocking(move || -> Result<SharedScanResult> {
@@ -1203,11 +1203,30 @@ async fn scan_shared_files(core: &EmulebbCore) -> Result<SharedScanResult> {
     Ok(result)
 }
 
-pub(crate) fn load_shared_file_ignore_policy(core: &EmulebbCore) -> Result<SharedFileIgnorePolicy> {
-    SharedFileIgnorePolicy::new(
-        core.metadata_store.shared_file_ignore_patterns()?,
-        core.metadata_store.disabled_shared_default_ignore_rules()?,
-    )
+#[derive(Default)]
+pub(crate) struct SharedFileIgnoreCache {
+    policy: std::sync::Mutex<Option<(u64, Arc<SharedFileIgnorePolicy>)>>,
+}
+
+pub(crate) fn load_shared_file_ignore_policy(
+    core: &EmulebbCore,
+) -> Result<Arc<SharedFileIgnorePolicy>> {
+    let mut cache = core
+        .shared_file_ignore_cache
+        .policy
+        .lock()
+        .map_err(|_| anyhow::anyhow!("shared ignore cache lock poisoned"))?;
+    if let Some((revision, policy)) = &*cache
+        && *revision == core.metadata_store.shared_ignore_rules_revision()
+    {
+        return Ok(Arc::clone(policy));
+    }
+    // WHY: a scan can keep an immutable snapshot, while every ingest admission
+    // observes rule edits before opening a new file.
+    let (revision, patterns, disabled) = core.metadata_store.shared_ignore_rules_snapshot()?;
+    let policy = Arc::new(SharedFileIgnorePolicy::new(patterns, disabled)?);
+    *cache = Some((revision, Arc::clone(&policy)));
+    Ok(policy)
 }
 
 /// Outcome of partitioning a freshly scanned shared-file list against the
