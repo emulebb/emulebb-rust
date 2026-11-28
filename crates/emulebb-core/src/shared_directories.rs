@@ -2484,6 +2484,10 @@ async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
         return Ok(());
     }
     let background_core = core.clone();
+    record_reload_progress(&core, |diagnostics| {
+        diagnostics.phase = "rebuilding".to_string();
+        diagnostics.updated_at = Some(current_time_s());
+    });
     tracing::info!("shared-directory reload rebuilding complete catalog");
     if core
         .ed2k_transfers

@@ -329,6 +329,37 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
   expect(requests.some((request) => request.path === "snapshot")).toBe(true);
 });
 
+test("keeps catalog progress live while the dashboard snapshot is busy", async ({ page }) => {
+  let busy = false;
+  const fallback = installMockApi([]);
+  const snapshot = mockSnapshotFixture();
+  snapshot.status.runtimeDiagnostics.sharedFileCount = 42;
+  await page.route("**/api/v1/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/v1/snapshot") {
+      if (busy) return route.fulfill({ status: 503, json: {
+        error: { code: "PERSISTENCE_BUSY", message: "persistence capacity is exhausted" }
+      } });
+      return route.fulfill({ json: { data: snapshot } });
+    }
+    if (busy && path === "/api/v1/library/scan") {
+      return route.fulfill({ json: { data: { hashingCount: 0, reloadProgress: {
+        phase: "rebuilding", running: true, activeHashCount: 0, scannedCount: 42
+      } } } });
+    }
+    return fallback(route);
+  });
+
+  await page.clock.install();
+  await page.goto("/");
+  await expect(page.getByText("42", { exact: true })).toBeVisible();
+  busy = true;
+  await page.clock.fastForward(10_000);
+  await expect(page.getByText("Rebuilding catalog", { exact: true })).toBeVisible();
+  await expect(page.getByText("42", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Last dashboard update at/)).toBeAttached();
+});
+
 test("shows connecting and connected-with-unknown-ID server states explicitly", async ({ page }) => {
   const requests: RecordedApiRequest[] = [];
   const state: any = mockSnapshotFixture();

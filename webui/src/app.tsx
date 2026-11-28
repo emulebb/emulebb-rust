@@ -225,6 +225,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [categories, setCategories] = useState<Category[]>([]);
   const [friends, setFriends] = useState<Friend[]>([]);
   const [libraryScan, setLibraryScan] = useState<LibraryScan | null>(null);
+  const [libraryScanError, setLibraryScanError] = useState("");
   const [sharedFileIgnores, setSharedFileIgnores] = useState<SharedFileIgnores | null>(null);
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [uploadQueue, setUploadQueue] = useState<Upload[]>([]);
@@ -242,6 +243,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [refreshError, setRefreshError] = useState("");
+  const snapshotUpdatedAt = useRef<Date | null>(null);
   const [supportingReadError, setSupportingReadError] = useState("");
   const [refreshGeneration, setRefreshGeneration] = useState(0);
   const [eventStreamStatus, setEventStreamStatus] = useState<EventStreamStatus>(pollingEventStreamStatus);
@@ -280,6 +282,8 @@ export function App({ appearance }: { appearance: Appearance }) {
 
   const resetProtectedState = useCallback(() => {
     setSnapshot(null);
+    snapshotUpdatedAt.current = null;
+    setLibraryScanError("");
     setDownloadPreview([]);
     setAppInfo(null);
     setCapabilities(null);
@@ -400,15 +404,37 @@ export function App({ appearance }: { appearance: Appearance }) {
     if (snapshotResult.status === "fulfilled") {
       const next = snapshotResult.value;
       setSnapshot(next);
+      snapshotUpdatedAt.current = new Date();
       setAppInfo((current) => current ?? next.app ?? null);
       setUploads(next.uploads ?? []);
       setUploadQueue(next.uploadQueue ?? []);
     }
     if (previewResult.status === "fulfilled") setDownloadPreview(previewResult.value.data);
-    const failure = [snapshotResult, previewResult].find((result) => result.status === "rejected");
-    setRefreshError(failure ? errorMessage(failure.reason) : "");
+    if (snapshotResult.status === "rejected") {
+      const lastUpdate = snapshotUpdatedAt.current;
+      const failure = errorMessage(snapshotResult.reason);
+      setRefreshError(lastUpdate
+        ? `Dashboard: ${failure}. Last dashboard update at ${lastUpdate.toLocaleTimeString()}`
+        : `Dashboard: ${failure}`);
+    } else {
+      setRefreshError(previewResult.status === "rejected" ? errorMessage(previewResult.reason) : "");
+    }
   }, []);
   useRefreshRead(authState === "authenticated" && !route.mobile ? readSnapshot : null, refreshGeneration);
+
+  const readLibraryScan = useCallback(async (signal: AbortSignal) => {
+    try {
+      const scan = await client.get<LibraryScan>("library/scan", signal);
+      if (!signal.aborted) {
+        setLibraryScan(scan);
+        setLibraryScanError("");
+      }
+    } catch (caught) {
+      if (!signal.aborted) setLibraryScanError(`Library scan: ${errorMessage(caught)}`);
+    }
+  }, []);
+  const showsLibraryScan = !route.mobile && (tab === "overview" || tab === "sharing");
+  useRefreshRead(authState === "authenticated" && showsLibraryScan ? readLibraryScan : null, refreshGeneration);
 
   useEffect(() => {
     if (authState !== "authenticated") return;
@@ -473,13 +499,9 @@ export function App({ appearance }: { appearance: Appearance }) {
     let cancelled = false;
     const loadSharing = async () => {
       try {
-        const [nextLibraryScan, nextSharedFileIgnores] = await Promise.all([
-          client.get<LibraryScan>("library/scan"),
-          client.get<SharedFileIgnores>("library/ignores")
-        ]);
+        const nextSharedFileIgnores = await client.get<SharedFileIgnores>("library/ignores");
         if (!cancelled) {
           setSupportingReadError("");
-          setLibraryScan(nextLibraryScan);
           setSharedFileIgnores(nextSharedFileIgnores);
         }
       } catch (caught) {
@@ -949,7 +971,9 @@ export function App({ appearance }: { appearance: Appearance }) {
             </>
           )}
           <div class="header-tools">
-            {authState === "authenticated" && <UpdateWarning message={refreshError || supportingReadError} />}
+            {authState === "authenticated" && <UpdateWarning message={
+              refreshError || (showsLibraryScan ? libraryScanError : "") || supportingReadError
+            } />}
             <div class="appearance-control" ref={appearanceControl}>
               <button type="button" class="header-icon" ref={appearanceButton} aria-label="Appearance" title="Appearance"
                 aria-expanded={appearanceOpen} aria-controls="appearance-options"
