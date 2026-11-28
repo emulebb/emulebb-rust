@@ -108,7 +108,9 @@ impl RpcObservabilityState {
         let counters = self.tracker_buckets.entry(bucket).or_default();
         match action {
             PacketTrackerAction::Allow => counters.accepted_requests += 1,
-            PacketTrackerAction::Drop => counters.tracker_drops += 1,
+            PacketTrackerAction::Drop | PacketTrackerAction::CapacityDrop => {
+                counters.tracker_drops += 1
+            }
             PacketTrackerAction::MassiveDrop => counters.tracker_massive_drops += 1,
         }
     }
