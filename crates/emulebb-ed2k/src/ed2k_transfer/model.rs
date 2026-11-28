@@ -44,7 +44,7 @@ pub enum Ed2kTransferState {
 
 /// Result of writing the final block of a part into the piece store.
 ///
-/// Surfaces an MD4 verification failure to the download session so it can
+/// Surfaces a recoverable verification failure to the download session so it can
 /// solicit AICH/ICH block-level recovery (master `CPartFile::HashSinglePart`
 /// failure path -> `RequestAICHRecovery`) instead of silently re-downloading
 /// the whole part.
@@ -52,11 +52,14 @@ pub enum Ed2kTransferState {
 pub(crate) enum PieceWriteOutcome {
     /// The part is not yet fully written, or a non-final block landed.
     Incomplete,
-    /// The full part was written and MD4-verified.
+    /// The full part was written and passed all available verification.
     Verified,
-    /// The full part was written but failed MD4 verification. Carries the part
+    /// The full part was written but failed verification. Carries the part
     /// index so the session can request AICH recovery for it.
     VerificationFailed { part_index: u32 },
+    /// The complete payload matches MD4 but conflicts with trusted AICH.
+    /// Keep its bytes present without granting verification or requesting recovery.
+    AichConflict,
     /// A mid-part flush into an ICH-corrupted part re-ran the part MD4 check
     /// and it now matches: the remaining gap was filled from the retained
     /// stale bytes and the part is complete/verified (oracle `FlushBuffer` ICH
@@ -85,7 +88,7 @@ impl PieceWriteOutcome {
         )
     }
 
-    /// The part index whose MD4 verification just failed, if any.
+    /// The part index eligible for recovery after a verification failure, if any.
     #[must_use]
     pub(crate) fn verification_failed_part(self) -> Option<u32> {
         match self {

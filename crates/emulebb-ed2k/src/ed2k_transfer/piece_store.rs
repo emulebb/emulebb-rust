@@ -11,7 +11,7 @@ use tracing::{debug, warn};
 use crate::long_path::long_path;
 
 use super::ich_salvage::IchRehashResult;
-use super::manifest::{rebuild_verified_ranges, verify_piece_against_manifest};
+use super::manifest::{PieceVerification, rebuild_verified_ranges, verify_piece_for_write};
 use super::{
     ED2K_EMBLOCK_SIZE, Ed2kResumeManifest, Ed2kSharedRange, Ed2kTransferRuntime, Ed2kTransferState,
     PAYLOAD_FILE_NAME, PieceWriteOutcome, expected_piece_length,
@@ -512,29 +512,40 @@ impl Ed2kTransferRuntime {
         file.flush().await?;
         self.refresh_payload_verification_identity(&mut manifest)
             .await?;
-        let verified = verify_piece_against_manifest(&manifest, piece_index, data)?;
+        let verification = verify_piece_for_write(&manifest, piece_index, data)?;
         let piece = manifest
             .pieces
             .iter_mut()
             .find(|piece| piece.piece_index == piece_index)
             .with_context(|| format!("missing piece index {piece_index} in {file_hash}"))?;
-        if verified {
-            // Keep the payload durable before publishing its verified range.
+        piece.state = Ed2kTransferState::Missing;
+        piece.bytes_written = 0;
+        if verification != PieceVerification::Retry {
+            // Keep the payload durable before publishing its presence.
             file.sync_all().await?;
             piece.bytes_written = expected_piece_len;
-            piece.state = Ed2kTransferState::Verified;
-        } else {
-            piece.bytes_written = 0;
-            piece.state = Ed2kTransferState::Missing;
+            if verification == PieceVerification::Verified {
+                piece.state = Ed2kTransferState::Verified;
+            } else {
+                piece.block_bitmap = None;
+                piece.ich_corrupted = false;
+            }
         }
         rebuild_verified_ranges(&mut manifest);
         super::mark_final_rehash_pending(&mut manifest);
-        if verified {
-            self.store_payload_verified_manifest(&manifest, _guard.clone())
-                .await?;
-        } else {
-            self.store_manifest_unlocked(&manifest, _guard.clone())
-                .await?;
+        match verification {
+            PieceVerification::Verified => {
+                self.store_payload_verified_manifest(&manifest, _guard.clone())
+                    .await?;
+            }
+            PieceVerification::HoldAichConflict => {
+                self.store_aich_conflict_unlocked(&manifest, _guard.clone())
+                    .await?;
+            }
+            PieceVerification::Retry => {
+                self.store_manifest_unlocked(&manifest, _guard.clone())
+                    .await?;
+            }
         }
         self.upsert_verified_catalog_entry(&manifest).await;
         Ok(())
@@ -695,18 +706,25 @@ impl Ed2kTransferRuntime {
             self.store_payload_handle(token, file);
             self.refresh_payload_verification_identity(&mut manifest)
                 .await?;
-            let verified = verify_piece_against_manifest(&manifest, piece_index, &piece_bytes)?;
+            let verification = verify_piece_for_write(&manifest, piece_index, &piece_bytes)?;
             let piece = manifest
                 .pieces
                 .iter_mut()
                 .find(|piece| piece.piece_index == piece_index)
                 .with_context(|| format!("missing piece index {piece_index} in {file_hash}"))?;
-            if verified {
+            if verification == PieceVerification::Verified {
                 piece.bytes_written = expected_piece_len;
                 piece.state = Ed2kTransferState::Verified;
                 piece.ich_corrupted = false;
                 outcome = PieceWriteOutcome::Verified;
                 checkpoint_reason = Some("piece_verified");
+            } else if verification == PieceVerification::HoldAichConflict {
+                piece.state = Ed2kTransferState::Missing;
+                piece.bytes_written = expected_piece_len;
+                piece.block_bitmap = None;
+                piece.ich_corrupted = false;
+                outcome = PieceWriteOutcome::AichConflict;
+                checkpoint_reason = Some("aich_conflict");
             } else {
                 // A digest mismatch alone never bans: the part is gapped for
                 // re-download and the caller solicits AICH recovery

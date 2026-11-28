@@ -16,30 +16,78 @@ fn md4(bytes: &[u8]) -> [u8; 16] {
 async fn small_part_requires_agreement_with_the_accepted_aich_master() {
     let root = unique_test_dir("ed2k-part-aich-disagreement");
     let payload = b"MD4-identical to the requested download";
-    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
-    let job = super::super::test_support::admit_download_job(
-        &runtime,
-        Ed2kHash::from_bytes(md4(payload)),
-        "conflict.bin".to_string(),
-        payload.len() as u64,
-    );
-    runtime.ensure_job(&job).await.unwrap();
-    runtime
-        .store_md4_hashset(job.token, Vec::new())
-        .await
-        .unwrap();
-    runtime
-        .reconcile_aich_root(job.token, Some([1; 20]))
-        .await
-        .unwrap();
-    runtime
-        .store_piece_data(job.token, 0, payload)
-        .await
-        .unwrap();
-    let manifest = runtime.manifest(job.token).await.unwrap();
-    assert_eq!(manifest.pieces[0].state, Ed2kTransferState::Missing);
-    assert!(!manifest.completed);
-    assert!(manifest.verified_ranges.is_empty());
+    let file_hash = Ed2kHash::from_bytes(md4(payload));
+    let size = payload.len() as u64;
+    for method in ["block", "bitmap", "whole-piece"] {
+        let path = root.join(method);
+        let runtime = Ed2kTransferRuntime::load_or_create(&path).unwrap();
+        let job = super::super::test_support::admit_download_job(
+            &runtime,
+            file_hash,
+            "conflict.bin".to_string(),
+            size,
+        );
+        runtime.ensure_job(&job).await.unwrap();
+        runtime
+            .store_md4_hashset(job.token, Vec::new())
+            .await
+            .unwrap();
+        runtime
+            .reconcile_aich_root(job.token, Some([1; 20]))
+            .await
+            .unwrap();
+        if method == "whole-piece" {
+            runtime
+                .store_piece_data(job.token, 0, payload)
+                .await
+                .unwrap();
+        } else {
+            if method == "bitmap" {
+                runtime
+                    .append_piece_block(job.token, 0, 0, 1, &payload[..1])
+                    .await
+                    .unwrap();
+            }
+            let (outcome, _) = runtime
+                .append_or_salvage_block_with_manifest(job.token, 0, 0, size, payload)
+                .await
+                .unwrap();
+            assert_eq!(outcome, super::super::PieceWriteOutcome::AichConflict);
+        }
+        drop(runtime);
+
+        let restarted = Ed2kTransferRuntime::load_or_create(&path).unwrap();
+        restarted
+            .reconcile_download_storage(job.token)
+            .await
+            .unwrap();
+        assert!(!restarted.recheck_transfer(job.token).await.unwrap());
+        let manifest = restarted.manifest(job.token).await.unwrap();
+        assert_eq!(manifest.durable_present_bytes(), size);
+        assert_eq!(manifest.pieces[0].state, Ed2kTransferState::Missing);
+        assert!(!manifest.pieces[0].ich_corrupted);
+        assert!(!manifest.completed);
+        assert!(manifest.verified_ranges.is_empty());
+        assert!(
+            restarted
+                .lease_next_download_block(
+                    job.token,
+                    (std::net::Ipv4Addr::LOCALHOST, 4662).into(),
+                    None,
+                    None,
+                    0,
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let serving = restarted
+            .serving_view(&file_hash.to_string())
+            .await
+            .unwrap();
+        assert!(!serving.has_payload_authority);
+    }
 }
 
 #[tokio::test]
