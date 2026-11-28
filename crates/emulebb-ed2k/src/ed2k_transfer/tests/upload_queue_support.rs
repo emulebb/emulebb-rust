@@ -28,6 +28,7 @@ pub(super) fn upload_peer(octet: u8, user_marker: u8, client_id: u32) -> Ed2kUpl
     Ed2kUploadPeerIdentity {
         ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet)),
         tcp_port: 4660 + u16::from(octet),
+        classic_sx2_options: None,
         udp_port: None,
         udp_version: 0,
         should_crypt: false,
@@ -58,6 +59,7 @@ pub(super) fn same_ip_upload_peer(port_marker: u8) -> Ed2kUploadPeerIdentity {
     Ed2kUploadPeerIdentity {
         ip: IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9)),
         tcp_port: 5000 + u16::from(port_marker),
+        classic_sx2_options: None,
         udp_port: None,
         udp_version: 0,
         should_crypt: false,

@@ -242,6 +242,30 @@ impl Ed2kTransferRuntime {
             .begin_upload_work(handle, Instant::now())
     }
 
+    pub(crate) async fn visit_shared_file_sources(
+        &self,
+        file_hash: &Ed2kHash,
+        visit: impl FnMut(&Ed2kUploadPeerIdentity, Option<&[bool]>) -> bool,
+    ) {
+        self.upload_queue.lock().await.visit_shared_file_sources(
+            &file_hash.to_string(),
+            Instant::now(),
+            visit,
+        );
+    }
+
+    pub(crate) async fn observe_tcp_requester_file_state(
+        &self,
+        handle: &Ed2kUploadSessionHandle,
+        part_status: Option<&[bool]>,
+        complete_source_count: u16,
+    ) {
+        self.upload_queue
+            .lock()
+            .await
+            .observe_tcp_requester_file_state(handle, part_status, complete_source_count);
+    }
+
     /// Purge upload-queue waiters whose requested file is no longer shared
     /// (master `FindBestClientInQueue` waiting-list walk, UploadQueue.cpp:223
     /// `!GetFileByID(client->GetUploadFileID())`). Driven from the upload

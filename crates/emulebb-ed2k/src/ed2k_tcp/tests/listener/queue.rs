@@ -358,6 +358,7 @@ async fn listener_claims_low_id_callback_at_hello_without_a_second_upload_reques
     let active_peer = Ed2kUploadPeerIdentity {
         ip: IpAddr::V4(test_bind_ip()),
         tcp_port: 4661,
+        classic_sx2_options: None,
         udp_port: Some(4665),
         udp_version: 4,
         should_crypt: false,
@@ -384,6 +385,7 @@ async fn listener_claims_low_id_callback_at_hello_without_a_second_upload_reques
     let callback_peer = Ed2kUploadPeerIdentity {
         ip: IpAddr::V4(test_bind_ip()),
         tcp_port: callback_hello.tcp_port,
+        classic_sx2_options: None,
         udp_port: Some(callback_hello.udp_port),
         udp_version: 4,
         should_crypt: false,

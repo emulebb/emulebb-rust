@@ -495,6 +495,7 @@ mod tests {
         Ed2kUploadPeerIdentity {
             ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
             tcp_port: 4662,
+            classic_sx2_options: None,
             udp_port,
             udp_version: 4,
             should_crypt: false,
