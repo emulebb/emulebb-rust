@@ -116,7 +116,7 @@ async fn core_root_reads_preserve_cached_health_and_page_managed_resources() {
     core.metadata_store
         .clone()
         .replace_implicit_shared_directory_roots(&[emulebb_metadata::MetadataSharedDirectoryRoot {
-            path: path.to_string_lossy().into_owned(),
+            path: path.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,

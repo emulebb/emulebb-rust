@@ -327,7 +327,7 @@ pub use shared_directories::{
 };
 use shared_directories::{
     is_shared_file_ignore_rule, load_shared_file_ignore_policy, reload_progress_snapshot,
-    shared_directory_from_index, shared_file_ignore_rules,
+    shared_file_ignore_rules,
 };
 
 mod network_status_defaults;
@@ -643,11 +643,11 @@ impl EmulebbCore {
         }
         let transfer_root = transfer_root.as_ref().to_path_buf();
         let metadata_store = index.metadata_store();
-        let shared_directories = index
+        let shared_directories = metadata_store
             .shared_directory_roots()?
             .into_iter()
-            .map(|root| {
-                let mut root = shared_directory_from_index(root);
+            .map(|mut root| {
+                root.monitor_owned = false;
                 // Persisted intent is not a fresh filesystem health observation.
                 root.accessible = false;
                 root

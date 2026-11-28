@@ -1231,7 +1231,7 @@ async fn cached_offer_batch_preserves_a_copy_in_another_root() {
             &[&old_root, &other_root]
                 .into_iter()
                 .map(|path| emulebb_metadata::MetadataSharedDirectoryRoot {
-                    path: path.to_string_lossy().into_owned(),
+                    path: path.to_path_buf(),
                     watch_enabled: false,
                     monitor_owned: false,
                     shareable: true,

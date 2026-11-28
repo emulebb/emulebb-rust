@@ -102,7 +102,7 @@ async fn large_browse_publisher(root: &std::path::Path) -> Arc<Ed2kTransferRunti
     metadata
         .clone()
         .replace_shared_directory_roots(&[MetadataSharedDirectoryRoot {
-            path: library.to_string_lossy().into_owned(),
+            path: library.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,

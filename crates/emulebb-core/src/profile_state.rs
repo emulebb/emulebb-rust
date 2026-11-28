@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::{Category, CoreState, Friend, ServerInfo, SharedDirectoryRoot};
+use crate::{Category, CoreState, Friend, ServerInfo};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use emulebb_metadata::{MetadataCategory, MetadataFriend, MetadataServer, MetadataStore};
 
 pub(crate) fn load_core_state(
     metadata: &MetadataStore,
-    shared_directories: Vec<SharedDirectoryRoot>,
+    shared_directories: Vec<emulebb_metadata::MetadataSharedDirectoryRoot>,
 ) -> Result<CoreState> {
     let settings = crate::settings::RuntimeSettings::startup(metadata.load_app_settings()?);
     let categories = metadata

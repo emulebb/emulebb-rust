@@ -866,12 +866,12 @@ mod tests {
         resume.send(()).unwrap();
         worker.join().unwrap();
         let roots = store.implicit_shared_directory_roots().unwrap();
-        assert!(roots.iter().any(|root| root.path == "new-root"));
-        assert!(!roots.iter().any(|root| root.path == "old-root"));
+        assert!(roots.iter().any(|root| root.path == Path::new("new-root")));
+        assert!(!roots.iter().any(|root| root.path == Path::new("old-root")));
         assert!(
             roots
                 .iter()
-                .find(|root| root.path == "new-root")
+                .find(|root| root.path == Path::new("new-root"))
                 .is_some_and(|root| !root.accessible)
         );
     }

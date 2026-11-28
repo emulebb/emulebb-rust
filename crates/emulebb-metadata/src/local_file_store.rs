@@ -1182,7 +1182,7 @@ mod tests {
         let root = std::env::temp_dir();
         store
             .replace_shared_directory_roots(&[crate::MetadataSharedDirectoryRoot {
-                path: root.to_string_lossy().into_owned(),
+                path: root.to_path_buf(),
                 watch_enabled: false,
                 monitor_owned: false,
                 shareable: true,
@@ -1372,7 +1372,7 @@ mod tests {
         let root = std::env::temp_dir();
         store
             .replace_shared_directory_roots(&[crate::MetadataSharedDirectoryRoot {
-                path: root.to_string_lossy().into_owned(),
+                path: root.to_path_buf(),
                 watch_enabled: false,
                 monitor_owned: false,
                 shareable: true,

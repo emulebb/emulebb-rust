@@ -47,7 +47,7 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
     let root = std::env::temp_dir().join("owned-ingest-transaction");
     db.clone()
         .replace_shared_directory_roots(&[crate::MetadataSharedDirectoryRoot {
-            path: root.to_string_lossy().into_owned(),
+            path: root.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
@@ -284,7 +284,7 @@ fn fallback_rechecks_binding_changed_after_actual_recovery_transaction_abort() {
     let competing = MetadataStore::open(&database).unwrap();
     db.clone()
         .replace_shared_directory_roots(&[crate::MetadataSharedDirectoryRoot {
-            path: root.to_string_lossy().into_owned(),
+            path: root.to_path_buf(),
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
@@ -401,7 +401,7 @@ fn ingest_projection_and_copy_readers_skip_paired_exclusion_before_selecting_sib
     std::fs::create_dir(&root).unwrap();
     let mut db = MetadataStore::in_memory().unwrap();
     db.replace_shared_directory_roots(&[crate::MetadataSharedDirectoryRoot {
-        path: root.to_string_lossy().into_owned(),
+        path: root.to_path_buf(),
         watch_enabled: false,
         monitor_owned: false,
         shareable: true,

@@ -180,7 +180,7 @@ use tokio_util::sync::CancellationToken;
 use emulebb_metadata::NativeFileFingerprint;
 
 use crate::{
-    Category, Friend, Search, ServerInfo, SharedDirectoryRoot, Transfer,
+    Category, Friend, Search, ServerInfo, Transfer,
     download_source_registry::DownloadSourceRegistry, ed2k_dead_source_list::DeadSourceList,
 };
 
@@ -240,7 +240,7 @@ pub(crate) struct CoreState {
     /// negotiate every A4AF file, so file identity is deliberately absent.
     pub(crate) ed2k_direct_callback_last_sent:
         HashMap<crate::ed2k_sources::Ed2kDirectCallbackKey, Instant>,
-    pub(crate) shared_directories: Vec<SharedDirectoryRoot>,
+    pub(crate) shared_directories: Vec<emulebb_metadata::MetadataSharedDirectoryRoot>,
     pub(crate) monitor_shared_hashes: HashMap<PathBuf, MonitoredSharedFile>,
     pub(crate) kad_running: bool,
     /// Last time the periodic `sched:source_count` snapshot was emitted, so the

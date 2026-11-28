@@ -10,7 +10,7 @@ fn overlapping_roots_withdraw_independently_and_keep_hash_cache() {
     let nested = root.join("nested");
     let file = nested.join("Sample.bin");
     let roots = [&root, &nested].map(|path| MetadataSharedDirectoryRoot {
-        path: path.to_string_lossy().into_owned(),
+        path: path.to_path_buf(),
         watch_enabled: false,
         monitor_owned: false,
         shareable: true,
