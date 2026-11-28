@@ -166,17 +166,21 @@ fn component_limit(directory: &Path) -> io::Result<usize> {
 }
 
 /// Replace filesystem-reserved characters in a canonical name so it is safe to
-/// use as a single path component on Windows and POSIX. Strips trailing dots /
-/// spaces (invalid as a Windows file name) and never returns an empty name.
+/// use as a single path component on Windows and POSIX. Normalize common
+/// filename spacing, strip trailing dots and spaces, and protect device names.
 fn sanitize_file_name(name: &str) -> String {
-    let mut sanitized: String = name
-        .chars()
-        .map(|ch| match ch {
+    let mut sanitized = String::with_capacity(name.len());
+    for ch in name.chars() {
+        let ch = match ch {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
             ch if ch.is_control() => '_',
+            '\u{00a0}' | '\u{2003}' => ' ',
             ch => ch,
-        })
-        .collect();
+        };
+        if ch != ' ' || !sanitized.ends_with(' ') {
+            sanitized.push(ch);
+        }
+    }
     while sanitized.ends_with('.') || sanitized.ends_with(' ') {
         sanitized.pop();
     }
@@ -275,10 +279,10 @@ mod tests {
 
     #[test]
     fn normalized_path_separators_cannot_escape_the_delivery_directory() {
-        let canonical = crate::file_name::normalize_ed2k_file_name("%2e%2e%2f%2e%2e%5cfile.bin");
+        let canonical = crate::file_name::normalize_ed2k_file_name("%2e%2e%2f%2e%2e%5c%C3%A9.bin");
         let leaf = DeliveryLeaf::new(&canonical, 255, char::len_utf8).unwrap();
         let actual = leaf.candidate(0);
-        assert_eq!(actual, ".._.._file.bin");
+        assert_eq!(actual, ".._.._é.bin");
         assert_eq!(Path::new(&actual).components().count(), 1);
     }
 
@@ -296,6 +300,7 @@ mod tests {
     #[test]
     fn sanitize_replaces_reserved_characters() {
         assert_eq!(sanitize_file_name("a/b\\c:d*e?.bin"), "a_b_c_d_e_.bin");
+        assert_eq!(sanitize_file_name("a<>:\"/\\|?*b.bin"), "a_________b.bin");
         assert_eq!(sanitize_file_name("name."), "name");
         assert_eq!(sanitize_file_name("trailing  "), "trailing");
         assert_eq!(sanitize_file_name(""), "download");
@@ -310,6 +315,17 @@ mod tests {
         assert_eq!(sanitize_file_name("CONIN$.txt"), "CONIN$_.txt");
         assert_eq!(sanitize_file_name("conout$"), "conout$_");
         assert_eq!(sanitize_file_name("COM0.txt"), "COM0.txt");
+    }
+
+    #[test]
+    fn sanitize_collapses_filename_spacing_before_device_checks() {
+        assert_eq!(
+            sanitize_file_name("\u{2003}Sample  \u{00a0}Title.bin.\u{00a0}"),
+            "Sample Title.bin"
+        );
+        assert_eq!(sanitize_file_name("NUL\u{2003}.txt"), "NUL _.txt");
+        assert_eq!(sanitize_file_name(". \u{00a0}."), "download");
+        assert_eq!(sanitize_file_name("A+B_C=D.bin"), "A+B_C=D.bin");
     }
 
     #[test]
