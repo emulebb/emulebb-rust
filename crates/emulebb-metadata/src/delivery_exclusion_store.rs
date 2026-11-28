@@ -23,13 +23,21 @@ fn exclusion_path(path: &Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-pub(crate) fn is_excluded(conn: &Connection, path: &Path) -> Result<bool> {
-    let any: bool = conn
+pub(crate) fn has_exclusions(conn: &Connection) -> Result<bool> {
+    Ok(conn
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM download_delivery_exclusions)")?
-        .query_row([], |row| row.get(0))?;
-    if !any {
+        .query_row([], |row| row.get(0))?)
+}
+
+pub(crate) fn is_excluded(conn: &Connection, path: &Path) -> Result<bool> {
+    if !has_exclusions(conn)? {
         return Ok(false);
     }
+    path_is_excluded(conn, path)
+}
+
+/// Test a path when the caller already knows reservations exist.
+pub(crate) fn path_is_excluded(conn: &Connection, path: &Path) -> Result<bool> {
     let normalized = match exclusion_path(path) {
         Ok(path) => path,
         // WHY: If the parent cannot be resolved, an alias of a reserved path

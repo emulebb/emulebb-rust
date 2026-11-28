@@ -608,17 +608,14 @@ impl MetadataStore {
             "CREATE TEMP TABLE IF NOT EXISTS scanned_membership_paths(path_id INTEGER PRIMARY KEY);
             DELETE FROM temp.scanned_membership_paths;",
         )?;
+        // WHY: reservations share this transaction's snapshot. An empty table
+        // needs one test per root, and a populated table needs at most one
+        // lookup for both identities plus one for the canonical path.
+        let has_exclusions = crate::delivery_exclusion_store::has_exclusions(&tx)?;
         // WHY: admission is atomic, but its input need not be another complete
         // library allocation. Consume each scan record inside this transaction.
         for member in paths {
             let (path, relative, current_fingerprint) = member.borrow();
-            if crate::delivery_exclusion_store::identity_is_excluded(
-                &tx,
-                current_fingerprint.identity,
-            )? || crate::delivery_exclusion_store::is_excluded(&tx, path)?
-            {
-                continue;
-            }
             ensure!(
                 !relative.as_os_str().is_empty()
                     && !relative.is_absolute()
@@ -630,19 +627,22 @@ impl MetadataStore {
             let native_path = NativePath::from(path.as_path());
             // WHY: one atomic scan repeats these point operations for every
             // path. Reuse compiled statements while holding the metadata lock.
-            let cached: (i64, Vec<u8>,Option<crate::NativeFileIdentity>) = match tx.prepare_cached(
-                "SELECT local_file_instances.path_id, local_file_instances.verified_fingerprint,local_file_instances.secondary_identity
+            let (path_id, known_file_id, fingerprint_bytes, secondary) = match tx.prepare_cached(
+                "SELECT local_file_instances.path_id, local_file_instances.known_file_id,
+                        local_file_instances.verified_fingerprint, local_file_instances.secondary_identity
                  FROM local_file_instances
                  JOIN local_paths ON local_paths.id = local_file_instances.path_id
                  WHERE local_paths.platform = ?1 AND local_paths.native_path = ?2")?.query_row(
                 params![NativePath::platform(), native_path.storage_bytes()],
-                |row| Ok((row.get(0)?, row.get(1)?,crate::native_file::optional_identity_from_row(row,2)?)),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?, crate::native_file::optional_identity_from_row(row, 3)?)),
             ) {
                 Ok(cached) => cached,
                 Err(rusqlite::Error::QueryReturnedNoRows) => continue,
                 Err(error) => return Err(error.into()),
             };
-            let Some(stored_fingerprint) = NativeFileFingerprint::from_storage_bytes(&cached.1)
+            let Some(stored_fingerprint) =
+                NativeFileFingerprint::from_storage_bytes(&fingerprint_bytes)
             else {
                 continue;
             };
@@ -650,24 +650,30 @@ impl MetadataStore {
                 continue;
             }
             let evidence =
-                crate::NativeFileIdentityEvidence::new(current_fingerprint.identity, cached.2)?;
-            if crate::delivery_exclusion_store::evidence_is_excluded(&tx, evidence)? {
+                crate::NativeFileIdentityEvidence::new(current_fingerprint.identity, secondary)?;
+            if has_exclusions
+                && (crate::delivery_exclusion_store::evidence_is_excluded(&tx, evidence)?
+                    || crate::delivery_exclusion_store::path_is_excluded(&tx, path)?)
+            {
                 continue;
             }
-            let path_id = cached.0;
             tx.prepare_cached("INSERT OR IGNORE INTO temp.scanned_membership_paths VALUES(?1)")?
                 .execute([path_id])?;
             tx.prepare_cached(
                 "INSERT INTO shared_file_memberships(
                     root_id, path_id, known_file_id, relative_path, first_seen_at_s, last_seen_at_s, removed_at_s
-                 ) VALUES (?1, ?2, (SELECT known_file_id FROM local_file_instances WHERE path_id=?2), ?3, ?4, ?4, NULL)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, NULL)
                  ON CONFLICT(root_id, path_id) DO UPDATE SET
                     relative_path = excluded.relative_path,
                     last_seen_at_s = excluded.last_seen_at_s,
-                    removed_at_s = NULL")?.execute(
+                    removed_at_s = NULL
+                 WHERE shared_file_memberships.relative_path IS NOT excluded.relative_path
+                    OR shared_file_memberships.last_seen_at_s IS NOT excluded.last_seen_at_s
+                    OR shared_file_memberships.removed_at_s IS NOT NULL")?.execute(
                 params![
                     root_id,
                     path_id,
+                    known_file_id,
                     NativePath::from(relative.as_path()).display_path(),
                     now
                 ],
@@ -677,7 +683,7 @@ impl MetadataStore {
                  VALUES (?1, ?2)
                  ON CONFLICT(path_id) DO UPDATE SET verified_fingerprint = excluded.verified_fingerprint
                  WHERE session_verified_local_paths.verified_fingerprint IS NOT excluded.verified_fingerprint")?.execute(
-                params![path_id, cached.1],
+                params![path_id, fingerprint_bytes],
             )?;
         }
         tx.execute(
