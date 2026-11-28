@@ -75,6 +75,7 @@ enum NodesDatLayout {
 /// - **Version 1**: `[0][1][count]` + exact 25-byte entries
 /// - **Version 2**: `[0][2][count]` + exact 34-byte entries
 /// - **Version 3 normal**: `[0][3][edition=0][count]` + exact 34-byte entries
+///
 /// Version 3, edition 1 archives must use [`parse_bootstrap_only_nodes_dat`].
 ///
 /// Ordinary routing imports tolerate a truncated or extra tail after complete
