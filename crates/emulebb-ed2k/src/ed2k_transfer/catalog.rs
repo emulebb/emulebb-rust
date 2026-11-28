@@ -864,6 +864,18 @@ impl IndexedSharedCatalog {
         self.by_hash.get(&hash.0).map(|&idx| &self.entries[idx])
     }
 
+    pub(super) fn update_media(&mut self, hash: Ed2kHash, media: Ed2kMediaMetadata) -> bool {
+        let Some(&index) = self.by_hash.get(&hash.0) else {
+            return false;
+        };
+        let entry = &mut self.entries[index];
+        if entry.media == media {
+            return false;
+        }
+        entry.media = media;
+        true
+    }
+
     /// Insert, replace, or remove one verified catalog entry without rebuilding
     /// the complete by-hash index.
     ///

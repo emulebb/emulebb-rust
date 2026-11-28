@@ -1,4 +1,4 @@
-//! One retained preparation and binding unit; no asynchronous handoff.
+//! One retained preparation, binding, and optional enrichment unit.
 
 use super::super as transfer;
 use super::*;
@@ -152,9 +152,9 @@ impl LocalMutationRegistry {
         let (response, receive) = oneshot::channel();
         #[cfg(test)]
         let publication_gate = state.publication_gate.take();
-        Self::spawn_unit_reply(&mut state, capacity_lease, response, move |_capacity| {
-            // WHY: completion must release hashing admission before the
-            // caller can submit the next file, including after cancellation.
+        #[cfg(test)]
+        let media_gate = state.media_gate.take();
+        state.tasks.spawn_blocking(move || {
             let preparation = lease;
             let mut committed = false;
             let operation = || {
@@ -231,7 +231,6 @@ impl LocalMutationRegistry {
                         emulebb_metadata::MetadataLocalIngestContent {
                             content: &prepared.content,
                             recovery: &prepared.recovery,
-                            media: &prepared.media,
                         },
                         expected.as_ref(),
                         &jobs,
@@ -312,11 +311,15 @@ impl LocalMutationRegistry {
                 // The real prepared lease remains alive; no hashing or binding
                 // is replayed when fresh catalog evidence has to be retried.
                 publication.publish_prepared_pair(&hashes, &preparation)?;
-                Ok(prepared.summary)
+                Ok((
+                    prepared.summary,
+                    prepared.content.path,
+                    prepared.content.fingerprint,
+                ))
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation));
             let (result, status) = match outcome {
-                Ok(Ok(summary)) => (Ok(summary), 0),
+                Ok(Ok(published)) => (Ok(published), 0),
                 Ok(Err(error)) => {
                     let unknown = error.is::<emulebb_metadata::MetadataIngestCommitUncertain>()
                         || error.is::<LocalMutationError>()
@@ -339,7 +342,41 @@ impl LocalMutationRegistry {
                 dirty.store(true, Ordering::Release);
                 failed.store(true, Ordering::Release);
             }
-            (result, status)
+            match result {
+                Ok((summary, path, fingerprint)) => {
+                    let file_hash = summary.file_hash.clone();
+                    let name = summary.display_name.clone();
+                    let _ = response.send(Ok(summary));
+                    // WHY: the receipt can be consumed immediately, while the
+                    // same retained slot and preparation lease keep physical
+                    // work serialized and visible to cancellation and drain.
+                    let enrichment = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if transfer::ingest::native_file_fingerprint(&path).as_ref()
+                            != Some(&fingerprint)
+                        {
+                            return Ok(());
+                        }
+                        #[cfg(test)]
+                        if let Some((reached, release)) = media_gate {
+                            let _ = reached.send(());
+                            let _ = release.recv();
+                        }
+                        let media = transfer::media_metadata::extract_media_metadata(&path, &name);
+                        publication.publish_local_media(&file_hash, &path, &fingerprint, media)
+                    }));
+                    match enrichment {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::warn!(%error, "local media enrichment failed"),
+                        Err(_) => tracing::warn!("local media enrichment panicked"),
+                    }
+                }
+                Err(error) => {
+                    drop(preparation);
+                    drop(capacity_lease);
+                    let _ = response.send(Err(error));
+                }
+            }
+            status
         });
         Ok(receive)
     }

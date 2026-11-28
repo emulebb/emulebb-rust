@@ -59,7 +59,6 @@ pub struct LocalIngestOptions<'a> {
 pub(super) struct PreparedLocalIngest {
     pub content: MetadataVerifiedLocalContent,
     pub recovery: emulebb_metadata::MetadataAichRecoverySet,
-    pub media: emulebb_metadata::MetadataTransferMediaMetadata,
     pub summary: Ed2kLocalIngestSummary,
 }
 
@@ -95,7 +94,8 @@ impl Ed2kTransferRuntime {
     }
 
     /// One retained blocking unit owns preparation, SQL, and publication after
-    /// admission. Dropping this future cannot detach a metadata-store owner.
+    /// admission. The receipt confirms verified publication; optional media
+    /// enrichment can finish afterward under the same filesystem admission.
     pub async fn ingest_local_file_owned(
         &self,
         source_path: &Path,
@@ -140,9 +140,7 @@ impl Ed2kTransferRuntime {
     }
 }
 
-/// Runs only inside the registry's retained blocking unit. The representation
-/// lease covers hash buffers; Symphonia's aggregate parser allocation is not
-/// bounded by that lease. Its actual execution is nevertheless joined at drain.
+/// Hash under the registry's retained preparation lease.
 pub(super) fn prepare_local_ingest(
     source_path: &Path,
     display_name: &str,
@@ -265,21 +263,9 @@ pub(super) fn prepare_local_ingest(
             hashsets.aich_hashset.part_hashes
         },
     };
-    // Preserve all existing format/fallback readers. Nothing holds publication
-    // locks while the parser owns its format-specific allocations.
-    let media = super::media_metadata::extract_media_metadata(source_path, display_name);
-    anyhow::ensure!(
-        native_file_fingerprint(source_path).as_ref() == Some(&source_fingerprint),
-        "local ingest source changed during media preparation"
-    );
-    let media = super::transfer_sql::media_to_metadata(
-        &media,
-        super::transfer_sql::MEDIA_METADATA_EXTRACTOR_VERSION,
-    );
     Ok(PreparedLocalIngest {
         content,
         recovery,
-        media,
         summary: Ed2kLocalIngestSummary {
             file_hash,
             display_name: display_name.to_owned(),

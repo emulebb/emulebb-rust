@@ -73,6 +73,67 @@ async fn reached(ready: tokio::sync::oneshot::Receiver<()>) {
 }
 
 #[tokio::test]
+async fn verified_share_is_published_before_media_and_changed_sources_are_not_enriched() {
+    let wave = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    for replace in [false, true] {
+        let (runtime, root) = runtime("owned-ingest-media");
+        let path = root.join("sample.wav");
+        fs::write(&path, wave).unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        runtime.local_mutations.install_media_gate(started, gate);
+
+        let summary = tokio::time::timeout(
+            Duration::from_secs(10),
+            share(&runtime, &root, "sample.wav"),
+        )
+        .await
+        .expect("verified ingest receipt must not wait for the parser")
+        .unwrap();
+        reached(ready).await;
+        let hash = summary.file_hash.parse().unwrap();
+        assert_eq!(
+            runtime
+                .shared_catalog
+                .read()
+                .await
+                .entry_by_hash(&hash)
+                .unwrap()
+                .media,
+            Ed2kMediaMetadata::default()
+        );
+        if replace {
+            // Keep parseable data so dropping stale tags depends on identity.
+            let mut replacement = wave.to_vec();
+            replacement.extend_from_slice(b"different content");
+            fs::write(&path, replacement).unwrap();
+        }
+        release.send(()).unwrap();
+        runtime.drain_local_mutations().await.unwrap();
+        let stored = runtime
+            .metadata
+            .transfer_media_metadata(&summary.file_hash)
+            .unwrap()
+            .unwrap();
+        let expected = if replace { "" } else { "PCM" };
+        assert_eq!(stored.codec, expected);
+        assert_eq!(
+            runtime
+                .shared_catalog
+                .read()
+                .await
+                .entry_by_hash(&hash)
+                .unwrap()
+                .media
+                .codec,
+            expected
+        );
+        drop(runtime);
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn cancelled_hash_and_cancelled_drain_retain_actual_ingest_until_publication() {
     let (runtime, root) = runtime("owned-ingest-cancel-hash");
     let path = root.join("sample.bin");
