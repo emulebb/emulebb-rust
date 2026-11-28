@@ -568,19 +568,54 @@ fn kad_source_publication_status(
 }
 
 pub(crate) fn canonical_shared_directory_root(path: &str) -> Result<String> {
-    let path = path.trim();
-    ensure!(!path.is_empty(), "path must not be empty");
+    ensure!(!path.trim().is_empty(), "path must not be empty");
     let canonical = fs::canonicalize(long_path(Path::new(path)))
         .with_context(|| format!("failed to resolve {path}"))?;
     let metadata = fs::metadata(&canonical)
         .with_context(|| format!("failed to inspect {}", canonical.display()))?;
     ensure!(metadata.is_dir(), "path is not a directory");
-    Ok(normal_path_display(canonical.display().to_string()))
+    // WHY: this API stores a Unicode path. An escaped or lossy label would
+    // point at a different directory after reopening the configuration.
+    emulebb_ed2k::long_path::normal_path(&canonical)
+        .to_str()
+        .map(str::to_owned)
+        .context("resolved shared directory path cannot be represented as Unicode")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn root_resolution_preserves_spaces_and_rejects_unrepresentable_symlink_targets() {
+        use std::{
+            ffi::OsString,
+            os::unix::{ffi::OsStringExt, fs::symlink},
+        };
+
+        let scratch = std::env::temp_dir().join(format!("emulebb-root-{}", uuid::Uuid::new_v4()));
+        let spaced = scratch.join("shared ");
+        fs::create_dir_all(&spaced).unwrap();
+        assert_eq!(
+            PathBuf::from(canonical_shared_directory_root(spaced.to_str().unwrap()).unwrap()),
+            spaced.canonicalize().unwrap()
+        );
+
+        let native = scratch.join(OsString::from_vec(b"native-\xff".to_vec()));
+        // macOS volumes can reject invalid UTF-8 names at creation.
+        if fs::create_dir(&native).is_ok() {
+            let alias = scratch.join("alias");
+            symlink(&native, &alias).unwrap();
+            let error = canonical_shared_directory_root(alias.to_str().unwrap()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot be represented as Unicode")
+            );
+        }
+        fs::remove_dir_all(scratch).unwrap();
+    }
 
     #[test]
     fn publication_seconds_preserve_epoch_zero_and_last_success_after_failure() {

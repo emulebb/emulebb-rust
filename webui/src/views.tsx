@@ -1072,11 +1072,10 @@ export function SharingView(props: {
   const sharedFileCount = props.sharedFileCount;
 
   const addRoot = async () => {
-    const nextPath = path.trim();
-    if (!nextPath || pathError) {
+    if (!path.trim() || pathError) {
       return;
     }
-    await props.client.post("library/roots", { path: nextPath, watchEnabled: watchNewRoot });
+    await props.client.post("library/roots", { path, watchEnabled: watchNewRoot });
     setPath("");
     setWatchNewRoot(false);
   };
