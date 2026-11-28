@@ -351,8 +351,13 @@ impl LocalMutationRegistry {
                     // same retained slot and preparation lease keep physical
                     // work serialized and visible to cancellation and drain.
                     let enrichment = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if transfer::ingest::native_file_fingerprint(&path).as_ref()
-                            != Some(&fingerprint)
+                        let Ok(file) = transfer::ingest::open_regular_file_without_follow(&path)
+                        else {
+                            return Ok(());
+                        };
+                        if file.metadata().ok().and_then(|metadata| {
+                            transfer::ingest::native_file_fingerprint_from_handle(&file, &metadata)
+                        }).as_ref() != Some(&fingerprint)
                         {
                             return Ok(());
                         }
@@ -361,7 +366,9 @@ impl LocalMutationRegistry {
                             let _ = reached.send(());
                             let _ = release.recv();
                         }
-                        let media = transfer::media_metadata::extract_media_metadata(&path, &name);
+                        let media = transfer::media_metadata::extract_open_media_metadata(
+                            file, &name, fingerprint.size_bytes,
+                        );
                         publication.publish_local_media(&file_hash, &path, &fingerprint, media)
                     }));
                     match enrichment {

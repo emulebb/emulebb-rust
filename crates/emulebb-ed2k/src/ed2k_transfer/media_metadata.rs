@@ -34,23 +34,33 @@ const MAGIC_SNIFF_BYTES: usize = 12;
 const MEDIA_MAGIC_SNIFF_BYTES: usize = 4 * 1024;
 
 pub(super) fn extract_media_metadata(path: &Path, display_name: &str) -> Ed2kMediaMetadata {
-    let extension = display_name
-        .rsplit_once('.')
-        .map(|(_, extension)| extension.to_ascii_lowercase())
-        .unwrap_or_default();
-    let Ok(mut file) = File::open(path) else {
+    let Ok(file) = File::open(path) else {
         return Ed2kMediaMetadata::default();
     };
     let Ok(file_size) = file.metadata().map(|metadata| metadata.len()) else {
         return Ed2kMediaMetadata::default();
     };
+    extract_open_media_metadata(file, display_name, file_size)
+}
+
+/// Read the header and any format metadata from the same opened file.
+pub(super) fn extract_open_media_metadata(
+    mut file: File,
+    display_name: &str,
+    file_size: u64,
+) -> Ed2kMediaMetadata {
+    let extension = display_name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
     let uses_media_parser = extension_uses_media_parser(&extension);
     let sniff_bytes = if uses_media_parser {
         MEDIA_MAGIC_SNIFF_BYTES
     } else {
         MAGIC_SNIFF_BYTES
     };
-    let mut prefix = Vec::with_capacity(file_size.min(MAX_PREFIX_BYTES) as usize);
+    let prefix_capacity = file_size.min(MAX_PREFIX_BYTES) as usize;
+    let mut prefix = Vec::with_capacity(prefix_capacity.min(sniff_bytes));
     if file
         .by_ref()
         .take(sniff_bytes as u64)
@@ -77,6 +87,8 @@ pub(super) fn extract_media_metadata(path: &Path, display_name: &str) -> Ed2kMed
         // metadata operation.
         return Ed2kMediaMetadata::default();
     }
+    // WHY: allocate the full prefix only after magic justifies a parser.
+    prefix.reserve_exact(prefix_capacity.saturating_sub(prefix.len()));
     let remaining_prefix_bytes = MAX_PREFIX_BYTES.saturating_sub(prefix.len() as u64);
     if file
         .by_ref()
@@ -86,7 +98,7 @@ pub(super) fn extract_media_metadata(path: &Path, display_name: &str) -> Ed2kMed
     {
         return Ed2kMediaMetadata::default();
     }
-    let mut media = extract_symphonia_audio(path, &extension, file_size).unwrap_or_default();
+    let mut media = extract_symphonia_audio(&file, &extension, file_size).unwrap_or_default();
     let legacy = match extension.as_str() {
         "mp3" | "mp2" | "mp1" | "mpa" => extract_mpeg_audio(&mut file, &prefix, file_size),
         "wav" | "avi" => extract_riff(&prefix, file_size),
@@ -177,7 +189,7 @@ fn extension_matches_media_magic(extension: &str, prefix: &[u8]) -> bool {
 }
 
 fn extract_symphonia_audio(
-    path: &Path,
+    file: &File,
     extension: &str,
     file_size: u64,
 ) -> Option<Ed2kMediaMetadata> {
@@ -208,7 +220,11 @@ fn extract_symphonia_audio(
         return None;
     }
 
-    let source = MediaSourceStream::new(Box::new(File::open(path).ok()?), Default::default());
+    // WHY: resolving the pathname again could open a replacement after the
+    // sniff. The duplicate shares the offset, so rewind for the demuxer.
+    let mut source_file = file.try_clone().ok()?;
+    source_file.rewind().ok()?;
+    let source = MediaSourceStream::new(Box::new(source_file), Default::default());
     let mut hint = Hint::new();
     hint.with_extension(extension);
     let metadata_options = MetadataOptions::default().limit_visual_bytes(Limit::Maximum(0));
