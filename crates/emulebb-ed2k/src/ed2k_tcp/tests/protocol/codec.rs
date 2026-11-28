@@ -836,6 +836,32 @@ fn hashset_answer2_roundtrip_preserves_modern_md4_and_aich_sections() {
 }
 
 #[test]
+fn hashset_answer2_omits_unavailable_or_incomplete_md4_sections() {
+    let hash = [[0x11; 16]; 2];
+    let aich = super::Ed2kAichHashset {
+        master_hash: [0x7D; 20],
+        part_hashes: vec![[0x55; 20], [0x66; 20]],
+    };
+    for (file_size, md4) in [
+        (Some(ED2K_PART_SIZE + 1), None),
+        (Some(ED2K_PART_SIZE + 1), Some(&hash[..0])),
+        (Some(ED2K_PART_SIZE + 1), Some(&hash[..1])),
+        (Some(ED2K_PART_SIZE - 1), Some(&hash[..0])),
+        (None, Some(&hash[..])),
+    ] {
+        let identifier = super::Ed2kFileIdentifier {
+            file_hash: Ed2kHash([0x44; 16]),
+            file_size,
+            aich_root: Some(aich.master_hash),
+        };
+        let packet = super::encode_hashset_answer2(&identifier, md4, Some(&aich)).unwrap();
+        let answer = super::decode_hashset_answer2(&packet[6..]).unwrap();
+        assert!(answer.md4_hashset.is_none());
+        assert_eq!(answer.aich_hashset.as_ref(), Some(&aich));
+    }
+}
+
+#[test]
 fn hashset_answer2_rejects_mismatched_aich_section_root() {
     let file_identifier = super::Ed2kFileIdentifier {
         file_hash: Ed2kHash([0x44; 16]),
