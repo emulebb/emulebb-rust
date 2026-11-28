@@ -1,9 +1,11 @@
+use std::collections::HashMap;
+
 use anyhow::{Context, Result, anyhow, ensure};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 
 use crate::{
-    MetadataCurrentSharedFile, MetadataDownloadHistoryEntry, native_path::path_from_row,
-    store::decode_fixed_hex, transfer_model::MetadataTransferManifest,
+    MetadataCurrentSharedFile, MetadataDownloadHistoryEntry, MetadataSharedCopyCandidate,
+    native_path::path_from_row, store::decode_fixed_hex, transfer_model::MetadataTransferManifest,
     transfer_store::optional_fingerprint_from_row,
 };
 
@@ -74,6 +76,63 @@ impl super::MetadataStore {
             source_path: path_from_row(row, 4, 5)?,
             source_fingerprint: optional_fingerprint_from_row(row, 6)?,
         }))
+    }
+
+    /// Read the first eligible native path for each hash in a catalog page.
+    /// Callers must check it on disk and try later copies if it is stale.
+    pub fn first_catalog_rebuild_sources(
+        &self,
+        file_hashes: &[&str],
+    ) -> Result<HashMap<String, MetadataSharedCopyCandidate>> {
+        ensure!(
+            file_hashes.len() <= 256,
+            "catalog source page exceeds 256 hashes"
+        );
+        if file_hashes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let hashes = file_hashes
+            .iter()
+            .map(|hash| decode_fixed_hex(hash, 16, "ED2K hash"))
+            .collect::<Result<Vec<_>>>()?;
+        let placeholders = vec!["?"; hashes.len()].join(",");
+        let representative = crate::local_catalog::representative_path_with_order(
+            false,
+            "candidate_paths.native_path",
+        );
+        let sql = format!(
+            "SELECT lower(hex(known_files.ed2k_hash)), i.path_id, i.size_bytes,
+                    p.platform, length(p.native_path), length(i.verified_fingerprint),
+                    p.native_path, i.verified_fingerprint
+             FROM known_files
+             JOIN library_files l ON l.known_file_id = known_files.id
+             JOIN local_file_instances i ON i.path_id = ({representative})
+             JOIN local_paths p ON p.id = i.path_id
+             WHERE known_files.ed2k_hash IN ({placeholders}) AND known_files.sharing_enabled = 1"
+        );
+        let conn = self.connection()?;
+        let mut statement = conn.prepare_cached(&sql)?;
+        let mut rows = statement.query(params_from_iter(hashes.iter()))?;
+        let mut result = HashMap::with_capacity(hashes.len());
+        while let Some(row) = rows.next()? {
+            let path_bytes: i64 = row.get(4)?;
+            let fingerprint_bytes: Option<i64> = row.get(5)?;
+            ensure!(
+                (1..=65_536).contains(&path_bytes)
+                    && fingerprint_bytes.is_none_or(|bytes| (0..=1024).contains(&bytes)),
+                "shared copy exceeds reconciliation budget"
+            );
+            result.insert(
+                row.get(0)?,
+                MetadataSharedCopyCandidate {
+                    path_id: row.get(1)?,
+                    file_size: crate::sql_value::unsigned::<u64>(row, 2)?,
+                    source_path: path_from_row(row, 3, 6)?,
+                    source_fingerprint: optional_fingerprint_from_row(row, 7)?,
+                },
+            );
+        }
+        Ok(result)
     }
 
     pub fn current_shared_files_by_hash(

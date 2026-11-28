@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use emulebb_metadata::{
@@ -301,6 +302,13 @@ pub(super) fn completed_catalog_from_metadata_store(
 ) -> Result<Option<super::IndexedSharedCatalog>> {
     let mut catalog = super::IndexedSharedCatalog::default();
     let mut after = None;
+    let started = Instant::now();
+    let mut pages = 0;
+    let mut candidates = 0;
+    let mut stale_copies = 0;
+    let mut metadata_read = Duration::ZERO;
+    let mut native_verify = Duration::ZERO;
+    let mut session_verify = Duration::ZERO;
     loop {
         if !keep_running() {
             return Ok(None);
@@ -310,6 +318,12 @@ pub(super) fn completed_catalog_from_metadata_store(
             after.as_deref(),
             super::STARTUP_SHARED_CATALOG_BATCH,
         )?;
+        pages += 1;
+        candidates += page.candidate_count;
+        stale_copies += page.stale_copy_fallbacks;
+        metadata_read += page.metadata_read;
+        native_verify += page.native_verify;
+        session_verify += page.session_verify;
         for entry in page.entries {
             catalog.push(entry);
         }
@@ -319,6 +333,16 @@ pub(super) fn completed_catalog_from_metadata_store(
         anyhow::ensure!(page.cursor > after, "catalog page did not advance");
         after = page.cursor;
     }
+    tracing::info!(
+        pages,
+        candidates,
+        stale_copies,
+        metadata_read_ms = metadata_read.as_millis(),
+        native_verify_ms = native_verify.as_millis(),
+        session_verify_ms = session_verify.as_millis(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "completed share catalog metadata pass"
+    );
     Ok(Some(catalog))
 }
 
@@ -327,6 +351,11 @@ pub(super) struct CompletedCatalogPage {
     pub entries: Vec<Ed2kSharedEntry>,
     pub cursor: Option<String>,
     pub has_more: bool,
+    candidate_count: usize,
+    stale_copy_fallbacks: usize,
+    metadata_read: Duration,
+    native_verify: Duration,
+    session_verify: Duration,
 }
 
 pub(super) fn completed_catalog_page_from_metadata_store(
@@ -335,8 +364,10 @@ pub(super) fn completed_catalog_page_from_metadata_store(
     limit: usize,
 ) -> Result<CompletedCatalogPage> {
     anyhow::ensure!((1..=256).contains(&limit), "invalid catalog page size");
+    let read_started = Instant::now();
     let complete = metadata.completed_transfer_catalog_entries_after(after_hash, limit)?;
     let local = metadata.active_local_catalog_page(after_hash, limit)?;
+    let mut metadata_read = read_started.elapsed();
     // WHY: a provider may stop at its byte allowance before reaching the row
     // limit. Advancing past either returned frontier could skip its next rows.
     // Only empty input establishes exhaustion; rejected stale candidates still
@@ -363,17 +394,52 @@ pub(super) fn completed_catalog_page_from_metadata_store(
     let candidates = by_hash.into_values().take(limit).collect::<Vec<_>>();
     let cursor = candidates.last().map(|entry| entry.file_hash.clone());
     let has_more = cursor.is_some();
-    let mut entries = Vec::with_capacity(candidates.len());
+    let candidate_count = candidates.len();
+    let hash_refs = candidates
+        .iter()
+        .map(|entry| entry.file_hash.as_str())
+        .collect::<Vec<_>>();
+    let read_started = Instant::now();
+    let mut sources = metadata.first_catalog_rebuild_sources(&hash_refs)?;
+    metadata_read += read_started.elapsed();
+    let mut native_verify = Duration::ZERO;
+    let mut session_verify = Duration::ZERO;
+    let mut stale_copy_fallbacks = 0;
+    let mut entries = Vec::with_capacity(candidate_count);
     for mut entry in candidates {
-        if metadata.library_sharing_enabled(&entry.file_hash)? != Some(true) {
-            continue;
-        }
-        let Some(source) = super::duplicate::first_present_source(
-            metadata.current_shared_files_by_hash(&entry.file_hash)?,
-        ) else {
+        let Some(candidate) = sources.remove(&entry.file_hash) else {
             continue;
         };
-        if !metadata.mark_session_verified_local_path(&source.metadata_path, &source.fingerprint)? {
+        let verify_started = Instant::now();
+        let preferred = super::duplicate::present_source(
+            candidate.source_path,
+            candidate.file_size,
+            candidate.source_fingerprint,
+        );
+        native_verify += verify_started.elapsed();
+        let source = match preferred {
+            Some(source) => Some(source),
+            None => {
+                // WHY: native-path order selects the preferred copy. A stale
+                // path must not hide a later copy whose fingerprint still matches.
+                stale_copy_fallbacks += 1;
+                let read_started = Instant::now();
+                let copies = metadata.current_shared_files_by_hash(&entry.file_hash)?;
+                metadata_read += read_started.elapsed();
+                let verify_started = Instant::now();
+                let source = super::duplicate::first_present_source(copies);
+                native_verify += verify_started.elapsed();
+                source
+            }
+        };
+        let Some(source) = source else {
+            continue;
+        };
+        let verify_started = Instant::now();
+        let admitted = metadata
+            .mark_session_verified_local_path(&source.metadata_path, &source.fingerprint)?;
+        session_verify += verify_started.elapsed();
+        if !admitted {
             continue;
         }
         if let Some(name) =
@@ -387,6 +453,11 @@ pub(super) fn completed_catalog_page_from_metadata_store(
         entries,
         cursor,
         has_more,
+        candidate_count,
+        stale_copy_fallbacks,
+        metadata_read,
+        native_verify,
+        session_verify,
     })
 }
 

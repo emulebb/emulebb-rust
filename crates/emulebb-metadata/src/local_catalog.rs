@@ -92,6 +92,13 @@ pub(crate) const COLUMNS: &str = r#"lower(hex(known_files.ed2k_hash)), known_fil
 "#;
 
 pub(crate) fn representative_path(verified_only: bool) -> String {
+    representative_path_with_order(
+        verified_only,
+        "candidate_paths.platform, candidate_paths.native_path",
+    )
+}
+
+pub(crate) fn representative_path_with_order(verified_only: bool, order: &'static str) -> String {
     let verified = if verified_only {
         "AND EXISTS (SELECT 1 FROM temp.session_verified_local_paths v
          WHERE v.path_id = candidate.path_id AND v.verified_fingerprint = candidate.verified_fingerprint)"
@@ -107,7 +114,7 @@ pub(crate) fn representative_path(verified_only: bool) -> String {
               WHERE m.path_id = candidate.path_id AND m.removed_at_s IS NULL
                 AND r.enabled = 1 AND r.deleted_at_s IS NULL AND r.accessible = 1 AND r.shareable = 1)
           {verified}
-        ORDER BY candidate_paths.platform, candidate_paths.native_path LIMIT 1"), verified=verified)
+        ORDER BY {order} LIMIT 1"), verified=verified, order=order)
 }
 
 pub(crate) fn catalog_sql(exact: bool, verified_only: bool, instances: bool) -> String {
