@@ -22,12 +22,12 @@ use crate::{
 };
 
 use super::super::super::codec::{
-    SourceExchangePeer, decode_exact_file_hash_payload, decode_file_hash_payload,
-    decode_hashset_request2, decode_multipacket_filename_ext_info,
+    MAX_SOURCE_EXCHANGE_ENTRIES, SourceExchangePeer, decode_exact_file_hash_payload,
+    decode_file_hash_payload, decode_hashset_request2, decode_multipacket_filename_ext_info,
     decode_request_filename_ext_info, decode_request_sources_payload, encode_aich_file_hash_answer,
     encode_answer_sources2, encode_file_desc, encode_file_req_ans_nofil, encode_file_status,
     encode_hashset_answer, encode_hashset_answer2, encode_multipacket_answer,
-    encode_multipacket_ext2_answer, encode_request_filename_answer, source_exchange_entry_count,
+    encode_multipacket_ext2_answer, encode_request_filename_answer,
 };
 
 const SOURCE_EXCHANGE_RARE_FILE_MAX_SOURCES: usize = 50;
@@ -180,11 +180,12 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_ext2_request(
                 let sources = source_exchange_peers(
                     transfer_runtime,
                     &requested,
+                    used_version,
                     peer_addr.ip(),
                     requester_file_state.as_ref(),
                 )
                 .await?;
-                if source_exchange_entry_count(used_version, &sources) == 0 {
+                if sources.is_empty() {
                     continue;
                 }
                 let reply = encode_answer_sources2(&requested, used_version, &sources)?;
@@ -539,11 +540,12 @@ pub(in crate::ed2k_tcp) async fn handle_source_request(
         let sources = source_exchange_peers(
             transfer_runtime,
             &requested,
+            used_version,
             peer_addr.ip(),
             requester_file_state,
         )
         .await?;
-        if source_exchange_entry_count(used_version, &sources) == 0 {
+        if sources.is_empty() {
             return Ok(Some(requested));
         }
         let reply = encode_answer_sources2(&requested, used_version, &sources)?;
@@ -592,11 +594,12 @@ async fn answer_source_request_subpacket<'a>(
     let sources = source_exchange_peers(
         context.transfer_runtime,
         requested,
+        used_version,
         context.peer_addr.ip(),
         requester_file_state,
     )
     .await?;
-    if source_exchange_entry_count(used_version, &sources) == 0 {
+    if sources.is_empty() {
         return Ok(remaining);
     }
     let reply = encode_answer_sources2(requested, used_version, &sources)?;
@@ -675,34 +678,25 @@ async fn source_exchange_source_count(
 async fn source_exchange_peers(
     transfer_runtime: &Ed2kTransferRuntime,
     requested: &Ed2kHash,
+    version: u8,
     exclude_ip: IpAddr,
     requester_file_state: Option<&RequesterFileState>,
 ) -> Result<Vec<SourceExchangePeer>> {
     let requester_part_status =
         requester_file_state.and_then(|state| state.part_status_for(requested));
-    // The eD2k peer plane is IPv4-only; a non-IPv4 requester (never produced by
-    // this stack) excludes nothing.
-    let IpAddr::V4(exclude_ipv4) = exclude_ip else {
-        return source_exchange_peers_excluding(
-            transfer_runtime,
-            requested,
-            None,
-            requester_part_status,
-        )
-        .await;
+    let exclude_ipv4 = match exclude_ip {
+        IpAddr::V4(ip) => Some(ip),
+        _ => None,
     };
     source_exchange_peers_excluding(
         transfer_runtime,
         requested,
-        Some(exclude_ipv4),
+        version,
+        exclude_ipv4,
         requester_part_status,
     )
     .await
 }
-
-/// Max sources advertised in one OP_ANSWERSOURCES(2) reply (eMule
-/// `CreateSrcInfoPacket` caps at `nCount > 500`, i.e. it emits up to 501).
-const MAX_SOURCE_EXCHANGE_ENTRIES: usize = 501;
 
 /// Check the endpoint of a source already classified as directly reachable.
 fn source_exchange_eligible(ip: Ipv4Addr, tcp_port: u16, exclude_ipv4: Option<Ipv4Addr>) -> bool {
@@ -733,6 +727,7 @@ fn source_is_useful_to_requester(
 async fn source_exchange_peers_excluding(
     transfer_runtime: &Ed2kTransferRuntime,
     requested: &Ed2kHash,
+    version: u8,
     exclude_ipv4: Option<Ipv4Addr>,
     requester_part_status: Option<&[bool]>,
 ) -> Result<Vec<SourceExchangePeer>> {
@@ -784,7 +779,7 @@ async fn source_exchange_peers_excluding(
                 Some(None) => continue,
                 None => (entry.user_hash, entry.connect_options),
             };
-            peers.push(SourceExchangePeer {
+            let peer = SourceExchangePeer {
                 ip: entry.ip.octets(),
                 low_client_id: None,
                 tcp_port: entry.tcp_port,
@@ -792,7 +787,13 @@ async fn source_exchange_peers_excluding(
                 server_port: server.map_or(0, |addr| addr.port()),
                 user_hash,
                 connect_options,
-            });
+            };
+            // WHY: a persisted endpoint may lack the identity required by
+            // this SX version. Only encodable entries consume reply capacity.
+            if !peer.can_advertise(version) {
+                continue;
+            }
+            peers.push(peer);
             if peers.len() == MAX_SOURCE_EXCHANGE_ENTRIES {
                 break;
             }
@@ -812,6 +813,7 @@ async fn source_exchange_peers_excluding(
                     connect_options,
                 })
             })
+            .filter(|peer| peer.can_advertise(version))
             .take(MAX_SOURCE_EXCHANGE_ENTRIES.saturating_sub(peers.len())),
     );
     Ok(peers)
@@ -929,6 +931,80 @@ mod tests {
             None
         ));
         assert!(!source_exchange_eligible(Ipv4Addr::UNSPECIFIED, 4662, None));
+    }
+
+    #[tokio::test]
+    async fn source_exchange_cap_counts_only_encodable_peers() {
+        use emulebb_metadata::{MetadataDownloadPeerDelta, MetadataStore, MetadataTransferSource};
+
+        let root = crate::paths::unique_test_dir("sx2-encodable-source-cap");
+        let metadata = MetadataStore::in_memory().unwrap();
+        let runtime =
+            Ed2kTransferRuntime::load_or_create_with_metadata(&root, metadata.clone()).unwrap();
+        let hash = Ed2kHash([0x41; 16]);
+        let job = crate::ed2k_transfer::test_support::admit_download_job(
+            &runtime,
+            hash,
+            "Sample.bin".to_owned(),
+            32,
+        );
+        for index in 0..MAX_SOURCE_EXCHANGE_ENTRIES {
+            let source = MetadataTransferSource {
+                ip: "198.51.100.8".to_owned(),
+                tcp_port: 1000 + u16::try_from(index).unwrap(),
+                user_hash: None,
+                connect_options: None,
+                file_comment: String::new(),
+                file_rating: 0,
+            };
+            metadata
+                .apply_download_peer_delta(
+                    job.token,
+                    &MetadataDownloadPeerDelta::Source {
+                        source,
+                        description_only: false,
+                    },
+                )
+                .unwrap();
+        }
+        let server: std::net::SocketAddrV4 = "192.0.2.40:4661".parse().unwrap();
+        metadata
+            .apply_download_peer_delta(
+                job.token,
+                &MetadataDownloadPeerDelta::RoutedSource {
+                    source: MetadataTransferSource {
+                        ip: "203.0.113.9".to_owned(),
+                        tcp_port: 4662,
+                        user_hash: Some(hex::encode([0x22; 16])),
+                        connect_options: Some(0x03),
+                        file_comment: String::new(),
+                        file_rating: 0,
+                    },
+                    route: MetadataDownloadSourceRoute::DirectWithServer(server),
+                },
+            )
+            .unwrap();
+
+        // SX2 version 1 can use the first page's anonymous rows, while V4
+        // requires a hash and must reach the server-qualified row behind them.
+        let old = source_exchange_peers_excluding(&runtime, &hash, 1, None, None)
+            .await
+            .unwrap();
+        assert_eq!(old.len(), MAX_SOURCE_EXCHANGE_ENTRIES);
+        assert!(old.iter().all(|peer| peer.user_hash.is_none()));
+        let modern = source_exchange_peers_excluding(&runtime, &hash, 4, None, None)
+            .await
+            .unwrap();
+        assert_eq!(modern.len(), 1);
+        let packet = encode_answer_sources2(&hash, 4, &modern).unwrap();
+        let (_, encoded) =
+            crate::ed2k_tcp::codec::decode_answer_sources2_payload(&packet[6..]).unwrap();
+        assert_eq!(encoded, modern);
+        assert_eq!(
+            encoded[0].server_ip,
+            u32::from_le_bytes(server.ip().octets())
+        );
+        assert_eq!(encoded[0].server_port, server.port());
     }
 
     #[test]

@@ -36,9 +36,9 @@ pub(super) use file_status::{
     validate_file_status_part_count,
 };
 pub(super) use source_exchange::{
-    SourceExchangePeer, decode_answer_sources_payload, decode_answer_sources2_payload,
-    decode_request_sources_payload, encode_answer_sources2, encode_request_sources2,
-    encode_request_sources2_subpayload, source_exchange_entry_count,
+    MAX_SOURCE_EXCHANGE_ENTRIES, SourceExchangePeer, decode_answer_sources_payload,
+    decode_answer_sources2_payload, decode_request_sources_payload, encode_answer_sources2,
+    encode_request_sources2, encode_request_sources2_subpayload,
 };
 // SX1 live encoders are no longer used in production (source exchange is SX2-only,
 // REF-002 / sx1-live-source-exchange omission); kept for codec round-trip tests.
