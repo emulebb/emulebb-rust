@@ -2,7 +2,7 @@ use super::{
     DhtNode,
     contact_helpers::{addr_from_contact, bootstrap_ready_with_contacts},
 };
-use crate::bootstrap::{BootstrapContact, parse_nodes_text};
+use crate::bootstrap::{BootstrapContact, BootstrapOnlyNodes, parse_nodes_text};
 use crate::error::DhtError;
 use emulebb_kad_net::{NetError, RpcWorkClass};
 use emulebb_kad_proto::{KadPacket, KadUdpKey, NodeId, opcode};
@@ -20,12 +20,16 @@ pub(super) struct BootstrapSweep {
     generation: CancellationToken,
     pending: VecDeque<SocketAddrV4>,
     attempted: HashSet<SocketAddrV4>,
+    imported_nodes: BootstrapOnlyNodes,
 }
 
 impl BootstrapSweep {
     pub(super) fn restart(&mut self) {
         self.generation.cancel();
-        *self = Self::default();
+        *self = Self {
+            imported_nodes: std::mem::take(&mut self.imported_nodes),
+            ..Self::default()
+        };
     }
 
     fn plan_round(&mut self, contacts: Vec<BootstrapContact>) -> Vec<BootstrapContact> {
@@ -72,12 +76,35 @@ fn endpoint_of(contact: &BootstrapContact) -> SocketAddrV4 {
     SocketAddrV4::new(contact.ip, contact.udp_port)
 }
 
+fn bootstrap_contact_from_endpoint(endpoint: SocketAddrV4) -> BootstrapContact {
+    BootstrapContact {
+        node_id: NodeId::ZERO,
+        ip: *endpoint.ip(),
+        udp_port: endpoint.port(),
+        tcp_port: 0,
+        version: 0,
+        udp_key: KadUdpKey::ZERO,
+        udp_key_ip: None,
+        verified: false,
+    }
+}
+
 impl DhtNode {
     pub(super) fn bootstrap_sweep(&self) -> std::sync::MutexGuard<'_, BootstrapSweep> {
         self.inner
             .bootstrap_sweep
             .lock()
             .expect("bootstrap sweep lock poisoned")
+    }
+
+    /// Replace the process-local endpoint hints and cancel an obsolete sweep.
+    pub fn set_bootstrap_only_nodes(&self, nodes: BootstrapOnlyNodes) {
+        let mut sweep = self.bootstrap_sweep();
+        if sweep.imported_nodes != nodes {
+            sweep.generation.cancel();
+            sweep.generation = CancellationToken::new();
+            sweep.imported_nodes = nodes;
+        }
     }
 
     fn bootstrap_generation(&self) -> Result<CancellationToken, DhtError> {
@@ -97,16 +124,7 @@ impl DhtNode {
     /// configured or hardcoded seeds. Learn its contacts and perform a self lookup.
     pub async fn bootstrap_from_endpoint(&self, endpoint: SocketAddrV4) -> Result<(), DhtError> {
         let generation = self.bootstrap_generation()?;
-        let contact = BootstrapContact {
-            node_id: NodeId::ZERO,
-            ip: *endpoint.ip(),
-            udp_port: endpoint.port(),
-            tcp_port: 0,
-            version: 0,
-            udp_key: KadUdpKey::ZERO,
-            udp_key_ip: None,
-            verified: false,
-        };
+        let contact = bootstrap_contact_from_endpoint(endpoint);
         if !self
             .bootstrap_contact(&contact, RpcWorkClass::Interactive, &generation)
             .await
@@ -136,11 +154,22 @@ impl DhtNode {
         // probe. Configured seeds are tried first, table contacts after.
         contacts.extend(self.routing_table_bootstrap_contacts().await);
 
-        let had_candidates = !contacts.is_empty();
-        let round = {
+        let filter = self.ip_filter();
+        let (had_candidates, round) = {
             let mut sweep = self.bootstrap_sweep();
             self.check_bootstrap_generation(&generation)?;
-            sweep.plan_round(contacts)
+            contacts.extend(
+                sweep
+                    .imported_nodes
+                    .endpoints()
+                    .iter()
+                    .copied()
+                    .filter(|endpoint| {
+                        !filter.as_ref().is_some_and(|filter| filter(*endpoint.ip()))
+                    })
+                    .map(bootstrap_contact_from_endpoint),
+            );
+            (!contacts.is_empty(), sweep.plan_round(contacts))
         };
         if !had_candidates {
             return Err(DhtError::NoBootstrapNodes);
@@ -287,7 +316,9 @@ impl DhtNode {
         if bc.node_id != NodeId::ZERO {
             self.inner.rpc.register_peer_identity(addr, bc.node_id);
         }
-        self.inner.rpc.register_peer_version(addr, bc.version);
+        if bc.version != 0 {
+            self.inner.rpc.register_peer_version(addr, bc.version);
+        }
         if self.udp_key_matches_public_ip(bc.udp_key, bc.udp_key_ip) {
             self.inner.rpc.register_peer_key(addr, bc.udp_key.value());
         }
@@ -456,6 +487,49 @@ mod tests {
             .send_to(&response.encode().unwrap(), dht_addr)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_only_nodes_dat_learns_the_responder_after_a_wire_exchange() {
+        let bind_addr = (crate::test_bind_ip(), 0);
+        let responder = UdpSocket::bind(bind_addr).await.unwrap();
+        let SocketAddr::V4(endpoint) = responder.local_addr().unwrap() else {
+            unreachable!("Kad test uses IPv4");
+        };
+        let node_id = NodeId::from_bytes([0x11; 16]);
+        let responder_id = NodeId::from_bytes([0x33; 16]);
+        let node = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind_addr.into()),
+            node_id,
+            obfuscation_enabled: false,
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let receive_loop = node.start();
+
+        let mut data = Vec::new();
+        for word in [0u32, 3, 1, 1] {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        data.extend_from_slice(&[0x22; 16]);
+        data.extend_from_slice(&u32::from(*endpoint.ip()).to_le_bytes());
+        data.extend_from_slice(&endpoint.port().to_le_bytes());
+        data.extend_from_slice(&4662u16.to_le_bytes());
+        data.push(9);
+
+        assert_eq!(node.import_nodes_dat(&data).await.unwrap(), 1);
+        assert!(node.routing_contacts().await.is_empty());
+        node.set_running(false);
+        node.set_running(true);
+        let round = node.bootstrap();
+        let reply = answer_bootstrap_and_self_lookup(&responder, responder_id, node_id);
+        let (result, ()) = tokio::join!(round, reply);
+        result.unwrap();
+        let contacts = node.routing_contacts().await;
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].id, responder_id);
+        receive_loop.abort();
     }
 
     #[tokio::test]

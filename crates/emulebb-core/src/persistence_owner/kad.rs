@@ -5,8 +5,12 @@ use super::*;
 pub(super) async fn process_runtime(
     db: &mpsc::SyncSender<DbRequest>,
     request: &mut Request,
-    kad_runtime: &mut Option<KadRuntime>,
+    slot: &mut KadRuntimeSlot,
 ) -> Result<Response, PersistenceError> {
+    let KadRuntimeSlot {
+        attached: kad_runtime,
+        bootstrap_seeds,
+    } = slot;
     if matches!(
         &request.command,
         Command::KadAttach(_) | Command::KadCheckpoint { .. } | Command::KadImport { .. }
@@ -55,6 +59,7 @@ pub(super) async fn process_runtime(
                 } else {
                     None
                 };
+                dht.set_bootstrap_only_nodes(bootstrap_seeds.clone());
                 *kad_runtime = Some(KadRuntime {
                     instance: dht.instance(),
                     dht: Some(dht),
@@ -225,6 +230,18 @@ pub(super) async fn process_runtime(
                     return Err(PersistenceError::Worker);
                 };
                 let (updated, accepted, records) = match outcome {
+                    KadMergeOutcome::BootstrapOnly(nodes) => {
+                        let accepted = nodes.endpoints().len();
+                        if let Some(dht) = kad_runtime
+                            .as_ref()
+                            .filter(|runtime| !runtime.finished)
+                            .and_then(|runtime| runtime.dht.as_ref())
+                        {
+                            dht.set_bootstrap_only_nodes(nodes.clone());
+                        }
+                        *bootstrap_seeds = nodes;
+                        return Ok(Response::KadImported(Ok(accepted)));
+                    }
                     KadMergeOutcome::Invalid(error) => {
                         return Ok(Response::KadImported(Err(error)));
                     }
@@ -270,9 +287,14 @@ pub(super) fn merge_in_worker(
     pending_only: bool,
     #[cfg(test)] worker_started: &tokio::sync::Notify,
 ) -> Result<KadMergeOutcome, PersistenceError> {
-    let mut table = emulebb_kad_routing::RoutingTable::new(emulebb_kad_proto::NodeId::from_bytes(
-        *identity.as_bytes(),
-    ));
+    let own_id = emulebb_kad_proto::NodeId::from_bytes(*identity.as_bytes());
+    match emulebb_kad_dht::bootstrap::parse_bootstrap_only_nodes_dat(&input.bytes, own_id) {
+        Ok(Some(nodes)) if nodes.endpoints().is_empty() => return Ok(KadMergeOutcome::NoAccepted),
+        Ok(Some(nodes)) => return Ok(KadMergeOutcome::BootstrapOnly(nodes)),
+        Err(_) => return Ok(KadMergeOutcome::Invalid("invalid nodes.dat source".into())),
+        Ok(None) => {}
+    }
+    let mut table = emulebb_kad_routing::RoutingTable::new(own_id);
     for record in &seed {
         let contact = emulebb_kad_routing::Contact::try_from(record)
             .map_err(|_| PersistenceError::Storage("invalid Kad routing state".into()))?;

@@ -60,8 +60,17 @@ impl DhtNode {
     }
 
     /// Parse a `nodes.dat` payload and upsert its contacts into the routing
-    /// table. Returns the number of contacts accepted.
+    /// table, or replace the transient edition-1 bootstrap hints.
     pub async fn import_nodes_dat(&self, data: &[u8]) -> Result<usize, DhtError> {
+        if let Some(nodes) =
+            crate::bootstrap::parse_bootstrap_only_nodes_dat(data, self.inner.own_id)?
+        {
+            let accepted = nodes.endpoints().len();
+            if accepted != 0 {
+                self.set_bootstrap_only_nodes(nodes);
+            }
+            return Ok(accepted);
+        }
         let contacts = crate::bootstrap::parse_nodes_dat(data)?;
         let mut added = 0usize;
         for bc in contacts {
