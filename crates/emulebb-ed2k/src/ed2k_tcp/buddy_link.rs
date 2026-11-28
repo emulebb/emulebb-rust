@@ -41,8 +41,8 @@ use super::firewall_helper::{
     complete_authorized_kad_callback, decode_kad_callback_if_running, is_connection_shutdown_error,
 };
 use super::hello::{
-    build_hello_responses, decode_hello_answer_profile, decode_hello_profile,
-    encode_emule_info_answer, encode_hello_request,
+    build_hello_responses, decode_emule_info_profile, decode_hello_answer_profile,
+    decode_hello_profile, encode_emule_info_answer, encode_hello_request,
 };
 use super::transport::{Ed2kTransport, EmuleTcpPacket};
 use super::{
@@ -414,18 +414,28 @@ async fn handle_buddy_packet(
             }
             Ok(BuddyPacketActivity::Received)
         }
-        (OP_EMULEPROT, OP_EMULEINFO) => {
-            let reply = encode_emule_info_answer(hello_identity.udp_port);
-            transport
-                .write_all_diagnostic("kad_buddy", buddy_addr, "emule_info_answer", &reply)
-                .await
-                .with_context(|| {
-                    format!("failed to send OP_EMULEINFOANSWER to buddy {buddy_addr}")
-                })?;
-            Ok(BuddyPacketActivity::Received)
+        (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
+            if packet.opcode == OP_EMULEINFO {
+                let reply = encode_emule_info_answer(hello_identity.udp_port);
+                transport
+                    .write_all_diagnostic("kad_buddy", buddy_addr, "emule_info_answer", &reply)
+                    .await
+                    .with_context(|| {
+                        format!("failed to send OP_EMULEINFOANSWER to buddy {buddy_addr}")
+                    })?;
+            }
+            Ok(if decode_emule_info_profile(&packet.payload).is_ok() {
+                BuddyPacketActivity::Received
+            } else {
+                BuddyPacketActivity::None
+            })
         }
-        (OP_EDONKEYPROT, OP_HELLOANSWER) | (OP_EMULEPROT, OP_EMULEINFOANSWER) => {
-            Ok(BuddyPacketActivity::Received)
+        (OP_EDONKEYPROT, OP_HELLOANSWER) => {
+            Ok(if decode_hello_answer_profile(&packet.payload).is_ok() {
+                BuddyPacketActivity::Received
+            } else {
+                BuddyPacketActivity::None
+            })
         }
         // Any other opcode on the buddy link is unexpected; ignore but keep open.
         _ => {
