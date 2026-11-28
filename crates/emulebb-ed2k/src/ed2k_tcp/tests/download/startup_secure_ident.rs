@@ -22,7 +22,10 @@ async fn small_file_download_starts_before_peer_secure_ident_key_arrives() {
     let payload_for_server = payload.clone();
     let peer_public_key_for_server = Arc::clone(&peer_public_key);
     let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
+        let (mut stream, remote) = listener.accept().await.unwrap();
+        let SocketAddr::V4(remote) = remote else {
+            unreachable!()
+        };
 
         let hello = read_packet(&mut stream).await;
         assert_eq!(hello[0], OP_EDONKEYPROT);
@@ -43,6 +46,8 @@ async fn small_file_download_starts_before_peer_secure_ident_key_arrives() {
         let secure_ident_probe = read_packet(&mut stream).await;
         assert_eq!(secure_ident_probe[0], OP_EMULEPROT);
         assert_eq!(secure_ident_probe[5], OP_SECIDENTSTATE);
+        let (_, our_challenge) =
+            crate::ed2k_tcp::decode_secident_state(&secure_ident_probe[6..]).unwrap();
 
         let peer_challenge =
             encode_secident_state(ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, 0x4436_EEAC);
@@ -61,6 +66,7 @@ async fn small_file_download_starts_before_peer_secure_ident_key_arrives() {
         let public_key = read_packet(&mut stream).await;
         assert_eq!(public_key[0], OP_EMULEPROT);
         assert_eq!(public_key[5], super::OP_PUBLICKEY);
+        let our_public_key = crate::ed2k_tcp::decode_public_key_payload(&public_key[6..]).unwrap();
 
         let peer_public_key_packet = encode_packet(
             OP_EMULEPROT,
@@ -72,6 +78,25 @@ async fn small_file_download_starts_before_peer_secure_ident_key_arrives() {
         let signature = read_packet(&mut stream).await;
         assert_eq!(signature[0], OP_EMULEPROT);
         assert_eq!(signature[5], super::OP_SIGNATURE);
+
+        stream
+            .write_all(&encode_packet(OP_EMULEPROT, super::OP_SIGNATURE, &[0]))
+            .await
+            .unwrap();
+        let response = peer_public_key_for_server
+            .signature_payload_with_challenge_ip(
+                &our_public_key,
+                our_challenge,
+                Some((
+                    crate::ed2k_tcp::identity::CRYPT_CIP_REMOTECLIENT,
+                    *remote.ip(),
+                )),
+            )
+            .unwrap();
+        stream
+            .write_all(&encode_packet(OP_EMULEPROT, super::OP_SIGNATURE, &response))
+            .await
+            .unwrap();
 
         let filename_answer = encode_startup_multipacket_ext2_answer(
             &file_hash,
@@ -120,6 +145,13 @@ async fn small_file_download_starts_before_peer_secure_ident_key_arrives() {
     .await
     .unwrap();
     assert_eq!(result, Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
+    assert_eq!(
+        transfer_runtime
+            .pinned_secure_ident_public_key([0x42; 16])
+            .unwrap()
+            .as_deref(),
+        Some(peer_public_key.public_key_der()),
+    );
 
     let manifest = transfer_runtime
         .manifest(file_hash_job.token)

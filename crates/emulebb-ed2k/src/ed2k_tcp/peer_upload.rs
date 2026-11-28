@@ -142,7 +142,9 @@ impl PeerUploadFacet {
         }
         profile.apply_upload_version(&mut self.peer_upload_identity);
         self.peer_upload_identity.is_emule_client = true;
-        self.peer_supports_secure_ident |= profile.supports_secure_ident;
+        if let Some(secure_ident) = profile.secure_ident {
+            self.peer_supports_secure_ident = secure_ident != 0;
+        }
         if profile.accepts_comments && self.peer_accept_comment_version == 0 {
             self.peer_accept_comment_version = 1;
         }

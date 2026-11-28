@@ -19,8 +19,8 @@ use rsa::{
 use sha1::Sha1;
 
 use super::{
-    ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_KEY_BITS, Ed2kTransport,
-    OP_EMULEPROT, OP_SECIDENTSTATE, OP_SIGNATURE, encode_packet,
+    ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_KEY_BITS, Ed2kHelloIdentity,
+    Ed2kTransport, OP_EMULEPROT, OP_SECIDENTSTATE, OP_SIGNATURE, encode_packet,
 };
 
 /// Stock eMule `MAXPUBKEYSIZE` (`ClientCredits.h`): the secure-ident public-key
@@ -216,6 +216,7 @@ struct SecureIdentVerificationAttempt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PeerSecureIdentVerificationOutcome {
+    Ignored,
     Verified,
     Unverified,
     AlreadyAttempted { verified: bool },
@@ -378,10 +379,26 @@ fn challenge_ip_bytes(
         CRYPT_CIP_LOCALCLIENT => Some(peer_ip.octets()),
         // The peer was LowID and could not know its own IP, so it signed with
         // ours; reconstruct with our own external IP (eMule: GetClientID/LocalIP).
-        CRYPT_CIP_REMOTECLIENT => Some(our_external_ip.unwrap_or(Ipv4Addr::UNSPECIFIED).octets()),
+        CRYPT_CIP_REMOTECLIENT => our_external_ip.map(|ip| ip.octets()),
         CRYPT_CIP_NONECLIENT => Some([0, 0, 0, 0]),
         _ => None,
     }
+}
+
+/// Select the address a V2 REMOTECLIENT signature should cover.
+pub(super) fn secure_ident_receiver_ipv4(
+    identity: Ed2kHelloIdentity,
+    local_addr: Option<SocketAddr>,
+) -> Option<Ipv4Addr> {
+    // WHY: stock uses the assigned HighID while connected to a server. A
+    // LowID or serverless session uses the actual local route's address.
+    if identity.server_ip != 0 && identity.server_port != 0 && identity.client_id >= 0x0100_0000 {
+        return Some(Ipv4Addr::from(identity.client_id.to_le_bytes()));
+    }
+    let SocketAddr::V4(addr) = local_addr? else {
+        return None;
+    };
+    (!addr.ip().is_unspecified()).then_some(*addr.ip())
 }
 
 /// RSA-verify an inbound secure-ident signature (`CClientCreditsList::VerifyIdent`,
@@ -421,8 +438,8 @@ pub(super) fn verify_inbound_signature(
 }
 
 /// Verify a received `OP_SIGNATURE` against the peer's public key + the challenge
-/// we issued, updating the peer secure-ident state. Always records that a
-/// signature arrived; sets `peer_ident_verified` only on a cryptographically
+/// we issued, updating the peer secure-ident state. Records admitted
+/// signatures and sets `peer_ident_verified` only on a cryptographically
 /// valid signature (eMule `IS_IDENTIFIED`). At most one cryptographic attempt
 /// is made for each issued challenge and peer IP; repeated signatures preserve
 /// the first verdict.
@@ -433,6 +450,18 @@ pub(super) fn verify_peer_secure_ident_signature(
     peer_addr: SocketAddr,
     our_external_ip: Option<Ipv4Addr>,
 ) -> PeerSecureIdentVerificationOutcome {
+    if let Some(kind) = signature.challenge_ip_kind
+        && (peer_state.peer_sec_ident & 0x02 == 0
+            || (kind == CRYPT_CIP_REMOTECLIENT && our_external_ip.is_none())
+            || !matches!(
+                kind,
+                CRYPT_CIP_LOCALCLIENT | CRYPT_CIP_REMOTECLIENT | CRYPT_CIP_NONECLIENT
+            ))
+    {
+        // WHY: unsupported framing must leave the issued challenge and the
+        // first valid verification attempt available.
+        return PeerSecureIdentVerificationOutcome::Ignored;
+    }
     peer_state.peer_signature_received = true;
 
     let Some(peer_public_key) = peer_state.peer_public_key.as_deref() else {

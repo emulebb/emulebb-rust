@@ -270,7 +270,7 @@ pub(super) struct DecodedEmuleInfoProfile {
     pub(super) extended_requests_version: Option<u8>,
     supported_protocol: bool,
     pub(super) accepts_comments: bool,
-    pub(super) supports_secure_ident: bool,
+    pub(super) secure_ident: Option<u8>,
     pub(super) supports_preview: bool,
     /// Peer eMule compatibility version byte (eMule `m_byEmuleVersion`, leading
     /// byte of OP_EMULEINFO); feeds the old-client upload-score penalty.
@@ -562,7 +562,7 @@ pub(super) fn decode_emule_info_profile(payload: &[u8]) -> Result<DecodedEmuleIn
                     profile.compatible_client = value as u8;
                 }
                 Some(ET_FEATURES) => {
-                    profile.supports_secure_ident = (value & 0x03) != 0;
+                    profile.secure_ident = Some((value & 0x03) as u8);
                     profile.supports_preview = ((value >> 7) & 1) != 0;
                 }
                 _ => {}
