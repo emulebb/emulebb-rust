@@ -193,9 +193,8 @@ impl DaemonProfile {
                         fs::create_dir_all(path)?;
                     }
                     let canonical = |path: &Path| -> Result<PathBuf> {
-                        Ok(PathBuf::from(emulebb_core::normal_path_display(
-                            path.canonicalize()?,
-                        )))
+                        let resolved = path.canonicalize()?;
+                        Ok(emulebb_ed2k::long_path::normal_path(&resolved).into_owned())
                     };
                     Ok(InitialProfileStorage {
                         incoming_dir: canonical(&storage.incoming_dir)?,

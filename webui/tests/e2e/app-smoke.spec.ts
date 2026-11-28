@@ -998,13 +998,13 @@ test("shared folder add form validates root paths", async ({ page }) => {
   await expect(addFolder).toBeDisabled();
   expect(requests.filter((request) => request.method === "POST" && request.path === "library/roots").length).toBe(initialSharedDirectoryPosts);
 
-  await sharingPanel.getByPlaceholder("Server folder path").fill(" C:\\More\\Shared ");
+  await sharingPanel.getByPlaceholder("Server folder path").fill("/sample/Shared ");
   await expect(sharingPanel.getByText("Folder path must not be empty.")).toHaveCount(0);
   await addFolder.click();
   await expect(page.getByText("Folder added")).toBeVisible();
   const sharedDirectoryPost = requests.find((request) => request.method === "POST" && request.path === "library/roots");
   expect(sharedDirectoryPost).toBeDefined();
-  expect(JSON.parse(sharedDirectoryPost?.body ?? "{}")).toEqual({ path: "C:\\More\\Shared", watchEnabled: false });
+  expect(JSON.parse(sharedDirectoryPost?.body ?? "{}")).toEqual({ path: "/sample/Shared ", watchEnabled: false });
 
   const ignoresPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Share Ignores" }) });
   await ignoresPanel.getByRole("textbox", { name: "File name ignore pattern" }).fill(" *.private.bin ");

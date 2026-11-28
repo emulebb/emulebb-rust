@@ -18,7 +18,10 @@
 //!
 //! On every non-Windows target [`long_path`] is the identity function.
 
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 /// Rewrite an operator-facing content path into a long-path-safe form.
 ///
@@ -41,23 +44,35 @@ pub fn long_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Convert a Windows verbatim long-path string back to its normal user-facing form.
+/// Convert a verbatim drive or UNC path back to its ordinary native spelling.
 ///
-/// This is for API/UI display only. Filesystem access should keep using
-/// [`long_path`] at the operator content boundaries that need `MAX_PATH` bypass.
+/// Strip only the platform prefix while preserving the native code units.
 #[must_use]
-pub fn normal_path_display(path: impl AsRef<Path>) -> String {
-    let path = emulebb_metadata::NativePath::from(path.as_ref()).display_path();
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{rest}");
-    }
-    if let Some(rest) = path.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':') {
-            return rest.to_string();
+pub fn normal_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        use std::{
+            ffi::OsString,
+            os::windows::ffi::{OsStrExt, OsStringExt},
+            path::{Component, Prefix},
+        };
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            let (strip, mut wide) = match prefix.kind() {
+                Prefix::VerbatimDisk(_) => (4, Vec::new()),
+                Prefix::VerbatimUNC(_, _) => (8, vec![u16::from(b'\\'); 2]),
+                _ => return Cow::Borrowed(path),
+            };
+            wide.extend(path.as_os_str().encode_wide().skip(strip));
+            return Cow::Owned(PathBuf::from(OsString::from_wide(&wide)));
         }
     }
-    path
+    Cow::Borrowed(path)
+}
+
+/// Render a content path for API/UI display, escaping non-Unicode code units.
+#[must_use]
+pub fn normal_path_display(path: impl AsRef<Path>) -> String {
+    emulebb_metadata::NativePath::from(normal_path(path.as_ref()).as_ref()).display_path()
 }
 
 #[cfg(windows)]
@@ -301,6 +316,7 @@ mod tests {
         assert_eq!(long_path(relative), PathBuf::from(relative));
     }
 
+    #[cfg(windows)]
     #[test]
     fn normal_display_strips_verbatim_drive_prefix() {
         assert_eq!(
@@ -309,6 +325,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn normal_display_strips_verbatim_unc_prefix() {
         assert_eq!(
@@ -335,5 +352,25 @@ mod tests {
             normal_path_display(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\file.bin"),
             r"\\?\Volume{00000000-0000-0000-0000-000000000000}\file.bin"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prefix_removal_preserves_unpaired_utf16_before_display_escaping() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+        let mut native: Vec<u16> = "C:\\library\\".encode_utf16().collect();
+        native.push(0xd800);
+        let input = PathBuf::from(OsString::from_wide(&native));
+        let verbatim = long_path(&input);
+        assert_eq!(normal_path(&verbatim).as_os_str(), input.as_os_str());
+        assert_eq!(normal_path_display(verbatim), r"C:\\library\\\u{D800}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn display_preserves_literal_windows_prefix_in_native_name() {
+        let name = r"\\?\C:\sample";
+        assert_eq!(normal_path_display(name), name);
     }
 }
