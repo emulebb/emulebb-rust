@@ -63,6 +63,7 @@ impl LocalMutationRegistry {
         let failed = Arc::clone(&runtime.share_publication_failed);
         let dirty = Arc::clone(&runtime.category_root_dirty);
         let publication = super::publication::ContentPublication::new(runtime);
+        let recovery = runtime.aich_recovery_work(token);
         let (sender, receipt) = oneshot::channel();
         #[cfg(test)]
         let publication_gate = state.publication_gate.take();
@@ -156,6 +157,9 @@ impl LocalMutationRegistry {
                     )?
                     .expect("AICH job guard");
                 published = true;
+                if let Some(recovery) = recovery {
+                    recovery.authority_published(identity.generation);
+                }
                 ensure!(
                     metadata
                         .download_job(token.job_id)?

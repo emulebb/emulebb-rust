@@ -573,7 +573,6 @@ async fn flush_download_blocks(blocks: FlushDownloadBlocks<'_>) -> Result<()> {
         peer_user_hash,
         peer_connect_options,
         credit_user_hash,
-        aich_recovery_parts: &mut session_state.pending_aich_recovery_parts,
     })
     .await
 }

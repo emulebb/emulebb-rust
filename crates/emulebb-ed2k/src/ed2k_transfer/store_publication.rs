@@ -1,4 +1,5 @@
 //! Ordinary manifest persistence retains its exact I/O cut and preadmitted backing.
+use super::aich_demand::AichRecoveryWork;
 use super::manifest::manifest_progress_bytes;
 use super::store::ScopedLockGuard;
 use super::transfer_sql::{manifest_from_metadata, manifest_to_metadata};
@@ -6,8 +7,32 @@ use super::{
     Ed2kManifestCheckpointState, Ed2kResumeManifest, Ed2kTransferRuntime, PieceWriteOutcome,
 };
 use anyhow::{Context, Result, ensure};
-use emulebb_metadata::JobId;
+use emulebb_metadata::{JobId, MetadataTransferManifest};
 use std::{ops::Range, sync::Arc, time::Instant};
+
+enum RecoveryPartVerdict {
+    Corrupt(u16),
+    Verified(u16),
+}
+
+fn require_payload_authority(
+    manifest: &Ed2kResumeManifest,
+) -> impl FnOnce(&MetadataTransferManifest) -> Result<()> + Send + 'static + use<> {
+    let generation = manifest.aich_trust_generation;
+    let root = manifest.aich_root.clone();
+    let origin = manifest.aich_root_origin.map(|origin| origin.as_str());
+    let acquired = manifest.aich_hashset_acquired;
+    move |stored| {
+        ensure!(
+            stored.aich_trust_generation == generation
+                && stored.aich_root == root
+                && stored.aich_root_origin.as_deref() == origin
+                && stored.aich_hashset_acquired == acquired,
+            "ED2K AICH authority changed during payload verification"
+        );
+        Ok(())
+    }
+}
 
 impl Ed2kTransferRuntime {
     /// The caller captures its proposal under this I/O guard. The existing SQL
@@ -27,21 +52,8 @@ impl Ed2kTransferRuntime {
         manifest: &Ed2kResumeManifest,
         io: ScopedLockGuard<JobId>,
     ) -> Result<()> {
-        let generation = manifest.aich_trust_generation;
-        let root = manifest.aich_root.clone();
-        let origin = manifest.aich_root_origin.map(|origin| origin.as_str());
-        let acquired = manifest.aich_hashset_acquired;
-        self.store_manifest_checked_unlocked(manifest, io, move |stored| {
-            ensure!(
-                stored.aich_trust_generation == generation
-                    && stored.aich_root == root
-                    && stored.aich_root_origin.as_deref() == origin
-                    && stored.aich_hashset_acquired == acquired,
-                "ED2K AICH authority changed during payload verification"
-            );
-            Ok(())
-        })
-        .await
+        self.store_manifest_checked_unlocked(manifest, io, require_payload_authority(manifest))
+            .await
     }
 
     pub(super) async fn store_part_verdict_unlocked(
@@ -51,17 +63,33 @@ impl Ed2kTransferRuntime {
         outcome: &PieceWriteOutcome,
         range: Range<u64>,
     ) -> Result<()> {
-        if matches!(
-            outcome,
-            PieceWriteOutcome::Verified | PieceWriteOutcome::IchSalvaged { .. }
-        ) {
-            self.store_payload_verified_manifest(manifest, io).await?;
-            // Credit every sender of the part only after its verdict commits.
-            self.cbb_record_verified_data(manifest.token, range.start, range.end);
-        } else if *outcome == PieceWriteOutcome::AichConflict {
-            self.store_aich_conflict_unlocked(manifest, io).await?;
-        } else {
-            self.store_manifest_unlocked(manifest, io).await?;
+        let work = self.aich_recovery_work(manifest.token);
+        match *outcome {
+            PieceWriteOutcome::Verified | PieceWriteOutcome::IchSalvaged { .. } => {
+                let verdict = work
+                    .zip(u16::try_from(range.start / manifest.piece_size).ok())
+                    .map(|(work, part)| (work, RecoveryPartVerdict::Verified(part)));
+                self.store_manifest_with_recovery_verdict(
+                    manifest,
+                    io,
+                    require_payload_authority(manifest),
+                    verdict,
+                )
+                .await?;
+                // Credit every sender of the part only after its verdict commits.
+                self.cbb_record_verified_data(manifest.token, range.start, range.end);
+            }
+            PieceWriteOutcome::VerificationFailed { part_index } => {
+                let verdict = work
+                    .zip(u16::try_from(part_index).ok())
+                    .map(|(work, part)| (work, RecoveryPartVerdict::Corrupt(part)));
+                self.store_manifest_with_recovery_verdict(manifest, io, |_| Ok(()), verdict)
+                    .await?;
+            }
+            PieceWriteOutcome::AichConflict => {
+                self.store_aich_conflict_unlocked(manifest, io).await?;
+            }
+            _ => self.store_manifest_unlocked(manifest, io).await?,
         }
         Ok(())
     }
@@ -87,6 +115,17 @@ impl Ed2kTransferRuntime {
         manifest: &Ed2kResumeManifest,
         io: ScopedLockGuard<JobId>,
         check: impl FnOnce(&emulebb_metadata::MetadataTransferManifest) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        self.store_manifest_with_recovery_verdict(manifest, io, check, None)
+            .await
+    }
+
+    async fn store_manifest_with_recovery_verdict(
+        &self,
+        manifest: &Ed2kResumeManifest,
+        io: ScopedLockGuard<JobId>,
+        check: impl FnOnce(&MetadataTransferManifest) -> Result<()> + Send + 'static,
+        recovery: Option<(Arc<AichRecoveryWork>, RecoveryPartVerdict)>,
     ) -> Result<()> {
         ensure!(
             *io.key() == manifest.token.job_id,
@@ -141,6 +180,14 @@ impl Ed2kTransferRuntime {
             if let Some((reached, release)) = publication_gate {
                 let _ = reached.send(());
                 let _ = release.recv();
+            }
+            // The retained worker publishes recovery demand even when the
+            // download task awaiting this commit has been cancelled.
+            if let Some((work, verdict)) = recovery {
+                match verdict {
+                    RecoveryPartVerdict::Corrupt(part) => work.record_failure(&current, part),
+                    RecoveryPartVerdict::Verified(part) => work.finish_part(part),
+                }
             }
             let token = current.token;
             let progress = manifest_progress_bytes(&current);

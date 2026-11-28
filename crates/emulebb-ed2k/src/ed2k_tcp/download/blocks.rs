@@ -50,9 +50,6 @@ pub(in crate::ed2k_tcp) struct ReadyDownloadBlocks<'a> {
     /// from `peer_user_hash`, which is the hello-claimed hash used for ban
     /// attribution + live source display and must NOT gate credit.
     pub(in crate::ed2k_tcp) credit_user_hash: Option<[u8; 16]>,
-    /// Parts whose MD4 verification just failed; the session drains these to
-    /// solicit AICH/ICH recovery from the peer (master `RequestAICHRecovery`).
-    pub(in crate::ed2k_tcp) aich_recovery_parts: &'a mut Vec<u16>,
 }
 
 pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
@@ -72,7 +69,6 @@ pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
         peer_user_hash,
         peer_connect_options,
         credit_user_hash,
-        aich_recovery_parts,
     } = blocks;
     while pending_part_requests
         .first()
@@ -122,17 +118,10 @@ pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
             // (`m_CorruptionBlackBox.Free()`, PartFile.cpp:3800).
             transfer_runtime.cbb_free(manifest.token);
         }
-        if let Some(failed_part) = verification_failed_part(outcome) {
+        if outcome.verification_failed_part().is_some() {
             *active_piece_request = None;
-            push_unique(aich_recovery_parts, failed_part);
         }
-        note_ich_outcome(
-            outcome,
-            aich_recovery_parts,
-            peer_addr,
-            transport_mode,
-            file_hash_hex,
-        );
+        note_ich_outcome(outcome, peer_addr, transport_mode, file_hash_hex);
         dump_ed2k_tcp_download_meta(
             peer_addr,
             Some(transport_mode),
@@ -202,31 +191,14 @@ fn record_received_range(
 
 /// Map a write outcome to a verification-failed part index (as a u16 part) so
 /// the session can request AICH recovery for it.
-fn verification_failed_part(outcome: PieceWriteOutcome) -> Option<u16> {
-    outcome
-        .verification_failed_part()
-        .and_then(|part| u16::try_from(part).ok())
-}
-
-/// Append a part to the recovery queue only if it is not already pending, so a
-/// part is not re-requested while an answer is still outstanding (master
-/// `IsClientRequestPending`).
-fn push_unique(parts: &mut Vec<u16>, part: u16) {
-    if !parts.contains(&part) {
-        parts.push(part);
-    }
-}
-
 /// Emit the MD4-only ICH diag events for a flushed block's write outcome
 /// (naming consistent with the `aich_salvage_*` events): `ich_rehash_attempt`
 /// when the re-hash over the corrupted part still misses, and
 /// `ich_salvage_success` when the part re-verified and the remaining gap was
 /// filled from the retained bytes (oracle FlushBuffer ICH branch,
-/// PartFile.cpp:5214-5232). A salvaged part no longer needs AICH recovery, so
-/// it is dropped from the pending recovery queue.
+/// PartFile.cpp:5214-5232).
 fn note_ich_outcome(
     outcome: PieceWriteOutcome,
-    aich_recovery_parts: &mut Vec<u16>,
     peer_addr: SocketAddr,
     transport_mode: Ed2kTransportMode,
     file_hash_hex: &str,
@@ -236,7 +208,6 @@ fn note_ich_outcome(
             part_index,
             salvaged_bytes,
         } => {
-            aich_recovery_parts.retain(|part| u32::from(*part) != part_index);
             dump_ed2k_tcp_download_meta(
                 peer_addr,
                 Some(transport_mode),
@@ -275,7 +246,6 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
     peer_user_hash: Option<[u8; 16]>,
     peer_connect_options: Option<u8>,
     credit_user_hash: Option<[u8; 16]>,
-    aich_recovery_parts: &mut Vec<u16>,
 ) -> Result<()> {
     while let Some(first_request) = pending_part_requests.first() {
         if !first_request.queued || first_request.response_bytes.is_empty() {
@@ -340,17 +310,10 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
             // (`m_CorruptionBlackBox.Free()`, PartFile.cpp:3800).
             transfer_runtime.cbb_free(manifest.token);
         }
-        if let Some(failed_part) = verification_failed_part(outcome) {
+        if outcome.verification_failed_part().is_some() {
             *active_piece_request = None;
-            push_unique(aich_recovery_parts, failed_part);
         }
-        note_ich_outcome(
-            outcome,
-            aich_recovery_parts,
-            peer_addr,
-            transport_mode,
-            file_hash_hex,
-        );
+        note_ich_outcome(outcome, peer_addr, transport_mode, file_hash_hex);
         if let Some(user_hash) = credit_user_hash {
             transfer_runtime.add_peer_credit_delta(user_hash, 0, end.saturating_sub(start))?;
         }

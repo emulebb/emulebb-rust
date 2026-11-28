@@ -31,6 +31,8 @@ use crate::config::{Ed2kRuntimeConfig, Ed2kUploadQueueRuntimeConfig};
 
 mod aich_answer_cache;
 mod aich_cache;
+mod aich_demand;
+pub(crate) use aich_demand::{AichRecoverySource, AichSourceEvidence};
 mod aich_recovery;
 mod aich_request;
 pub use aich_cache::validate_aich_recovery_set;
