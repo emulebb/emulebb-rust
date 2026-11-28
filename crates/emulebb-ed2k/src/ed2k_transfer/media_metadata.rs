@@ -400,7 +400,17 @@ fn parse_id3v2(bytes: &[u8], media: &mut Ed2kMediaMetadata) -> usize {
         return 0;
     }
     let tag_size = syncsafe_u32(&bytes[6..10]) as usize;
-    let end = 10usize.saturating_add(tag_size).min(bytes.len());
+    let tag_end = 10 + tag_size;
+    let tag_flags = bytes[5];
+    let footer = version == 4 && tag_flags & 0x10 != 0;
+    let audio_start = tag_end + if footer { 10 } else { 0 };
+    // WHY: unsynchronisation and extended headers can change the frame
+    // offsets or contents. The format reader owns transformed metadata.
+    let plain_tag_flags = if version == 4 { 0x30 } else { 0x20 };
+    if tag_flags & !plain_tag_flags != 0 {
+        return audio_start;
+    }
+    let end = tag_end.min(bytes.len());
     let mut offset = 10usize;
     while offset.saturating_add(10) <= end {
         let id = &bytes[offset..offset + 4];
@@ -429,14 +439,17 @@ fn parse_id3v2(bytes: &[u8], media: &mut Ed2kMediaMetadata) -> usize {
             b"TIT2" => Some(&mut media.title),
             _ => None,
         };
-        if let Some(target) = target
+        // Format flags can prefix data, encrypt or compress it, or insert
+        // unsynchronisation bytes. Only plain frame bodies fit this reader.
+        if bytes[offset + 9] == 0
+            && let Some(target) = target
             && let Some(text) = decode_id3_text(&bytes[body_start..body_end])
         {
             *target = text;
         }
         offset = body_end;
     }
-    10usize.saturating_add(tag_size)
+    audio_start
 }
 
 fn syncsafe_u32(bytes: &[u8]) -> u32 {
@@ -830,6 +843,52 @@ mod tests {
     }
 
     #[test]
+    fn legacy_id3_reads_plain_frames_and_skips_transformed_frames() {
+        for (version, flags) in [
+            (3, &[0x80, 0x40, 0x20][..]),
+            (4, &[0x40, 0x08, 0x04, 0x02, 0x01][..]),
+        ] {
+            for flag in flags {
+                let mut transformed = id3_text_frame(b"TPE1", "Must stay unpublished");
+                transformed[9] = *flag;
+                transformed.extend(id3_text_frame(b"TIT2", "Plain title"));
+                let mut tag = vec![b'I', b'D', b'3', version, 0, 0];
+                tag.extend_from_slice(&syncsafe_bytes(transformed.len() as u32));
+                tag.extend(transformed);
+                let mut media = Ed2kMediaMetadata::default();
+                assert_eq!(parse_id3v2(&tag, &mut media), tag.len());
+                assert!(media.artist.is_empty());
+                assert_eq!(media.title, "Plain title");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_id3_preserves_audio_offset_when_tag_framing_is_unsupported() {
+        for (version, flags, footer) in [
+            (3, 0x80, false),
+            (3, 0x40, false),
+            (4, 0xc0, false),
+            (4, 0x10, true),
+        ] {
+            let frames = id3_text_frame(b"TIT2", "Plain title");
+            let mut tag = vec![b'I', b'D', b'3', version, 0, flags];
+            tag.extend_from_slice(&syncsafe_bytes(frames.len() as u32));
+            tag.extend(frames);
+            let mut media = Ed2kMediaMetadata::default();
+            assert_eq!(
+                parse_id3v2(&tag, &mut media),
+                tag.len() + usize::from(footer) * 10
+            );
+            if footer {
+                assert_eq!(media.title, "Plain title");
+            } else {
+                assert!(media.title.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn extracts_aiff_metadata_and_properties_with_symphonia() {
         let temp = tempfile::NamedTempFile::new().unwrap();
         write_synthetic_aiff(temp.path());
@@ -857,6 +916,7 @@ mod tests {
                 .await
                 .unwrap();
             super::super::test_support::admit_local_share(&runtime, temp.path(), &source).await;
+            runtime.drain_local_mutations().await.unwrap();
             let catalog = runtime.shared_catalog();
             let guard = catalog.read().await;
             let entry = guard
