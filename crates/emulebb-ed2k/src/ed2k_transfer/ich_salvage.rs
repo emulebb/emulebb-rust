@@ -69,10 +69,8 @@ impl Ed2kTransferRuntime {
     ///
     /// On a match the part is promoted to `Verified` with the remaining gaps
     /// filled from the retained stale bytes (`FillGap` analog), the corrupted
-    /// flag is cleared, every recorded sender of the part is credited in the
-    /// corruption blackbox (`m_CorruptionBlackBox.VerifiedData`,
-    /// PartFile.cpp:5225), and the manifest's verified ranges / completion are
-    /// refreshed. The caller persists the manifest.
+    /// flag is cleared, and the manifest's verified ranges and completion are
+    /// refreshed. The caller persists the verdict before crediting its senders.
     pub(super) async fn ich_try_rehash_part_unlocked(
         &self,
         manifest: &mut Ed2kResumeManifest,
@@ -85,7 +83,6 @@ impl Ed2kTransferRuntime {
         let part_start = u64::from(piece_index) * piece_size;
         let part_len =
             expected_piece_length(manifest.file_size, piece_size, u64::from(piece_index));
-        let part_end = part_start + part_len;
         let Some(piece) = manifest
             .pieces
             .iter()
@@ -120,11 +117,12 @@ impl Ed2kTransferRuntime {
             // gone, so the re-hash cannot succeed. Count it as a miss.
             return Ok(IchRehashResult::Failed);
         };
+        self.refresh_payload_verification_identity(manifest).await?;
         if !verify_piece_against_manifest(manifest, piece_index, &part_bytes)? {
             tracing::debug!(
                 file_hash = %manifest.file_hash,
                 piece_index,
-                "ED2K ICH re-hash attempt: part still fails MD4"
+                "ED2K ICH re-hash attempt: part still fails integrity verification"
             );
             return Ok(IchRehashResult::Failed);
         }
@@ -151,11 +149,6 @@ impl Ed2kTransferRuntime {
         piece.block_bitmap = None;
         piece.state = Ed2kTransferState::Verified;
         piece.ich_corrupted = false;
-        // Credit every recorded sender of this part (oracle ICH success ->
-        // `m_CorruptionBlackBox.VerifiedData`, PartFile.cpp:5225). The corrupt
-        // attribution recorded by an earlier AICH verdict, if any, stays until
-        // its own `EvaluateData`, matching the oracle overlay semantics.
-        self.cbb_record_verified_data(manifest.token, part_start, part_end);
 
         rebuild_verified_ranges(manifest);
         super::mark_final_rehash_pending(manifest);

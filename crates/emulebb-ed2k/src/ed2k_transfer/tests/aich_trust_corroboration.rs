@@ -69,6 +69,89 @@ async fn single_peer_root_is_not_trusted() {
     assert!(reloaded.aich_root.is_none());
 }
 
+#[tokio::test]
+async fn part_verification_refreshes_aich_and_refuses_a_stale_verdict() {
+    use super::super::{Ed2kTransferState, manifest::rebuild_verified_ranges};
+    use md4::{Digest, Md4};
+
+    let root = unique_test_dir("ed2k-part-aich-authority-change");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let payload = b"matches the original MD4 identity";
+    let file_hash = Ed2kHash::from_bytes(Md4::digest(payload).into());
+    let job = super::super::test_support::admit_download_job(
+        &runtime,
+        file_hash,
+        "verified-part.bin".to_owned(),
+        payload.len() as u64,
+    );
+    runtime.ensure_job(&job).await.unwrap();
+    runtime
+        .store_md4_hashset(job.token, Vec::new())
+        .await
+        .unwrap();
+
+    // Capture an MD4-only verdict, then let an independent authority commit
+    // before the verification transaction has validated that verdict.
+    let guard = runtime.lock_manifest(job.token).await;
+    let mut proposal = runtime
+        .load_manifest_unlocked(job.token)
+        .await
+        .unwrap()
+        .edit()
+        .unwrap();
+    assert!(proposal.aich_root.is_none());
+    assert!(super::super::manifest::verify_piece_against_manifest(&proposal, 0, payload).unwrap());
+    let accepted: [u8; 20] = sha1::Sha1::digest(vec![0x82; payload.len()]).into();
+    accept_independent_root(&runtime, &proposal, accepted, false);
+    proposal.pieces[0].state = Ed2kTransferState::Verified;
+    proposal.pieces[0].bytes_written = payload.len() as u64;
+    rebuild_verified_ranges(&mut proposal);
+    let error = runtime
+        .store_payload_verified_manifest(&proposal, guard.clone())
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("AICH authority changed during payload verification"));
+    drop(proposal);
+    drop(guard);
+    let persisted = runtime
+        .metadata
+        .download_job_manifest(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.aich_root, Some(hex::encode(accepted)));
+    assert!(persisted.verified_ranges.is_empty());
+
+    // The normal write starts from the still-cached MD4-only manifest and
+    // must consult the new authority before making any range servable.
+    assert!(
+        runtime.manifest_cache.lock().await[&job.token.job_id]
+            .aich_root
+            .is_none()
+    );
+    runtime
+        .store_piece_data_unfinalized(job.token, 0, payload)
+        .await
+        .unwrap();
+    let manifest = runtime.manifest(job.token).await.unwrap();
+    assert_eq!(manifest.aich_root, Some(hex::encode(accepted)));
+    assert_eq!(manifest.pieces[0].state, Ed2kTransferState::Missing);
+    assert!(!manifest.final_rehash_pending);
+    assert!(manifest.verified_ranges.is_empty());
+    let persisted = runtime
+        .metadata
+        .download_job_manifest(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert!(persisted.verified_ranges.is_empty());
+    assert!(
+        runtime
+            .open_verified_range_reader(&file_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 fn consistent_candidate() -> Ed2kAichHashset {
     let part_hashes = vec![[0x21; 20], [0x43; 20], [0x65; 20], [0x87; 20]];
     let master_hash = super::super::hashset::reconstruct_aich_root_from_part_hashes(

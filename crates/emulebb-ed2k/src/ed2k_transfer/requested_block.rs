@@ -95,6 +95,7 @@ impl Ed2kTransferRuntime {
             let mut piece_bytes = vec![0u8; usize::try_from(expected_piece_len).unwrap_or(0)];
             file.seek(std::io::SeekFrom::Start(piece_start)).await?;
             file.read_exact(&mut piece_bytes).await?;
+            self.refresh_payload_verification_identity(manifest).await?;
             verified = verify_piece_against_manifest(manifest, piece_index, &piece_bytes)?;
         }
         self.store_payload_handle(manifest.token, file);
@@ -113,10 +114,6 @@ impl Ed2kTransferRuntime {
             piece.ich_corrupted = false;
             outcome = PieceWriteOutcome::Verified;
             checkpoint_reason = Some("piece_verified");
-            // Credit every recorded sender of this part in the corruption
-            // blackbox (oracle MD4 part success ->
-            // `m_CorruptionBlackBox.VerifiedData`, PartFile.cpp:5205).
-            self.cbb_record_verified_data(manifest.token, piece_start, piece_end);
         } else if bitmap.all_present() {
             // The on-disk bytes are retained (logical gap only) and the part
             // is flagged for MD4-only ICH salvage (oracle corrupted_list add,
@@ -188,8 +185,13 @@ impl Ed2kTransferRuntime {
                     .await?;
             }
         } else {
-            self.store_manifest_unlocked(manifest, guard.clone())
-                .await?;
+            self.store_part_verdict_unlocked(
+                manifest,
+                guard.clone(),
+                &outcome,
+                piece_start..piece_end,
+            )
+            .await?;
             self.upsert_verified_catalog_entry(manifest).await;
         }
         log_append_piece_block(AppendPieceBlockLog {

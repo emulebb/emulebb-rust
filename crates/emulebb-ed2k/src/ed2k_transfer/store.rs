@@ -314,6 +314,27 @@ impl Ed2kTransferRuntime {
             .with_context(|| format!("missing ED2K transfer metadata for job {}", token.job_id))
     }
 
+    async fn persisted_aich_identity(
+        &self,
+        token: JobToken,
+    ) -> Result<emulebb_metadata::MetadataTransferAichIdentity> {
+        let metadata = self.metadata.clone();
+        tokio::task::spawn_blocking(move || metadata.download_job_aich_identity(token))
+            .await
+            .context("AICH identity refresh task panicked")??
+            .with_context(|| format!("missing AICH transfer identity for job {}", token.job_id))
+    }
+
+    /// Refresh the verification proposal without replacing its uncommitted
+    /// piece progress. Independent authority writers can bypass this job lock.
+    pub(super) async fn refresh_payload_verification_identity(
+        &self,
+        manifest: &mut Ed2kResumeManifest,
+    ) -> Result<()> {
+        let identity = self.persisted_aich_identity(manifest.token).await?;
+        super::aich_trust::merge_persisted_identity(manifest, &identity)
+    }
+
     /// Merge only durable AICH identity into cached progress. Accepted local or
     /// import writers share SQLite's transaction fence, not this runtime lock.
     /// Never reload pieces/ranges or discard newer cache-only payload progress.
@@ -323,12 +344,7 @@ impl Ed2kTransferRuntime {
     ) -> Result<super::ResidentManifest> {
         let manifest = self.load_manifest_unlocked(token).await?;
         let file_hash = manifest.file_hash.clone();
-        let metadata = self.metadata.clone();
-        let identity =
-            tokio::task::spawn_blocking(move || metadata.download_job_aich_identity(token))
-                .await
-                .context("AICH identity refresh task panicked")??
-                .with_context(|| format!("missing AICH transfer identity for {file_hash}"))?;
+        let identity = self.persisted_aich_identity(token).await?;
         let origin = identity
             .origin
             .as_deref()

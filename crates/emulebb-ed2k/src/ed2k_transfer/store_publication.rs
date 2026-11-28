@@ -2,10 +2,12 @@
 use super::manifest::manifest_progress_bytes;
 use super::store::ScopedLockGuard;
 use super::transfer_sql::{manifest_from_metadata, manifest_to_metadata};
-use super::{Ed2kManifestCheckpointState, Ed2kResumeManifest, Ed2kTransferRuntime};
+use super::{
+    Ed2kManifestCheckpointState, Ed2kResumeManifest, Ed2kTransferRuntime, PieceWriteOutcome,
+};
 use anyhow::{Context, Result, ensure};
 use emulebb_metadata::JobId;
-use std::{sync::Arc, time::Instant};
+use std::{ops::Range, sync::Arc, time::Instant};
 
 impl Ed2kTransferRuntime {
     /// The caller captures its proposal under this I/O guard. The existing SQL
@@ -17,6 +19,49 @@ impl Ed2kTransferRuntime {
     ) -> Result<()> {
         self.store_manifest_checked_unlocked(manifest, io, |_| Ok(()))
             .await
+    }
+
+    /// Publish a payload verdict against the same authority used for hashing.
+    pub(super) async fn store_payload_verified_manifest(
+        &self,
+        manifest: &Ed2kResumeManifest,
+        io: ScopedLockGuard<JobId>,
+    ) -> Result<()> {
+        let generation = manifest.aich_trust_generation;
+        let root = manifest.aich_root.clone();
+        let origin = manifest.aich_root_origin.map(|origin| origin.as_str());
+        let acquired = manifest.aich_hashset_acquired;
+        self.store_manifest_checked_unlocked(manifest, io, move |stored| {
+            ensure!(
+                stored.aich_trust_generation == generation
+                    && stored.aich_root == root
+                    && stored.aich_root_origin.as_deref() == origin
+                    && stored.aich_hashset_acquired == acquired,
+                "ED2K AICH authority changed during payload verification"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn store_part_verdict_unlocked(
+        &self,
+        manifest: &Ed2kResumeManifest,
+        io: ScopedLockGuard<JobId>,
+        outcome: &PieceWriteOutcome,
+        range: Range<u64>,
+    ) -> Result<()> {
+        if matches!(
+            outcome,
+            PieceWriteOutcome::Verified | PieceWriteOutcome::IchSalvaged { .. }
+        ) {
+            self.store_payload_verified_manifest(manifest, io).await?;
+            // Credit every sender of the part only after its verdict commits.
+            self.cbb_record_verified_data(manifest.token, range.start, range.end);
+        } else {
+            self.store_manifest_unlocked(manifest, io).await?;
+        }
+        Ok(())
     }
 
     /// Validate the reconciled row inside the SQLite transaction so a newer

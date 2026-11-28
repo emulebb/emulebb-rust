@@ -510,6 +510,8 @@ impl Ed2kTransferRuntime {
         .await?;
         file.write_all(data).await?;
         file.flush().await?;
+        self.refresh_payload_verification_identity(&mut manifest)
+            .await?;
         let verified = verify_piece_against_manifest(&manifest, piece_index, data)?;
         let piece = manifest
             .pieces
@@ -517,6 +519,8 @@ impl Ed2kTransferRuntime {
             .find(|piece| piece.piece_index == piece_index)
             .with_context(|| format!("missing piece index {piece_index} in {file_hash}"))?;
         if verified {
+            // Keep the payload durable before publishing its verified range.
+            file.sync_all().await?;
             piece.bytes_written = expected_piece_len;
             piece.state = Ed2kTransferState::Verified;
         } else {
@@ -525,8 +529,13 @@ impl Ed2kTransferRuntime {
         }
         rebuild_verified_ranges(&mut manifest);
         super::mark_final_rehash_pending(&mut manifest);
-        self.store_manifest_unlocked(&manifest, _guard.clone())
-            .await?;
+        if verified {
+            self.store_payload_verified_manifest(&manifest, _guard.clone())
+                .await?;
+        } else {
+            self.store_manifest_unlocked(&manifest, _guard.clone())
+                .await?;
+        }
         self.upsert_verified_catalog_entry(&manifest).await;
         Ok(())
     }
@@ -684,6 +693,8 @@ impl Ed2kTransferRuntime {
             file.seek(std::io::SeekFrom::Start(piece_start)).await?;
             file.read_exact(&mut piece_bytes).await?;
             self.store_payload_handle(token, file);
+            self.refresh_payload_verification_identity(&mut manifest)
+                .await?;
             let verified = verify_piece_against_manifest(&manifest, piece_index, &piece_bytes)?;
             let piece = manifest
                 .pieces
@@ -696,16 +707,12 @@ impl Ed2kTransferRuntime {
                 piece.ich_corrupted = false;
                 outcome = PieceWriteOutcome::Verified;
                 checkpoint_reason = Some("piece_verified");
-                // Credit every recorded sender of this part in the corruption
-                // blackbox (oracle MD4 part success ->
-                // `m_CorruptionBlackBox.VerifiedData`, PartFile.cpp:5205).
-                self.cbb_record_verified_data(manifest.token, piece_start, piece_end);
             } else {
-                // MD4 failure alone never bans: the part is gapped for
+                // A digest mismatch alone never bans: the part is gapped for
                 // re-download and the caller solicits AICH recovery
                 // (PartFile.cpp:5184-5199); ban attribution is the AICH-verdict
                 // `EvaluateData` path. The on-disk bytes are RETAINED (the gap
-                // is logical only) and the part is flagged for MD4-only ICH
+                // is logical only) and the part is flagged for ICH
                 // salvage so overlaying replacement data can re-verify it
                 // early (oracle corrupted_list add, PartFile.cpp:5188-5190).
                 piece.state = Ed2kTransferState::Missing;
@@ -733,8 +740,8 @@ impl Ed2kTransferRuntime {
                 piece.state = Ed2kTransferState::Missing;
                 piece.ich_corrupted
             };
-            // MD4-only ICH fallback: a flush that touched a corrupted part
-            // re-runs the part MD4 check over the overlaid prefix plus the
+            // ICH fallback: a flush that touched a corrupted part re-verifies
+            // the part over the overlaid prefix plus the
             // retained stale remainder, salvaging the gap early when it now
             // matches (oracle FlushBuffer ICH branch, PartFile.cpp:5214-5232).
             if ich_candidate {
@@ -779,8 +786,13 @@ impl Ed2kTransferRuntime {
                     self.store_manifest_piece_progress_unlocked(&manifest, piece_index, guard)
                         .await?;
                 } else {
-                    self.store_manifest_unlocked(&manifest, guard.clone())
-                        .await?;
+                    self.store_part_verdict_unlocked(
+                        &manifest,
+                        guard.clone(),
+                        &outcome,
+                        piece_start..piece_end,
+                    )
+                    .await?;
                     self.upsert_verified_catalog_entry(&manifest).await;
                 }
                 log_append_piece_block(AppendPieceBlockLog {
@@ -813,8 +825,13 @@ impl Ed2kTransferRuntime {
         }
 
         let should_checkpoint = true;
-        self.store_manifest_unlocked(&manifest, guard.clone())
-            .await?;
+        self.store_part_verdict_unlocked(
+            &manifest,
+            guard.clone(),
+            &outcome,
+            piece_start..piece_end,
+        )
+        .await?;
         self.upsert_verified_catalog_entry(&manifest).await;
         log_append_piece_block(AppendPieceBlockLog {
             manifest: &manifest,
