@@ -196,9 +196,17 @@ fn sanitize_file_name(name: &str) -> String {
 /// portable and the delivered file is manageable by ordinary Windows tools.
 fn is_reserved_windows_leaf(name: &str) -> bool {
     let candidate = name.trim_end_matches([' ', '.']);
-    let stem = candidate.split('.').next().unwrap_or(candidate);
+    // WHY: Win32 also recognizes a DOS device with spaces before its extension.
+    let stem = candidate
+        .split('.')
+        .next()
+        .unwrap_or(candidate)
+        .trim_end_matches(' ');
     let upper = stem.to_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
     let is_reserved_port = |prefix: &str| {
@@ -297,6 +305,11 @@ mod tests {
         assert_eq!(sanitize_file_name("COM1.tar.gz"), "COM1_.tar.gz");
         assert_eq!(sanitize_file_name("lpt².log"), "lpt²_.log");
         assert_eq!(sanitize_file_name("CLOCK$.bin"), "CLOCK$_.bin");
+        assert_eq!(sanitize_file_name("NUL .txt"), "NUL _.txt");
+        assert_eq!(sanitize_file_name("LPT² .txt"), "LPT² _.txt");
+        assert_eq!(sanitize_file_name("CONIN$.txt"), "CONIN$_.txt");
+        assert_eq!(sanitize_file_name("conout$"), "conout$_");
+        assert_eq!(sanitize_file_name("COM0.txt"), "COM0.txt");
     }
 
     #[test]
