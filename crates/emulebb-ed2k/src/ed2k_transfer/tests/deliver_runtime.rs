@@ -2826,8 +2826,9 @@ async fn materialize_skips_incomplete_transfer() {
 async fn materialize_completed_payload_under_long_incoming_path() {
     let root = unique_test_dir("ed2k-deliver-long-path");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
-    let name = "Long Path \u{00e9}\u{1f680}.mkv";
-    let hash = ingest_completed(&runtime, &root, name).await;
+    let name = "Long Path \u{00e9}\u{1f680}.mp3";
+    let input_name = "  Long Path \u{00e9}\u{1f680} \u{2003}.\tmp3 \t";
+    let hash = ingest_completed(&runtime, &root, input_name).await;
     // Build an incoming directory whose absolute path exceeds the legacy
     // MAX_PATH (260) limit; delivery must still succeed via the `\\?\` long-path
     // boundary in the delivery module.

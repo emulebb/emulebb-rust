@@ -167,10 +167,30 @@ fn component_limit(directory: &Path) -> io::Result<usize> {
 
 /// Replace filesystem-reserved characters in a canonical name so it is safe to
 /// use as a single path component on Windows and POSIX. Normalize common
-/// filename spacing, strip trailing dots and spaces, and protect device names.
+/// filename spacing, trim whitespace around the extension, and protect device names.
 fn sanitize_file_name(name: &str) -> String {
+    let name = name
+        .trim_start()
+        .trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    if name.is_empty() {
+        return "download".to_string();
+    }
+    let (stem, extension) = split_stem_extension(name);
     let mut sanitized = String::with_capacity(name.len());
-    for ch in name.chars() {
+    append_sanitized_name_part(&mut sanitized, stem.trim_end());
+    if let Some(extension) = extension {
+        sanitized.push('.');
+        append_sanitized_name_part(&mut sanitized, extension.trim_start());
+    }
+    if is_reserved_windows_leaf(&sanitized) {
+        let insertion = sanitized.find('.').unwrap_or(sanitized.len());
+        sanitized.insert(insertion, '_');
+    }
+    sanitized
+}
+
+fn append_sanitized_name_part(sanitized: &mut String, part: &str) {
+    for ch in part.chars() {
         let ch = match ch {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
             ch if ch.is_control() => '_',
@@ -181,18 +201,6 @@ fn sanitize_file_name(name: &str) -> String {
             sanitized.push(ch);
         }
     }
-    while sanitized.ends_with('.') || sanitized.ends_with(' ') {
-        sanitized.pop();
-    }
-    let mut sanitized = sanitized.trim_start().to_string();
-    if sanitized.is_empty() {
-        return "download".to_string();
-    }
-    if is_reserved_windows_leaf(&sanitized) {
-        let insertion = sanitized.find('.').unwrap_or(sanitized.len());
-        sanitized.insert(insertion, '_');
-    }
-    sanitized
 }
 
 /// Windows treats these basenames as DOS devices even when an extension is
@@ -274,7 +282,10 @@ mod tests {
         assert!(!name.contains('.'));
         assert!(!is_reserved_windows_leaf(&name));
         assert!(DeliveryLeaf::new("file", 32, char::len_utf8).is_err());
-        assert_eq!(sanitize_file_name("file\u{007f}\u{0085}.txt"), "file__.txt");
+        assert_eq!(
+            sanitize_file_name("file\u{007f}\u{0085}name.txt"),
+            "file__name.txt"
+        );
     }
 
     #[test]
@@ -310,8 +321,8 @@ mod tests {
         assert_eq!(sanitize_file_name("COM1.tar.gz"), "COM1_.tar.gz");
         assert_eq!(sanitize_file_name("lpt².log"), "lpt²_.log");
         assert_eq!(sanitize_file_name("CLOCK$.bin"), "CLOCK$_.bin");
-        assert_eq!(sanitize_file_name("NUL .txt"), "NUL _.txt");
-        assert_eq!(sanitize_file_name("LPT² .txt"), "LPT² _.txt");
+        assert_eq!(sanitize_file_name("NUL .txt"), "NUL_.txt");
+        assert_eq!(sanitize_file_name("LPT² .txt"), "LPT²_.txt");
         assert_eq!(sanitize_file_name("CONIN$.txt"), "CONIN$_.txt");
         assert_eq!(sanitize_file_name("conout$"), "conout$_");
         assert_eq!(sanitize_file_name("COM0.txt"), "COM0.txt");
@@ -323,9 +334,26 @@ mod tests {
             sanitize_file_name("\u{2003}Sample  \u{00a0}Title.bin.\u{00a0}"),
             "Sample Title.bin"
         );
-        assert_eq!(sanitize_file_name("NUL\u{2003}.txt"), "NUL _.txt");
+        assert_eq!(sanitize_file_name("NUL\u{2003}.txt"), "NUL_.txt");
         assert_eq!(sanitize_file_name(". \u{00a0}."), "download");
         assert_eq!(sanitize_file_name("A+B_C=D.bin"), "A+B_C=D.bin");
+    }
+
+    #[test]
+    fn sanitizer_trims_whitespace_at_filename_and_extension_boundaries() {
+        for name in [
+            "abc .mp3",
+            "   abc.mp3",
+            "abc.mp3  ",
+            "abc. mp3",
+            "\tabc\t\u{2003}.\u{00a0}mp3\u{3000}",
+            " abc. mp3. \t",
+        ] {
+            assert_eq!(sanitize_file_name(name), "abc.mp3", "{name:?}");
+        }
+        assert_eq!(sanitize_file_name(" abc.mp3.gz "), "abc.mp3.gz");
+        assert_eq!(sanitize_file_name(" .dotfile "), ".dotfile");
+        assert_eq!(sanitize_file_name("abc\tdef.mp3"), "abc_def.mp3");
     }
 
     #[test]
