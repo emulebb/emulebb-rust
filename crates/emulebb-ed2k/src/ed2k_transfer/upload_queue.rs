@@ -150,6 +150,9 @@ pub(crate) struct Ed2kUploadPeerIdentity {
     pub ip: IpAddr,
     /// Remote peer TCP port advertised in hello or observed on the socket.
     pub tcp_port: u16,
+    /// Classic SX2 option bits from a HELLO that advertised a nonzero listen
+    /// port. With this evidence, tcp_port is the listen port from that HELLO.
+    pub classic_sx2_options: Option<u8>,
     /// Peer eD2k client UDP port (low 16 of `CT_EMULE_UDPPORTS`), when advertised:
     /// correlates inbound reask by `(ip, udp_port)` (eMule `GetWaitingClientByIP_UDP`).
     pub udp_port: Option<u16>,
@@ -1559,6 +1562,49 @@ impl Ed2kUploadQueueState {
             .count()
             .try_into()
             .unwrap_or(u32::MAX)
+    }
+
+    pub(super) fn visit_shared_file_sources(
+        &self,
+        file_hash: &str,
+        now: Instant,
+        mut visit: impl FnMut(&Ed2kUploadPeerIdentity, Option<&[bool]>) -> bool,
+    ) {
+        for (key, session) in &self.sessions {
+            if key.file_hash != file_hash || session.cancel.is_cancelled() {
+                continue;
+            }
+            let current = match session.phase {
+                Ed2kUploadSessionPhase::Waiting => {
+                    now.saturating_duration_since(session.last_activity)
+                        <= self.config.waiting_timeout
+                }
+                Ed2kUploadSessionPhase::Granted | Ed2kUploadSessionPhase::Uploading => {
+                    session.connected
+                }
+            };
+            if current && !visit(&key.peer, session.requester_part_status.as_deref()) {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn observe_tcp_requester_file_state(
+        &mut self,
+        handle: &Ed2kUploadSessionHandle,
+        part_status: Option<&[bool]>,
+        complete_source_count: u16,
+    ) {
+        if let Some(session) = self.sessions.get_mut(&handle.key)
+            && session.connected
+            && session.connection_id == handle.connection_id
+            && !session.cancel.is_cancelled()
+        {
+            if session.requester_part_status.as_deref() != part_status {
+                session.requester_part_status = part_status.map(<[bool]>::to_vec);
+            }
+            session.requester_complete_source_count = Some(complete_source_count);
+        }
     }
 
     /// Refresh the exact WAITING entry selected by [`Self::lookup_waiting_reask_client`].
@@ -3297,6 +3343,7 @@ pub(super) fn test_support_peer() -> Ed2kUploadPeerIdentity {
     Ed2kUploadPeerIdentity {
         ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         tcp_port: 4662,
+        classic_sx2_options: None,
         udp_port: None,
         udp_version: 0,
         should_crypt: false,

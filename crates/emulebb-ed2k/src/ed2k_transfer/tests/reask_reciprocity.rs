@@ -54,6 +54,7 @@ fn reasking_peer_with_identity(
     Ed2kUploadPeerIdentity {
         ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
         tcp_port,
+        classic_sx2_options: None,
         udp_port: Some(udp_port),
         udp_version: PEER_UDP_VERSION,
         should_crypt: true,

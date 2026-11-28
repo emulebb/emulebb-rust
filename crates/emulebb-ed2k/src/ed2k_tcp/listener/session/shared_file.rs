@@ -73,9 +73,10 @@ struct SourceExchangeReplyContext<'a> {
 /// because both fields belong to the same extended-request state update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ed2k_tcp) struct RequesterFileState {
-    file_hash: Ed2kHash,
-    part_status: Option<Vec<bool>>,
-    complete_source_count: u16,
+    pub(super) file_hash: Ed2kHash,
+    pub(super) part_status: Option<Vec<bool>>,
+    pub(super) complete_source_count: u16,
+    pub(super) pending_observation: bool,
 }
 
 impl RequesterFileState {
@@ -146,6 +147,7 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_ext2_request(
                     file_hash: requested,
                     part_status: ext_info.part_status,
                     complete_source_count: ext_info.complete_source_count,
+                    pending_observation: true,
                 });
                 include_filename = true;
             }
@@ -180,6 +182,7 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_ext2_request(
                 let sources = source_exchange_peers(
                     transfer_runtime,
                     &requested,
+                    &shared,
                     used_version,
                     peer_addr.ip(),
                     requester_file_state.as_ref(),
@@ -285,6 +288,7 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_request(
                     file_hash: requested,
                     part_status: ext_info.part_status,
                     complete_source_count: ext_info.complete_source_count,
+                    pending_observation: true,
                 });
                 include_filename = true;
             }
@@ -383,6 +387,7 @@ pub(in crate::ed2k_tcp) async fn handle_request_filename(
         file_hash: requested,
         part_status: ext_info.part_status,
         complete_source_count: ext_info.complete_source_count,
+        pending_observation: true,
     });
     let reply =
         encode_request_filename_answer(&requested, &shared.display_name, peer.string_encoding)?;
@@ -540,6 +545,7 @@ pub(in crate::ed2k_tcp) async fn handle_source_request(
         let sources = source_exchange_peers(
             transfer_runtime,
             &requested,
+            &shared,
             used_version,
             peer_addr.ip(),
             requester_file_state,
@@ -594,6 +600,7 @@ async fn answer_source_request_subpacket<'a>(
     let sources = source_exchange_peers(
         context.transfer_runtime,
         requested,
+        shared,
         used_version,
         context.peer_addr.ip(),
         requester_file_state,
@@ -678,6 +685,7 @@ async fn source_exchange_source_count(
 async fn source_exchange_peers(
     transfer_runtime: &Ed2kTransferRuntime,
     requested: &Ed2kHash,
+    shared: &Ed2kSharedEntry,
     version: u8,
     exclude_ip: IpAddr,
     requester_file_state: Option<&RequesterFileState>,
@@ -688,14 +696,81 @@ async fn source_exchange_peers(
         IpAddr::V4(ip) => Some(ip),
         _ => None,
     };
-    source_exchange_peers_excluding(
+    let recorded = source_exchange_peers_excluding(
         transfer_runtime,
         requested,
         version,
         exclude_ipv4,
         requester_part_status,
     )
-    .await
+    .await?;
+    if shared.verified_complete {
+        let mut peers = Vec::new();
+        let mut seen = HashSet::new();
+        let mut recorded_endpoints = recorded
+            .iter()
+            .map(|peer| (Ipv4Addr::from(peer.ip), peer.tcp_port))
+            .collect::<HashSet<_>>();
+        // Stock and aMule use the known file's uploading and waiting clients
+        // for complete shares. A library entry need not have a download job.
+        transfer_runtime
+            .visit_shared_file_sources(requested, |candidate, bitmap| {
+                let IpAddr::V4(ip) = candidate.ip else {
+                    return true;
+                };
+                let Some(options) = candidate.classic_sx2_options else {
+                    return true;
+                };
+                // The observed IPv4 must agree with the HELLO identity. This
+                // also admits a real .0 endpoint for a hybrid-ID SX version.
+                if candidate.client_id != Some(u32::from_le_bytes(ip.octets()))
+                    || candidate.banned
+                    || transfer_runtime.is_client_banned(Some(ip), candidate.user_hash.as_ref())
+                    || !source_exchange_eligible(ip, candidate.tcp_port, exclude_ipv4)
+                {
+                    return true;
+                }
+                if !source_is_useful_to_requester(requester_part_status, bitmap) {
+                    recorded_endpoints.remove(&(ip, candidate.tcp_port));
+                    return true;
+                }
+                let (server_ip, server_port) = match candidate.server_endpoint {
+                    Some(SocketAddr::V4(server)) => {
+                        (u32::from_le_bytes(server.ip().octets()), server.port())
+                    }
+                    _ => (0, 0),
+                };
+                let peer = SourceExchangePeer {
+                    ip: ip.octets(),
+                    low_client_id: None,
+                    tcp_port: candidate.tcp_port,
+                    server_ip,
+                    server_port,
+                    user_hash: candidate.user_hash.filter(|hash| *hash != [0; 16]),
+                    connect_options: Some(options),
+                };
+                if peer.can_advertise(version) && seen.insert((ip, candidate.tcp_port)) {
+                    recorded_endpoints.remove(&(ip, candidate.tcp_port));
+                    peers.push(peer);
+                }
+                peers.len() < MAX_SOURCE_EXCHANGE_ENTRIES
+            })
+            .await;
+        // A completed download can still have usable sources from its job.
+        // Give current upload observations priority over those stored routes.
+        peers.extend(
+            recorded
+                .into_iter()
+                .filter(|peer| {
+                    let ip = Ipv4Addr::from(peer.ip);
+                    recorded_endpoints.remove(&(ip, peer.tcp_port))
+                        && !transfer_runtime.is_client_banned(Some(ip), peer.user_hash.as_ref())
+                })
+                .take(MAX_SOURCE_EXCHANGE_ENTRIES.saturating_sub(peers.len())),
+        );
+        return Ok(peers);
+    }
+    Ok(recorded)
 }
 
 /// Check the endpoint of a source already classified as directly reachable.
@@ -1013,6 +1088,143 @@ mod tests {
         assert_eq!(MAX_SOURCE_EXCHANGE_ENTRIES, 501);
     }
 
+    #[tokio::test]
+    async fn source_exchange_returns_only_eligible_uploaders_for_a_library_share_without_a_job() {
+        use crate::ed2k_transfer::{Ed2kUploadQueueConfig, Ed2kUploadSessionPhaseSnapshot};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let runtime = Ed2kTransferRuntime::load_or_create(root).unwrap();
+        runtime
+            .configure_upload_queue(Ed2kUploadQueueConfig {
+                base_slots: 1,
+                elastic_percent: 0,
+                ..Ed2kUploadQueueConfig::default()
+            })
+            .await;
+        let path = root.join("library").join("shared.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"stock SX2 complete-share fixture").unwrap();
+        let local = runtime
+            .ingest_local_file(&path, "shared.bin")
+            .await
+            .unwrap();
+        crate::ed2k_transfer::test_support::admit_local_share(
+            &runtime,
+            path.parent().unwrap(),
+            &path,
+        )
+        .await;
+        assert!(
+            runtime
+                .resolve_protocol_job(&local.file_hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let hash = local.file_hash.parse().unwrap();
+        let shared = runtime.local_entry(&hash).await.unwrap().unwrap();
+        assert!(shared.verified_complete);
+
+        let requester = Ipv4Addr::new(198, 51, 100, 8);
+        let uploader = Ipv4Addr::new(198, 51, 100, 7);
+        let hybrid = Ipv4Addr::new(198, 51, 100, 0);
+        let mut connections = Vec::new();
+        for (marker, ip, classic_options) in [
+            (0x22, uploader, Some(0x07)),
+            (0x23, hybrid, Some(0x01)),
+            (0x24, requester, Some(0x01)),
+            (0x25, Ipv4Addr::new(198, 51, 100, 9), None),
+            (0x26, Ipv4Addr::new(198, 51, 100, 10), Some(0x01)),
+            (0x27, Ipv4Addr::new(198, 51, 100, 11), Some(0x01)),
+            (0x28, Ipv4Addr::new(198, 51, 100, 12), Some(0x01)),
+        ] {
+            let mut identity =
+                super::super::upload_peer_identity_from_socket(SocketAddr::from((ip, 4662)));
+            identity.classic_sx2_options = classic_options;
+            identity.user_hash = Some([marker; 16]);
+            identity.client_id = Some(if marker == 0x26 {
+                11
+            } else {
+                u32::from_le_bytes(ip.octets())
+            });
+            identity.server_endpoint = Some("203.0.113.8:4661".parse().unwrap());
+            let mut queue = super::super::upload_queue::ListenerUploadQueue::new();
+            if marker == 0x22 || marker == 0x28 {
+                queue.requester_file_state = Some(RequesterFileState {
+                    file_hash: hash,
+                    part_status: Some(vec![marker == 0x22]),
+                    complete_source_count: 0,
+                    pending_observation: true,
+                });
+            }
+            let _reply = queue.start_upload_reply(&runtime, identity, &hash).await;
+            assert!(queue.is_attached());
+            if marker == 0x23 {
+                queue.release(&runtime).await;
+            }
+            if marker == 0x27 {
+                runtime.ban_client(Some(ip), None);
+            }
+            connections.push(queue);
+        }
+        let queued = runtime.upload_queue_snapshot().await;
+        assert!(queued.iter().any(|entry| {
+            entry.ip == IpAddr::from(uploader)
+                && entry.connected
+                && entry.phase == Ed2kUploadSessionPhaseSnapshot::Granted
+        }));
+        assert!(queued.iter().any(|entry| {
+            entry.ip == IpAddr::from(hybrid)
+                && !entry.connected
+                && entry.phase == Ed2kUploadSessionPhaseSnapshot::Waiting
+        }));
+
+        let request = RequesterFileState {
+            file_hash: hash,
+            part_status: Some(vec![false]),
+            complete_source_count: 0,
+            pending_observation: true,
+        };
+        let v2 = source_exchange_peers(
+            &runtime,
+            &hash,
+            &shared,
+            2,
+            requester.into(),
+            Some(&request),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            v2.iter().map(|peer| peer.ip).collect::<Vec<_>>(),
+            [uploader.octets()]
+        );
+        let v4 = source_exchange_peers(
+            &runtime,
+            &hash,
+            &shared,
+            4,
+            requester.into(),
+            Some(&request),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v4.len(), 2);
+        assert!(v4.iter().any(|peer| peer.ip == hybrid.octets()));
+        let source = *v4.iter().find(|peer| peer.ip == uploader.octets()).unwrap();
+        // Stock eMule and aMule KnownFile.cpp classic entry: hybrid IPv4
+        // byte order and the HELLO encryption option byte are versioned.
+        let mut classic = vec![198, 51, 100, 7, 0x36, 0x12, 203, 0, 113, 8, 0x35, 0x12];
+        classic.extend_from_slice(&[0x22; 16]);
+        let v2_packet = encode_answer_sources2(&hash, 2, &v2).unwrap();
+        assert_eq!(&v2_packet[25..], classic);
+        classic[..4].reverse();
+        classic.push(0x07);
+        let v4_packet = encode_answer_sources2(&hash, 4, &[source]).unwrap();
+        assert_eq!(&v4_packet[25..], classic);
+    }
+
     #[test]
     fn source_exchange_filters_known_sources_by_requester_needed_parts() {
         let requester = [true, false, true];
@@ -1054,6 +1266,7 @@ mod tests {
             file_hash,
             part_status: Some(vec![true, false]),
             complete_source_count: 17,
+            pending_observation: true,
         };
 
         assert_eq!(

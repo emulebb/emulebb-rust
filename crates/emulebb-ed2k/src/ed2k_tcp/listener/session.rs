@@ -304,7 +304,6 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     let mut peer_secure_ident = Ed2kPeerSecureIdentState::default();
     let mut browse_peer = None;
     let mut requested_file_hash: Option<Ed2kHash> = None;
-    let mut requester_file_state: Option<shared_file::RequesterFileState> = None;
     let mut source_exchange_throttle = SourceExchangeResponseThrottle::default();
     let mut peer_supports_aich = false;
     // Whether the peer advertised secure-ident support in its hello. Gates the
@@ -894,12 +893,13 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     peer_supports_aich,
                     peer_supports_file_identifiers,
                     file_request_capabilities,
-                    &mut requester_file_state,
+                    &mut upload_queue.requester_file_state,
                     &mut source_exchange_throttle,
                 )
                 .await?
                 {
                     requested_file_hash = Some(requested);
+                    upload_queue.sync_requester_file_state(transfer_runtime, false).await;
                 }
             }
             (OP_EMULEPROT, OP_MULTIPACKET_EXT2) => {
@@ -909,12 +909,13 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     peer_addr,
                     &packet.payload,
                     file_request_capabilities,
-                    &mut requester_file_state,
+                    &mut upload_queue.requester_file_state,
                     &mut source_exchange_throttle,
                 )
                 .await?
                 {
                     requested_file_hash = Some(requested);
+                    upload_queue.sync_requester_file_state(transfer_runtime, false).await;
                 }
             }
             (OP_EDONKEYPROT, OP_REQUESTFILENAME) => {
@@ -925,11 +926,12 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     &packet.payload,
                     peer_accept_comment_version,
                     file_request_capabilities,
-                    &mut requester_file_state,
+                    &mut upload_queue.requester_file_state,
                 )
                 .await?
                 {
                     requested_file_hash = Some(requested);
+                    upload_queue.sync_requester_file_state(transfer_runtime, false).await;
                 }
             }
             (OP_EDONKEYPROT, OP_SETREQFILEID) => {
@@ -1120,7 +1122,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     peer_addr,
                     packet.opcode,
                     &packet.payload,
-                    requester_file_state.as_ref(),
+                    upload_queue.requester_file_state.as_ref(),
                     &mut source_exchange_throttle,
                 )
                 .await?;
@@ -1696,6 +1698,7 @@ pub(in crate::ed2k_tcp) fn upload_peer_identity_from_socket(
     Ed2kUploadPeerIdentity {
         ip: peer_addr.ip(),
         tcp_port: peer_addr.port(),
+        classic_sx2_options: None,
         udp_port: None,
         udp_version: 0,
         should_crypt: false,
@@ -1729,6 +1732,7 @@ fn upload_peer_identity_from_hello(
         } else {
             remote_hello.tcp_port
         },
+        classic_sx2_options: (remote_hello.tcp_port != 0).then_some(profile.connect_options & 0x07),
         udp_port: (remote_hello.udp_port != 0).then_some(remote_hello.udp_port),
         // Modern mule HELLO packets advertise the UDP protocol version in
         // CT_EMULE_MISCOPTIONS1. OP_EMULEINFO may repeat or supply it for older

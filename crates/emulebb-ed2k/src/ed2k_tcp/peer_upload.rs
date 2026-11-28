@@ -23,7 +23,7 @@ use super::{
     listener::session::{
         PeerHelloStateRefs, apply_peer_hello_profile,
         shared_file::{
-            PeerFileRequestCapabilities, RequesterFileState, SourceExchangeResponseThrottle,
+            PeerFileRequestCapabilities, SourceExchangeResponseThrottle,
             handle_aich_file_hash_request, handle_hashset_request, handle_hashset_request2,
             handle_multipacket_ext2_request, handle_multipacket_request, handle_request_filename,
             handle_set_req_file_id, handle_source_request,
@@ -60,7 +60,6 @@ pub(in crate::ed2k_tcp) enum PeerUploadDispatch {
 /// answer upload requests arriving on an outbound-established download socket.
 pub(in crate::ed2k_tcp) struct PeerUploadFacet {
     requested_file_hash: Option<Ed2kHash>,
-    requester_file_state: Option<RequesterFileState>,
     source_exchange_throttle: SourceExchangeResponseThrottle,
     peer_supports_aich: bool,
     peer_supports_secure_ident: bool,
@@ -82,7 +81,6 @@ impl PeerUploadFacet {
         peer_upload_identity.should_crypt = transport_is_obfuscated;
         Self {
             requested_file_hash: None,
-            requester_file_state: None,
             source_exchange_throttle: SourceExchangeResponseThrottle::default(),
             peer_supports_aich: false,
             peer_supports_secure_ident: false,
@@ -233,12 +231,15 @@ impl PeerUploadFacet {
                     self.peer_supports_aich,
                     self.peer_supports_file_identifiers,
                     file_request_capabilities,
-                    &mut self.requester_file_state,
+                    &mut self.upload_queue.requester_file_state,
                     &mut self.source_exchange_throttle,
                 )
                 .await?
                 {
                     self.requested_file_hash = Some(requested);
+                    self.upload_queue
+                        .sync_requester_file_state(transfer_runtime, false)
+                        .await;
                 }
             }
             (OP_EMULEPROT, OP_MULTIPACKET_EXT2) => {
@@ -248,12 +249,15 @@ impl PeerUploadFacet {
                     peer_addr,
                     &packet.payload,
                     file_request_capabilities,
-                    &mut self.requester_file_state,
+                    &mut self.upload_queue.requester_file_state,
                     &mut self.source_exchange_throttle,
                 )
                 .await?
                 {
                     self.requested_file_hash = Some(requested);
+                    self.upload_queue
+                        .sync_requester_file_state(transfer_runtime, false)
+                        .await;
                 }
             }
             (OP_EDONKEYPROT, OP_REQUESTFILENAME) => {
@@ -264,11 +268,14 @@ impl PeerUploadFacet {
                     &packet.payload,
                     self.peer_accept_comment_version,
                     file_request_capabilities,
-                    &mut self.requester_file_state,
+                    &mut self.upload_queue.requester_file_state,
                 )
                 .await?
                 {
                     self.requested_file_hash = Some(requested);
+                    self.upload_queue
+                        .sync_requester_file_state(transfer_runtime, false)
+                        .await;
                 }
             }
             (OP_EDONKEYPROT, OP_SETREQFILEID) => {
@@ -386,7 +393,7 @@ impl PeerUploadFacet {
                     peer_addr,
                     packet.opcode,
                     &packet.payload,
-                    self.requester_file_state.as_ref(),
+                    self.upload_queue.requester_file_state.as_ref(),
                     &mut self.source_exchange_throttle,
                 )
                 .await?;

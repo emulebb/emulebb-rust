@@ -18,6 +18,7 @@ use crate::{
 use super::super::super::codec::{
     encode_accept_upload_req, encode_out_of_part_reqs, encode_queue_ranking,
 };
+use super::shared_file::RequesterFileState;
 
 pub(in crate::ed2k_tcp) enum ListenerQueuePoll {
     Continue,
@@ -34,6 +35,7 @@ pub(in crate::ed2k_tcp) enum ListenerQueueDecision {
 pub(in crate::ed2k_tcp) struct ListenerUploadQueue {
     session: Option<Ed2kUploadSessionHandle>,
     file_hash: Option<Ed2kHash>,
+    pub(in crate::ed2k_tcp) requester_file_state: Option<RequesterFileState>,
     granted_sent: bool,
     // Sticky: this peer was granted a slot at some point in this connection (never
     // cleared while `granted_sent` toggles per grant/demote). Distinguishes a
@@ -75,6 +77,7 @@ impl ListenerUploadQueue {
         Self {
             session: None,
             file_hash: None,
+            requester_file_state: None,
             granted_sent: false,
             ever_granted: false,
             diag_peer: None,
@@ -89,6 +92,26 @@ impl ListenerUploadQueue {
 
     pub(in crate::ed2k_tcp) const fn is_attached(&self) -> bool {
         self.session.is_some()
+    }
+
+    pub(in crate::ed2k_tcp) async fn sync_requester_file_state(
+        &mut self,
+        transfer_runtime: &Ed2kTransferRuntime,
+        new_session: bool,
+    ) {
+        if let (Some(handle), Some(state)) = (&self.session, &mut self.requester_file_state)
+            && self.file_hash == Some(state.file_hash)
+            && (new_session || state.pending_observation)
+        {
+            transfer_runtime
+                .observe_tcp_requester_file_state(
+                    handle,
+                    state.part_status.as_deref(),
+                    state.complete_source_count,
+                )
+                .await;
+            state.pending_observation = false;
+        }
     }
 
     /// Record the most-specific reason for the next slot release, for the
@@ -451,6 +474,7 @@ impl ListenerUploadQueue {
             self.session = Some(session_handle);
             self.file_hash = Some(*requested);
             self.verified_reader = None;
+            self.sync_requester_file_state(transfer_runtime, true).await;
         }
         status
     }
@@ -509,6 +533,8 @@ impl ListenerUploadQueue {
         self.session = Some(handle);
         self.file_hash = Some(file_hash);
         self.verified_reader = None;
+        self.sync_requester_file_state(transfer_runtime, false)
+            .await;
         self.send_accept_if_needed(transport, peer_addr).await?;
         Ok(true)
     }
@@ -558,6 +584,7 @@ impl ListenerUploadQueue {
             self.file_hash = Some(*requested);
             self.granted_sent = false;
             self.verified_reader = None;
+            self.sync_requester_file_state(transfer_runtime, true).await;
         }
         self.send_status(transport, peer_addr, status).await
     }
