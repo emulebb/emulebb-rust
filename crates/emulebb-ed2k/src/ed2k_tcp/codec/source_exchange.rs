@@ -11,6 +11,9 @@ use super::{decode_file_hash_payload, encode_packed_packet, encode_packet};
 /// (KnownFile.cpp:1330 / PartFile.cpp:4723: `if (result->size > 354)`).
 const SOURCE_EXCHANGE_PACK_THRESHOLD: usize = 354;
 
+/// Stock permits the entry that takes the count past 500.
+pub(in crate::ed2k_tcp) const MAX_SOURCE_EXCHANGE_ENTRIES: usize = 501;
+
 pub(in crate::ed2k_tcp) fn encode_request_sources2_subpayload() -> [u8; 3] {
     let mut payload = [0u8; 3];
     payload[0] = ED2K_SOURCE_EXCHANGE2_VERSION;
@@ -51,7 +54,7 @@ impl SourceExchangePeer {
         })
     }
 
-    fn can_advertise(&self, version: u8) -> bool {
+    pub(in crate::ed2k_tcp) fn can_advertise(&self, version: u8) -> bool {
         self.low_client_id.is_none()
             && self.wire_client_id(version) >= 0x0100_0000
             && (version < 2 || self.user_hash.is_some())
@@ -91,14 +94,11 @@ pub(in crate::ed2k_tcp) fn encode_answer_sources2(
     Ok(raw)
 }
 
-pub(in crate::ed2k_tcp) fn source_exchange_entry_count(
-    version: u8,
-    sources: &[SourceExchangePeer],
-) -> usize {
+fn source_exchange_entry_count(version: u8, sources: &[SourceExchangePeer]) -> usize {
     sources
         .iter()
         .filter(|source| source.can_advertise(version))
-        .take(501)
+        .take(MAX_SOURCE_EXCHANGE_ENTRIES)
         .count()
 }
 
@@ -118,7 +118,7 @@ fn encode_source_exchange_entries(
     for source in sources
         .iter()
         .filter(|source| source.can_advertise(version))
-        .take(501)
+        .take(MAX_SOURCE_EXCHANGE_ENTRIES)
     {
         let client_id = source.wire_client_id(version);
         payload.extend_from_slice(&client_id.to_le_bytes());
