@@ -31,18 +31,18 @@ pub(super) async fn handle_aich_recovery_answer(
     packet_payload: &[u8],
     peer_addr: SocketAddr,
     transport_mode: Ed2kTransportMode,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(request) = pending.as_ref() else {
-        return Ok(());
+        return Ok(false);
     };
     if request.expired() {
         pending.take();
-        return Ok(());
+        return Ok(false);
     }
     if !request.matches(answer.file_hash, answer.part, answer.master_hash)
         || (answer.part.is_none() && !history.unambiguous_failure(answer.file_hash))
     {
-        return Ok(());
+        return Ok(false);
     }
     let request = pending.take().expect("matched recovery request");
     let file_hash_hex = answer.file_hash;
@@ -54,7 +54,7 @@ pub(super) async fn handle_aich_recovery_answer(
             "aich_recovery_unavailable",
             || format!("file_hash={file_hash_hex}"),
         );
-        return Ok(());
+        return Ok(false);
     };
     if packet_payload.len() <= AICH_ANSWER_HEADER_LEN {
         dump_ed2k_tcp_download_meta(
@@ -63,7 +63,7 @@ pub(super) async fn handle_aich_recovery_answer(
             "aich_recovery_empty_body",
             || format!("file_hash={file_hash_hex} part={part}"),
         );
-        return Ok(());
+        return Ok(false);
     }
     let recovery_body = &packet_payload[AICH_ANSWER_HEADER_LEN..];
 
@@ -85,6 +85,7 @@ pub(super) async fn handle_aich_recovery_answer(
                     )
                 },
             );
+            return Ok(true);
         }
         Ok(None) => {
             // No trusted root, master mismatch, part not corrupt, or unknown
@@ -107,5 +108,5 @@ pub(super) async fn handle_aich_recovery_answer(
             );
         }
     }
-    Ok(())
+    Ok(false)
 }

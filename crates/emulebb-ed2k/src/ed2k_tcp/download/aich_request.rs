@@ -9,14 +9,15 @@
 //!
 //! This module emits the OP_AICHREQUEST leg from the active download session.
 
-use std::net::SocketAddr;
-
 use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
 
-use crate::ed2k_transfer::{AichRecoveryPermit, Ed2kResumeManifest, Ed2kTransferRuntime};
+use crate::ed2k_transfer::{
+    AichRecoveryPermit, AichRecoverySource, AichSourceEvidence, Ed2kResumeManifest,
+    Ed2kTransferRuntime, ResidentManifest,
+};
 
-use super::super::{Ed2kTransport, dump_ed2k_tcp_download_meta, encode_aich_recovery_request};
+use super::super::{Ed2kTransport, encode_aich_recovery_request};
 
 /// Stock answers carry no request ID. Retain a bounded receipt history on the
 /// physical stream across A4AF file switches. A fresh stream starts empty.
@@ -31,6 +32,7 @@ struct RecoveryReceipt {
 }
 
 impl AichRequestHistory {
+    #[cfg(test)]
     fn may_send(&self, file: Ed2kHash, part: u16) -> bool {
         self.0.len() < 256
             && !self
@@ -66,43 +68,19 @@ impl AichRequestHistory {
     }
 }
 
-/// Mutable per-session AICH-recovery request bookkeeping.
 pub(in crate::ed2k_tcp) struct AichRecoveryRequestState<'a> {
-    /// Parts whose MD4 verification just failed and need an OP_AICHREQUEST.
-    pub(in crate::ed2k_tcp) pending: &'a mut Vec<u16>,
-    /// Parts with an OP_AICHREQUEST already sent and awaiting an answer (master
-    /// `CAICHRecoveryHashSet::IsClientRequestPending`).
     pub(in crate::ed2k_tcp) inflight: &'a mut Option<AichRecoveryPermit>,
     pub(in crate::ed2k_tcp) runtime: &'a Ed2kTransferRuntime,
-    pub(in crate::ed2k_tcp) peer_hash: Option<[u8; 16]>,
-    /// Connected peer's advertised per-part availability (OP_FILESTATUS).
-    pub(in crate::ed2k_tcp) peer_part_bitmap: Option<&'a [bool]>,
-    /// Whether the peer advertised AICH support in its HELLO.
-    pub(in crate::ed2k_tcp) remote_supports_aich: bool,
 }
 
-/// Drain the queue of parts that failed MD4 verification, soliciting AICH/ICH
-/// recovery from the connected peer for each.
-///
-/// A request is sent only when:
-///  - we hold a trusted AICH master root for the file (manifest `aich_root`),
-///  - the peer advertised AICH support (HELLO `supports_aich`),
-///  - the part is large enough to carry recovery data (master
-///    `m_nFileSize > PARTSIZE * nPart + EMBLOCKSIZE`),
-///  - the peer holds the part (its OP_FILESTATUS bitmap), and
-///  - no request for the part is already outstanding (master
-///    `IsClientRequestPending`).
-///
-/// Parts that cannot be requested now are dropped from the queue; the whole-part
-/// re-download fallback still applies via the normal missing-part path.
 pub(in crate::ed2k_tcp) async fn pump_aich_recovery_requests(
     transport: &mut Ed2kTransport,
-    peer_addr: SocketAddr,
+    source: &mut AichRecoverySource,
+    evidence: Option<AichSourceEvidence>,
     file_hash: &Ed2kHash,
-    file_hash_hex: &str,
     manifest: &Ed2kResumeManifest,
     state: AichRecoveryRequestState<'_>,
-) -> Result<()> {
+) -> Result<Option<ResidentManifest>> {
     if state
         .inflight
         .as_ref()
@@ -110,52 +88,71 @@ pub(in crate::ed2k_tcp) async fn pump_aich_recovery_requests(
     {
         *state.inflight = None;
     }
-    if state.pending.is_empty() || state.inflight.is_some() {
-        return Ok(());
+
+    let busy = state.inflight.is_some();
+    let history = &transport.aich_request_history.0;
+    let evidence = evidence
+        .filter(|_| history.len() < 256)
+        .map(|mut evidence| {
+            evidence.busy = busy;
+            evidence.used_parts = history
+                .iter()
+                .filter(|entry| entry.file == *file_hash)
+                .map(|entry| entry.part)
+                .collect();
+            evidence
+        });
+    source.observe(manifest, evidence.clone());
+    if state.inflight.is_some() {
+        return Ok(None);
     }
-    if !state.remote_supports_aich {
-        dump_ed2k_tcp_download_meta(
-            peer_addr,
-            Some(transport.mode),
-            "aich_request_skipped_peer_unsupported",
-            || format!("file_hash={file_hash_hex}"),
-        );
-        return Ok(());
+    let Some(evidence) = evidence else {
+        return Ok(None);
+    };
+    let Some(claim) = source.claim() else {
+        return Ok(None);
+    };
+    let part = claim.part;
+    let check_local = claim.check_local;
+    let peer = evidence.endpoint;
+    let Some(permit) = state
+        .runtime
+        .reserve_scheduled_aich_recovery(manifest.token, claim, peer, evidence.user_hash)
+        .await?
+    else {
+        return Ok(None);
+    };
+
+    // Check locally verified recovery metadata before sending an external
+    // request. The normal salvage path still validates the proof and snapshot.
+    if check_local {
+        permit.checked_local();
+        match state.runtime.cached_aich_recovery_proof(&permit).await {
+            Ok(Some(proof)) => {
+                match state.runtime.salvage_requested_part(permit, &proof).await {
+                    Ok(Some(_)) => return state.runtime.manifest(manifest.token).await.map(Some),
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "local AICH recovery proof rejected"),
+                }
+                return Ok(None);
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "AICH recovery cache unavailable"),
+        }
     }
 
-    while let Some(part) = state.pending.pop() {
-        if !transport.aich_request_history.may_send(*file_hash, part) {
-            continue;
-        }
-        // Only ask a peer that holds the part.
-        let peer_has_part = state
-            .peer_part_bitmap
-            .is_none_or(|bitmap| bitmap.get(part as usize).copied().unwrap_or(false));
-        if !peer_has_part {
-            continue;
-        }
-        let Some(permit) = state
-            .runtime
-            .reserve_aich_recovery(manifest.token, part, peer_addr, state.peer_hash)
-            .await?
-        else {
-            continue;
-        };
-        let request = encode_aich_recovery_request(file_hash, part, permit.master());
-        transport
-            .write_all_diagnostic(
-                "native_download",
-                peer_addr,
-                "aich_recovery_request",
-                &request,
-            )
-            .await
-            .with_context(|| format!("failed to send OP_AICHREQUEST to {peer_addr}"))?;
-        transport.aich_request_history.sent(*file_hash, part);
-        *state.inflight = Some(permit);
-        break;
-    }
-    Ok(())
+    permit.start_wire();
+    let request = encode_aich_recovery_request(file_hash, part, permit.master());
+    tokio::time::timeout_at(
+        permit.deadline(),
+        transport.write_all_diagnostic("native_download", peer, "aich_recovery_request", &request),
+    )
+    .await
+    .with_context(|| format!("timed out sending OP_AICHREQUEST to {peer}"))?
+    .with_context(|| format!("failed to send OP_AICHREQUEST to {peer}"))?;
+    transport.aich_request_history.sent(*file_hash, part);
+    *state.inflight = Some(permit);
+    Ok(None)
 }
 
 #[cfg(test)]

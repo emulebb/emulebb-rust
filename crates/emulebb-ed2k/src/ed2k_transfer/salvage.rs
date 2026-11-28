@@ -174,6 +174,9 @@ impl Ed2kTransferRuntime {
             Ok(())
         })
         .await?;
+        if let Some(claim) = &permit.1 {
+            claim.satisfied();
+        }
         // Only a committed, solicited bitmap may produce sender attribution.
         for (block_start, block_end) in &recovery.recovered_ranges {
             self.cbb_record_verified_data(token, *block_start, *block_end);

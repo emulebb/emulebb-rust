@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use tokio::time::Instant;
 
 use super::super::super::{
@@ -98,7 +99,7 @@ pub(super) struct DownloadSessionState {
     /// This is just a "has the peer offered AICH" signal, NOT a trust decision
     /// -- a network-learned root still needs IP corroboration before it can
     /// authorize salvage (see `record_network_aich_root`).
-    pub(super) peer_advertised_aich_root: bool,
+    pub(super) peer_advertised_aich_root: Option<[u8; 20]>,
     pub(super) aich_file_hash_requested: bool,
     pub(super) hashset_requested: bool,
     /// One AICH-set attempt per connection, bound to the accepted generation.
@@ -137,11 +138,10 @@ pub(super) struct DownloadSessionState {
     /// Connected peer's advertised per-part availability (OP_FILESTATUS), `None`
     /// until a status frame is seen. Gates part picking so we only request parts
     /// the peer holds (master `sender->IsPartAvailable`).
-    pub(super) peer_part_bitmap: Option<Vec<bool>>,
+    pub(super) peer_part_bitmap: Option<Arc<[bool]>>,
     /// Parts whose MD4 verification just failed and which need an OP_AICHREQUEST
     /// to drive ICH block salvage. Drained by the session once a trusted AICH
     /// root is known and the peer supports AICH.
-    pub(super) pending_aich_recovery_parts: Vec<u16>,
     /// Ownership follows this exact peer session and active transfer execution.
     pub(super) aich_request: Option<crate::ed2k_transfer::AichRecoveryPermit>,
     /// Rolling 32-in-15s stale block-packet cancel guard (oracle
@@ -201,7 +201,7 @@ impl DownloadSessionState {
             startup_file_requests_sent: false,
             startup_file_response_received: false,
             source_request_sent: false,
-            peer_advertised_aich_root: false,
+            peer_advertised_aich_root: None,
             aich_file_hash_requested: false,
             hashset_requested: false,
             aich_hashset_requested_generation: None,
@@ -225,7 +225,6 @@ impl DownloadSessionState {
             peer_identity: connection_state.peer_identity,
             peer_buddy_endpoint: connection_state.peer_buddy_endpoint,
             peer_part_bitmap: None,
-            pending_aich_recovery_parts: Vec::new(),
             aich_request: None,
             stale_block_guard: StaleBlockPacketGuard::default(),
         }

@@ -10,7 +10,8 @@ use crate::{
     ed2k_server::Ed2kFoundSource,
     ed2k_string::Ed2kStringEncoding,
     ed2k_transfer::{
-        Ed2kResumeManifest, Ed2kSourceHint, Ed2kTransferRuntime, Ed2kTransferState, diag_bad_peer,
+        AichSourceEvidence, Ed2kResumeManifest, Ed2kSourceHint, Ed2kTransferRuntime,
+        Ed2kTransferState, diag_bad_peer,
         download_abuse::{OutOfPartAcceptGuard, OutOfPartDisposition, QueueRankDecision},
     },
 };
@@ -329,7 +330,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
             std::collections::VecDeque::new(),
         )
     };
-    session_state.pending_aich_recovery_parts = initial_aich_recovery_parts(&manifest);
+    let mut aich_source = transfer_runtime.open_aich_recovery_source(&manifest);
     if session_state.hello_complete
         && let (Some(peer), Some(hash)) = (session_state.browse_peer, session_state.peer_user_hash)
     {
@@ -342,6 +343,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
     }
 
     let session_result = async {
+        let mut first_read_poll = None;
         loop {
             if manifest.completed || manifest.final_rehash_pending {
                 return Ok(Ed2kPeerDownloadOutcome::Completed);
@@ -371,6 +373,40 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                 .await?;
             }
 
+            if let Some(source) = &mut aich_source {
+                let evidence = match (
+                    session_state.hello_complete && session_state.remote_supports_aich,
+                    session_state.peer_advertised_aich_root,
+                    &session_state.peer_part_bitmap,
+                ) {
+                    (true, Some(master), Some(availability)) => Some(AichSourceEvidence {
+                        endpoint: peer_addr,
+                        user_hash: session_state.peer_user_hash,
+                        high_id: !session_state.peer_identity.is_low_id(),
+                        busy: false,
+                        master,
+                        availability: availability.clone(),
+                        used_parts: Vec::new(),
+                    }),
+                    _ => None,
+                };
+                if let Some(refreshed) = pump_aich_recovery_requests(
+                    transport,
+                    source,
+                    evidence,
+                    &file_hash,
+                    &manifest,
+                    AichRecoveryRequestState {
+                        inflight: &mut session_state.aich_request,
+                        runtime: transfer_runtime,
+                    },
+                )
+                .await?
+                {
+                    manifest = refreshed;
+                }
+            }
+
             if manifest.md4_hashset_acquired && session_state.upload_accepted {
                 match pump_download_request_window(
                     transport,
@@ -398,6 +434,9 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     DownloadRequestWindowOutcome::RequestSent(next_deadline) => {
                         session_state.part_response_deadline = Some(next_deadline);
                     }
+                    DownloadRequestWindowOutcome::NoClaimablePart
+                        if session_state.aich_request.is_some()
+                            || aich_source.as_ref().is_some_and(|source| source.has_pending()) => {}
                     DownloadRequestWindowOutcome::NoClaimablePart => {
                         // WHY: an accepted upload slot with no locally claimable block is
                         // useful to neither peer. Mirror MFC SendBlockRequests by freeing
@@ -439,9 +478,10 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                 None
             };
             let now = tokio::time::Instant::now();
+            let first_poll = *first_read_poll.get_or_insert(now);
             let download_read_timeout = next_download_read_timeout(
                 now,
-                timeout,
+                timeout.saturating_sub(now.saturating_duration_since(first_poll)),
                 fallback_poll_delay,
                 session_state.queued_until,
                 session_state.part_response_deadline,
@@ -473,16 +513,35 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     if let Some(packet) = prepared_metadata.pop_front() {
                         PeerOrBrowse::Packet(Ok(Ok(Some(packet))))
                     } else {
-                        read_peer_or_browse(transport, read_timeout, "native_download", peer_addr).await
+                        read_peer_or_browse(transport, read_timeout, "native_download", peer_addr, async {
+                            if let Some(source) = &mut aich_source {
+                                source.wait(session_state.aich_request.as_ref().map(|permit| permit.deadline())).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        }).await
                     }
                 } => event,
             };
             let read_result = match read_result {
+                PeerOrBrowse::AichWork => {
+                    if aich_source.as_ref().is_some_and(|source| {
+                        source.needs_manifest_refresh(manifest.aich_trust_generation)
+                    }) {
+                        manifest = transfer_runtime.manifest(job_token).await?;
+                        request_file_identifier = Ed2kFileIdentifier::from_manifest(&manifest)?;
+                    }
+                    continue;
+                },
                 PeerOrBrowse::Browse(frame) => {
+                    first_read_poll = None;
                     transport.write_all_diagnostic("native_download", peer_addr, "peer_browse_request", &frame).await?;
                     continue;
                 }
-                PeerOrBrowse::Packet(read) => read,
+                PeerOrBrowse::Packet(read) => {
+                    first_read_poll = None;
+                    read
+                },
             };
             let packet = match read_result {
                 Ok(Ok(Some(packet))) => packet,
@@ -1028,7 +1087,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         );
                     }
                     if hashset_answer.file_identifier.aich_root.is_some() {
-                        session_state.peer_advertised_aich_root = true;
+                        session_state.peer_advertised_aich_root = hashset_answer.file_identifier.aich_root;
                     }
                     reconcile_download_manifest_metadata(
                         transfer_runtime,
@@ -1118,7 +1177,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         );
                         return Ok(Ed2kPeerDownloadOutcome::NoNeededParts);
                     }
-                    session_state.peer_part_bitmap = Some(bitmap);
+                    session_state.peer_part_bitmap = Some(bitmap.into());
                     session_state.startup_file_response_received = true;
                 }
                 (OP_EMULEPROT, OP_MULTIPACKETANSWER) => {
@@ -1167,7 +1226,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                                         session_state.peer_connect_options,
                                         availability,
                                         manifest.pieces.len(),
-                                    ));
+                                    ).into());
                                 remaining = rest;
                             }
                             OP_AICHFILEHASHANS => {
@@ -1193,7 +1252,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         }
                     }
                     if returned_aich_root.is_some() {
-                        session_state.peer_advertised_aich_root = true;
+                        session_state.peer_advertised_aich_root = returned_aich_root;
                     }
                     manifest = transfer_runtime
                         .record_network_aich_root(
@@ -1284,7 +1343,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                                         session_state.peer_connect_options,
                                         availability,
                                         manifest.pieces.len(),
-                                    ));
+                                    ).into());
                                 remaining = rest;
                             }
                             _ => {
@@ -1300,7 +1359,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         }
                     }
                     if returned_identifier.aich_root.is_some() {
-                        session_state.peer_advertised_aich_root = true;
+                        session_state.peer_advertised_aich_root = returned_identifier.aich_root;
                     }
                     if let Some(returned_file_name) = returned_file_name.as_deref() {
                         remember_peer_file_name(
@@ -1349,7 +1408,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             returned_hash
                         );
                     }
-                    session_state.peer_advertised_aich_root = true;
+                    session_state.peer_advertised_aich_root = Some(aich_root);
                     manifest = transfer_runtime
                         .record_network_aich_root(
                             job_token,
@@ -1537,7 +1596,6 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         session_state.peer_user_hash,
                         session_state.peer_connect_options,
                         credit_user_hash,
-                        &mut session_state.pending_aich_recovery_parts,
                     )
                     .await?;
                     pending_part_requests.clear();
@@ -1706,7 +1764,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         ),
                     );
                     let transport_mode = transport.mode;
-                    handle_aich_recovery_answer(
+                    if handle_aich_recovery_answer(
                         transfer_runtime,
                         &mut session_state.aich_request,
                         &mut transport.aich_request_history,
@@ -1715,7 +1773,10 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         peer_addr,
                         transport_mode,
                     )
-                    .await?;
+                    .await?
+                    {
+                        manifest = transfer_runtime.manifest(job_token).await?;
+                    }
                 }
                 (OP_EDONKEYPROT, OP_FILEREQANSNOFIL) => {
                     let missing_hash =
@@ -1776,30 +1837,12 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                 ),
             }
 
-            // A part that just failed MD4 verification needs AICH/ICH recovery
-            // (master CPartFile::HashSinglePart failure -> RequestAICHRecovery).
-            // Solicit recovery from this peer when it supports AICH and we hold
-            // a trusted AICH root, so only the corrupt blocks are re-downloaded.
-            pump_aich_recovery_requests(
-                transport,
-                peer_addr,
-                &file_hash,
-                file_hash_hex,
-                &manifest,
-                AichRecoveryRequestState {
-                    pending: &mut session_state.pending_aich_recovery_parts,
-                    inflight: &mut session_state.aich_request,
-                    runtime: transfer_runtime,
-                    peer_hash: session_state.peer_user_hash,
-                    peer_part_bitmap: session_state.peer_part_bitmap.as_deref(),
-                    remote_supports_aich: session_state.remote_supports_aich,
-                },
-            )
-            .await?;
         }
     }
     .await;
 
+    session_state.aich_request.take();
+    drop(aich_source);
     if let Some(connection_state) = connection_state {
         *connection_state = session_state.connection_state();
     }
@@ -1808,9 +1851,6 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
         &session_result,
         Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete)
     ) {
-        // The session is ending; any part that fails MD4 here cannot be
-        // recovered over this connection, so the recovery queue is discarded.
-        let mut teardown_recovery_parts = Vec::new();
         let teardown_peer_user_hash = session_state.peer_user_hash;
         let teardown_peer_connect_options = session_state.peer_connect_options;
         let teardown_credit_user_hash = session_state.verified_credit_user_hash();
@@ -1825,21 +1865,11 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
             teardown_peer_user_hash,
             teardown_peer_connect_options,
             teardown_credit_user_hash,
-            &mut teardown_recovery_parts,
         )
         .await?;
     }
 
     session_result
-}
-
-fn initial_aich_recovery_parts(manifest: &Ed2kResumeManifest) -> Vec<u16> {
-    manifest
-        .pieces
-        .iter()
-        .filter(|piece| piece.ich_corrupted)
-        .filter_map(|piece| u16::try_from(piece.piece_index).ok())
-        .collect()
 }
 
 async fn remember_source_exchange_sources(
@@ -1953,7 +1983,7 @@ fn record_filename_answer_availability(
         session_state.peer_connect_options,
         bitmap.clone(),
     );
-    session_state.peer_part_bitmap = Some(bitmap);
+    session_state.peer_part_bitmap = Some(bitmap.into());
 }
 
 fn inferred_filename_answer_availability(
@@ -2009,7 +2039,7 @@ fn advertised_aich_root_conflicts(
 mod tests {
     use super::{
         Ed2kResumeManifest, Ed2kTransferState, inferred_filename_answer_availability,
-        initial_aich_recovery_parts, peer_holds_needed_part,
+        peer_holds_needed_part,
     };
     use crate::ed2k_transfer::Ed2kPieceState;
 
@@ -2073,14 +2103,5 @@ mod tests {
             inferred_filename_answer_availability(1, Some(&[false])),
             None
         );
-    }
-
-    #[test]
-    fn persisted_corrupt_parts_seed_aich_recovery_on_the_next_session() {
-        let mut manifest =
-            manifest_with_states(&[Ed2kTransferState::Missing, Ed2kTransferState::Verified]);
-        manifest.pieces[0].ich_corrupted = true;
-
-        assert_eq!(initial_aich_recovery_parts(&manifest), vec![0]);
     }
 }

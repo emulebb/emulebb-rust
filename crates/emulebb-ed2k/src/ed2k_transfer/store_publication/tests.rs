@@ -111,3 +111,70 @@ async fn stale_progress_publication_keeps_current_operator_presentation() {
     assert_eq!(entry.comment, "Current operator comment");
     assert_eq!(entry.rating, 4);
 }
+
+#[tokio::test]
+async fn cancelled_corruption_verdict_still_wakes_an_aich_source_after_commit() {
+    use super::super::{AichSourceEvidence, PieceWriteOutcome};
+    use std::{sync::Arc, time::Duration};
+
+    let root = crate::paths::unique_test_dir("store-cancelled-recovery-demand");
+    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let job = partial_job(&runtime, &[3; 8]).await;
+    let token = job.token;
+    let master = [2; 20];
+    let original = runtime
+        .reconcile_aich_root(token, Some(master))
+        .await
+        .unwrap();
+    let mut source = runtime.open_aich_recovery_source(&original).unwrap();
+    source.observe(
+        &original,
+        Some(AichSourceEvidence {
+            endpoint: ([127, 0, 0, 1], 4444).into(),
+            user_hash: Some([1; 16]),
+            high_id: true,
+            busy: false,
+            master,
+            availability: [true, false].into(),
+            used_parts: Vec::new(),
+        }),
+    );
+    assert!(source.claim().is_none());
+
+    let (gate_reached, reached) = tokio::sync::oneshot::channel();
+    let (resume, gate) = std::sync::mpsc::channel();
+    runtime
+        .local_mutations
+        .install_publication_gate(gate_reached, gate);
+    let writer = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move {
+            let guard = runtime.lock_manifest(token).await;
+            let mut proposal = runtime
+                .load_aich_manifest_unlocked(token)
+                .await
+                .unwrap()
+                .edit()
+                .unwrap();
+            proposal.pieces[0].ich_corrupted = true;
+            runtime
+                .store_part_verdict_unlocked(
+                    &proposal,
+                    guard,
+                    &PieceWriteOutcome::VerificationFailed { part_index: 0 },
+                    0..ED2K_PART_SIZE,
+                )
+                .await
+                .unwrap();
+        }
+    });
+    reached.await.unwrap();
+    writer.abort();
+    assert!(writer.await.unwrap_err().is_cancelled());
+    assert!(source.claim().is_none());
+    resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), source.wait(None))
+        .await
+        .unwrap();
+    assert_eq!(source.claim().unwrap().part, 0);
+}

@@ -225,7 +225,7 @@ pub(super) async fn advance_download_startup(step: DownloadStartupStep<'_>) -> R
         && manifest.file_size > ED2K_PART_SIZE
         && manifest.aich_root.is_some()
         && !manifest.aich_hashset_acquired
-        && session_state.peer_advertised_aich_root
+        && session_state.peer_advertised_aich_root.is_some()
         && session_state.aich_hashset_requested_generation.is_none();
     if send_initial_requests
         && session_state.hello_complete
