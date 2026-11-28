@@ -210,7 +210,9 @@ async fn recovery_reservations_exclude_the_same_part_and_peer_and_release_on_dro
 async fn recovery_checks_current_piece_and_trust_before_payload_reads() {
     let (runtime, token, _, _) = initialized_salvage_transfer("aich-request-fence").await;
     let peer = ([192, 0, 2, 1], 4662).into();
+    let other_peer = ([192, 0, 2, 2], 4662).into();
     for change_trust in [false, true] {
+        let original_piece = runtime.manifest(token).await.unwrap().pieces[0].clone();
         let request = runtime
             .reserve_aich_recovery(token, 0, peer, None)
             .await
@@ -239,6 +241,34 @@ async fn recovery_checks_current_piece_and_trust_before_payload_reads() {
             .store_manifest_unlocked(&manifest, guard)
             .await
             .unwrap();
+        assert!(
+            runtime
+                .reserve_aich_recovery(token, 0, peer, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "the outstanding request still occupies the original peer slot"
+        );
+        let replacement = runtime
+            .reserve_aich_recovery(token, 0, other_peer, None)
+            .await
+            .unwrap()
+            .expect("obsolete request must not hold the part");
+        if !change_trust {
+            // Restore the original shape to prove revoked authority stays dead.
+            let guard = runtime.lock_manifest(token).await;
+            let mut manifest = runtime
+                .load_manifest_unlocked(token)
+                .await
+                .unwrap()
+                .edit()
+                .unwrap();
+            manifest.pieces[0] = original_piece;
+            runtime
+                .store_manifest_unlocked(&manifest, guard)
+                .await
+                .unwrap();
+        }
         let before = runtime.manifest(token).await.unwrap();
         assert!(
             runtime
@@ -249,6 +279,7 @@ async fn recovery_checks_current_piece_and_trust_before_payload_reads() {
         );
         assert_eq!(runtime.raw_part_read_attempts.load(Ordering::Relaxed), 0);
         assert_eq!(runtime.manifest(token).await.unwrap(), before);
+        drop(replacement);
     }
 }
 
