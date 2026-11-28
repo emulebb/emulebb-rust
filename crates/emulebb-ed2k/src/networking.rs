@@ -2,9 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 #[cfg(any(target_os = "android", test))]
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddrV4;
 #[cfg(target_os = "macos")]
 use std::process::Command;
+use std::{net::Ipv4Addr, sync::Arc};
 
 use anyhow::{Context, Result};
 use if_addrs::{IfAddr, get_if_addrs};
@@ -31,12 +32,55 @@ pub struct NetworkInterfaceAddress {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkInterface {
     pub name: String,
+    /// Native socket-routing identity, independent of the display name.
+    #[serde(skip)]
+    pub routing_id: Option<Arc<InterfaceRoutingId>>,
     pub description: Option<String>,
     #[serde(default)]
     pub addresses: Vec<NetworkInterfaceAddress>,
     pub is_loopback: bool,
     pub is_vpn_candidate: bool,
     pub has_default_route: bool,
+}
+
+impl NetworkInterface {
+    #[must_use]
+    pub fn owns_ipv4(&self, ip: Ipv4Addr) -> bool {
+        self.addresses.iter().any(|address| {
+            address.family == InterfaceAddressFamily::Ipv4
+                && address.address.parse::<Ipv4Addr>().ok() == Some(ip)
+        })
+    }
+}
+
+/// The selected native adapter and its index at admission time.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InterfaceRoutingId {
+    key: String,
+    index: u32,
+}
+
+impl InterfaceRoutingId {
+    #[must_use]
+    pub fn new(key: String, index: u32) -> Self {
+        Self { key, index }
+    }
+
+    #[must_use]
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+}
+
+fn native_adapter_key(iface: &if_addrs::Interface) -> &str {
+    #[cfg(windows)]
+    {
+        &iface.adapter_name
+    }
+    #[cfg(not(windows))]
+    {
+        &iface.name
+    }
 }
 
 /// State of an operator-facing interface binding choice.
@@ -92,7 +136,7 @@ pub struct NetworkReport {
 
 /// Returns local network interfaces with address and common routing hints.
 pub fn detect_interfaces() -> Result<Vec<NetworkInterface>> {
-    let mut by_name = HashMap::<String, NetworkInterface>::new();
+    let mut by_adapter = HashMap::<String, NetworkInterface>::new();
     #[cfg(not(target_os = "android"))]
     let default_routes = platform_default_route_interfaces();
     for iface in get_if_addrs()? {
@@ -100,10 +144,15 @@ pub fn detect_interfaces() -> Result<Vec<NetworkInterface>> {
             continue;
         };
         let description = platform_description(&iface.name);
-        let entry = by_name
-            .entry(iface.name.clone())
+        let key = native_adapter_key(&iface);
+        let entry = by_adapter
+            .entry(key.to_string())
             .or_insert_with(|| NetworkInterface {
                 name: iface.name.clone(),
+                routing_id: iface
+                    .index
+                    .filter(|index| *index != 0)
+                    .map(|index| Arc::new(InterfaceRoutingId::new(key.to_string(), index))),
                 description,
                 addresses: Vec::new(),
                 is_loopback: iface.is_loopback(),
@@ -128,7 +177,7 @@ pub fn detect_interfaces() -> Result<Vec<NetworkInterface>> {
         });
     }
 
-    let mut interfaces = by_name.into_values().collect::<Vec<_>>();
+    let mut interfaces = by_adapter.into_values().collect::<Vec<_>>();
     interfaces.sort_by(|left, right| left.name.cmp(&right.name));
     #[cfg(target_os = "android")]
     {
@@ -188,17 +237,21 @@ pub fn resolve_bind_ip(
 }
 
 /// Per-runtime routing intent. Explicit binds and guards always require a pin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum EgressRoute {
     /// The operator selected neither a bind nor a VPN guard; bind the selected source address.
     DirectSystemRoute,
     /// Resolve and apply the configured interface pin, failing closed on errors.
     #[default]
     StrictInterface,
+    /// A strict runtime with a specific adapter admitted during profile resolution.
+    AdmittedInterface(Arc<InterfaceRoutingId>),
+    /// The configured adapter could not be admitted in a REST-only guarded startup.
+    UnavailableInterface,
 }
 
 /// Source address and immutable interface-pinning intent for one runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressBinding {
     pub address: std::net::Ipv4Addr,
     pub route: EgressRoute,
@@ -212,21 +265,56 @@ impl EgressBinding {
     }
 
     /// Resolve an index when strict pinning was requested.
-    pub fn interface_index(self, purpose: &str) -> Result<Option<u32>> {
+    pub fn interface_index(&self, purpose: &str) -> Result<Option<u32>> {
         self.route.interface_index(self.address, purpose)
+    }
+
+    /// Find the same current adapter in an interface inventory for status and guard checks.
+    pub fn interface_in<'a>(
+        &self,
+        interfaces: &'a [NetworkInterface],
+    ) -> Option<&'a NetworkInterface> {
+        let mut candidates = interfaces.iter().filter(|iface| {
+            iface.owns_ipv4(self.address)
+                && match &self.route {
+                    EgressRoute::AdmittedInterface(id) => iface.routing_id.as_ref() == Some(id),
+                    EgressRoute::StrictInterface => true,
+                    EgressRoute::DirectSystemRoute | EgressRoute::UnavailableInterface => false,
+                }
+        });
+        let selected = candidates.next()?;
+        (candidates.next().is_none() && selected.routing_id.is_some()).then_some(selected)
     }
 }
 
 impl EgressRoute {
     /// Resolve the required interface only for strict routing; never downgrade on error.
     pub fn interface_index(
-        self,
+        &self,
         bind_ip: std::net::Ipv4Addr,
         purpose: &str,
     ) -> Result<Option<u32>> {
         match self {
             Self::DirectSystemRoute => Ok(None),
             Self::StrictInterface => require_bind_if_index(bind_ip, purpose).map(Some),
+            Self::AdmittedInterface(id) => {
+                // WHY: a competing adapter can own the very same IPv4 address.
+                // Never substitute it after the admitted adapter or index disappears.
+                let present = id.index != 0
+                    && get_if_addrs()?.iter().any(|iface| {
+                        native_adapter_key(iface) == id.key
+                            && iface.index == Some(id.index)
+                            && matches!(&iface.addr, IfAddr::V4(address) if address.ip == bind_ip)
+                    });
+                if present {
+                    Ok(Some(id.index))
+                } else {
+                    anyhow::bail!("{purpose} selected interface no longer owns bind IP {bind_ip}");
+                }
+            }
+            Self::UnavailableInterface => {
+                anyhow::bail!("{purpose} configured interface was not admitted")
+            }
         }
     }
 }
@@ -237,24 +325,29 @@ impl EgressRoute {
 /// sockets pin egress to the VPN/tunnel interface so split-tunnel routing cannot
 /// leak traffic onto the LAN.
 #[must_use]
-pub fn resolve_bind_if_index(bind_ip: std::net::Ipv4Addr) -> Option<u32> {
-    get_if_addrs()
-        .ok()?
-        .into_iter()
-        .find_map(|iface| match iface.addr {
-            IfAddr::V4(ref v4) if v4.ip == bind_ip => iface.index,
-            _ => None,
-        })
+pub fn resolve_bind_if_index(bind_ip: Ipv4Addr) -> Option<u32> {
+    require_bind_if_index(bind_ip, "P2P routing").ok()
 }
 
-/// Fail-closed bind index resolver for public P2P sockets. A missing index
-/// would leave egress unpinned on platforms that support per-socket routing.
-pub fn require_bind_if_index(bind_ip: std::net::Ipv4Addr, purpose: &str) -> Result<u32> {
-    resolve_bind_if_index(bind_ip)
+/// Resolve a strict IP-only selection. Multiple different adapters may own the
+/// same IPv4 address, so a match alone does not authorize an interface pin.
+pub fn require_bind_if_index(bind_ip: Ipv4Addr, purpose: &str) -> Result<u32> {
+    let interfaces = get_if_addrs().with_context(|| format!("{purpose} interface inventory"))?;
+    let mut owners = interfaces
+        .iter()
+        .filter(|iface| matches!(&iface.addr, IfAddr::V4(addr) if addr.ip == bind_ip));
+    let first = owners.next().with_context(|| {
+        format!("{purpose} bind IP {bind_ip} is not assigned to a local interface")
+    })?;
+    if owners.any(|owner| {
+        native_adapter_key(owner) != native_adapter_key(first) || owner.index != first.index
+    }) {
+        anyhow::bail!("{purpose} bind IP {bind_ip} is assigned to more than one local interface");
+    }
+    first
+        .index
         .filter(|index| *index != 0)
-        .with_context(|| {
-            format!("{purpose} bind IP {bind_ip} is not assigned to a local interface")
-        })
+        .with_context(|| format!("{purpose} bind IP {bind_ip} has no native interface index"))
 }
 
 /// Converts a resolved binding to the serializable report shape.
@@ -458,6 +551,7 @@ mod tests {
     fn iface(name: &str, vpn: bool, default_route: bool, ip: &str) -> NetworkInterface {
         NetworkInterface {
             name: name.to_string(),
+            routing_id: None,
             description: None,
             addresses: vec![NetworkInterfaceAddress {
                 family: InterfaceAddressFamily::Ipv4,

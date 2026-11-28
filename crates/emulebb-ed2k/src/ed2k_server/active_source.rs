@@ -132,7 +132,7 @@ pub async fn search_source_servers(
             file_hash
         );
         match search_sources_on_server(SourceSearchServerOptions {
-            binding: crate::networking::EgressBinding::new(bind_ip, config.egress_route),
+            binding: crate::networking::EgressBinding::new(bind_ip, config.egress_route.clone()),
             server: &resolved_server,
             hello_identity,
             nickname: &nickname,

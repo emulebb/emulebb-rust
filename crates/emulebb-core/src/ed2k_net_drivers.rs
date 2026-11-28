@@ -136,7 +136,7 @@ pub(crate) async fn run_ed2k_public_ip_probe(
     shutdown: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
-        if let Ok(ip) = stun_probe(binding, DEFAULT_STUN_TIMEOUT).await
+        if let Ok(ip) = stun_probe(binding.clone(), DEFAULT_STUN_TIMEOUT).await
             && public_ip_writer.set_fallback_public_ip(ip) == ReachabilityUpdate::Changed
         {
             tracing::info!("ED2K fallback public IP refreshed via STUN: {ip}");

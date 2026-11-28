@@ -215,7 +215,7 @@ pub async fn search_keyword_udp_servers(
 
     let socket = bind_server_udp_socket(crate::networking::EgressBinding::new(
         bind_ip,
-        config.egress_route,
+        config.egress_route.clone(),
     ))
     .await?;
     let mut results = Vec::new();
@@ -397,7 +397,7 @@ pub async fn search_keyword_servers(
         );
 
         match search_keyword_on_server(
-            crate::networking::EgressBinding::new(bind_ip, config.egress_route),
+            crate::networking::EgressBinding::new(bind_ip, config.egress_route.clone()),
             &resolved_server,
             hello_identity,
             &nickname,

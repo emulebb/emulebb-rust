@@ -148,7 +148,7 @@ pub async fn search_source_udp_servers(
 
     let socket = bind_server_udp_socket(crate::networking::EgressBinding::new(
         bind_ip,
-        config.egress_route,
+        config.egress_route.clone(),
     ))
     .await?;
     let mut aggregated_results = Vec::new();
@@ -456,7 +456,7 @@ pub async fn search_source_udp_server_batches(
         .collect::<Vec<_>>();
     let socket = bind_server_udp_socket(crate::networking::EgressBinding::new(
         bind_ip,
-        config.egress_route,
+        config.egress_route.clone(),
     ))
     .await?;
     let mut results_by_hash: HashMap<Ed2kHash, Vec<Ed2kUdpSourceSearchResult>> = HashMap::new();

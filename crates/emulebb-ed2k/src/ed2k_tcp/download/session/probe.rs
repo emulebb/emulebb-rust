@@ -306,7 +306,7 @@ async fn run_probe(
     );
     let transport = Ed2kTransport::connect_outgoing(
         "source_probe",
-        crate::networking::EgressBinding::new(options.bind_ip, options.egress_route),
+        crate::networking::EgressBinding::new(options.bind_ip, options.egress_route.clone()),
         peer_addr,
         options.hello_identity.connect_options,
         options.peer.user_hash,

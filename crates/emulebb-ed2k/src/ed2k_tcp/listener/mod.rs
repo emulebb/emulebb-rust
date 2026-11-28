@@ -105,18 +105,9 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
         tcp_error_flooder_interval,
         tcp_error_flooder_threshold,
     ));
-    // Resolve the VPN bind interface index once (from the listener's local addr)
-    // so each accepted socket can egress-pin to the tunnel (IP_UNICAST_IF) without
-    // a per-connection interface lookup.
-    let (bind_ip, bind_if_index) = match listener.local_addr() {
+    let bind_ip = match listener.local_addr() {
         Ok(addr) => match addr.ip() {
-            std::net::IpAddr::V4(v4) => match egress_route.interface_index(v4, "eD2K listener") {
-                Ok(index) => (v4, index),
-                Err(error) => {
-                    warn!("eD2K listener disabled: {error:#}");
-                    return;
-                }
-            },
+            std::net::IpAddr::V4(v4) => v4,
             _ => {
                 warn!("eD2K listener disabled: non-IPv4 listener addresses are not supported");
                 return;
@@ -141,7 +132,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
             buddy_registry: buddy_registry.clone(),
             port_test_registry: port_test_registry.clone(),
             callback_sessions: callback_sessions.clone(),
-            egress_route,
+            egress_route: egress_route.clone(),
             bind_ip,
             shutdown: Arc::clone(&shutdown),
         },
@@ -163,7 +154,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
             buddy_registry: buddy_registry.clone(),
             port_test_registry: port_test_registry.clone(),
             callback_sessions: callback_sessions.clone(),
-            egress_route,
+            egress_route: egress_route.clone(),
             bind_ip,
             callback_timeout,
             shutdown: Arc::clone(&shutdown),
@@ -206,6 +197,14 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                 // WHY: accepted eD2K sockets still transmit P2P payloads. If the
                 // per-socket egress pin cannot be applied, continuing would turn an
                 // inbound connection into an unpinned data-plane leak.
+                let bind_if_index = match egress_route.interface_index(bind_ip, "accepted eD2K TCP")
+                {
+                    Ok(index) => index,
+                    Err(error) => {
+                        debug!("dropping inbound eD2k connection from {peer_addr}: {error:#}");
+                        continue;
+                    }
+                };
                 if let Err(error) = emulebb_kad_dht::socket_opts::pin_egress_to_interface(
                     socket2::SockRef::from(&stream),
                     bind_if_index,

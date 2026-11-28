@@ -88,7 +88,7 @@ async fn native_probe_capacity_refusal_releases_only_its_exact_core_reservation(
     assert!(held.decision().admitted);
     let result = probe_file_from_peer(Ed2kPeerProbeOptions {
         bind_ip: network.bind_ip,
-        egress_route: network.egress_route,
+        egress_route: network.egress_route.clone(),
         peer: &source,
         hello_identity: core.ed2k_hello_identity(&network),
         secure_ident: Arc::clone(&network.secure_ident),

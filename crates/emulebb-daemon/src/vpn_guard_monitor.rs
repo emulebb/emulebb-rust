@@ -1,5 +1,4 @@
 use std::{
-    net::Ipv4Addr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -9,6 +8,7 @@ use std::{
 
 use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, vpn_guard::binding_confirmed};
 use emulebb_ed2k::detect_interfaces;
+use emulebb_ed2k::networking::EgressBinding;
 use tokio::time::MissedTickBehavior;
 
 const VPN_GUARD_RUNTIME_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
@@ -24,7 +24,7 @@ const VPN_GUARD_BINDING_LOSS_EXIT_CODE: i32 = 3;
 
 #[derive(Debug, Clone)]
 pub(crate) struct VpnGuardRuntimeMonitor {
-    bind_ip: Ipv4Addr,
+    binding: EgressBinding,
     bind_interface: Option<String>,
     binding_confirmed: Arc<AtomicBool>,
 }
@@ -37,7 +37,7 @@ pub(crate) fn monitor_config(network: &Ed2kNetworkConfig) -> Option<VpnGuardRunt
         .vpn_interface_bound_runtime
         .as_ref()
         .map(|binding_confirmed| VpnGuardRuntimeMonitor {
-            bind_ip: network.bind_ip,
+            binding: EgressBinding::new(network.bind_ip, network.egress_route.clone()),
             bind_interface: network.p2p_bind_interface.clone(),
             binding_confirmed: Arc::clone(binding_confirmed),
         })
@@ -61,7 +61,7 @@ pub(crate) async fn run(core: Arc<EmulebbCore>, monitor: VpnGuardRuntimeMonitor)
         let confirmed = detect_interfaces()
             .map(|interfaces| {
                 binding_confirmed(
-                    monitor.bind_ip,
+                    &monitor.binding,
                     monitor.bind_interface.as_deref(),
                     &interfaces,
                 )

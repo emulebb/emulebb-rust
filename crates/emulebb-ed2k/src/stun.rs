@@ -102,13 +102,14 @@ pub async fn stun_probe_servers_detailed(
     .await
 }
 
-async fn stun_probe_servers_for_binding(
+pub(crate) async fn stun_probe_servers_for_binding(
     servers: &[(&'static str, u16)],
     binding: crate::networking::EgressBinding,
     timeout: Duration,
 ) -> Result<StunProbeOutcome> {
     let mut set = tokio::task::JoinSet::new();
     for &(host, port) in servers {
+        let binding = binding.clone();
         set.spawn(async move {
             // Bound the whole per-server probe (DNS + connect + send + recv) with
             // one deadline, consistent with the libtorrent/eMuleBB probes.

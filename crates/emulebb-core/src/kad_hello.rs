@@ -486,7 +486,10 @@ pub(crate) fn spawn_modern_kad_firewalled_response(
         };
 
         match send_kad_firewall_tcp_ack(
-            emulebb_ed2k::networking::EgressBinding::new(network.bind_ip, network.egress_route),
+            emulebb_ed2k::networking::EgressBinding::new(
+                network.bind_ip,
+                network.egress_route.clone(),
+            ),
             peer_addr,
             hello_identity,
             req.user_hash.0,

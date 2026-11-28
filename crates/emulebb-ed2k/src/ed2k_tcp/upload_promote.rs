@@ -284,7 +284,7 @@ impl UploadPromoteDriver {
             }
             result = Ed2kTransport::connect_outgoing(
                 "upload_promote",
-                crate::networking::EgressBinding::new(self.bind_ip, self.egress_route),
+                crate::networking::EgressBinding::new(self.bind_ip, self.egress_route.clone()),
                 peer_endpoint,
                 self.hello_identity.connect_options,
                 grant.peer.user_hash,

@@ -295,17 +295,19 @@ impl DaemonProfile {
         if self.ed2k.listen_port.is_none() && self.kad.listen_port.is_none() {
             return Ok(None);
         }
-        let bind_ip = self.resolve_p2p_bind_ip_from_interfaces(detected_interfaces)?;
+        let binding = self.admit_egress_binding(detected_interfaces)?;
+        let bind_ip = binding.address;
         let listen_port = self.resolve_ed2k_listen_port()?;
         let user_hash = load_or_create_user_hash(metadata)?;
         let secure_ident = Arc::new(load_or_create_secure_ident(metadata)?);
         let ip_filter = self.load_ip_filter()?;
-        let vpn_interface_bound = self.vpn_binding_confirmed(bind_ip, detected_interfaces);
-        // WHY: a default-route address is resolved for source binding, but it
-        // must not be mistaken for an operator-selected interface pin.
-        let egress_route = self.egress_route();
+        let vpn_interface_bound = emulebb_core::vpn_guard::binding_confirmed(
+            &binding,
+            self.p2p_bind_interface.as_deref(),
+            detected_interfaces,
+        );
         Ok(Some(Ed2kNetworkConfig {
-            egress_route,
+            egress_route: binding.route,
             bind_ip,
             kad_bind_addr: self.kad_bind_addr(bind_ip)?,
             listen_port,
@@ -650,8 +652,8 @@ async fn run_inner(mut profile: DaemonProfile, host: Option<HostedLifecycle>) ->
     }
     let index = FileIndex::from_metadata_store(profile.open_metadata_store()?);
     let metadata_store = index.metadata_store();
-    discovery_bootstrap::seed_empty_discovery(&metadata_store).await?;
     let ed2k_network = profile.ed2k_network_config(&metadata_store)?;
+    discovery_bootstrap::seed_empty_discovery(&metadata_store).await?;
     let ed2k_network_configured = ed2k_network.is_some();
     let vpn_guard_monitor = ed2k_network
         .as_ref()
