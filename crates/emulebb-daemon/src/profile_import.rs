@@ -4,8 +4,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use emulebb_ed2k::ed2k_transfer::ED2K_PART_SIZE;
 use emulebb_metadata::{
-    MetadataAichRecoverySet, MetadataContentConflict, MetadataFileImportRecord,
+    ED2K_MAX_FILE_SIZE, MetadataAichRecoverySet, MetadataContentConflict, MetadataFileImportRecord,
     MetadataSharedDirectoryRoot, MetadataStore, NativePath,
 };
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -26,10 +27,8 @@ struct ExchangeMerge<'a> {
 }
 
 const MANIFEST_SCHEMA: &str = "emulebb.profile-exchange.v2";
-const ED2K_PART_SIZE: u64 = 9_728_000;
-const MAX_FILE_SIZE: u64 = 0x40_0000_0000;
-const MAX_MD4_BYTES: usize = (MAX_FILE_SIZE / ED2K_PART_SIZE + 1) as usize * 16;
-const MAX_AICH_BYTES: usize = MAX_FILE_SIZE.div_ceil(ED2K_PART_SIZE) as usize * 20;
+const MAX_MD4_BYTES: usize = (ED2K_MAX_FILE_SIZE / ED2K_PART_SIZE + 1) as usize * 16;
+const MAX_AICH_BYTES: usize = ED2K_MAX_FILE_SIZE.div_ceil(ED2K_PART_SIZE) as usize * 20;
 const MAX_RECOVERY_PART_BYTES: usize = 53 * 20;
 const MAX_ARCHIVE_SQLITE_ROW_BYTES: i32 = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 4 * 1024 * 1024;
@@ -38,6 +37,7 @@ const MAX_SHARED_ROOTS: usize = 1_024;
 // Preserve Windows extended paths, including three-byte UTF-8 BMP characters.
 const MAX_PATH_BYTES: usize = 32_767 * 3;
 const KNOWN_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const RECOVERY_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const UPLOAD_PRIORITIES: &[&str] = &["auto", "verylow", "low", "normal", "high", "release"];
 
 #[derive(Debug, Deserialize)]
@@ -66,10 +66,10 @@ struct ProfileImportKnownFile {
     display_name: String,
     file_size: u64,
     modified_s: i64,
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     md4_hashset: Vec<String>,
     aich_root: Option<String>,
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     aich_hashset: Vec<String>,
     upload_priority: String,
     auto_upload_priority: bool,
@@ -271,8 +271,8 @@ pub fn apply_profile_import(
         }
         let mut record: ProfileImportKnownFile = serde_json::from_str(record)
             .map_err(|_| anyhow::anyhow!("invalid known-file record JSON"))?;
-        record.md4_hashset = md4.chunks_exact(16).map(hex::encode).collect();
-        record.aich_hashset = aich.chunks_exact(20).map(hex::encode).collect();
+        record.md4_hashset = md4.as_chunks::<16>().0.iter().map(hex::encode).collect();
+        record.aich_hashset = aich.as_chunks::<20>().0.iter().map(hex::encode).collect();
         let id: i64 = row.get(3)?;
         paths_batch.push(id);
         batch.push(record);
@@ -322,7 +322,7 @@ pub fn apply_profile_import(
             let root = row.get_ref(0)?.as_blob().context("invalid recovery root")?;
             let size: i64 = row.get(1).context("invalid recovery size")?;
             ensure!(
-                size > 0 && size as u64 <= MAX_FILE_SIZE,
+                size > 0 && size as u64 <= ED2K_MAX_FILE_SIZE,
                 "invalid recovery size"
             );
             Ok((root.try_into()?, size))
@@ -337,18 +337,26 @@ pub fn apply_profile_import(
         if !metadata.has_live_aich_content(&master, size)? {
             continue;
         }
+        // Reserve the worst case from the admitted geometry before copying rows.
+        // A single maximum-sized file is valid even when it fills its own batch.
+        let part_count = (size as u64).div_ceil(ED2K_PART_SIZE) as usize;
+        let max_set_bytes =
+            part_count * (MAX_RECOVERY_PART_BYTES + std::mem::size_of::<Vec<u8>>() + 20);
+        if !recovery_batch.is_empty() && recovery_bytes + max_set_bytes > RECOVERY_BATCH_BYTES {
+            flush_recovery_batch(&metadata, &mut recovery_batch, &mut summary)?;
+            recovery_bytes = 0;
+        }
         let result = (|| -> Result<MetadataAichRecoverySet> {
             let mut leaves = leaves_query.query(rusqlite::params![
                 master.as_slice(),
                 size,
                 MAX_RECOVERY_PART_BYTES as i64,
             ])?;
-            let mut parts = Vec::new();
+            let mut parts = Vec::with_capacity(part_count);
             while let Some(row) = leaves.next()? {
                 let index: i64 = row.get(0)?;
                 ensure!(
-                    index == parts.len() as i64
-                        && (index as u64) < (size as u64).div_ceil(ED2K_PART_SIZE),
+                    index == parts.len() as i64 && parts.len() < part_count,
                     "invalid recovery part index"
                 );
                 let packed = row
@@ -371,18 +379,9 @@ pub fn apply_profile_import(
         })();
         match result {
             Ok(entry) => {
-                // A valid single set may exceed the normal batch budget.
-                // Part geometry bounds it independently (one file <= 256 GiB).
-                let bytes = entry.parts.iter().map(Vec::len).sum::<usize>()
-                    + entry.parts.len() * std::mem::size_of::<Vec<u8>>()
-                    + entry.part_roots.len() * 20;
-                if !recovery_batch.is_empty() && recovery_bytes + bytes > 8 * 1024 * 1024 {
-                    flush_recovery_batch(&metadata, &mut recovery_batch, &mut summary)?;
-                    recovery_bytes = 0;
-                }
+                recovery_bytes += max_set_bytes;
                 recovery_batch.push(entry);
-                recovery_bytes += bytes;
-                if recovery_batch.len() == 128 {
+                if recovery_batch.len() == 128 || recovery_bytes >= RECOVERY_BATCH_BYTES {
                     flush_recovery_batch(&metadata, &mut recovery_batch, &mut summary)?;
                     recovery_bytes = 0;
                 }
@@ -640,7 +639,7 @@ fn validate_known_file(file: &ProfileImportKnownFile) -> Result<()> {
     );
     ensure!(file.file_size > 0, "known-file size must be positive");
     ensure!(
-        file.file_size <= MAX_FILE_SIZE,
+        file.file_size <= ED2K_MAX_FILE_SIZE,
         "known-file size exceeds supported eD2K geometry"
     );
     ensure!(file.modified_s > 0, "known-file mtime must be positive");
@@ -964,6 +963,150 @@ mod tests {
         assert_eq!(
             native.aich_recovery_part(&master, 1024, 0).unwrap(),
             Some(vec![7; 20])
+        );
+    }
+
+    #[test]
+    fn maximum_archive_geometry_does_not_hide_recovery_on_either_side_of_a_rejection() {
+        use emulebb_metadata::{
+            NativeFileFingerprint, NativeFileIdentity, NativeFileIdentityEvidence,
+            NativeFileTimestamp,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let artifact = temp.path().join("maximum.sqlite");
+        let mut source = rusqlite::Connection::open(&artifact).unwrap();
+        source
+            .execute_batch(
+                "CREATE TABLE file_paths(path TEXT PRIMARY KEY,known_file_id INTEGER);
+            CREATE TABLE header(value TEXT);
+            CREATE TABLE known_files(id INTEGER PRIMARY KEY,record TEXT,md4 BLOB,aich BLOB);
+            CREATE TABLE recovery_sets(root BLOB,size_bytes INTEGER);
+            CREATE TABLE recovery_parts(root BLOB,size_bytes INTEGER,part_index INTEGER,leaves BLOB,
+                PRIMARY KEY(root,size_bytes,part_index));",
+            )
+            .unwrap();
+        let header = serde_json::json!({"schema":MANIFEST_SCHEMA,"targetPlatform":NativePath::platform(),"source":{},"sharedRoots":[]});
+        source
+            .execute("INSERT INTO header VALUES (?1)", [header.to_string()])
+            .unwrap();
+
+        // Independent MD4 of the packed zero part hashes and stock SHA-1 tree
+        // root for 256 GiB of synthetic 0x5a block digests. No payload exists.
+        let file_hash = "8482467f42735e620474bbb21bac32c9";
+        let master = "1519f8f476a2baffd78c2cee9340e5e4af525145";
+        let largest_root = decode_hash::<20>(master).unwrap();
+        let record = serde_json::json!({"fileHash":file_hash,"displayName":"Large.bin","fileSize":ED2K_MAX_FILE_SIZE,"modifiedS":1700000000i64,"aichRoot":master,"uploadPriority":"normal","autoUploadPriority":false,"allTimeUploadedBytes":0,"allTimeUploadRequests":0,"allTimeUploadAccepts":0,"lastUploadRequestedAtSeconds":null});
+        let tx = source.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO known_files VALUES (1,?1,zeroblob(?2),X'')",
+            rusqlite::params![record.to_string(), MAX_MD4_BYTES as i64],
+        )
+        .unwrap();
+        let bad_root = [0x16; 20];
+        let final_root = [0x17; 20];
+        let expected = [
+            (largest_root, ED2K_MAX_FILE_SIZE),
+            (bad_root, 1024),
+            (final_root, 1024),
+        ];
+        for (root, size) in expected {
+            tx.execute(
+                "INSERT INTO recovery_sets VALUES (?1,?2)",
+                rusqlite::params![root.as_slice(), size as i64],
+            )
+            .unwrap();
+        }
+        {
+            let mut insert = tx
+                .prepare("INSERT INTO recovery_parts VALUES (?1,?2,?3,?4)")
+                .unwrap();
+            for index in 0..ED2K_MAX_FILE_SIZE.div_ceil(ED2K_PART_SIZE) {
+                let size = (ED2K_MAX_FILE_SIZE - index * ED2K_PART_SIZE).min(ED2K_PART_SIZE);
+                let len = size.div_ceil(184_320) as usize * 20;
+                insert
+                    .execute(rusqlite::params![
+                        largest_root.as_slice(),
+                        ED2K_MAX_FILE_SIZE as i64,
+                        index as i64,
+                        &[0x5au8; MAX_RECOVERY_PART_BYTES][..len]
+                    ])
+                    .unwrap();
+            }
+            insert
+                .execute(rusqlite::params![
+                    final_root.as_slice(),
+                    1024,
+                    0,
+                    final_root.as_slice()
+                ])
+                .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO recovery_parts VALUES (?1,1024,0,zeroblob(?2))",
+            rusqlite::params![bad_root.as_slice(), MAX_ARCHIVE_SQLITE_ROW_BYTES + 1],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        source.close().unwrap();
+
+        let profile = DaemonProfile::load_for_import(temp.path().join("target")).unwrap();
+        let native = MetadataStore::open(profile.metadata_path()).unwrap();
+        for (ordinal, (root, size)) in expected.into_iter().enumerate() {
+            let mut file = small_file();
+            file.aich_root = Some(hex::encode(root));
+            file.file_size = size;
+            file.file_hash = if ordinal == 0 {
+                file_hash.into()
+            } else {
+                hex::encode([root[0]; 16])
+            };
+            if ordinal == 0 {
+                file.md4_hashset = vec!["00".repeat(16); expected_md4_hash_count(size)];
+            }
+            let mut validated = validate_known_files(vec![file]).unwrap();
+            let identity = NativeFileIdentity::Unix {
+                device_id: 1,
+                inode_number: ordinal as u64 + 1,
+            };
+            let evidence = NativeFileIdentityEvidence::new(identity, None).unwrap();
+            let fingerprint = NativeFileFingerprint {
+                identity,
+                size_bytes: size,
+                modified: NativeFileTimestamp::new(validated[0].modified_s, 0).unwrap(),
+                changed: None,
+            };
+            native
+                .accept_imported_local_files(&[(
+                    validated.remove(0),
+                    temp.path().join(format!("synthetic-{ordinal}.bin")),
+                    fingerprint,
+                    evidence,
+                )])
+                .unwrap();
+        }
+
+        let summary = apply_profile_import(&profile, &artifact, true).unwrap();
+        assert_eq!(summary.skipped_native_known_files, 1);
+        assert_eq!(summary.imported_recovery_sets, 2);
+        assert_eq!(summary.rejected_recovery_sets, 1);
+        assert_eq!(
+            native
+                .aich_recovery_part(master, ED2K_MAX_FILE_SIZE, 28_256)
+                .unwrap(),
+            Some(vec![0x5a; 400])
+        );
+        assert_eq!(
+            native
+                .aich_recovery_part(&hex::encode(bad_root), 1024, 0)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            native
+                .aich_recovery_part(&hex::encode(final_root), 1024, 0)
+                .unwrap(),
+            Some(final_root.to_vec())
         );
     }
 
