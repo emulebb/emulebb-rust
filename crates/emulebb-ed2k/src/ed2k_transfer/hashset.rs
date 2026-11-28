@@ -5,6 +5,7 @@ use md4::{Digest, Md4};
 use sha1::Sha1;
 
 use emulebb_kad_proto::Ed2kHash;
+use emulebb_metadata::ED2K_MAX_FILE_SIZE;
 
 use super::{ED2K_EMBLOCK_SIZE, ED2K_PART_SIZE, Ed2kAichHashset, Ed2kResumeManifest};
 
@@ -15,13 +16,22 @@ pub(super) struct Ed2kPayloadHashsets {
     pub aich_hashset: Ed2kAichHashset,
 }
 
-pub(crate) fn expected_md4_hash_count(file_size: u64) -> u16 {
-    if file_size == 0 {
-        return 0;
-    }
+/// Return the stock MD4 count, including the terminal empty part on exact multiples.
+pub(crate) fn expected_md4_hash_count(file_size: u64) -> Result<u16> {
+    validate_hashset_file_size(file_size)?;
     let whole_parts = file_size / ED2K_PART_SIZE;
     let count = whole_parts + u64::from(whole_parts > 0);
-    u16::try_from(count).unwrap_or(u16::MAX)
+    u16::try_from(count).context("MD4 hashset count exceeds wire geometry")
+}
+
+fn validate_hashset_file_size(file_size: u64) -> Result<()> {
+    // WHY: stock rejects files above 256 GiB. Saturated counts can admit an
+    // inconsistent hashset or let a huge size drive tree allocation.
+    anyhow::ensure!(
+        file_size <= ED2K_MAX_FILE_SIZE,
+        "file size exceeds the supported eD2K maximum"
+    );
+    Ok(())
 }
 
 /// Check that supplied part hashes reconstruct the advertised ED2K identity.
@@ -61,6 +71,7 @@ pub(super) fn build_md4_hashset_from_payload_with_progress(
     if file_size == 0 {
         anyhow::bail!("cannot build ED2K MD4 hashset for zero-sized file");
     }
+    let count = expected_md4_hash_count(file_size)?;
     let mut file = fs::File::open(payload_path)
         .with_context(|| format!("failed to open ED2K payload {}", payload_path.display()))?;
     if file_size < ED2K_PART_SIZE {
@@ -68,8 +79,7 @@ pub(super) fn build_md4_hashset_from_payload_with_progress(
         return Ok((Ed2kHash::from_bytes(digest), Vec::new()));
     }
 
-    let part_count = chunk_count_for_size(file_size, ED2K_PART_SIZE);
-    let mut part_hashes = Vec::with_capacity(usize::try_from(part_count + 1).unwrap_or(0));
+    let mut part_hashes = Vec::with_capacity(usize::from(count));
     let mut remaining = file_size;
     while remaining > 0 {
         let part_size = remaining.min(ED2K_PART_SIZE);
@@ -116,10 +126,9 @@ pub(super) fn build_md4_and_aich_hashsets_from_reader_with_progress(
     if file_size == 0 {
         anyhow::bail!("cannot build ED2K/AICH hashsets for zero-sized file");
     }
+    let md4_count = expected_md4_hash_count(file_size)?;
     let aich_part_specs = aich_part_specs_for_size(file_size)?;
-    let mut md4_part_hashes = Vec::with_capacity(
-        usize::try_from(chunk_count_for_size(file_size, ED2K_PART_SIZE) + 1).unwrap_or(0),
-    );
+    let mut md4_part_hashes = Vec::with_capacity(usize::from(md4_count).max(1));
     let mut aich_part_hashes = Vec::with_capacity(aich_part_specs.len());
     let mut recovery_parts = Vec::with_capacity(aich_part_specs.len());
     let mut buffer = vec![0u8; usize::try_from(ED2K_EMBLOCK_SIZE).unwrap_or(0)];
@@ -205,7 +214,7 @@ pub(super) struct AichPartSpec {
 }
 
 pub(super) fn aich_part_specs_for_size(file_size: u64) -> Result<Vec<AichPartSpec>> {
-    let mut specs = Vec::with_capacity(usize::from(expected_aich_hash_count(file_size)).max(1));
+    let mut specs = Vec::with_capacity(usize::from(expected_aich_hash_count(file_size)?).max(1));
     collect_aich_part_specs(file_size, true, &mut specs)?;
     Ok(specs)
 }
@@ -308,12 +317,13 @@ pub(super) fn decode_manifest_aich_hashset(
     })
 }
 
-fn expected_aich_hash_count(file_size: u64) -> u16 {
+fn expected_aich_hash_count(file_size: u64) -> Result<u16> {
+    validate_hashset_file_size(file_size)?;
     if file_size <= ED2K_PART_SIZE {
-        return 0;
+        return Ok(0);
     }
     let count = file_size.div_ceil(ED2K_PART_SIZE);
-    u16::try_from(count).unwrap_or(u16::MAX)
+    u16::try_from(count).context("AICH hashset count exceeds wire geometry")
 }
 
 pub(super) fn validate_aich_hashset(file_size: u64, aich_hashset: &Ed2kAichHashset) -> Result<()> {
@@ -330,7 +340,7 @@ pub fn validate_aich_part_hashes(
     master: [u8; 20],
     parts: &[[u8; 20]],
 ) -> Result<()> {
-    let expected = usize::from(expected_aich_hash_count(file_size));
+    let expected = usize::from(expected_aich_hash_count(file_size)?);
     if parts.len() != expected {
         anyhow::bail!(
             "unexpected AICH hashset length {} expected {} for file size {}",
@@ -375,6 +385,7 @@ pub(super) fn reconstruct_aich_root_from_part_hashes(
         Ok(sha1_pair(left, right))
     }
 
+    validate_hashset_file_size(file_size)?;
     build_part_root(0, file_size, true, part_hashes)
 }
 
@@ -393,6 +404,7 @@ pub(super) fn build_aich_hashset_from_payload_with_progress(
     if file_size == 0 {
         anyhow::bail!("cannot build AICH hashset for zero-sized file");
     }
+    let count = expected_aich_hash_count(file_size)?;
     let mut file = fs::File::open(payload_path)
         .with_context(|| format!("failed to open AICH payload {}", payload_path.display()))?;
     if file_size <= ED2K_PART_SIZE {
@@ -404,7 +416,7 @@ pub(super) fn build_aich_hashset_from_payload_with_progress(
         });
     }
 
-    let mut part_hashes = Vec::with_capacity(usize::from(expected_aich_hash_count(file_size)));
+    let mut part_hashes = Vec::with_capacity(usize::from(count));
     collect_aich_part_hashes_from_reader(
         &mut file,
         file_size,

@@ -1,7 +1,7 @@
 //! Admission, explicit latest-job ownership, and bounded job pages.
 use crate::{
-    DownloadIntent, DownloadJobAdmission, DownloadJobRecord, DownloadJobRequest, JobId, JobToken,
-    MetadataContentConflict, MetadataStore,
+    DownloadIntent, DownloadJobAdmission, DownloadJobRecord, DownloadJobRequest,
+    ED2K_MAX_FILE_SIZE, JobId, JobToken, MetadataContentConflict, MetadataStore,
     native_path::optional_path_from_row,
     store::{decode_fixed_hex, unix_s, upsert_local_path},
 };
@@ -228,11 +228,13 @@ impl MetadataStore {
             "download job name is empty or exceeds metadata byte allowance"
         );
         ensure!(request.piece_size > 0, "download piece size is zero");
-        let expected = request.expected_size_bytes.map(i64::try_from).transpose()?;
         ensure!(
-            expected.is_none_or(|size| size > 0),
-            "download size must be positive or unknown"
+            request
+                .expected_size_bytes
+                .is_none_or(|size| (1..=ED2K_MAX_FILE_SIZE).contains(&size)),
+            "download size must be within the supported eD2K file size or unknown"
         );
+        let expected = request.expected_size_bytes.map(i64::try_from).transpose()?;
         // WHY: availability is a physical observation, not permission to wait
         // behind unrelated work while its filesystem facts can change.
         let conn = if gate.is_some() {
@@ -328,8 +330,8 @@ impl MetadataStore {
         );
         let expected = expected.or(accepted);
         ensure!(
-            expected.is_none_or(|size| size > 0),
-            "zero-byte download execution is unsupported"
+            expected.is_none_or(|size| (1..=ED2K_MAX_FILE_SIZE as i64).contains(&size)),
+            "unsupported eD2K download size"
         );
         tx.execute("INSERT INTO download_jobs(known_file_id,expected_size_bytes,display_name,part_size_bytes,part_count,
             intent,category_id,visible_state,delivery_state,created_at_s,updated_at_s,aich_root,aich_root_origin)
@@ -351,7 +353,10 @@ impl MetadataStore {
 
     /// A separate claim transition; duplicate admission never enriches an existing attempt.
     pub fn learn_download_job_size(&self, token: JobToken, size: u64) -> Result<bool> {
-        ensure!(size > 0, "zero-byte download execution is unsupported");
+        ensure!(
+            (1..=ED2K_MAX_FILE_SIZE).contains(&size),
+            "unsupported eD2K download size"
+        );
         let size_sql = i64::try_from(size)?;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

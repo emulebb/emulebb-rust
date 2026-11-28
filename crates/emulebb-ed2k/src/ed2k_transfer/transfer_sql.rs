@@ -597,7 +597,7 @@ mod tests {
         );
         assert_eq!(count, 28_257);
         let mut pieces = Vec::with_capacity(count);
-        let md4_count = usize::from(super::super::hashset::expected_md4_hash_count(size));
+        let md4_count = usize::from(super::super::hashset::expected_md4_hash_count(size).unwrap());
         let mut md4 = Vec::with_capacity(md4_count);
         let mut aich = Vec::with_capacity(count);
         let mut ranges = Vec::with_capacity(count.div_ceil(2));

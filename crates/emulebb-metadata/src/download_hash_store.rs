@@ -53,7 +53,7 @@ impl MetadataStore {
             return Ok(false);
         };
         ensure!(
-            size > 0 && size <= 0x4000000000 && part_size > 0,
+            size > 0 && size <= crate::ED2K_MAX_FILE_SIZE && part_size > 0,
             "unsupported MD4 geometry"
         );
         ensure!(
@@ -139,7 +139,7 @@ impl MetadataStore {
             return Ok(None);
         };
         ensure!(
-            size > 0 && size <= 0x4000000000 && part_size > 0,
+            size > 0 && size <= crate::ED2K_MAX_FILE_SIZE && part_size > 0,
             "unsupported AICH geometry"
         );
         ensure!(

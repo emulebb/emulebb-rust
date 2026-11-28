@@ -21,6 +21,43 @@ use std::{
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[test]
+fn hashset_geometry_preserves_exact_parts_and_rejects_unsupported_sizes() {
+    use super::hashset::{
+        build_md4_and_aich_hashsets_from_reader_with_progress, expected_md4_hash_count,
+    };
+    use emulebb_metadata::ED2K_MAX_FILE_SIZE;
+
+    for (size, hashes) in [
+        (0, 0),
+        (ED2K_PART_SIZE - 1, 0),
+        (ED2K_PART_SIZE, 2),
+        (ED2K_PART_SIZE + 1, 2),
+        (ED2K_PART_SIZE * 2, 3),
+        (ED2K_MAX_FILE_SIZE - 1, 28_257),
+        (ED2K_MAX_FILE_SIZE, 28_257),
+    ] {
+        assert_eq!(expected_md4_hash_count(size).unwrap(), hashes);
+    }
+
+    struct Unread;
+    impl std::io::Read for Unread {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("unsupported geometry must fail before reading")
+        }
+    }
+    for size in [
+        ED2K_MAX_FILE_SIZE + 1,
+        ED2K_PART_SIZE * u64::from(u16::MAX),
+        u64::MAX,
+    ] {
+        assert!(expected_md4_hash_count(size).is_err());
+        assert!(
+            build_md4_and_aich_hashsets_from_reader_with_progress(&mut Unread, size, None).is_err()
+        );
+    }
+}
+
 mod aich_tree;
 mod aich_trust_corroboration;
 mod ban_store_runtime;

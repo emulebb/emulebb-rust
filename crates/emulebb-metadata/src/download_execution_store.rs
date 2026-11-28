@@ -122,7 +122,7 @@ impl MetadataStore {
             .expected_size_bytes
             .ok_or_else(|| anyhow::anyhow!("unknown-size job has no executable geometry"))?;
         ensure!(
-            size > 0 && size <= 0x4000000000 && row.piece_size > 0,
+            size > 0 && size <= crate::ED2K_MAX_FILE_SIZE && row.piece_size > 0,
             "unsupported execution geometry"
         );
         let parts = size.div_ceil(row.piece_size);
