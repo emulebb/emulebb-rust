@@ -27,6 +27,8 @@ pub struct PacketTracker {
 /// How long a massive-flood ban holds an IP (oracle client-ban duration,
 /// `CClientList::AddBannedClient` -> `CLIENTBANTIME` = 1 hour).
 const MASSIVE_FLOOD_BAN: Duration = Duration::from_secs(60 * 60);
+/// Aggregate bound for live buckets and bans between maintenance passes.
+const MAX_TRACKER_ENTRIES: usize = 64 * 1024;
 
 /// Continuous token-bucket state for one (IP, opcode) request stream (oracle
 /// `TrackedRequestIn_Struct`).
@@ -143,6 +145,8 @@ pub enum PacketTrackerAction {
     /// The packet exceeded the oracle's "massive flood" threshold and should
     /// trigger the harsher contact-expiry path.
     MassiveDrop,
+    /// No budget slot remains for a new source and packet family.
+    CapacityDrop,
 }
 
 impl PacketTrackerAction {
@@ -153,6 +157,7 @@ impl PacketTrackerAction {
             Self::Allow => "allow",
             Self::Drop => "drop",
             Self::MassiveDrop => "massive_drop",
+            Self::CapacityDrop => "capacity_drop",
         }
     }
 }
@@ -255,6 +260,32 @@ impl PacketTracker {
         let cost = per_packet_token_cost_ms(limit);
         let massive_floor = -3 * cap;
 
+        if let Some(&until) = self.banned_until.get(&key.ip) {
+            if now < until {
+                return PacketTrackerDecision {
+                    action: PacketTrackerAction::MassiveDrop,
+                    allowed: false,
+                    observed_packets: 0,
+                    max_packets: limit.max_packets,
+                    window: limit.window,
+                };
+            }
+            self.banned_until.remove(&key.ip);
+        }
+        // WHY: fresh source tuples must not allocate past the shared bound
+        // or evict tracked traffic and active bans. Maintenance reclaims slots.
+        if self.buckets.len() + self.banned_until.len() >= MAX_TRACKER_ENTRIES
+            && !self.buckets.contains_key(&key)
+        {
+            return PacketTrackerDecision {
+                action: PacketTrackerAction::CapacityDrop,
+                allowed: false,
+                observed_packets: 0,
+                max_packets: limit.max_packets,
+                window: limit.window,
+            };
+        }
+
         let state = self.buckets.entry(key).or_insert(TokenBucketState {
             tokens: cap,
             last_tick: now,
@@ -273,7 +304,8 @@ impl PacketTracker {
         // Oracle: a negative balance drops; far below the limit is a massive
         // flood that also bans the IP (handled by the caller via MassiveDrop).
         let action = if tokens < massive_floor {
-            // Oracle: a sustained flood far past the limit bans the source IP.
+            // Replace the triggering bucket with its ban even at capacity.
+            self.buckets.remove(&key);
             self.banned_until.insert(key.ip, now + MASSIVE_FLOOD_BAN);
             PacketTrackerAction::MassiveDrop
         } else if tokens < 0 {
@@ -298,8 +330,11 @@ impl PacketTracker {
     /// that has been idle long enough to fully refill past its cap carries no
     /// deficit and can be dropped.
     pub fn prune(&mut self) {
-        let now = Instant::now();
-        let limits = self.limits.clone();
+        self.prune_at(Instant::now());
+    }
+
+    fn prune_at(&mut self, now: Instant) {
+        let limits = &self.limits;
         let default_limit = self.default_limit;
         self.buckets.retain(|key, state| {
             let limit = limits.get(&key.bucket).copied().unwrap_or(default_limit);
@@ -356,6 +391,68 @@ mod tests {
             ip: parse_ip(ip),
             bucket,
         }
+    }
+
+    #[test]
+    fn distinct_source_churn_bounds_tracking_without_discarding_bans() {
+        let mut tracker =
+            PacketTracker::new(20, 50, Duration::from_secs(1), Duration::from_secs(60));
+        let now = Instant::now();
+        let flood = key("192.0.2.2", PacketTrackerBucket::CallbackReq);
+        assert!(tracker.record_and_check_at(flood, now).allowed);
+        for offset in 1..MAX_TRACKER_ENTRIES {
+            let ip = std::net::Ipv4Addr::from(0x0A00_0000 + u32::try_from(offset).unwrap());
+            assert!(
+                tracker
+                    .record_and_check_at(
+                        PacketTrackerKey {
+                            ip: ip.into(),
+                            ..flood
+                        },
+                        now
+                    )
+                    .allowed
+            );
+        }
+        let newcomer = key("192.0.2.3", PacketTrackerBucket::CallbackReq);
+        assert_eq!(
+            tracker.record_and_check_at(newcomer, now).action,
+            PacketTrackerAction::CapacityDrop
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                tracker.record_and_check_at(flood, now).action,
+                PacketTrackerAction::Drop
+            );
+        }
+        assert_eq!(
+            tracker.record_and_check_at(flood, now).action,
+            PacketTrackerAction::MassiveDrop
+        );
+        assert_eq!(
+            tracker.buckets.len() + tracker.banned_until.len(),
+            MAX_TRACKER_ENTRIES
+        );
+        assert_eq!(
+            tracker.record_and_check_at(newcomer, now).action,
+            PacketTrackerAction::CapacityDrop
+        );
+
+        let after_window = now + Duration::from_secs(60);
+        tracker.prune_at(after_window);
+        assert!(tracker.buckets.is_empty());
+        assert_eq!(
+            tracker.record_and_check_at(flood, after_window).action,
+            PacketTrackerAction::MassiveDrop
+        );
+        assert!(tracker.record_and_check_at(newcomer, after_window).allowed);
+        tracker.prune_at(now + MASSIVE_FLOOD_BAN);
+        assert!(tracker.banned_until.is_empty());
+        assert!(
+            tracker
+                .record_and_check_at(flood, now + MASSIVE_FLOOD_BAN)
+                .allowed
+        );
     }
 
     #[test]

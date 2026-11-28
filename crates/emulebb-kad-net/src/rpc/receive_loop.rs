@@ -270,6 +270,7 @@ impl RpcManager {
                                 let drop_reason = match decision.action {
                                     PacketTrackerAction::Allow => None,
                                     PacketTrackerAction::Drop => Some("tracker_drop"),
+                                    PacketTrackerAction::CapacityDrop => Some("tracker_capacity"),
                                     PacketTrackerAction::MassiveDrop => {
                                         Some("tracker_massive_drop")
                                     }
