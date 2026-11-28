@@ -5,8 +5,9 @@
 //! field so restart-time obfuscation context stays aligned with eMule.
 
 use crate::error::DhtError;
-use binrw::{BinRead, BinWrite};
+use binrw::{BinRead, BinReaderExt, BinWrite};
 use emulebb_kad_proto::{KadUdpKey, NodeId};
+use std::{io::Cursor, net::SocketAddrV4, sync::Arc};
 
 /// Basic 25-byte entry: node_id + ip + udp_port + tcp_port + version.
 #[derive(BinRead, BinWrite, Debug, Clone)]
@@ -60,24 +61,24 @@ enum NodesDatLayout {
     /// Version 0: the first u32 is the contact count and the final record byte
     /// is the obsolete contact type, not a Kad protocol version.
     Legacy,
-    /// Version 1 and version-3 bootstrap-edition records.
+    /// Version 1 routing records.
     Basic,
+    /// Version 3, edition 1. Only usable as transient bootstrap seeds.
+    BootstrapOnly,
     /// Version 2 and normal version 3 records with key binding + verification.
     Extended,
 }
 
-/// Parse a nodes.dat file in each stock eMule format:
+/// Parse the stock eMule routing-table formats:
 ///
 /// - **Version 0 / legacy**: `[count]` + exact 25-byte entries
 /// - **Version 1**: `[0][1][count]` + exact 25-byte entries
 /// - **Version 2**: `[0][2][count]` + exact 34-byte entries
 /// - **Version 3 normal**: `[0][3][edition=0][count]` + exact 34-byte entries
-/// - **Version 3 bootstrap edition**: `[0][3][edition=1][count]` + exact
-///   25-byte entries
+/// Version 3, edition 1 archives must use [`parse_bootstrap_only_nodes_dat`].
 ///
-/// Complete declared records are visited; a truncated tail is ignored once at
-/// least one complete record exists. Extra bytes after the declared records are
-/// ignored. The header, rather than payload length, identifies the layout.
+/// Ordinary routing imports tolerate a truncated or extra tail after complete
+/// records. Bootstrap-only imports require a nonempty exact frame.
 ///
 /// A non-zero first word is always a legacy count. This is important for
 /// unversioned files containing exactly two or three contacts: treating those
@@ -98,31 +99,76 @@ pub fn parse_nodes_dat(data: &[u8]) -> Result<Vec<BootstrapContact>, DhtError> {
     Ok(contacts)
 }
 
-/// Validate every source record without allocating from its advertised count.
-/// The visitor can apply bounded routing admission while parsing large sources.
-pub fn visit_nodes_dat(
+const BOOTSTRAP_NODE_LIMIT: usize = 50;
+
+/// A bounded set of endpoint hints. Imported identities and UDP keys carry no
+/// authority until a candidate answers through the live Kad receive path.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct BootstrapOnlyNodes(Arc<[SocketAddrV4]>);
+
+impl BootstrapOnlyNodes {
+    pub fn endpoints(&self) -> &[SocketAddrV4] {
+        &self.0
+    }
+}
+
+/// Classify and select an edition-1 source without materializing its records.
+/// Retain the 50 nearest valid endpoints, using the stock XOR distance order.
+pub fn parse_bootstrap_only_nodes_dat(
     data: &[u8],
-    mut visit: impl FnMut(BootstrapContact),
-) -> Result<usize, DhtError> {
-    use binrw::BinReaderExt;
-    use std::io::Cursor;
+    own_id: NodeId,
+) -> Result<Option<BootstrapOnlyNodes>, DhtError> {
+    let mut cursor = Cursor::new(data);
+    let (count, layout) = read_nodes_dat_header(&mut cursor)?;
+    if layout != NodesDatLayout::BootstrapOnly {
+        return Ok(None);
+    }
+    let mut nearest: Vec<([u8; 16], SocketAddrV4)> = Vec::with_capacity(BOOTSTRAP_NODE_LIMIT + 1);
+    visit_nodes_dat_records(cursor, count, layout, |contact| {
+        if contact.node_id == NodeId::ZERO
+            || contact.node_id == own_id
+            || contact.ip.is_multicast()
+            || contact.ip.is_broadcast()
+            || contact.version <= 1
+            || contact.udp_port == 53 && contact.version <= 5
+        {
+            return;
+        }
+        let endpoint = SocketAddrV4::new(contact.ip, contact.udp_port);
+        let candidate = (own_id.distance(&contact.node_id).to_be_bytes(), endpoint);
+        if let Some(index) = nearest
+            .iter()
+            .position(|(_, existing)| *existing == endpoint)
+        {
+            if nearest[index] <= candidate {
+                return;
+            }
+            nearest.remove(index);
+        }
+        let index = nearest.partition_point(|existing| *existing < candidate);
+        if index < BOOTSTRAP_NODE_LIMIT {
+            nearest.insert(index, candidate);
+            nearest.truncate(BOOTSTRAP_NODE_LIMIT);
+        }
+    })?;
+    Ok(Some(BootstrapOnlyNodes(
+        nearest.into_iter().map(|(_, endpoint)| endpoint).collect(),
+    )))
+}
 
-    const BASIC_ENTRY_SIZE: usize = 25;
-    const EXTENDED_ENTRY_SIZE: usize = 34;
-    const MAX_CONTACTS: u32 = 500_000;
-
-    if data.len() < 4 {
+fn read_nodes_dat_header(cursor: &mut Cursor<&[u8]>) -> Result<(u32, NodesDatLayout), DhtError> {
+    let input_len = cursor.get_ref().len();
+    if input_len < 4 {
         return Err(DhtError::NodesDatParse);
     }
 
-    let mut cursor = Cursor::new(data);
     let first: u32 = cursor.read_le().map_err(|_| DhtError::NodesDatParse)?;
 
-    let (count, layout): (u32, NodesDatLayout) = if first == 0 {
+    let header = if first == 0 {
         // A four-byte zero is the valid empty legacy file. Any additional data
         // selects the versioned grammar used by stock RoutingZone.cpp.
-        if data.len() == 4 {
-            return Ok(0);
+        if input_len == 4 {
+            return Ok((0, NodesDatLayout::Legacy));
         }
         let file_version: u32 = cursor.read_le().map_err(|_| DhtError::NodesDatParse)?;
         match file_version {
@@ -139,7 +185,7 @@ pub fn visit_nodes_dat(
                 let count = cursor.read_le().map_err(|_| DhtError::NodesDatParse)?;
                 let layout = match edition {
                     0 => NodesDatLayout::Extended,
-                    1 => NodesDatLayout::Basic,
+                    1 => NodesDatLayout::BootstrapOnly,
                     _ => return Err(DhtError::NodesDatParse),
                 };
                 (count, layout)
@@ -149,22 +195,55 @@ pub fn visit_nodes_dat(
     } else {
         (first, NodesDatLayout::Legacy)
     };
+    Ok(header)
+}
 
+/// Visit ordinary routing records without allocating from the advertised count.
+pub fn visit_nodes_dat(
+    data: &[u8],
+    visit: impl FnMut(BootstrapContact),
+) -> Result<usize, DhtError> {
+    let mut cursor = Cursor::new(data);
+    let (count, layout) = read_nodes_dat_header(&mut cursor)?;
+    if layout == NodesDatLayout::BootstrapOnly {
+        return Err(DhtError::NodesDatParse);
+    }
+    visit_nodes_dat_records(cursor, count, layout, visit)
+}
+
+fn visit_nodes_dat_records(
+    mut cursor: Cursor<&[u8]>,
+    count: u32,
+    layout: NodesDatLayout,
+    mut visit: impl FnMut(BootstrapContact),
+) -> Result<usize, DhtError> {
+    const BASIC_ENTRY_SIZE: usize = 25;
+    const EXTENDED_ENTRY_SIZE: usize = 34;
+    const MAX_CONTACTS: u32 = 500_000;
+
+    let data_len = cursor.get_ref().len();
     if count > MAX_CONTACTS {
         return Err(DhtError::NodesDatParse);
     }
 
     let header_end = cursor.position() as usize;
     let entry_size = match layout {
-        NodesDatLayout::Legacy | NodesDatLayout::Basic => BASIC_ENTRY_SIZE,
+        NodesDatLayout::Legacy | NodesDatLayout::Basic | NodesDatLayout::BootstrapOnly => {
+            BASIC_ENTRY_SIZE
+        }
         NodesDatLayout::Extended => EXTENDED_ENTRY_SIZE,
     };
-    let complete = data.len().saturating_sub(header_end) / entry_size;
+    let complete = data_len.saturating_sub(header_end) / entry_size;
     let records = (count as usize).min(complete);
+    if layout == NodesDatLayout::BootstrapOnly
+        && (count == 0 || data_len != header_end + count as usize * entry_size)
+    {
+        return Err(DhtError::NodesDatParse);
+    }
     if records == 0 && count != 0 {
         return Err(DhtError::NodesDatParse);
     }
-    if records != count as usize || data.len() != header_end + records * entry_size {
+    if records != count as usize || data_len != header_end + records * entry_size {
         tracing::warn!(
             declared = count,
             complete = records,
@@ -189,7 +268,7 @@ pub fn visit_nodes_dat(
                     e.verified != 0,
                 )
             }
-            NodesDatLayout::Legacy | NodesDatLayout::Basic => {
+            NodesDatLayout::Legacy | NodesDatLayout::Basic | NodesDatLayout::BootstrapOnly => {
                 let e: NodesDatEntry = cursor.read_le().map_err(|_| DhtError::NodesDatParse)?;
                 (
                     e.node_id,
@@ -203,7 +282,7 @@ pub fn visit_nodes_dat(
                     },
                     KadUdpKey::ZERO,
                     None,
-                    true,
+                    layout != NodesDatLayout::BootstrapOnly,
                 )
             }
         };
@@ -509,11 +588,57 @@ mod tests {
     #[test]
     fn modern_version_three_bootstrap_edition_reads_basic_records() {
         let entry = make_basic_entry(4, [203, 0, 113, 4], 8);
-        let contacts = parse_nodes_dat(&modern_file(3, Some(1), &[entry])).unwrap();
-        assert_eq!(contacts.len(), 1);
-        assert_eq!(contacts[0].version, 8);
-        assert_eq!(contacts[0].udp_key, KadUdpKey::ZERO);
-        assert!(contacts[0].verified);
+        let data = modern_file(3, Some(1), &[entry]);
+        assert!(parse_nodes_dat(&data).is_err());
+        let nodes = parse_bootstrap_only_nodes_dat(&data, NodeId::ZERO)
+            .unwrap()
+            .unwrap();
+        assert_eq!(nodes.endpoints(), &["203.0.113.4:4604".parse().unwrap()]);
+    }
+
+    #[test]
+    fn bootstrap_only_nodes_dat_requires_exact_nonempty_framing_and_deduplicates_endpoints() {
+        let entry = make_basic_entry(4, [203, 0, 113, 4], 8);
+        let input = modern_file(3, Some(1), &[entry.clone(), entry]);
+        let seeds = parse_bootstrap_only_nodes_dat(&input, NodeId::ZERO)
+            .unwrap()
+            .unwrap();
+        assert_eq!(seeds.endpoints().len(), 1);
+        assert!(parse_bootstrap_only_nodes_dat(&input[..input.len() - 1], NodeId::ZERO).is_err());
+        let mut extra = input;
+        extra.push(0);
+        let mut visited = 0;
+        assert!(visit_nodes_dat(&extra, |_| visited += 1).is_err());
+        assert!(parse_bootstrap_only_nodes_dat(&extra, NodeId::ZERO).is_err());
+        assert_eq!(visited, 0);
+        assert!(
+            parse_bootstrap_only_nodes_dat(&modern_file(3, Some(1), &[]), NodeId::ZERO).is_err()
+        );
+        assert!(
+            parse_bootstrap_only_nodes_dat(&legacy_file(1), NodeId::ZERO)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bootstrap_only_nodes_dat_retains_only_the_nearest_fifty_endpoints() {
+        let entries: Vec<_> = (1..=64)
+            .rev()
+            .map(|seed| make_basic_entry(seed, [203, 0, 113, seed], 9))
+            .collect();
+        let data = modern_file(3, Some(1), &entries);
+        let seeds = parse_bootstrap_only_nodes_dat(&data, NodeId::ZERO)
+            .unwrap()
+            .unwrap();
+        assert_eq!(seeds.endpoints().len(), 50);
+        assert!(
+            seeds
+                .endpoints()
+                .iter()
+                .map(SocketAddrV4::port)
+                .eq(4601..=4650)
+        );
     }
 
     #[test]

@@ -190,7 +190,8 @@ impl EmulebbCore {
             .reserve_discovery_ingress(crate::NODES_DAT_MAX_BYTES)?)
     }
 
-    /// Parse a `nodes.dat` payload and add its contacts to the running Kad node.
+    /// Merge ordinary `nodes.dat` contacts into durable routing or replace the
+    /// process-local bootstrap hints from an edition-1 archive.
     pub async fn import_kad_nodes_bytes(&self, data: Vec<u8>) -> Result<usize> {
         let mut reservation = self.reserve_kad_import()?;
         reservation.finish_preparation()?;

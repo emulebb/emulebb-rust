@@ -10,7 +10,9 @@ use std::{
 use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
 
 use crate::{Friend, core_state::CoreState, kad_persistence, profile_state};
-use emulebb_kad_dht::{DhtNode, RoutingProjection, RoutingSnapshotContact};
+use emulebb_kad_dht::{
+    DhtNode, RoutingProjection, RoutingSnapshotContact, bootstrap::BootstrapOnlyNodes,
+};
 use emulebb_metadata::{
     KAD_ROUTING_MAX_CONTACTS, KadNodeId, KadRoutingContact, KadRoutingSnapshot, MetadataStore,
 };
@@ -278,6 +280,12 @@ impl DiscoveryImportReservation {
     }
 }
 
+#[derive(Default)]
+struct KadRuntimeSlot {
+    attached: Option<KadRuntime>,
+    bootstrap_seeds: BootstrapOnlyNodes,
+}
+
 struct KadRuntime {
     dht: Option<DhtNode>,
     instance: emulebb_kad_dht::DhtInstance,
@@ -367,6 +375,7 @@ enum DbCommand {
 }
 
 enum KadMergeOutcome {
+    BootstrapOnly(BootstrapOnlyNodes),
     Invalid(String),
     Conflict,
     NoAccepted,
@@ -941,7 +950,7 @@ impl PersistenceOwner {
         let join = tokio::spawn(async move {
             let mut failures = false;
             let mut publication_failures = false;
-            let mut kad_runtime = None;
+            let mut kad_runtime = KadRuntimeSlot::default();
             let mut active_category: Option<ActiveCategory> = None;
             let mut parked_categories = VecDeque::new();
             let mut receiver_closed = false;
@@ -1096,7 +1105,7 @@ impl PersistenceOwner {
                     let _ = released.send(());
                     let _ = response.send(result);
                     if handoff.await.is_err()
-                        && let Some(runtime) = kad_runtime.take()
+                        && let Some(runtime) = kad_runtime.attached.take()
                         && let Some(dht) = runtime.dht
                     {
                         dht.seal_persistence().await;
@@ -1307,7 +1316,7 @@ async fn process(
     state: &Arc<Mutex<CoreState>>,
     db: &mpsc::SyncSender<DbRequest>,
     request: &mut Request,
-    kad_runtime: &mut Option<KadRuntime>,
+    kad_runtime: &mut KadRuntimeSlot,
     category_continuation: &mut Option<category::CategoryContinuation>,
     #[cfg(test)] publication_gate: &StdMutex<Option<Arc<PublicationGate>>>,
 ) -> Result<Response, PersistenceError> {

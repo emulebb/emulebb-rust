@@ -835,6 +835,46 @@ async fn nodes_dat_import_persists_while_kad_is_stopped() {
 }
 
 #[tokio::test]
+async fn bootstrap_only_nodes_dat_leaves_the_sqlite_routing_snapshot_unchanged() {
+    let root = unique_runtime_dir("emulebb-core-kad-bootstrap-only-import");
+    let database_path = root.join("metadata.sqlite");
+    let network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    let core = EmulebbCore::new_with_network(
+        "test",
+        FileIndex::open(&database_path).unwrap(),
+        &root,
+        Some(network),
+    )
+    .unwrap();
+    let original = core.metadata_store.load_kad_routing_snapshot().unwrap();
+    let mut data = Vec::new();
+    for word in [0u32, 3, 1, 1] {
+        data.extend_from_slice(&word.to_le_bytes());
+    }
+    data.extend_from_slice(&[0x42; 16]);
+    data.extend_from_slice(&u32::from_be_bytes([1, 2, 3, 4]).to_le_bytes());
+    data.extend_from_slice(&4665u16.to_le_bytes());
+    data.extend_from_slice(&4662u16.to_le_bytes());
+    data.push(9);
+    assert_eq!(core.import_kad_nodes_bytes(data.clone()).await.unwrap(), 1);
+    data.push(0);
+    assert!(core.import_kad_nodes_bytes(data).await.is_err());
+    assert_eq!(
+        core.metadata_store.load_kad_routing_snapshot().unwrap(),
+        original
+    );
+    assert!(!core.status().await.kad.running);
+    core.drain_persistence().await.unwrap();
+    drop(core);
+    let reopened = MetadataStore::open(database_path).unwrap();
+    assert_eq!(reopened.load_kad_routing_snapshot().unwrap(), original);
+}
+
+#[tokio::test]
 async fn rejected_discovery_url_documents_leave_servers_and_nodes_bytes_unchanged() {
     use super::discovery_fixture::{Reply, server};
 
