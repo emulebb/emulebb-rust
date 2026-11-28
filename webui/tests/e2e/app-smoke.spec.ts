@@ -331,6 +331,7 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
 
 test("keeps catalog progress live while the dashboard snapshot is busy", async ({ page }) => {
   let busy = false;
+  let scanFailed = false;
   const fallback = installMockApi([]);
   const snapshot = mockSnapshotFixture();
   snapshot.status.runtimeDiagnostics.sharedFileCount = 42;
@@ -344,7 +345,8 @@ test("keeps catalog progress live while the dashboard snapshot is busy", async (
     }
     if (busy && path === "/api/v1/library/scan") {
       return route.fulfill({ json: { data: { hashingCount: 0, reloadProgress: {
-        phase: "rebuilding", running: true, activeHashCount: 0, scannedCount: 42
+        phase: scanFailed ? "failed" : "rebuilding", running: !scanFailed,
+        errorCode: scanFailed ? "SCAN_FAILED" : null, activeHashCount: 0, scannedCount: 42
       } } } });
     }
     return fallback(route);
@@ -358,6 +360,9 @@ test("keeps catalog progress live while the dashboard snapshot is busy", async (
   await expect(page.getByText("Rebuilding catalog", { exact: true })).toBeVisible();
   await expect(page.getByText("42", { exact: true })).toBeVisible();
   await expect(page.getByText(/Last dashboard update at/)).toBeAttached();
+  scanFailed = true;
+  await page.clock.fastForward(10_000);
+  await expect(page.getByText("Scan failed", { exact: true })).toBeVisible();
 });
 
 test("shows connecting and connected-with-unknown-ID server states explicitly", async ({ page }) => {

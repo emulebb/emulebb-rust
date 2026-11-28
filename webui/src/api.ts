@@ -504,6 +504,7 @@ export type LibraryRoot = {
 
 export type SharedDirectoryReloadProgress = {
   phase?: string;
+  errorCode?: "SCAN_FAILED" | null;
   running?: boolean;
   pending?: boolean;
   scannedCount?: number;

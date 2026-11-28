@@ -55,6 +55,39 @@ async fn followup_scan_requests_preserve_active_pass_progress() {
     assert_eq!(progress.phase, "idle");
 }
 
+#[tokio::test]
+async fn background_scan_reports_failure_and_clears_it_on_retry() {
+    let root = scratch_dir("scan-failure");
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    configure_test_root(&core, &root).await;
+    // The configured root cannot produce a scan watermark without its SQL row.
+    core.metadata_store
+        .clone()
+        .replace_shared_directory_roots(&[])
+        .unwrap();
+
+    core.reload_shared_directories_detached().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), drain_reload(&core))
+        .await
+        .unwrap()
+        .unwrap();
+    let failed = serde_json::to_value(core.library_scan()).unwrap();
+    assert_eq!(failed["reloadProgress"]["phase"], "failed");
+    assert_eq!(failed["reloadProgress"]["errorCode"], "SCAN_FAILED");
+    assert_eq!(failed["reloadProgress"]["running"], false);
+
+    configure_test_root(&core, &root).await;
+    core.reload_shared_directories_detached().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), drain_reload(&core))
+        .await
+        .unwrap()
+        .unwrap();
+    let progress = core.library_scan().reload_progress;
+    assert_eq!(progress.phase, "idle");
+    assert_eq!(progress.error_code, None);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Allocate a unique scratch directory under the system temp root.
 fn scratch_dir(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
