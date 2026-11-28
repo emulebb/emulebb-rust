@@ -26,7 +26,7 @@ mod source;
 
 use entry_store::{purge_expired, upsert_entry};
 use keyword::{
-    KeywordPublishTracker, STOCK_MAX_KEYWORD_ENTRIES, StoredKeywordPublish,
+    KeywordPublishTracker, KeywordResultPage, STOCK_MAX_KEYWORD_ENTRIES, StoredKeywordPublish,
     has_stock_keyword_filename, keyword_dedup_key, keyword_result_tags, stock_aich_publish_hash,
     stock_keyword_file_size, stock_keyword_first_filename, stock_keyword_publish_decision,
     stock_stored_keyword_publish_tags,
@@ -352,12 +352,18 @@ impl KadLocalStore {
         let offset = usize::from(request.start_position & 0x7FFF);
         let tracker = &self.keyword_tracker;
         let Some(restrictive_search) = restrictive_search else {
-            let results = self
+            let mut page = KeywordResultPage::new(offset, limit);
+            for entry in self
                 .keyword_entries
                 .iter()
                 .filter(|entry| entry.target == request.target)
-                .skip(offset)
-                .take(limit)
+            {
+                if page.push(entry, tracker) {
+                    break;
+                }
+            }
+            let results = page
+                .into_entries()
                 .map(|entry| SearchResultEntry {
                     entry_id: entry.file_hash,
                     tags: keyword_result_tags(entry, tracker),
@@ -369,8 +375,10 @@ impl KadLocalStore {
         let mut budget =
             RestrictiveSearchBudget::new(restrictive_limits, restrictive_search.parsed_ast_nodes());
         let result_limit = budget.result_limit(limit);
-        let mut matched_offset = offset;
-        let mut results = Vec::with_capacity(result_limit);
+        if result_limit == 0 {
+            return None;
+        }
+        let mut page = KeywordResultPage::new(offset, result_limit);
         let mut stop_reason = None;
 
         for entry in &self.keyword_entries {
@@ -392,24 +400,21 @@ impl KadLocalStore {
                     break;
                 }
             }
-            if matched_offset != 0 {
-                matched_offset -= 1;
-                continue;
-            }
-            if results.len() >= result_limit {
-                if limit > result_limit {
-                    stop_reason = Some(RestrictiveSearchStopReason::ResultsEmitted);
-                }
+            if page.push(entry, tracker) {
                 break;
             }
-            if let Err(reason) = budget.emit_result() {
-                stop_reason = Some(reason);
-                break;
-            }
-            results.push(SearchResultEntry {
+        }
+
+        let results = page
+            .into_entries()
+            .map(|entry| SearchResultEntry {
                 entry_id: entry.file_hash,
                 tags: keyword_result_tags(entry, tracker),
-            });
+            })
+            .collect::<Vec<_>>();
+        budget.record_results(results.len());
+        if stop_reason.is_none() && limit > result_limit && results.len() == result_limit {
+            stop_reason = Some(RestrictiveSearchStopReason::ResultsEmitted);
         }
 
         if let Some(reason) = stop_reason {
