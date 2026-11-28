@@ -64,7 +64,7 @@ pub(super) struct Ed2kUdpSourceRequestTarget {
 pub(super) struct EncodedUdpSourceRequestBatch {
     pub opcode: u8,
     pub payload: Vec<u8>,
-    pub included_files: usize,
+    pub included_hashes: Vec<Ed2kHash>,
     pub included_large_files: usize,
 }
 
@@ -348,14 +348,14 @@ pub(super) fn encode_udp_source_request_batch(
         OP_GLOBGETSOURCES
     };
     let mut payload = Vec::with_capacity(MAX_UDP_SOURCE_REQUEST_PAYLOAD_BYTES);
-    let mut included_files = 0usize;
+    let mut included_hashes = Vec::new();
     let mut included_large_files = 0usize;
 
     for target in targets {
         if is_udp_source_request_batch_full(
             use_getsources2,
             supports_legacy_batching,
-            included_files,
+            included_hashes.len(),
             included_large_files,
         ) {
             break;
@@ -372,13 +372,13 @@ pub(super) fn encode_udp_source_request_batch(
         } else {
             payload.extend_from_slice(&target.file_hash.0);
         }
-        included_files += 1;
+        included_hashes.push(target.file_hash);
     }
 
-    (included_files > 0).then_some(EncodedUdpSourceRequestBatch {
+    (!included_hashes.is_empty()).then_some(EncodedUdpSourceRequestBatch {
         opcode,
         payload,
-        included_files,
+        included_hashes,
         included_large_files,
     })
 }

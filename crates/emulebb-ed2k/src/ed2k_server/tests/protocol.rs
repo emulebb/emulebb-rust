@@ -94,7 +94,7 @@ fn udp_source_request_batch_encodes_legacy_hashes() {
     let encoded = encode_udp_source_request_batch(&server, &targets).expect("encode source batch");
 
     assert_eq!(encoded.opcode, OP_GLOBGETSOURCES);
-    assert_eq!(encoded.included_files, 3);
+    assert_eq!(encoded.included_hashes.len(), 3);
     assert_eq!(encoded.included_large_files, 0);
     assert_eq!(encoded.payload.len(), 48);
     assert_eq!(&encoded.payload[0..16], &[0x11; 16]);
@@ -119,7 +119,7 @@ fn udp_source_request_without_legacy_extension_encodes_exactly_one_hash() {
     let encoded = encode_udp_source_request_batch(&server, &targets).expect("encode source batch");
 
     assert_eq!(encoded.opcode, OP_GLOBGETSOURCES);
-    assert_eq!(encoded.included_files, 1);
+    assert_eq!(encoded.included_hashes.len(), 1);
     assert_eq!(encoded.included_large_files, 0);
     assert_eq!(encoded.payload, vec![0x11; 16]);
 }
@@ -145,7 +145,7 @@ fn udp_source_request_batch_encodes_getsources2_sizes() {
     let encoded = encode_udp_source_request_batch(&server, &targets).expect("encode source batch");
 
     assert_eq!(encoded.opcode, OP_GLOBGETSOURCES2);
-    assert_eq!(encoded.included_files, 2);
+    assert_eq!(encoded.included_hashes.len(), 2);
     assert_eq!(encoded.included_large_files, 1);
     assert_eq!(encoded.payload.len(), 48);
     assert_eq!(&encoded.payload[0..16], &[0x44; 16]);
@@ -191,7 +191,7 @@ fn udp_source_request_batch_matches_mfc_packet_fill_limit() {
     let encoded = encode_udp_source_request_batch(&server, &targets).expect("encode source batch");
 
     assert_eq!(encoded.opcode, OP_GLOBGETSOURCES);
-    assert_eq!(encoded.included_files, 32);
+    assert_eq!(encoded.included_hashes.len(), 32);
     assert_eq!(encoded.payload.len(), 512);
     assert_eq!(&encoded.payload[0..16], &[0; 16]);
     assert_eq!(&encoded.payload[496..512], &[31; 16]);

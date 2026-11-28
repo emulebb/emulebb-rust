@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
@@ -305,9 +305,8 @@ const UDP_SOURCE_SERVER_WALK_INTERVAL: Duration = Duration::from_secs(1);
 async fn drain_source_udp_responses(
     socket: &tokio::net::UdpSocket,
     queried_servers: &[super::ResolvedServerEntry],
-    request_opcodes: &HashMap<SocketAddr, u8>,
+    sent_requests: &HashMap<(SocketAddr, Ed2kHash), u8>,
     deadline: TokioInstant,
-    requested_hashes: &HashSet<Ed2kHash>,
     results_by_hash: &mut HashMap<Ed2kHash, Vec<Ed2kUdpSourceSearchResult>>,
     cancel: &CancellationToken,
 ) -> Option<anyhow::Error> {
@@ -330,12 +329,6 @@ async fn drain_source_udp_responses(
                     continue;
                 }
                 let server_endpoint = response_server.base_endpoint();
-                let Some(&request_opcode) = request_opcodes.get(&server_endpoint) else {
-                    warn!(
-                        "discarding ED2K UDP source response without a matching sent request endpoint={server_endpoint}"
-                    );
-                    continue;
-                };
                 let source_sets = match decode_udp_found_source_sets(&packet.payload) {
                     Ok(source_sets) => source_sets,
                     Err(error) => {
@@ -348,14 +341,15 @@ async fn drain_source_udp_responses(
                 };
                 for result in source_sets {
                     let file_hash = result.file_hash;
-                    if !requested_hashes.contains(&file_hash) {
+                    let Some(&request_opcode) = sent_requests.get(&(server_endpoint, file_hash))
+                    else {
                         warn!(
                             "discarding unrequested ED2K UDP source batch-search response file_hash={} endpoint={}",
                             file_hash,
                             response_server.base_endpoint()
                         );
                         continue;
-                    }
+                    };
                     let results = annotate_found_sources_server(
                         result.sources,
                         response_server.base_endpoint(),
@@ -443,10 +437,6 @@ pub async fn search_source_udp_server_batches(
         return Ok(HashMap::new());
     }
 
-    let requested_hashes = targets
-        .iter()
-        .map(|target| target.file_hash)
-        .collect::<HashSet<_>>();
     let request_targets = targets
         .iter()
         .map(|target| super::Ed2kUdpSourceRequestTarget {
@@ -463,7 +453,7 @@ pub async fn search_source_udp_server_batches(
     let mut last_error = None;
     let per_server_timeout = timeout.max(Duration::from_secs(5));
     let mut queried_servers = Vec::new();
-    let mut request_opcodes = HashMap::new();
+    let mut sent_requests = HashMap::new();
     let mut saw_legacy_server = false;
     let mut large_file_eligibility_unknown_or_supported = false;
 
@@ -514,9 +504,9 @@ pub async fn search_source_udp_server_batches(
             resolved_server.entry.display_name(),
             targets.len()
         );
-        let request_opcode =
+        let sent =
             match send_udp_source_search_batch(&socket, &resolved_server, &request_targets).await {
-                Ok(Some(request_opcode)) => request_opcode,
+                Ok(Some(sent)) => sent,
                 Ok(None) => continue,
                 Err(error) => {
                     warn!(
@@ -527,7 +517,11 @@ pub async fn search_source_udp_server_batches(
                     continue;
                 }
             };
-        request_opcodes.insert(resolved_server.base_endpoint(), request_opcode);
+        sent_requests.extend(
+            sent.hashes
+                .into_iter()
+                .map(|hash| ((resolved_server.base_endpoint(), hash), sent.opcode)),
+        );
         queried_servers.push(resolved_server);
         // Pace before the next server, draining any replies that arrive meanwhile so no
         // early-server response is lost while we wait out the per-server interval.
@@ -535,9 +529,8 @@ pub async fn search_source_udp_server_batches(
         if let Some(error) = drain_source_udp_responses(
             &socket,
             &queried_servers,
-            &request_opcodes,
+            &sent_requests,
             pacing_deadline,
-            &requested_hashes,
             &mut results_by_hash,
             cancel,
         )
@@ -554,9 +547,8 @@ pub async fn search_source_udp_server_batches(
         && let Some(error) = drain_source_udp_responses(
             &socket,
             &queried_servers,
-            &request_opcodes,
+            &sent_requests,
             deadline,
-            &requested_hashes,
             &mut results_by_hash,
             cancel,
         )
@@ -628,6 +620,124 @@ mod tests {
         .unwrap();
         assert!(results.is_empty());
         assert_eq!(skipped, [hash]);
+    }
+
+    #[tokio::test]
+    async fn mixed_udp_source_batch_accepts_only_hashes_sent_to_each_server() {
+        use super::super::{
+            OP_EDONKEYPROT, OP_GLOBGETSOURCES, OP_GLOBGETSOURCES2, SERVER_UDP_FLAG_EXT_GETSOURCES2,
+        };
+        use tokio::net::UdpSocket;
+
+        let ip = crate::test_bind_ip();
+        let client = UdpSocket::bind((ip, 0)).await.unwrap();
+        let legacy = UdpSocket::bind((ip, 0)).await.unwrap();
+        let capable = UdpSocket::bind((ip, 0)).await.unwrap();
+        let small = Ed2kHash([0x11; 16]);
+        let large = Ed2kHash([0x22; 16]);
+        let omitted_by_legacy_limit = Ed2kHash([0x33; 16]);
+        let targets = [
+            super::super::Ed2kUdpSourceRequestTarget {
+                file_hash: large,
+                file_size: ED2K_LEGACY_FILE_SIZE_MAX + 1,
+            },
+            super::super::Ed2kUdpSourceRequestTarget {
+                file_hash: small,
+                file_size: ED2K_LEGACY_FILE_SIZE_MAX,
+            },
+            super::super::Ed2kUdpSourceRequestTarget {
+                file_hash: omitted_by_legacy_limit,
+                file_size: 1,
+            },
+        ];
+        let mut servers = Vec::new();
+        let mut sent_requests = HashMap::new();
+        for (socket, flags, opcode, sent, replies) in [
+            (
+                &legacy,
+                0,
+                OP_GLOBGETSOURCES,
+                vec![small],
+                vec![small, large, omitted_by_legacy_limit],
+            ),
+            (
+                &capable,
+                SERVER_UDP_FLAG_LARGEFILES | SERVER_UDP_FLAG_EXT_GETSOURCES2,
+                OP_GLOBGETSOURCES2,
+                vec![large, small, omitted_by_legacy_limit],
+                vec![large, omitted_by_legacy_limit],
+            ),
+        ] {
+            let config = Ed2kRuntimeConfig {
+                server_endpoints: vec![
+                    SocketAddr::from((ip, socket.local_addr().unwrap().port() - 4)).to_string(),
+                ],
+                ..Ed2kRuntimeConfig::default()
+            };
+            let mut server = resolve_server_entry(&configured_server_entries(&config).unwrap()[0])
+                .await
+                .unwrap();
+            server.entry.udp_flags = flags;
+            let request = send_udp_source_search_batch(&client, &server, &targets)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (request.opcode, request.hashes.as_slice()),
+                (opcode, sent.as_slice())
+            );
+            let mut request_payload = [0; 128];
+            let (_, from) = tokio::time::timeout(
+                Duration::from_secs(2),
+                socket.recv_from(&mut request_payload),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&request_payload[..2], &[OP_EDONKEYPROT, opcode]);
+            sent_requests.extend(
+                request
+                    .hashes
+                    .into_iter()
+                    .map(|hash| ((server.base_endpoint(), hash), opcode)),
+            );
+            for hash in replies {
+                let mut packet = vec![OP_EDONKEYPROT, OP_GLOBFOUNDSOURCES];
+                packet.extend(hash.0);
+                packet.extend([1, 10, 20, 30, 40]);
+                packet.extend(4662u16.to_le_bytes());
+                socket.send_to(&packet, from).await.unwrap();
+            }
+            servers.push(server);
+        }
+
+        let mut results = HashMap::new();
+        let deadline = TokioInstant::now() + Duration::from_millis(500);
+        assert!(
+            drain_source_udp_responses(
+                &client,
+                &servers,
+                &sent_requests,
+                deadline,
+                &mut results,
+                &CancellationToken::new()
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(results.len(), 3);
+        for (hash, server, opcode) in [
+            (small, &servers[0], OP_GLOBGETSOURCES),
+            (large, &servers[1], OP_GLOBGETSOURCES2),
+            (omitted_by_legacy_limit, &servers[1], OP_GLOBGETSOURCES2),
+        ] {
+            let [result] = results[&hash].as_slice() else {
+                panic!("expected exactly one solicited reply for {hash}");
+            };
+            assert_eq!(result.server_endpoint, server.base_endpoint());
+            assert_eq!(result.request_opcode, opcode);
+            assert_eq!(result.sources[0].file_hash, hash);
+        }
     }
 
     #[test]
