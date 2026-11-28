@@ -44,8 +44,8 @@ async fn vpn_guard_uses_runtime_binding_state() {
 fn test_network_config(root: &Path) -> Ed2kNetworkConfig {
     Ed2kNetworkConfig {
         egress_route: emulebb_ed2k::networking::EgressRoute::StrictInterface,
-        bind_ip: Ipv4Addr::new(198, 51, 100, 10),
-        kad_bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 4665),
+        bind_ip: Ipv4Addr::LOCALHOST,
+        kad_bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4665),
         listen_port: 4662,
         user_hash: [0x44; 16],
         secure_ident: Arc::new(
@@ -67,7 +67,7 @@ fn test_network_config(root: &Path) -> Ed2kNetworkConfig {
         kad_buddy_enabled: true,
         nat_config: NatConfig::default(),
         ed2k: Ed2kRuntimeConfig::default(),
-        p2p_bind_ip: Some(Ipv4Addr::new(198, 51, 100, 10)),
+        p2p_bind_ip: Some(Ipv4Addr::LOCALHOST),
         p2p_bind_interface: None,
         vpn_guard: VpnGuardConfig::default(),
         vpn_interface_bound: false,

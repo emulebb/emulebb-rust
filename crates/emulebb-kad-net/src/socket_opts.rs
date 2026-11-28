@@ -67,7 +67,15 @@ pub fn pin_egress_to_interface(sock: SockRef<'_>, if_index: Option<u32>) -> io::
     let applied = match if_index.and_then(NonZeroU32::new) {
         None => None,
         Some(index) => {
-            sock.bind_device_by_index_v4(Some(index))?;
+            // Linux inherits the listener's SO_BINDTOIFINDEX on accept and
+            // can reject reapplying it without CAP_NET_RAW. An exact match
+            // retains the kernel-enforced pin without changing the socket.
+            if !sock
+                .device_index_v4()
+                .is_ok_and(|current| current == Some(index))
+            {
+                sock.bind_device_by_index_v4(Some(index))?;
+            }
             Some(index.get())
         }
     };

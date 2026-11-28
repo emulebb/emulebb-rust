@@ -235,6 +235,9 @@ async fn vpn_guard_allows_kad_start_until_public_ip_disproves_allowed_cidr() {
         KadLocalStoreConfig::default(),
         SnoopQueueConfig::default(),
     );
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.kad_bind_addr.set_ip(Ipv4Addr::LOCALHOST.into());
+    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
     network.vpn_guard = VpnGuardConfig {
         enabled: true,
         mode: "block".to_string(),
