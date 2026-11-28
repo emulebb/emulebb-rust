@@ -2,7 +2,7 @@ use encoding_rs::WINDOWS_1252;
 use unicode_normalization::UnicodeNormalization;
 
 const MAX_FILE_NAME_BYTES: usize = 4096;
-const MAX_MOJIBAKE_REPAIR_PASSES: usize = 2;
+const MAX_MOJIBAKE_REPAIR_PASSES: usize = 3;
 
 /// Repair the bounded legacy encodings commonly observed in ED2K file names.
 ///
@@ -11,8 +11,8 @@ const MAX_MOJIBAKE_REPAIR_PASSES: usize = 2;
 /// NFC. Unknown entities and invalid encodings are preserved verbatim.
 pub fn normalize_ed2k_file_name(raw: &str) -> String {
     let bounded = bounded_utf8(raw.trim(), MAX_FILE_NAME_BYTES);
-    let html_decoded = decode_html_entities(bounded);
-    let percent_decoded = decode_percent_utf8(&html_decoded).unwrap_or(html_decoded);
+    let html_decoded = decode_html_entities(&decode_html_entities(bounded));
+    let percent_decoded = decode_percent_utf8(&html_decoded);
     let repaired = repair_windows_1252_mojibake(percent_decoded);
     repaired.nfc().collect()
 }
@@ -34,7 +34,7 @@ fn decode_html_entities(value: &str) -> String {
     while let Some(entity_start) = remaining.find('&') {
         output.push_str(&remaining[..entity_start]);
         remaining = &remaining[entity_start..];
-        let Some(entity_end) = remaining.find(';').filter(|end| *end <= 16) else {
+        let Some(entity_end) = remaining.bytes().take(17).position(|byte| byte == b';') else {
             output.push('&');
             remaining = &remaining[1..];
             continue;
@@ -44,8 +44,8 @@ fn decode_html_entities(value: &str) -> String {
             output.push(decoded);
             remaining = &remaining[entity_end + 1..];
         } else {
-            output.push_str(&remaining[..=entity_end]);
-            remaining = &remaining[entity_end + 1..];
+            output.push('&');
+            remaining = &remaining[1..];
         }
     }
     output.push_str(remaining);
@@ -89,32 +89,44 @@ fn decode_html_entity(entity: &str) -> Option<char> {
     (!character.is_control()).then_some(character)
 }
 
-fn decode_percent_utf8(value: &str) -> Option<String> {
-    if !value.as_bytes().contains(&b'%') {
-        return None;
-    }
-    let input = value.as_bytes();
-    let mut output = Vec::with_capacity(input.len());
-    let mut index = 0;
-    let mut decoded_any = false;
-    while index < input.len() {
-        if input[index] == b'%'
-            && index + 2 < input.len()
-            && let (Some(high), Some(low)) =
-                (hex_nibble(input[index + 1]), hex_nibble(input[index + 2]))
+fn decode_percent_utf8(mut remaining: &str) -> String {
+    let mut output = String::with_capacity(remaining.len());
+    let mut bytes = Vec::new();
+    while let Some(start) = remaining.find('%') {
+        output.push_str(&remaining[..start]);
+        remaining = &remaining[start..];
+        bytes.clear();
+        while let Some([b'%', high, low]) = remaining
+            .as_bytes()
+            .get(bytes.len() * 3..bytes.len() * 3 + 3)
         {
-            output.push((high << 4) | low);
-            index += 3;
-            decoded_any = true;
-        } else {
-            output.push(input[index]);
-            index += 1;
+            let (Some(high), Some(low)) = (hex_nibble(*high), hex_nibble(*low)) else {
+                break;
+            };
+            bytes.push((high << 4) | low);
+        }
+        if bytes.is_empty() {
+            output.push('%');
+            remaining = &remaining[1..];
+            continue;
+        }
+        // WHY: a filename is not a URL. Match the MFC repair boundary by
+        // keeping ASCII-only escapes literal and isolating malformed UTF-8.
+        for chunk in bytes.utf8_chunks() {
+            let valid = chunk.valid();
+            let (encoded, rest) = remaining.split_at(valid.len() * 3);
+            if !valid.is_ascii() && !valid.chars().any(char::is_control) {
+                output.push_str(valid);
+            } else {
+                output.push_str(encoded);
+            }
+            let (invalid, rest) = rest.split_at(chunk.invalid().len() * 3);
+            output.push_str(invalid);
+            remaining = rest;
         }
     }
-    decoded_any
-        .then(|| String::from_utf8(output).ok())
-        .flatten()
-        .filter(|decoded| !decoded.chars().any(char::is_control))
+    output.push_str(remaining);
+    output
 }
 
 fn hex_nibble(value: u8) -> Option<u8> {
@@ -159,18 +171,43 @@ fn decode_mojibake_character(input: &str, first: char) -> Option<(char, usize)> 
         '\u{00f0}'..='\u{00f4}' => 4,
         _ => return None,
     };
-    let end = input
-        .char_indices()
-        .nth(width)
-        .map_or(input.len(), |(end, _)| end);
-    let (bytes, _, had_errors) = WINDOWS_1252.encode(&input[..end]);
-    if had_errors || bytes.len() != width {
-        return None;
-    }
-    let character = std::str::from_utf8(&bytes).ok()?.chars().next()?;
+    let (character, end) =
+        decode_legacy_utf8_sequence(input, first as u8, width).or_else(|| {
+            // Legacy lowercasing can turn the two-byte lead 'Ã' into 'ã'.
+            if first == 'ã' {
+                decode_legacy_utf8_sequence(input, 0xc3, 2)
+            } else {
+                None
+            }
+        })?;
     // Strict UTF-8 plus the lead-derived width requires exactly one scalar.
     (!character.is_control() && character != char::REPLACEMENT_CHARACTER)
         .then_some((character, end))
+}
+
+fn decode_legacy_utf8_sequence(input: &str, lead: u8, width: usize) -> Option<(char, usize)> {
+    let mut bytes = [0; 4];
+    bytes[0] = lead;
+    let mut chars = input.chars();
+    let mut consumed = chars.next()?.len_utf8();
+    for byte in &mut bytes[1..width] {
+        let ch = chars.next()?;
+        consumed += ch.len_utf8();
+        *byte = if matches!(ch, '\u{0080}'..='\u{009f}') {
+            ch as u8
+        } else {
+            let mut utf8 = [0; 4];
+            let (encoded, _, had_errors) = WINDOWS_1252.encode(ch.encode_utf8(&mut utf8));
+            if had_errors || encoded.len() != 1 || !(0x80..=0xbf).contains(&encoded[0]) {
+                return None;
+            }
+            encoded[0]
+        };
+    }
+    Some((
+        std::str::from_utf8(&bytes[..width]).ok()?.chars().next()?,
+        consumed,
+    ))
 }
 
 #[cfg(test)]
@@ -215,5 +252,22 @@ mod tests {
             "é-中文🚀-Français-中文.bin"
         );
         assert_eq!(normalize_ed2k_file_name("FranÃƒÂ§ais.bin"), "Français.bin");
+    }
+
+    #[test]
+    fn repairs_legacy_text_without_consuming_literal_or_invalid_escapes() {
+        assert_eq!(
+            normalize_ed2k_file_name("A & B &amp;#233; 100%25 %FF%C3%A9 %20.bin"),
+            "A & B é 100%25 %FFé %20.bin"
+        );
+        assert_eq!(
+            normalize_ed2k_file_name("cafã©-\u{00e6}\u{0096}\u{0087}-São.bin"),
+            "café-文-São.bin"
+        );
+        assert_eq!(normalize_ed2k_file_name("ã©"), "é");
+        let triple = (0..3).fold("é".to_owned(), |name, _| {
+            WINDOWS_1252.decode(name.as_bytes()).0.into_owned()
+        });
+        assert_eq!(normalize_ed2k_file_name(&triple), "é");
     }
 }

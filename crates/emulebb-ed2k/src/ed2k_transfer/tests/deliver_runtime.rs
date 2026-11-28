@@ -2826,11 +2826,12 @@ async fn materialize_skips_incomplete_transfer() {
 async fn materialize_completed_payload_under_long_incoming_path() {
     let root = unique_test_dir("ed2k-deliver-long-path");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
-    let hash = ingest_completed(&runtime, &root, "LongPath.mkv").await;
+    let name = "Long Path \u{00e9}\u{1f680}.mkv";
+    let hash = ingest_completed(&runtime, &root, name).await;
     // Build an incoming directory whose absolute path exceeds the legacy
     // MAX_PATH (260) limit; delivery must still succeed via the `\\?\` long-path
     // boundary in the delivery module.
-    let mut incoming = root.join("incoming");
+    let mut incoming = root.join("incoming [e\u{0301}\u{1f680}]");
     for index in 0..12 {
         incoming = incoming.join(format!("deep-delivery-segment-component-{index:02}"));
     }
@@ -2844,7 +2845,7 @@ async fn materialize_completed_payload_under_long_incoming_path() {
         .await
         .unwrap();
 
-    let delivered = incoming.join("LongPath.mkv");
+    let delivered = incoming.join(name);
     assert_eq!(outcome, Ed2kDeliveryOutcome::Delivered(delivered.clone()));
     let expected = fs::read(runtime.payload_path(hash.token.job_id).unwrap()).unwrap();
     assert_eq!(fs::read(long_path(&delivered)).unwrap(), expected);
