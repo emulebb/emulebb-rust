@@ -369,6 +369,38 @@ async fn network_config_hydrates_kad_publish_cache() {
     let metadata_store = MetadataStore::in_memory().unwrap();
     let target = NodeId::from_bytes([1; 16]);
     let file_hash = Ed2kHash::from_bytes([2; 16]);
+    let allowed_relay = Ipv4Addr::new(198, 51, 100, 136);
+    let filtered_relay = Ipv4Addr::new(198, 51, 100, 137);
+    let source_publishes = [allowed_relay, filtered_relay]
+        .into_iter()
+        .enumerate()
+        .map(|(index, relay)| {
+            let ordinal = index as u8 + 3;
+            let publisher_id = NodeId::from_bytes([ordinal; 16]);
+            emulebb_index::KadSourcePublishSnapshot {
+                observed_at: Utc::now(),
+                target,
+                publisher_id,
+                source_ip: Ipv4Addr::new(192, 0, 2, ordinal),
+                source_tcp_port: 41001,
+                source_udp_port: 41000,
+                tags: build_source_publish_tags(
+                    41000,
+                    SourcePublishSettings {
+                        tcp_port: 41001,
+                        obfuscation_enabled: false,
+                    },
+                    123,
+                    SourcePublishReachability::BuddyRelay {
+                        buddy_ip: relay,
+                        buddy_kad_port: 4672,
+                    },
+                    publisher_id,
+                ),
+                load: None,
+            }
+        })
+        .collect();
     let snapshot = emulebb_index::KadPublishCacheSnapshot {
         keyword_publishes: vec![emulebb_index::KadKeywordPublishSnapshot {
             observed_at: Utc::now(),
@@ -380,31 +412,41 @@ async fn network_config_hydrates_kad_publish_cache() {
             ],
             load: None,
         }],
-        source_publishes: Vec::new(),
+        source_publishes,
         note_publishes: Vec::new(),
     };
     metadata_store
         .replace_kad_publish_cache(&metadata_from_publish_snapshot(&snapshot).unwrap())
         .unwrap();
 
+    let mut network = test_network_config_with_store(
+        &transfer_root,
+        KadLocalStoreConfig {
+            enabled: true,
+            ..KadLocalStoreConfig::default()
+        },
+        SnoopQueueConfig::default(),
+    );
+    network.ip_filter = emulebb_ed2k::ipfilter::IpFilter::parse(
+        &format!("{filtered_relay} - {filtered_relay}, 0, test relay"),
+        emulebb_ed2k::ipfilter::DEFAULT_FILTER_LEVEL,
+    );
     let core = EmulebbCore::new_with_network(
         "test",
         FileIndex::from_metadata_store(metadata_store),
         &transfer_root,
-        Some(test_network_config_with_store(
-            &transfer_root,
-            KadLocalStoreConfig {
-                enabled: true,
-                ..KadLocalStoreConfig::default()
-            },
-            SnoopQueueConfig::default(),
-        )),
+        Some(network),
     )
     .unwrap();
 
     let hydrated = core.kad_publish_cache_snapshot_for_tests().await.unwrap();
     assert_eq!(hydrated.keyword_publishes.len(), 1);
     assert_eq!(hydrated.keyword_publishes[0].file_hash, file_hash);
+    assert_eq!(hydrated.source_publishes.len(), 1);
+    assert_eq!(
+        hydrated.source_publishes[0].publisher_id,
+        NodeId::from_bytes([3; 16])
+    );
 }
 
 #[tokio::test]

@@ -725,7 +725,15 @@ impl EmulebbCore {
                 .load_kad_publish_cache()
                 .and_then(publish_snapshot_from_metadata)
             {
-                Ok(snapshot) => store.merge_publish_snapshot(snapshot, Utc::now()),
+                Ok(mut snapshot) => {
+                    // WHY: persisted offers were admitted under an earlier
+                    // filter. Apply the current policy before serving them.
+                    snapshot.source_publishes.retain(|source| {
+                        !kad_buddy::source_publish_buddy_ips(&source.tags)
+                            .any(|ip| network.ip_filter.is_filtered(ip))
+                    });
+                    store.merge_publish_snapshot(snapshot, Utc::now());
+                }
                 Err(error) => {
                     tracing::warn!("failed to hydrate Kad publish cache from metadata: {error:#}");
                 }

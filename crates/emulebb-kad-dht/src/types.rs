@@ -481,7 +481,7 @@ impl SourceResult {
                     _ => {}
                 },
                 TagName::Short(n) if *n == tag_name::SOURCEUPORT => match &tag.value {
-                    TagValue::UInt(v) => udp_port = *v as u16,
+                    TagValue::UInt(v) | TagValue::U64(v) => udp_port = *v as u16,
                     TagValue::U16(v) => udp_port = *v,
                     TagValue::U32(v) => udp_port = *v as u16,
                     TagValue::U8(v) => udp_port = (*v).into(),
