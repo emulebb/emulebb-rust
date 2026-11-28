@@ -2231,6 +2231,78 @@ fn keyword_search_publish_info_penalises_a_spammy_subnet() {
 }
 
 #[test]
+fn keyword_search_paginates_trusted_matches_before_lower_trust_matches() {
+    // Indexed.cpp in stock eMule ac3d52e and aMule 87baca46
+    // advances the offset only after matching the current trust tier.
+    let mut store = KadLocalStore::new(KadLocalStoreConfig {
+        keyword_capacity: 64,
+        ..config()
+    });
+    let target = NodeId::from_bytes([1; 16]);
+    let other_target = NodeId::from_bytes([2; 16]);
+    let busy_subnet = Ipv4Addr::new(192, 0, 2, 1);
+    let threshold_subnet = Ipv4Addr::new(198, 51, 100, 1);
+    let independent_subnet = Ipv4Addr::new(203, 0, 113, 1);
+    let fillers = keyword_entries_with_names(&["other"; 9]);
+    for publisher in [busy_subnet, threshold_subnet] {
+        store.record_keyword_publish_batch(other_target, &fillers, publisher, ts(1));
+    }
+    let entries = keyword_entries_with_names(&[
+        "linux one",
+        "different",
+        "linux three",
+        "linux four",
+        "linux five",
+    ]);
+    for (entry, publisher) in entries.iter().zip([
+        busy_subnet,
+        independent_subnet,
+        threshold_subnet,
+        independent_subnet,
+        busy_subnet,
+    ]) {
+        store.record_keyword_publish_batch(target, std::slice::from_ref(entry), publisher, ts(1));
+    }
+    let expected = [
+        (0, vec![], vec![2, 3, 4, 1, 5]),
+        (
+            0x8000,
+            restrictive_string_payload("linux"),
+            vec![3, 4, 1, 5],
+        ),
+    ];
+    for (flags, restrictive_payload, ranked) in expected {
+        for offset in 0..ranked.len() {
+            let response = store
+                .keyword_search_response(
+                    NodeId::from_bytes([9; 16]),
+                    &SearchKeyReq {
+                        target,
+                        start_position: flags | offset as u16,
+                        restrictive_payload: restrictive_payload.clone(),
+                    },
+                    2,
+                    ts(2),
+                )
+                .expect("keyword response");
+            let expected_ids = ranked[offset..]
+                .iter()
+                .take(2)
+                .map(|seed| Ed2kHash::from_bytes([*seed; 16]))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                response
+                    .results
+                    .iter()
+                    .map(|entry| entry.entry_id)
+                    .collect::<Vec<_>>(),
+                expected_ids
+            );
+        }
+    }
+}
+
+#[test]
 fn restrictive_keyword_searches_filter_local_results_like_stock() {
     let mut store = KadLocalStore::new(config());
     let target = NodeId::from_bytes([1; 16]);

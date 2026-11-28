@@ -175,16 +175,6 @@ impl KeywordPublishTracker {
         if diversity.publishers.is_empty() {
             return (1, 1, 1000);
         }
-        let mut trust = 0.0f32;
-        for ip in diversity.publishers.keys() {
-            let global = self
-                .global_subnet_counts
-                .get(&subnet24(*ip))
-                .copied()
-                .unwrap_or(1)
-                .max(1);
-            trust += PUBLISH_POINTS_PER_SUBNET / global as f32;
-        }
         let names = (diversity
             .publishers
             .values()
@@ -194,8 +184,26 @@ impl KeywordPublishTracker {
             .max(1)
             % 256) as u32;
         let publishers = (diversity.publishers.len() % 256) as u32;
-        let trust_times_100 = (trust * 100.0) as u32;
+        let trust_times_100 = (self.trust(diversity) * 100.0) as u32;
         (names, publishers, trust_times_100)
+    }
+
+    fn trust(&self, diversity: &KeywordDiversity) -> f32 {
+        diversity.publishers.keys().fold(0.0, |trust, ip| {
+            let global = self
+                .global_subnet_counts
+                .get(&subnet24(*ip))
+                .copied()
+                .unwrap_or(1)
+                .max(1);
+            trust + PUBLISH_POINTS_PER_SUBNET / global as f32
+        })
+    }
+
+    fn is_trusted(&self, entry: &StoredKeywordPublish) -> bool {
+        self.entries
+            .get(&(entry.target, entry.file_hash))
+            .is_none_or(|diversity| diversity.publishers.is_empty() || self.trust(diversity) >= 1.0)
     }
 
     fn aich_roots(&self, target: NodeId, file_hash: Ed2kHash) -> Vec<([u8; 20], u8)> {
@@ -262,6 +270,52 @@ impl TimedEntry for StoredKeywordPublish {
 impl DedupEntry for StoredKeywordPublish {
     fn dedup_key(&self) -> &str {
         &self.dedup_key
+    }
+}
+
+/// Stock searches trusted matches first. Retain only the lower-trust prefix that
+/// can fill the page, so restrictive searches evaluate each candidate only once.
+pub(super) struct KeywordResultPage<'a> {
+    offset: usize,
+    limit: usize,
+    trusted: Vec<&'a StoredKeywordPublish>,
+    fallback: Vec<&'a StoredKeywordPublish>,
+}
+
+impl<'a> KeywordResultPage<'a> {
+    pub(super) fn new(offset: usize, limit: usize) -> Self {
+        Self {
+            offset,
+            limit,
+            trusted: Vec::new(),
+            fallback: Vec::new(),
+        }
+    }
+
+    /// Returns true when trusted entries alone fill the page.
+    pub(super) fn push(
+        &mut self,
+        entry: &'a StoredKeywordPublish,
+        tracker: &KeywordPublishTracker,
+    ) -> bool {
+        if tracker.is_trusted(entry) {
+            if self.offset == 0 {
+                self.trusted.push(entry);
+            } else {
+                self.offset -= 1;
+            }
+        } else if self.fallback.len() < self.offset.saturating_add(self.limit - self.trusted.len())
+        {
+            self.fallback.push(entry);
+        }
+        self.trusted.len() == self.limit
+    }
+
+    pub(super) fn into_entries(self) -> impl Iterator<Item = &'a StoredKeywordPublish> {
+        self.trusted
+            .into_iter()
+            .chain(self.fallback.into_iter().skip(self.offset))
+            .take(self.limit)
     }
 }
 

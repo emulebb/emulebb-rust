@@ -76,12 +76,9 @@ impl RestrictiveSearchBudget {
         Ok(())
     }
 
-    pub(super) fn emit_result(&mut self) -> Result<(), RestrictiveSearchStopReason> {
-        if self.work.results_emitted >= self.limits.results_emitted {
-            return Err(RestrictiveSearchStopReason::ResultsEmitted);
-        }
-        self.work.results_emitted += 1;
-        Ok(())
+    pub(super) fn record_results(&mut self, count: usize) {
+        debug_assert!(count <= self.limits.results_emitted);
+        self.work.results_emitted = count;
     }
 
     pub(super) const fn result_limit(&self, requested: usize) -> usize {
