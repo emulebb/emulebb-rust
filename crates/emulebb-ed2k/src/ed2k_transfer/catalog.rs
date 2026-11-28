@@ -31,6 +31,22 @@ type EligibilityTask =
 struct ShareStripe {
     active: u32,
     generation: u64,
+    latest: Option<StripeMutationRun>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StripeMutationRun {
+    start_generation: u64,
+    hashes: [[u8; 16]; 2],
+}
+
+pub(crate) enum CatalogRebuildChanges {
+    Busy,
+    Unknown,
+    Known {
+        snapshot: Vec<(u8, u64)>,
+        hashes: Vec<Ed2kHash>,
+    },
 }
 
 #[derive(Debug)]
@@ -108,6 +124,37 @@ impl ShareStripes {
                 let stripe = self.stripes[usize::from(*index)];
                 stripe.active == 0 && stripe.generation == *generation
             })
+    }
+
+    fn rebuild_changes(&self, previous: &[(u8, u64)]) -> CatalogRebuildChanges {
+        const MAX_RECONCILE_HASHES: usize = 16;
+        let Some(snapshot) = self.snapshot_all() else {
+            return CatalogRebuildChanges::Busy;
+        };
+        let mut hashes = Vec::new();
+        for &(index, generation) in previous {
+            let stripe = &self.stripes[usize::from(index)];
+            if stripe.generation != generation {
+                let Some(latest) = stripe.latest else {
+                    return CatalogRebuildChanges::Unknown;
+                };
+                // WHY: another set on the same stripe can replace the exact
+                // evidence. Never guess which hashes changed in that gap.
+                if latest.start_generation > generation {
+                    return CatalogRebuildChanges::Unknown;
+                }
+                hashes.extend(latest.hashes);
+            }
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        if hashes.len() > MAX_RECONCILE_HASHES {
+            return CatalogRebuildChanges::Unknown;
+        }
+        CatalogRebuildChanges::Known {
+            snapshot,
+            hashes: hashes.into_iter().map(Ed2kHash::from_bytes).collect(),
+        }
     }
 }
 
@@ -323,6 +370,18 @@ impl SharedEligibility {
         Ok(state.snapshot_all())
     }
 
+    pub(crate) fn full_rebuild_changes(
+        &self,
+        previous: &[(u8, u64)],
+    ) -> Result<CatalogRebuildChanges> {
+        let state = self
+            .stripes
+            .lock()
+            .map_err(|_| anyhow::anyhow!("share stripe lock poisoned"))?;
+        anyhow::ensure!(!state.faulted, "share stripe generation exhausted");
+        Ok(state.rebuild_changes(previous))
+    }
+
     pub(crate) fn publish_full_rebuild(
         &self,
         snapshot: &[(u8, u64)],
@@ -409,8 +468,19 @@ impl SharedEligibility {
                 }),
             "share stripe generation exhausted"
         );
+        let mut changed_hashes = [hashes[0], *hashes.last().expect("checked nonempty")];
+        changed_hashes.sort_unstable();
         for index in &indexes {
             let stripe = &mut state.stripes[usize::from(*index)];
+            if stripe
+                .latest
+                .is_none_or(|record| record.hashes != changed_hashes)
+            {
+                stripe.latest = Some(StripeMutationRun {
+                    start_generation: stripe.generation,
+                    hashes: changed_hashes,
+                });
+            }
             stripe.active += 1;
             stripe.generation += 1;
         }
@@ -1365,6 +1435,40 @@ mod indexed_catalog_tests {
         assert!(provider.stripe_snapshot(&[hash]).is_none());
         drop(guard);
         assert!(!provider.stripes.lock().unwrap().matches(&snapshot));
+        let full = provider.full_rebuild_snapshot().unwrap().unwrap();
+        let mut colliding = hash;
+        colliding[1] = 2;
+        assert_eq!(ShareStripes::indexes(&[hash, colliding]).len(), 1);
+        let guard = provider.begin_mutation(&[colliding, hash]).unwrap();
+        assert!(matches!(
+            provider.full_rebuild_changes(&full).unwrap(),
+            CatalogRebuildChanges::Busy
+        ));
+        drop(guard);
+        // Repeated pairs retain the exact evidence even if their order changes.
+        drop(provider.begin_mutation(&[hash, colliding]).unwrap());
+        let CatalogRebuildChanges::Known {
+            snapshot: repair_cut,
+            hashes,
+        } = provider.full_rebuild_changes(&full).unwrap()
+        else {
+            panic!("expected exact hashes for a repeated mutation pair");
+        };
+        assert_eq!(
+            hashes,
+            vec![Ed2kHash::from_bytes(hash), Ed2kHash::from_bytes(colliding)]
+        );
+        drop(provider.begin_mutation(&[hash]).unwrap());
+        assert!(matches!(
+            provider.full_rebuild_changes(&full).unwrap(),
+            CatalogRebuildChanges::Unknown
+        ));
+        let CatalogRebuildChanges::Known { hashes, .. } =
+            provider.full_rebuild_changes(&repair_cut).unwrap()
+        else {
+            panic!("expected the exact hash from the latest mutation run");
+        };
+        assert_eq!(hashes, vec![Ed2kHash::from_bytes(hash)]);
         let stripe = ShareStripes::indexes(&[hash])[0];
         provider.stripes.lock().unwrap().stripes[usize::from(stripe)].generation = u64::MAX - 1;
         assert!(provider.begin_mutation(&[hash]).is_err());

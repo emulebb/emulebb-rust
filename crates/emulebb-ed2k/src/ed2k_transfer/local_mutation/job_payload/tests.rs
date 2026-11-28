@@ -202,6 +202,10 @@ async fn ordinary_withdrawal_and_content_updates_select_current_internal_payload
         assert!(entry.verified_complete);
         assert_eq!(entry.display_name, "independent.bin");
     }
+    assert!(matches!(
+        transfer::transfer_sql::reproject_catalog_hash(&runtime.metadata, hash).unwrap(),
+        transfer::transfer_sql::CatalogHashProjection::NeedsFullRebuild
+    ));
     let watch = runtime.watch_category_catalog_hash(hash.0).await.unwrap();
     assert!(
         runtime
