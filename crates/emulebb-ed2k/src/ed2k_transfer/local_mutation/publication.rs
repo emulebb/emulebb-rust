@@ -217,17 +217,22 @@ impl ContentPublication {
             return Ok(());
         }
         let _stripe = self.eligibility.begin_mutation(&[hash.0])?;
-        let mut catalog = self.catalog.blocking_write();
         let persisted = transfer::transfer_sql::media_to_metadata(
             &media,
             transfer::transfer_sql::MEDIA_METADATA_EXTRACTOR_VERSION,
         );
-        if self
+        if !self
             .metadata
             .update_verified_local_media(file_hash, path, fingerprint, &persisted)?
-            && catalog.update_media(hash, media)
         {
+            return Ok(());
+        }
+        // WHY: the stripe fences a rebuild during persistence. Keep the
+        // global catalog lock out of the optional SQLite commit.
+        let mut catalog = self.catalog.blocking_write();
+        if catalog.update_media(hash, media) {
             self.generation.fetch_add(1, Ordering::AcqRel);
+            drop(catalog);
             self.notify();
         }
         Ok(())
