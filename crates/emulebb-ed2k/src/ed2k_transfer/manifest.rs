@@ -132,11 +132,26 @@ pub(super) fn verify_piece_against_manifest(
     piece_index: u32,
     data: &[u8],
 ) -> Result<bool> {
+    Ok(verify_piece_for_write(manifest, piece_index, data)? == PieceVerification::Verified)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PieceVerification {
+    Verified,
+    Retry,
+    HoldAichConflict,
+}
+
+pub(super) fn verify_piece_for_write(
+    manifest: &Ed2kResumeManifest,
+    piece_index: u32,
+    data: &[u8],
+) -> Result<PieceVerification> {
     if !verify_piece_md4(manifest, piece_index, data)? {
-        return Ok(false);
+        return Ok(PieceVerification::Retry);
     }
     let Some(expected) = trusted_aich_part_hash(manifest, piece_index)? else {
-        return Ok(true);
+        return Ok(PieceVerification::Verified);
     };
     let spec = aich_part_spec(manifest.file_size, piece_index);
     let leaves: Vec<[u8; 20]> = data
@@ -144,7 +159,15 @@ pub(super) fn verify_piece_against_manifest(
         .map(|block| sha1::Sha1::digest(block).into())
         .collect();
     let actual = build_aich_block_tree_root(spec.size, spec.is_left_branch, &leaves, 0)?;
-    Ok(actual == expected)
+    Ok(if actual == expected {
+        PieceVerification::Verified
+    } else if manifest.file_size <= ED2K_EMBLOCK_SIZE {
+        // WHY: recovery has no finer proof for a one-block file. Retain the
+        // MD4-matching payload for a recheck without requesting the same bytes.
+        PieceVerification::HoldAichConflict
+    } else {
+        PieceVerification::Retry
+    })
 }
 
 pub(super) fn trusted_aich_master(manifest: &Ed2kResumeManifest) -> Result<Option<[u8; 20]>> {

@@ -58,9 +58,25 @@ impl Ed2kTransferRuntime {
             self.store_payload_verified_manifest(manifest, io).await?;
             // Credit every sender of the part only after its verdict commits.
             self.cbb_record_verified_data(manifest.token, range.start, range.end);
+        } else if *outcome == PieceWriteOutcome::AichConflict {
+            self.store_aich_conflict_unlocked(manifest, io).await?;
         } else {
             self.store_manifest_unlocked(manifest, io).await?;
         }
+        Ok(())
+    }
+
+    pub(super) async fn store_aich_conflict_unlocked(
+        &self,
+        manifest: &Ed2kResumeManifest,
+        io: ScopedLockGuard<JobId>,
+    ) -> Result<()> {
+        self.store_payload_verified_manifest(manifest, io).await?;
+        tracing::warn!(
+            event = "piece_aich_conflict",
+            file_hash = manifest.file_hash,
+            "ED2K and trusted AICH identifiers disagree; payload preserved for recheck"
+        );
         Ok(())
     }
 

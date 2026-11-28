@@ -285,10 +285,13 @@ impl Ed2kTransferRuntime {
             return Ok(true);
         }
 
-        if md4_matches && !aich_matches && damaged_parts.is_empty() {
-            // A trusted master alone cannot identify which multipart data is
-            // wrong. Preserve every byte for an explicit recheck with better
-            // evidence and withdraw authority to share or deliver the payload.
+        if md4_matches
+            && !aich_matches
+            && (damaged_parts.is_empty() || manifest.file_size <= super::ED2K_EMBLOCK_SIZE)
+        {
+            // A master-only mismatch cannot locate damaged multipart data,
+            // and a one-block conflict has no finer recovery proof. Preserve
+            // the payload for a later recheck without sharing or delivering it.
             manifest.final_rehash_pending = false;
             for piece in &mut manifest.pieces {
                 piece.state = Ed2kTransferState::Missing;

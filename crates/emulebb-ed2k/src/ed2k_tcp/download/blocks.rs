@@ -109,7 +109,7 @@ pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
             )
             .await?;
         *manifest = refreshed_manifest;
-        if outcome.is_completed() {
+        if outcome.is_completed() || outcome == PieceWriteOutcome::AichConflict {
             transfer_runtime.retire_redundant_piece_leases(
                 manifest.token,
                 request.piece_index,
@@ -332,7 +332,7 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
             .append_piece_block_with_manifest(manifest.token, piece_index, start, end, &bytes)
             .await?;
         *manifest = refreshed_manifest;
-        if outcome.is_completed() {
+        if outcome.is_completed() || outcome == PieceWriteOutcome::AichConflict {
             *active_piece_request = None;
         }
         if manifest.completed {

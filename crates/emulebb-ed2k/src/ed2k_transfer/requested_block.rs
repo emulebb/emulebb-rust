@@ -5,7 +5,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use super::ich_salvage::IchRehashResult;
-use super::manifest::{rebuild_verified_ranges, verify_piece_against_manifest};
+use super::manifest::{PieceVerification, rebuild_verified_ranges, verify_piece_for_write};
 use super::piece_store::{AppendPieceBlockLog, log_append_piece_block};
 use super::{Ed2kResumeManifest, Ed2kTransferRuntime, Ed2kTransferState, PieceWriteOutcome};
 
@@ -90,13 +90,13 @@ impl Ed2kTransferRuntime {
         }
 
         bitmap.set_present(block_idx);
-        let mut verified = false;
+        let mut verification = PieceVerification::Retry;
         if bitmap.all_present() {
             let mut piece_bytes = vec![0u8; usize::try_from(expected_piece_len).unwrap_or(0)];
             file.seek(std::io::SeekFrom::Start(piece_start)).await?;
             file.read_exact(&mut piece_bytes).await?;
             self.refresh_payload_verification_identity(manifest).await?;
-            verified = verify_piece_against_manifest(manifest, piece_index, &piece_bytes)?;
+            verification = verify_piece_for_write(manifest, piece_index, &piece_bytes)?;
         }
         self.store_payload_handle(manifest.token, file);
 
@@ -107,13 +107,20 @@ impl Ed2kTransferRuntime {
             .with_context(|| format!("missing piece index {piece_index} in {file_hash}"))?;
         let mut outcome = PieceWriteOutcome::Incomplete;
         let mut checkpoint_reason;
-        if verified {
+        if verification == PieceVerification::Verified {
             piece.bytes_written = expected_piece_len;
             piece.block_bitmap = None;
             piece.state = Ed2kTransferState::Verified;
             piece.ich_corrupted = false;
             outcome = PieceWriteOutcome::Verified;
             checkpoint_reason = Some("piece_verified");
+        } else if verification == PieceVerification::HoldAichConflict {
+            piece.bytes_written = expected_piece_len;
+            piece.block_bitmap = None;
+            piece.state = Ed2kTransferState::Missing;
+            piece.ich_corrupted = false;
+            outcome = PieceWriteOutcome::AichConflict;
+            checkpoint_reason = Some("aich_conflict");
         } else if bitmap.all_present() {
             // The on-disk bytes are retained (logical gap only) and the part
             // is flagged for MD4-only ICH salvage (oracle corrupted_list add,
