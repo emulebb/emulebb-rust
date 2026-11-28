@@ -19,7 +19,7 @@ use super::{
     encode_server_udp_crypt_ping, encode_server_udp_datagram, encode_udp_search_request,
     encode_udp_source_request_batch, legacy_udp::ServerListRequest,
     server_description::server_description_challenge, server_status::server_status_challenge,
-    server_udp_crypt_ping_endpoint,
+    server_udp_crypt_ping_endpoint, server_udp_endpoint,
 };
 
 fn next_server_udp_receive_trace_id() -> u64 {
@@ -248,16 +248,24 @@ pub(super) async fn send_udp_source_search(
     Ok(sent.is_some())
 }
 
+pub(super) struct SentUdpSourceBatch {
+    pub(super) opcode: u8,
+    pub(super) hashes: Vec<Ed2kHash>,
+}
+
 pub(super) async fn send_udp_source_search_batch(
     socket: &UdpSocket,
     server: &ResolvedServerEntry,
     targets: &[Ed2kUdpSourceRequestTarget],
-) -> Result<Option<u8>> {
+) -> Result<Option<SentUdpSourceBatch>> {
     let Some(encoded) = encode_udp_source_request_batch(server, targets) else {
         return Ok(None);
     };
     send_server_udp_packet(socket, server, encoded.opcode, &encoded.payload).await?;
-    Ok(Some(encoded.opcode))
+    Ok(Some(SentUdpSourceBatch {
+        opcode: encoded.opcode,
+        hashes: encoded.included_hashes,
+    }))
 }
 
 pub(super) async fn read_server_udp_packet(
@@ -471,9 +479,24 @@ fn udp_response_candidate_servers(
     servers: &[ResolvedServerEntry],
     from: SocketAddr,
 ) -> impl Iterator<Item = &ResolvedServerEntry> {
+    let exact = servers
+        .iter()
+        .any(|server| server_udp_endpoint(server) == from);
+    let matches = move |server: &&ResolvedServerEntry| {
+        if exact {
+            server_udp_endpoint(server) == from
+        } else {
+            from.ip() == IpAddr::V4(server.ip)
+        }
+    };
+    let mut candidates = servers.iter().filter(matches);
+    // Preserve replies from a different port when the sender IP still names
+    // one server. Shared addresses require an unambiguous port or alias.
+    let endpoint = candidates.next().map(ResolvedServerEntry::base_endpoint);
+    let unambiguous = candidates.all(|server| Some(server.base_endpoint()) == endpoint);
     servers
         .iter()
-        .filter(move |server| from.ip() == IpAddr::V4(server.ip))
+        .filter(move |server| unambiguous && matches(server))
 }
 
 #[cfg(test)]
@@ -530,6 +553,20 @@ mod tests {
             )
             .next()
             .is_none()
+        );
+    }
+
+    #[test]
+    fn udp_response_candidates_disambiguate_servers_sharing_an_ip() {
+        let ip = Ipv4Addr::new(192, 0, 2, 10);
+        let queried = [resolved(ip, 4661), resolved(ip, 5000)];
+        let mut matched = udp_response_candidate_servers(&queried, (ip, 5004).into());
+        assert_eq!(matched.next().unwrap().base_endpoint(), (ip, 5000).into());
+        assert!(matched.next().is_none());
+        assert!(
+            udp_response_candidate_servers(&queried, (ip, 4236).into())
+                .next()
+                .is_none()
         );
     }
 
