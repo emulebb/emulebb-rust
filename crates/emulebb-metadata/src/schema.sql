@@ -930,6 +930,7 @@ CREATE TABLE kad_keyword_publishes (
     ed2k_hash BLOB NOT NULL CHECK(length(ed2k_hash) = 16),
     known_file_id INTEGER REFERENCES known_files(id) ON DELETE SET NULL,
     raw_tags BLOB NOT NULL,
+    publisher_names BLOB NOT NULL DEFAULT X'' CHECK(length(publisher_names) <= 104601),
     load INTEGER CHECK(load IS NULL OR load BETWEEN 0 AND 255),
     valid INTEGER NOT NULL DEFAULT 1 CHECK(valid IN (0, 1)),
     observed_at_s INTEGER NOT NULL CHECK(observed_at_s >= 0),

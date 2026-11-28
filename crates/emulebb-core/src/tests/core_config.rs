@@ -414,6 +414,7 @@ async fn network_config_hydrates_kad_publish_cache() {
                 Tag::filesize(123),
             ],
             load: None,
+            publisher_names: Vec::new(),
         }],
         source_publishes,
         note_publishes: Vec::new(),

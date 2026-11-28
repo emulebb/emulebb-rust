@@ -43,13 +43,13 @@ pub(super) fn search_response(
     }
 }
 
-pub(super) fn stock_first_filename(tags: &[Tag]) -> Option<String> {
+pub(super) fn stock_first_filename(tags: &[Tag]) -> Option<&str> {
     tags.iter().find_map(|tag| {
         if !matches!(tag.name, TagName::Short(tag_name::FILENAME)) {
             return None;
         }
         match &tag.value {
-            TagValue::String(value) if !value.is_empty() => Some(value.clone()),
+            TagValue::String(value) if !value.is_empty() => Some(value.as_str()),
             _ => None,
         }
     })

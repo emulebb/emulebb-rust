@@ -57,6 +57,7 @@ pub struct MetadataKadKeywordPublish {
     pub target_node_id: String,
     pub file_hash: String,
     pub raw_tags: Vec<u8>,
+    pub publisher_names: Vec<u8>,
     pub load: Option<u8>,
     pub observed_at_s: i64,
 }
