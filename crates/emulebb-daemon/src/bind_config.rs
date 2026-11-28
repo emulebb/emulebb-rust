@@ -1,7 +1,9 @@
 use std::net::Ipv4Addr;
 
 use anyhow::{Context, Result, bail};
+#[cfg(test)]
 use emulebb_core::vpn_guard::binding_confirmed;
+use emulebb_ed2k::networking::{EgressBinding, EgressRoute};
 use emulebb_ed2k::{InterfaceAddressFamily, NetworkInterface};
 
 use crate::DaemonProfile;
@@ -28,7 +30,6 @@ impl std::error::Error for NetworkStartupError {}
 impl DaemonProfile {
     /// Preserve the original operator route selection before resolving its source IP.
     pub(crate) fn egress_route(&self) -> emulebb_ed2k::networking::EgressRoute {
-        use emulebb_ed2k::networking::EgressRoute;
         if self.p2p_bind_ip.is_none()
             && self
                 .p2p_bind_interface
@@ -41,6 +42,41 @@ impl DaemonProfile {
         } else {
             EgressRoute::StrictInterface
         }
+    }
+
+    pub(crate) fn admit_egress_binding(
+        &self,
+        interfaces: &[NetworkInterface],
+    ) -> Result<EgressBinding> {
+        let address = self.resolve_p2p_bind_ip_from_interfaces(interfaces)?;
+        if self.egress_route() == EgressRoute::DirectSystemRoute {
+            return Ok(EgressBinding::new(address, EgressRoute::DirectSystemRoute));
+        }
+        let named = self
+            .p2p_bind_interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let selected = if let Some(name) = named {
+            // Use the record that supplied the IPv4 even when another adapter owns it.
+            find_unique_interface(interfaces, name).ok()
+        } else {
+            let mut owners = interfaces.iter().filter(|iface| iface.owns_ipv4(address));
+            let first = owners.next();
+            if owners.next().is_some() {
+                bail!("network.p2p.bindIp {address} is assigned to more than one interface");
+            }
+            first
+        };
+        let route = match selected
+            .filter(|iface| iface.owns_ipv4(address))
+            .and_then(|iface| iface.routing_id.clone())
+        {
+            Some(id) => EgressRoute::AdmittedInterface(id),
+            None if self.vpn_guard_blocks_p2p() => EgressRoute::UnavailableInterface,
+            None => bail!("configured P2P interface for {address} has no native routing identity"),
+        };
+        Ok(EgressBinding::new(address, route))
     }
 
     pub(crate) fn resolve_p2p_bind_ip_from_interfaces(
@@ -77,12 +113,16 @@ impl DaemonProfile {
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn vpn_binding_confirmed(
         &self,
         bind_ip: Ipv4Addr,
         interfaces: &[NetworkInterface],
     ) -> bool {
-        binding_confirmed(bind_ip, self.p2p_bind_interface.as_deref(), interfaces)
+        self.admit_egress_binding(interfaces).is_ok_and(|binding| {
+            binding.address == bind_ip
+                && binding_confirmed(&binding, self.p2p_bind_interface.as_deref(), interfaces)
+        })
     }
 
     fn vpn_guard_blocks_p2p(&self) -> bool {
@@ -174,7 +214,53 @@ fn interface_token_matches(iface: &NetworkInterface, bind_interface: &str) -> bo
 #[cfg(test)]
 mod route_intent_tests {
     use super::*;
-    use emulebb_ed2k::networking::EgressRoute;
+    use emulebb_ed2k::{NetworkInterfaceAddress, networking::InterfaceRoutingId};
+    use std::sync::Arc;
+
+    #[test]
+    fn named_adapter_keeps_its_identity_when_another_adapter_owns_the_same_ipv4() {
+        let ip = Ipv4Addr::new(192, 0, 2, 10);
+        let interface = |name: &str, key: &str, index| NetworkInterface {
+            name: name.into(),
+            routing_id: Some(Arc::new(InterfaceRoutingId::new(key.into(), index))),
+            description: None,
+            addresses: vec![NetworkInterfaceAddress {
+                family: InterfaceAddressFamily::Ipv4,
+                address: ip.to_string(),
+            }],
+            is_loopback: false,
+            is_vpn_candidate: true,
+            has_default_route: false,
+        };
+        let tunnel = interface("tunnel", "native-tunnel", 19);
+        let competing = interface("ethernet", "native-ethernet", 7);
+        let mut profile = DaemonProfile {
+            p2p_bind_interface: Some("tunnel".into()),
+            p2p_bind_ip: Some(ip),
+            ..DaemonProfile::default()
+        };
+        let forward = [tunnel.clone(), competing.clone()];
+        let reverse = [competing.clone(), tunnel.clone()];
+        let chosen = profile.admit_egress_binding(&forward).unwrap();
+        assert_eq!(chosen, profile.admit_egress_binding(&reverse).unwrap());
+        assert_eq!(
+            chosen
+                .interface_in(&reverse)
+                .unwrap()
+                .routing_id
+                .as_ref()
+                .unwrap()
+                .index(),
+            19
+        );
+        assert!(
+            chosen
+                .interface_in(&[competing, interface("tunnel", "replacement", 19)])
+                .is_none()
+        );
+        profile.p2p_bind_interface = None;
+        assert!(profile.admit_egress_binding(&reverse).is_err());
+    }
 
     #[test]
     fn only_unconfigured_and_disabled_off_profile_uses_system_route() {

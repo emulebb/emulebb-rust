@@ -1341,7 +1341,7 @@ impl EmulebbCore {
                 // Captured per-call into each peer attempt so a queued + UDP-eligible
                 // source can detach onto the reask loop (None when reask is off).
                 let reask_register = self.ed2k_reask_handle.lock().unwrap().clone();
-                let egress_route = network.egress_route;
+                let egress_route = network.egress_route.clone();
                 if prepared
                     .as_ref()
                     .is_some_and(|ready| tokio::time::Instant::now() >= ready.admission_deadline)
@@ -1409,6 +1409,7 @@ impl EmulebbCore {
                         let a4af_alternates = Arc::clone(&a4af_alternates);
                         let upload_context = upload_context.clone();
                         let established_context = established_context.clone();
+                        let egress_route = egress_route.clone();
                         async move {
                             let alternate_files = a4af_alternates
                                 .get(&source_endpoint_key(&source))
@@ -5879,7 +5880,10 @@ async fn handle_kad_local_store_packet(
                 .port();
             spawn_kad_firewalled_response(
                 dht.clone(),
-                emulebb_ed2k::networking::EgressBinding::new(network.bind_ip, network.egress_route),
+                emulebb_ed2k::networking::EgressBinding::new(
+                    network.bind_ip,
+                    network.egress_route.clone(),
+                ),
                 runtime.reachability.clone(),
                 Arc::clone(kad_firewall),
                 our_tcp_port,
@@ -6536,13 +6540,13 @@ async fn run_outgoing_buddy_offers(
 ) {
     let network = &runtime.network;
     let binding =
-        emulebb_ed2k::networking::EgressBinding::new(network.bind_ip, network.egress_route);
+        emulebb_ed2k::networking::EgressBinding::new(network.bind_ip, network.egress_route.clone());
     loop {
         let reask_handle = runtime.reask_handle.lock().unwrap().clone();
         let result = {
             let link = run_outbound_buddy_link(
                 OutboundBuddyLinkOptions {
-                    binding,
+                    binding: binding.clone(),
                     buddy_addr: buddy.tcp_addr,
                     buddy_user_hash: buddy.client_hash.0,
                     buddy_connect_options: buddy.connect_options,

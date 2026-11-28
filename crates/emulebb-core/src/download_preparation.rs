@@ -244,7 +244,7 @@ impl EmulebbCore {
                         () = shutdown.cancelled() => return Ok(DownloadPreparation::Waiting),
                         () = cancel.cancelled() => return Ok(DownloadPreparation::Waiting),
                         result = probe_file_from_peer(Ed2kPeerProbeOptions {
-                            bind_ip: network.bind_ip, egress_route: network.egress_route,
+                            bind_ip: network.bind_ip, egress_route: network.egress_route.clone(),
                             peer: source, hello_identity: self.ed2k_hello_identity(network),
                             secure_ident: std::sync::Arc::clone(&network.secure_ident),
                             transfer_runtime: std::sync::Arc::clone(&self.ed2k_transfers),

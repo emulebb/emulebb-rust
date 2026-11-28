@@ -37,6 +37,11 @@ impl EmulebbCore {
             );
             anyhow::bail!("blocked by VPN guard: {}", guard.startup_block_reason);
         }
+        if let Some(network) = self.ed2k_network.as_ref() {
+            network
+                .egress_route
+                .interface_index(network.bind_ip, "Kad startup")?;
+        }
         self.set_kad_running(true).await;
         let status = self.kad_status(true).await;
         tracing::info!(running = status.running, "Kad start accepted");

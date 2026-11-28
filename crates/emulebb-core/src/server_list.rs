@@ -164,7 +164,7 @@ async fn effective_config(
     // Route intent belongs to the active runtime, not persisted server settings.
     config.egress_route = network.map_or(
         emulebb_ed2k::networking::EgressRoute::StrictInterface,
-        |network| network.egress_route,
+        |network| network.egress_route.clone(),
     );
     let state = state.lock().await;
     if let Some(transfers) = peer_routes {

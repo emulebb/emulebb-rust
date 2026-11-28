@@ -1,8 +1,9 @@
 //! REST-facing P2P bind status derivation.
 
-use std::net::Ipv4Addr;
-
-use emulebb_ed2k::{InterfaceAddressFamily, NetworkInterface, detect_interfaces};
+use emulebb_ed2k::{
+    InterfaceAddressFamily, NetworkInterface, detect_interfaces,
+    networking::{EgressBinding, EgressRoute},
+};
 
 use crate::{EmulebbCore, VpnGuardStatus, vpn_guard};
 
@@ -55,13 +56,14 @@ impl EmulebbCore {
             return;
         }
         let timeout = std::time::Duration::from_secs(6);
+        let binding = EgressBinding::new(bind_ip, network.egress_route.clone());
         tracing::info!(
             bind_ip = %bind_ip,
             "VPN Guard egress probe starting (STUN UDP and HTTP IPv4)"
         );
         let (stun, http) = tokio::join!(
-            emulebb_ed2k::public_ip_probe::stun_probe_bound(bind_ip, timeout),
-            emulebb_ed2k::public_ip_probe::http_probe(bind_ip, timeout),
+            emulebb_ed2k::public_ip_probe::stun_probe_bound(binding.clone(), timeout),
+            emulebb_ed2k::public_ip_probe::http_probe(&binding, timeout),
         );
         tracing::info!(
             stun_succeeded = stun.succeeded,
@@ -87,8 +89,8 @@ impl EmulebbCore {
         let configured_interface = network.p2p_bind_interface.clone().unwrap_or_default();
         let (active_interface_name, active_interface_index, resolve_result) =
             resolve_network_binding_snapshot(
+                &EgressBinding::new(network.bind_ip, network.egress_route.clone()),
                 network.p2p_bind_interface.as_deref(),
-                network.p2p_bind_ip,
                 &detect_interfaces().unwrap_or_default(),
             );
         Some(NetworkBindingStatus {
@@ -110,24 +112,23 @@ impl EmulebbCore {
 }
 
 fn resolve_network_binding_snapshot(
+    binding: &EgressBinding,
     bind_interface: Option<&str>,
-    bind_ip: Option<Ipv4Addr>,
     interfaces: &[NetworkInterface],
 ) -> (String, u32, String) {
+    if binding.route == EgressRoute::DirectSystemRoute {
+        return (String::new(), 0, "default".to_string());
+    }
+    if let Some(iface) = binding.interface_in(interfaces)
+        && let Some(id) = iface.routing_id.as_ref()
+    {
+        return (iface.name.clone(), id.index(), "resolved".to_string());
+    }
     let configured_interface = bind_interface
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let Some(configured_interface) = configured_interface else {
-        let Some(bind_ip) = bind_ip else {
-            return (String::new(), 0, "default".to_string());
-        };
-        let index = emulebb_ed2k::networking::resolve_bind_if_index(bind_ip).unwrap_or(0);
-        let result = if index == 0 {
-            "addressnotfound"
-        } else {
-            "resolved"
-        };
-        return (String::new(), index, result.to_string());
+        return (String::new(), 0, "addressnotfound".to_string());
     };
 
     let mut matches = interfaces
@@ -148,48 +149,31 @@ fn resolve_network_binding_snapshot(
         );
     }
 
-    let Some(first_ipv4) = iface
+    if !iface
         .addresses
         .iter()
-        .find(|address| matches!(address.family, InterfaceAddressFamily::Ipv4))
-    else {
+        .any(|address| address.family == InterfaceAddressFamily::Ipv4)
+    {
         return (iface.name.clone(), 0, "interfacehasnoaddress".to_string());
-    };
-    if let Some(bind_ip) = bind_ip {
-        let bind_ip_text = bind_ip.to_string();
-        if !iface
-            .addresses
-            .iter()
-            .any(|address| address.address == bind_ip_text)
-        {
-            return (
-                iface.name.clone(),
-                0,
-                "addressnotfoundoninterface".to_string(),
-            );
-        }
     }
-
-    let resolved_ip = bind_ip
-        .or_else(|| first_ipv4.address.parse::<Ipv4Addr>().ok())
-        .unwrap_or(Ipv4Addr::UNSPECIFIED);
-    let index = emulebb_ed2k::networking::resolve_bind_if_index(resolved_ip).unwrap_or(0);
-    let result = if index == 0 {
+    let result = if iface.owns_ipv4(binding.address) {
         "addressnotfound"
     } else {
-        "resolved"
+        "addressnotfoundoninterface"
     };
-    (iface.name.clone(), index, result.to_string())
+    (iface.name.clone(), 0, result.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use emulebb_ed2k::NetworkInterfaceAddress;
+    use emulebb_ed2k::{NetworkInterfaceAddress, networking::InterfaceRoutingId};
+    use std::{net::Ipv4Addr, sync::Arc};
 
     fn iface(name: &str, ip: &str) -> NetworkInterface {
         NetworkInterface {
             name: name.to_string(),
+            routing_id: None,
             description: None,
             addresses: vec![NetworkInterfaceAddress {
                 family: InterfaceAddressFamily::Ipv4,
@@ -202,22 +186,29 @@ mod tests {
     }
 
     #[test]
-    fn interface_only_binding_uses_the_named_interface_address() {
-        let (name, _index, result) = resolve_network_binding_snapshot(
+    fn status_reports_the_admitted_interface_with_duplicate_addresses() {
+        let mut tunnel = iface("hide.me", "10.0.0.2");
+        let id = Arc::new(InterfaceRoutingId::new("native-id".into(), 23));
+        tunnel.routing_id = Some(Arc::clone(&id));
+        let (name, index, result) = resolve_network_binding_snapshot(
+            &EgressBinding::new(
+                "10.0.0.2".parse().unwrap(),
+                EgressRoute::AdmittedInterface(id),
+            ),
             Some("hide.me"),
-            None,
-            &[iface("hide.me", "10.0.0.2")],
+            &[iface("ethernet", "10.0.0.2"), tunnel],
         );
 
         assert_eq!(name, "hide.me");
-        assert_eq!(result, "addressnotfound");
+        assert_eq!(index, 23);
+        assert_eq!(result, "resolved");
     }
 
     #[test]
     fn interface_and_ip_binding_rejects_mismatch() {
         let (name, index, result) = resolve_network_binding_snapshot(
+            &EgressBinding::new(Ipv4Addr::new(192, 0, 2, 10), EgressRoute::StrictInterface),
             Some("hide.me"),
-            Some(Ipv4Addr::new(192, 0, 2, 10)),
             &[iface("hide.me", "10.0.0.2")],
         );
 
@@ -228,7 +219,11 @@ mod tests {
 
     #[test]
     fn missing_binding_reports_default() {
-        let (name, index, result) = resolve_network_binding_snapshot(None, None, &[]);
+        let (name, index, result) = resolve_network_binding_snapshot(
+            &EgressBinding::new(Ipv4Addr::LOCALHOST, EgressRoute::DirectSystemRoute),
+            None,
+            &[],
+        );
 
         assert_eq!(name, "");
         assert_eq!(index, 0);

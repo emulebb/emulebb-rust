@@ -79,7 +79,7 @@ pub(super) async fn poll_server_descriptions(
     let Some(events) = events else {
         return;
     };
-    let route = server_connect_plan.borrow().config().egress_route;
+    let route = server_connect_plan.borrow().config().egress_route.clone();
     let socket =
         match bind_server_udp_socket(crate::networking::EgressBinding::new(bind_ip, route)).await {
             Ok(socket) => socket,

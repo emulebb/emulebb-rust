@@ -212,7 +212,7 @@ async fn serve_callback_session(
     }
     let transport = Ed2kTransport::connect_outgoing(
         "listener_callback",
-        crate::networking::EgressBinding::new(runtime.bind_ip, runtime.egress_route),
+        crate::networking::EgressBinding::new(runtime.bind_ip, runtime.egress_route.clone()),
         request.peer_addr,
         runtime.hello_identity.connect_options,
         request.expected_user_hash,

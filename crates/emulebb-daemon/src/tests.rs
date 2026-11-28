@@ -178,6 +178,10 @@ fn iface(name: &str, ip: &str) -> NetworkInterface {
 fn iface_with_vpn(name: &str, ip: &str, is_vpn_candidate: bool) -> NetworkInterface {
     NetworkInterface {
         name: name.to_string(),
+        routing_id: Some(Arc::new(emulebb_ed2k::networking::InterfaceRoutingId::new(
+            name.to_string(),
+            1,
+        ))),
         description: None,
         addresses: vec![NetworkInterfaceAddress {
             family: InterfaceAddressFamily::Ipv4,
@@ -943,7 +947,10 @@ fn ed2k_network_config_requires_configured_kad_listen_port() {
     profile.kad.listen_port = None;
 
     let error = profile
-        .ed2k_network_config(&metadata_store(&profile))
+        .ed2k_network_config_from_interfaces(
+            &metadata_store(&profile),
+            &[iface("Ethernet", "192.0.2.10")],
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("network.p2p.udpPort is required"));
@@ -959,7 +966,10 @@ fn ed2k_network_config_requires_configured_ed2k_listen_port() {
     profile.ed2k.listen_port = None;
 
     let error = profile
-        .ed2k_network_config(&metadata_store(&profile))
+        .ed2k_network_config_from_interfaces(
+            &metadata_store(&profile),
+            &[iface("Ethernet", "192.0.2.10")],
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("network.p2p.tcpPort is required"));
@@ -989,7 +999,10 @@ fn ed2k_network_config_accepts_configured_non_loopback_bind_ip() {
     );
 
     let network = profile
-        .ed2k_network_config(&metadata_store(&profile))
+        .ed2k_network_config_from_interfaces(
+            &metadata_store(&profile),
+            &[iface("Ethernet", "192.0.2.10")],
+        )
         .unwrap()
         .unwrap();
 
@@ -1327,7 +1340,10 @@ fn ed2k_network_config_derives_nat_bind_from_configured_p2p_bind_ip() {
     profile.nat.enabled = true;
 
     let network = profile
-        .ed2k_network_config(&metadata_store(&profile))
+        .ed2k_network_config_from_interfaces(
+            &metadata_store(&profile),
+            &[iface("Ethernet", "192.0.2.10")],
+        )
         .unwrap()
         .unwrap();
 
@@ -1346,7 +1362,10 @@ fn ed2k_network_config_honors_explicit_nat_bind_ip() {
     profile.nat.bind_ip = Some("198.51.100.20".to_string());
 
     let network = profile
-        .ed2k_network_config(&metadata_store(&profile))
+        .ed2k_network_config_from_interfaces(
+            &metadata_store(&profile),
+            &[iface("Ethernet", "192.0.2.10")],
+        )
         .unwrap()
         .unwrap();
 
@@ -1366,7 +1385,10 @@ fn ed2k_network_config_passes_configured_kad_bootstrap_endpoints() {
     profile.kad.publish_contact_fanout = 0;
 
     let network = profile
-        .ed2k_network_config(&metadata_store(&profile))
+        .ed2k_network_config_from_interfaces(
+            &metadata_store(&profile),
+            &[iface("Ethernet", "192.0.2.10")],
+        )
         .unwrap()
         .unwrap();
 

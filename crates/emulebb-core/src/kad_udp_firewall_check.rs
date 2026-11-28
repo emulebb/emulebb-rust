@@ -238,7 +238,10 @@ async fn run_kad_udp_firewall_check_round(
         let helper_addr = SocketAddr::new(helper_ip, helper.tcp_port);
         let request_send = request_udp_firewall_check(
             Some(dht.clone()),
-            emulebb_ed2k::networking::EgressBinding::new(network.bind_ip, network.egress_route),
+            emulebb_ed2k::networking::EgressBinding::new(
+                network.bind_ip,
+                network.egress_route.clone(),
+            ),
             helper_addr,
             hello_identity,
             Arc::clone(&network.secure_ident),

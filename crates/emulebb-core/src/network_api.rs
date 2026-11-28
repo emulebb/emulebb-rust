@@ -368,6 +368,9 @@ impl EmulebbCore {
         let Some(network) = self.ed2k_network.as_deref().cloned() else {
             anyhow::bail!("ED2K network is not configured");
         };
+        network
+            .egress_route
+            .interface_index(network.bind_ip, "P2P startup")?;
         if let Some(endpoint) = endpoint {
             let _ = parse_server_endpoint(endpoint)?;
         }
@@ -558,10 +561,21 @@ impl EmulebbCore {
             dht.set_public_ip_for_udp_keys(self.ed2k_reachability.get())
                 .await;
             let ed2k_bind_addr = SocketAddr::new(IpAddr::V4(network.bind_ip), network.listen_port);
-            let ed2k_listener =
-                Arc::new(TcpListener::bind(ed2k_bind_addr).await.with_context(|| {
-                    format!("failed to bind eD2k TCP listener on {ed2k_bind_addr}")
-                })?);
+            let listener_index = network
+                .egress_route
+                .interface_index(network.bind_ip, "eD2K TCP listener")?;
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            #[cfg(not(windows))]
+            socket.set_reuseaddr(true)?;
+            socket
+                .bind(ed2k_bind_addr)
+                .with_context(|| format!("failed to bind eD2k TCP listener on {ed2k_bind_addr}"))?;
+            // The listening socket also sends traffic before accept returns.
+            emulebb_kad_dht::socket_opts::pin_egress_to_interface(
+                socket2::SockRef::from(&socket),
+                listener_index,
+            )?;
+            let ed2k_listener = Arc::new(socket.listen(1024)?);
             let handoff = persistence.attach_kad(&dht).await?;
             #[cfg(test)]
             {
@@ -761,7 +775,7 @@ impl EmulebbCore {
         }
         let port_test_registry = PortTestRegistry::new();
         tasks.push(tokio::spawn(run_ed2k_listener(Ed2kListenerOptions {
-            egress_route: network.egress_route,
+            egress_route: network.egress_route.clone(),
             listener: Arc::clone(&ed2k_listener),
             dht: dht.clone(),
             server_state: Arc::clone(&server_state),
@@ -880,7 +894,7 @@ impl EmulebbCore {
                 tasks.push(tokio::spawn(run_ed2k_public_ip_probe(
                     emulebb_ed2k::networking::EgressBinding::new(
                         network.bind_ip,
-                        network.egress_route,
+                        network.egress_route.clone(),
                     ),
                     ed2k_public_ip.clone(),
                     reachability_writer.clone(),
@@ -894,7 +908,7 @@ impl EmulebbCore {
                 tasks.push(tokio::spawn(run_ed2k_nat_type_probe(
                     emulebb_ed2k::networking::EgressBinding::new(
                         network.bind_ip,
-                        network.egress_route,
+                        network.egress_route.clone(),
                     ),
                     Arc::clone(&shutdown),
                 )));

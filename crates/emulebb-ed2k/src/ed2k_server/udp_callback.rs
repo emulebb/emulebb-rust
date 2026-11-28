@@ -70,7 +70,7 @@ pub async fn request_callback_via_udp_server(
     );
     let socket = bind_server_udp_socket(crate::networking::EgressBinding::new(
         options.bind_ip,
-        options.config.egress_route,
+        options.config.egress_route.clone(),
     ))
     .await?;
     send_server_udp_packet(&socket, &server, OP_GLOBCALLBACKREQ, &body).await
