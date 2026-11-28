@@ -117,6 +117,9 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                 );
                 if udp_port.is_none() {
                     tags.retain(|tag| tag.name != TagName::Short(tag_name::SOURCEUPORT));
+                } else if id == 1 {
+                    let port = tags.iter_mut().find(|tag| tag.name == TagName::Short(tag_name::SOURCEUPORT)).unwrap();
+                    port.value = TagValue::U64(u64::from(advertised_port));
                 }
                 let publish = KadPacket::PublishSourceReq(PublishSourceReq { target, publisher_id, tags });
                 peer.send_to(&publish.encode().unwrap(), dht_addr).await.unwrap();
@@ -154,6 +157,12 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                 let publisher_id = NodeId::from_bytes([id; 16]);
                 let source_id = Ed2kHash::from_bytes(publisher_id.to_be_bytes());
                 let entry = reply.results.iter().find(|entry| entry.entry_id == source_id).unwrap();
+                if id == 1 {
+                    assert!(entry.tags.iter().any(|tag| {
+                        tag.name == TagName::Short(tag_name::SOURCEUPORT)
+                            && tag.value == TagValue::U64(u64::from(advertised_port))
+                    }));
+                }
                 let source = SourceResult::from_tags(file_hash, source_id, entry.tags.clone()).unwrap();
                 assert_eq!(source.buddy_ip, Some(allowed_relay));
                 assert_eq!(source.udp_port, expected_port);
