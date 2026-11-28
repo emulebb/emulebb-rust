@@ -7,7 +7,11 @@ impl EmulebbCore {
     pub async fn set_kad_running(&self, running: bool) {
         self.state.lock().await.kad_running = running;
         if let Some(runtime) = self.ed2k_runtime.lock().await.as_ref() {
+            let mut firewall = runtime.kad_firewall.lock().await;
             runtime.dht.set_running(running);
+            if !running {
+                firewall.cancel_tcp_recheck();
+            }
         }
     }
 

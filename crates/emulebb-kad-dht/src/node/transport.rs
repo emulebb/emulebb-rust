@@ -2,7 +2,7 @@ use super::DhtNode;
 use crate::error::DhtError;
 use emulebb_kad_net::RpcWorkClass;
 use emulebb_kad_proto::KadPacket;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 impl DhtNode {
@@ -22,6 +22,21 @@ impl DhtNode {
         self.inner
             .rpc
             .send_with_class(addr, packet, work_class)
+            .await?;
+        Ok(())
+    }
+
+    /// Send a firewall probe while its captured Kad lifecycle and IP binding are current.
+    pub async fn send_packet_for_probe_binding(
+        &self,
+        addr: SocketAddr,
+        packet: &KadPacket,
+        binding: (Option<Ipv4Addr>, u64),
+    ) -> Result<(), DhtError> {
+        let current = || self.is_running() && self.udp_probe_binding() == binding;
+        self.inner
+            .rpc
+            .send_with_class_when(addr, packet, RpcWorkClass::Interactive, &current)
             .await?;
         Ok(())
     }

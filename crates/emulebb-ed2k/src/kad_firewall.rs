@@ -89,6 +89,8 @@ struct RecentExternalOpen {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TcpFirewallCheckRound {
     active_helpers: HashSet<IpAddr>,
+    /// Requested TCP callbacks, including already-consumed acknowledgments.
+    tcp_open_helpers: HashMap<IpAddr, bool>,
     completed_checks: usize,
 }
 
@@ -285,19 +287,10 @@ impl KadFirewallState {
     /// local TCP-firewalled verdict.
     pub fn refresh_tcp_recheck(&mut self, tcp_firewalled: bool, started_at: DateTime<Utc>) {
         if tcp_firewalled {
-            if self.active_tcp_round.is_none() {
-                self.tcp_recheck_active = true;
-                self.last_tcp_check_started_at = Some(started_at);
-                self.active_tcp_round = Some(TcpFirewallCheckRound {
-                    active_helpers: HashSet::new(),
-                    completed_checks: 0,
-                });
-            }
-            return;
+            self.begin_tcp_recheck(started_at);
+        } else {
+            self.cancel_tcp_recheck();
         }
-
-        self.tcp_recheck_active = false;
-        self.active_tcp_round = None;
     }
 
     /// Reserve one helper IP for an outbound Kad TCP firewall recheck.
@@ -312,22 +305,26 @@ impl KadFirewallState {
         let Some(round) = &mut self.active_tcp_round else {
             return false;
         };
-        if round.completed_checks >= TCP_FIREWALL_RECHECK_LIMIT
-            || round.active_helpers.len() >= TCP_FIREWALL_RECHECK_LIMIT
-            || round.active_helpers.contains(&helper_ip)
+        if round.tcp_open_helpers.len() >= TCP_FIREWALL_RECHECK_LIMIT
+            || round.tcp_open_helpers.contains_key(&helper_ip)
         {
             return false;
         }
         self.tcp_recheck_active = true;
         self.last_tcp_check_started_at = Some(started_at);
-        round.active_helpers.insert(helper_ip)
+        round.active_helpers.insert(helper_ip);
+        round.tcp_open_helpers.insert(helper_ip, false);
+        self.add_tcp_firewall_check_ip(helper_ip, started_at);
+        true
     }
 
     /// Release one helper slot after an outbound Kad TCP firewall probe fails.
     pub fn record_tcp_firewall_probe_failed(&mut self, helper_ip: IpAddr, error: &str) {
         if let Some(round) = &mut self.active_tcp_round {
             round.active_helpers.remove(&helper_ip);
+            round.tcp_open_helpers.remove(&helper_ip);
         }
+        self.tcp_firewall_check_ips.remove(&helper_ip);
         self.last_helper_ip = Some(helper_ip.to_string());
         self.last_error = Some(error.to_string());
     }
@@ -348,14 +345,13 @@ impl KadFirewallState {
         }
 
         round.completed_checks += 1;
-        self.tcp_recheck_active = round.completed_checks < TCP_FIREWALL_RECHECK_LIMIT;
         self.last_helper_ip = Some(helper_ip.to_string());
         self.last_reported_external_ip = Some(reported_ip.to_string());
         self.last_tcp_check_completed_at = Some(observed_at);
         self.last_error = None;
 
         if round.completed_checks >= TCP_FIREWALL_RECHECK_LIMIT {
-            self.active_tcp_round = None;
+            // UDP address reporting can finish before any TCP callback.
             FirewalledResponseOutcome::Completed
         } else {
             FirewalledResponseOutcome::Recorded

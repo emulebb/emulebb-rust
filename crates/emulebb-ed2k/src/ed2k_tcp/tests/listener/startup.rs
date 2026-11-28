@@ -71,12 +71,23 @@ async fn accepted_inbound_tcp_connection_records_kad_firewall_ack() {
         let mut firewall = runtime.kad_firewall.lock().await;
         let now = chrono::Utc::now();
         firewall.begin_tcp_recheck(now);
-        firewall.add_tcp_firewall_check_ip(helper_ip, now);
+        assert!(firewall.try_begin_tcp_firewall_probe(helper_ip, now));
         assert!(firewall.last_helper_ip.is_none());
     }
     let server = runtime.spawn_listener_connections(1);
     let mut stream =
         connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
+    stream
+        .write_all(&encode_packet(OP_EMULEPROT, OP_KAD_FWTCPCHECK_ACK, &[1]))
+        .await
+        .unwrap();
+    // The INFO response orders this assertion after malformed ACK dispatch.
+    stream
+        .write_all(&crate::ed2k_tcp::encode_emule_info_request(4672))
+        .await
+        .unwrap();
+    read_until_opcode(&mut stream, OP_EMULEPROT, OP_EMULEINFOANSWER).await;
+    assert!(runtime.kad_firewall.lock().await.last_helper_ip.is_none());
     stream
         .write_all(&encode_packet(OP_EMULEPROT, OP_KAD_FWTCPCHECK_ACK, &[]))
         .await

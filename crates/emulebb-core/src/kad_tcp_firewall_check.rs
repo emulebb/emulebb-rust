@@ -2,7 +2,7 @@
 //! the `GetRecheckIP` budget in `CKademliaUDPListener`).
 //!
 //! eMule rechecks whether its eD2k/Kad TCP port is reachable by asking a small
-//! set of open Kad v6+ helpers to connect back to it: it sends each a
+//! set of open Kad v7+ helpers to connect back to it: it sends each a
 //! `KADEMLIA2_FIREWALLED2_REQ` over UDP (carrying our TCP port + client hash +
 //! connect options). A helper then TCP-connects to our eD2k listener and, on
 //! success, sends `OP_KAD_FWTCPCHECK_ACK` (the open signal, oracle
@@ -29,12 +29,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use tokio::{
-    net::TcpListener,
-    sync::{Mutex, RwLock},
-};
+use tokio::{net::TcpListener, sync::Mutex};
 
-use emulebb_ed2k::ed2k_server::Ed2kServerState;
 use emulebb_ed2k::ed2k_tcp::emule_connect_options;
 use emulebb_ed2k::kad_firewall::KadFirewallState;
 use emulebb_kad_dht::DhtNode;
@@ -50,14 +46,13 @@ const KAD_TCP_FIREWALL_CHECK_HELPERS: usize = 4;
 /// finalizing the verdict.
 const KAD_TCP_FIREWALL_CHECK_RESULT_WAIT_SECS: u64 = 30;
 /// Seconds before the first round runs, giving the routing table time to learn
-/// open v6+ helper contacts after bootstrap.
+/// open v7+ helper contacts after bootstrap.
 const KAD_TCP_FIREWALL_CHECK_WARMUP_SECS: u64 = 45;
 
 /// Options for the requester-side Kad TCP firewall recheck driver.
 pub(crate) struct KadTcpFirewallCheckOptions {
     pub(crate) dht: DhtNode,
     pub(crate) ed2k_listener: Arc<TcpListener>,
-    pub(crate) server_state: Arc<RwLock<Ed2kServerState>>,
     pub(crate) kad_firewall: Arc<Mutex<KadFirewallState>>,
     pub(crate) network: Ed2kNetworkConfig,
     pub(crate) shutdown: Arc<AtomicBool>,
@@ -66,14 +61,13 @@ pub(crate) struct KadTcpFirewallCheckOptions {
 /// Drive the eMule requester TCP firewall recheck.
 ///
 /// Periodically (once Kad is bootstrapped) starts a recheck round, asks open
-/// v6+ helpers to connect back via `KADEMLIA2_FIREWALLED2_REQ`, waits for the
+/// v7+ helpers to connect back via `KADEMLIA2_FIREWALLED2_REQ`, waits for the
 /// open acks / `FIREWALLED_RES` replies recorded by the inbound handlers, then
 /// finalizes the TCP-firewalled verdict in the shared firewall state.
 pub(crate) async fn run_kad_tcp_firewall_check_loop(options: KadTcpFirewallCheckOptions) {
     let KadTcpFirewallCheckOptions {
         dht,
         ed2k_listener,
-        server_state,
         kad_firewall,
         network,
         shutdown,
@@ -92,13 +86,9 @@ pub(crate) async fn run_kad_tcp_firewall_check_loop(options: KadTcpFirewallCheck
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        if !dht.is_bootstrapped() {
-            continue;
-        }
-        // The eD2k server already gives an authoritative TCP-firewalled verdict
-        // when connected (LowID flag); only self-check when we have no server
-        // signal, matching eMule preferring the server result.
-        if server_state.read().await.tcp_firewalled().is_some() {
+        // WHY: the direct Kad callback gate needs its own reachability
+        // evidence even while an eD2K server is connected.
+        if !dht.is_running() || !dht.is_bootstrapped() {
             continue;
         }
 
@@ -126,7 +116,7 @@ async fn run_kad_tcp_firewall_check_round(
     }
 
     let helpers = dht
-        .firewall_check_helpers(KAD_TCP_FIREWALL_CHECK_HELPERS)
+        .tcp_firewall_check_helpers(KAD_TCP_FIREWALL_CHECK_HELPERS)
         .await;
     if helpers.is_empty() {
         tracing::debug!("Kad TCP firewall recheck skipped: no eligible helper contacts yet");
@@ -134,25 +124,24 @@ async fn run_kad_tcp_firewall_check_round(
     }
 
     let connect_options = emule_connect_options(network.ed2k.obfuscation_enabled);
-    {
+    let binding = {
         let mut firewall = kad_firewall.lock().await;
+        if !dht.is_running() {
+            return Ok(());
+        }
         firewall.begin_tcp_recheck(Utc::now());
-    }
+        dht.udp_probe_binding()
+    };
+    let current = || dht.is_running() && dht.udp_probe_binding() == binding;
 
     // Ask each helper over UDP to TCP-connect back to our listener.
+    let mut sent_any = false;
     for helper in &helpers {
         let helper_ip = IpAddr::V4(helper.ip);
         let helper_udp = SocketAddr::new(helper_ip, helper.udp_port);
         let reserved = {
             let mut firewall = kad_firewall.lock().await;
-            if !firewall.try_begin_tcp_firewall_probe(helper_ip, Utc::now()) {
-                false
-            } else {
-                // Authenticate the helper's later connect-back / FIREWALLED_RES
-                // (oracle AddKadFirewallRequest).
-                firewall.add_tcp_firewall_check_ip(helper_ip, Utc::now());
-                true
-            }
+            current() && firewall.try_begin_tcp_firewall_probe(helper_ip, Utc::now())
         };
         if !reserved {
             continue;
@@ -168,13 +157,16 @@ async fn run_kad_tcp_firewall_check_round(
             connect_options,
         };
         match dht
-            .send_packet(helper_udp, &KadPacket::Firewalled2Req(request))
+            .send_packet_for_probe_binding(helper_udp, &KadPacket::Firewalled2Req(request), binding)
             .await
         {
-            Ok(()) => tracing::debug!(
-                "sent KADEMLIA2_FIREWALLED2_REQ to firewall-check helper {helper_udp} (kad v{})",
-                helper.kad_version
-            ),
+            Ok(()) => {
+                sent_any = true;
+                tracing::debug!(
+                    "sent KADEMLIA2_FIREWALLED2_REQ to firewall-check helper {helper_udp} (kad v{})",
+                    helper.kad_version
+                );
+            }
             Err(error) => {
                 tracing::debug!(
                     "Kad TCP firewall recheck request to {helper_udp} failed: {error:#}"
@@ -186,13 +178,17 @@ async fn run_kad_tcp_firewall_check_round(
             }
         }
     }
+    if !sent_any {
+        kad_firewall.lock().await.cancel_tcp_recheck();
+        return Ok(());
+    }
 
     // Wait for the inbound open acks / FIREWALLED_RES replies to settle. The
     // listener + Kad handler update the shared state; poll for an open verdict.
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(KAD_TCP_FIREWALL_CHECK_RESULT_WAIT_SECS);
     while tokio::time::Instant::now() < deadline {
-        if kad_firewall.lock().await.tcp_firewalled() == Some(false) {
+        if !kad_firewall.lock().await.tcp_recheck_in_progress() || !current() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -200,9 +196,15 @@ async fn run_kad_tcp_firewall_check_round(
 
     // Finalize: if the open threshold was not reached, the round concludes the
     // node is TCP-firewalled (oracle GetFirewalled after the recheck).
-    kad_firewall.lock().await.finish_tcp_recheck(Utc::now());
-
-    let verdict = kad_firewall.lock().await.tcp_firewalled();
+    let verdict = {
+        let mut firewall = kad_firewall.lock().await;
+        if !current() {
+            firewall.cancel_tcp_recheck();
+            return Ok(());
+        }
+        firewall.finish_tcp_recheck(Utc::now());
+        firewall.tcp_firewalled()
+    };
     match verdict {
         Some(false) => tracing::info!("Kad TCP firewall recheck: open (helper connect-backs ok)"),
         Some(true) => tracing::info!("Kad TCP firewall recheck: firewalled (no open connect-back)"),

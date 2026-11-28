@@ -926,17 +926,15 @@ impl EmulebbCore {
             None
         };
         // Requester-side Kad TCP firewall recheck driver (oracle FirewalledCheck
-        // / GetRecheckIP). Asks open v6+ helpers to TCP connect-back via
-        // KADEMLIA2_FIREWALLED2_REQ and derives a TCP-firewalled verdict from the
-        // open acks + FIREWALLED_RES, so a pure-Kad node (no eD2k server) still
-        // detects LowID and seeks a buddy. Off only when the operator disables it.
+        // / GetRecheckIP). Open v7+ helpers receive KADEMLIA2_FIREWALLED2_REQ
+        // and confirm TCP reachability on accepted inbound sockets. The Kad
+        // verdict is independent of the eD2K server's reachability evidence.
         if kad_network_enabled && network.kad_tcp_firewall_check_enabled {
             tasks.push(tokio::spawn(
                 kad_tcp_firewall_check::run_kad_tcp_firewall_check_loop(
                     kad_tcp_firewall_check::KadTcpFirewallCheckOptions {
                         dht: dht.clone(),
                         ed2k_listener: Arc::clone(&ed2k_listener),
-                        server_state: Arc::clone(&server_state),
                         kad_firewall: Arc::clone(&kad_firewall),
                         network: network.clone(),
                         shutdown: Arc::clone(&shutdown),

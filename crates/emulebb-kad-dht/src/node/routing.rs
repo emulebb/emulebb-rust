@@ -271,6 +271,19 @@ impl DhtNode {
     /// require a usable UDP and eD2k TCP port. Returned newest-first so a fresh
     /// lookup's contacts are preferred, matching the oracle's `AddHead` ordering.
     pub async fn firewall_check_helpers(&self, limit: usize) -> Vec<FirewallCheckHelper> {
+        self.firewall_check_helpers_with_version(limit, 6).await
+    }
+
+    /// Select helpers that send proof over the inbound eD2K TCP connection.
+    pub async fn tcp_firewall_check_helpers(&self, limit: usize) -> Vec<FirewallCheckHelper> {
+        self.firewall_check_helpers_with_version(limit, 7).await
+    }
+
+    async fn firewall_check_helpers_with_version(
+        &self,
+        limit: usize,
+        minimum_version: u8,
+    ) -> Vec<FirewallCheckHelper> {
         if limit == 0 {
             return Vec::new();
         }
@@ -286,7 +299,7 @@ impl DhtNode {
         contacts
             .into_iter()
             .filter(|contact| {
-                contact.kad_version >= 6
+                contact.kad_version >= minimum_version
                     && !contact.udp_firewalled
                     && contact.udp_port != 0
                     && contact.tcp_port != 0
@@ -729,6 +742,43 @@ mod tests {
         assert_eq!(helpers[0].tcp_port, 42011);
 
         assert!(dht.firewall_check_helpers(0).await.is_empty());
+        assert!(dht.tcp_firewall_check_helpers(1).await.is_empty());
+        let mut modern = Contact::new(
+            NodeId::from_bytes([0x45; 16]),
+            "192.0.2.15".parse().unwrap(),
+            42050,
+            42051,
+            7,
+        );
+        // A newer v6 helper must not consume the TCP selection limit.
+        modern.created_at -= std::time::Duration::from_secs(60);
+        dht.add_contact(modern).await.unwrap();
+        let tcp_helpers = dht.tcp_firewall_check_helpers(1).await;
+        assert_eq!(tcp_helpers.len(), 1);
+        assert_eq!(tcp_helpers[0].kad_version, 7);
+    }
+
+    #[tokio::test]
+    async fn firewall_probe_binding_rejects_dispatch_after_kad_restarts() {
+        let bind = SocketAddr::from((crate::test_bind_ip(), 0));
+        let dht = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind),
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let previous = dht.udp_probe_binding();
+        dht.set_running(false);
+        dht.set_running(true);
+        assert!(matches!(
+            dht.send_packet_for_probe_binding(
+                dht.bind_addr().unwrap(),
+                &emulebb_kad_proto::KadPacket::FirewalledAckRes,
+                previous
+            )
+            .await,
+            Err(DhtError::Net(emulebb_kad_net::NetError::RequestCancelled)),
+        ));
     }
 
     #[tokio::test]

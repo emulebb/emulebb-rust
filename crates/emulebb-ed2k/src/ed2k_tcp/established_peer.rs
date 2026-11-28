@@ -167,16 +167,15 @@ pub(in crate::ed2k_tcp) async fn record_established_kad_firewall_ack(
     context: &Ed2kEstablishedPeerContext,
     peer_ip: IpAddr,
     origin: Ed2kPeerConnectionOrigin,
+    payload: &[u8],
 ) -> bool {
-    // A daemon-dialed TCP socket proves no inbound reachability.
-    if origin != Ed2kPeerConnectionOrigin::InboundAccepted {
+    // Only the empty stock acknowledgement on an accepted inbound socket
+    // can settle a pending Kad round.
+    if !payload.is_empty() || origin != Ed2kPeerConnectionOrigin::InboundAccepted {
         return false;
     }
-    context
-        .kad_firewall
-        .lock()
-        .await
-        .record_tcp_open_ack(peer_ip, chrono::Utc::now())
+    let mut firewall = context.kad_firewall.lock().await;
+    context.dht.is_running() && firewall.record_tcp_open_ack(peer_ip, chrono::Utc::now())
 }
 
 /// Stock ignores unknown opcodes inside either recognized peer protocol after

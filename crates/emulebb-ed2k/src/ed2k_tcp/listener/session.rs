@@ -1358,8 +1358,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     &established_context,
                     peer_addr.ip(),
                     transport.origin(),
+                    &packet.payload,
                 )
                 .await;
+                valid_buddy_activity = accepted;
                 dump_ed2k_tcp_listener_meta(
                     peer_addr,
                     Some(transport.mode),

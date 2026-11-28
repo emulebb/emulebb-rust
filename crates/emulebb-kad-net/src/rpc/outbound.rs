@@ -275,7 +275,19 @@ impl RpcManager {
         packet: &KadPacket,
         work_class: RpcWorkClass,
     ) -> Result<(), NetError> {
-        self.send_with_class_for_request(addr, packet, work_class, None, None, &|| true)
+        self.send_with_class_when(addr, packet, work_class, &|| true)
+            .await
+    }
+
+    /// Send an untracked packet only if its owner still admits dispatch after pacing.
+    pub async fn send_with_class_when(
+        &self,
+        addr: SocketAddr,
+        packet: &KadPacket,
+        work_class: RpcWorkClass,
+        may_dispatch: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<(), NetError> {
+        self.send_with_class_for_request(addr, packet, work_class, None, None, may_dispatch)
             .await
     }
 
