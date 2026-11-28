@@ -178,7 +178,7 @@ pub use search_model::{
 pub use search_store::normalized_search_query;
 pub use shared_membership_store::ObservedRootChanged;
 pub use store::{InitialProfileStorage, MetadataStore};
-pub use text::normalize_search_text;
+pub use text::{canonical_profile_filename, normalize_search_text};
 pub use transfer_model::{
     MetadataDeliveryOutputReservation, MetadataDownloadJobPublication, MetadataDownloadRetirement,
     MetadataFileImportRecord, MetadataPartialShare, MetadataSharedSourceFailure,
