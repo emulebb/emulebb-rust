@@ -15,7 +15,7 @@ pub(super) struct Ed2kPayloadHashsets {
     pub aich_hashset: Ed2kAichHashset,
 }
 
-pub(super) fn expected_md4_hash_count(file_size: u64) -> u16 {
+pub(crate) fn expected_md4_hash_count(file_size: u64) -> u16 {
     if file_size == 0 {
         return 0;
     }

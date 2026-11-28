@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
 
-use crate::ed2k_transfer::{ED2K_PART_SIZE, Ed2kAichHashset};
+use crate::ed2k_transfer::{Ed2kAichHashset, expected_md4_hash_count};
 
 use super::super::{
     Ed2kFileIdentifier, Ed2kHashsetAnswer2, Ed2kHashsetRequestOptions, Ed2kMd4HashsetDecode,
@@ -45,21 +45,23 @@ pub(in crate::ed2k_tcp) fn encode_hashset_answer2(
     let mut payload = Vec::with_capacity(48);
     file_identifier.encode_into(&mut payload);
 
-    let include_md4 = md4_hashset.is_some_and(|hashset| {
+    // WHY: stock sets the MD4 flag only for a complete, nonempty set. The
+    // serving view reports availability independently of the identifier's size.
+    let md4_hashset = md4_hashset.filter(|hashset| {
         !hashset.is_empty()
-            || file_identifier
+            && file_identifier
                 .file_size
-                .is_some_and(|file_size| file_size > ED2K_PART_SIZE)
+                .is_some_and(|size| usize::from(expected_md4_hash_count(size)) == hashset.len())
     });
     let include_aich = aich_hashset.is_some();
     payload.push(
         Ed2kHashsetRequestOptions {
-            request_md4: include_md4,
+            request_md4: md4_hashset.is_some(),
             request_aich: include_aich,
         }
         .encode(),
     );
-    if let Some(hashset) = md4_hashset.filter(|_| include_md4) {
+    if let Some(hashset) = md4_hashset {
         encode_md4_hashset_body(&file_identifier.file_hash, hashset, &mut payload)?;
     }
     if let Some(hashset) = aich_hashset {
