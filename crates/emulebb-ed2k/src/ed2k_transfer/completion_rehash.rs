@@ -143,7 +143,7 @@ impl Ed2kTransferRuntime {
         if damaged_parts.is_empty() && manifest.verified_ranges == previous_ranges {
             return Ok(false);
         }
-        self.store_rechecked_manifest(&manifest, _guard.clone())
+        self.store_payload_verified_manifest(&manifest, _guard.clone())
             .await?;
         self.upsert_verified_catalog_entry(&manifest).await;
         tracing::warn!(
@@ -272,7 +272,7 @@ impl Ed2kTransferRuntime {
                 }
             }
 
-            self.store_rechecked_manifest(&manifest, _guard.clone())
+            self.store_payload_verified_manifest(&manifest, _guard.clone())
                 .await?;
             self.upsert_verified_catalog_entry(&manifest).await;
 
@@ -295,7 +295,7 @@ impl Ed2kTransferRuntime {
                 piece.ich_corrupted = false;
             }
             manifest.verified_ranges.clear();
-            self.store_rechecked_manifest(&manifest, _guard.clone())
+            self.store_payload_verified_manifest(&manifest, _guard.clone())
                 .await?;
             tracing::warn!(
                 event = "final_completion_aich_conflict",
@@ -339,7 +339,7 @@ impl Ed2kTransferRuntime {
         manifest.final_rehash_pending = false;
         manifest.payload_fingerprint = None;
         rebuild_verified_ranges(&mut manifest);
-        self.store_rechecked_manifest(&manifest, _guard.clone())
+        self.store_payload_verified_manifest(&manifest, _guard.clone())
             .await?;
         self.upsert_verified_catalog_entry(&manifest).await;
         tracing::warn!(
@@ -351,26 +351,6 @@ impl Ed2kTransferRuntime {
             "ED2K final completion rehash failed; damaged parts were requeued"
         );
         Ok(false)
-    }
-
-    async fn store_rechecked_manifest(
-        &self,
-        manifest: &Ed2kResumeManifest,
-        guard: super::store::ScopedLockGuard<emulebb_metadata::JobId>,
-    ) -> Result<()> {
-        let generation = manifest.aich_trust_generation;
-        let root = manifest.aich_root.clone();
-        let acquired = manifest.aich_hashset_acquired;
-        self.store_manifest_checked_unlocked(manifest, guard, move |stored| {
-            anyhow::ensure!(
-                stored.aich_trust_generation == generation
-                    && stored.aich_root == root
-                    && stored.aich_hashset_acquired == acquired,
-                "ED2K AICH authority changed during payload verification"
-            );
-            Ok(())
-        })
-        .await
     }
 }
 

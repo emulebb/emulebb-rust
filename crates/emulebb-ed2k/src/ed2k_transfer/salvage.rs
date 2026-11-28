@@ -304,9 +304,11 @@ impl Ed2kTransferRuntime {
 
         let mut verified = false;
         if bitmap.all_present() {
-            // Every block present: MD4 re-verify the whole part.
+            // Every block is present, so verify MD4 and available trusted AICH.
             let part_bytes = self
                 .read_part_raw_unlocked(token, part_start, part_len)
+                .await?;
+            self.refresh_payload_verification_identity(&mut manifest)
                 .await?;
             verified = verify_piece_against_manifest(&manifest, part_index, &part_bytes)?;
         }
@@ -323,10 +325,6 @@ impl Ed2kTransferRuntime {
             piece.state = Ed2kTransferState::Verified;
             piece.ich_corrupted = false;
             outcome = PieceWriteOutcome::Verified;
-            // Credit every recorded sender of the ICH-saved part (oracle
-            // `HashSinglePart` success on a corrupted part ->
-            // `m_CorruptionBlackBox.VerifiedData`, PartFile.cpp:5225).
-            self.cbb_record_verified_data(token, part_start, part_end);
         } else {
             piece.apply_block_bitmap(&bitmap);
             piece.state = if bitmap.all_present() {
@@ -370,7 +368,7 @@ impl Ed2kTransferRuntime {
 
         rebuild_verified_ranges(&mut manifest);
         super::mark_final_rehash_pending(&mut manifest);
-        self.store_manifest_unlocked(&manifest, _guard.clone())
+        self.store_part_verdict_unlocked(&manifest, _guard.clone(), &outcome, part_start..part_end)
             .await?;
         self.upsert_verified_catalog_entry(&manifest).await;
         Ok(outcome)
