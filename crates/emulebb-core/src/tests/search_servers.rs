@@ -1594,6 +1594,9 @@ async fn explicit_server_connect_targets_running_server_loop() {
         KadLocalStoreConfig::default(),
         SnoopQueueConfig::default(),
     );
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.kad_bind_addr.set_ip(Ipv4Addr::LOCALHOST.into());
+    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
     network.ed2k.server_endpoints = vec![
         "203.0.113.10:4661".to_string(),
         "203.0.113.20:4661".to_string(),
@@ -1681,6 +1684,9 @@ async fn explicit_server_connect_to_live_endpoint_is_idempotent() {
         KadLocalStoreConfig::default(),
         SnoopQueueConfig::default(),
     );
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.kad_bind_addr.set_ip(Ipv4Addr::LOCALHOST.into());
+    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
     network.ed2k.server_endpoints = vec!["203.0.113.20:4661".to_string()];
     let core = EmulebbCore::new_with_network(
         "test",
