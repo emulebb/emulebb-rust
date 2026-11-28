@@ -45,6 +45,17 @@ use super::{
 
 static NEXT_SERVER_SESSION_TRACE_ID: AtomicU64 = AtomicU64::new(1);
 
+fn server_dh_public_value(bytes: &[u8], prime: &BigUint) -> Result<BigUint> {
+    let public = BigUint::from_bytes_be(bytes);
+    // WHY: the endpoint values can reduce the shared secret to a fixed or
+    // two-element value. Valid stock peers retain the same fixed-width wire.
+    anyhow::ensure!(
+        public > BigUint::from(1u8) && public < prime - 1u8,
+        "invalid eD2K server obfuscation public value"
+    );
+    Ok(public)
+}
+
 #[derive(Debug)]
 pub(super) struct Ed2kPacket {
     pub(super) opcode: u8,
@@ -1007,7 +1018,7 @@ impl ServerSession {
                     self.endpoint
                 )
             })?;
-        let remote_public = BigUint::from_bytes_be(&remote_public_bytes);
+        let remote_public = server_dh_public_value(&remote_public_bytes, &prime)?;
         let shared_secret = remote_public.modpow(&secret, &prime);
         let shared_secret_bytes =
             biguint_to_fixed_be(&shared_secret, SERVER_OBFUSCATION_PUBLIC_KEY_LEN)?;
@@ -1464,6 +1475,25 @@ mod tests {
     use std::net::Ipv4Addr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn server_obfuscation_rejects_degenerate_public_values() {
+        let prime = BigUint::from_bytes_be(&SERVER_OBFUSCATION_PRIME_BYTES);
+        for value in [
+            BigUint::from(0u8),
+            BigUint::from(1u8),
+            &prime - 1u8,
+            prime.clone(),
+            &prime + 1u8,
+        ] {
+            let bytes = biguint_to_fixed_be(&value, SERVER_OBFUSCATION_PUBLIC_KEY_LEN).unwrap();
+            assert!(server_dh_public_value(&bytes, &prime).is_err());
+        }
+        for value in [BigUint::from(2u8), &prime - 2u8] {
+            let bytes = biguint_to_fixed_be(&value, SERVER_OBFUSCATION_PUBLIC_KEY_LEN).unwrap();
+            assert_eq!(server_dh_public_value(&bytes, &prime).unwrap(), value);
+        }
+    }
 
     #[test]
     fn server_connection_event_matches_the_converged_lifecycle_contract() {
