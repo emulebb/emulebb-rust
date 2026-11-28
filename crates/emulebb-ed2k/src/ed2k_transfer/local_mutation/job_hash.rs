@@ -46,7 +46,7 @@ impl LocalMutationRegistry {
                     .expected_size_bytes
                     .ok_or_else(|| anyhow!("MD4 callback needs admitted size"))?;
                 ensure!(
-                    hashes.len() == usize::from(transfer::hashset::expected_md4_hash_count(size)),
+                    hashes.len() == usize::from(transfer::hashset::expected_md4_hash_count(size)?),
                     "unexpected MD4 hashset length"
                 );
                 transfer::hashset::validate_md4_hashset(&job.file_hash, &hashes)?;

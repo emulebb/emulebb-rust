@@ -51,7 +51,8 @@ pub(in crate::ed2k_tcp) fn encode_hashset_answer2(
         !hashset.is_empty()
             && file_identifier
                 .file_size
-                .is_some_and(|size| usize::from(expected_md4_hash_count(size)) == hashset.len())
+                .and_then(|size| expected_md4_hash_count(size).ok())
+                .is_some_and(|count| usize::from(count) == hashset.len())
     });
     let include_aich = aich_hashset.is_some();
     payload.push(

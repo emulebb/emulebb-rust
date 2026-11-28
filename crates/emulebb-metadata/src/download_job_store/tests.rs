@@ -12,6 +12,43 @@ fn request(hash: u8, size: Option<u64>) -> DownloadJobRequest {
 }
 
 #[test]
+fn download_size_is_bounded_at_admission_and_metadata_discovery() {
+    let mut store = MetadataStore::in_memory().unwrap();
+    let rejected = request(0x61, Some(ED2K_MAX_FILE_SIZE + 1));
+    assert!(store.admit_download_job(&rejected).is_err());
+    assert!(
+        store
+            .latest_download_job(&rejected.file_hash)
+            .unwrap()
+            .is_none()
+    );
+
+    let accepted = request(0x62, Some(ED2K_MAX_FILE_SIZE));
+    let job = store.admit_download_job(&accepted).unwrap().job;
+    assert_eq!(job.expected_size_bytes, accepted.expected_size_bytes);
+
+    let unknown = store.admit_download_job(&request(0x63, None)).unwrap().job;
+    assert!(
+        store
+            .learn_download_job_size(unknown.token, ED2K_MAX_FILE_SIZE + 1)
+            .is_err()
+    );
+    assert!(
+        store
+            .download_job(unknown.token.job_id)
+            .unwrap()
+            .unwrap()
+            .expected_size_bytes
+            .is_none()
+    );
+    assert!(
+        store
+            .learn_download_job_size(unknown.token, ED2K_MAX_FILE_SIZE)
+            .unwrap()
+    );
+}
+
+#[test]
 fn first_accepted_name_is_atomic_and_survives_final_job_removal() {
     let mut store = MetadataStore::in_memory().unwrap();
     let mut wanted = request(0x61, None);

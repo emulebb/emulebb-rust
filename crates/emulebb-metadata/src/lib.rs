@@ -1,5 +1,8 @@
 //! SQLite metadata store for the Rust eMuleBB client.
 
+/// Maximum file size accepted by the stock eMule client (256 GiB).
+pub const ED2K_MAX_FILE_SIZE: u64 = 1 << 38;
+
 mod aich_recovery_store;
 mod app_settings_store;
 pub use app_settings_store::{MetadataAppSettings, MetadataSettingsWriteError};

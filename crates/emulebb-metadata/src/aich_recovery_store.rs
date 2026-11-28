@@ -157,7 +157,7 @@ pub(crate) fn write_set(
     const PART: u64 = 9_728_000;
     const BLOCK: u64 = 184_320;
     ensure!(
-        size > 0 && size <= 0x4000000000,
+        size > 0 && size <= crate::ED2K_MAX_FILE_SIZE,
         "invalid recovery file size"
     );
     ensure!(
