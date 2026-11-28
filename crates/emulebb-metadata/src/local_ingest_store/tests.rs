@@ -66,7 +66,6 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
         part_roots: vec![[0x22; 20]],
     };
     let epoch = AtomicU64::new(0);
-    let media = MetadataTransferMediaMetadata::default();
     // This is a real SQLite transaction-wide abort, not a pre-SQL mocked error.
     db.connection()
         .unwrap()
@@ -83,7 +82,6 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             MetadataLocalIngestContent {
                 content: &a,
                 recovery: &recovery,
-                media: &media,
             },
             None,
             &capture_jobs(&db, &a, None),
@@ -107,10 +105,15 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
         device_id: 1,
         inode_number: 3,
     };
-    let oversized = MetadataTransferMediaMetadata {
-        title: "x".repeat(65_537),
-        ..media.clone()
-    };
+    db.connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER oversized_ingest_projection AFTER INSERT ON main.known_files
+             BEGIN
+                 UPDATE known_files SET media_title=printf('%065537d',0) WHERE id=NEW.id;
+             END;",
+        )
+        .unwrap();
     // Projection validation must also run in the fallback transaction. No
     // mutation, index row or membership reassignment may survive this error.
     assert!(
@@ -118,7 +121,6 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             MetadataLocalIngestContent {
                 content: &b,
                 recovery: &recovery,
-                media: &oversized
             },
             Some(&old),
             &capture_jobs(&db, &b, Some(&old)),
@@ -139,6 +141,10 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             .unwrap()
             .is_some()
     );
+    db.connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER temp.oversized_ingest_projection;")
+        .unwrap();
 
     epoch.store(2, Ordering::Release);
     assert!(
@@ -146,7 +152,6 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             MetadataLocalIngestContent {
                 content: &b,
                 recovery: &recovery,
-                media: &media
             },
             Some(&old),
             &capture_jobs(&db, &b, Some(&old)),
@@ -163,7 +168,6 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             MetadataLocalIngestContent {
                 content: &b,
                 recovery: &recovery,
-                media: &media,
             },
             Some(&old),
             &capture_jobs(&db, &b, Some(&old)),
@@ -196,7 +200,6 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             MetadataLocalIngestContent {
                 content: &c,
                 recovery: &recovery,
-                media: &media
             },
             Some(&old),
             &capture_jobs(&db, &c, Some(&old)),
@@ -221,7 +224,6 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             MetadataLocalIngestContent {
                 content: &c,
                 recovery: &recovery,
-                media: &media
             },
             None,
             &capture_jobs(&db, &c, None),
@@ -251,7 +253,6 @@ fn savepoint_recovery_failure_preserves_owned_binding_without_recovery_rows() {
             MetadataLocalIngestContent {
                 content: &content,
                 recovery: &malformed,
-                media: &MetadataTransferMediaMetadata::default(),
             },
             None,
             &capture_jobs(&db, &content, None),
@@ -323,7 +324,6 @@ fn fallback_rechecks_binding_changed_after_actual_recovery_transaction_abort() {
                     parts: vec![vec![0x33; 40]],
                     part_roots: vec![[0x22; 20]],
                 },
-                media: &MetadataTransferMediaMetadata::default(),
             },
             Some(&worker_expected),
             &capture_jobs(&worker_db, &worker_stale, Some(&worker_expected)),
@@ -502,7 +502,6 @@ fn ingest_projection_and_copy_readers_skip_paired_exclusion_before_selecting_sib
             MetadataLocalIngestContent {
                 content: &sibling,
                 recovery: &recovery,
-                media: &MetadataTransferMediaMetadata::default(),
             },
             Some(&expected),
             &capture_jobs(&db, &sibling, Some(&expected)),
@@ -557,7 +556,6 @@ fn ingest_job_snapshot_fences_absence_and_generation_after_real_fallback_abort()
             MetadataLocalIngestContent {
                 content: &content,
                 recovery: &recovery,
-                media: &MetadataTransferMediaMetadata::default()
             },
             None,
             &absent,
@@ -587,7 +585,6 @@ fn ingest_job_snapshot_fences_absence_and_generation_after_real_fallback_abort()
             MetadataLocalIngestContent {
                 content: &input,
                 recovery: &recovery,
-                media: &MetadataTransferMediaMetadata::default(),
             },
             None,
             &captured,

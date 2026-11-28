@@ -151,6 +151,8 @@ struct State {
     #[cfg(test)]
     publication_gate: Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     #[cfg(test)]
+    media_gate: Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    #[cfg(test)]
     drain_pending: Option<oneshot::Sender<()>>,
     #[cfg(test)]
     wait_pending: Option<oneshot::Sender<()>>,
@@ -294,6 +296,15 @@ impl LocalMutationRegistry {
         release: std::sync::mpsc::Receiver<()>,
     ) {
         self.state.lock().unwrap().publication_gate = Some((reached, release));
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_media_gate(
+        &self,
+        reached: oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        self.state.lock().unwrap().media_gate = Some((reached, release));
     }
 
     #[cfg(test)]

@@ -4,7 +4,7 @@ use crate::{
     MetadataAichRecoverySet, MetadataIndexedFile, MetadataIndexedFileOrigin,
     MetadataLocalFileInstance, MetadataPartialShare, MetadataStore, MetadataTransferAichIdentity,
     MetadataTransferCatalogEntry, MetadataTransferMediaMetadata, MetadataVerifiedLocalContent,
-    NativePath, ObservedRootChanged,
+    NativeFileFingerprint, NativePath, ObservedRootChanged,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -15,7 +15,7 @@ std::thread_local! {
         = const { std::cell::RefCell::new(None) };
 }
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -25,11 +25,10 @@ pub struct MetadataIngestRoot {
     pub relative: PathBuf,
 }
 
-/// Borrowed, jointly verified content and its prepared recovery/media data.
+/// Borrowed, jointly verified content and its prepared recovery data.
 pub struct MetadataLocalIngestContent<'a> {
     pub content: &'a MetadataVerifiedLocalContent,
     pub recovery: &'a MetadataAichRecoverySet,
-    pub media: &'a MetadataTransferMediaMetadata,
 }
 
 #[derive(Debug)]
@@ -228,11 +227,7 @@ impl MetadataStore {
         index_type: Option<&str>,
         root_epoch: (&AtomicU64, u64),
     ) -> Result<MetadataIngestCommit> {
-        let MetadataLocalIngestContent {
-            content,
-            recovery,
-            media,
-        } = prepared;
+        let MetadataLocalIngestContent { content, recovery } = prepared;
         ensure!(
             content.file_size == recovery.size
                 && content.aich_root.as_deref() == Some(hex::encode(recovery.root).as_str()),
@@ -281,7 +276,6 @@ impl MetadataStore {
                 elapsed_ms = started.elapsed().as_millis(),
                 "ingest binding"
             );
-            Self::update_transfer_media_on_connection(&tx, &content.file_hash, media)?;
             for root in roots {
                 ensure!(
                     Self::admit_local_path_on_connection(
@@ -365,6 +359,41 @@ impl MetadataStore {
             });
         }
         unreachable!("fallback transaction does not write recovery")
+    }
+
+    /// Save derived tags only while the verified path still names this content.
+    pub fn update_verified_local_media(
+        &self,
+        file_hash: &str,
+        path: &Path,
+        fingerprint: &NativeFileFingerprint,
+        media: &MetadataTransferMediaMetadata,
+    ) -> Result<bool> {
+        let raw = crate::store::decode_fixed_hex(file_hash, 16, "ED2K hash")?;
+        let native = NativePath::from(path);
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        let bound: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM local_paths p
+                JOIN local_file_instances i ON i.path_id = p.id
+                JOIN known_files k ON k.id = i.known_file_id
+                WHERE p.platform = ?1 AND p.native_path = ?2
+                  AND i.verified_fingerprint = ?3 AND k.ed2k_hash = ?4
+             )",
+            params![
+                NativePath::platform(),
+                native.storage_bytes(),
+                fingerprint.storage_bytes(),
+                raw
+            ],
+            |row| row.get(0),
+        )?;
+        if !bound || !Self::update_transfer_media_on_connection(&tx, file_hash, media)? {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
     }
 }
 

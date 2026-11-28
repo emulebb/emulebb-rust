@@ -195,6 +195,43 @@ impl ContentPublication {
         self.demand.fetch_add(1, Ordering::AcqRel);
         self.notify.notify_waiters();
     }
+
+    /// Enrich an existing offer. The hash stripe also fences concurrent
+    /// catalog rebuilds, which read the same durable media fields.
+    pub(super) fn publish_local_media(
+        &self,
+        file_hash: &str,
+        path: &std::path::Path,
+        fingerprint: &emulebb_metadata::NativeFileFingerprint,
+        media: transfer::Ed2kMediaMetadata,
+    ) -> Result<()> {
+        // An unsupported alias must not erase tags learned through a sibling
+        // copy. No derived fields means there is no optional write to make.
+        if media == transfer::Ed2kMediaMetadata::default() {
+            return Ok(());
+        }
+        let hash = file_hash.parse::<emulebb_kad_proto::Ed2kHash>()?;
+        let _content =
+            transfer::store::scoped_lock(&self.locks, file_hash.to_owned()).blocking_lock_owned();
+        if transfer::ingest::native_file_fingerprint(path).as_ref() != Some(fingerprint) {
+            return Ok(());
+        }
+        let _stripe = self.eligibility.begin_mutation(&[hash.0])?;
+        let mut catalog = self.catalog.blocking_write();
+        let persisted = transfer::transfer_sql::media_to_metadata(
+            &media,
+            transfer::transfer_sql::MEDIA_METADATA_EXTRACTOR_VERSION,
+        );
+        if self
+            .metadata
+            .update_verified_local_media(file_hash, path, fingerprint, &persisted)?
+            && catalog.update_media(hash, media)
+        {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.notify();
+        }
+        Ok(())
+    }
     /// Short work retains the original guards. Only the physical phase releases
     /// them, retaining a dirty fence and receipt through capacity waits.
     pub(super) fn publish(
