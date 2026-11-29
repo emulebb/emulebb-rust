@@ -34,6 +34,26 @@ fn current_marker_cannot_hide_missing_indexes_triggers_or_wrong_columns() {
 }
 
 #[test]
+fn category_and_tag_names_are_immutable_public_ids() {
+    let store = MetadataStore::in_memory().unwrap();
+    let conn = store.connection().unwrap();
+    for table in ["categories", "library_tags"] {
+        conn.execute(&format!("INSERT INTO {table}(name) VALUES ('Sample')"), [])
+            .unwrap();
+        let update = format!("UPDATE {table} SET name=?1 WHERE name='Sample'");
+        for changed in ["sample", "Different"] {
+            assert!(conn.execute(&update, [changed]).is_err());
+        }
+        conn.execute(&update, ["Sample"]).unwrap();
+    }
+    conn.execute(
+        "UPDATE categories SET comment='Updated' WHERE name='Sample'",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
 fn every_child_foreign_key_has_a_leading_index() {
     let store = MetadataStore::in_memory().unwrap();
     let conn = store.connection().unwrap();
