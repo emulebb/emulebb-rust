@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The universal eMule daemon</strong><br />
-  Search eD2K and Kad, manage downloads in your browser, and keep large libraries shared and seeding over time.
+  Search eD2K and Kad, manage downloads in your browser, keep large libraries seeding, and automate through the authenticated REST API. Run the eD2K/Kad client on a small ARM machine, a desktop, a server or Android.
 </p>
 
 <p align="center">
@@ -28,10 +28,6 @@
 
 **Active beta.** Dated nightly prereleases are the current public testing
 channel. Prebuilt packages need no Rust toolchain.
-
-Run the daemon on a desktop, home server, small ARM system or Android device.
-Use the embedded WebUI from a browser or automate your setup through the
-authenticated REST API.
 
 ## What you can do
 
