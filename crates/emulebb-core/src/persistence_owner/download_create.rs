@@ -134,6 +134,7 @@ pub(super) async fn process(
                 &running,
                 &verifying,
                 &waiting,
+                |token| command.runtime.download_speed_bytes_per_sec(token),
             ))
         })
         .context("job admission completed; response projection failed")?;

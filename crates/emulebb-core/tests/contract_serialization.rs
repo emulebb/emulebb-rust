@@ -99,6 +99,7 @@ fn download_summary_has_decimal_identity_seconds_and_no_nested_execution_history
         name: "Sample.bin".into(),
         size_bytes: Some(4096),
         progress: Some(0.0),
+        download_rate_bytes_per_second: 0,
         intent: emulebb_metadata::DownloadIntent::Stopped,
         state: DownloadState::Stopped,
         waiting_reason: None,
@@ -116,6 +117,7 @@ fn download_summary_has_decimal_identity_seconds_and_no_nested_execution_history
             "name",
             "sizeBytes",
             "progress",
+            "downloadRateBytesPerSecond",
             "intent",
             "state",
             "waitingReason",
@@ -131,6 +133,7 @@ fn download_summary_has_decimal_identity_seconds_and_no_nested_execution_history
     assert_eq!(value["id"], json!("1"));
     assert_eq!(value["createdAt"], json!(1_700_000_000));
     assert_eq!(value["intent"], json!("stopped"));
+    assert_eq!(value["downloadRateBytesPerSecond"], json!(0));
 }
 
 fn score_breakdown() -> UploadScoreBreakdown {
