@@ -1975,10 +1975,14 @@ async fn assert_connected_udp_status_with_keepalive(keepalive: Option<Duration>)
         refresh().await.unwrap();
     }
     let mut packet = [0; 32];
-    let received = tokio::time::timeout(Duration::from_secs(1), status_socket.recv(&mut packet))
+    // WHY: the cadence uses virtual time, but this datagram arrives on a real
+    // socket. The paused clock can advance its timeout before the OS wakes us.
+    tokio::time::resume();
+    let received = tokio::time::timeout(Duration::from_secs(5), status_socket.recv(&mut packet))
         .await
         .expect("connected server did not receive its first UDP status request during commands")
         .unwrap();
+    tokio::time::pause();
     assert_eq!(received, 6);
     assert_eq!(
         packet[..2],
