@@ -1,4 +1,4 @@
-import type { Upload, LibraryFileDetail } from "../../src/api";
+import type { Upload, LibraryFileDetail, SearchItem } from "../../src/api";
 import { settingsFixture, settingsSurfaceFixture, applySettingsFixture } from "./settings";
 import type { Route } from "@playwright/test";
 
@@ -111,6 +111,7 @@ export function mockSnapshotFixture(): typeof snapshot {
 export function installMockApi(requests: RecordedApiRequest[]) {
   let currentSettings = settingsFixture();
   const library = [structuredClone(firstLibraryFile), structuredClone(secondLibraryFile)];
+  const searches: SearchItem[] = [];
   let nextRootId = 3;
   let roots = [
     { id: "1", path: "C:\\Sample\\Shared", watchEnabled: false, managed: false, shareable: true, accessible: true, scanRequired: false, lastScannedAt: null },
@@ -128,6 +129,25 @@ export function installMockApi(requests: RecordedApiRequest[]) {
       body: request.postData()
     });
 
+    const pageMeta = { apiVersion: "v1", nextCursor: null, hasMore: false };
+    if (path === "searches") {
+      if (request.method() === "POST") {
+        const data: SearchItem = {
+          id: String(searches.length + 1), query: request.postDataJSON().query, status: "queued", resultCount: 0,
+        };
+        searches.unshift(data);
+        await route.fulfill({ status: 201, json: { data } });
+      } else {
+        await route.fulfill({ json: { data: searches, meta: pageMeta } });
+      }
+      return;
+    }
+    const searchMatch = /^searches\/([0-9]+)(\/results)?$/.exec(path);
+    const search = searchMatch && searches.find((item) => item.id === searchMatch[1]);
+    if (request.method() === "GET" && search) {
+      await route.fulfill({ json: searchMatch[2] ? { data: [], meta: pageMeta } : { data: search } });
+      return;
+    }
     if (request.method() === "POST" && path === "diagnostics/bundles") {
       const body = request.postDataJSON();
       const valid = body.confirmCapture === true && Number.isInteger(body.maxBytes)
@@ -269,7 +289,7 @@ export function installMockApi(requests: RecordedApiRequest[]) {
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ data, ...(path === "searches" ? { meta: { apiVersion: "v1", nextCursor: null, hasMore: false } } : {}) })
+      body: JSON.stringify({ data })
     });
   };
 }
@@ -287,8 +307,6 @@ function dataFor(method: string, path: string): unknown {
       return snapshot.status.runtimeDiagnostics.downloadEvents;
     case "snapshot":
       return snapshot;
-    case "searches":
-      return snapshot.searches;
     case "kad/nodes":
       return { items: [] };
     case "logs":

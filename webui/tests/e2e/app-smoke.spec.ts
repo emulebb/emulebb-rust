@@ -527,6 +527,7 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
   const requests: RecordedApiRequest[] = [];
   await page.route("**/api/v1/**", installMockApi(requests));
 
+  await page.clock.install();
   await page.goto("/");
   await page.getByRole("link", { name: "Search" }).click();
   const searchPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Search" }) });
@@ -560,6 +561,8 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
   await expect(searchPanel.getByText("Search query must not contain control characters.")).toHaveCount(0);
   await startSearch.click();
   await expect(page.getByText("Search started")).toBeVisible();
+  await page.clock.fastForward(5_000);
+  await expect(page.getByText("Search started")).toHaveCount(0);
   const searchPost = requests.find((request) => request.method === "POST" && request.path === "searches");
   expect(searchPost).toBeDefined();
   expect(JSON.parse(searchPost?.body ?? "{}")).toEqual({

@@ -54,7 +54,7 @@ for (const width of [320, 390, 768, 1280]) {
         await expect(page.getByRole("navigation", { name: "Primary views" })).toBeHidden();
       } else {
         await expect(page.getByRole("navigation", { name: "Primary views" })).toBeVisible();
-        await expect(page.getByRole("link", { name: "Downloads", exact: true })).toHaveAccessibleDescription("2.0 KiB/s · 1 unfinished");
+        await expect(page.getByRole("link", { name: "Downloads", exact: true })).toHaveAccessibleDescription("1 unfinished");
         await expect(page.getByRole("button", { name: "Menu", exact: true })).toBeHidden();
       }
     }
