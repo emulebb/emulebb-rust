@@ -139,6 +139,7 @@ export type DownloadSummary = {
   name: string;
   sizeBytes: number | null;
   progress: number | null;
+  downloadRateBytesPerSecond: number;
   intent: "started" | "stopped";
   category: string | null;
   createdAt: number;

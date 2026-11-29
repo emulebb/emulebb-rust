@@ -32,10 +32,10 @@ describe("DownloadsView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     await screen.findByRole("button", { name: "Second page.bin" });
     expect(screen.queryByRole("button", { name: "First page.bin" })).not.toBeInTheDocument();
-    expect(getPage).toHaveBeenLastCalledWith("downloads?view=unfinished&limit=100&cursor=opaque-cursor", expect.any(AbortSignal));
+    expect(getPage).toHaveBeenLastCalledWith("downloads?view=all&limit=100&cursor=opaque-cursor", expect.any(AbortSignal));
     rerender(<DownloadsView {...props} refreshGeneration={1} />);
     await waitFor(() => expect(getPage).toHaveBeenCalledTimes(3));
-    expect(getPage).toHaveBeenLastCalledWith("downloads?view=unfinished&limit=100&cursor=opaque-cursor", expect.any(AbortSignal));
+    expect(getPage).toHaveBeenLastCalledWith("downloads?view=all&limit=100&cursor=opaque-cursor", expect.any(AbortSignal));
     fireEvent.input(screen.getByRole("combobox", { name: "Download view" }), { target: { value: "completed" } });
     await waitFor(() => expect(getPage).toHaveBeenLastCalledWith("downloads?view=completed&limit=100", expect.any(AbortSignal)));
   });
@@ -187,5 +187,6 @@ describe("DownloadsView", () => {
 
 function job(id: string, name: string): DownloadSummary {
   return { id, name, hash: "00112233445566778899aabbccddeeff", sizeBytes: 1, progress: 0,
-    intent: "started", state: "queued", waitingReason: "sources", category: null, createdAt: 1, updatedAt: 1, completedAt: null };
+    downloadRateBytesPerSecond: 0, intent: "started", state: "queued", waitingReason: "sources",
+    category: null, createdAt: 1, updatedAt: 1, completedAt: null };
 }

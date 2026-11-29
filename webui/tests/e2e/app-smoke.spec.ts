@@ -197,12 +197,12 @@ test("a background Downloads read failure preserves the selected details and vie
   await page.clock.install();
   await page.goto("/downloads");
   const row = page.getByRole("row").filter({ hasText: "Sample Transfer.bin" });
-  const download = row.getByRole("button", { name: "Sample Transfer.bin", exact: true });
+  await expect(page.getByRole("combobox", { name: "Download view" })).toHaveValue("all");
   for (const name of ["Start", "Stop", "Verify", "Remove from list", "Delete"]) {
     await expect(row.getByRole("button", { name, exact: true })).toBeVisible();
   }
   await expect(page.getByRole("heading", { name: "Download details" })).toHaveCount(0);
-  await download.click();
+  await row.getByRole("cell", { name: "2.0 KiB/s", exact: true }).click();
   const panel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Download details" }) });
   const detail = panel.locator(".workflow-facts");
   await expect(panel.getByText("Sample Transfer.bin", { exact: true })).toBeVisible();
@@ -329,6 +329,13 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
   await expect(page.getByRole("paragraph").filter({ hasText: "C:\\Sample\\Shared\\Hashing Now.bin" })).toBeVisible();
   await expect(page.getByRole("cell", { name: "C:\\Sample\\Shared\\Queued Next.bin", exact: true })).toBeVisible();
   await expect(page.locator("body")).not.toContainText("\\\\?\\");
+
+  await primaryViews.getByRole("link", { name: "Uploads", exact: true }).click();
+  const activeUploads = page.getByRole("table", { name: "Active Uploads" });
+  const uploadQueue = page.getByRole("table", { name: "Upload Queue" });
+  await expect(activeUploads.getByRole("columnheader", { name: "Speed" })).toBeVisible();
+  await expect(activeUploads.getByRole("cell", { name: "8.0 KiB/s", exact: true })).toBeVisible();
+  await expect(uploadQueue.getByRole("cell", { name: "0 B/s", exact: true })).toBeVisible();
 
   expect(requests.some((request) => request.path === "snapshot")).toBe(true);
 });
@@ -808,7 +815,8 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
     if (method === "POST" && path === `searches/2/results/13/download`) {
       record();
       downloadRows = [{ id: "2", hash: resultHash.toLowerCase(), name: "Linux Guide.pdf", state: "downloading",
-        sizeBytes: 1_048_576, progress: 4096 / 1_048_576, intent: "started", waitingReason: null, category: null, createdAt: 1, updatedAt: 1, completedAt: null }];
+        sizeBytes: 1_048_576, progress: 4096 / 1_048_576, downloadRateBytesPerSecond: 0,
+        intent: "started", waitingReason: null, category: null, createdAt: 1, updatedAt: 1, completedAt: null }];
       state.downloads = { unfinished: 1, completed: 0 };
       await fulfill(downloadRows[0]);
       return;

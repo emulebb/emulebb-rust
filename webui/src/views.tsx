@@ -292,8 +292,10 @@ export type DownloadsViewProps = {
 };
 
 /** Share download navigation, reads and mutations between the two layouts. */
-export function useDownloads(props: DownloadsViewProps, onSelectionChange?: () => void) {
-  const [view, setView] = useState("unfinished");
+export function useDownloads(props: DownloadsViewProps, options?: {
+  initialView: string; onSelectionChange: () => void;
+}) {
+  const [view, setView] = useState(options?.initialView ?? "unfinished");
   const [category, setCategory] = useState("");
   const [cursor, setCursor] = useState<string | null>(null);
   const [page, setPage] = useState<CursorPage<DownloadSummary> | null>(null);
@@ -310,7 +312,7 @@ export function useDownloads(props: DownloadsViewProps, onSelectionChange?: () =
       setSelectedId(id);
       setDetails(null);
       setDetailError("");
-      onSelectionChange?.();
+      options?.onSelectionChange();
     }
   };
   const linksError = transferLinksValidationError(ed2kLinks);
@@ -368,7 +370,7 @@ export function useDownloads(props: DownloadsViewProps, onSelectionChange?: () =
   const remove = (job: DownloadSummary, deleteData: boolean) => {
     if (!window.confirm(deleteData
       ? `Delete "${job.name}" and its owned download data? This cannot be undone.`
-      : `Remove "${job.name}"? Completed outputs are preserved; internal temporary pieces are retired.`)) return;
+      : `Remove "${job.name}" from the list? This keeps completed files and discards any partial download data.`)) return;
     void props.run(async () => {
       await props.client.controlDownloads("remove", [job.id], deleteData);
       props.onDownloadRemoved?.(job);
@@ -388,7 +390,7 @@ export function DownloadsView(props: DownloadsViewProps) {
     view, setView, category, setCategory, cursor, page, loading, listError,
     handoff, ed2kLinks, setEd2kLinks, stoppedCreate, setStoppedCreate, selectedId,
     details, detailError, selectDownload, linksError, consumeHandoff, changePage, createDownloads, remove
-  } = useDownloads(props, () => setBrowse(null));
+  } = useDownloads(props, { initialView: "all", onSelectionChange: () => setBrowse(null) });
   const [linksOpen, setLinksOpen] = useState(Boolean(handoff));
   useLayoutEffect(() => {
     if (handoff) setLinksOpen(true);
@@ -397,7 +399,7 @@ export function DownloadsView(props: DownloadsViewProps) {
     <section class="panel card">
       <div class="section-title"><div class="section-heading"><h2>Downloads</h2><UpdateWarning message={page ? listError : ""} /></div><div class="row-actions workflow-download-filters">
         <select class="form-select" aria-label="Download view" value={view} onInput={(event) => { setView(event.currentTarget.value); changePage(null); }}>
-          <option value="unfinished">Unfinished</option><option value="completed">Completed</option><option value="all">All downloads</option>
+          <option value="all">All downloads</option><option value="unfinished">Unfinished</option><option value="completed">Completed</option>
         </select>
         <select class="form-select" aria-label="Download category" value={category} onInput={(event) => { setCategory(event.currentTarget.value); changePage(null); }}>
           <option value="">All categories</option>{props.categories.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
@@ -416,14 +418,18 @@ export function DownloadsView(props: DownloadsViewProps) {
         </form>
         {linksError && <p class="field-error">{linksError}</p>}
       </div>
-      <TableScroll label="Downloads"><table class="table table-vcenter card-table workflow-table transfers-table" aria-label="Downloads"><thead><tr><th>Name</th><th>State</th><th>Progress</th><th>Category</th><th>Actions</th></tr></thead><tbody>
-        {(page?.data ?? []).map((job) => <tr key={job.id} class={selectedId === job.id ? "selected-row" : ""}>
-          <td><button type="button" class="link-button" onClick={() => selectDownload(job.id)}>{job.name}</button></td>
+      <TableScroll label="Downloads"><table class="table table-vcenter card-table workflow-table transfers-table" aria-label="Downloads"><thead><tr><th>Name</th><th>State</th><th>Progress</th><th>Speed</th><th>Category</th><th>Actions</th></tr></thead><tbody>
+        {(page?.data ?? []).map((job) => <tr key={job.id} class={selectedId === job.id ? "selected-row" : ""} onClick={(event) => {
+          if (event.target instanceof Element && !event.target.closest("button, select, a, input, textarea")) selectDownload(job.id);
+        }}>
+          <td><button type="button" class="download-name-button" aria-current={selectedId === job.id ? "true" : undefined}
+            onClick={() => selectDownload(job.id)}>{job.name}</button></td>
           <td><DownloadStateLabel download={job} /></td>
           <td>{job.progress === null ? <><span aria-hidden="true">—</span><span class="visually-hidden">Unknown progress</span></> : <div class="transfer-progress">
             <progress aria-label={`Progress for ${job.name}`} value={job.progress} max={1} />
             <span>{formatProgress(job)}</span>
           </div>}</td>
+          <td class="transfer-speed">{formatRate(job.downloadRateBytesPerSecond)}</td>
           <td><select class="form-select" aria-label={`Category for ${job.name}`} value={job.category ?? ""} onInput={(event) => void props.run(() => props.client.patch(`downloads/${job.id}`, { category: event.currentTarget.value || null }), "Category updated")}>
             <option value="">Uncategorized</option>{props.categories.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
           </select></td>
@@ -431,11 +437,12 @@ export function DownloadsView(props: DownloadsViewProps) {
             <Action title="Start" icon={<Play size={15} />} disabled={job.state === "completed"} onClick={() => void props.run(() => props.client.controlDownloads("start", [job.id]), "Download started")} />
             <Action title="Stop" icon={<Ban size={15} />} disabled={job.state === "completed" || job.intent === "stopped"} onClick={() => void props.run(() => props.client.controlDownloads("stop", [job.id]), "Download stopped")} />
             <Action title="Verify" icon={<RefreshCw size={15} />} onClick={() => void props.run(() => props.client.controlDownloads("verify", [job.id]), "Download verified")} />
-            <Action title="Remove from list" icon={<FileText size={15} />} onClick={() => remove(job, false)} />
+            <Action title="Remove from list" description="Remove from list, keep completed files, and discard partial data"
+              icon={<FileText size={15} />} onClick={() => remove(job, false)} />
             <Action title="Delete" icon={<Trash2 size={15} />} onClick={() => remove(job, true)} />
           </div></td>
         </tr>)}
-        {page?.data.length === 0 && <EmptyRow colSpan={5} text="No downloads." />}
+        {page?.data.length === 0 && <EmptyRow colSpan={6} text="No downloads." />}
       </tbody></table></TableScroll>
       <div class="workflow-results-pagination" role="group" aria-label="Download pages">
         <CursorControls cursor={cursor} nextCursor={page?.meta.nextCursor ?? null} loading={loading && !page} change={changePage} />
@@ -1598,7 +1605,7 @@ export function UploadsView(props: { refreshGeneration: number; client: RestClie
           <input class="form-control" value={filter} placeholder="Filter visible clients, files, hashes, software or state" onInput={(event) => setFilter(event.currentTarget.value)} />
           <select class="form-select" value={sort} onInput={(event) => setSort(event.currentTarget.value)}>
             <option value="rank">Rank</option>
-            <option value="rate">Rate</option>
+            <option value="rate">Speed</option>
             <option value="uploaded">Uploaded</option>
             <option value="wait">Wait</option>
             <option value="file">File</option>
@@ -1642,7 +1649,7 @@ function UploadTable(props: {
         <span>{props.rows.length} clients</span>
       </div>
       <TableScroll label={props.title}>
-        <table class="table table-vcenter card-table">
+        <table class="table table-vcenter card-table" aria-label={props.title}>
           <thead>
             <tr>
               <th>Client</th>
@@ -1650,7 +1657,7 @@ function UploadTable(props: {
               <th>Rank</th>
               <th>File</th>
               <th>Parts</th>
-              <th>Rate</th>
+              <th>Speed</th>
               <th>Uploaded</th>
               <th>Actions</th>
             </tr>
@@ -1671,7 +1678,7 @@ function UploadTable(props: {
                   <td>{upload.queueRank ?? ""}</td>
                   <td>{upload.requestedFileName ?? ""}</td>
                   <td>{uploadParts(upload)}</td>
-                  <td>{formatRate(upload.uploadRateBytesPerSec)}</td>
+                  <td class="transfer-speed">{formatRate(upload.uploadRateBytesPerSec)}</td>
                   <td>{formatBytes(upload.sessionUploadedBytes)}</td>
                   <td>
                     <div class="row-actions">
@@ -1712,7 +1719,7 @@ function UploadPeerInspector(props: { row?: UploadRow }) {
           <span>Queue rank</span><strong>{upload.queueRank ?? ""}</strong>
           <span>Score</span><strong>{upload.scoreBreakdown?.score ?? ""}</strong>
           <span>Wait time</span><strong>{formatDurationMs(upload.waitTimeSeconds * 1000)}</strong>
-          <span>Rate</span><strong>{formatRate(upload.uploadRateBytesPerSec)}</strong>
+          <span>Speed</span><strong>{formatRate(upload.uploadRateBytesPerSec)}</strong>
           <span>Uploaded</span><strong>{formatBytes(upload.sessionUploadedBytes)}</strong>
           <span>Upload duration</span><strong>{upload.uploadDurationSeconds == null ? "unknown" : formatDurationMs(upload.uploadDurationSeconds * 1000)}</strong>
         </div>
