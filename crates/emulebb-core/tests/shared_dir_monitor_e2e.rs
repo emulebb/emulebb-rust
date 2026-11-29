@@ -188,9 +188,13 @@ fn unique_test_dir(name: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("system clock before unix epoch")
         .as_nanos();
-    let root = std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
+    let root = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH")
         .map(PathBuf::from)
-        .map(|path| path.join("tmp"))
+        .or_else(|| {
+            std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
+                .map(PathBuf::from)
+                .map(|path| path.join("tmp"))
+        })
         .unwrap_or_else(std::env::temp_dir);
     let path = root.join(format!(
         "emulebb-core-{name}-{}-{stamp}",

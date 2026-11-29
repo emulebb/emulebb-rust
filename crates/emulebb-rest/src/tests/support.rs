@@ -227,6 +227,9 @@ fn same_clock_directory_allocations_are_isolated_and_preserve_existing_fixtures(
 }
 
 fn rust_test_tmp_root() -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH") {
+        return std::path::PathBuf::from(root);
+    }
     std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
         .map(std::path::PathBuf::from)
         .map(|root| root.join("tmp").join("emulebb-rust-tests"))

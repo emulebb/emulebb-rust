@@ -114,6 +114,9 @@ pub(crate) mod paths {
     }
 
     fn rust_test_tmp_root() -> PathBuf {
+        if let Some(root) = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH") {
+            return PathBuf::from(root);
+        }
         std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
             .map(PathBuf::from)
             .map(|root| root.join("tmp").join("emulebb-rust-tests"))
