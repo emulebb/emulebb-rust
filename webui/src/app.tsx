@@ -45,13 +45,14 @@ import {
   SharedFileIgnores,
   SettingsSurface,
   Snapshot,
+  Stats,
   DownloadSummary,
   DownloadEvent,
   DownloadEventRuntimeDiagnostics,
   Upload,
   VpnGuardStatus
 } from "./api";
-import { errorMessage, formatRate, numberField } from "./format";
+import { errorMessage, formatKiBRate } from "./format";
 import {
   type AppRoute,
   type Tab,
@@ -786,7 +787,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     }
   };
 
-  const stats = snapshot?.stats ?? snapshot?.status?.stats ?? {};
+  const stats: Partial<Stats> = snapshot?.status?.stats ?? {};
   const transfers = downloadPreview;
   const kad: KadStatus = snapshot?.kad ?? {};
   const serverStatus = snapshot?.status?.servers;
@@ -810,12 +811,8 @@ export function App({ appearance }: { appearance: Appearance }) {
         ? undefined
         : "disconnected";
   const unfinishedDownloads = snapshot?.downloads?.unfinished ?? 0;
-  const downloadRate = formatRate(
-    numberField(stats, "downloadRateBytesPerSec") ?? (numberField(stats, "downloadSpeedKiBps") ?? 0) * 1024
-  );
-  const uploadRate = formatRate(
-    numberField(stats, "uploadRateBytesPerSec") ?? (numberField(stats, "uploadSpeedKiBps") ?? 0) * 1024
-  );
+  const downloadRate = formatKiBRate(stats.downloadSpeedKiBps);
+  const uploadRate = formatKiBRate(stats.uploadSpeedKiBps);
   useEffect(() => {
     const original = document.title;
     if (route.mobile || authState !== "authenticated" || !snapshot) return;

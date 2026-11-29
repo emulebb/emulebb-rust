@@ -13,6 +13,10 @@ export function formatRate(value?: number): string {
   return `${formatBytes(value)}/s`;
 }
 
+export function formatKiBRate(value = 0): string {
+  return formatRate(value * 1024);
+}
+
 export function formatPercent(completed?: number, total?: number): string {
   if (!total || total <= 0) {
     return "0%";
