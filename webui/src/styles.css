@@ -42,7 +42,6 @@ button:focus-visible {
 }
 
 .btn:focus-visible,
-.tab:focus-visible,
 .table-wrap:focus-visible,
 .api-key:focus-within {
   outline: 2px solid var(--tblr-primary);
@@ -282,8 +281,18 @@ td {
   text-align: left;
 }
 
-.toolbar-downloads {
-  inline-size: 13rem;
+.header-transfer-rates {
+  display: grid;
+  gap: 0.125rem;
+  min-inline-size: 7rem;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.header-transfer-rates > span {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
 }
 
 .toolbar-item:hover {
@@ -382,18 +391,6 @@ td {
 .topbar-tabs a {
   flex: 0 0 auto;
   text-decoration: none;
-}
-
-.tab {
-  align-items: center;
-  border: 1px solid transparent;
-  border-radius: var(--tblr-border-radius);
-  color: var(--tblr-body-color);
-  display: inline-flex;
-  gap: 0.375rem;
-  min-height: 44px;
-  padding: 0.375rem 0.5rem;
-  white-space: nowrap;
 }
 
 .topbar-tabs a:hover,
@@ -1666,7 +1663,6 @@ td {
   button,
   .btn,
   .link-button,
-  .tab,
   input:not([type="checkbox"]):not([type="radio"]),
   select,
   textarea,
