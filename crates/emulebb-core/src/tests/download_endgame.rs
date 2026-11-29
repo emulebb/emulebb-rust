@@ -432,7 +432,7 @@ async fn qualify(winner: Role, geometry: Geometry) {
             bind_ip: Ipv4Addr::LOCALHOST,
             egress_route: emulebb_ed2k::networking::EgressRoute::default(),
             peer: &prefix_source,
-            hello_identity,
+            hello_identity: hello_identity.clone(),
             secure_ident: &ident,
             transfer_runtime: &runtime,
             display_name: "endgame.bin".into(),
