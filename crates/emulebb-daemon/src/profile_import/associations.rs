@@ -116,7 +116,7 @@ impl ArchiveAssociations {
             let Some(kind) = compare_name(name, &archived.display_name) else {
                 return Ok(false);
             };
-            let path = emulebb_ed2k::long_path::long_path(&path);
+            let path = emulebb_ed2k::long_path::long_path(path);
             let Some((fingerprint, evidence)) = opened_identity(&path) else {
                 return Ok(false);
             };
@@ -203,7 +203,7 @@ impl ArchiveAssociations {
         else {
             return Ok(Unmatched);
         };
-        let path = emulebb_ed2k::long_path::long_path(&path);
+        let path = emulebb_ed2k::long_path::long_path(path);
         let Some((fingerprint, evidence)) = opened_identity(&path) else {
             return Ok(Unavailable);
         };
