@@ -1,0 +1,4 @@
+# Windows packages must start on systems without a separate VC++ runtime.
+# cc-rs consumes crt-static from CARGO_CFG_TARGET_FEATURE for native builds.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
