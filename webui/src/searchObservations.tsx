@@ -1,5 +1,79 @@
-import { useEffect, useState } from "preact/hooks";
+import { createPortal } from "preact/compat";
+import { useEffect, useId, useState } from "preact/hooks";
 import { type CursorPage, type RestClient, type SearchObservation } from "./api";
+
+function observationPath(session: string, claim: string) {
+  return `searches/${session}/results/${claim}/observations`;
+}
+
+export function ReportedNameTooltip(props: {
+  client: RestClient; session?: string; claim: string; name: string;
+}) {
+  const id = useId();
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const [page, setPage] = useState<CursorPage<SearchObservation> | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!anchor || !props.session) return;
+    const controller = new AbortController();
+    const dismiss = () => setAnchor(null);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") dismiss();
+    };
+    setPage(null);
+    setFailed(false);
+    void props.client.getPage<SearchObservation>(
+      `${observationPath(props.session, props.claim)}?limit=50`, controller.signal
+    ).then((value) => {
+      if (!controller.signal.aborted) setPage(value);
+    }).catch(() => {
+      if (!controller.signal.aborted) setFailed(true);
+    });
+    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", dismiss);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      controller.abort();
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [anchor, props.client, props.session, props.claim]);
+
+  if (!props.session) return <strong>{props.name}</strong>;
+  const rect = anchor?.getBoundingClientRect();
+  const names = [...new Set(page?.data.map((row) => row.rawName).filter((name): name is string => Boolean(name?.trim())))];
+  const width = Math.min(360, window.innerWidth - 16);
+  const above = rect && rect.bottom > window.innerHeight / 2;
+  return <><strong tabIndex={0} aria-describedby={anchor ? id : undefined}
+    onFocus={(event) => setAnchor(event.currentTarget)}
+    onBlur={() => setAnchor(null)}
+    onMouseEnter={(event) => setAnchor(event.currentTarget)}
+    onMouseLeave={(event) => {
+      const tooltip = document.getElementById(id);
+      if (event.relatedTarget instanceof Node && tooltip?.contains(event.relatedTarget)) return;
+      if (document.activeElement !== event.currentTarget) setAnchor(null);
+    }}>
+    {props.name}</strong>
+    {rect && createPortal(
+      <div id={id} role="tooltip" class="reported-name-tooltip" style={{
+        width,
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
+        ...(above ? { bottom: window.innerHeight - rect.top } : { top: rect.bottom })
+      }} onMouseLeave={(event) => {
+        if (event.relatedTarget instanceof Node && anchor?.contains(event.relatedTarget)) return;
+        if (document.activeElement !== anchor) setAnchor(null);
+      }}>
+        <strong>Reported file names</strong>
+        {failed ? <div>Could not load reported names.</div> : !page ? <div>Loading…</div> :
+          names.length > 0 ? <ul>{names.slice(0, 6).map((name) => <li key={name}>{name}</li>)}</ul> :
+            <div>No names reported.</div>}
+        {(names.length > 6 || page?.meta.hasMore) && <div>Open Details to see more.</div>}
+      </div>,
+      document.body
+    )}
+  </>;
+}
 
 /** One selected result and one bounded provenance page; no accumulated row cache. */
 export function SearchObservations(props: {
@@ -18,7 +92,7 @@ export function SearchObservations(props: {
     const query = new URLSearchParams({ limit: "50" });
     if (cursor) query.set("cursor", cursor);
     void props.client.getPage<SearchObservation>(
-      `searches/${props.session}/results/${props.claim}/observations?${query}`
+      `${observationPath(props.session, props.claim)}?${query}`
     ).then((value) => { if (!cancelled) setPage(value); })
       .catch((failure: unknown) => { if (!cancelled) setError(failure instanceof Error ? failure.message : String(failure)); })
       .finally(() => { if (!cancelled) setLoading(false); });

@@ -540,7 +540,7 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
   await searchPanel.getByPlaceholder("Search query").fill(" alpha   beta ");
   await searchPanel.locator("select").nth(0).selectOption("kad");
   await searchPanel.locator("select").nth(1).selectOption("arc");
-  await searchPanel.getByText("Advanced search filters").click();
+  await expect(searchPanel.getByRole("group", { name: "Advanced search filters" })).toBeVisible();
   await searchPanel.getByPlaceholder("Extension").fill(" zip ");
   await searchPanel.getByPlaceholder("Minimum complete sources").fill("2");
   await searchPanel.getByPlaceholder("Minimum bitrate (kbps)").fill("192");
@@ -874,7 +874,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   await expect(searchSessions).toHaveValue("1");
   await expect(searchPanel.getByText("Older Result.bin")).toBeVisible();
   await searchPanel.getByPlaceholder("Search query").fill("linux");
-  await searchPanel.getByText("Advanced search filters").click();
+  await expect(searchPanel.getByRole("group", { name: "Advanced search filters" })).toBeVisible();
   await searchPanel.getByPlaceholder("Extension").fill("pdf");
   await searchPanel.getByPlaceholder("Maximum bytes").fill("5242879");
   await searchPanel.getByRole("button", { name: "Start" }).click();
@@ -894,7 +894,12 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   await expect(searchPanel.getByText("Extension: .pdf")).toBeVisible();
   await expect(resultRow).toContainText("2 complete");
   await expect(resultRow).toContainText("4/5");
-  const observationsButton = resultRow.getByRole("button", { name: "Observations", exact: true });
+  await resultRow.getByText("Linux Guide.pdf", { exact: true }).focus();
+  const namesTooltip = page.getByRole("tooltip");
+  await expect(namesTooltip).toContainText("Linux Manual.pdf");
+  await page.keyboard.press("Escape");
+  await expect(namesTooltip).toHaveCount(0);
+  const observationsButton = resultRow.getByRole("button", { name: "Show result details", exact: true });
   await observationsButton.click();
   await expect(page.locator("#search-observations-panel")).toBeFocused();
   const observations = page.getByRole("region", { name: "Search result observations", exact: true });
@@ -915,8 +920,8 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
     new URLSearchParams(request.query).get("sort") === "rating" &&
     new URLSearchParams(request.query).get("order") === "desc"
   )).toBe(true);
-  await resultRow.getByRole("button", { name: "Download" }).click();
-  await expect(page.getByText("Download queued")).toBeVisible();
+  await searchPanel.getByRole("button", { name: "Download this page" }).click();
+  await expect(page.getByText("1 queued · 0 skipped · 0 failed")).toBeVisible();
 
   page.once("dialog", async (dialog) => {
     expect(dialog.message()).toContain("Delete this search session");
