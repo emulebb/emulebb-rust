@@ -18,6 +18,19 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some()
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var("PROFILE").as_deref() == Ok("release")
+    {
+        // WHY: an ambient RUSTFLAGS override can bypass the target Cargo config.
+        // Fail the release build before it produces a ZIP that needs the VC++ runtime.
+        let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+        assert!(
+            features.split(',').any(|feature| feature == "crt-static"),
+            "Windows MSVC release builds require target-feature=+crt-static"
+        );
+    }
+
     // The existing manifest integration runs on Windows hosts. Version and
     // icon resources use the Windows SDK for the supported MSVC targets.
     #[cfg(windows)]
