@@ -132,6 +132,19 @@ jobs:
       publish: ${{ github.event_name == 'schedule' || inputs.publish }}
     secrets: inherit
 
+  distribution-candidates:
+    name: Build optional distribution candidates
+    needs: [prepare, package]
+    # WHY: use only a published release's exact bytes. Optional packages cannot
+    # delay, replace, or invalidate the verified nightly assets.
+    if: ${{ needs.package.result == 'success' && (github.event_name == 'schedule' || inputs.publish) }}
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@ebe9436999d14250b9275dd674963cdc00afcb8c
+    permissions:
+      contents: read
+    with:
+      release_version: ${{ needs.prepare.outputs.version }}
+      builder_ref: ebe9436999d14250b9275dd674963cdc00afcb8c
+
   apk-diagnostic:
     name: Read-only original APK diagnostic replay
     if: >-

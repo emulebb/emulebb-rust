@@ -142,7 +142,11 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
         self.assertNotIn("needs", self.diagnostic)
         self.assertNotIn("secrets", self.diagnostic)
         self.assertNotIn("uses", self.diagnostic)
-        self.assertEqual(set(self.jobs), {"prepare", "verify-source", "package", "apk-diagnostic"})
+        self.assertEqual(set(self.jobs), {"prepare", "verify-source", "package", "distribution-candidates", "apk-diagnostic"})
+        distribution = self.jobs["distribution-candidates"]
+        self.assertEqual(distribution["needs"], ["prepare", "package"])
+        self.assertEqual(distribution["permissions"], {"contents": "read"})
+        self.assertEqual(distribution["uses"].rpartition("@")[2], distribution["with"]["builder_ref"])
         for step in self.diagnostic["steps"]:
             self.assertNotIn("continue-on-error", step)
             self.assertNotIn("EMULEBB_ANDROID_KEYSTORE", str(step))

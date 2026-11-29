@@ -390,6 +390,14 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str) -> 
             lines.extend(("| Platform | Download |", "|---|---|"))
             lines.extend(f"| {platform} | {downloads} |" for platform, downloads in rows)
             lines.append("")
+    if data.get("channel") == "nightly":
+        build_run = f"https://github.com/{repository}/actions/runs/{data['workflow']['runId']}#artifacts"
+        lines.extend((
+            "### Optional GitHub builds", "",
+            "| Packages | GitHub Actions downloads |", "|---|---|",
+            f"| Windows catalogs, RPM, Arch, Alpine, OpenWrt, Universal2, NAS and F-Droid | [Build artifacts for this nightly]({build_run}) |",
+            "", "Successful candidate builds appear after the release is published. GitHub Actions artifacts expire.", "",
+        ))
     if data["images"]:
         lines.extend(("### Container images", "", "| Variant | Platforms | Immutable image |", "|---|---|---|"))
         for variant, image in sorted(data["images"].items()):

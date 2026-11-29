@@ -531,6 +531,13 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "requires candidate format 5"):
             PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
 
+    def test_nightly_links_to_candidate_builds_from_the_same_run(self) -> None:
+        data = self.inventory(("windows-x64.zip",))
+        data["channel"] = "nightly"
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        self.assertIn("| Packages | GitHub Actions downloads |", rendered)
+        self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
+
     def test_absent_platforms_and_empty_groups_are_omitted(self) -> None:
         data = self.inventory(("windows-x64.zip",))
         stem = f"emulebb-rust-v{self.version}-"
