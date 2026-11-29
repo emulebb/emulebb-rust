@@ -1,4 +1,8 @@
 use super::*;
+use crate::ed2k_tcp::tests::listener_fixture::{
+    ListenerTestRuntime, connect_peer_and_exchange_hello, listener_hello_identity,
+    peer_hello_identity,
+};
 
 /// A part that fails MD4 verification must trigger an OP_AICHREQUEST to the
 /// peer (master `CPartFile::HashSinglePart` failure -> `RequestAICHRecovery`),
@@ -16,8 +20,16 @@ async fn solicited_recovery_answer_is_consumed_once_on_the_download_session() {
 }
 
 async fn exercise_recovery(answer_request: bool) {
-    let root = unique_test_dir("ed2k-corrupt-part-aich-request");
-    let transfer_runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let mut inbound = ListenerTestRuntime::new(
+        "ed2k-corrupt-part-aich-request",
+        listener_hello_identity(),
+        [0x25; 16],
+        0x1122_3344,
+    )
+    .await;
+    let transfer_runtime = Arc::clone(&inbound.transfer_runtime);
+    let inbound_session =
+        answer_request.then(|| (inbound.peer_addr, inbound.spawn_listener_connections(1)));
     // 200 KB single-part file: larger than EMBLOCKSIZE so the master recovery
     // guard (file_size > PARTSIZE * part + EMBLOCKSIZE) admits part 0.
     let payload = vec![0x5A; 200 * 1024];
@@ -41,6 +53,7 @@ async fn exercise_recovery(answer_request: bool) {
     let peer_addr = listener.local_addr().unwrap();
     let peer_public_key = test_peer_secure_ident();
     let payload_len = payload.len() as u64;
+    let recovery_runtime = Arc::clone(&transfer_runtime);
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
 
@@ -88,13 +101,27 @@ async fn exercise_recovery(answer_request: bool) {
         assert_eq!(request.file_hash, file_hash);
         assert_eq!(request.part, 0);
         assert_eq!(request.master_hash, trusted_root);
-        if answer_request {
+        if let Some((inbound_addr, inbound_task)) = inbound_session {
+            let response =
+                crate::ed2k_tcp::encode_aich_recovery_answer(&file_hash, 0, trusted_root, &proof);
+            let mut other_peer =
+                connect_peer_and_exchange_hello(inbound_addr, peer_hello_identity()).await;
+            other_peer.write_all(&response).await.unwrap();
+            // The INFO reply witnesses that the unrelated listener processed
+            // the preceding proof before the requesting session gets it.
+            other_peer
+                .write_all(&encode_packet(OP_EMULEPROT, OP_EMULEINFO, &[0]))
+                .await
+                .unwrap();
+            read_until_opcode(&mut other_peer, OP_EMULEPROT, OP_EMULEINFOANSWER).await;
+            assert_eq!(recovery_runtime.recovery_payload_reads(), 0);
+            drop(other_peer);
+            inbound_task.await.unwrap();
+
             let wrong_file = emulebb_kad_proto::Ed2kHash([0; 16]);
             let mismatched =
                 crate::ed2k_tcp::encode_aich_recovery_answer(&wrong_file, 0, trusted_root, &proof);
             stream.write_all(&mismatched).await.unwrap();
-            let response =
-                crate::ed2k_tcp::encode_aich_recovery_answer(&file_hash, 0, trusted_root, &proof);
             stream.write_all(&response).await.unwrap();
             stream.write_all(&response).await.unwrap();
             stream.shutdown().await.unwrap();
