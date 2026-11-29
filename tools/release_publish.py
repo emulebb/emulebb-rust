@@ -335,6 +335,9 @@ def archive_identity_reader(args: argparse.Namespace):
 
 def release_download_guidance(data: dict, layout: dict, candidate_name: str) -> str:
     """Render downloads from the verified inventory and exact OCI identities."""
+    if data.get("formatVersion") != 5:
+        raise RuntimeError("Release download guidance requires candidate format 5")
+
     version = data["releaseVersion"]
     stem = f"emulebb-rust-v{version}-"
     names = {artifact["name"] for artifact in data["artifacts"]}
@@ -356,24 +359,31 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str) -> 
             heading = "Portable Linux musl" if platform.endswith("-musl") else "Native packages"
             groups[heading].append((platforms.get(platform, platform), " · ".join(map(link, present))))
             payloads.update(present)
-    android = [item for item in data.get("experimentalAndroid", []) if item["asset"] in names]
-    if android:
-        groups["Experimental Android native packages"] = [
-            (item["abi"], link(item["asset"])) for item in android
-        ]
-        payloads.update(item["asset"] for item in android)
-    apk = data.get("experimentalAndroidApk")
+    apk = data.get("androidApk")
     if isinstance(apk, dict) and apk.get("asset") in names:
         groups["Android application"] = [("Android 12+ · ARM64 and x86_64", link(apk["asset"], "Signed universal APK"))]
         payloads.add(apk["asset"])
+    android = [item for item in data.get("androidNativePackages", []) if item["asset"] in names]
+    if android:
+        groups["Android native shell archives"] = [
+            (item["abi"], link(item["asset"])) for item in android
+        ]
+        payloads.update(item["asset"] for item in android)
 
     lines = ["<!-- emulebb-release-downloads:start -->", "## Downloads", ""]
     for heading, rows in groups.items():
         if rows:
             lines.extend((f"### {heading}", ""))
-            if heading == "Experimental Android native packages":
+            if heading == "Android application":
                 lines.extend((
-                    "Experimental native CLI developer archives. Their evidence covers compilation and ELF checks; APK runtime qualification is recorded separately.",
+                    "Start the foreground service manually, including after reboot.",
+                    "The published APK passed emulator runtime qualification.",
+                    "See the [Android installation guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#android-application).",
+                    "",
+                ))
+            if heading == "Android native shell archives":
+                lines.extend((
+                    "The shell archives have compilation and ELF checks. Runtime qualification is recorded separately for the APK.",
                     "Read the bundled `emulebb-rust/README.txt` before use.",
                     "",
                 ))
