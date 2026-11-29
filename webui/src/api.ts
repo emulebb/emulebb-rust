@@ -62,10 +62,8 @@ export type DownloadResources = {
 };
 
 export type Stats = {
-  downloadRateBytesPerSec?: number;
-  uploadRateBytesPerSec?: number;
-  downloadSpeedKiBps?: number;
-  uploadSpeedKiBps?: number;
+  downloadSpeedKiBps: number;
+  uploadSpeedKiBps: number;
   downloadResources: DownloadResources;
   activeUploads?: number;
   waitingUploads?: number;
@@ -727,7 +725,6 @@ export type IpFilterStatus = {
 export type Snapshot = {
   app?: AppInfo;
   status?: Status;
-  stats?: Stats;
   downloads?: { unfinished: number; completed: number };
   kad?: KadStatus;
   uploads?: Upload[];

@@ -72,6 +72,7 @@ import {
   firewallLabel,
   formatBytes,
   formatDurationMs,
+  formatKiBRate,
   formatPercent,
   formatProgress,
   formatRate,
@@ -124,11 +125,11 @@ export function Overview(props: {
     <section class="view-grid">
       <Metric
         label="Download"
-        value={formatRate(numberField(props.stats, "downloadRateBytesPerSec") ?? kibToBytes(numberField(props.stats, "downloadSpeedKiBps")))}
+        value={formatKiBRate(props.stats.downloadSpeedKiBps)}
       />
       <Metric
         label="Upload"
-        value={formatRate(numberField(props.stats, "uploadRateBytesPerSec") ?? kibToBytes(numberField(props.stats, "uploadSpeedKiBps")))}
+        value={formatKiBRate(props.stats.uploadSpeedKiBps)}
       />
       <Metric label="Downloads" value={props.snapshot?.downloads ? `${props.snapshot.downloads.unfinished} unfinished / ${props.snapshot.downloads.completed} completed` : "n/a"} />
       <Metric label="Download work" value={resources ? `${resources.active} active / ${resources.preparing} preparing / ${resources.waiting} waiting` : "n/a"} />
@@ -3021,8 +3022,4 @@ function CompactTransferList(props: { transfers: DownloadSummary[] }) {
       ))}
     </div>
   );
-}
-
-function kibToBytes(value?: number): number | undefined {
-  return value === undefined ? undefined : value * 1024;
 }
