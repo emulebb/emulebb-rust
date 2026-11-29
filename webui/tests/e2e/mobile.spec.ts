@@ -32,8 +32,8 @@ for (const width of [320, 390]) {
       }
       if (path === "downloads/stop" || path === "downloads/start") {
         controls.push(path);
-        job = path === "downloads/stop" ? { ...job, intent: "stopped", state: "stopped", waitingReason: null }
-          : { ...job, intent: "started", state: "downloading", waitingReason: null };
+        job = path === "downloads/stop" ? { ...job, intent: "stopped", state: "stopped", waitingReason: null, downloadRateBytesPerSecond: 0 }
+          : { ...job, intent: "started", state: "downloading", waitingReason: null, downloadRateBytesPerSecond: 2048 };
         return route.fulfill({ json: { data: [{ id: job.id, status: "accepted" }] } });
       }
       return mock(route);

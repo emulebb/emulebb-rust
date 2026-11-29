@@ -99,7 +99,8 @@ const secondLibraryFile: LibraryFileDetail = {
 
 export function mockDownloadFixture() {
   return [{ id: "1", hash: transferHash.toLowerCase(), name: "Sample Transfer.bin", state: "downloading" as const, waitingReason: null,
-    intent: "started" as const, progress: 0.25, sizeBytes: 4096, category: "Sample-Category", createdAt: 1, updatedAt: 1, completedAt: null }];
+    intent: "started" as const, progress: 0.25, downloadRateBytesPerSecond: 2048,
+    sizeBytes: 4096, category: "Sample-Category", createdAt: 1, updatedAt: 1, completedAt: null }];
 }
 
 /** Fresh mutable dashboard state for stateful browser workflow tests. */

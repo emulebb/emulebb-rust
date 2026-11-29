@@ -859,12 +859,6 @@ td {
     background-color: var(--tblr-bg-surface-secondary);
   }
 
-  .transfers-table .link-button {
-    font-weight: 600;
-    text-align: start;
-    overflow-wrap: anywhere;
-  }
-
   .transfers-table .status-pill {
     white-space: nowrap;
   }
@@ -1276,6 +1270,25 @@ td {
   background: transparent;
   color: var(--tblr-link-hover-color);
   text-decoration: underline;
+}
+
+.download-name-button {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  padding: 0;
+  text-align: start;
+}
+
+.transfers-table tbody tr:has(.download-name-button) > td {
+  cursor: pointer;
+}
+
+.transfer-speed {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .selected-row {
