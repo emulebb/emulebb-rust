@@ -445,6 +445,14 @@ fn demote_manifest_after_payload_reset(manifest: &mut Ed2kResumeManifest) {
 }
 
 fn compute_final_rehash(path: &Path, expected_size: u64) -> Result<FinalRehashComputation> {
+    compute_final_rehash_with_reader(path, expected_size, File::read_exact)
+}
+
+fn compute_final_rehash_with_reader(
+    path: &Path,
+    expected_size: u64,
+    mut read_payload: impl FnMut(&mut File, &mut [u8]) -> std::io::Result<()>,
+) -> Result<FinalRehashComputation> {
     let part_count = expected_size.div_ceil(ED2K_PART_SIZE);
     let path_metadata = path
         .symlink_metadata()
@@ -487,7 +495,7 @@ fn compute_final_rehash(path: &Path, expected_size: u64) -> Result<FinalRehashCo
         let mut readable = true;
         while part_remaining > 0 {
             let chunk_len = usize::try_from(part_remaining.min(buffer.len() as u64)).unwrap_or(0);
-            match file.read_exact(&mut buffer[..chunk_len]) {
+            match read_payload(&mut file, &mut buffer[..chunk_len]) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
                     readable = false;
@@ -596,4 +604,36 @@ fn compute_final_rehash(path: &Path, expected_size: u64) -> Result<FinalRehashCo
         aich_part_hashes,
         payload_fingerprint,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ed2k_transfer::{build_aich_hashset_from_payload, build_md4_hashset_from_payload},
+        paths::unique_test_dir,
+    };
+
+    #[test]
+    fn final_rehash_reads_the_payload_once_for_both_hashes() {
+        let root = unique_test_dir("ed2k-final-rehash-read-count");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("sample.bin");
+        let size = ED2K_PART_SIZE + 7;
+        std::fs::write(&path, vec![0x46; usize::try_from(size).unwrap()]).unwrap();
+
+        let (expected_md4, _) = build_md4_hashset_from_payload(&path, size).unwrap();
+        let expected_aich = build_aich_hashset_from_payload(&path, size).unwrap();
+        let mut bytes_read = 0;
+        let rehash = compute_final_rehash_with_reader(&path, size, |file, bytes| {
+            file.read_exact(bytes)?;
+            bytes_read += bytes.len() as u64;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(rehash.file_hash, Some(expected_md4.0));
+        assert_eq!(rehash.recovery.unwrap().root, expected_aich.master_hash);
+        assert_eq!(bytes_read, size);
+    }
 }
