@@ -171,6 +171,7 @@ async fn unknown_size_projection_has_canonical_identity_shape_and_seconds() {
         "name",
         "sizeBytes",
         "progress",
+        "downloadRateBytesPerSecond",
         "intent",
         "state",
         "waitingReason",
@@ -194,6 +195,7 @@ async fn unknown_size_projection_has_canonical_identity_shape_and_seconds() {
     assert_eq!(value["hash"], job.file_hash);
     assert!(value["sizeBytes"].is_null());
     assert!(value["progress"].is_null());
+    assert_eq!(value["downloadRateBytesPerSecond"], 0);
     assert_eq!(value["state"], "waiting-metadata");
     assert!(value["waitingReason"].is_null());
     assert_eq!(value["createdAt"], job.created_at_s);
