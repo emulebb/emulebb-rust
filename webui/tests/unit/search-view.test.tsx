@@ -207,7 +207,7 @@ describe("SearchView", () => {
     expect(screen.getByText("Minimum complete: 2")).toBeInTheDocument();
     expect(screen.getByText("Complete file")).toBeInTheDocument();
     expect(screen.getByText("AICH: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Observations" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show result details" })).toBeInTheDocument();
     expect(screen.getByText("Folder: Curated Audio")).toBeInTheDocument();
     expect(screen.getByText("Title: Example Title · Artist: Example Artist · Album: Example Album · 5:21 · 192 kbps · Codec: FLAC")).toBeInTheDocument();
     expect(screen.getByText("5 complete")).toBeInTheDocument();
@@ -280,7 +280,7 @@ describe("SearchView linked creation", () => {
     expect(screen.getByRole("option",{name: new RegExp(search.id)})).toBeTruthy();
     fireEvent.click(screen.getByText("Session actions", { exact: true }));
     fireEvent.click(screen.getByRole("button",{name:"Use criteria for new search"}));
-    expect(screen.getByText("Advanced search filters").closest("details")).toHaveAttribute("open");
+    expect(screen.getByRole("group", { name: "Advanced search filters" })).toBeVisible();
     const input=screen.getByPlaceholderText("Search query") as HTMLInputElement;
     expect(input.value).toBe("Parent query");
     fireEvent.input(input,{target:{value:"Edited query"}});

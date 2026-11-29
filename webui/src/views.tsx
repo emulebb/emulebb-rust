@@ -1,16 +1,23 @@
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { SearchObservations } from "./searchObservations";
+import { ReportedNameTooltip, SearchObservations } from "./searchObservations";
 import { LibraryTags } from "./libraryTags";
 import { clearEd2kHandoff, readEd2kHandoff } from "./ed2kHandoff";
 import { useRefreshRead } from "./useRefreshRead";
 import {
   Ban,
   Clipboard,
+  Disc3,
   Download,
+  FileArchive,
+  FileImage,
   FileText,
+  Film,
   FolderPlus,
+  Info,
   Link,
+  Music2,
+  Package,
   Pause,
   Play,
   Plug,
@@ -587,13 +594,32 @@ export function queueSearchResult(
   const searchId = props.selectedSearchId;
   if (!searchId) return;
   return props.run(
-    () => props.queueDownload(result.hash, (signal) => createDownloadWithChoice((redownload) =>
-      props.client.post<DownloadSummary>(`searches/${searchId}/results/${result.id}/download`, {
-        intent: paused ? "stopped" : "started", category: category || null, redownload
-      }, signal)
-    )),
+    () => requestSearchDownload(props, result, searchId, category, paused),
     "Download queued"
   );
+}
+
+function requestSearchDownload(
+  props: Pick<SearchViewProps, "client" | "queueDownload">,
+  result: SearchResult, searchId: string, category: string, paused: boolean, offerRedownload = true
+) {
+  return props.queueDownload(result.hash, (signal) => {
+    const create = (redownload: boolean) => props.client.post<DownloadSummary>(`searches/${searchId}/results/${result.id}/download`, {
+      intent: paused ? "stopped" : "started", category: category || null, redownload
+    }, signal);
+    return offerRedownload ? createDownloadWithChoice(create) : create(false);
+  });
+}
+
+const searchTypeIcons = {
+  audio: Music2, video: Film, image: FileImage, doc: FileText, arc: FileArchive,
+  iso: Disc3, pro: Package, emulecollection: FolderPlus
+};
+
+function SearchType({ type }: { type?: string }) {
+  const key = type?.toLowerCase();
+  const Icon = (key && Object.hasOwn(searchTypeIcons, key) && searchTypeIcons[key as keyof typeof searchTypeIcons]) || FileText;
+  return <span class="search-result-type"><Icon size={15} aria-hidden="true" />{type || "—"}</span>;
 }
 
 export function SearchView(props: SearchViewProps) {
@@ -616,7 +642,10 @@ export function SearchView(props: SearchViewProps) {
   const [paused, setPaused] = useState(false);
   const [observationSelection, setObservationSelection] = useState<{ session: string; claim: string } | null>(null);
   const queryInput = useRef<HTMLInputElement>(null);
-  const advancedFilters = useRef<HTMLDetailsElement>(null);
+  const [batchStatus, setBatchStatus] = useState<{ session: string; text: string } | null>(null);
+  const [batchRunning, setBatchRunning] = useState(false);
+  const batchController = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => batchController.current?.abort(), [props.client]);
   const observationsPanel = useRef<HTMLDivElement>(null);
   const observationTrigger = useRef<HTMLButtonElement>(null);
   const activeObservation = observationSelection?.session === props.selectedSearchId ? observationSelection : null;
@@ -631,6 +660,48 @@ export function SearchView(props: SearchViewProps) {
   const selectedSummary = props.searches.find((search) => search.id === props.selectedSearchId);
   const displayedSearch = selectedSearch ?? selectedSummary;
   const results = props.resultPage?.data ?? [];
+  const eligibleResults = new Map<string, SearchResult>();
+  for (const result of results) {
+    const hash = result.hash.toLowerCase();
+    if (!props.downloadStatus.has(hash) && !eligibleResults.has(hash)) eligibleResults.set(hash, result);
+  }
+  const downloadPage = async () => {
+    const searchId = props.selectedSearchId;
+    if (!searchId || batchController.current) return;
+    const controller = new AbortController();
+    batchController.current = controller;
+    setBatchRunning(true);
+    setBatchStatus(null);
+    try {
+      await props.run(async () => {
+        let queued = 0;
+        let skipped = 0;
+        let failed = 0;
+        let firstError = "";
+        for (const result of eligibleResults.values()) {
+          if (controller.signal.aborted) return;
+          try {
+            await requestSearchDownload(props, result, searchId, category, paused, false);
+            queued++;
+          } catch (caught) {
+            if (caught instanceof OperationCancelledError ||
+                (caught instanceof RestError && caught.code === "LOCAL_CONTENT_CHOICE_REQUIRED")) skipped++;
+            else {
+              failed++;
+              firstError ||= errorMessage(caught);
+            }
+          }
+        }
+        if (!controller.signal.aborted) setBatchStatus({
+          session: searchId,
+          text: `${queued} queued · ${skipped} skipped · ${failed} failed${firstError ? ` · ${firstError}` : ""}`
+        });
+      }, "");
+    } finally {
+      batchController.current = null;
+      setBatchRunning(false);
+    }
+  };
   const resultLoading = Boolean(props.selectedSearchId) && !props.resultPage && !props.readError;
   const searchQueryError = searchQueryValidationError(query);
   const displayedStatus = displayedSearch?.status ?? "unknown";
@@ -692,7 +763,6 @@ export function SearchView(props: SearchViewProps) {
   const useSelectedCriteria = () => {
     if (!displayedSearch) return;
     const source = displayedSearch.criteria;
-    if (advancedFilters.current) advancedFilters.current.open = true;
     queryInput.current?.focus();
     const numberText = (value: number | null | undefined) => value == null ? "" : String(value);
     setParentSearchId(displayedSearch.id);
@@ -761,9 +831,9 @@ export function SearchView(props: SearchViewProps) {
         {parentSearchId && <div class="form-row"><span>New search linked to #{parentSearchId}</span>
           <button class="btn" type="button" onClick={() => setParentSearchId(null)}>Clear link</button></div>}
         {searchQueryError && <p class="field-error">{searchQueryError}</p>}
-        <details ref={advancedFilters} class="search-filters workflow-disclosure">
-          <summary>Advanced search filters</summary>
-          <div class="form-row workflow-disclosure-content">
+        <fieldset class="search-filters">
+          <legend>Advanced search filters</legend>
+          <div class="form-row">
             <input class="form-control" value={extension} maxlength={256} placeholder="Extension" onInput={(event) => setExtension(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" step="1" value={minSizeBytes} placeholder="Minimum bytes" onInput={(event) => setMinSizeBytes(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" step="1" value={maxSizeBytes} placeholder="Maximum bytes" onInput={(event) => setMaxSizeBytes(event.currentTarget.value)} />
@@ -776,7 +846,7 @@ export function SearchView(props: SearchViewProps) {
             <input class="form-control" value={album} maxlength={256} placeholder="Album" onInput={(event) => setAlbum(event.currentTarget.value)} />
             <input class="form-control" value={artist} maxlength={256} placeholder="Artist" onInput={(event) => setArtist(event.currentTarget.value)} />
           </div>
-        </details>
+        </fieldset>
       </form>
       {(orderedSearches.length > 0 || displayedSearch != null) && (
         <div class="form-row subtle-row search-session-row">
@@ -875,7 +945,7 @@ export function SearchView(props: SearchViewProps) {
       </div>}
       <div class="workflow-results-toolbar">
         <h3>Results</h3>
-        <div class="form-row">
+        <div class="form-row search-result-options" role="group" aria-label="Sort and download options">
           <label class="search-sort-label" for="search-result-sort">Sort results</label>
           <select
             id="search-result-sort"
@@ -902,9 +972,6 @@ export function SearchView(props: SearchViewProps) {
             <option value="bitrateKbps:desc">Bitrate, highest first</option>
             <option value="codec:asc">Codec, A–Z</option>
           </select>
-          <details class="workflow-disclosure">
-            <summary>Download options{category ? ` · ${category}` : ""}{paused ? " · Paused" : ""}</summary>
-            <div class="form-row workflow-disclosure-content">
               <select class="form-select" aria-label="Download destination" value={category} onInput={(event) => setCategory(event.currentTarget.value)}>
                 <option value="">Download uncategorized</option>
                 {props.categories.map((category) => (
@@ -915,10 +982,12 @@ export function SearchView(props: SearchViewProps) {
                 <input class="form-check-input" type="checkbox" checked={paused} onInput={(event) => setPaused(event.currentTarget.checked)} />
                 Queue paused
               </label>
-            </div>
-          </details>
+          <button class="btn" type="button" disabled={batchRunning || !props.selectedSearchId || !eligibleResults.size}
+            onClick={() => void downloadPage()}><Download size={15} aria-hidden="true" />Download this page</button>
         </div>
       </div>
+      {batchStatus?.session === props.selectedSearchId && batchStatus &&
+        <p class="subtle-row" role="status">{batchStatus.text}</p>}
       {!props.resultPage && props.readError && <div class="notice alert alert-danger" role="alert">{props.readError}</div>}
       <TableScroll label="Search results">
         <table class="table table-vcenter card-table workflow-table search-results-table" aria-label="Search results">
@@ -929,7 +998,7 @@ export function SearchView(props: SearchViewProps) {
               <th>Sources</th>
               <th>Rating</th>
               <th>Type</th>
-              <th>Observations</th>
+              <th>Details</th>
               <th>Hash</th>
               <th>Action</th>
             </tr>
@@ -941,7 +1010,8 @@ export function SearchView(props: SearchViewProps) {
               return (
               <tr key={result.id}>
                 <td class="search-result-name-cell">
-                  <strong>{result.displayName ?? result.hash}</strong>
+                  <ReportedNameTooltip client={props.client} session={props.selectedSearchId}
+                    claim={result.id} name={result.displayName ?? result.hash} />
                   {result.complete && <span class="search-result-complete">Complete file</span>}
                   {result.directory && <span class="search-result-directory">Folder: {result.directory}</span>}
                   {mediaSummary && <span class="search-result-media">{mediaSummary}</span>}
@@ -953,24 +1023,25 @@ export function SearchView(props: SearchViewProps) {
                   <span class="search-complete-sources">{result.completeSources ?? 0} complete</span>
                 </td>
                 <td>{(result.rating ?? 0) > 0 ? `${result.rating}/5` : "—"}</td>
-                <td>{result.fileType ?? ""}</td>
-                <td><button class="btn" type="button" aria-expanded={activeObservation?.claim === result.id}
+                <td><SearchType type={result.fileType} /></td>
+                <td><button class="btn btn-icon btn-outline-secondary icon-button" type="button"
+                  aria-label="Show result details" title="Show result details" aria-expanded={activeObservation?.claim === result.id}
                   aria-controls={activeObservation?.claim === result.id ? "search-observations-panel" : undefined}
                   onClick={(event) => {
                     if (!props.selectedSearchId) return;
                     observationTrigger.current = event.currentTarget;
                     setObservationSelection({ session: props.selectedSearchId, claim: result.id });
-                  }}>Observations</button></td>
+                  }}><Info size={15} aria-hidden="true" /></button></td>
                 <td><code class="search-result-hash">{result.hash}</code></td>
                 <td>
-                  {typeof downloadStatus === "string" ? <span class="badge bg-success-lt">Queued</span> : <button class="btn"
+                  {typeof downloadStatus === "string" ? <span class="badge bg-success-lt">Queued</span> : <button class="btn btn-icon btn-outline-secondary icon-button"
                     type="button"
                     title="Download this result"
-                    disabled={typeof downloadStatus === "symbol" || !props.selectedSearchId}
+                    aria-label={typeof downloadStatus === "symbol" ? "Queuing…" : "Download"}
+                    disabled={batchRunning || typeof downloadStatus === "symbol" || !props.selectedSearchId}
                     onClick={() => void queueSearchResult(props, result, category, paused)}
                   >
-                    <Download size={15} />
-                    {typeof downloadStatus === "symbol" ? "Queuing…" : "Download"}
+                    <Download size={15} aria-hidden="true" />
                   </button>}
                 </td>
               </tr>

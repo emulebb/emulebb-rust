@@ -974,7 +974,55 @@ td {
 }
 
 .workflow-search-form .search-filters {
+  border: 1px solid var(--tblr-border-color);
+  border-radius: var(--tblr-border-radius);
   margin-top: 0.5rem;
+  min-width: 0;
+  padding: 0.65rem;
+}
+
+.search-filters > legend {
+  float: none;
+  font-size: inherit;
+  font-weight: 600;
+  margin: 0;
+  padding-inline: 0.25rem;
+  width: auto;
+}
+
+.search-filters .form-row {
+  margin-bottom: 0;
+}
+
+.search-result-options {
+  border: 1px solid var(--tblr-border-color);
+  border-radius: var(--tblr-border-radius);
+  padding: 0.5rem;
+}
+
+.search-result-type {
+  align-items: center;
+  display: inline-flex;
+  gap: 0.3rem;
+  white-space: nowrap;
+}
+
+.reported-name-tooltip {
+  background: var(--tblr-bg-surface);
+  border: 1px solid var(--tblr-border-color);
+  border-radius: var(--tblr-border-radius);
+  box-shadow: var(--tblr-box-shadow);
+  color: var(--tblr-body-color);
+  font-weight: normal;
+  overflow-wrap: anywhere;
+  padding: 0.5rem 0.75rem;
+  position: fixed;
+  z-index: 1080;
+}
+
+.reported-name-tooltip ul {
+  margin: 0;
+  padding-inline-start: 1.25rem;
 }
 
 .workflow-sections {
