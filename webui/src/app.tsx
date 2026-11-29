@@ -240,7 +240,14 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [searchSessionNextCursor, setSearchSessionNextCursor] = useState<string | null>(null);
   const [searchSort, setSearchSort] = useState("sources");
   const [searchOrder, setSearchOrder] = useState("desc");
-  const [message, setMessage] = useState("");
+  const [notice, setNotice] = useState<{ text: string } | null>(null);
+  const message = notice?.text ?? "";
+  const setMessage = useCallback((text: string) => setNotice(text ? { text } : null), []);
+  useEffect(() => {
+    if (route.mobile || !notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice, route.mobile]);
   const [error, setError] = useState("");
   const [refreshError, setRefreshError] = useState("");
   const snapshotUpdatedAt = useRef<Date | null>(null);
@@ -809,24 +816,30 @@ export function App({ appearance }: { appearance: Appearance }) {
   const uploadRate = formatRate(
     numberField(stats, "uploadRateBytesPerSec") ?? (numberField(stats, "uploadSpeedKiBps") ?? 0) * 1024
   );
+  useEffect(() => {
+    const original = document.title;
+    if (route.mobile || authState !== "authenticated" || !snapshot) return;
+    document.title = `↓ ${downloadRate} · ↑ ${uploadRate} | ${original}`;
+    return () => { document.title = original; };
+  }, [authState, route.mobile, Boolean(snapshot), downloadRate, uploadRate]);
   const kadStatus = kad.connected ? "Connected" : kad.running ? "Starting" : "Stopped";
   const sessionSignal = session.current.signal;
 
   const tabs: { tab: Tab; label: string; icon: ComponentChildren; value?: string; state?: TabStatus }[] = [
     { tab: "overview", label: "Dashboard", icon: <Activity size={16} /> },
-    { tab: "search", label: "Search", icon: <Search size={16} /> },
-    { tab: "downloads", label: "Downloads", icon: <Download size={16} />, value: `${downloadRate} · ${unfinishedDownloads} unfinished` },
-    { tab: "uploads", label: "Uploads", icon: <UploadCloud size={16} />, value: uploadRate },
-    { tab: "library", label: "Library", icon: <Share2 size={16} /> },
+    { tab: "kad", label: "Kad", icon: <Shield size={16} />, value: snapshot ? kadStatus : undefined, state: snapshot ? kad.connected ? "connected" : kad.running ? "warning" : "disconnected" : undefined },
+    { tab: "servers", label: "Servers", icon: <Server size={16} />, value: snapshot ? serverConnectionLabel : undefined, state: snapshot ? serverConnectionStyle : undefined },
+    { tab: "search", label: "Search", icon: <Search size={16} />, value: selectedSearch ? `${selectedSearch.resultCount.toLocaleString()} results` : undefined },
+    { tab: "downloads", label: "Downloads", icon: <Download size={16} />, value: snapshot?.downloads ? `${unfinishedDownloads.toLocaleString()} unfinished` : undefined },
+    { tab: "uploads", label: "Uploads", icon: <UploadCloud size={16} />, value: typeof stats.activeUploads === "number" ? `${stats.activeUploads.toLocaleString()} active` : undefined },
+    { tab: "library", label: "Library", icon: <Share2 size={16} />, value: typeof stats.sharedFiles === "number" ? `${stats.sharedFiles.toLocaleString()} shared` : undefined },
     { tab: "sharing", label: "Sharing", icon: <FolderTree size={16} /> },
     { tab: "categories", label: "Categories", icon: <ListChecks size={16} /> },
     { tab: "friends", label: "Friends", icon: <Users size={16} /> },
-    { tab: "servers", label: "Servers", icon: <Server size={16} />, value: serverConnectionLabel, state: serverConnectionStyle },
-    { tab: "kad", label: "KAD", icon: <Shield size={16} />, value: kadStatus, state: kad.connected ? "connected" : "disconnected" },
     { tab: "network", label: "Network", icon: <Network size={16} /> },
     { tab: "settings", label: "Settings", icon: <Settings size={16} /> },
-    { tab: "logs", label: "Logs", icon: <FileText size={16} /> },
-    { tab: "diagnostics", label: "Diagnostics", icon: <Gauge size={16} /> }
+    { tab: "diagnostics", label: "Diagnostics", icon: <Gauge size={16} /> },
+    { tab: "logs", label: "Logs", icon: <FileText size={16} /> }
   ];
 
   const searchProps: SearchViewProps = {
@@ -971,6 +984,10 @@ export function App({ appearance }: { appearance: Appearance }) {
             </>
           )}
           <div class="header-tools">
+            {authState === "authenticated" && snapshot && <div class="header-transfer-rates">
+              <span><Download size={15} aria-hidden="true" /><span class="visually-hidden">Download rate </span>{downloadRate}</span>
+              <span><UploadCloud size={15} aria-hidden="true" /><span class="visually-hidden">Upload rate </span>{uploadRate}</span>
+            </div>}
             {authState === "authenticated" && <UpdateWarning message={
               refreshError || (showsLibraryScan ? libraryScanError : "") || supportingReadError
             } />}
@@ -1170,11 +1187,10 @@ function TabButton(props: {
   state?: TabStatus;
 }) {
   const statusId = props.value ? `nav-status-${props.tab}` : undefined;
-  const style = props.value ? `toolbar-item toolbar-${props.tab}` : "tab";
   return (
     <a
       href={pathForRoute({ tab: props.tab })}
-      class={`${style}${props.active === props.tab ? " active" : ""}${props.state ? ` is-${props.state}` : ""}`}
+      class={`toolbar-item${props.active === props.tab ? " active" : ""}${props.state ? ` is-${props.state}` : ""}`}
       aria-label={props.label}
       aria-describedby={statusId}
       aria-current={props.active === props.tab ? "page" : undefined}
@@ -1193,7 +1209,7 @@ function TabButton(props: {
     >
       <span class="toolbar-icon" aria-hidden="true">{props.icon}</span>
       <span class="toolbar-copy">
-        <span class={props.value ? "toolbar-label" : undefined}>{props.label}</span>
+        <span class="toolbar-label">{props.label}</span>
         {props.value && <strong id={statusId} title={props.value}>{props.value}</strong>}
       </span>
     </a>

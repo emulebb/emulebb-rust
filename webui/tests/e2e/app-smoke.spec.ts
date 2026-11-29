@@ -278,16 +278,20 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
   await expect(topbar).toHaveCSS("display", "grid");
   const primaryViews = topbar.getByRole("navigation", { name: "Primary views" });
   await expect(primaryViews.getByRole("link", { name: "Servers", exact: true })).toHaveAccessibleDescription("HighID");
-  await expect(primaryViews.getByRole("link", { name: "KAD", exact: true })).toHaveAccessibleDescription("Connected");
-  await expect(primaryViews.getByRole("link", { name: "Downloads", exact: true })).toHaveAccessibleDescription("2.0 KiB/s · 1 unfinished");
-  await expect(primaryViews.getByRole("link", { name: "Uploads", exact: true })).toHaveAccessibleDescription("1.0 KiB/s");
+  await expect(primaryViews.getByRole("link", { name: "Kad", exact: true })).toHaveAccessibleDescription("Connected");
+  await expect(primaryViews.getByRole("link", { name: "Downloads", exact: true })).toHaveAccessibleDescription("1 unfinished");
+  await expect(primaryViews.getByRole("link", { name: "Uploads", exact: true })).toHaveAccessibleDescription("2 active");
+  await expect(topbar.locator(".header-transfer-rates")).toContainText("2.0 KiB/s");
+  await expect(topbar.locator(".header-transfer-rates")).toContainText("1.0 KiB/s");
+  await expect(page).toHaveTitle("↓ 2.0 KiB/s · ↑ 1.0 KiB/s | eMuleBB WebUI");
   await expect(page.getByRole("button", { name: "Refresh", exact: true })).toHaveCount(0);
-  const destinations = ["Dashboard", "Search", "Downloads", "Uploads", "Library", "Sharing", "Categories",
-    "Friends", "Servers", "KAD", "Network", "Settings", "Logs", "Diagnostics"];
+  const destinations = ["Dashboard", "Kad", "Servers", "Search", "Downloads", "Uploads", "Library",
+    "Sharing", "Categories", "Friends", "Network", "Settings", "Diagnostics", "Logs"];
   expect(await primaryViews.getByRole("link").evaluateAll((links) =>
     links.map((link) => link.getAttribute("aria-label")))).toEqual(destinations);
   await expect(page.locator(".page-header")).toHaveCount(0);
   await expect(primaryViews.getByRole("link")).toHaveCount(14);
+  await expect(primaryViews.locator("a.toolbar-item")).toHaveCount(14);
   await expect(primaryViews.locator("a svg")).toHaveCount(14);
   await expect.poll(async () => topbar.evaluate((element) => {
     const bounds = element.getBoundingClientRect();
@@ -414,7 +418,7 @@ test("shows connecting and connected-with-unknown-ID server states explicitly", 
   state.downloads.unfinished = 12_345;
   await page.clock.fastForward(10_000);
   await expect(servers).toHaveAccessibleDescription("Connected");
-  await expect(navigation.getByRole("link", { name: "Downloads" })).toHaveAccessibleDescription(/12345 unfinished/);
+  await expect(navigation.getByRole("link", { name: "Downloads" })).toHaveAccessibleDescription("12,345 unfinished");
   expect(await navigation.boundingBox()).toEqual(bounds);
   await expect(serversPanel.getByText(/Server network: Connected/)).toBeVisible();
   await expect(serversPanel.getByText(/has not supplied a usable eD2K ID state/)).toBeVisible();
@@ -846,7 +850,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   await expect(serversPanel.getByText(/Server network: LowID/)).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Primary views" }).getByRole("link", { name: "Servers" })).toHaveAccessibleDescription("LowID");
 
-  await page.getByRole("link", { name: "KAD", exact: true }).click();
+  await page.getByRole("link", { name: "Kad", exact: true }).click();
   const kadPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Kad" }) });
   await expect(kadPanel.getByText(/Kad network: Stopped/)).toBeVisible();
   await kadPanel.getByRole("button", { name: "Import" }).click();
@@ -857,7 +861,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   await page.getByRole("link", { name: "Servers" }).click();
   await serversPanel.locator("button.btn").filter({ hasText: /^Disconnect$/ }).click();
   await expect(serversPanel.getByText(/Server network: Disconnected/)).toBeVisible();
-  await page.getByRole("link", { name: "KAD", exact: true }).click();
+  await page.getByRole("link", { name: "Kad", exact: true }).click();
   await expect(kadPanel.getByText(/Kad network: Connected/)).toBeVisible();
   await page.getByRole("link", { name: "Servers" }).click();
   await serversPanel.locator("button.btn").filter({ hasText: /^Connect$/ }).click();
@@ -948,7 +952,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   await expect(transferRow).toHaveCount(0);
   await expect(page.getByText("No downloads.", { exact: true })).toBeVisible();
 
-  await page.getByRole("link", { name: "KAD", exact: true }).click();
+  await page.getByRole("link", { name: "Kad", exact: true }).click();
   await kadPanel.getByRole("button", { name: "Stop" }).click();
   await expect(kadPanel.getByText(/Kad network: Stopped/)).toBeVisible();
   await page.getByRole("link", { name: "Servers" }).click();
@@ -1110,7 +1114,7 @@ test("section resource operation forms validate endpoint addresses and ports", a
   expect(serverPost).toBeDefined();
   expect(JSON.parse(serverPost?.body ?? "{}")).toMatchObject({ address: "127.0.0.1", port: 4661 });
 
-  await page.getByRole("link", { name: "KAD", exact: true }).click();
+  await page.getByRole("link", { name: "Kad", exact: true }).click();
   const kadPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Kad" }) });
   const initialKadBootstrapPosts = requests.filter((request) => request.method === "POST" && request.path === "kad/operations/bootstrap").length;
   await kadPanel.getByPlaceholder("Bootstrap address").fill("   ");
@@ -1164,7 +1168,7 @@ test("section resource import forms validate HTTP URLs", async ({ page }) => {
   expect(serverImportPost).toBeDefined();
   expect(JSON.parse(serverImportPost?.body ?? "{}")).toEqual({ url: "HTTPS://example.invalid/server.met" });
 
-  await page.getByRole("link", { name: "KAD", exact: true }).click();
+  await page.getByRole("link", { name: "Kad", exact: true }).click();
   const kadPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Kad" }) });
   const kadImportButton = kadPanel.getByRole("button", { name: "Import" });
   const initialKadImportPosts = requests.filter((request) => request.method === "POST" && request.path === "kad/operations/import-nodes-url").length;
@@ -1192,7 +1196,7 @@ test("Kad node dates display calendar seconds including epoch zero", async ({ pa
     ] } } });
   });
   await page.goto("/");
-  await page.getByRole("link", { name: "KAD", exact: true }).click();
+  await page.getByRole("link", { name: "Kad", exact: true }).click();
   for (const [ip, seconds] of [["192.0.2.10", 0], ["192.0.2.11", 1_800_000_000]] as const) {
     const expected = await page.evaluate(time => new Date(time * 1000).toLocaleString(), seconds);
     await expect(page.getByRole("row").filter({ hasText: ip }).getByRole("cell").nth(7)).toHaveText(expected);
