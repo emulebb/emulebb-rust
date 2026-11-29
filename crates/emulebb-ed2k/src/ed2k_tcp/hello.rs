@@ -1,9 +1,6 @@
 use anyhow::{Context, Result};
 
-use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::ed2k_transfer::Ed2kUploadPeerIdentity;
 use crate::{client_udp_version::local_client_udp_version, ed2k_string::Ed2kStringEncoding};
@@ -20,18 +17,18 @@ use super::{
     EMULE_PROTOCOL_VERSION, EMULE_SECURE_IDENT_VERSION, EMULE_VERSION_MAJOR, EMULE_VERSION_MINOR,
     EMULE_VERSION_SHORT, EMULE_VERSION_UPDATE, ET_COMMENTS, ET_COMPATIBLECLIENT, ET_COMPRESSION,
     ET_EXTENDEDREQUEST, ET_FEATURES, ET_SOURCEEXCHANGE, ET_UDPPORT, ET_UDPVER, Ed2kHelloIdentity,
-    HELLO_NICKNAME, OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_HELLO,
-    OP_HELLOANSWER, TAG_SHORT_NAME_MASK, TAGTYPE_BLOB, TAGTYPE_BOOL, TAGTYPE_BOOLARRAY,
-    TAGTYPE_BSOB, TAGTYPE_FLOAT32, TAGTYPE_STR1, TAGTYPE_STR22, TAGTYPE_STRING, TAGTYPE_UINT8,
-    TAGTYPE_UINT16, TAGTYPE_UINT32, TAGTYPE_UINT64, encode_packet,
+    OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_HELLO, OP_HELLOANSWER,
+    TAG_SHORT_NAME_MASK, TAGTYPE_BLOB, TAGTYPE_BOOL, TAGTYPE_BOOLARRAY, TAGTYPE_BSOB,
+    TAGTYPE_FLOAT32, TAGTYPE_STR1, TAGTYPE_STR22, TAGTYPE_STRING, TAGTYPE_UINT8, TAGTYPE_UINT16,
+    TAGTYPE_UINT32, TAGTYPE_UINT64, encode_packet,
 };
 
-pub(super) fn encode_hello_request(identity: Ed2kHelloIdentity) -> Vec<u8> {
+pub(super) fn encode_hello_request(identity: &Ed2kHelloIdentity) -> Vec<u8> {
     encode_hello_request_with_share_policy(identity, false)
 }
 
 pub(super) fn encode_hello_request_with_share_policy(
-    identity: Ed2kHelloIdentity,
+    identity: &Ed2kHelloIdentity,
     no_view_shared_files: bool,
 ) -> Vec<u8> {
     let mut payload = Vec::with_capacity(96);
@@ -40,7 +37,7 @@ pub(super) fn encode_hello_request_with_share_policy(
     encode_packet(OP_EDONKEYPROT, OP_HELLO, &payload)
 }
 
-fn encode_hello_type_payload(identity: Ed2kHelloIdentity, no_view_shared_files: bool) -> Vec<u8> {
+fn encode_hello_type_payload(identity: &Ed2kHelloIdentity, no_view_shared_files: bool) -> Vec<u8> {
     let mut payload = Vec::with_capacity(96);
     payload.extend_from_slice(&identity.user_hash);
     payload.extend_from_slice(&identity.client_id.to_le_bytes());
@@ -140,45 +137,25 @@ pub(super) fn emule_version_tag() -> u32 {
     (EMULE_VERSION_MAJOR << 17) | (EMULE_VERSION_MINOR << 10) | (EMULE_VERSION_UPDATE << 7)
 }
 
-/// Mod-version string published only when the operator opts in to the real
-/// identity. Left off by default so the hello carries exactly the standard
-/// eMule tag set (i.e. an eMule Community 0.7-series client, which sends no
-/// CT_MOD_VERSION string).
-const RUST_MOD_VERSION: &str = "emule-rust";
-
-/// Process-wide identity mode: when true the hello adds a CT_MOD_VERSION tag
-/// publishing the `emule-rust` identity; when false (default) the hello is the
-/// plain eMule tag set. Set once from `Ed2kRuntimeConfig.publish_emule_rust_identity`.
-static PUBLISH_RUST_IDENTITY: AtomicBool = AtomicBool::new(false);
-
-/// Select the advertised eD2k client identity (plain eMule/Community vs the real
-/// emule-rust mod). Idempotent; called by core from the daemon config at startup.
-pub fn set_publish_rust_identity(publish_rust: bool) {
-    PUBLISH_RUST_IDENTITY.store(publish_rust, Ordering::Relaxed);
-}
-
 fn append_recent_emule_hello_tags(
     payload: &mut Vec<u8>,
-    identity: Ed2kHelloIdentity,
+    identity: &Ed2kHelloIdentity,
     no_view_shared_files: bool,
 ) {
-    // Default: the exact standard eMule hello tag set (6 tags) so we appear as a
-    // stock eMule Community 0.7-series client. Only when the operator opts in do
-    // we append a CT_MOD_VERSION="emule-rust" tag to publish the real identity.
-    let publish_rust = PUBLISH_RUST_IDENTITY.load(Ordering::Relaxed);
     // Advertise the buddy link only while firewalled with a buddy (snapshot is
     // `Some` exactly then = `buddySnapshot.bShouldAdvertise`), with the matching
     // +2 tag bump (CT_EMULE_BUDDYIP + CT_EMULE_BUDDYUDP).
     let buddy = hello_buddy_snapshot();
-    let mut tag_count: u32 = if publish_rust { 7 } else { 6 };
+    let mod_version = identity.advertisement.mod_version.as_deref();
+    let mut tag_count = 6 + u32::from(mod_version.is_some());
     if buddy.is_some() {
         tag_count += 2;
     }
     payload.extend_from_slice(&tag_count.to_le_bytes());
-    push_ed2k_string_tag(payload, CT_NAME, HELLO_NICKNAME);
+    push_ed2k_string_tag(payload, CT_NAME, identity.advertisement.nickname());
     push_ed2k_u32_tag(payload, CT_VERSION, EDONKEY_VERSION);
-    if publish_rust {
-        push_ed2k_string_tag(payload, CT_MOD_VERSION, RUST_MOD_VERSION);
+    if let Some(mod_version) = mod_version {
+        push_ed2k_string_tag(payload, CT_MOD_VERSION, mod_version);
     }
     // One UDP surface today: advertise the Kad port in both halves.
     push_ed2k_u32_tag(
@@ -210,12 +187,12 @@ fn append_recent_emule_hello_tags(
     push_ed2k_u32_tag(payload, CT_EMULE_VERSION, emule_version_tag());
 }
 
-pub(super) fn encode_hello_answer(identity: Ed2kHelloIdentity) -> Vec<u8> {
+pub(super) fn encode_hello_answer(identity: &Ed2kHelloIdentity) -> Vec<u8> {
     encode_hello_answer_with_share_policy(identity, false)
 }
 
 fn encode_hello_answer_with_share_policy(
-    identity: Ed2kHelloIdentity,
+    identity: &Ed2kHelloIdentity,
     no_view_shared_files: bool,
 ) -> Vec<u8> {
     encode_packet(
@@ -742,14 +719,14 @@ pub(super) fn is_mule_hello(payload: &[u8]) -> Result<bool> {
 
 pub(super) fn build_hello_responses(
     incoming_payload: &[u8],
-    response_identity: Ed2kHelloIdentity,
+    response_identity: &Ed2kHelloIdentity,
 ) -> Result<Vec<Vec<u8>>> {
     build_hello_responses_with_share_policy(incoming_payload, response_identity, false)
 }
 
 pub(super) fn build_hello_responses_with_share_policy(
     incoming_payload: &[u8],
-    response_identity: Ed2kHelloIdentity,
+    response_identity: &Ed2kHelloIdentity,
     no_view_shared_files: bool,
 ) -> Result<Vec<Vec<u8>>> {
     let is_mule_hello = is_mule_hello(incoming_payload)?;

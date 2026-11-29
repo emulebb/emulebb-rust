@@ -1,4 +1,6 @@
 use super::*;
+use crate::ed2k_tcp::{CT_MOD_VERSION, PeerAdvertisement};
+use emulebb_settings::product::DEFAULT_NICKNAME;
 
 /// Serializes tests that read the exact hello tag count or mutate the
 /// process-wide hello buddy snapshot, so a concurrent buddy advertisement does
@@ -7,7 +9,8 @@ static HELLO_TAG_COUNT_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn hello_request_encoding_matches_ed2k_framing() {
-    let packet = encode_hello_request(Ed2kHelloIdentity {
+    let packet = encode_hello_request(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x11; 16],
         client_id: 0x521B_5895,
         tcp_port: 41001,
@@ -37,7 +40,8 @@ fn hello_answer_advertises_emule_style_tags() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     set_hello_buddy_snapshot(None);
-    let packet = encode_hello_answer(Ed2kHelloIdentity {
+    let packet = encode_hello_answer(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x22; 16],
         client_id: 0x521B_5895,
         tcp_port: 41001,
@@ -66,13 +70,12 @@ fn hello_answer_advertises_emule_style_tags() {
         u32::from_le_bytes([packet[28], packet[29], packet[30], packet[31]]),
         6
     );
-    // Default identity is the plain eMule tag set (eMule Community 0.7-series):
-    // no CT_MOD_VERSION string, indistinguishable from stock eMule on the wire.
+    // The fixture uses stock mode and omits the mod tag.
+    let mod_tag_header = [TAGTYPE_STRING, 1, 0, CT_MOD_VERSION];
     assert!(
         !packet
-            .windows(b"emule-rust".len())
-            .any(|window| window == b"emule-rust"),
-        "default hello must not leak the emule-rust mod identity"
+            .windows(mod_tag_header.len())
+            .any(|window| window == mod_tag_header)
     );
     assert!(
         packet
@@ -106,8 +109,8 @@ fn hello_answer_advertises_emule_style_tags() {
     );
     assert!(
         packet
-            .windows(HELLO_NICKNAME.len())
-            .any(|window| window == HELLO_NICKNAME.as_bytes())
+            .windows(DEFAULT_NICKNAME.len())
+            .any(|window| window == DEFAULT_NICKNAME.as_bytes())
     );
     assert!(
         packet
@@ -148,8 +151,82 @@ fn hello_answer_advertises_emule_style_tags() {
 }
 
 #[test]
+fn peer_hello_uses_each_profiles_nickname_and_optional_version() {
+    let _guard = HELLO_TAG_COUNT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    set_hello_buddy_snapshot(None);
+    let stock = Ed2kHelloIdentity {
+        advertisement: Default::default(),
+        user_hash: [0x22; 16],
+        client_id: 0x521B_5895,
+        tcp_port: 41001,
+        udp_port: 41000,
+        server_ip: 0,
+        server_port: 0,
+        connect_options: emule_connect_options(true),
+        direct_udp_callback: true,
+    };
+    let stock_profile = decode_hello_profile(&encode_hello_request(&stock)[6..]).unwrap();
+    assert_eq!(stock_profile.emule_version_tag, Some(0x0001_2000));
+    for tag in [
+        None,
+        Some("emulebb-rust-0.1.0-beta.2"),
+        Some("emulebb-rust-0.1.0-beta.2.nightly.20261129.g7cec914"),
+        None,
+    ] {
+        let nickname = if tag.is_some() {
+            "Sample Name"
+        } else {
+            DEFAULT_NICKNAME
+        };
+        let identity = Ed2kHelloIdentity {
+            advertisement: std::sync::Arc::new(PeerAdvertisement::new(
+                nickname.to_owned(),
+                tag.map(str::to_owned),
+            )),
+            ..stock.clone()
+        };
+        for (packet, payload_start) in [
+            (encode_hello_request(&identity), 7),
+            (encode_hello_answer(&identity), 6),
+        ] {
+            let type_payload = &packet[payload_start..];
+            let count = u32::from_le_bytes(type_payload[22..26].try_into().unwrap());
+            assert_eq!(count, 6 + u32::from(tag.is_some()));
+            let profile = decode_hello_answer_profile(type_payload).unwrap();
+            assert_eq!(profile, stock_profile);
+
+            let exact_tag = |name, value: &str| {
+                let size = u16::try_from(value.len()).unwrap().to_le_bytes();
+                let mut wire = vec![TAGTYPE_STRING, 1, 0, name, size[0], size[1]];
+                wire.extend_from_slice(value.as_bytes());
+                wire
+            };
+            let nickname_wire = exact_tag(CT_NAME, nickname);
+            assert!(
+                type_payload
+                    .windows(nickname_wire.len())
+                    .any(|bytes| bytes == nickname_wire)
+            );
+            if let Some(version) = tag {
+                let wire = exact_tag(CT_MOD_VERSION, version);
+                assert!(type_payload.windows(wire.len()).any(|bytes| bytes == wire));
+            } else {
+                assert!(
+                    !type_payload
+                        .windows(4)
+                        .any(|bytes| bytes == [TAGTYPE_STRING, 1, 0, CT_MOD_VERSION])
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn hello_decode_preserves_multipacket_capabilities() {
-    let packet = encode_hello_answer(Ed2kHelloIdentity {
+    let packet = encode_hello_answer(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x22; 16],
         client_id: 0x521B_5895,
         tcp_port: 41001,
@@ -187,7 +264,8 @@ fn hello_learns_direct_udp_callback_capability_from_bit_12() {
     // hello encoder so this covers both the emule_misc_options2 bit position and
     // the decoder.
     for advertised in [false, true] {
-        let packet = encode_hello_answer(Ed2kHelloIdentity {
+        let packet = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x44; 16],
             client_id: 0x0000_1234,
             tcp_port: 41001,
@@ -207,7 +285,8 @@ fn hello_learns_direct_udp_callback_capability_from_bit_12() {
 
 #[test]
 fn hello_decode_rejects_a_truncated_server_endpoint_trailer() {
-    let mut packet = encode_hello_answer(Ed2kHelloIdentity {
+    let mut packet = encode_hello_answer(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x45; 16],
         client_id: 0x0000_1234,
         tcp_port: 41001,
@@ -224,7 +303,8 @@ fn hello_decode_rejects_a_truncated_server_endpoint_trailer() {
 
 #[test]
 fn hello_answer_decode_keeps_user_hash_leading_type_byte() {
-    let packet = encode_hello_answer(Ed2kHelloIdentity {
+    let packet = encode_hello_answer(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x10; 16],
         client_id: 0x521B_5895,
         tcp_port: 41001,
@@ -345,6 +425,7 @@ fn hello_misc_options1_advertises_stock_comments_but_not_preview() {
 #[test]
 fn hello_sets_the_stock_no_view_bit_only_for_off() {
     let identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x51; 16],
         client_id: 0,
         tcp_port: 4662,
@@ -355,7 +436,7 @@ fn hello_sets_the_stock_no_view_bit_only_for_off() {
         direct_udp_callback: false,
     };
     for off in [false, true] {
-        let packet = crate::ed2k_tcp::hello::encode_hello_request_with_share_policy(identity, off);
+        let packet = crate::ed2k_tcp::hello::encode_hello_request_with_share_policy(&identity, off);
         let hello = decode_hello_profile(&packet[6..]).unwrap();
         assert_eq!(hello.misc_options1.no_view_shared_files, off);
     }
@@ -367,7 +448,8 @@ fn hello_answer_matches_truthful_plaintext_profile() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     set_hello_buddy_snapshot(None);
-    let packet = encode_hello_answer(Ed2kHelloIdentity {
+    let packet = encode_hello_answer(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [
             0x73, 0xBE, 0xC5, 0x66, 0x14, 0x0E, 0x7E, 0x60, 0x83, 0xC4, 0x50, 0xC9, 0xAF, 0x02,
             0x6F, 0x83,
@@ -382,7 +464,7 @@ fn hello_answer_matches_truthful_plaintext_profile() {
     });
 
     let expected = decode(
-            "e3540000004c73bec566140e7e6083c450c9af026f8395581b524fb606000000020100010500654d756c65030100113c000000030100f951b651b6030100fa12021334030100fe3a240000030100fb00200100b07b02ef8810",
+            "e3680000004c73bec566140e7e6083c450c9af026f8395581b524fb60600000002010001190068747470733a2f2f656d756c6562622e6769746875622e696f030100113c000000030100f951b651b6030100fa12021334030100fe3a240000030100fb00200100b07b02ef8810",
         )
         .unwrap();
 
@@ -629,7 +711,8 @@ fn emule_info_u32_tag(packet: &[u8], name: u8) -> Option<u32> {
 
 #[test]
 fn encoded_hello_request_is_detected_as_mule_hello() {
-    let packet = encode_hello_request(Ed2kHelloIdentity {
+    let packet = encode_hello_request(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x11; 16],
         client_id: 0x521B_5895,
         tcp_port: 41001,
@@ -661,7 +744,8 @@ fn non_mule_hello_replies_with_emule_info_then_helloanswer() {
         .unwrap();
     let replies = build_hello_responses(
         &payload,
-        Ed2kHelloIdentity {
+        &Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x22; 16],
             client_id: 0x521B_5895,
             tcp_port: 41001,
@@ -709,6 +793,7 @@ async fn enrich_hello_identity_sets_direct_udp_callback_for_initial_kad_verdict(
 
     let identity = enrich_hello_identity(
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0xAB; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -744,6 +829,7 @@ async fn enrich_hello_identity_keeps_server_endpoint_zero_until_connected() {
 
     let identity = enrich_hello_identity(
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0xEF; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -766,6 +852,7 @@ async fn enrich_hello_identity_keeps_server_endpoint_zero_until_connected() {
 #[tokio::test]
 async fn enrich_hello_identity_advertises_direct_callback_using_kad_reachability() {
     let base = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0xCD; 16],
         client_id: 0,
         tcp_port: 41001,
@@ -794,7 +881,7 @@ async fn enrich_hello_identity_advertises_direct_callback_using_kad_reachability
         firewall.udp_open = udp_open;
         firewall.udp_verified = udp_verified;
         let identity = enrich_hello_identity(
-            base,
+            base.clone(),
             &server_state,
             &Arc::new(Mutex::new(firewall)),
             KadHelloIdentityState {
@@ -821,6 +908,7 @@ async fn kad_open_identity_precedes_the_connected_server_assignment() {
     firewall.tcp_firewalled_verdict = Some(false);
     let kad_firewall = Arc::new(Mutex::new(firewall));
     let base = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0xA5; 16],
         client_id: 0,
         tcp_port: 41001,
@@ -832,7 +920,7 @@ async fn kad_open_identity_precedes_the_connected_server_assignment() {
     };
 
     let unknown_kad_ip = enrich_hello_identity(
-        base,
+        base.clone(),
         &server_state,
         &kad_firewall,
         KadHelloIdentityState {
@@ -878,6 +966,7 @@ async fn kad_firewalled_identity_uses_the_server_then_the_stock_sentinel() {
     firewall.tcp_firewalled_verdict = Some(true);
     let kad_firewall = Arc::new(Mutex::new(firewall));
     let base = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x5A; 16],
         client_id: 0,
         tcp_port: 41001,
@@ -894,7 +983,7 @@ async fn kad_firewalled_identity_uses_the_server_then_the_stock_sentinel() {
     };
 
     let server_backed =
-        enrich_hello_identity(base, &server_state, &kad_firewall, kad_identity).await;
+        enrich_hello_identity(base.clone(), &server_state, &kad_firewall, kad_identity).await;
     assert_eq!(server_backed.client_id, 6);
 
     {
@@ -919,7 +1008,8 @@ fn hello_advertises_buddy_tags_when_firewalled_with_buddy() {
         udp_port: buddy_udp_port,
     }));
 
-    let packet = encode_hello_answer(Ed2kHelloIdentity {
+    let packet = encode_hello_answer(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x33; 16],
         client_id: 0,
         tcp_port: 41001,
@@ -963,7 +1053,8 @@ fn hello_advertises_buddy_tags_when_firewalled_with_buddy() {
 
     // When no buddy is held, neither tag is advertised and the count is back to 6.
     set_hello_buddy_snapshot(None);
-    let plain = encode_hello_answer(Ed2kHelloIdentity {
+    let plain = encode_hello_answer(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x33; 16],
         client_id: 0,
         tcp_port: 41001,

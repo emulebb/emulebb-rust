@@ -16,7 +16,8 @@ async fn serve_download_startup(
     peer_port: u16,
 ) {
     let _hello = read_packet(stream).await;
-    let hello_answer = encode_hello_answer(Ed2kHelloIdentity {
+    let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x42; 16],
         client_id: 0x5912_0559,
         tcp_port: peer_port,
@@ -64,6 +65,7 @@ fn stale_test_source(file_hash: emulebb_kad_proto::Ed2kHash, peer_port: u16) -> 
 
 fn stale_test_identity() -> Ed2kHelloIdentity {
     Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x11; 16],
         client_id: 0,
         tcp_port: 41001,

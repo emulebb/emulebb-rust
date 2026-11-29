@@ -78,7 +78,8 @@ async fn callback_preparation_waits_for_start_skip_or_cancellation_without_early
         let peer = tokio::spawn(async move {
             let mut stream = TcpStream::connect(addr).await.unwrap();
             stream
-                .write_all(&encode_hello_request(Ed2kHelloIdentity {
+                .write_all(&encode_hello_request(&Ed2kHelloIdentity {
+                    advertisement: Default::default(),
                     user_hash: [0x77; 16],
                     client_id: 0x4321,
                     tcp_port: 46671,
@@ -428,7 +429,7 @@ async fn adopted_callback_session_rejects_mismatched_expected_identity() {
     let _hello = read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLO).await;
     let observed_identity = peer_hello_identity();
     stream
-        .write_all(&encode_hello_answer(observed_identity))
+        .write_all(&encode_hello_answer(&observed_identity))
         .await
         .unwrap();
 
@@ -474,7 +475,7 @@ async fn adopted_callback_session_accepts_simultaneous_hello() {
 
     let _hello = read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLO).await;
     stream
-        .write_all(&encode_hello_request(peer_identity))
+        .write_all(&encode_hello_request(&peer_identity))
         .await
         .unwrap();
     let _hello_answer = read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER).await;
@@ -612,7 +613,8 @@ async fn inbound_callback_claim_is_scoped_to_the_server_route() {
     let listener_task = runtime.spawn_listener_connections(1);
     let mut stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
     stream
-        .write_all(&encode_hello_request(Ed2kHelloIdentity {
+        .write_all(&encode_hello_request(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: peer_user_hash,
             client_id: peer_client_id,
             tcp_port: peer_tcp_port,
@@ -768,7 +770,8 @@ async fn inbound_ticketed_callback_switches_a4af_after_file_not_found() {
     let listener_task = runtime.spawn_listener_connections(1);
     let mut stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
     stream
-        .write_all(&encode_hello_request(Ed2kHelloIdentity {
+        .write_all(&encode_hello_request(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: peer_user_hash,
             client_id: peer_client_id,
             tcp_port: peer_tcp_port,
@@ -908,7 +911,8 @@ async fn inbound_ticketed_callback_peer_close_consumes_current_and_retains_a4af_
     let listener_task = runtime.spawn_listener_connections(1);
     let mut stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
     stream
-        .write_all(&encode_hello_request(Ed2kHelloIdentity {
+        .write_all(&encode_hello_request(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: peer_user_hash,
             client_id: peer_client_id,
             tcp_port: peer_tcp_port,
@@ -1009,6 +1013,7 @@ async fn callback_connect_uses_plaintext_when_peer_has_no_crypt_metadata() {
     let runtime = ListenerTestRuntime::new(
         "ed2k-callback-plaintext-session",
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x55; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -1038,7 +1043,8 @@ async fn callback_connect_uses_obfuscation_when_peer_supports_crypt() {
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
     let peer_user_hash = [0x66; 16];
-    let expected_hello = encode_hello_request(Ed2kHelloIdentity {
+    let expected_hello = encode_hello_request(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x77; 16],
         client_id: 0,
         tcp_port: 41001,
@@ -1099,6 +1105,7 @@ async fn callback_connect_uses_obfuscation_when_peer_supports_crypt() {
     let runtime = ListenerTestRuntime::new(
         "ed2k-callback-obfuscated-session",
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x77; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -1132,7 +1139,8 @@ async fn callback_connect_uses_obfuscation_when_peer_supports_crypt() {
 async fn callback_connect_stays_plaintext_when_local_obfuscation_is_disabled() {
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
-    let expected_hello = encode_hello_request(Ed2kHelloIdentity {
+    let expected_hello = encode_hello_request(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x88; 16],
         client_id: 0,
         tcp_port: 41001,
@@ -1147,7 +1155,8 @@ async fn callback_connect_stays_plaintext_when_local_obfuscation_is_disabled() {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut packet = vec![0u8; expected_hello_for_server.len()];
         stream.read_exact(&mut packet).await.unwrap();
-        let reply = encode_hello_answer(Ed2kHelloIdentity {
+        let reply = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0xAA; 16],
             client_id: 0x521B_5895,
             tcp_port: 46671,
@@ -1164,6 +1173,7 @@ async fn callback_connect_stays_plaintext_when_local_obfuscation_is_disabled() {
     let runtime = ListenerTestRuntime::new(
         "ed2k-callback-local-plaintext-session",
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x88; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -1206,7 +1216,8 @@ async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
         assert_eq!(hello[0], OP_EDONKEYPROT);
         assert_eq!(hello[5], OP_HELLO);
 
-        let hello_answer = encode_hello_answer(Ed2kHelloIdentity {
+        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x10; 16],
             client_id: 0x521B_5895,
             tcp_port: 46671,
@@ -1252,6 +1263,7 @@ async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
         ),
         helper_addr,
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x77; 16],
             client_id: 0x1234_5678,
             tcp_port: 41001,
@@ -1328,6 +1340,7 @@ async fn udp_firewall_check_request_skips_silent_helper_before_request() {
         ),
         helper_addr,
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x77; 16],
             client_id: 0x1234_5678,
             tcp_port: 41001,
@@ -1400,6 +1413,7 @@ async fn kad_firewall_tcp_ack_sends_hello_then_modern_ack() {
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
     let hello_identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x77; 16],
         client_id: 0x1234_5678,
         tcp_port: 41001,
@@ -1409,7 +1423,7 @@ async fn kad_firewall_tcp_ack_sends_hello_then_modern_ack() {
         connect_options: emule_connect_options(false),
         direct_udp_callback: false,
     };
-    let expected_hello = encode_hello_request(hello_identity);
+    let expected_hello = encode_hello_request(&hello_identity);
 
     let server = tokio::spawn(async move {
         let (mut stream, peer) = listener.accept().await.unwrap();

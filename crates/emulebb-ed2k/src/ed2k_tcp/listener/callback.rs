@@ -239,7 +239,7 @@ async fn serve_callback_session(
             kad_firewall: &runtime.kad_firewall,
             secure_ident: &runtime.secure_ident,
             transfer_runtime: &runtime.transfer_runtime,
-            hello_identity: runtime.hello_identity,
+            hello_identity: runtime.hello_identity.clone(),
             reachability: &runtime.reachability,
             buddy_registry: &runtime.buddy_registry,
             port_test_registry: &runtime.port_test_registry,
@@ -320,6 +320,7 @@ mod tests {
             transfer_runtime,
             ip_filter,
             hello_identity: Ed2kHelloIdentity {
+                advertisement: Default::default(),
                 user_hash: [0x11; 16],
                 client_id: 0,
                 tcp_port: 4662,

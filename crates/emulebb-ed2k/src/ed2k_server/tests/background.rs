@@ -921,6 +921,7 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
     let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
     let endpoint = listener.local_addr().unwrap();
     let hello_identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x11; 16],
         client_id: 0,
         tcp_port: 41001,
@@ -931,7 +932,7 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
         direct_udp_callback: false,
     };
     let login_payload = encode_login_request(
-        hello_identity,
+        &hello_identity,
         HELLO_NICKNAME,
         ServerSessionRole::KeywordSearch,
     );
@@ -1043,6 +1044,7 @@ fn background_test_context(
         bind_ip: crate::test_bind_ip(),
         nat: Arc::new(NatManager::default()),
         hello_identity: Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,

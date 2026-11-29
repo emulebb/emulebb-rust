@@ -75,7 +75,11 @@
     },
     "nickname": {
       "mode": "default",
-      "value": "eMule"
+      "value": "https://emulebb.github.io"
+    },
+    "wireIdentity": {
+      "mode": "default",
+      "value": "emulebbRust"
     },
     "p2p": {
       "bindInterface": {

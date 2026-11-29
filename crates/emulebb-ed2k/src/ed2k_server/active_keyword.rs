@@ -399,7 +399,7 @@ pub async fn search_keyword_servers(
         match search_keyword_on_server(
             crate::networking::EgressBinding::new(bind_ip, config.egress_route.clone()),
             &resolved_server,
-            hello_identity,
+            hello_identity.clone(),
             &nickname,
             shared_catalog,
             &search_payload,
@@ -446,7 +446,7 @@ async fn search_keyword_on_server(
     let use_server_obfuscation =
         should_use_server_obfuscation(hello_identity.connect_options, server);
     let login_identity =
-        login_identity_for_server_transport(hello_identity, use_server_obfuscation);
+        login_identity_for_server_transport(&hello_identity, use_server_obfuscation);
     let transport_endpoint = server.transport_endpoint(use_server_obfuscation);
     let mut session = ServerSession::connect(
         binding,
@@ -468,7 +468,7 @@ async fn search_keyword_on_server(
         search_payload.len()
     );
     let login_payload =
-        encode_login_request(login_identity, nickname, ServerSessionRole::KeywordSearch);
+        encode_login_request(&login_identity, nickname, ServerSessionRole::KeywordSearch);
     if use_server_obfuscation {
         session
             .negotiate_obfuscation_and_send(OP_LOGINREQUEST, &login_payload)
@@ -632,6 +632,7 @@ mod tests {
 
     fn active_keyword_identity() -> crate::ed2k_tcp::Ed2kHelloIdentity {
         crate::ed2k_tcp::Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,

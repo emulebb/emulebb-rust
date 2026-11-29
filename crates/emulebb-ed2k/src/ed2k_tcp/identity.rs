@@ -387,7 +387,7 @@ fn challenge_ip_bytes(
 
 /// Select the address a V2 REMOTECLIENT signature should cover.
 pub(super) fn secure_ident_receiver_ipv4(
-    identity: Ed2kHelloIdentity,
+    identity: &Ed2kHelloIdentity,
     local_addr: Option<SocketAddr>,
 ) -> Option<Ipv4Addr> {
     // WHY: stock uses the assigned HighID while connected to a server. A

@@ -31,7 +31,7 @@ use super::{
 #[derive(Clone, Copy)]
 struct FirewallHelperContext<'a> {
     helper_addr: SocketAddr,
-    hello_identity: Ed2kHelloIdentity,
+    hello_identity: &'a Ed2kHelloIdentity,
     kad_udp_port: u16,
     secure_ident: &'a Ed2kSecureIdent,
     dht: Option<&'a DhtNode>,
@@ -341,7 +341,7 @@ pub async fn request_udp_firewall_check(
     });
     let helper_context = FirewallHelperContext {
         helper_addr,
-        hello_identity,
+        hello_identity: &hello_identity,
         kad_udp_port: hello_identity.udp_port,
         secure_ident: &secure_ident,
         dht: dht.as_ref(),
@@ -586,7 +586,7 @@ pub async fn send_kad_firewall_tcp_ack(
         Ed2kTransportMode::Obfuscated => Ed2kPeerConnectMode::Obfuscated,
     };
 
-    let hello_packet = encode_hello_request(hello_identity);
+    let hello_packet = encode_hello_request(&hello_identity);
     tokio::time::timeout(
         timeout,
         transport.write_all_diagnostic(
@@ -696,7 +696,8 @@ mod tests {
         state.peer_challenge_from = Some(1);
         let context = super::FirewallHelperContext {
             helper_addr: address,
-            hello_identity: super::Ed2kHelloIdentity {
+            hello_identity: &super::Ed2kHelloIdentity {
+                advertisement: Default::default(),
                 user_hash: [0; 16],
                 client_id: 0,
                 tcp_port: 0,

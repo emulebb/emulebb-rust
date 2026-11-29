@@ -15,7 +15,8 @@ pub(super) fn test_peer_hello_with_obfuscation(
     user_hash: [u8; 16],
     obfuscation_enabled: bool,
 ) -> Vec<u8> {
-    encode_hello_answer(Ed2kHelloIdentity {
+    encode_hello_answer(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash,
         client_id: 0x5912_0559,
         tcp_port: peer_addr.port(),

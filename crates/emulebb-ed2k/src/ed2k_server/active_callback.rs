@@ -54,7 +54,7 @@ pub async fn request_callback_on_server(options: Ed2kCallbackRequestOptions<'_>)
     let use_server_obfuscation =
         should_use_server_obfuscation(hello_identity.connect_options, &resolved_server);
     let login_identity =
-        login_identity_for_server_transport(hello_identity, use_server_obfuscation);
+        login_identity_for_server_transport(&hello_identity, use_server_obfuscation);
     let transport_endpoint = resolved_server.transport_endpoint(use_server_obfuscation);
     let mut session = ServerSession::connect(
         crate::networking::EgressBinding::new(bind_ip, config.egress_route.clone()),
@@ -66,7 +66,7 @@ pub async fn request_callback_on_server(options: Ed2kCallbackRequestOptions<'_>)
     .await?;
     let nickname = config.server_nickname();
     let login_payload =
-        encode_login_request(login_identity, &nickname, ServerSessionRole::Callback);
+        encode_login_request(&login_identity, &nickname, ServerSessionRole::Callback);
     if use_server_obfuscation {
         session
             .negotiate_obfuscation_and_send(OP_LOGINREQUEST, &login_payload)
@@ -218,6 +218,7 @@ mod tests {
 
     fn active_callback_identity() -> crate::ed2k_tcp::Ed2kHelloIdentity {
         crate::ed2k_tcp::Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,

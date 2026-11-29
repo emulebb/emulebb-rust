@@ -308,7 +308,7 @@ impl UploadPromoteDriver {
                 kad_firewall: &self.kad_firewall,
                 secure_ident: &self.secure_ident,
                 transfer_runtime: &self.transfer_runtime,
-                hello_identity: self.hello_identity,
+                hello_identity: self.hello_identity.clone(),
                 reachability: &self.reachability,
                 buddy_registry: &self.buddy_registry,
                 port_test_registry: &self.port_test_registry,

@@ -93,7 +93,10 @@ fn explicit_reset_can_restore_validity_after_default_resolution() {
 fn explicit_unchanged_writes_advance_and_stale_cas_changes_nothing() {
     let store = MetadataStore::in_memory().unwrap();
     let first = store
-        .compare_and_set_app_settings(SettingsRevision::INITIAL, &nickname("eMule"))
+        .compare_and_set_app_settings(
+            SettingsRevision::INITIAL,
+            &nickname(emulebb_settings::product::DEFAULT_NICKNAME),
+        )
         .unwrap();
     assert_eq!(first.revision.get(), 2);
     assert_eq!(first.saved.network.nickname.mode, ValueMode::Default);
@@ -105,7 +108,9 @@ fn explicit_unchanged_writes_advance_and_stale_cas_changes_nothing() {
         matches!(error.downcast_ref::<MetadataSettingsWriteError>(),Some(MetadataSettingsWriteError::Conflict {actual}) if actual==&first.revision)
     );
     assert_eq!(raw(&store), before);
-    let second = store.edit_app_settings(&nickname("eMule")).unwrap();
+    let second = store
+        .edit_app_settings(&nickname(emulebb_settings::product::DEFAULT_NICKNAME))
+        .unwrap();
     assert_eq!(second.revision.get(), 3);
     assert_eq!(second.saved, first.saved);
 }

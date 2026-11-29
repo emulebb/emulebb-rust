@@ -22,6 +22,7 @@ export const settingsSurfaceFixture: SettingsSurface = {
   fields: [
     field("network.autoConnect", { kind: "boolean" }),
     field("network.nickname", { kind: "text", minBytes: 1, maxBytes: 128, forbidControls: true }),
+    field("network.wireIdentity", { kind: "wireIdentity" }),
     field("network.p2p.bindIp", { kind: "ipv4" }, "restart", "none", true),
     field("network.p2p.bindInterface", { kind: "text", minBytes: 1, maxBytes: 256, forbidControls: false }, "restart", "none", true),
     field("network.p2p.tcpPort", integer(1, 65535), "restart", "port"),
@@ -42,7 +43,10 @@ export const settingsSurfaceFixture: SettingsSurface = {
     field("security.vpnGuard.allowedPublicIpCidrs", { kind: "ipv4Cidrs" }, "restart", "networks"),
     field("security.ipFilter.filePath", { kind: "path" }, "restart", "none", true)
   ],
-  schemas: { SettingsValues: { type: "object", properties: { security: { properties: { vpnGuard: { properties: { mode: { enum: ["off", "block"] } } } } } } } },
+  schemas: { SettingsValues: { type: "object", properties: {
+    network: { properties: { wireIdentity: { enum: ["emulebbRust", "stockEmule072a"] } } },
+    security: { properties: { vpnGuard: { properties: { mode: { enum: ["off", "block"] } } } } }
+  } } },
   bootstrap: ["bind_addr", "api_key", "web_root_dir"].map((key) => ({ path: `rest.${key}`, class: "bootstrapOnly", restartRequired: true,
     uiSection: "Bootstrap REST", route: "emulebb-rust-settings.toml", description: "Configure the control service in the profile TOML." })),
   resources: [

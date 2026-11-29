@@ -243,8 +243,13 @@ async fn listener_upload_queue_dials_disconnected_waiter_for_slot_grant() {
     .await;
     // HighID waiter advertising the listening port in its hello.
     let waiter_identity = listener_test_identity(0x92, 0x0A0B_0C0D, waiter_port, 4666);
-    let queued_stream =
-        connect_peer_until_queue_rank(runtime.peer_addr, waiter_identity, &file.file_hash, 1).await;
+    let queued_stream = connect_peer_until_queue_rank(
+        runtime.peer_addr,
+        waiter_identity.clone(),
+        &file.file_hash,
+        1,
+    )
+    .await;
     // The waiter disconnects: its queue entry survives detached (master keeps
     // US_ONUPLOADQUEUE clients across disconnects, BaseClient.cpp:1229).
     drop(queued_stream);
@@ -318,7 +323,7 @@ async fn listener_upload_queue_dials_disconnected_waiter_for_slot_grant() {
     );
 
     waiter_side
-        .write_all(&encode_hello_answer(waiter_identity))
+        .write_all(&encode_hello_answer(&waiter_identity))
         .await
         .unwrap();
     let accept = read_until_opcode(&mut waiter_side, OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ).await;
@@ -379,6 +384,7 @@ async fn listener_claims_low_id_callback_at_hello_without_a_second_upload_reques
         stock_software: Default::default(),
     };
     let callback_hello = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         direct_udp_callback: true,
         ..listener_test_identity(0x85, 0x0000_0085, 4662, 4666)
     };
@@ -453,7 +459,7 @@ async fn listener_claims_low_id_callback_at_hello_without_a_second_upload_reques
     let server = runtime.spawn_listener_loop();
     let mut callback_stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
     callback_stream
-        .write_all(&encode_hello_request(callback_hello))
+        .write_all(&encode_hello_request(&callback_hello))
         .await
         .unwrap();
     let hello_answer =
@@ -501,8 +507,13 @@ async fn listener_upload_queue_rejects_unverified_reconnect_claim() {
     .await;
 
     let queued_identity = listener_test_identity(0x91, 0x3333_3333, 4662, 4666);
-    let queued_stream =
-        connect_peer_until_queue_rank(runtime.peer_addr, queued_identity, &file.file_hash, 1).await;
+    let queued_stream = connect_peer_until_queue_rank(
+        runtime.peer_addr,
+        queued_identity.clone(),
+        &file.file_hash,
+        1,
+    )
+    .await;
     drop(queued_stream);
     let detach_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {

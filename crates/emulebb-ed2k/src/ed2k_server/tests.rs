@@ -233,6 +233,7 @@ async fn connected_id_change_fixture() -> (
         bind_ip: Ipv4Addr::LOCALHOST,
         nat: Arc::new(NatManager::default()),
         hello_identity: Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0u8; 16],
             client_id: 0,
             tcp_port: 4662,
@@ -343,12 +344,12 @@ async fn zero_id_preserves_last_successful_id_for_the_next_login() {
     drop(state);
 
     let mut next_login_identity =
-        login_identity_for_server_transport(context.hello_identity, false);
+        login_identity_for_server_transport(&context.hello_identity, false);
     next_login_identity.client_id = context
         .last_client_id
         .load(std::sync::atomic::Ordering::Relaxed);
     let next_login = encode_login_request(
-        next_login_identity,
+        &next_login_identity,
         &context.nickname,
         ServerSessionRole::Publishing {
             offer_files_v1_enabled: false,

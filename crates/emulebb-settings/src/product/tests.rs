@@ -9,19 +9,19 @@ fn edit(value: Value) -> SettingsEdit {
 }
 
 #[test]
-fn complete_defaults_and_metadata_have_exactly_the_same_60_typed_leaves() {
+fn complete_defaults_and_metadata_have_exactly_the_same_61_typed_leaves() {
     let saved = SavedSettings::default();
     let values = saved.values();
     assert!(values.validate().is_empty());
     let specs = setting_specs();
-    assert_eq!(specs.len(), 60);
+    assert_eq!(specs.len(), 61);
     assert_eq!(
         specs
             .iter()
             .map(|spec| spec.key)
             .collect::<HashSet<_>>()
             .len(),
-        60
+        61
     );
     let plain = serde_json::to_value(values).unwrap();
     let document = serde_json::to_value(&saved).unwrap();
@@ -118,7 +118,7 @@ fn explicit_sets_classify_equality_and_reset_selects_defaults() {
         .unwrap();
     assert_eq!(changed.network.nickname.mode, ValueMode::Custom);
     let same = changed
-        .with_value(key("network.nickname"), &json!("eMule"))
+        .with_value(key("network.nickname"), &json!(DEFAULT_NICKNAME))
         .unwrap();
     assert_eq!(same.network.nickname.mode, ValueMode::Default);
     let reset = changed

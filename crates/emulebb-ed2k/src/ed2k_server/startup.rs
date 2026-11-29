@@ -88,7 +88,7 @@ impl ServerSessionRole {
 }
 
 pub(super) fn encode_login_request(
-    identity: Ed2kHelloIdentity,
+    identity: &Ed2kHelloIdentity,
     nickname: &str,
     role: ServerSessionRole,
 ) -> Vec<u8> {
@@ -114,9 +114,10 @@ pub(super) fn encode_login_request(
 }
 
 pub(super) fn login_identity_for_server_transport(
-    mut identity: Ed2kHelloIdentity,
+    identity: &Ed2kHelloIdentity,
     use_server_obfuscation: bool,
 ) -> Ed2kHelloIdentity {
+    let mut identity = identity.clone();
     if use_server_obfuscation {
         // WHY: stock eMule/eMuleBB suppresses request/require crypt flags when
         // the server TCP transport is already obfuscated; some public servers

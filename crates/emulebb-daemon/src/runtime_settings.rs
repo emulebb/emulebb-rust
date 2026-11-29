@@ -1,6 +1,19 @@
 //! Startup projections from the single canonical product document.
 use super::*;
-use emulebb_settings::product::{NatBackend, SecurityIpFilterValues, SettingsValues, VpnMode};
+use emulebb_ed2k::ed2k_tcp::PeerAdvertisement;
+use emulebb_settings::product::{
+    NatBackend, SecurityIpFilterValues, SettingsValues, VpnMode, WireIdentity,
+};
+
+fn wire_mod_version(identity: WireIdentity, build_version: &str) -> Option<String> {
+    match identity {
+        WireIdentity::EmulebbRust => Some(format!(
+            "emulebb-rust-{}",
+            build_version.to_ascii_lowercase()
+        )),
+        WireIdentity::StockEmule072a => None,
+    }
+}
 
 /// Fixed Kad execution policy plus the admitted listener/publication controls.
 #[derive(Debug, Clone)]
@@ -94,7 +107,10 @@ pub(super) fn from_values(
     // server discovery must not remove TCP transfer service from a Kad-only node.
     let mut ed2k = Ed2kRuntimeConfig {
         listen_port: enabled.then_some(values.network.p2p.tcp_port),
-        nickname: values.network.nickname.clone(),
+        advertisement: Arc::new(PeerAdvertisement::new(
+            values.network.nickname.clone(),
+            wire_mod_version(values.network.wire_identity, BUILD_VERSION),
+        )),
         obfuscation_enabled: values.security.obfuscation_enabled,
         connect_timeout_secs: connections.connect_timeout_seconds,
         callback_timeout_secs: connections.callback_timeout_seconds,
@@ -182,5 +198,51 @@ pub(super) fn from_values(
         nat,
         vpn_guard,
         ip_filter: values.security.ip_filter,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_mod_version_uses_the_distribution_version_in_lowercase() {
+        assert_eq!(
+            wire_mod_version(WireIdentity::EmulebbRust, "0.1.0-beta.2").as_deref(),
+            Some("emulebb-rust-0.1.0-beta.2"),
+        );
+        assert_eq!(
+            wire_mod_version(
+                WireIdentity::EmulebbRust,
+                "0.1.0-beta.2.nightly.20261129.gABCDEF01",
+            )
+            .as_deref(),
+            Some("emulebb-rust-0.1.0-beta.2.nightly.20261129.gabcdef01"),
+        );
+        assert_eq!(
+            wire_mod_version(WireIdentity::StockEmule072a, BUILD_VERSION),
+            None,
+        );
+    }
+
+    #[test]
+    fn independently_projected_profiles_keep_their_own_advertisement() {
+        let rust = from_values(SettingsValues::default(), Vec::new());
+        let mut stock_values = SettingsValues::default();
+        stock_values.network.wire_identity = WireIdentity::StockEmule072a;
+        stock_values.network.nickname = "Sample peer".into();
+        let stock = from_values(stock_values, Vec::new());
+
+        assert_eq!(
+            rust.ed2k.advertisement.as_ref(),
+            &PeerAdvertisement::new(
+                emulebb_settings::product::DEFAULT_NICKNAME.into(),
+                wire_mod_version(WireIdentity::EmulebbRust, BUILD_VERSION),
+            ),
+        );
+        assert_eq!(
+            stock.ed2k.advertisement.as_ref(),
+            &PeerAdvertisement::new("Sample peer".into(), None),
+        );
     }
 }

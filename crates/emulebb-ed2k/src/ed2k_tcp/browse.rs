@@ -112,7 +112,7 @@ impl BrowseServing {
         opcode: u8,
         request: &[u8],
         peer: BrowsePeer,
-        local: Ed2kHelloIdentity,
+        local: &Ed2kHelloIdentity,
         identity: BrowseIdentity<'_>,
     ) -> Result<Vec<u8>> {
         if !authorized(runtime, identity).await {

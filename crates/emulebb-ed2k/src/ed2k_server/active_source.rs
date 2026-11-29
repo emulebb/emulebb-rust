@@ -134,7 +134,7 @@ pub async fn search_source_servers(
         match search_sources_on_server(SourceSearchServerOptions {
             binding: crate::networking::EgressBinding::new(bind_ip, config.egress_route.clone()),
             server: &resolved_server,
-            hello_identity,
+            hello_identity: hello_identity.clone(),
             nickname: &nickname,
             shared_catalog,
             file_hash,
@@ -199,7 +199,7 @@ async fn search_sources_on_server(
     let use_server_obfuscation =
         should_use_server_obfuscation(hello_identity.connect_options, server);
     let login_identity =
-        login_identity_for_server_transport(hello_identity, use_server_obfuscation);
+        login_identity_for_server_transport(&hello_identity, use_server_obfuscation);
     let transport_endpoint = server.transport_endpoint(use_server_obfuscation);
     let mut session = ServerSession::connect(
         binding,
@@ -210,7 +210,7 @@ async fn search_sources_on_server(
     )
     .await?;
     let login_payload =
-        encode_login_request(login_identity, nickname, ServerSessionRole::SourceSearch);
+        encode_login_request(&login_identity, nickname, ServerSessionRole::SourceSearch);
     if use_server_obfuscation {
         session
             .negotiate_obfuscation_and_send(OP_LOGINREQUEST, &login_payload)
@@ -381,6 +381,7 @@ mod tests {
 
     fn active_source_identity() -> crate::ed2k_tcp::Ed2kHelloIdentity {
         crate::ed2k_tcp::Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,

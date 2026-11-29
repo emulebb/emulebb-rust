@@ -310,7 +310,8 @@ mod tests {
 
     #[test]
     fn inbound_hello_retains_client_udp_capability() {
-        let packet = encode_hello_request(Ed2kHelloIdentity {
+        let packet = encode_hello_request(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x31; 16],
             client_id: u32::from_le_bytes([198, 51, 100, 31]),
             tcp_port: 41001,

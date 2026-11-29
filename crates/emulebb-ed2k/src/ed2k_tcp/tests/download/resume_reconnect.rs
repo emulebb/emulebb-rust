@@ -22,7 +22,8 @@ async fn small_file_download_resumes_partial_piece_after_reconnect() {
     let server = tokio::spawn(async move {
         let (mut first_stream, _) = listener.accept().await.unwrap();
         let _hello = read_packet(&mut first_stream).await;
-        let hello_answer = encode_hello_answer(Ed2kHelloIdentity {
+        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x42; 16],
             client_id: 0x5912_0559,
             tcp_port: peer_addr.port(),
@@ -79,7 +80,8 @@ async fn small_file_download_resumes_partial_piece_after_reconnect() {
 
         let (mut resumed_stream, _) = listener.accept().await.unwrap();
         let _hello = read_packet(&mut resumed_stream).await;
-        let hello_answer = encode_hello_answer(Ed2kHelloIdentity {
+        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x42; 16],
             client_id: 0x5912_0559,
             tcp_port: peer_addr.port(),
@@ -156,6 +158,7 @@ async fn small_file_download_resumes_partial_piece_after_reconnect() {
         Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap()).unwrap(),
     );
     let hello_identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x11; 16],
         client_id: 0,
         tcp_port: 41001,
@@ -169,7 +172,7 @@ async fn small_file_download_resumes_partial_piece_after_reconnect() {
     let first_result = download_file_from_peer_test!(
         test_bind_ip(),
         &source,
-        hello_identity,
+        hello_identity.clone(),
         &secure_ident,
         &transfer_runtime,
         source_name.to_string(),
@@ -335,6 +338,7 @@ async fn small_file_download_resumes_partial_piece_after_obfuscated_reconnect() 
         Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap()).unwrap(),
     );
     let hello_identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x11; 16],
         client_id: 0,
         tcp_port: 41001,
@@ -348,7 +352,7 @@ async fn small_file_download_resumes_partial_piece_after_obfuscated_reconnect() 
     let first_result = download_file_from_peer_test!(
         test_bind_ip(),
         &source,
-        hello_identity,
+        hello_identity.clone(),
         &secure_ident,
         &transfer_runtime,
         source_name.to_string(),

@@ -32,6 +32,23 @@ const fill = (label: string, value: string) => fireEvent.input(screen.getByLabel
 const save = () => fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
 
 describe("canonical settings", () => {
+  it("selects the stock client identity and shows it is pending restart", async () => {
+    const { patch } = mount();
+    const identity = screen.getByLabelText("Client identity", { exact: true });
+    expect(identity).toHaveDisplayValue("eMuleBB Rust");
+    expect(identity).toBeDisabled();
+    useCustom("Client identity");
+    fireEvent.change(identity, { target: { value: "stockEmule072a" } });
+    save();
+    await waitFor(() => expect(patch).toHaveBeenCalledWith({
+      expectedRevision: "9007199254740993", set: { network: { wireIdentity: "stockEmule072a" } }
+    }));
+    await waitFor(() => expect(screen.getByText("Saved changes require a daemon restart.")).toBeInTheDocument());
+    expect(identity).toHaveDisplayValue("Stock eMule 0.72a");
+    expect(screen.getByText("Running: eMuleBB Rust")).toBeInTheDocument();
+    expect(screen.getByLabelText("Nickname", { exact: true })).toHaveValue("https://emulebb.github.io");
+  });
+
   it("resets a custom leaf and shows saved versus running state", async () => {
     const snapshot = settingsFixture();
     Object.assign(savedSetting(snapshot.data.saved, "storage.incomingDirectory"), { mode: "custom", value: "custom-incoming" });
@@ -86,7 +103,7 @@ describe("canonical settings", () => {
     expect(patch).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "Discard and reload" }));
     await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(screen.getByLabelText("Nickname", { exact: true })).toHaveValue("eMule"));
+    await waitFor(() => expect(screen.getByLabelText("Nickname", { exact: true })).toHaveValue("https://emulebb.github.io"));
     expect(patch).toHaveBeenCalledTimes(1);
   });
 

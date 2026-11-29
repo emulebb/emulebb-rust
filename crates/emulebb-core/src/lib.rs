@@ -52,7 +52,6 @@ use emulebb_ed2k::{
         HelloBuddySnapshot, OutboundBuddyLinkOptions, download_files_from_peer,
         ed2k_callback_session_channel, emule_connect_options, encode_kad_callback_relay_frame,
         run_ed2k_listener, run_outbound_buddy_link, set_live_hello_buddy_snapshot,
-        set_publish_rust_identity,
     },
     ed2k_transfer::{
         ED2K_CALLBACK_TICKET_MAX_LIFETIME, ED2K_PART_SIZE, Ed2kCallbackReservation,
@@ -1386,7 +1385,7 @@ impl EmulebbCore {
                         prepared: prepared_execution,
                         job_token,
                         bind_ip: network.bind_ip,
-                        hello_identity,
+                        hello_identity: hello_identity.clone(),
                         secure_ident: Arc::clone(&network.secure_ident),
                         transfer_runtime: Arc::clone(&self.ed2k_transfers),
                         file_hash_hex: transfer.hash.clone(),
@@ -2680,6 +2679,7 @@ impl EmulebbCore {
             .snapshot()
             .advertised_ports(network.listen_port, network.kad_bind_addr.port());
         Ed2kHelloIdentity {
+            advertisement: Arc::clone(&network.ed2k.advertisement),
             user_hash: network.user_hash,
             client_id: 0,
             // Advertise the externally-reachable ports (UPnP-mapped when known,
@@ -6697,6 +6697,7 @@ fn buddy_hello_identity(
         .snapshot()
         .advertised_ports(network.listen_port, network.kad_bind_addr.port());
     Ed2kHelloIdentity {
+        advertisement: Arc::clone(&network.ed2k.advertisement),
         user_hash: network.user_hash,
         client_id: 0,
         tcp_port: ports.tcp,

@@ -13,6 +13,7 @@ pub(super) async fn test_dht() -> DhtNode {
 
 pub(super) fn listener_hello_identity() -> Ed2kHelloIdentity {
     Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x22; 16],
         client_id: 0x1234_5678,
         tcp_port: 41001,
@@ -26,6 +27,7 @@ pub(super) fn listener_hello_identity() -> Ed2kHelloIdentity {
 
 pub(super) fn peer_hello_identity() -> Ed2kHelloIdentity {
     Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x77; 16],
         client_id: 0x8765_4321,
         tcp_port: 46671,
@@ -48,6 +50,7 @@ pub(super) fn listener_test_identity(
     udp_port: u16,
 ) -> Ed2kHelloIdentity {
     Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [user_hash_byte; 16],
         client_id,
         tcp_port,
@@ -176,7 +179,7 @@ impl ListenerTestRuntime {
             kad_firewall: Arc::clone(&self.kad_firewall),
             secure_ident: Arc::clone(&self.secure_ident),
             transfer_runtime: Arc::clone(&self.transfer_runtime),
-            hello_identity: self.hello_identity,
+            hello_identity: self.hello_identity.clone(),
             reachability: crate::reachability::ReachabilityRuntimeAuthority::new().reader(),
             buddy_registry: crate::buddy_socket::BuddySocketRegistry::new(),
             port_test_registry: crate::PortTestRegistry::new(),
@@ -209,7 +212,7 @@ impl ListenerTestRuntime {
                 secure_ident: Arc::clone(&self.secure_ident),
                 transfer_runtime: Arc::clone(&self.transfer_runtime),
                 ip_filter: crate::ipfilter::IpFilter::default(),
-                hello_identity: self.hello_identity,
+                hello_identity: self.hello_identity.clone(),
                 reachability: crate::reachability::ReachabilityRuntimeAuthority::new().reader(),
                 buddy_registry: crate::buddy_socket::BuddySocketRegistry::new(),
                 port_test_registry: crate::PortTestRegistry::new(),
@@ -243,7 +246,7 @@ impl ListenerTestRuntime {
         let server_state = Arc::clone(&self.server_state);
         let kad_firewall = Arc::clone(&self.kad_firewall);
         let secure_ident = Arc::clone(&self.secure_ident);
-        let hello_identity = self.hello_identity;
+        let hello_identity = self.hello_identity.clone();
         let buddy_registry = self.buddy_registry.clone();
 
         tokio::spawn(async move {
@@ -256,6 +259,7 @@ impl ListenerTestRuntime {
                 let kad_firewall = Arc::clone(&kad_firewall);
                 let secure_ident = Arc::clone(&secure_ident);
                 let buddy_registry = buddy_registry.clone();
+                let hello_identity = hello_identity.clone();
                 sessions.push(tokio::spawn(async move {
                     handle_connection_test!(
                         stream,
@@ -287,7 +291,7 @@ impl ListenerTestRuntime {
         let server_state = Arc::clone(&self.server_state);
         let kad_firewall = Arc::clone(&self.kad_firewall);
         let secure_ident = Arc::clone(&self.secure_ident);
-        let hello_identity = self.hello_identity;
+        let hello_identity = self.hello_identity.clone();
 
         tokio::spawn(async move {
             loop {
@@ -297,6 +301,7 @@ impl ListenerTestRuntime {
                 let server_state = Arc::clone(&server_state);
                 let kad_firewall = Arc::clone(&kad_firewall);
                 let secure_ident = Arc::clone(&secure_ident);
+                let hello_identity = hello_identity.clone();
                 tokio::spawn(async move {
                     let _ = handle_connection_test!(
                         stream,
@@ -379,7 +384,7 @@ pub(super) async fn connect_peer_and_exchange_hello(
 ) -> TcpStream {
     let mut stream = TcpStream::connect(peer_addr).await.unwrap();
     stream
-        .write_all(&encode_hello_request(peer_identity))
+        .write_all(&encode_hello_request(&peer_identity))
         .await
         .unwrap();
     let _hello_answer = read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER).await;
@@ -458,7 +463,7 @@ pub(super) async fn connect_obfuscated_peer_and_exchange_hello(
     .unwrap();
     assert_eq!(transport.mode, Ed2kTransportMode::Obfuscated);
     transport
-        .write_all(&encode_hello_request(peer_identity))
+        .write_all(&encode_hello_request(&peer_identity))
         .await
         .unwrap();
     let _hello_answer =

@@ -75,6 +75,7 @@ async fn small_file_download_accepts_split_sending_part_frames() {
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,

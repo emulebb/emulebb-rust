@@ -311,10 +311,8 @@ const EDONKEY_VERSION: u32 = 0x3C;
 const EMULE_VERSION_MAJOR: u32 = 0;
 const EMULE_VERSION_MINOR: u32 = 72;
 const EMULE_VERSION_UPDATE: u32 = 0;
-// Neutral stock-like default used by protocol fixtures and as the configured
-// nickname fallback instead of the earlier project URL identity.
 #[cfg(test)]
-const HELLO_NICKNAME: &str = "eMule";
+const HELLO_NICKNAME: &str = emulebb_settings::product::DEFAULT_NICKNAME;
 
 const TAGTYPE_HASH: u8 = 0x01;
 const TAGTYPE_STRING: u8 = 0x02;

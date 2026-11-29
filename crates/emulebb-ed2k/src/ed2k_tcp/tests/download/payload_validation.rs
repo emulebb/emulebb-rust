@@ -25,7 +25,8 @@ async fn small_file_download_rejects_wrong_payload_and_keeps_manifest_incomplete
         };
         assert_eq!(hello[5], OP_HELLO);
 
-        let hello_answer = encode_hello_answer(Ed2kHelloIdentity {
+        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x42; 16],
             client_id: 0x5912_0559,
             tcp_port: peer_addr.port(),
@@ -95,6 +96,7 @@ async fn small_file_download_rejects_wrong_payload_and_keeps_manifest_incomplete
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,

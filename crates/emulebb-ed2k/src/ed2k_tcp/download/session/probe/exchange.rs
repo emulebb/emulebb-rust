@@ -110,7 +110,7 @@ pub(super) async fn exchange_probe(
                     for reply in
                         super::super::super::super::build_hello_responses_with_share_policy(
                             &packet.payload,
-                            options.hello_identity,
+                            &options.hello_identity,
                             !runtime.advertises_shared_files(),
                         )?
                     {
@@ -184,7 +184,7 @@ pub(super) async fn exchange_probe(
                 options.secure_ident,
                 &mut state,
                 runtime,
-                options.hello_identity,
+                &options.hello_identity,
                 &packet.payload,
             ),
             (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
@@ -210,7 +210,7 @@ pub(super) async fn exchange_probe(
                             packet.opcode,
                             &packet.payload,
                             peer,
-                            options.hello_identity,
+                            &options.hello_identity,
                             BrowseIdentity {
                                 user_hash: state.peer_user_hash,
                                 secure_ident: &state.peer_secure_ident,

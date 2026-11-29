@@ -114,6 +114,18 @@ pub enum SharedFilesVisibility {
     Friends,
     Off,
 }
+
+pub const DEFAULT_NICKNAME: &str = "https://emulebb.github.io";
+
+/// Product identity advertised in eD2K peer handshakes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WireIdentity {
+    #[default]
+    EmulebbRust,
+    StockEmule072a,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApplyMode {
@@ -146,6 +158,7 @@ pub enum Rule {
     Ipv4Cidrs,
     VpnMode,
     SharedFilesVisibility,
+    WireIdentity,
 }
 
 impl Rule {
@@ -175,7 +188,8 @@ setting_types!(
     Vec<NatBackend>,
     Vec<Ipv4Net>,
     VpnMode,
-    SharedFilesVisibility
+    SharedFilesVisibility,
+    WireIdentity
 );
 impl<T: SettingType> SettingType for Option<T> {
     const NULLABLE: bool = true;
@@ -278,7 +292,7 @@ fn validate_field<T: SettingType>(
         return;
     }
     let valid = match rule {
-        Rule::Boolean | Rule::VpnMode | Rule::SharedFilesVisibility => true,
+        Rule::Boolean | Rule::VpnMode | Rule::SharedFilesVisibility | Rule::WireIdentity => true,
         Rule::Integer { min, max, step } => value
             .as_u64()
             .is_some_and(|n| n >= min && n <= max && n % step == 0),

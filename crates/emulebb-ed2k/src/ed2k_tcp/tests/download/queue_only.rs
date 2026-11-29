@@ -22,7 +22,8 @@ async fn queue_only_peer_is_accepted_without_counting_as_failure() {
         let hello = read_packet(&mut stream).await;
         assert_eq!(hello[5], OP_HELLO);
 
-        let hello_answer = encode_hello_answer(Ed2kHelloIdentity {
+        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x42; 16],
             client_id: 0x5912_0559,
             tcp_port: peer_addr.port(),
@@ -56,6 +57,7 @@ async fn queue_only_peer_is_accepted_without_counting_as_failure() {
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -122,7 +124,8 @@ async fn accepted_peer_without_claimable_blocks_is_cancelled_as_no_needed_parts(
         let hello = read_packet(&mut stream).await;
         assert_eq!(hello[5], OP_HELLO);
 
-        let hello_answer = encode_hello_answer(Ed2kHelloIdentity {
+        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x42; 16],
             client_id: 0x5912_0559,
             tcp_port: peer_addr.port(),
@@ -176,6 +179,7 @@ async fn accepted_peer_without_claimable_blocks_is_cancelled_as_no_needed_parts(
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -241,7 +245,8 @@ async fn queued_peer_waits_past_read_timeout_for_late_accept_upload() {
         let hello = read_packet(&mut stream).await;
         assert_eq!(hello[5], OP_HELLO);
 
-        let hello_answer = encode_hello_answer(Ed2kHelloIdentity {
+        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x42; 16],
             client_id: 0x5912_0559,
             tcp_port: peer_addr.port(),
@@ -328,6 +333,7 @@ async fn queued_peer_waits_past_read_timeout_for_late_accept_upload() {
             source_udp_port: None,
         },
         hello_identity: Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -401,7 +407,8 @@ async fn obfuscated_queued_peer_waits_for_late_accept_upload() {
         assert_eq!(hello.protocol, OP_EDONKEYPROT);
         assert_eq!(hello.opcode, OP_HELLO);
 
-        let hello_answer = encode_hello_answer(Ed2kHelloIdentity {
+        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: peer_user_hash,
             client_id: 0x5912_0559,
             tcp_port: peer_addr.port(),
@@ -491,6 +498,7 @@ async fn obfuscated_queued_peer_waits_for_late_accept_upload() {
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,
