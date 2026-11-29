@@ -351,7 +351,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     // HELLO identity is bound; only then may OP_ACCEPTUPLOADREQ be sent.
     if session_phase.sends_outbound_hello() {
         let hello_packet = encode_hello_request_with_share_policy(
-            response_identity,
+            &response_identity,
             !transfer_runtime.advertises_shared_files(),
         );
         if let Err(error) = transport
@@ -593,7 +593,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     }
                 }
                 for reply in build_hello_responses_with_share_policy(
-                    &packet.payload, response_identity, !transfer_runtime.advertises_shared_files(),
+                    &packet.payload, &response_identity, !transfer_runtime.advertises_shared_files(),
                 )? {
                     transport
                         .write_all_diagnostic("listener", peer_addr, "hello_reply", &reply)
@@ -719,7 +719,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         );
                         let attempt = async {
                         let preparation = probe_accepted_file(AcceptedFileProbeOptions {
-                            dispatcher: &mut transport, peer_addr, hello_identity: response_identity,
+                            dispatcher: &mut transport, peer_addr, hello_identity: response_identity.clone(),
                             secure_ident: secure_ident.as_ref(), runtime: transfer_runtime,
                             job_token: download.job_token, file_hash: download.file_hash,
                             file_size: download.file_size, profile: hello_profile.clone(),
@@ -758,7 +758,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             drive_download_session(DownloadSessionOptions {
                             dispatcher: &mut transport,
                             peer_addr,
-                            hello_identity: response_identity,
+                            hello_identity: response_identity.clone(),
                             secure_ident: secure_ident.as_ref(),
                             transfer_runtime,
                             file_hash: download.file_hash,
@@ -1077,7 +1077,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             (OP_EDONKEYPROT, OP_ASKSHAREDFILES | OP_ASKSHAREDDIRS | OP_ASKSHAREDFILESDIR) => {
                 if let Some(peer) = browse_peer {
                     let frame = transport.browse.serving.reply(
-                        transfer_runtime, packet.opcode, &packet.payload, peer, response_identity,
+                        transfer_runtime, packet.opcode, &packet.payload, peer, &response_identity,
                         BrowseIdentity { user_hash: bound_user_hash, secure_ident: &peer_secure_ident },
                     ).await?;
                     transport.write_all_diagnostic("listener", peer_addr, "peer_browse_reply", &frame).await?;
@@ -1252,7 +1252,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     &mut peer_upload_identity,
                     transfer_runtime,
                     super::super::identity::secure_ident_receiver_ipv4(
-                        response_identity,
+                        &response_identity,
                         transport.stream.local_addr().ok(),
                     ),
                     &packet.payload,
@@ -1985,7 +1985,8 @@ mod tests {
     #[test]
     fn upload_identity_uses_udp_version_advertised_by_mule_hello() {
         let peer_addr = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 21), 41001));
-        let packet = encode_hello_request(Ed2kHelloIdentity {
+        let packet = encode_hello_request(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x21; 16],
             client_id: u32::from_le_bytes([198, 51, 100, 21]),
             tcp_port: 41001,
@@ -2012,7 +2013,8 @@ mod tests {
         };
 
         let peer_addr: SocketAddr = "198.51.100.21:41001".parse().unwrap();
-        let packet = encode_hello_request(Ed2kHelloIdentity {
+        let packet = encode_hello_request(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x21; 16],
             client_id: 0,
             tcp_port: 41001,

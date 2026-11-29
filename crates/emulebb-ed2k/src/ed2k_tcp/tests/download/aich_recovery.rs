@@ -147,6 +147,7 @@ async fn exercise_recovery(answer_request: bool) {
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x14; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -351,6 +352,7 @@ async fn exercise_alternate_recovery(first_result: FirstRecoveryResult) {
                     source_udp_port: None,
                 },
                 Ed2kHelloIdentity {
+                    advertisement: Default::default(),
                     user_hash: [0x14; 16],
                     client_id: 0,
                     tcp_port: 41001,

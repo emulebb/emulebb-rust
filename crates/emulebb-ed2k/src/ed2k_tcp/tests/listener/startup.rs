@@ -34,7 +34,7 @@ async fn accepted_connection_verifies_secure_ident_v2_against_its_local_address(
         unreachable!()
     };
     let server = runtime.spawn_listener_connections(1);
-    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer).await;
+    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer.clone()).await;
     stream
         .write_all(&encode_packet(OP_EMULEPROT, super::OP_SIGNATURE, &[0]))
         .await
@@ -138,9 +138,9 @@ async fn listener_accepts_the_same_identity_after_reconnect() {
     let peer_identity = peer_hello_identity();
     let server = runtime.spawn_listener_connections(2);
 
-    let first = connect_peer_and_exchange_hello(runtime.peer_addr, peer_identity).await;
+    let first = connect_peer_and_exchange_hello(runtime.peer_addr, peer_identity.clone()).await;
     close_hello_session(first).await;
-    let second = connect_peer_and_exchange_hello(runtime.peer_addr, peer_identity).await;
+    let second = connect_peer_and_exchange_hello(runtime.peer_addr, peer_identity.clone()).await;
     close_hello_session(second).await;
 
     assert!(
@@ -171,7 +171,7 @@ async fn listener_bans_a_changed_identity_after_reconnect() {
     )
     .await;
     let first_identity = peer_hello_identity();
-    let mut changed_identity = first_identity;
+    let mut changed_identity = first_identity.clone();
     changed_identity.user_hash = [0x88; 16];
     let server = runtime.spawn_listener_connections(2);
 
@@ -179,7 +179,7 @@ async fn listener_bans_a_changed_identity_after_reconnect() {
     close_hello_session(first).await;
     let mut changed_stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
     changed_stream
-        .write_all(&encode_hello_request(changed_identity))
+        .write_all(&encode_hello_request(&changed_identity))
         .await
         .unwrap();
     let mut byte = [0_u8; 1];
@@ -217,7 +217,7 @@ async fn listener_disconnects_hash_banned_peer_before_hello_reply() {
     let mut stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
 
     stream
-        .write_all(&encode_hello_request(peer_identity))
+        .write_all(&encode_hello_request(&peer_identity))
         .await
         .unwrap();
 
@@ -432,6 +432,7 @@ async fn listener_established_session_tolerates_unknown_opcodes_and_continues() 
     let kad_firewall = Arc::new(Mutex::new(KadFirewallState::default()));
     let secure_ident = listener_secure_ident();
     let hello_identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x31; 16],
         client_id: 0x1357_2468,
         tcp_port: 41011,
@@ -455,6 +456,7 @@ async fn listener_established_session_tolerates_unknown_opcodes_and_continues() 
     );
 
     let peer_identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x41; 16],
         client_id: 0x2468_1357,
         tcp_port: 4662,
@@ -464,7 +466,7 @@ async fn listener_established_session_tolerates_unknown_opcodes_and_continues() 
         connect_options: emule_connect_options(false),
         direct_udp_callback: false,
     };
-    let mut stream = connect_peer_and_exchange_hello(peer_addr, peer_identity).await;
+    let mut stream = connect_peer_and_exchange_hello(peer_addr, peer_identity.clone()).await;
 
     let manifest = transfer_runtime.manifest(job.token).await.unwrap();
     stream
@@ -1111,6 +1113,7 @@ async fn listener_source_exchange_excludes_the_requesting_peer() {
     let kad_firewall = Arc::new(Mutex::new(KadFirewallState::default()));
     let secure_ident = listener_secure_ident();
     let hello_identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x31; 16],
         client_id: 0x1357_2468,
         tcp_port: 41011,
@@ -1131,6 +1134,7 @@ async fn listener_source_exchange_excludes_the_requesting_peer() {
     );
 
     let peer_identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x41; 16],
         client_id: 0x2468_1357,
         tcp_port: 4662,
@@ -1214,6 +1218,7 @@ async fn listener_source_exchange_preserves_live_source_connect_options() {
     let kad_firewall = Arc::new(Mutex::new(KadFirewallState::default()));
     let secure_ident = listener_secure_ident();
     let hello_identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x31; 16],
         client_id: 0x1357_2468,
         tcp_port: 41011,
@@ -1234,6 +1239,7 @@ async fn listener_source_exchange_preserves_live_source_connect_options() {
     );
 
     let peer_identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x41; 16],
         client_id: 0x2468_1357,
         tcp_port: 4662,

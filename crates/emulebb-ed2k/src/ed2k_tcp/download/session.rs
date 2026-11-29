@@ -714,7 +714,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         session_state.peer_client_software = software.clone();
                     }
                     for reply in build_hello_responses_with_share_policy(
-                        &packet.payload, hello_identity, !transfer_runtime.advertises_shared_files(),
+                        &packet.payload, &hello_identity, !transfer_runtime.advertises_shared_files(),
                     )? {
                         transport
                             .write_all_diagnostic(
@@ -979,7 +979,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         secure_ident,
                         &mut session_state,
                         transfer_runtime,
-                        hello_identity,
+                        &hello_identity,
                         &packet.payload,
                     );
                 }
@@ -1665,7 +1665,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                 (OP_EDONKEYPROT, OP_ASKSHAREDFILES | OP_ASKSHAREDDIRS | OP_ASKSHAREDFILESDIR) => {
                     if let Some(peer) = session_state.browse_peer {
                         let frame = transport.browse.serving.reply(
-                            transfer_runtime, packet.opcode, &packet.payload, peer, hello_identity,
+                            transfer_runtime, packet.opcode, &packet.payload, peer, &hello_identity,
                             BrowseIdentity {
                                 user_hash: session_state.peer_user_hash,
                                 secure_ident: &session_state.peer_secure_ident,

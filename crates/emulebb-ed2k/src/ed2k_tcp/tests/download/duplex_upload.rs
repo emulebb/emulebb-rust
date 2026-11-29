@@ -49,7 +49,8 @@ async fn outbound_download_connection_serves_and_cancels_upload_without_closing(
         let hello = read_packet(&mut stream).await;
         assert_eq!((hello[0], hello[5]), (OP_EDONKEYPROT, OP_HELLO));
         stream
-            .write_all(&encode_hello_answer(Ed2kHelloIdentity {
+            .write_all(&encode_hello_answer(&Ed2kHelloIdentity {
+                advertisement: Default::default(),
                 user_hash: [0x42; 16],
                 client_id: 0x5912_0559,
                 tcp_port: peer_addr.port(),
@@ -167,6 +168,7 @@ async fn outbound_download_connection_serves_and_cancels_upload_without_closing(
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,

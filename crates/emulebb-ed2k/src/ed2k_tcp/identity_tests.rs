@@ -449,6 +449,7 @@ fn secure_ident_v2_requires_negotiation_and_a_real_receiver_address() {
     let local_ip: Ipv4Addr = "192.0.2.12".parse().unwrap();
     let high_id_ip: Ipv4Addr = "203.0.113.80".parse().unwrap();
     let mut identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x11; 16],
         client_id: 42,
         tcp_port: 4662,
@@ -459,18 +460,18 @@ fn secure_ident_v2_requires_negotiation_and_a_real_receiver_address() {
         direct_udp_callback: false,
     };
     assert_eq!(
-        secure_ident_receiver_ipv4(identity, Some(local)),
+        secure_ident_receiver_ipv4(&identity, Some(local)),
         Some(local_ip)
     );
-    assert_eq!(secure_ident_receiver_ipv4(identity, None), None);
+    assert_eq!(secure_ident_receiver_ipv4(&identity, None), None);
     identity.client_id = u32::from_le_bytes(high_id_ip.octets());
     assert_eq!(
-        secure_ident_receiver_ipv4(identity, Some(local)),
+        secure_ident_receiver_ipv4(&identity, Some(local)),
         Some(high_id_ip)
     );
     identity.server_port = 0;
     assert_eq!(
-        secure_ident_receiver_ipv4(identity, Some(local)),
+        secure_ident_receiver_ipv4(&identity, Some(local)),
         Some(local_ip)
     );
 

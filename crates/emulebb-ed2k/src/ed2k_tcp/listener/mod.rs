@@ -127,7 +127,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
             secure_ident: Arc::clone(&secure_ident),
             transfer_runtime: Arc::clone(&transfer_runtime),
             ip_filter: ip_filter.clone(),
-            hello_identity,
+            hello_identity: hello_identity.clone(),
             reachability: reachability.clone(),
             buddy_registry: buddy_registry.clone(),
             port_test_registry: port_test_registry.clone(),
@@ -149,7 +149,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
             kad_firewall: Arc::clone(&kad_firewall),
             secure_ident: Arc::clone(&secure_ident),
             transfer_runtime: Arc::clone(&transfer_runtime),
-            hello_identity,
+            hello_identity: hello_identity.clone(),
             reachability: reachability.clone(),
             buddy_registry: buddy_registry.clone(),
             port_test_registry: port_test_registry.clone(),
@@ -225,6 +225,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                 let port_test_registry = port_test_registry.clone();
                 let callback_sessions = callback_sessions.clone();
                 let tcp_error_flood = Arc::clone(&tcp_error_flood);
+                let hello_identity = hello_identity.clone();
                 tokio::spawn(async move {
                     // Hold the admission guard for the whole handler so the
                     // inbound slot is released on every exit path (Drop).

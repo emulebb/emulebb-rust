@@ -626,7 +626,7 @@ fn load_parses_bootstrap_and_canonical_sqlite_settings() {
     assert_eq!(profile.p2p_bind_ip, Some(Ipv4Addr::LOCALHOST));
     assert_eq!(profile.ed2k.listen_port, Some(42001));
     assert_eq!(profile.kad.listen_port, Some(42002));
-    assert_eq!(profile.ed2k.nickname, "Sample Client");
+    assert_eq!(profile.ed2k.server_nickname(), "Sample Client");
     assert_eq!(profile.ed2k.max_connections, 321);
     assert_eq!(profile.ed2k.max_half_open_connections, 10);
     assert_eq!(profile.ed2k.connect_timeout_secs, 31);

@@ -243,7 +243,7 @@ async fn run_kad_udp_firewall_check_round(
                 network.egress_route.clone(),
             ),
             helper_addr,
-            hello_identity,
+            hello_identity.clone(),
             Arc::clone(&network.secure_ident),
             request,
             tcp_timeout,
@@ -379,6 +379,7 @@ async fn kad_udp_firewall_check_hello_identity(
     network: &Ed2kNetworkConfig,
 ) -> Ed2kHelloIdentity {
     let identity = Ed2kHelloIdentity {
+        advertisement: Arc::clone(&network.ed2k.advertisement),
         user_hash: network.user_hash,
         client_id: 0,
         tcp_port: listener_addr.port(),

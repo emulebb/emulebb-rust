@@ -73,7 +73,7 @@ pub(crate) struct PreparedDirectDownload {
 pub(crate) struct DirectDownloadSpawnContext<'a, DownloadFn> {
     pub(crate) job_token: emulebb_metadata::JobToken,
     pub(crate) bind_ip: Ipv4Addr,
-    pub(crate) hello_identity: Ed2kHelloIdentity,
+    pub(crate) hello_identity: &'a Ed2kHelloIdentity,
     pub(crate) secure_ident: &'a Arc<Ed2kSecureIdent>,
     pub(crate) transfer_runtime: &'a Arc<Ed2kTransferRuntime>,
     pub(crate) file_hash_hex: &'a str,

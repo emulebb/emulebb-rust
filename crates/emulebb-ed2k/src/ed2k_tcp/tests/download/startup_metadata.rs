@@ -158,6 +158,7 @@ async fn active_download_applies_callback_but_rejects_outbound_firewall_ack() {
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -323,6 +324,7 @@ async fn nofile_answer_for_requested_file_is_file_not_found_not_error() {
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x12; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -442,6 +444,7 @@ async fn a4af_switch_requests_two_files_on_one_peer_connection() {
             bind_ip: test_bind_ip(),
             peer: &peer,
             hello_identity: Ed2kHelloIdentity {
+                advertisement: Default::default(),
                 user_hash: [0x14; 16],
                 client_id: 0,
                 tcp_port: 41001,
@@ -545,6 +548,7 @@ async fn legacy_peer_without_aich_support_does_not_receive_aich_hash_request() {
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x13; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -571,7 +575,8 @@ async fn legacy_peer_without_aich_support_does_not_receive_aich_hash_request() {
 }
 
 fn legacy_hello_answer_without_aich(peer_addr: SocketAddr) -> Vec<u8> {
-    let mut packet = encode_hello_answer(Ed2kHelloIdentity {
+    let mut packet = encode_hello_answer(&Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x42; 16],
         client_id: 0x5912_0559,
         tcp_port: peer_addr.port(),

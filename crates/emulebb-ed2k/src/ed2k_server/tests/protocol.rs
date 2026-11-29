@@ -227,8 +227,10 @@ fn server_udp_obfuscation_round_trips_plain_payload() {
 
 #[test]
 fn login_request_matches_oracle_tag_shape() {
+    let config = crate::config::Ed2kRuntimeConfig::default();
     let payload = encode_login_request(
-        Ed2kHelloIdentity {
+        &Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -238,7 +240,7 @@ fn login_request_matches_oracle_tag_shape() {
             connect_options: emule_connect_options(true),
             direct_udp_callback: false,
         },
-        HELLO_NICKNAME,
+        &config.server_nickname(),
         ServerSessionRole::KeywordSearch,
     );
     // CT_NAME login tag uses the stock WriteTagToFile form: TAGTYPE_STRING + u16 name-len.
@@ -300,7 +302,8 @@ fn login_request_matches_oracle_tag_shape() {
 #[test]
 fn login_request_opts_into_offer_files_v1_with_exact_uint32_tag() {
     let payload = encode_login_request(
-        Ed2kHelloIdentity {
+        &Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -352,7 +355,8 @@ fn login_request_capability_tags_are_owned_by_session_role() {
 
     for (label, role, expected_tag_count, expected_offer_files_v1) in cases {
         let payload = encode_login_request(
-            Ed2kHelloIdentity {
+            &Ed2kHelloIdentity {
+                advertisement: Default::default(),
                 user_hash: [0x11; 16],
                 client_id: 0,
                 tcp_port: 41001,
@@ -384,7 +388,8 @@ fn login_request_capability_tags_are_owned_by_session_role() {
 #[test]
 fn login_request_reuses_client_id_and_configured_nickname() {
     let payload = encode_login_request(
-        Ed2kHelloIdentity {
+        &Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x55; 16],
             client_id: 0x1122_3344,
             tcp_port: 4662,
@@ -412,7 +417,8 @@ fn login_request_reuses_client_id_and_configured_nickname() {
 #[test]
 fn login_request_omits_crypt_flags_when_obfuscation_is_off() {
     let payload = encode_login_request(
-        Ed2kHelloIdentity {
+        &Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x22; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -440,7 +446,8 @@ fn login_request_matches_stock_072a_plaintext_sample() {
     let packet = encode_packet(
         OP_LOGINREQUEST,
         &encode_login_request(
-            Ed2kHelloIdentity {
+            &Ed2kHelloIdentity {
+                advertisement: Default::default(),
                 user_hash: [
                     0x73, 0xBE, 0xC5, 0x66, 0x14, 0x0E, 0x7E, 0x60, 0x83, 0xC4, 0x50, 0xC9, 0xAF,
                     0x02, 0x6F, 0x83,
@@ -453,7 +460,7 @@ fn login_request_matches_stock_072a_plaintext_sample() {
                 connect_options: emule_connect_options(false),
                 direct_udp_callback: false,
             },
-            HELLO_NICKNAME,
+            "eMule",
             ServerSessionRole::KeywordSearch,
         ),
         false,
@@ -473,7 +480,8 @@ fn login_request_matches_stock_072a_obfuscated_preference_sample() {
     let packet = encode_packet(
         OP_LOGINREQUEST,
         &encode_login_request(
-            Ed2kHelloIdentity {
+            &Ed2kHelloIdentity {
+                advertisement: Default::default(),
                 user_hash: [
                     0x73, 0xBE, 0xC5, 0x66, 0x14, 0x0E, 0x7E, 0x60, 0x83, 0xC4, 0x50, 0xC9, 0xAF,
                     0x02, 0x6F, 0x83,
@@ -486,7 +494,7 @@ fn login_request_matches_stock_072a_obfuscated_preference_sample() {
                 connect_options: emule_connect_options(true),
                 direct_udp_callback: false,
             },
-            HELLO_NICKNAME,
+            "eMule",
             ServerSessionRole::KeywordSearch,
         ),
         false,
@@ -520,6 +528,7 @@ fn metadata_known_plain_server_uses_plaintext() {
 #[test]
 fn obfuscated_server_transport_suppresses_request_and_require_flags() {
     let identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x33; 16],
         client_id: 0,
         tcp_port: 41001,
@@ -530,7 +539,7 @@ fn obfuscated_server_transport_suppresses_request_and_require_flags() {
         direct_udp_callback: false,
     };
 
-    let login_identity = login_identity_for_server_transport(identity, true);
+    let login_identity = login_identity_for_server_transport(&identity, true);
 
     assert_eq!(login_identity.connect_options, 0x01);
     assert_eq!(
@@ -542,6 +551,7 @@ fn obfuscated_server_transport_suppresses_request_and_require_flags() {
 #[test]
 fn plaintext_server_transport_preserves_request_flags() {
     let identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x44; 16],
         client_id: 0,
         tcp_port: 41001,
@@ -552,7 +562,7 @@ fn plaintext_server_transport_preserves_request_flags() {
         direct_udp_callback: false,
     };
 
-    let login_identity = login_identity_for_server_transport(identity, false);
+    let login_identity = login_identity_for_server_transport(&identity, false);
 
     assert_eq!(login_identity.connect_options, emule_connect_options(true));
 }
@@ -843,7 +853,8 @@ fn search_probe_encoding_preserves_boolean_query_tree_shape() {
 #[test]
 fn plaintext_server_sessions_preserve_crypt_capability_bits() {
     let identity = login_identity_for_server_transport(
-        Ed2kHelloIdentity {
+        &Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x33; 16],
             client_id: 0,
             tcp_port: 41001,

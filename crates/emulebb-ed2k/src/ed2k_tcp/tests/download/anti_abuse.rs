@@ -14,7 +14,8 @@ async fn serve_download_startup(
     let hello = read_packet(&mut stream).await;
     assert_eq!(hello[5], OP_HELLO);
     stream
-        .write_all(&encode_hello_answer(Ed2kHelloIdentity {
+        .write_all(&encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: PEER_HASH,
             client_id: 0x5912_0559,
             tcp_port: peer_addr.port(),
@@ -69,6 +70,7 @@ fn source(file_hash: Ed2kHash, peer_addr: SocketAddr) -> Ed2kFoundSource {
 
 fn local_identity() -> Ed2kHelloIdentity {
     Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x11; 16],
         client_id: 0,
         tcp_port: 41001,

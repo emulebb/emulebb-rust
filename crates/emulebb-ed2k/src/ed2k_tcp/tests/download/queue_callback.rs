@@ -82,6 +82,7 @@ async fn callback_session_with_completed_hello_starts_upload_flow() {
         dispatcher: &mut transport,
         peer_addr: remote_addr,
         hello_identity: Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,

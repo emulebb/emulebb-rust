@@ -99,7 +99,7 @@ pub async fn run_ed2k_server_loop(options: Ed2kServerLoopOptions) {
         bind_ip,
         egress_route: initial_config.egress_route.clone(),
         nat,
-        hello_identity,
+        hello_identity: hello_identity.clone(),
         nickname: initial_config.server_nickname(),
         last_client_id: Arc::new(AtomicU32::new(hello_identity.client_id)),
         probe_search_term: initial_config.probe_search_term.clone(),
@@ -1147,6 +1147,7 @@ mod tests {
             nat: Arc::new(NatManager::default()),
             server_connect_plan: plan_rx,
             hello_identity: Ed2kHelloIdentity {
+                advertisement: Default::default(),
                 user_hash: [0x11; 16],
                 client_id: 0,
                 tcp_port: 4662,

@@ -132,7 +132,7 @@ pub async fn run_outbound_buddy_link(
         buddy_addr,
         buddy_user_hash,
         buddy_connect_options,
-        hello_identity,
+        hello_identity.clone(),
         timeout,
     );
     let mut transport = tokio::select! {
@@ -256,7 +256,7 @@ async fn drive_buddy_link(
                         match handle_buddy_packet(
                             transport,
                             buddy_addr,
-                            hello_identity,
+                            hello_identity.clone(),
                             dht,
                             transfer_runtime,
                             callback_sessions,
@@ -404,7 +404,7 @@ async fn handle_buddy_packet(
         }
         // Late hello/info chatter from the buddy: answer info, otherwise ignore.
         (OP_EDONKEYPROT, OP_HELLO) => {
-            for reply in build_hello_responses(&packet.payload, hello_identity)? {
+            for reply in build_hello_responses(&packet.payload, &hello_identity)? {
                 transport
                     .write_all_diagnostic("kad_buddy", buddy_addr, "hello_reply", &reply)
                     .await
@@ -469,7 +469,7 @@ async fn connect_and_hello_buddy(
     )
     .await?;
 
-    let hello_packet = encode_hello_request(hello_identity);
+    let hello_packet = encode_hello_request(&hello_identity);
     tokio::time::timeout(
         timeout,
         transport.write_all_diagnostic("kad_buddy", buddy_addr, "hello_request", &hello_packet),
@@ -506,7 +506,7 @@ async fn connect_and_hello_buddy(
                     profile.identity.user_hash == buddy_user_hash,
                     "buddy OP_HELLO identity does not match FINDBUDDY_RES"
                 );
-                for reply in build_hello_responses(&packet.payload, hello_identity)? {
+                for reply in build_hello_responses(&packet.payload, &hello_identity)? {
                     transport
                         .write_all_diagnostic("kad_buddy", buddy_addr, "hello_reply", &reply)
                         .await
@@ -575,6 +575,7 @@ mod tests {
 
     fn dummy_hello_identity() -> Ed2kHelloIdentity {
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0xCD; 16],
             client_id: 0,
             tcp_port: 4662,
@@ -588,6 +589,7 @@ mod tests {
 
     fn buddy_hello_identity(user_hash: [u8; 16]) -> Ed2kHelloIdentity {
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash,
             client_id: u32::from_le_bytes(crate::test_bind_ip().octets()),
             tcp_port: 4662,
@@ -610,7 +612,7 @@ mod tests {
         );
         let hello = peer.read_packet().await.unwrap().unwrap();
         assert_eq!(hello.opcode, OP_HELLO);
-        peer.write_all(&encode_hello_answer(identity))
+        peer.write_all(&encode_hello_answer(&identity))
             .await
             .unwrap();
     }

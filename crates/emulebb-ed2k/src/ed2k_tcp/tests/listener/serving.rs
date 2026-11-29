@@ -25,7 +25,7 @@ async fn held_inbound_buddy_expires_unless_received_activity_is_valid() {
             buddy_id: NodeId::from_bytes([0x25; 16]),
         });
     let task = runtime.spawn_listener_connections(2);
-    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer).await;
+    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer.clone()).await;
     assert!(runtime.buddy_registry.has_inbound());
 
     // Disable automatic clock advances while the real socket is pending.
@@ -224,11 +224,11 @@ async fn listener_and_requester_browse_one_hundred_thousand_files_over_tcp() {
         Arc::new(Mutex::new(KadFirewallState::default())),
         listener_secure_ident(),
         publisher,
-        identity,
+        identity.clone(),
     );
     let mut socket = TcpStream::connect(endpoint).await.unwrap();
     socket
-        .write_all(&encode_hello_request(peer_hello_identity()))
+        .write_all(&encode_hello_request(&peer_hello_identity()))
         .await
         .unwrap();
     let hello = read_until_opcode(&mut socket, OP_EDONKEYPROT, OP_HELLOANSWER).await;
@@ -322,7 +322,7 @@ async fn listener_disconnects_browse_on_oversized_directory_answer() {
     .await;
     let connection = runtime.spawn_listener_results(1);
     let peer = peer_hello_identity();
-    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer).await;
+    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer.clone()).await;
     let registry = runtime.transfer_runtime.peer_browse_registry();
     let endpoint = SocketAddr::new(runtime.peer_addr.ip(), peer.tcp_port);
     let browse = registry.start(Some(peer.user_hash), endpoint).unwrap();
@@ -435,7 +435,7 @@ async fn listener_file_status_respects_stock_large_file_capability() {
             Arc::clone(&runtime),
             listener_hello_identity(),
         );
-        let mut hello = encode_hello_request(peer_hello_identity());
+        let mut hello = encode_hello_request(&peer_hello_identity());
         let misc_header = [TAGTYPE_UINT32, 1, 0, CT_EMULE_MISCOPTIONS2];
         let tag_value = hello
             .windows(4)
@@ -1190,6 +1190,7 @@ async fn listener_obfuscated_upload_session_serves_verified_file_via_compressed_
         .unwrap();
     }
     let listener_identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         connect_options: emule_connect_options(true),
         ..listener_hello_identity()
     };
@@ -1210,6 +1211,7 @@ async fn listener_obfuscated_upload_session_serves_verified_file_via_compressed_
         runtime.peer_addr,
         listener_user_hash,
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             connect_options: emule_connect_options(true),
             ..peer_hello_identity()
         },

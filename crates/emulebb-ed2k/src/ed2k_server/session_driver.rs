@@ -120,7 +120,7 @@ async fn connect_server_transport_attempt(
     let use_server_obfuscation = mode.is_obfuscated();
     let trace_id = ServerSession::next_trace_id();
     let mut login_identity =
-        login_identity_for_server_transport(context.hello_identity, use_server_obfuscation);
+        login_identity_for_server_transport(&context.hello_identity, use_server_obfuscation);
     login_identity.client_id = context
         .last_client_id
         .load(std::sync::atomic::Ordering::Relaxed);
@@ -156,7 +156,7 @@ async fn connect_server_transport_attempt(
             session.configure_offer_files_legacy(reason.clone());
         }
     }
-    let login_payload = encode_login_request(login_identity, &context.nickname, session_role);
+    let login_payload = encode_login_request(&login_identity, &context.nickname, session_role);
     info!(
         "connected to ED2K server {} name={} trace_id={} role=background offer_files_v1={} bind_ip={} observed_external_ip={} transport={} connect_options={} supports_obf_tcp={} obf_port={} udp_flags=0x{:08X} udp_key_present={} chosen_port={}",
         server.base_endpoint(),

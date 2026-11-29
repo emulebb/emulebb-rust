@@ -150,6 +150,9 @@ pub(super) fn leaf_schema<T: SettingType>(rule: Rule) -> Value {
         Rule::SharedFilesVisibility => json!({"type":"string","enum":[
             SharedFilesVisibility::Everyone, SharedFilesVisibility::Friends, SharedFilesVisibility::Off
         ]}),
+        Rule::WireIdentity => {
+            json!({"type":"string","enum":[WireIdentity::EmulebbRust, WireIdentity::StockEmule072a]})
+        }
         Rule::DnsServers | Rule::NatBackends | Rule::Ipv4Cidrs => {
             let (min, max) = rule.list_bounds().expect("list rule has bounds");
             let items = match rule {

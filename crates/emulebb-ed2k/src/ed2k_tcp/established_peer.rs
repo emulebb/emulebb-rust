@@ -190,7 +190,8 @@ mod tests {
     use crate::ed2k_tcp::{Ed2kHelloIdentity, decode_hello_profile, encode_hello_request};
 
     fn identity(client_id: u32, server_ip: Ipv4Addr, server_port: u16) -> EstablishedPeerIdentity {
-        let packet = encode_hello_request(Ed2kHelloIdentity {
+        let packet = encode_hello_request(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x31; 16],
             client_id,
             tcp_port: 4662,

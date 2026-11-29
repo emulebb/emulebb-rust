@@ -232,7 +232,7 @@ impl Ed2kPreparedPeer {
             ConnectedDownloadOptions {
                 dispatcher: &mut self.dispatcher,
                 peer_addr,
-                hello_identity: self.hello_identity,
+                hello_identity: self.hello_identity.clone(),
                 secure_ident: self.secure_ident.as_ref(),
                 transfer_runtime: runtime,
                 timeout: options.timeout,
@@ -327,7 +327,7 @@ async fn run_probe(
             peer_addr,
             "hello",
             &encode_hello_request_with_share_policy(
-                options.hello_identity,
+                &options.hello_identity,
                 !options.transfer_runtime.advertises_shared_files(),
             ),
         )
@@ -348,7 +348,7 @@ async fn run_probe(
             file_size: options.file_size,
             verified_parts: options.verified_parts,
             job_token: options.job_token,
-            hello_identity: options.hello_identity,
+            hello_identity: options.hello_identity.clone(),
             secure_ident: options.secure_ident.as_ref(),
             runtime,
             parts,

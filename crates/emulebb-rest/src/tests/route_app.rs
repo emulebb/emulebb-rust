@@ -1,4 +1,5 @@
 use crate::rest_test_support::*;
+use emulebb_settings::product::{DEFAULT_NICKNAME, WireIdentity};
 
 fn atomic_settings_router() -> (
     Router,
@@ -69,7 +70,11 @@ async fn settings_get_captures_complete_saved_effective_and_application_state() 
     assert_eq!(read["meta"]["settingsRevision"], "1");
     assert_eq!(
         read["data"]["saved"]["network"]["nickname"],
-        json!({"mode":"default","value":"eMule"})
+        json!({"mode":"default","value":DEFAULT_NICKNAME})
+    );
+    assert_eq!(
+        read["data"]["saved"]["network"]["wireIdentity"],
+        json!({"mode":"default","value":"emulebbRust"})
     );
     assert_eq!(
         read["data"]["effective"],
@@ -88,7 +93,7 @@ async fn settings_get_captures_complete_saved_effective_and_application_state() 
 async fn settings_patch_saves_restart_values_and_applies_only_admitted_live_values() {
     let (app, core, database, _) = atomic_settings_router();
     let (status,updated)=atomic_settings_response(&app,"PATCH",json!({"expectedRevision":"1","set":{
-        "network":{"nickname":"Sample Client","servers":{"usePriorities":false,"staticOnly":true}},
+        "network":{"nickname":"Sample Client","wireIdentity":"stockEmule072a","servers":{"usePriorities":false,"staticOnly":true}},
         "transfers":{"uploadLimitBytesPerSecond":2097152,"upload":{"baseSlots":4,"queueCapacity":3000}}
     }})).await;
     assert_eq!(status, StatusCode::OK, "{updated}");
@@ -97,7 +102,18 @@ async fn settings_patch_saves_restart_values_and_applies_only_admitted_live_valu
         updated["data"]["saved"]["network"]["nickname"],
         json!({"mode":"custom","value":"Sample Client"})
     );
-    assert_eq!(updated["data"]["effective"]["network"]["nickname"], "eMule");
+    assert_eq!(
+        updated["data"]["effective"]["network"]["nickname"],
+        DEFAULT_NICKNAME
+    );
+    assert_eq!(
+        updated["data"]["effective"]["network"]["wireIdentity"],
+        "emulebbRust"
+    );
+    assert_eq!(
+        updated["data"]["saved"]["network"]["wireIdentity"],
+        json!({"mode":"custom","value":"stockEmule072a"})
+    );
     assert_eq!(
         updated["data"]["effective"]["transfers"]["uploadLimitBytesPerSecond"],
         2097152
@@ -106,6 +122,7 @@ async fn settings_patch_saves_restart_values_and_applies_only_admitted_live_valu
         updated["data"]["application"]["pendingRestart"],
         json!([
             "network.nickname",
+            "network.wireIdentity",
             "network.servers.usePriorities",
             "network.servers.staticOnly"
         ])
@@ -121,6 +138,7 @@ async fn settings_patch_saves_restart_values_and_applies_only_admitted_live_valu
     .unwrap();
     let values = restored.effective_settings().await.unwrap();
     assert_eq!(values.network.nickname, "Sample Client");
+    assert_eq!(values.network.wire_identity, WireIdentity::StockEmule072a);
     assert!(!values.network.servers.use_priorities);
     assert!(values.network.servers.static_only);
     assert_eq!(values.transfers.upload.base_slots, 4);
@@ -145,6 +163,53 @@ async fn stale_settings_revision_returns_conflict_without_mutation() {
     assert_eq!(error["error"]["details"]["actualRevision"], "2");
     assert_eq!(saved_settings_row(&sql), before);
     assert_eq!(core.effective_settings().await.unwrap(), effective);
+}
+
+#[tokio::test]
+async fn settings_wire_identity_rejects_unknown_values_and_resets_independently() {
+    let (app, _, _, sql) = atomic_settings_router();
+    let before = saved_settings_row(&sql);
+    let (status, error) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"1","set":{"network":{"wireIdentity":"unrecognized"}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error["error"]["details"]["issues"][0]["key"],
+        "network.wireIdentity"
+    );
+    assert_eq!(saved_settings_row(&sql), before);
+
+    let (status, _) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"1","set":{"network":{
+            "wireIdentity":"stockEmule072a","nickname":"Custom Peer"
+        }}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, reset) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"2","reset":["network.wireIdentity"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        reset["data"]["saved"]["network"]["wireIdentity"],
+        json!({"mode":"default","value":"emulebbRust"})
+    );
+    assert_eq!(
+        reset["data"]["saved"]["network"]["nickname"],
+        json!({"mode":"custom","value":"Custom Peer"})
+    );
+    assert_eq!(
+        reset["data"]["application"]["pendingRestart"],
+        json!(["network.nickname"])
+    );
 }
 
 #[tokio::test]

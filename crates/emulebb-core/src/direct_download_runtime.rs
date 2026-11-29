@@ -124,7 +124,7 @@ where
         let spawn_context = DirectDownloadSpawnContext {
             job_token,
             bind_ip,
-            hello_identity,
+            hello_identity: &hello_identity,
             secure_ident: &secure_ident,
             transfer_runtime: &transfer_runtime,
             file_hash_hex: &file_hash_hex,
@@ -478,7 +478,7 @@ fn spawn_pending_ed2k_direct_downloads<DownloadFn, DownloadFuture>(
         );
         let job_token = context.job_token;
         let bind_ip = context.bind_ip;
-        let hello_identity = context.hello_identity;
+        let hello_identity = context.hello_identity.clone();
         let file_size = context.file_size;
         let connect_timeout = context.connect_timeout;
         active_downloads.spawn(async move {

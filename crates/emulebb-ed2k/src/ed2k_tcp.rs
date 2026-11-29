@@ -118,7 +118,6 @@ pub use firewall_helper::emule_connect_options;
 pub(crate) use firewall_helper::is_connection_shutdown_error;
 pub use firewall_helper::send_kad_firewall_tcp_ack;
 pub use firewall_helper::{UdpFirewallHelperOutcome, request_udp_firewall_check};
-pub use hello::set_publish_rust_identity;
 pub(in crate::ed2k_tcp) use hello::{
     DecodedEmuleInfoProfile, build_hello_responses_with_share_policy, decode_emule_info_profile,
     decode_hello_answer_profile, decode_hello_profile, encode_emule_info_answer,
@@ -456,11 +455,6 @@ const ED2K_SECURE_IDENT_KEY_BITS: usize = 384;
 const ED2K_SECURE_IDENT_SIGNATURE_NEEDED: u8 = 1;
 const ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED: u8 = 2;
 
-// Stock eMule reads the nick from preferences. Until the Rust client grows an
-// operator-configurable nick surface, keep a neutral stock-like default
-// instead of the earlier project URL identity.
-const HELLO_NICKNAME: &str = "eMule";
-
 /// Payload of `OP_FWCHECKUDPREQ`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirewallCheckUdpRequest {
@@ -493,9 +487,39 @@ impl FirewallCheckUdpRequest {
     }
 }
 
-/// Minimal identity announced during the helper TCP hello handshake.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Immutable, profile-owned strings announced in the peer TCP handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerAdvertisement {
+    nickname: String,
+    mod_version: Option<String>,
+}
+
+impl PeerAdvertisement {
+    /// Build the advertised identity from the profile nickname and an optional mod tag.
+    #[must_use]
+    pub fn new(nickname: String, mod_version: Option<String>) -> Self {
+        Self {
+            nickname: crate::config::normalize_nickname(&nickname),
+            mod_version,
+        }
+    }
+
+    pub(crate) fn nickname(&self) -> &str {
+        &self.nickname
+    }
+}
+
+impl Default for PeerAdvertisement {
+    fn default() -> Self {
+        Self::new(String::new(), None)
+    }
+}
+
+/// Identity announced during the peer TCP hello handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ed2kHelloIdentity {
+    /// The profile's shared nickname and mod tag.
+    pub advertisement: Arc<PeerAdvertisement>,
     /// Stable 16-byte user hash / client hash.
     pub user_hash: [u8; 16],
     /// Server-assigned HighID or LowID when known.

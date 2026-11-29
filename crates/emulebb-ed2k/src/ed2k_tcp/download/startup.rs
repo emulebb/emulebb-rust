@@ -213,7 +213,7 @@ pub async fn download_files_from_peer(
         // freeing the half-open budget for the next pending source connect.
         transfer_runtime.mark_connection_established();
         let hello = encode_hello_request_with_share_policy(
-            hello_identity,
+            &hello_identity,
             !transfer_runtime.advertises_shared_files(),
         );
         transport

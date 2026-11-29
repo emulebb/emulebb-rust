@@ -155,6 +155,8 @@ function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: 
   const disabled = props.busy || draft.mode === "default" || draft.unset;
   const list = ["dnsServers", "natBackends", "ipv4Cidrs"].includes(field.rule.kind);
   const values = Array.isArray(props.schema.enum) ? props.schema.enum.filter((item): item is string => typeof item === "string") : [];
+  const valueLabel = (value: SettingsValue) => field.rule.kind === "wireIdentity" && value === "emulebbRust" ? "eMuleBB Rust"
+    : field.rule.kind === "wireIdentity" && value === "stockEmule072a" ? "Stock eMule 0.72a" : displayValue(value);
   const change = (text: string) => props.onChange({ ...draft, text });
   return <fieldset class="setting-editor" disabled={props.busy}>
     <legend>{label} {field.application === "restart" && <span class="setting-badge">Restart</span>}</legend>
@@ -170,11 +172,11 @@ function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: 
       : list ? <label><span>{label}</span><textarea class="form-control" aria-label={label} disabled={disabled} value={draft.text}
         onInput={(event) => change(event.currentTarget.value)} /><small>One value per line, in order.</small></label>
       : values.length ? <label><span>{label}</span><select class="form-select" aria-label={label} disabled={disabled} value={draft.text}
-        onChange={(event) => change(event.currentTarget.value)}>{values.map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
+        onChange={(event) => change(event.currentTarget.value)}>{values.map((value) => <option value={value} key={value}>{valueLabel(value)}</option>)}</select></label>
       : <label><span>{label}</span><input class="form-control" aria-label={label} aria-invalid={props.error ? "true" : "false"}
         inputMode={field.rule.kind === "integer" ? "numeric" : "text"} disabled={disabled} value={draft.text} onInput={(event) => change(event.currentTarget.value)} /></label>}
-    <small>Default: {displayValue(field.defaultValue)}{field.unit !== "none" && ` · ${field.unit}`}</small>
-    {JSON.stringify(props.running) !== JSON.stringify(props.saved) && <small>Running: {displayValue(props.running)}</small>}
+    <small>Default: {valueLabel(field.defaultValue)}{field.unit !== "none" && ` · ${field.unit}`}</small>
+    {JSON.stringify(props.running) !== JSON.stringify(props.saved) && <small>Running: {valueLabel(props.running)}</small>}
     {props.error && <span class="field-error" role="alert">{props.error}</span>}
   </fieldset>;
 }

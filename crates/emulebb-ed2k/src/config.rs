@@ -1,4 +1,9 @@
+use std::sync::Arc;
+
+use emulebb_settings::product::DEFAULT_NICKNAME;
 use serde::{Deserialize, Serialize};
+
+use crate::ed2k_tcp::PeerAdvertisement;
 
 /// eMule `MAX_PURGEQUEUETIME` (`Opcodes.h`) for stale waiting upload clients.
 const DEFAULT_UPLOAD_QUEUE_WAITING_TIMEOUT_SECS: u64 = 60 * 60;
@@ -8,6 +13,15 @@ const DEFAULT_UPLOAD_SESSION_TRANSFER_PERCENT: u32 = 90;
 /// Oracle default upload session time cap seconds
 /// (`PreferenceValidationSeams::kDefaultSessionTimeLimitSeconds`).
 const DEFAULT_UPLOAD_SESSION_TIME_LIMIT_SECS: u64 = 7_200;
+
+pub(crate) fn normalize_nickname(value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        DEFAULT_NICKNAME.to_owned()
+    } else {
+        value.chars().take(50).collect()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -21,9 +35,9 @@ pub struct Ed2kRuntimeConfig {
     pub server_entries: Vec<Ed2kServerEntry>,
     /// Ordered ED2K server bootstrap endpoints in `host:port` form.
     pub server_endpoints: Vec<String>,
-    /// Nickname sent in ED2K server login requests. Empty/whitespace values
-    /// fall back to the stock default `eMule`.
-    pub nickname: String,
+    /// Immutable wire advertisement built from the selected profile.
+    #[serde(skip)]
+    pub advertisement: Arc<PeerAdvertisement>,
     /// Whether the client should advertise and use ED2K TCP obfuscation.
     pub obfuscation_enabled: bool,
     /// Optional connected-session ED2K server search probe term used for parity runs.
@@ -118,9 +132,6 @@ pub struct Ed2kRuntimeConfig {
     /// The Rust client's experimental transfer profile keeps queued sources warm
     /// over UDP and falls back to TCP when a peer cannot be reasked reliably.
     pub enable_udp_reask: bool,
-    /// Publish the real `emule-rust` mod identity in the eD2k hello instead of
-    /// the default "eMule Community" (0.7-series) identity used to blend in.
-    pub publish_emule_rust_identity: bool,
     /// Honor the connection-scoped `offerfiles_v=1` server capability and use
     /// its advertised batch/interval envelope. Invalid, incomplete, disabled,
     /// or absent advertisements always retain conservative legacy pacing.
@@ -213,13 +224,7 @@ impl Ed2kRuntimeConfig {
     /// Stock-compatible bounded nickname used by server logins.
     #[must_use]
     pub fn server_nickname(&self) -> String {
-        let configured = self.nickname.trim();
-        let configured = if configured.is_empty() {
-            "eMule"
-        } else {
-            configured
-        };
-        configured.chars().take(50).collect()
+        self.advertisement.nickname().to_owned()
     }
 
     /// Idle TCP keepalive interval, or `None` when disabled. Mirrors eMule's
@@ -256,7 +261,7 @@ impl Default for Ed2kRuntimeConfig {
             listen_port: None,
             server_entries: Vec::new(),
             server_endpoints: Vec::new(),
-            nickname: "eMule".to_string(),
+            advertisement: Arc::default(),
             obfuscation_enabled: true,
             probe_search_term: None,
             connect_timeout_secs: 30,
@@ -294,7 +299,6 @@ impl Default for Ed2kRuntimeConfig {
             tcp_error_flooder_interval_minutes: 60,
             tcp_error_flooder_threshold: 10,
             enable_udp_reask: true,
-            publish_emule_rust_identity: false,
             offer_files_capability_enabled: true,
             // eMule AddServersFromServer default is FALSE (Preferences.cpp:3207):
             // a stock client neither requests OP_GETSERVERLIST nor adds servers
@@ -362,19 +366,19 @@ mod tests {
         assert!(!config.auto_connect_static_only);
         // Stock AddServersFromServer defaults to false (Preferences.cpp:3207).
         assert!(!config.add_servers_from_server);
-        assert_eq!(config.server_nickname(), "eMule");
+        assert_eq!(config.server_nickname(), DEFAULT_NICKNAME);
     }
 
     #[test]
     fn server_nickname_trims_defaults_and_bounds_operator_input() {
         let mut config = Ed2kRuntimeConfig {
-            nickname: "  Alice  ".to_string(),
+            advertisement: Arc::new(PeerAdvertisement::new("  Alice  ".into(), None)),
             ..Ed2kRuntimeConfig::default()
         };
         assert_eq!(config.server_nickname(), "Alice");
-        config.nickname = " ".to_string();
-        assert_eq!(config.server_nickname(), "eMule");
-        config.nickname = "x".repeat(80);
+        config.advertisement = Arc::new(PeerAdvertisement::new(" ".into(), None));
+        assert_eq!(config.server_nickname(), DEFAULT_NICKNAME);
+        config.advertisement = Arc::new(PeerAdvertisement::new("x".repeat(80), None));
         assert_eq!(config.server_nickname().len(), 50);
     }
 

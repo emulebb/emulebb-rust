@@ -102,7 +102,7 @@ pub(super) fn handle_signature(
     secure_ident: &Ed2kSecureIdent,
     session_state: &mut DownloadSessionState,
     transfer_runtime: &Ed2kTransferRuntime,
-    hello_identity: Ed2kHelloIdentity,
+    hello_identity: &Ed2kHelloIdentity,
     payload: &[u8],
 ) {
     match decode_signature_payload(payload) {

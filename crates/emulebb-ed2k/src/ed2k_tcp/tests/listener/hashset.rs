@@ -52,6 +52,7 @@ async fn listener_hashset_request2_returns_aich_when_available() {
         Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap()).unwrap(),
     );
     let hello_identity = Ed2kHelloIdentity {
+        advertisement: Default::default(),
         user_hash: [0x31; 16],
         client_id: 0x1357_2468,
         tcp_port: 41011,
@@ -86,7 +87,8 @@ async fn listener_hashset_request2_returns_aich_when_available() {
 
     let mut stream = TcpStream::connect(peer_addr).await.unwrap();
     stream
-        .write_all(&encode_hello_request(Ed2kHelloIdentity {
+        .write_all(&encode_hello_request(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x41; 16],
             client_id: 0x2468_1357,
             tcp_port: 4662,

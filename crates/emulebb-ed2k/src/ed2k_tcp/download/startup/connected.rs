@@ -91,7 +91,7 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
             job_token: file.job_token,
             dispatcher: &mut *transport,
             peer_addr,
-            hello_identity,
+            hello_identity: hello_identity.clone(),
             secure_ident,
             transfer_runtime,
             file_hash: file.file_hash,

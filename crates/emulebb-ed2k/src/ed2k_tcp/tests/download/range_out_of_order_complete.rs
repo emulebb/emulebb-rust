@@ -23,7 +23,8 @@ async fn small_file_download_completes_after_out_of_order_multi_range_response()
         let (mut stream, _) = listener.accept().await.unwrap();
 
         let _hello = read_packet(&mut stream).await;
-        let hello_answer = encode_hello_answer(Ed2kHelloIdentity {
+        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x42; 16],
             client_id: 0x5912_0559,
             tcp_port: peer_addr.port(),
@@ -145,6 +146,7 @@ async fn small_file_download_completes_after_out_of_order_multi_range_response()
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,

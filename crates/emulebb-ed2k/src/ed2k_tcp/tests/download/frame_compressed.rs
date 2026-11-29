@@ -78,6 +78,7 @@ async fn small_file_download_accepts_split_compressed_part_frames() {
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,
@@ -135,7 +136,8 @@ async fn small_file_download_accepts_obfuscated_packed_startup_and_compressed_pa
         assert_eq!(hello.protocol, OP_EDONKEYPROT);
         assert_eq!(hello.opcode, OP_HELLO);
 
-        let hello_answer = encode_hello_answer(Ed2kHelloIdentity {
+        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: peer_user_hash,
             client_id: 0x5912_0559,
             tcp_port: peer_addr.port(),
@@ -228,6 +230,7 @@ async fn small_file_download_accepts_obfuscated_packed_startup_and_compressed_pa
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,

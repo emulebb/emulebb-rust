@@ -27,8 +27,12 @@ async fn listener_upload_peer_can_resume_partial_download_after_reconnect() {
     let second_start = first_end;
     let second_end = file.payload.len() as u64;
 
-    let mut first_stream =
-        connect_peer_until_upload_accepted(runtime.peer_addr, peer_identity, &file.file_hash).await;
+    let mut first_stream = connect_peer_until_upload_accepted(
+        runtime.peer_addr,
+        peer_identity.clone(),
+        &file.file_hash,
+    )
+    .await;
     request_upload_parts(&mut first_stream, &file.file_hash, &[(0, first_end)]).await;
     let first_bytes = read_upload_bytes(&mut first_stream, &file.file_hash, 0, first_end).await;
     assert_eq!(
@@ -89,7 +93,7 @@ async fn listener_obfuscated_upload_peer_can_resume_partial_download_after_recon
     let mut first_transport = connect_obfuscated_peer_until_upload_accepted(
         runtime.peer_addr,
         listener_user_hash,
-        peer_identity,
+        peer_identity.clone(),
         &file.file_hash,
     )
     .await;

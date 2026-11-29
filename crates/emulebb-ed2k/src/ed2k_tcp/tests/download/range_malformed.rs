@@ -21,7 +21,8 @@ async fn small_file_download_ignores_malformed_range_and_releases_pending_piece(
         let (mut stream, _) = listener.accept().await.unwrap();
 
         let _hello = read_packet(&mut stream).await;
-        let hello_answer = encode_hello_answer(Ed2kHelloIdentity {
+        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x42; 16],
             client_id: 0x5912_0559,
             tcp_port: peer_addr.port(),
@@ -83,6 +84,7 @@ async fn small_file_download_ignores_malformed_range_and_releases_pending_piece(
             source_udp_port: None,
         },
         Ed2kHelloIdentity {
+            advertisement: Default::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,

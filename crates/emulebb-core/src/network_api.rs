@@ -783,7 +783,7 @@ impl EmulebbCore {
             kad_firewall: Arc::clone(&kad_firewall),
             secure_ident: Arc::clone(&network.secure_ident),
             transfer_runtime: Arc::clone(&self.ed2k_transfers),
-            hello_identity,
+            hello_identity: hello_identity.clone(),
             shutdown: Arc::clone(&shutdown),
             ip_filter: network.ip_filter.clone(),
             reachability: self.ed2k_reachability.clone(),
@@ -801,10 +801,6 @@ impl EmulebbCore {
         // Learned public-IP cell (eMule theApp public IP), shared by the server
         // loop (sets it from OP_IDCHANGE) and the UDP reask loop (obfuscation key).
         let ed2k_public_ip = self.ed2k_reachability.clone();
-        // Select the advertised eD2k client identity (eMule Community by default,
-        // or the real emule-rust mod when the operator opts in). Process-wide;
-        // read lazily when each hello is encoded.
-        set_publish_rust_identity(config.publish_emule_rust_identity);
         let enable_udp_reask = config.enable_udp_reask;
         let reask_user_hash = network.user_hash;
         // Server-list feedback channel (eMule `CServerSocket`/`CServerList`): the

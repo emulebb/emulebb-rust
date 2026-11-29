@@ -787,6 +787,7 @@ fn direct_download_options(
         job_token,
         bind_ip: Ipv4Addr::new(192, 0, 2, 10),
         hello_identity: Ed2kHelloIdentity {
+            advertisement: Arc::default(),
             user_hash: [0x11; 16],
             client_id: 0,
             tcp_port: 41001,

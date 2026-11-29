@@ -405,6 +405,7 @@ async fn kad_firewall_ack_hello_identity(
     network: &Ed2kNetworkConfig,
 ) -> Result<Ed2kHelloIdentity> {
     let identity = Ed2kHelloIdentity {
+        advertisement: Arc::clone(&network.ed2k.advertisement),
         user_hash: network.user_hash,
         client_id: 0,
         tcp_port: listener_addr.port(),
