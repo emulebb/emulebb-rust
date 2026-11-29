@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="https://emulebb.github.io/assets/brand/rust-social-preview.png" alt="eMuleBB Rust: eD2K and Kad with browser control on Windows, Linux and macOS" width="960" height="480" />
+  <img src="https://emulebb.github.io/assets/brand/rust-social-preview.png" alt="eMuleBB Rust, the universal eMule daemon" width="960" height="480" />
 </p>
 
 <h1 align="center">eMuleBB Rust</h1>
 
 <p align="center">
-  <strong>eD2K and Kad. Browser control. REST automation.</strong><br />
-  Search, download and share with one headless IPv4 daemon.
+  <strong>The universal eMule daemon</strong><br />
+  Search eD2K and Kad, manage downloads in your browser, and keep large libraries shared and seeding over time.
 </p>
 
 <p align="center">
@@ -29,6 +29,10 @@
 **Active beta.** Dated nightly prereleases are the current public testing
 channel. Prebuilt packages need no Rust toolchain.
 
+Run the daemon on a desktop, home server, small ARM system or Android device.
+Use the embedded WebUI from a browser or automate your setup through the
+authenticated REST API.
+
 ## What you can do
 
 <table>
@@ -38,8 +42,8 @@ channel. Prebuilt packages need no Rust toolchain.
 <p>Search eD2K/Kad, add downloads and follow transfer progress from the packaged browser console.</p>
 </td>
 <td width="50%" valign="top">
-<h3>Share chosen folders</h3>
-<p>Monitor recursive folder trees, review hashing and manage sharing settings.</p>
+<h3>Keep your library seeding</h3>
+<p>Share chosen folders, monitor recursive library trees and review hashing as files are added.</p>
 </td>
 </tr>
 <tr>
@@ -68,20 +72,19 @@ owns installation commands, profile paths, requirements and qualification scope.
 | macOS | Intel or Apple Silicon DMG | [Copy and launch the app](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#macos-intel-and-apple-silicon) |
 | Docker / OCI | Linux amd64 or arm64; Ubuntu or Alpine | [Run with persistent volumes](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#containers) |
 | Android APK | Universal ARM64 + x86_64; Android 12+ | [Permissions, manual Start and WebUI](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#android-application) |
-| Android / Termux native | Experimental `android-arm64-v8a.tar.zst` or `android-x86_64.tar.zst` | [Extract under private HOME and launch](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#termux-native-shell) |
+| Native Android shell | ARM64 or x86_64 tar/zstd | [Shell setup and qualification](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#termux-native-shell) |
 
 The macOS app is unsigned and not notarized. For containers, both
 [`ghcr.io/emulebb/emulebb-rust`](https://github.com/emulebb/emulebb-rust/pkgs/container/emulebb-rust)
 variants publish versioned tags and moving `nightly` / `nightly-ubuntu` /
 `nightly-alpine` aliases; there is no `latest` tag.
 
-**Android remains experimental.** The nightly release contract includes the
-signed Android 12+ APK and both native archives, `android-arm64-v8a.tar.zst`
-and `android-x86_64.tar.zst`. Follow the platform guide for installation and
-manual foreground-service start, including after reboot. The native archives
-target API 28 for compilation; compile and ELF checks do not qualify Termux or
-Fire OS runtime. Termux runtime, Fire OS, automatic boot-resume and 24-hour
-endurance remain unqualified. See [Android evidence and remaining acceptance](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/active/items/RUST-FEAT-056/).
+**Android.** Choose the signed APK for the app and start its foreground service
+manually, including after reboot. Published APK qualification covers Android
+API 31–37 emulators. The two native shell archives target API 28 and carry
+compile and ELF validation. Termux, Fire OS, broader physical-device coverage,
+and 24-hour continuous operation remain open qualification items.
+[Android qualification details](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/active/items/RUST-FEAT-056/)
 
 ## Get started
 

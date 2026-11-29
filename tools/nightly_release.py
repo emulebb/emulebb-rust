@@ -402,7 +402,7 @@ def render_notes(
     if channel == "nightly":
         if not parsed:
             raise ValueError(f"invalid nightly version: {version}")
-        introduction = "Automated nightly beta from the verified source commit. Native archives are unsigned; the Android APK is signed. This is not a formal beta release."
+        introduction = "This nightly beta was built from the verified source commit."
         baseline_label = "Previous successful nightly"
         build_label = "nightly beta"
     elif channel in {"beta", "candidate"} and PROMOTED_BETA_RE.fullmatch(version):
@@ -416,10 +416,14 @@ def render_notes(
         raise ValueError("invalid nightly comparison ref or source SHA")
     if previous_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", previous_sha):
         raise ValueError("invalid release baseline commit")
+    product = (
+        "eMuleBB Rust is the universal eMule daemon for long-running downloads and seeding from large libraries. "
+        "Control eD2K and Kad from your browser or through the authenticated REST API."
+    )
     lines = [
         f"# eMuleBB Rust {version}",
         "",
-        f"> {introduction}",
+        f"> {product} {introduction}",
         "",
         *([f"- Base beta: `{parsed.group('base')}`"] if channel == "nightly" else []),
         f"- Source: [`{source_sha[:8]}`](https://github.com/{repository}/commit/{source_sha})",

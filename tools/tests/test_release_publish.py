@@ -485,6 +485,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
 
     def inventory(self, suffixes: tuple[str, ...]) -> dict:
         return {
+            "formatVersion": 5,
             "releaseVersion": self.version,
             "workflow": {"repository": "example/project", "runId": "101", "runAttempt": "2"},
             "artifacts": [{"name": f"emulebb-rust-v{self.version}-{suffix}"} for suffix in suffixes],
@@ -493,10 +494,12 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
 
     def test_downloads_and_supporting_links_use_present_inventory_and_actual_digests(self) -> None:
         data = self.inventory(("windows-x64.zip", "linux-amd64-musl.tar.zst",
-                               "android-arm64-v8a.tar.zst", "windows-x64.sbom.spdx.json"))
+                               "android-arm64-v8a.tar.zst", "android-universal.apk", "windows-x64.sbom.spdx.json"))
         data["artifacts"].append({"name": "SHA256SUMS"})
         stem = f"emulebb-rust-v{self.version}-"
-        data["experimentalAndroid"] = [{"abi": "arm64-v8a", "asset": stem + "android-arm64-v8a.tar.zst"}]
+        data["androidNativePackages"] = [{"abi": "arm64-v8a", "asset": stem + "android-arm64-v8a.tar.zst"}]
+        data["androidApk"] = {"asset": stem + "android-universal.apk",
+                              "runtimeExecution": "executed", "deviceQualification": "emulator-only"}
         digest = "sha256:" + "a" * 64
         data["images"] = {"ubuntu": {"ociManifestDigest": digest, "archiveSha256": "b" * 64,
                                      "platforms": {"linux/amd64": {}, "linux/arm64": {}}}}
@@ -504,7 +507,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                   "linux-x64-musl": (stem + "linux-amd64-musl.tar.zst",)}
         candidate = stem + "candidate-manifest.json"
         rendered = PUBLISH.release_download_guidance(data, layout, candidate)
-        for heading in ("Native packages", "Portable Linux musl", "Experimental Android native packages",
+        for heading in ("Native packages", "Portable Linux musl", "Android application", "Android native shell archives",
                         "Container images", "Verification and supporting files"):
             self.assertIn("### " + heading, rendered)
         for artifact in data["artifacts"]:
@@ -514,9 +517,19 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertIn(candidate, rendered)
         self.assertIn("/actions/runs/101/attempts/2", rendered)
         self.assertIn("compilation and ELF checks", rendered)
-        self.assertIn("APK runtime qualification is recorded separately", rendered)
+        self.assertIn("Runtime qualification is recorded separately for the APK", rendered)
+        self.assertIn("Signed universal APK", rendered)
+        self.assertIn("manual", rendered)
+        self.assertIn("emulator runtime qualification", rendered)
+        self.assertNotIn("experimental", rendered.lower())
         self.assertNotIn("android-x86_64", rendered)
         self.assertNotIn("Alpine", rendered)
+
+    def test_old_candidate_format_is_not_used_for_new_download_guidance(self) -> None:
+        data = self.inventory(())
+        data["formatVersion"] = 4
+        with self.assertRaisesRegex(RuntimeError, "requires candidate format 5"):
+            PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
 
     def test_absent_platforms_and_empty_groups_are_omitted(self) -> None:
         data = self.inventory(("windows-x64.zip",))
@@ -524,14 +537,14 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         layout = {"windows-x64": (stem + "windows-x64.zip",),
                   "windows-arm64": (stem + "windows-arm64.zip",),
                   "linux-x64-musl": (stem + "linux-amd64-musl.tar.zst",)}
-        data["experimentalAndroid"] = [{"abi": "x86_64", "asset": stem + "android-x86_64.tar.zst"}]
+        data["androidNativePackages"] = [{"abi": "x86_64", "asset": stem + "android-x86_64.tar.zst"}]
         rendered = PUBLISH.release_download_guidance(data, layout, stem + "candidate-manifest.json")
         self.assertIn("Windows x64", rendered)
         for fragment in ("Windows ARM64", "Portable Linux musl", "Android", "Container images",
                          "SHA256SUMS", "SBOMs", "ghcr.io"):
             self.assertNotIn(fragment, rendered)
 
-    def test_format4_full_and_reduced_profiles_only_claim_their_verified_inventory(self) -> None:
+    def test_format5_full_and_reduced_profiles_only_claim_their_verified_inventory(self) -> None:
         suffixes = {"windows-x64": "windows-x64.zip", "windows-arm64": "windows-arm64.zip",
                     "linux-x64": "linux-amd64.deb", "linux-arm64": "linux-arm64.deb",
                     "macos-x64": "macos-x64.dmg", "macos-arm64": "macos-arm64.dmg"}
@@ -546,15 +559,15 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 layout["linux-x64-musl"] = (stem + "linux-amd64-musl.tar.zst",)
                 layout["linux-arm64-musl"] = (stem + "linux-arm64-musl.tar.zst",)
                 data = self.inventory(())
-                data.update(formatVersion=4, platformProfile=profile, releaseVersion=version,
+                data.update(formatVersion=5, platformProfile=profile, releaseVersion=version,
                             channel="nightly" if profile == "full" else "candidate")
                 data["artifacts"] = [{"name": name} for names in layout.values() for name in names]
                 if profile == "full":
-                    data["experimentalAndroid"] = [
+                    data["androidNativePackages"] = [
                         {"abi": abi, "asset": stem + f"android-{abi}.tar.zst"}
                         for abi in ("arm64-v8a", "x86_64")
                     ]
-                    data["artifacts"].extend({"name": item["asset"]} for item in data["experimentalAndroid"])
+                    data["artifacts"].extend({"name": item["asset"]} for item in data["androidNativePackages"])
                 rendered = PUBLISH.release_download_guidance(data, layout, stem + "candidate-manifest.json")
                 for label in ("Windows x64", "Windows ARM64", "Linux x64 GNU", "Linux ARM64 GNU", "musl"):
                     self.assertIn(label, rendered)
@@ -709,7 +722,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 originals = notes.read_bytes(), sums.read_bytes()
                 candidate = root / f"emulebb-rust-v{self.version}-candidate-manifest.json"
                 data = self.inventory(())
-                data.update(formatVersion=4, platformProfile="full", channel="nightly")
+                data.update(formatVersion=5, platformProfile="full", channel="nightly")
                 data["artifacts"] = [{"name": notes.name}, {"name": sums.name}]
                 owner = mock.Mock()
                 owner.candidate_path.return_value = candidate
