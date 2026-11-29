@@ -848,24 +848,35 @@ mod tests {
 
     #[tokio::test]
     async fn udp_keyword_search_excludes_connected_server_after_dns_resolution() {
-        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let tcp_port = receiver.local_addr().unwrap().port() - 4;
+        let connected = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let connected_tcp_port = connected.local_addr().unwrap().port() - 4;
+        let other_tcp_port = other.local_addr().unwrap().port() - 4;
         let config = Ed2kRuntimeConfig {
-            server_entries: vec![crate::config::Ed2kServerEntry {
-                host: "localhost".into(),
-                port: tcp_port,
-                ..Default::default()
-            }],
+            server_entries: vec![
+                crate::config::Ed2kServerEntry {
+                    host: "localhost".into(),
+                    port: connected_tcp_port,
+                    ..Default::default()
+                },
+                crate::config::Ed2kServerEntry {
+                    host: Ipv4Addr::LOCALHOST.to_string(),
+                    port: other_tcp_port,
+                    ..Default::default()
+                },
+            ],
             ..Ed2kRuntimeConfig::default()
         };
         let criteria = SearchCriteria::default();
         let cancel = CancellationToken::new();
-        let results = tokio::time::timeout(
-            Duration::from_secs(2),
+        let (results, ()) = tokio::join!(
             search_keyword_udp_servers(Ed2kUdpKeywordSearchOptions {
                 bind_ip: Ipv4Addr::LOCALHOST,
                 config: &config,
-                excluded_endpoint: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port))),
+                excluded_endpoint: Some(SocketAddr::from((
+                    Ipv4Addr::LOCALHOST,
+                    connected_tcp_port
+                ))),
                 dead_server_endpoints: &[],
                 query: "sample",
                 criteria: &criteria,
@@ -873,14 +884,30 @@ mod tests {
                 progress_sink: None,
                 cancel: &cancel,
             }),
-        )
-        .await
-        .expect("excluded server must not start a UDP reply wait")
-        .unwrap();
-        assert!(results.is_empty());
+            async {
+                let mut data = [0; 64];
+                let received =
+                    tokio::time::timeout(Duration::from_secs(5), other.recv(&mut data)).await;
+                cancel.cancel();
+                let len = received
+                    .expect("eligible server must receive a search")
+                    .unwrap();
+                assert_eq!(
+                    &data[..2],
+                    &[super::super::OP_EDONKEYPROT, super::super::OP_GLOBSEARCHREQ]
+                );
+                assert_eq!(
+                    &data[2..len],
+                    encode_search_request_with_criteria("sample", &criteria, false)
+                        .unwrap()
+                        .as_slice()
+                );
+            },
+        );
+        assert!(results.unwrap().is_empty());
         let mut data = [0; 64];
         assert_eq!(
-            receiver.try_recv(&mut data).unwrap_err().kind(),
+            connected.try_recv(&mut data).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
     }
