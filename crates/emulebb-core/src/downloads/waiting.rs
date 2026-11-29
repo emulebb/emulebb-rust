@@ -125,7 +125,10 @@ mod tests {
             DownloadWaitingReason::Network
         );
         let waiting = observe(true);
-        let summary = summary_from_job(job.clone(), None, &[], &[], &waiting);
+        let summary = summary_from_job(job.clone(), None, &[], &[], &waiting, |_| {
+            panic!("a queued download must not read the live rate")
+        });
+        assert_eq!(summary.download_rate_bytes_per_second, 0);
         assert_eq!(
             summary.waiting_reason,
             Some(DownloadWaitingReason::Resources)
@@ -133,9 +136,21 @@ mod tests {
         let mut successor = job.token;
         successor.generation += 1;
         assert_eq!(waiting.reason(successor), DownloadWaitingReason::Sources);
+        let active = summary_from_job(
+            job.clone(),
+            None,
+            &[(job.token, false)],
+            &[],
+            &waiting,
+            |token| {
+                assert_eq!(token, job.token);
+                2048
+            },
+        );
+        assert_eq!(active.download_rate_bytes_per_second, 2048);
         job.intent = DownloadIntent::Stopped;
         assert!(
-            summary_from_job(job, None, &[], &[], &waiting)
+            summary_from_job(job, None, &[], &[], &waiting, |_| 0)
                 .waiting_reason
                 .is_none()
         );

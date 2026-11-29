@@ -37,6 +37,7 @@ pub struct DownloadSummary {
     pub name: String,
     pub size_bytes: Option<u64>,
     pub progress: Option<f64>,
+    pub download_rate_bytes_per_second: u64,
     #[serde(serialize_with = "serialize_intent")]
     pub intent: DownloadIntent,
     pub state: DownloadState,
@@ -72,16 +73,23 @@ pub(crate) fn summary_from_job(
     running: &[(JobToken, bool)],
     verifying: &[JobToken],
     waiting: &WaitingObservation,
+    live_rate: impl FnOnce(JobToken) -> u64,
 ) -> DownloadSummary {
     let state = observed_state(&job, running, verifying);
     let waiting_reason = (state == DownloadState::Queued).then(|| waiting.reason(job.token));
     let progress = job.progress();
+    let download_rate_bytes_per_second = if state == DownloadState::Downloading {
+        live_rate(job.token)
+    } else {
+        0
+    };
     DownloadSummary {
         id: job.token.job_id,
         hash: job.file_hash,
         name: job.display_name,
         size_bytes: job.expected_size_bytes,
         progress,
+        download_rate_bytes_per_second,
         intent: job.intent,
         state,
         waiting_reason,
@@ -200,7 +208,12 @@ impl EmulebbCore {
                     .and_then(|id| state.categories.get(&id))
                     .map(|value| value.name.as_str());
                 downloads.push(summary_from_job(
-                    job, category, &running, &verifying, &waiting,
+                    job,
+                    category,
+                    &running,
+                    &verifying,
+                    &waiting,
+                    |token| self.ed2k_transfers.download_speed_bytes_per_sec(token),
                 ));
             }
             Ok(DownloadPage {

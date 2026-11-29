@@ -138,6 +138,7 @@ impl EmulebbCore {
                     &running,
                     &verifying,
                     &waiting,
+                    |token| self.ed2k_transfers.download_speed_bytes_per_sec(token),
                 ),
                 delivery: DownloadDelivery {
                     state: delivery_state,
