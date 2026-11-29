@@ -53,6 +53,13 @@ CREATE TABLE categories (
     comment TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
+CREATE TRIGGER categories_name_immutable
+BEFORE UPDATE OF name ON categories
+WHEN old.name COLLATE BINARY IS NOT new.name COLLATE BINARY
+BEGIN
+    SELECT RAISE(ABORT, 'category name is immutable');
+END;
+
 CREATE TABLE friends (
     id INTEGER PRIMARY KEY,
     user_hash BLOB NOT NULL UNIQUE CHECK(length(user_hash) = 16),
