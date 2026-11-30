@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: codeql-${{ github.ref }}
+  group: codeql-${{ github.ref }}-${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'draft' || 'qualified' }}
   cancel-in-progress: true
 
 permissions:
@@ -136,7 +136,8 @@ jobs:
           category: /language:${{ matrix.language }}
 
   required-codeql:
-    name: Required CodeQL
+    # Draft classification cannot supply the protected check for a Ready revision.
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'Draft CodeQL scope' || 'Required CodeQL' }}
     if: ${{ always() }}
     needs: [change-scope, analyze]
     runs-on: ubuntu-24.04
@@ -151,6 +152,7 @@ jobs:
           CLASSIFIER_BLOB: ${{ needs.change-scope.outputs.classifier_blob }}
           EXPECTED_TESTED_SHA: ${{ github.sha }}
           ANALYZE_RESULT: ${{ needs.analyze.result }}
+          DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
         shell: bash
         run: |
           set -euo pipefail
@@ -164,6 +166,11 @@ jobs:
               [[ "$CLASSIFIER_BLOB" =~ ^[0-9a-f]{40}$ ]]
               expected=skipped
               ;;
+            *) exit 1 ;;
+          esac
+          case "$DRAFT_PR" in
+            true) expected=skipped ;;
+            false) ;;
             *) exit 1 ;;
           esac
           test "$ANALYZE_RESULT" = "$expected"

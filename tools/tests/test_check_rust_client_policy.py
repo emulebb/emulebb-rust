@@ -323,9 +323,12 @@ class TestRequiredCiGates(unittest.TestCase):
     def test_preflight_cannot_be_skipped_waived_or_bypassed_by_fanout(self) -> None:
         import yaml
         path = CHECKER.ROOT / ".github/workflows/ci.yml"
-        for fault in ("missing-needs", "always-fanout", "waived-check", "conditional-check", "missing-aggregate"):
+        preflight_path = CHECKER.ROOT / ".github/workflows/ci-preflight.yml"
+        for fault in ("missing-needs", "always-fanout", "waived-check", "conditional-check", "missing-aggregate",
+                      "wrong-pin", "missing-optional-edge", "draft-protected-name"):
             with self.subTest(fault=fault):
                 ci = yaml.safe_load(path.read_text(encoding="utf-8"))
+                preflight = yaml.safe_load(preflight_path.read_text(encoding="utf-8"))
                 jobs = ci["jobs"]
                 if fault == "missing-needs":
                     jobs["build-test"]["needs"].remove("preflight")
@@ -334,14 +337,23 @@ class TestRequiredCiGates(unittest.TestCase):
                     jobs["build-musl"]["if"] = "${{ always() }}"
                     expected = "explicit successful preflight"
                 elif fault in {"waived-check", "conditional-check"}:
-                    clippy = next(step for step in jobs["preflight"]["steps"]
+                    clippy = next(step for step in preflight["jobs"]["preflight"]["steps"]
                                   if step.get("run") == "python tools/rust_quality_gate.py clippy")
                     clippy["continue-on-error" if fault == "waived-check" else "if"] = True
                     expected = "must not waive" if fault == "waived-check" else "unconditional source fences"
-                else:
+                elif fault == "missing-aggregate":
                     jobs["required-ci"]["steps"][0]["env"]["PREFLIGHT_RESULT"] = "success"
                     expected = "actual preflight result"
-                errors = CHECKER.check_required_ci_gates(yaml.safe_dump(ci))
+                elif fault == "wrong-pin":
+                    jobs["preflight"]["with"]["miniupnp_ref"] = "b" * 40
+                    expected = "same native pins"
+                elif fault == "missing-optional-edge":
+                    jobs["extra-platforms"]["needs"].remove("preflight")
+                    expected = "Ready PR macOS and Android"
+                else:
+                    jobs["required-ci"]["name"] = "Required CI"
+                    expected = "keep draft feedback out"
+                errors = CHECKER.check_required_ci_gates(yaml.safe_dump(ci), preflight_text=yaml.safe_dump(preflight))
                 self.assertTrue(any(expected in error for error in errors), errors)
 
     def test_android_failure_cannot_be_omitted_from_optional_outcomes(self) -> None:
@@ -393,6 +405,7 @@ class TestWorkflowJobTimeouts(unittest.TestCase):
             filename: "jobs: {}\n"
             for filename in (
                 "ci.yml",
+                "ci-preflight.yml",
                 "optional-platforms.yml",
                 "codeql.yml",
                 "fuzz.yml",

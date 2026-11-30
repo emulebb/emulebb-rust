@@ -672,6 +672,7 @@ def check_required_ci_gates(
     ci_text: str | None = None,
     codeql_text: str | None = None,
     optional_text: str | None = None,
+    preflight_text: str | None = None,
 ) -> list[str]:
     """Require stable aggregate checks for default-branch and release gates."""
 
@@ -679,6 +680,8 @@ def check_required_ci_gates(
     ci = ci_path.read_text(encoding="utf-8") if ci_text is None else ci_text
     optional_path = ROOT / ".github/workflows/optional-platforms.yml"
     optional = optional_path.read_text(encoding="utf-8") if optional_text is None else optional_text
+    preflight_path = ROOT / ".github/workflows/ci-preflight.yml"
+    preflight_source = preflight_path.read_text(encoding="utf-8") if preflight_text is None else preflight_text
     codeql_path = ROOT / ".github" / "workflows" / "codeql.yml"
     codeql = (
         codeql_path.read_text(encoding="utf-8")
@@ -694,7 +697,6 @@ def check_required_ci_gates(
             "maintainer-approved parallel-work label",
         ),
         "required-ci:": (ci, "CI aggregate job"),
-        "name: Required CI": (ci, "stable CI check name"),
         "needs: [change-scope, single-active-pr, workflow-lint, preflight, build-linux, build-test, build-musl, rest-openapi, quality, supply-chain, extra-platforms]": (
             ci,
             "complete CI aggregate dependency set",
@@ -705,11 +707,10 @@ def check_required_ci_gates(
         '"$PREFLIGHT_RESULT"': (ci, "preflight result verification"),
         '"$BUILD_MUSL_RESULT"': (ci, "musl build result verification"),
         "name: Optional Platform CI": (optional, "independent optional platform aggregate"),
-        "needs: [change-scope, single-active-pr, workflow-lint, build-macos, build-android]": (optional, "complete optional platform dependency set"),
+        "needs: [change-scope, single-active-pr, workflow-lint, preflight, build-macos, build-android]": (optional, "complete optional platform dependency set"),
         '"$ANDROID_RESULT"': (optional, "Android build result verification"),
         '"$MACOS_RESULT"': (optional, "macOS build result verification"),
         "required-codeql:": (codeql, "CodeQL aggregate job"),
-        "name: Required CodeQL": (codeql, "stable CodeQL check name"),
         "needs: [change-scope, analyze]": (codeql, "complete CodeQL matrix dependency"),
         '"$ANALYZE_RESULT"': (
             codeql,
@@ -721,13 +722,19 @@ def check_required_ci_gates(
         for fragment, (source, description) in required.items()
         if fragment not in source
     ]
-    jobs = (yaml.safe_load(ci) or {}).get("jobs", {})
+    ci_config = yaml.safe_load(ci) or {}
+    jobs = ci_config.get("jobs", {})
+    optional_config = yaml.safe_load(optional) or {}
+    optional_jobs = optional_config.get("jobs", {})
     ready = "(github.event_name != 'pull_request' || github.event.pull_request.draft == false)"
     draft = "(github.event_name == 'pull_request' && github.event.pull_request.draft == true)"
     native_fanout = "${{ needs.preflight.result == 'success' && needs.change-scope.outputs.scope == 'full' }}"
+    prerequisites = ("!cancelled() && needs.single-active-pr.result == 'success' && "
+                     "needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success'")
+    docs_or_preflight = ("(needs.preflight.result == 'success' || (needs.change-scope.outputs.scope == 'docs' && "
+                         "needs.change-scope.outputs.docs_validated == 'true' && needs.preflight.result == 'skipped'))")
     draft_fanout = (
-        "${{ always() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success'"
-        " && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full'"
+        f"${{{{ {prerequisites} && needs.change-scope.outputs.scope == 'full'"
         f" && (needs.preflight.result == 'success' || ({draft} && needs.preflight.result == 'skipped')) }}}}"
     )
     for job in ("workflow-lint", "preflight", "build-linux", "build-test", "build-musl", "quality", "supply-chain"):
@@ -743,13 +750,28 @@ def check_required_ci_gates(
             expected = draft_fanout if job == "build-test" else native_fanout
             if "preflight" not in needs or jobs[job].get("if") != expected:
                 errors.append(f"{job} must require explicit successful preflight before platform fanout")
-    preflight = jobs.get("preflight", {})
+    for config, caller in ((ci_config, jobs.get("preflight", {})),
+                           (optional_config, optional_jobs.get("preflight", {}))):
+        pins = config.get("env", {})
+        if (caller.get("uses") != "./.github/workflows/ci-preflight.yml"
+                or set(caller.get("needs", [])) != {"single-active-pr", "workflow-lint", "change-scope"}
+                or caller.get("with") != {"miniupnp_ref": pins.get("MINIUPNP_REF"),
+                                          "pcpnatpmp_ref": pins.get("PCPNATPMP_REF")}):
+            errors.append("CI must call the shared preflight with the same native pins as its producer jobs")
+    preflight = (yaml.safe_load(preflight_source) or {}).get("jobs", {}).get("preflight", {})
     steps = preflight.get("steps", [])
+    native_refs = {
+        step.get("with", {}).get("repository"): step.get("with", {}).get("ref")
+        for step in steps if step.get("uses", "").startswith("actions/checkout@") and step.get("with", {}).get("repository")
+    }
+    if native_refs != {"emulebb/emulebb-miniupnp": "${{ inputs.miniupnp_ref }}",
+                        "emulebb/emulebb-libpcpnatpmp": "${{ inputs.pcpnatpmp_ref }}"}:
+        errors.append("shared preflight must check out the exact native pins supplied by its caller")
     if preflight.get("continue-on-error") or any(step.get("continue-on-error") for step in steps):
         errors.append("preflight must not waive failed checks")
     source_check = "python tools/ci_environment.py --scope quality --require-native-inputs"
     commands = [step.get("run") for step in steps if step.get("if") is None]
-    checks = (source_check, "python tools/test_webui.py --typecheck-only",
+    checks = ("python tools/check_rust_client_policy.py", source_check, "python tools/test_webui.py --typecheck-only",
               "python tools/rust_quality_gate.py clippy", source_check)
     selected = [command for command in commands if command in checks]
     if selected != list(checks):
@@ -758,13 +780,19 @@ def check_required_ci_gates(
     aggregate = aggregate_steps[0] if aggregate_steps else {}
     if aggregate.get("env", {}).get("PREFLIGHT_RESULT") != "${{ needs.preflight.result }}":
         errors.append("Required CI must verify the actual preflight result")
-    optional_jobs = (yaml.safe_load(optional) or {}).get("jobs", {})
-    if 'test "$result" = success' not in optional:
+    if ('test "$result" = success' not in optional
+            or 'false) test "$PREFLIGHT_RESULT" = "$expected"' not in optional
+            or 'PREFLIGHT_RESULT: ${{ needs.preflight.result }}' not in optional):
         errors.append("optional platform aggregate must fail on unsuccessful outcomes")
+    optional_condition = (
+        f"${{{{ {prerequisites} && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success'"
+        " || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}"
+    )
     for name in ("build-macos", "build-android"):
         job = optional_jobs.get(name, {})
-        if not {"single-active-pr", "workflow-lint"} <= set(job.get("needs", [])):
-            errors.append(f"optional {name} must retain coordination and workflow-lint dependencies")
+        if (set(job.get("needs", [])) != {"single-active-pr", "workflow-lint", "change-scope", "preflight"}
+                or job.get("if") != optional_condition):
+            errors.append(f"optional {name} must require scope, coordination, lint and successful standalone preflight")
         if job.get("continue-on-error") or any(step.get("continue-on-error") for step in job.get("steps", [])):
             errors.append(f"optional {name} must report failures without continue-on-error")
     matrix = jobs.get("build-test", {}).get("strategy", {}).get("matrix", {}).get("runner")
@@ -773,11 +801,18 @@ def check_required_ci_gates(
     if matrix != expected_matrix or jobs.get("build-linux", {}).get("runs-on") != "ubuntu-24.04":
         errors.append("mandatory CI must preserve native Windows/Linux x64 and ARM64 targets")
     extra = jobs.get("extra-platforms", {})
+    extra_condition = (f"${{{{ {prerequisites} && github.event_name == 'pull_request' && "
+                       f"github.event.pull_request.draft == false && {docs_or_preflight} }}}}")
     if (extra.get("uses") != "./.github/workflows/optional-platforms.yml"
-            or extra.get("if") != "${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false }}"
+            or set(extra.get("needs", [])) != {"single-active-pr", "workflow-lint", "change-scope", "preflight"}
+            or extra.get("if") != extra_condition
             or aggregate.get("env", {}).get("EXTRA_PLATFORMS_RESULT") != "${{ needs.extra-platforms.result }}"
             or 'test "$EXTRA_PLATFORMS_RESULT" = success' not in aggregate.get("run", "")):
         errors.append("Required CI must verify the Ready PR macOS and Android workflow")
+    quality = jobs.get("quality", {})
+    if ("preflight" not in quality.get("needs", [])
+            or quality.get("if") != f"${{{{ {prerequisites} && {ready} && {docs_or_preflight} }}}}"):
+        errors.append("CI quality must wait for successful preflight or validated documentation scope")
     optional_native = set(optional_jobs.get("build-macos", {}).get("strategy", {}).get("matrix", {}).get("runner", []))
     if optional_native != {"macos-15-intel", "macos-15"}:
         errors.append("optional CI must preserve both native macOS targets")
@@ -802,17 +837,33 @@ def check_required_ci_gates(
                 errors.append(f"{filename} must execute only the immutable base classifier with full bootstrap fallback")
                 break
         aggregate = workflow_jobs.get(aggregate_name, {})
+        if filename in {"ci.yml", "codeql.yml"}:
+            draft_name, protected_name = (
+                ("Draft CI feedback", "Required CI") if filename == "ci.yml"
+                else ("Draft CodeQL scope", "Required CodeQL")
+            )
+            expected_name = ("${{ github.event_name == 'pull_request' && github.event.pull_request.draft && "
+                             f"'{draft_name}' || '{protected_name}' }}}}")
+            if aggregate.get("name") != expected_name:
+                errors.append(f"{filename} must keep draft feedback out of the {protected_name} context")
         needs = aggregate.get("needs", [])
         needs = [needs] if isinstance(needs, str) else needs
         if aggregate.get("if") != "${{ always() }}" or "change-scope" not in needs:
             errors.append(f"{filename} aggregate must always evaluate trusted classification")
         steps = aggregate.get("steps", [])
         aggregate_command = steps[0].get("run", "") if steps else ""
+        if filename in {"ci.yml", "codeql.yml"} and (not steps or steps[0].get("env", {}).get("DRAFT_PR")
+                != "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}"):
+            errors.append(f"{filename} aggregate must read the actual draft state")
+        result_checks = {
+            "ci.yml": ('test "$BUILD_TEST_RESULT" = "$expected"', 'test "$result" = "$main_result"'),
+            "codeql.yml": ('test "$ANALYZE_RESULT" = "$expected"',),
+            "optional-platforms.yml": ('test "$result" = "$expected"',),
+        }
         for fragment in ('test "$SCOPE_RESULT" = success', 'test "$CLASSIFIED_TESTED_SHA" = "$EXPECTED_TESTED_SHA"',
                          'full) test "$DOCS_VALIDATED" = false; expected=success',
                          'test "$DOCS_VALIDATED" = true', '[[ "$CLASSIFIER_BLOB" =~ ^[0-9a-f]{40}$ ]]',
-                         "expected=skipped", 'test "$ANALYZE_RESULT" = "$expected"' if filename == "codeql.yml"
-                         else 'test "$result" = "$expected"', "*) exit 1"):
+                         "expected=skipped", "*) exit 1", *result_checks[filename]):
             if fragment not in aggregate_command:
                 errors.append(f"{filename} aggregate must distinguish validated docs skips from full successful results")
                 break
@@ -820,9 +871,12 @@ def check_required_ci_gates(
             job = workflow_jobs.get(name, {})
             job_needs = job.get("needs", [])
             job_needs = [job_needs] if isinstance(job_needs, str) else job_needs
-            condition = full_condition if filename == "optional-platforms.yml" else full_condition[:-3] + " && " + ready + " }}"
+            condition = optional_condition if filename == "optional-platforms.yml" else full_condition[:-3] + " && " + ready + " }}"
             if "change-scope" not in job_needs or job.get("if") != condition:
                 errors.append(f"{filename} {name} must require full trusted scope")
+    optional_preflight = optional_jobs.get("preflight", {})
+    if optional_preflight.get("if") != full_condition[:-3] + " && github.event_name != 'pull_request' }}":
+        errors.append("optional CI must run full-scope preflight in standalone runs")
     if len(set(bootstrap_commands)) != 1:
         errors.append("all CI workflows must use the identical trusted-base bootstrap")
     quality_steps = jobs.get("quality", {}).get("steps", [])
@@ -926,7 +980,6 @@ def check_workflow_job_timeouts(
             "single-active-pr": 5,
             "change-scope": 5,
             "workflow-lint": 10,
-            "preflight": 30,
             "build-test": 45,
             "build-musl": 45,
             "rest-openapi": 15,
@@ -934,6 +987,7 @@ def check_workflow_job_timeouts(
             "supply-chain": 10,
             "required-ci": 5,
         },
+        "ci-preflight.yml": {"preflight": 30},
         "optional-platforms.yml": {
             "single-active-pr": 5, "workflow-lint": 10, "change-scope": 5,
             "build-macos": "${{ matrix.runner == 'macos-15-intel' && 120 || 45 }}",

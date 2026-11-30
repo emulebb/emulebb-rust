@@ -218,78 +218,10 @@ jobs:
     name: Clippy + WebUI typecheck preflight
     needs: [single-active-pr, workflow-lint, change-scope]
     if: ${{ needs.change-scope.outputs.scope == 'full' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
-      MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
-      PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
-    steps:
-      - name: Checkout emulebb-rust
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Checkout emulebb-miniupnp (native C source)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          repository: emulebb/emulebb-miniupnp
-          ref: ${{ env.MINIUPNP_REF }}
-          path: .ci/emulebb-miniupnp
-      - name: Checkout emulebb-libpcpnatpmp (native C source)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          repository: emulebb/emulebb-libpcpnatpmp
-          ref: ${{ env.PCPNATPMP_REF }}
-          path: .ci/emulebb-libpcpnatpmp
-      - name: Install pinned Rust with Clippy
-        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
-        with:
-          components: rustfmt, clippy
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.15.2"
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "26.13.0"
-          package-manager-cache: false
-      - name: Install pinned npm
-        run: npm install --global npm@11.20.0
-      - name: Install CI test dependencies
-        run: python -m pip install -r tools/requirements-ci.txt
-      - name: Verify pinned tools and actual source/native inputs
-        env:
-          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
-          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
-        run: python tools/ci_environment.py --scope quality --require-native-inputs
-      - name: Check WebUI types before compiler fanout
-        env:
-          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
-          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
-        run: python tools/test_webui.py --typecheck-only
-      - name: Check workspace Clippy before platform fanout
-        env:
-          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
-          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
-        run: python tools/rust_quality_gate.py clippy
-      - name: Recheck source and native inputs after preflight
-        env:
-          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
-          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
-        run: python tools/ci_environment.py --scope quality --require-native-inputs
-      - name: Retain preflight diagnostics and build inputs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ci-evidence-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.sha }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/emulebb-rust-out/reports/rust-quality-gate/
-            ${{ runner.temp }}/emulebb-rust-out/reports/ci-environment/
-          if-no-files-found: warn
-          retention-days: 14
+    uses: ./.github/workflows/ci-preflight.yml
+    with:
+      miniupnp_ref: 4e7a10948004ca2085ac8103e14fc77edb898b4c
+      pcpnatpmp_ref: a6e787f837e507336a8774522c33b54264ef4a4b
 
   build-linux:
     name: build+test (ubuntu-24.04)
@@ -381,7 +313,7 @@ jobs:
   build-test:
     name: build+test (${{ matrix.runner }})
     needs: [single-active-pr, workflow-lint, preflight, change-scope]
-    if: ${{ always() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) && needs.preflight.result == 'skipped')) }}
+    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) && needs.preflight.result == 'skipped')) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
@@ -663,8 +595,8 @@ jobs:
 
   quality:
     name: policy + format + WebUI
-    needs: [single-active-pr, workflow-lint, change-scope]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    needs: [single-active-pr, workflow-lint, change-scope, preflight]
+    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.preflight.result == 'success' || (needs.change-scope.outputs.scope == 'docs' && needs.change-scope.outputs.docs_validated == 'true' && needs.preflight.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -811,14 +743,16 @@ jobs:
           retention-days: 14
 
   extra-platforms:
-    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false }}
+    needs: [single-active-pr, workflow-lint, change-scope, preflight]
+    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && github.event_name == 'pull_request' && github.event.pull_request.draft == false && (needs.preflight.result == 'success' || (needs.change-scope.outputs.scope == 'docs' && needs.change-scope.outputs.docs_validated == 'true' && needs.preflight.result == 'skipped')) }}
     uses: ./.github/workflows/optional-platforms.yml
     permissions:
       contents: read
       pull-requests: read
 
   required-ci:
-    name: Required CI
+    # Draft evidence has a separate check context so it cannot satisfy branch protection.
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'Draft CI feedback' || 'Required CI' }}
     if: ${{ always() }}
     needs: [change-scope, single-active-pr, workflow-lint, preflight, build-linux, build-test, build-musl, rest-openapi, quality, supply-chain, extra-platforms]
     runs-on: ubuntu-24.04
@@ -843,17 +777,13 @@ jobs:
           QUALITY_RESULT: ${{ needs.quality.result }}
           EXTRA_PLATFORMS_RESULT: ${{ needs.extra-platforms.result }}
           PR_EVENT: ${{ github.event_name == 'pull_request' }}
+          DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
           SUPPLY_CHAIN_RESULT: ${{ needs.supply-chain.result }}
         run: |
           set -euo pipefail
           test "$SCOPE_RESULT" = success
           test -n "$EXPECTED_TESTED_SHA"
           test "$CLASSIFIED_TESTED_SHA" = "$EXPECTED_TESTED_SHA"
-          case "$PR_EVENT" in
-            true) test "$EXTRA_PLATFORMS_RESULT" = success ;;
-            false) test "$EXTRA_PLATFORMS_RESULT" = skipped ;;
-            *) exit 1 ;;
-          esac
           case "$SCOPE" in
             full) test "$DOCS_VALIDATED" = false; expected=success ;;
             docs)
@@ -863,9 +793,28 @@ jobs:
               ;;
             *) exit 1 ;;
           esac
-          for result in "$SINGLE_ACTIVE_PR_RESULT" "$WORKFLOW_LINT_RESULT" "$QUALITY_RESULT" "$SUPPLY_CHAIN_RESULT"; do
+          for result in "$SINGLE_ACTIVE_PR_RESULT" "$WORKFLOW_LINT_RESULT" "$SUPPLY_CHAIN_RESULT"; do
             test "$result" = success
           done
-          for result in "$PREFLIGHT_RESULT" "$BUILD_LINUX_RESULT" "$BUILD_TEST_RESULT" "$BUILD_MUSL_RESULT" "$REST_OPENAPI_RESULT"; do
-            test "$result" = "$expected"
+          case "$PR_EVENT:$DRAFT_PR" in
+            true:true)
+              test "$EXTRA_PLATFORMS_RESULT" = skipped
+              test "$QUALITY_RESULT" = skipped
+              main_result=skipped
+              ;;
+            true:false)
+              test "$EXTRA_PLATFORMS_RESULT" = success
+              test "$QUALITY_RESULT" = success
+              main_result=$expected
+              ;;
+            false:false)
+              test "$EXTRA_PLATFORMS_RESULT" = skipped
+              test "$QUALITY_RESULT" = success
+              main_result=$expected
+              ;;
+            *) exit 1 ;;
+          esac
+          test "$BUILD_TEST_RESULT" = "$expected"
+          for result in "$PREFLIGHT_RESULT" "$BUILD_LINUX_RESULT" "$BUILD_MUSL_RESULT" "$REST_OPENAPI_RESULT"; do
+            test "$result" = "$main_result"
           done

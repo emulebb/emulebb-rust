@@ -16,7 +16,11 @@ class CiParityTests(unittest.TestCase):
     def assert_workflow_parity(self, jobs):
         covered = set()
         for job, gate in QUALITY.CI_JOBS.items():
-            steps = jobs[job]["steps"]
+            definition = jobs[job]
+            if job == "preflight":
+                self.assertEqual(definition["uses"], "./.github/workflows/ci-preflight.yml")
+                definition = yaml.safe_load((ROOT / definition["uses"]).read_text(encoding="utf-8"))["jobs"]["preflight"]
+            steps = definition["steps"]
             dispatched = [shlex.split(step["run"]) for step in steps if "rust_quality_gate.py" in step.get("run", "")]
             self.assertTrue(any(command[-1] == gate for command in dispatched), f"{job} must dispatch {gate}")
             covered.update(QUALITY.GATES[gate])
@@ -67,21 +71,28 @@ class CiParityTests(unittest.TestCase):
     def test_preflight_reuses_pinned_native_quality_inputs_and_gates_fanout(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
         jobs = workflow["jobs"]
-        preflight = jobs["preflight"]
-        self.assertEqual(preflight["needs"], ["single-active-pr", "workflow-lint", "change-scope"])
+        caller = jobs["preflight"]
+        self.assertEqual(caller["needs"], ["single-active-pr", "workflow-lint", "change-scope"])
+        self.assertEqual(caller["uses"], "./.github/workflows/ci-preflight.yml")
+        self.assertIn("needs.change-scope.outputs.scope == 'full'", caller["if"])
+        self.assertIn("github.event.pull_request.draft == false", caller["if"])
+        preflight = yaml.safe_load((ROOT / caller["uses"]).read_text(encoding="utf-8"))["jobs"]["preflight"]
         self.assertEqual(preflight["runs-on"], "ubuntu-24.04")
         self.assertEqual(preflight["timeout-minutes"], 30)
-        self.assertIn("needs.change-scope.outputs.scope == 'full'", preflight["if"])
-        self.assertIn("github.event.pull_request.draft == false", preflight["if"])
         self.assertNotIn("EMULEBB_WORKSPACE_OUTPUT_ROOT", preflight["env"])
+        policy = next(step for step in preflight["steps"] if step.get("run") == "python tools/check_rust_client_policy.py")
+        self.assertLess(preflight["steps"].index(policy), next(
+            index for index, step in enumerate(preflight["steps"]) if step.get("uses", "").startswith("dtolnay/rust-toolchain@")
+        ))
         for step in preflight["steps"]:
-            if step.get("run", "").startswith("python tools/"):
+            if step.get("run", "").startswith("python tools/") and step is not policy:
                 self.assertEqual(step["env"]["EMULEBB_WORKSPACE_OUTPUT_ROOT"], "${{ runner.temp }}/emulebb-rust-out")
                 self.assertEqual(step["env"]["CARGO_TARGET_DIR"], "${{ runner.temp }}/emulebb-rust-out/builds/rust/target")
         for repository, variable in (("emulebb-miniupnp", "MINIUPNP"), ("emulebb-libpcpnatpmp", "PCPNATPMP")):
             checkout = next(step for step in preflight["steps"]
                             if step.get("with", {}).get("repository") == "emulebb/" + repository)
-            self.assertEqual(checkout["with"]["ref"], "${{ env." + variable + "_REF }}")
+            self.assertEqual(checkout["with"]["ref"], "${{ inputs." + variable.lower() + "_ref }}")
+            self.assertEqual(caller["with"][variable.lower() + "_ref"], workflow["env"][variable + "_REF"])
             self.assertEqual(preflight["env"][variable + "_ROOT"], "${{ github.workspace }}/.ci/" + repository)
         for prefix in ("dtolnay/rust-toolchain@", "actions/setup-python@", "actions/setup-node@"):
             first = next(step for step in preflight["steps"] if step.get("uses", "").startswith(prefix))
@@ -96,6 +107,10 @@ class CiParityTests(unittest.TestCase):
         self.assertNotIn("needs.preflight.result == 'skipped'", jobs["build-musl"]["if"])
         self.assertIn("preflight", jobs["required-ci"]["needs"])
         self.assertEqual(jobs["required-ci"]["steps"][0]["env"]["PREFLIGHT_RESULT"], "${{ needs.preflight.result }}")
+        for name in ("quality", "extra-platforms"):
+            self.assertIn("preflight", jobs[name]["needs"])
+            self.assertIn("needs.preflight.result == 'success'", jobs[name]["if"])
+            self.assertIn("needs.change-scope.outputs.docs_validated == 'true'", jobs[name]["if"])
 
     def test_branch_workflow_dispatches_the_shared_light_gate(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/branch-check.yml").read_text(encoding="utf-8"))["jobs"]

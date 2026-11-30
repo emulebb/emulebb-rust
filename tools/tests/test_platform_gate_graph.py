@@ -81,10 +81,16 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(main["permissions"], optional["permissions"])
         self.assertEqual(main["env"], optional["env"])
         self.assertEqual(optional["jobs"]["optional-platform-ci"]["needs"],
-                         ["change-scope", "single-active-pr", "workflow-lint", "build-macos", "build-android"])
+                         ["change-scope", "single-active-pr", "workflow-lint", "preflight", "build-macos", "build-android"])
         self.assertIn("extra-platforms", main["jobs"]["required-ci"]["needs"])
         self.assertEqual(main["jobs"]["extra-platforms"]["uses"], "./.github/workflows/optional-platforms.yml")
         self.assertIn("github.event.pull_request.draft == false", main["jobs"]["extra-platforms"]["if"])
+        self.assertIn("preflight", main["jobs"]["extra-platforms"]["needs"])
+        self.assertEqual(main["jobs"]["preflight"]["uses"], optional["jobs"]["preflight"]["uses"])
+        self.assertEqual(main["jobs"]["preflight"]["with"], optional["jobs"]["preflight"]["with"])
+        for name in ("build-macos", "build-android"):
+            self.assertIn("preflight", optional["jobs"][name]["needs"])
+            self.assertIn("needs.preflight.result == 'success'", optional["jobs"][name]["if"])
 
     def test_reduced_profile_publication_is_rejected_before_loading_any_packaging_owner(self):
         for command in ("publish-images", "release-assets"):
@@ -97,7 +103,8 @@ class TestPlatformGraph(unittest.TestCase):
 
     @unittest.skipUnless(BASH, "Aggregate scripts require Bash")
     def test_actual_aggregate_shell_fails_for_each_failed_cancelled_or_skipped_dependency(self):
-        scope_keys = {"SCOPE_RESULT", "SCOPE", "DOCS_VALIDATED", "CLASSIFIED_TESTED_SHA", "CLASSIFIER_BLOB", "EXPECTED_TESTED_SHA", "PR_EVENT"}
+        scope_keys = {"SCOPE_RESULT", "SCOPE", "DOCS_VALIDATED", "CLASSIFIED_TESTED_SHA", "CLASSIFIER_BLOB",
+                      "EXPECTED_TESTED_SHA", "PR_EVENT", "DRAFT_PR"}
         heavy_keys = {"PREFLIGHT_RESULT", "BUILD_LINUX_RESULT", "BUILD_TEST_RESULT", "BUILD_MUSL_RESULT", "REST_OPENAPI_RESULT",
                       "MACOS_RESULT", "ANDROID_RESULT", "ANALYZE_RESULT"}
         for workflow, name in (("ci.yml", "required-ci"), ("optional-platforms.yml", "optional-platform-ci"),
@@ -107,7 +114,9 @@ class TestPlatformGraph(unittest.TestCase):
                            "SCOPE": "full", "DOCS_VALIDATED": "false", "CLASSIFIED_TESTED_SHA": "a" * 40,
                            "EXPECTED_TESTED_SHA": "a" * 40, "CLASSIFIER_BLOB": "b" * 40}
             if "PR_EVENT" in step["env"]:
-                environment["PR_EVENT"] = "true"
+                environment["PR_EVENT"] = "true" if workflow == "ci.yml" else "false"
+            if "DRAFT_PR" in step["env"]:
+                environment["DRAFT_PR"] = "false"
             def execute():
                 return subprocess.run([BASH, "-c", step["run"]], env=environment,
                                       capture_output=True, text=True, timeout=5).returncode
@@ -117,7 +126,7 @@ class TestPlatformGraph(unittest.TestCase):
                 for key in heavy_keys & set(step["env"]):
                     environment[key] = "skipped" if scope == "docs" else "success"
                 self.assertEqual(execute(), 0, (workflow, scope))
-                if "PR_EVENT" in step["env"]:
+                if workflow == "ci.yml":
                     environment.update(PR_EVENT="false", EXTRA_PLATFORMS_RESULT="skipped")
                     self.assertEqual(execute(), 0, (workflow, scope, "main"))
                     environment.update(PR_EVENT="true", EXTRA_PLATFORMS_RESULT="skipped")
@@ -140,6 +149,46 @@ class TestPlatformGraph(unittest.TestCase):
                         environment[key] = bad
                         self.assertNotEqual(execute(), 0, (workflow, scope, key, bad))
                     environment[key] = original
+
+    @unittest.skipUnless(BASH, "Aggregate scripts require Bash")
+    def test_draft_feedback_and_reusable_optional_workflow_expect_only_their_real_jobs(self):
+        for workflow, name, event, draft, fixed_skips in (
+            ("ci.yml", "required-ci", "true", "true", ("PREFLIGHT_RESULT", "BUILD_LINUX_RESULT", "BUILD_MUSL_RESULT",
+             "REST_OPENAPI_RESULT", "QUALITY_RESULT", "EXTRA_PLATFORMS_RESULT")),
+            ("codeql.yml", "required-codeql", "true", "true", ("ANALYZE_RESULT",)),
+            ("optional-platforms.yml", "optional-platform-ci", "true", "false", ("PREFLIGHT_RESULT",)),
+        ):
+            step = jobs(workflow)[name]["steps"][0]
+            for scope in ("full", "docs"):
+                with self.subTest(workflow=workflow, scope=scope):
+                    environment = {
+                        **os.environ, **dict.fromkeys(step["env"], "success"),
+                        "PR_EVENT": event, "DRAFT_PR": draft, "SCOPE": scope,
+                        "DOCS_VALIDATED": "true" if scope == "docs" else "false",
+                        "CLASSIFIED_TESTED_SHA": "a" * 40, "EXPECTED_TESTED_SHA": "a" * 40,
+                        "CLASSIFIER_BLOB": "b" * 40,
+                    }
+                    environment.update(dict.fromkeys(fixed_skips, "skipped"))
+                    if scope == "docs":
+                        for dependency in ("BUILD_TEST_RESULT", "MACOS_RESULT", "ANDROID_RESULT"):
+                            if dependency in step["env"]:
+                                environment[dependency] = "skipped"
+
+                    def execute():
+                        return subprocess.run([BASH, "-c", step["run"]], env=environment,
+                                              capture_output=True, text=True, timeout=5).returncode
+
+                    self.assertEqual(execute(), 0)
+                    for dependency in fixed_skips:
+                        environment[dependency] = "failure"
+                        self.assertNotEqual(execute(), 0, dependency)
+                        environment[dependency] = "skipped"
+                    if workflow != "optional-platforms.yml":
+                        environment["DRAFT_PR"] = "unknown"
+                        self.assertNotEqual(execute(), 0)
+                    if workflow == "ci.yml":
+                        environment.update(DRAFT_PR="true", PR_EVENT="false")
+                        self.assertNotEqual(execute(), 0, "a non-PR run cannot be a draft")
 
 
 if __name__ == "__main__":

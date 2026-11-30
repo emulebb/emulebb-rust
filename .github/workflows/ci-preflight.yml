@@ -1,0 +1,95 @@
+name: Rust CI preflight
+
+on:
+  workflow_call:
+    inputs:
+      miniupnp_ref:
+        required: true
+        type: string
+      pcpnatpmp_ref:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Clippy + WebUI typecheck preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
+      PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
+    steps:
+      - name: Checkout emulebb-rust
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+      - name: Install CI test dependencies
+        run: python -m pip install -r tools/requirements-ci.txt
+      - name: Check cross-repository CI and release policy before compiling
+        run: python tools/check_rust_client_policy.py
+
+      - name: Checkout emulebb-miniupnp (native C source)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: emulebb/emulebb-miniupnp
+          ref: ${{ inputs.miniupnp_ref }}
+          path: .ci/emulebb-miniupnp
+      - name: Checkout emulebb-libpcpnatpmp (native C source)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: emulebb/emulebb-libpcpnatpmp
+          ref: ${{ inputs.pcpnatpmp_ref }}
+          path: .ci/emulebb-libpcpnatpmp
+      - name: Install pinned Rust with Clippy
+        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
+        with:
+          components: rustfmt, clippy
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.0"
+          package-manager-cache: false
+      - name: Install pinned npm
+        run: npm install --global npm@11.20.0
+      - name: Verify pinned tools and actual source/native inputs
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
+        run: python tools/ci_environment.py --scope quality --require-native-inputs
+      - name: Check WebUI types before compiler fanout
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
+        run: python tools/test_webui.py --typecheck-only
+      - name: Check workspace Clippy before platform fanout
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
+        run: python tools/rust_quality_gate.py clippy
+      - name: Recheck source and native inputs after preflight
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
+        run: python tools/ci_environment.py --scope quality --require-native-inputs
+      - name: Retain preflight diagnostics and build inputs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-evidence-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/emulebb-rust-out/reports/rust-quality-gate/
+            ${{ runner.temp }}/emulebb-rust-out/reports/ci-environment/
+          if-no-files-found: warn
+          retention-days: 14
