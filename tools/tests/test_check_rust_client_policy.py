@@ -325,7 +325,7 @@ class TestRequiredCiGates(unittest.TestCase):
         path = CHECKER.ROOT / ".github/workflows/ci.yml"
         preflight_path = CHECKER.ROOT / ".github/workflows/ci-preflight.yml"
         for fault in ("missing-needs", "always-fanout", "waived-check", "conditional-check", "missing-aggregate",
-                      "wrong-pin", "missing-optional-edge", "draft-protected-name"):
+                      "wrong-pin", "dynamic-pin", "caller-input", "missing-optional-edge", "draft-protected-name"):
             with self.subTest(fault=fault):
                 ci = yaml.safe_load(path.read_text(encoding="utf-8"))
                 preflight = yaml.safe_load(preflight_path.read_text(encoding="utf-8"))
@@ -344,9 +344,14 @@ class TestRequiredCiGates(unittest.TestCase):
                 elif fault == "missing-aggregate":
                     jobs["required-ci"]["steps"][0]["env"]["PREFLIGHT_RESULT"] = "success"
                     expected = "actual preflight result"
-                elif fault == "wrong-pin":
-                    jobs["preflight"]["with"]["miniupnp_ref"] = "b" * 40
-                    expected = "same native pins"
+                elif fault in {"wrong-pin", "dynamic-pin"}:
+                    checkout = next(step for step in preflight["jobs"]["preflight"]["steps"]
+                                    if step.get("with", {}).get("repository") == "emulebb/emulebb-miniupnp")
+                    checkout["with"]["ref"] = "b" * 40 if fault == "wrong-pin" else "${{ inputs.miniupnp_ref }}"
+                    expected = "same literal native pins"
+                elif fault == "caller-input":
+                    jobs["preflight"]["with"] = {"miniupnp_ref": "b" * 40}
+                    expected = "without passing checkout inputs"
                 elif fault == "missing-optional-edge":
                     jobs["extra-platforms"]["needs"].remove("preflight")
                     expected = "Ready PR macOS and Android"

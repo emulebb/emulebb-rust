@@ -2,13 +2,6 @@ name: Rust CI preflight
 
 on:
   workflow_call:
-    inputs:
-      miniupnp_ref:
-        required: true
-        type: string
-      pcpnatpmp_ref:
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -43,14 +36,14 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-miniupnp
-          ref: ${{ inputs.miniupnp_ref }}
+          ref: 4e7a10948004ca2085ac8103e14fc77edb898b4c
           path: .ci/emulebb-miniupnp
       - name: Checkout emulebb-libpcpnatpmp (native C source)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           repository: emulebb/emulebb-libpcpnatpmp
-          ref: ${{ inputs.pcpnatpmp_ref }}
+          ref: a6e787f837e507336a8774522c33b54264ef4a4b
           path: .ci/emulebb-libpcpnatpmp
       - name: Install pinned Rust with Clippy
         uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1

@@ -751,23 +751,24 @@ def check_required_ci_gates(
             expected = draft_fanout if job == "build-test" else native_fanout
             if "preflight" not in needs or jobs[job].get("if") != expected:
                 errors.append(f"{job} must require explicit successful preflight before platform fanout")
-    for config, caller in ((ci_config, jobs.get("preflight", {})),
-                           (optional_config, optional_jobs.get("preflight", {}))):
-        pins = config.get("env", {})
+    for caller in (jobs.get("preflight", {}), optional_jobs.get("preflight", {})):
         if (caller.get("uses") != "./.github/workflows/ci-preflight.yml"
                 or set(caller.get("needs", [])) != {"single-active-pr", "workflow-lint", "change-scope"}
-                or caller.get("with") != {"miniupnp_ref": pins.get("MINIUPNP_REF"),
-                                          "pcpnatpmp_ref": pins.get("PCPNATPMP_REF")}):
-            errors.append("CI must call the shared preflight with the same native pins as its producer jobs")
+                or caller.get("with")):
+            errors.append("CI must call the shared preflight without passing checkout inputs")
     preflight = (yaml.safe_load(preflight_source) or {}).get("jobs", {}).get("preflight", {})
     steps = preflight.get("steps", [])
     native_refs = {
         step.get("with", {}).get("repository"): step.get("with", {}).get("ref")
         for step in steps if step.get("uses", "").startswith("actions/checkout@") and step.get("with", {}).get("repository")
     }
-    if native_refs != {"emulebb/emulebb-miniupnp": "${{ inputs.miniupnp_ref }}",
-                        "emulebb/emulebb-libpcpnatpmp": "${{ inputs.pcpnatpmp_ref }}"}:
-        errors.append("shared preflight must check out the exact native pins supplied by its caller")
+    native_inputs = {"emulebb/emulebb-miniupnp": "MINIUPNP_REF",
+                     "emulebb/emulebb-libpcpnatpmp": "PCPNATPMP_REF"}
+    if (native_refs.keys() != native_inputs.keys()
+            or any(not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{40}", ref) for ref in native_refs.values())
+            or any(native_refs[repository] != config.get("env", {}).get(pin)
+                   for config in (ci_config, optional_config) for repository, pin in native_inputs.items())):
+        errors.append("shared preflight must check out the same literal native pins as CI producers")
     if preflight.get("continue-on-error") or any(step.get("continue-on-error") for step in steps):
         errors.append("preflight must not waive failed checks")
     source_check = "python tools/ci_environment.py --scope quality --require-native-inputs"
