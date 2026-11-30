@@ -143,7 +143,7 @@ class TestScheduledWorkflowSource(unittest.TestCase):
         self.assertEqual(values["should_build"], "true")
         self.assertEqual(values["skip_reason"], "")
         verify.assert_called_once_with(
-            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", deadline=mock.ANY,
+            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, deadline=mock.ANY,
         )
         version.assert_called_once_with("a" * 40)
 
@@ -154,7 +154,7 @@ class TestScheduledWorkflowSource(unittest.TestCase):
         self.assertEqual(values["should_build"], "false")
         self.assertEqual(values["skip_reason"], reason)
         verify.assert_called_once_with(
-            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", deadline=mock.ANY,
+            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, deadline=mock.ANY,
         )
         version.assert_called_once_with("a" * 40)
 
@@ -437,6 +437,20 @@ class TestSourceWorkflowEligibility(unittest.TestCase):
         self.assertEqual(set(evidence), {"Required CI", "Required CodeQL"})
         self.assertFalse(any("optional-platforms" in call[-1] for call in self.calls))
 
+    def test_unpublished_pr_candidate_reuses_the_exact_nested_platform_check(self):
+        self.ci["event"] = "pull_request"
+        self.runs["optional-platforms.yml"] = []
+        nested = {**self.jobs["ci.yml"][0], "id": 201, "name": "extra-platforms / Optional Platform CI"}
+        self.jobs["ci.yml"].append(nested)
+        evidence = NIGHTLY.verify_source_checks("example/project", self.sha, allow_pr_platform_checks=True)
+        self.assertEqual(evidence["Optional Platform CI"], {"runId": 20, "runNumber": 8, "runAttempt": 2, "jobId": 201})
+        self.assertFalse(any("optional-platforms" in call[-1] for call in self.calls))
+        with self.assertRaises(NIGHTLY.SourceChecksPending):
+            self.verify()
+        nested["run_attempt"] = 1
+        with self.assertRaisesRegex(NIGHTLY.SourceChecksNotReady, "exact ready PR workflow attempt"):
+            NIGHTLY.verify_source_checks("example/project", self.sha, allow_pr_platform_checks=True)
+
     def test_scoped_qualification_cannot_ignore_shared_ci_or_codeql_failure(self):
         for workflow in ("ci.yml", "codeql.yml"):
             original = self.runs[workflow]
@@ -585,7 +599,7 @@ class TestSourceQualificationWait(unittest.TestCase):
                 mock.patch.object(NIGHTLY.time, "sleep") as sleep:
             self.assertEqual(NIGHTLY.wait_for_source_checks("example/project", "a" * 40), expected)
         self.assertEqual(verify.call_args_list, [mock.call(
-            "example/project", "a" * 40, platform_profile="full", deadline=480,
+            "example/project", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, deadline=480,
         )] * 2)
         sleep.assert_called_once_with(30)
 

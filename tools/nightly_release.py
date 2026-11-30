@@ -604,6 +604,7 @@ def _action_rows(endpoint: str, field: str, *, deadline: float | None = None) ->
 
 
 def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "full",
+                         allow_pr_platform_checks: bool = False,
                          deadline: float | None = None) -> dict[str, dict[str, int]]:
     """Require exact latest workflow attempts for the explicit caller target profile."""
     if (re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None
@@ -617,7 +618,11 @@ def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "
     if platform_profile == "full":
         workflows.update(OPTIONAL_PLATFORM_WORKFLOW)
     evidence = {}
+    pr_platform = None
     for check, workflow in workflows.items():
+        if allow_pr_platform_checks and check in OPTIONAL_PLATFORM_WORKFLOW and pr_platform is not None:
+            evidence[check] = pr_platform
+            continue
         rows = _action_rows(f"repos/{repository}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100",
                             "workflow_runs", deadline=deadline)
         if not rows:
@@ -663,10 +668,22 @@ def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "
             raise RuntimeError(f"{check} aggregate must pass in the exact latest source workflow attempt")
         evidence[check] = {"runId": latest["id"], "runNumber": latest["run_number"],
                            "runAttempt": latest["run_attempt"], "jobId": job["id"]}
+        if (allow_pr_platform_checks and platform_profile == "full" and check == "Required CI"
+                and latest.get("event") == "pull_request"):
+            # The reusable workflow is recorded as a job of CI on ready PRs.
+            # Reuse that proof for a build-only candidate without dispatching it again.
+            nested = [row for row in jobs if row.get("name") == "extra-platforms / Optional Platform CI"]
+            if (len(nested) != 1 or type(nested[0].get("id")) is not int or nested[0]["id"] <= 0
+                    or nested[0].get("run_id") != latest["id"] or nested[0].get("run_attempt") != latest["run_attempt"]
+                    or nested[0].get("head_sha") != sha
+                    or (nested[0].get("status"), nested[0].get("conclusion")) != ("completed", "success")):
+                raise SourceChecksNotReady("Optional Platform CI must pass in the exact ready PR workflow attempt")
+            pr_platform = {**evidence[check], "jobId": nested[0]["id"]}
     return evidence
 
 
 def wait_for_source_checks(repository: str, sha: str, *, platform_profile: str = "full",
+                           allow_pr_platform_checks: bool = False,
                            timeout_seconds: float = 480, interval_seconds: float = 30) -> dict[str, dict[str, int]]:
     """Wait within the existing job budget, re-reading exact latest attempts each time."""
     if not 0 <= timeout_seconds <= 480 or not 0 < interval_seconds <= 60:
@@ -674,7 +691,8 @@ def wait_for_source_checks(repository: str, sha: str, *, platform_profile: str =
     deadline = time.monotonic() + timeout_seconds
     while True:
         try:
-            evidence = verify_source_checks(repository, sha, platform_profile=platform_profile, deadline=deadline)
+            evidence = verify_source_checks(repository, sha, platform_profile=platform_profile,
+                                            allow_pr_platform_checks=allow_pr_platform_checks, deadline=deadline)
             if time.monotonic() > deadline:
                 raise SourceChecksNotReady("Exact-source qualification timed out after checking Actions")
             return evidence
@@ -762,6 +780,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Require build, conformance, policy, and CodeQL checks for one commit.",
     )
     verify_parser.add_argument("--repository", default=DEFAULT_REPOSITORY)
+    verify_parser.add_argument("--allow-pr-platform-checks", type=parse_bool, default=False)
     verify_parser.add_argument("--sha", required=True)
     verify_parser.add_argument("--platform-profile", choices=("full", "windows-linux"), default="full")
 
@@ -820,7 +839,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(args.output)
         return 0
     if args.command == "verify-source":
-        wait_for_source_checks(args.repository, args.sha, platform_profile=args.platform_profile)
+        wait_for_source_checks(args.repository, args.sha, platform_profile=args.platform_profile,
+                               allow_pr_platform_checks=args.allow_pr_platform_checks)
         print(f"required source checks passed for {args.sha}")
         return 0
     if args.command == "prune":

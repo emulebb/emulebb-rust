@@ -219,7 +219,8 @@ jobs:
       - name: Verify required checks on the exact source commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python tools/nightly_release.py verify-source --sha "${{ needs.prepare.outputs.source_sha }}" --platform-profile "${{ needs.prepare.outputs.platform_profile }}"
+          PR_CANDIDATE: ${{ inputs.channel == 'nightly' && github.event_name == 'workflow_dispatch' && !inputs.publish && github.ref_type == 'branch' && github.ref_name != 'main' }}
+        run: python tools/nightly_release.py verify-source --sha "${{ needs.prepare.outputs.source_sha }}" --platform-profile "${{ needs.prepare.outputs.platform_profile }}" --allow-pr-platform-checks "$PR_CANDIDATE"
 
   native-package:
     name: ${{ matrix.os }}-${{ matrix.arch }} package

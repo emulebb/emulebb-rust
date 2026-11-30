@@ -111,7 +111,8 @@ jobs:
       - name: Verify required checks on the exact source commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python tools/nightly_release.py verify-source --sha "${{ needs.prepare.outputs.sha }}"
+          PR_CANDIDATE: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish && github.ref_type == 'branch' && github.ref_name != 'main' }}
+        run: python tools/nightly_release.py verify-source --sha "${{ needs.prepare.outputs.sha }}" --allow-pr-platform-checks "$PR_CANDIDATE"
 
   package:
     name: Build and optionally publish nightly
