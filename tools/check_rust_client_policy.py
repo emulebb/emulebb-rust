@@ -1006,6 +1006,7 @@ def check_workflow_job_timeouts(
             "optional-release-platforms": 5,
             "musl-package": 60,
             "android-package": 60,
+            "android-apk-admission": 5,
             "image-candidate": 45,
             "image-native-validation": 30,
             "assemble-candidate": 15,
@@ -1600,7 +1601,8 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         errors.append("Android developer packaging must not waive failures")
     if any("continue-on-error" in step for step in steps):
         errors.append("Android developer packaging steps must not waive failures")
-    expected_needs = ["prepare", "native-package-smoke", "musl-package", "image-native-validation", "android-package", "android-apk-package", "android-apk-qualification"]
+    expected_needs = ["prepare", "native-package-smoke", "musl-package", "image-native-validation", "android-package",
+                      "android-apk-package", "android-apk-admission", "android-apk-qualification"]
     if assemble.get("needs") != expected_needs:
         errors.append("Candidate assembly must retain every native/image/Android prerequisite")
     expected_condition = """${{ !cancelled() && needs.prepare.result == 'success' &&
@@ -1610,6 +1612,8 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
          (inputs.channel != 'nightly' && needs.android-package.result == 'skipped')) &&
         (needs.android-apk-package.result == 'success' ||
          (inputs.channel != 'nightly' && needs.android-apk-package.result == 'skipped')) &&
+        (needs.android-apk-admission.result == 'success' ||
+         (inputs.channel != 'nightly' && needs.android-apk-admission.result == 'skipped')) &&
         (needs.android-apk-qualification.result == 'success' ||
          (inputs.channel != 'nightly' && needs.android-apk-qualification.result == 'skipped')) }}"""
     if " ".join(assemble.get("if", "").split()) != " ".join(expected_condition.split()):
@@ -1625,14 +1629,54 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     if re.fullmatch(r"[0-9a-f]{64}", str(authorities.get("EMULEBB_ANDROID_SIGNER_SHA256", ""))) is None:
         errors.append("APK release requires explicit trusted signer identity")
     package = jobs.get("android-apk-package", {})
+    admission = jobs.get("android-apk-admission", {})
     qualify = jobs.get("android-apk-qualification", {})
     if package.get("needs") != ["prepare", "verify-source"]:
         errors.append("Signed APK packaging must require exact-source qualification")
-    if qualify.get("needs") != ["prepare", "android-apk-package", "android-package"]:
-        errors.append("APK runtime qualification must require the same signed APK and source-matched CLI")
+    if admission.get("needs") != ["prepare", "android-apk-package"] or admission.get("permissions") != {"contents": "read"}:
+        errors.append("APK admission must require prepared release inputs and the exact signed payload with read-only access")
+    if "secrets." in json.dumps(admission):
+        errors.append("APK admission must not receive secrets")
+    admission_steps = admission.get("steps", [])
+    checkout_refs = {
+        step.get("with", {}).get("path"): step["with"]
+        for step in admission_steps if step.get("uses", "").startswith("actions/checkout@") and "with" in step
+    }
+    if checkout_refs != {
+        ".ci/release-control": {"ref": "${{ github.workflow_sha }}", "path": ".ci/release-control", "persist-credentials": False},
+        ".ci/emulebb-build-tests": {"repository": "emulebb/emulebb-build-tests", "ref": "${{ env.EMULEBB_APK_BUILD_TESTS_REF }}",
+                                    "path": ".ci/emulebb-build-tests", "persist-credentials": False},
+    }:
+        errors.append("APK admission must use the exact clean release-control and pinned runtime Harness checkouts")
+    if qualify.get("needs") != ["prepare", "android-apk-package", "android-apk-admission", "android-package"]:
+        errors.append("APK runtime qualification must require admission of the same signed APK and source-matched CLI")
+    if package.get("outputs") != {
+        "manifest_sha256": "${{ steps.apk.outputs.manifest_sha256 }}", "apk_sha256": "${{ steps.apk.outputs.apk_sha256 }}",
+        "producer_attempt": "${{ steps.apk.outputs.producer_attempt }}", "artifact_id": "${{ steps.payload.outputs.artifact-id }}",
+    }:
+        errors.append("Signed APK producer must expose exact package digests, upload ID and producing attempt")
+    for job in (admission, qualify, assemble):
+        downloads = [step.get("with", {}) for step in job.get("steps", [])
+                     if step.get("uses", "").startswith("actions/download-artifact@")]
+        exact = "${{ needs.android-apk-package.outputs.artifact_id }}"
+        if sum(step.get("artifact-ids") == exact and step.get("merge-multiple") is True
+               and not {"name", "pattern", "github-token", "repository", "run-id"} & set(step) for step in downloads) != 1:
+            errors.append("APK admission, runtime and assembly must each download the single exact producer artifact ID")
+    admission_commands = [step for step in admission_steps if "tools/check_release_apk.py" in step.get("run", "")]
+    expected_admission_env = {
+        "APK_MANIFEST_SHA256": "${{ needs.android-apk-package.outputs.manifest_sha256 }}",
+        "APK_SHA256": "${{ needs.android-apk-package.outputs.apk_sha256 }}",
+        "APK_PRODUCER_ATTEMPT": "${{ needs.android-apk-package.outputs.producer_attempt }}",
+        "EXPECTED_SOURCE_SHA": "${{ needs.prepare.outputs.source_sha }}",
+        "RELEASE_VERSION": "${{ needs.prepare.outputs.release_version }}",
+        "EMULEBB_ANDROID_VERSION_CODE": "${{ needs.prepare.outputs.apk_version_code }}",
+    }
+    if (len(admission_commands) != 1 or admission_commands[0].get("if")
+            or any(admission_commands[0].get("env", {}).get(name) != value for name, value in expected_admission_env.items())):
+        errors.append("APK admission must verify independent producer and prepared release inputs")
     if qualify.get("strategy", {}).get("matrix") != {"image": ["apk31", "apk32", "apk33", "apk34", "apk35", "apk36", "apk37"]}:
         errors.append("APK runtime qualification must cover exactly Android APIs 31 through 37")
-    for job in (package, qualify):
+    for job in (package, admission, qualify):
         if job.get("if") != "${{ inputs.channel == 'nightly' }}" or "continue-on-error" in job:
             errors.append("APK jobs must be nightly-required without failure waivers")
         if any("continue-on-error" in step for step in job.get("steps", [])):
@@ -1640,7 +1684,16 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     for job, command, fragments in (
         (package, "package-rust-android-apk-ci", ('--expected-source-sha "$EXPECTED_SOURCE_SHA"',
             '--expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
-            '--version-code "$EMULEBB_ANDROID_VERSION_CODE"')),
+            '--version-code "$EMULEBB_ANDROID_VERSION_CODE"',
+            'printf \'producer_attempt=%s\\n\' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"')),
+        (admission, "tools/check_release_apk.py", ('--source-sha "$EXPECTED_SOURCE_SHA"',
+            '--payload "$APK_PAYLOAD" --harness-repo .ci/emulebb-build-tests',
+            '--harness-sha "$EMULEBB_APK_BUILD_TESTS_REF"', '--signer-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
+            '--builder-sha "$EMULEBB_APK_BUILD_REF"', '--tooling-sha "$EMULEBB_TOOLING_REF"',
+            '--miniupnp-sha "$MINIUPNP_REF"', '--pcpnatpmp-sha "$PCPNATPMP_REF"',
+            '--manifest-sha256 "$APK_MANIFEST_SHA256"', '--apk-sha256 "$APK_SHA256"',
+            '--version-code "$EMULEBB_ANDROID_VERSION_CODE"', '--release-version "$RELEASE_VERSION"',
+            '--producer-attempt "$APK_PRODUCER_ATTEMPT"')),
         (qualify, "qualify-rust-android-apk-ci", ('--apk-source-sha "$EXPECTED_SOURCE_SHA"',
             '--apk-manifest-sha256 "$APK_MANIFEST_SHA256"',
             '--expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
@@ -1688,7 +1741,7 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "${{ runner.temp }}/emulebb-rust-out/release/": "external release assets",
         "assemble-emulebb-rust-release-ci": "verified release assembly",
         "native-package-smoke:": "isolated package lifecycle job",
-        "needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-qualification]": "candidate dependency on all native lifecycle and nightly Android evidence",
+        "needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]": "candidate dependency on all native lifecycle and nightly Android evidence",
         "assemble-candidate:": "non-publishing candidate assembly job",
         "ref: ${{ github.workflow_sha }}": "trusted release-control checkout",
         "candidate-manifest": "candidate revision and evidence manifest",
