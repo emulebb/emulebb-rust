@@ -98,6 +98,7 @@ def main() -> int:
     errors.extend(check_scheduled_fuzz_ci())
     errors.extend(check_live_rest_openapi_ci())
     errors.extend(check_release_ci_gate())
+    errors.extend(check_release_input_preflight())
     errors.extend(check_release_control_trust())
     errors.extend(check_nightly_coordination())
     errors.extend(check_release_build_identity())
@@ -998,7 +999,7 @@ def check_workflow_job_timeouts(
         "nightly.yml": {"prepare": 10, "verify-source": 10},
         "release.yml": {
             "prepare": 10,
-            "verify-source": 10,
+            "verify-source": 15,
             "native-package": 45,
             "native-package-smoke": 15,
             "optional-macos-package": 45,
@@ -1247,6 +1248,67 @@ def check_release_control_trust(
                 )) for options in own_checkouts
             ):
                 errors.append(f"{filename} {job} must check out trusted release-control code without persisted credentials")
+    return errors
+
+
+def check_release_input_preflight(workflow_text: str | None = None) -> list[str]:
+    """Keep deterministic input checks on the common, fail-closed producer edge."""
+    workflow = ROOT / ".github/workflows/release.yml"
+    text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
+    jobs = (yaml.safe_load(text) or {}).get("jobs", {})
+    gate = jobs.get("verify-source", {})
+    errors = []
+    if (gate.get("needs") != "prepare" or gate.get("if") or gate.get("continue-on-error")
+            or gate.get("permissions") != {"contents": "read", "actions": "read"}):
+        errors.append("Release input preflight must be unconditional and read-only after release preparation")
+    producers = {
+        "native-package": None,
+        "optional-macos-package": "${{ needs.prepare.outputs.platform_profile == 'windows-linux' }}",
+        "musl-package": None,
+        "android-package": "${{ inputs.channel == 'nightly' }}",
+        "android-apk-package": "${{ inputs.channel == 'nightly' }}",
+    }
+    for job, condition in producers.items():
+        producer = jobs.get(job, {})
+        if producer.get("needs") != ["prepare", "verify-source"] or producer.get("if") != condition:
+            errors.append(f"{job} must require successful release input preflight")
+    steps = gate.get("steps", [])
+    checkout_refs = {
+        step.get("with", {}).get("path"): step["with"]
+        for step in steps if step.get("uses", "").startswith("actions/checkout@")
+        and step.get("with", {}).get("repository")
+    }
+    repositories = {
+        "emulebb-build": "EMULEBB_BUILD_REF",
+        "emulebb-build-tests": "EMULEBB_BUILD_TESTS_REF",
+        "emulebb-tooling": "EMULEBB_TOOLING_REF",
+    }
+    expected_checkouts = {
+        f".ci/{repo}": {"repository": f"emulebb/{repo}", "ref": f"${{{{ env.{pin} }}}}",
+                       "path": f".ci/{repo}", "persist-credentials": False}
+        for repo, pin in repositories.items()
+    }
+    if checkout_refs != expected_checkouts:
+        errors.append("Release input preflight must check out the exact Builder, Tooling and native Harness roles")
+    commands = [step.get("run", "") for step in steps]
+    preflight = next((step for step in steps if "tools/check_release_preflight.py" in step.get("run", "")), {})
+    sequence = (
+        "pip install -r tools/requirements-ci.txt", "tools/check_rust_client_policy.py",
+        "tools/check_release_preflight.py", "tools/nightly_release.py verify-source",
+    )
+    actual = [marker for command in commands for marker in sequence if marker in command]
+    if (actual != list(sequence) or any("continue-on-error" in step or "if" in step for step in steps)
+            or any(fragment not in preflight.get("run", "") for fragment in (
+                '--source-sha "$EXPECTED_SOURCE_SHA"', '--builder-repo .ci/emulebb-build --builder-sha "$EMULEBB_BUILD_REF"',
+                '--harness-repo .ci/emulebb-build-tests --harness-sha "$EMULEBB_BUILD_TESTS_REF"',
+                '--tooling-repo .ci/emulebb-tooling --tooling-sha "$EMULEBB_TOOLING_REF"',
+                '--prepared-image "$EMULEBB_LINUX_PREPARED_IMAGE"',
+            )) or preflight.get("env") != {
+                "EXPECTED_SOURCE_SHA": "${{ needs.prepare.outputs.source_sha }}",
+                "EMULEBB_WORKSPACE_ROOT": "${{ github.workspace }}",
+                "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+            }):
+        errors.append("Release input preflight must verify policy and pinned inputs before waiting for source checks")
     return errors
 
 

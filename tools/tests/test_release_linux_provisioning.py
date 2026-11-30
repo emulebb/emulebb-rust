@@ -117,10 +117,22 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
         python = next(step for step in self.steps if step.get("uses", "").startswith("actions/setup-python@"))
         dependencies = next(step for step in self.steps
                             if "pip install -r tools/requirements-ci.txt" in step.get("run", ""))
-        policy = next(step for step in self.steps if step.get("run") == "python tools/check_rust_client_policy.py")
-        for step in (python, dependencies, policy):
+        for step in (python, dependencies):
             self.assertNotIn("if", step)
             self.assertLess(self.steps.index(step), self.steps.index(self.prepared))
+        self.assertFalse(any("tools/check_rust_client_policy.py" in step.get("run", "") for step in self.steps))
+
+    def test_pinned_inputs_precede_exact_source_wait_and_every_producer(self):
+        jobs = self.workflow["jobs"]
+        steps = jobs["verify-source"]["steps"]
+        commands = [step.get("run", "") for step in steps]
+        policy = commands.index("python tools/check_rust_client_policy.py")
+        inputs = next(index for index, command in enumerate(commands) if "tools/check_release_preflight.py" in command)
+        source = next(index for index, command in enumerate(commands) if "tools/nightly_release.py verify-source" in command)
+        self.assertLess(policy, inputs)
+        self.assertLess(inputs, source)
+        for producer in ("native-package", "optional-macos-package", "musl-package", "android-package", "android-apk-package"):
+            self.assertIn("verify-source", jobs[producer]["needs"])
 
     def test_native_smoke_proves_identity_and_owns_profile_contention_scratch(self):
         for name in ("native-package-smoke", "optional-macos-smoke"):
