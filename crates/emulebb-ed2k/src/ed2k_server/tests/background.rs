@@ -940,6 +940,58 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn server_obfuscation_handshake_rejects_degenerate_public_values() {
+    let prime = BigUint::from_bytes_be(&SERVER_OBFUSCATION_PRIME_BYTES);
+    let one = BigUint::from(1u8);
+    let cases: Vec<(&str, BigUint)> = vec![
+        ("zero", BigUint::from(0u8)),
+        ("one", BigUint::from(1u8)),
+        ("p_minus_one", &prime - &one),
+        ("p", prime.clone()),
+    ];
+
+    for (name, remote_public) in cases {
+        let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut handshake_prefix = [0u8; 1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN + 1];
+            stream.read_exact(&mut handshake_prefix).await.unwrap();
+            let client_padding_len =
+                usize::from(handshake_prefix[1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN]);
+            let mut client_padding = vec![0u8; client_padding_len];
+            stream.read_exact(&mut client_padding).await.unwrap();
+
+            let remote_bytes =
+                biguint_to_fixed_be(&remote_public, SERVER_OBFUSCATION_PUBLIC_KEY_LEN).unwrap();
+            stream.write_all(&remote_bytes).await.unwrap();
+        });
+
+        let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+        let mut session = ServerSession::connect(
+            crate::test_bind_ip(),
+            endpoint,
+            state,
+            "test",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        let result = session
+            .negotiate_obfuscation_and_send(OP_LOGINREQUEST, &[])
+            .await;
+        assert!(
+            result.is_err(),
+            "expected rejection for degenerate case {name}"
+        );
+
+        server.await.unwrap();
+    }
+}
+
 fn background_test_context(
     state: Arc<RwLock<Ed2kServerState>>,
     connect_timeout: Duration,

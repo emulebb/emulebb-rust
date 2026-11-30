@@ -38,7 +38,7 @@ use super::{
     SERVER_OBFUSCATION_RANDOM_EXPONENT_LEN, SERVER_TCP_FLAG_COMPRESSION, TCP_PACKET_HEADER_LEN,
     biguint_to_fixed_be, decode_server_payload, derive_server_cipher, dump_ed2k_server_meta,
     dump_ed2k_server_packet, encode_packet, random_non_protocol_marker, random_nonzero_biguint,
-    server_opcode_allows_compression,
+    server_opcode_allows_compression, validate_server_dh_public,
 };
 
 static NEXT_SERVER_SESSION_TRACE_ID: AtomicU64 = AtomicU64::new(1);
@@ -908,6 +908,12 @@ impl ServerSession {
                 )
             })?;
         let remote_public = BigUint::from_bytes_be(&remote_public_bytes);
+        validate_server_dh_public(&remote_public, &prime).with_context(|| {
+            format!(
+                "rejected degenerate ED2K server obfuscation DH public value from {}",
+                self.endpoint
+            )
+        })?;
         let shared_secret = remote_public.modpow(&secret, &prime);
         let shared_secret_bytes =
             biguint_to_fixed_be(&shared_secret, SERVER_OBFUSCATION_PUBLIC_KEY_LEN)?;

@@ -121,7 +121,7 @@ pub use loop_runtime::run_ed2k_server_loop;
 use obfuscation::{
     Rc4KeyStream, ServerTransportMode, biguint_to_fixed_be, derive_server_cipher,
     random_non_protocol_marker, random_nonzero_biguint, run_server_transport_attempts,
-    server_transport_attempts, should_use_server_obfuscation,
+    server_transport_attempts, should_use_server_obfuscation, validate_server_dh_public,
 };
 use packet_codec::{decode_server_payload, encode_packet, server_opcode_allows_compression};
 use packet_handler::handle_server_packet;

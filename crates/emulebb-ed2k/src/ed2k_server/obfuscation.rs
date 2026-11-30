@@ -159,6 +159,24 @@ pub(super) fn biguint_to_fixed_be(value: &BigUint, byte_len: usize) -> Result<Ve
     Ok(fixed)
 }
 
+/// Rejects degenerate ED2K server Diffie-Hellman public values before they are
+/// used as a modular exponent base.
+///
+/// Values 0, 1, p-1, and p (or any non-canonical value >= p) make
+/// `value^secret mod p` independent of our private exponent, so the shared
+/// secret is computable from the transcript alone. Only `[2, p-2]` can
+/// contribute entropy.
+pub(super) fn validate_server_dh_public(remote_public: &BigUint, prime: &BigUint) -> Result<()> {
+    let lower_bound = BigUint::from(2u8);
+    let upper_bound = prime - &lower_bound;
+    if *remote_public < lower_bound || *remote_public > upper_bound {
+        anyhow::bail!(
+            "ED2K server obfuscation DH public value is degenerate (must be within [2, p-2])"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn derive_server_cipher(shared_secret: &[u8], magic: u8) -> Rc4KeyStream {
     let mut key_material = Vec::with_capacity(shared_secret.len() + 1);
     key_material.extend_from_slice(shared_secret);
