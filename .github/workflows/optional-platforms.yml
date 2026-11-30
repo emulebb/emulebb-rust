@@ -217,9 +217,6 @@ jobs:
     # A Ready PR reaches this workflow only after the same preflight in CI.
     if: ${{ needs.change-scope.outputs.scope == 'full' && github.event_name != 'pull_request' }}
     uses: ./.github/workflows/ci-preflight.yml
-    with:
-      miniupnp_ref: 4e7a10948004ca2085ac8103e14fc77edb898b4c
-      pcpnatpmp_ref: a6e787f837e507336a8774522c33b54264ef4a4b
 
   build-macos:
     name: build+test (${{ matrix.runner }})

@@ -79,6 +79,7 @@ class CiParityTests(unittest.TestCase):
         preflight = yaml.safe_load((ROOT / caller["uses"]).read_text(encoding="utf-8"))["jobs"]["preflight"]
         self.assertEqual(preflight["runs-on"], "ubuntu-24.04")
         self.assertEqual(preflight["timeout-minutes"], 30)
+        self.assertNotIn("with", caller)
         self.assertNotIn("EMULEBB_WORKSPACE_OUTPUT_ROOT", preflight["env"])
         policy = next(step for step in preflight["steps"] if step.get("run") == "python tools/check_rust_client_policy.py")
         self.assertLess(preflight["steps"].index(policy), next(
@@ -91,8 +92,9 @@ class CiParityTests(unittest.TestCase):
         for repository, variable in (("emulebb-miniupnp", "MINIUPNP"), ("emulebb-libpcpnatpmp", "PCPNATPMP")):
             checkout = next(step for step in preflight["steps"]
                             if step.get("with", {}).get("repository") == "emulebb/" + repository)
-            self.assertEqual(checkout["with"]["ref"], "${{ inputs." + variable.lower() + "_ref }}")
-            self.assertEqual(caller["with"][variable.lower() + "_ref"], workflow["env"][variable + "_REF"])
+            ref = checkout["with"]["ref"]
+            self.assertRegex(ref, r"^[0-9a-f]{40}$")
+            self.assertEqual(ref, workflow["env"][variable + "_REF"])
             self.assertEqual(preflight["env"][variable + "_ROOT"], "${{ github.workspace }}/.ci/" + repository)
         for prefix in ("dtolnay/rust-toolchain@", "actions/setup-python@", "actions/setup-node@"):
             first = next(step for step in preflight["steps"] if step.get("uses", "").startswith(prefix))

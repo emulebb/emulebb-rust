@@ -219,9 +219,6 @@ jobs:
     needs: [single-active-pr, workflow-lint, change-scope]
     if: ${{ needs.change-scope.outputs.scope == 'full' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     uses: ./.github/workflows/ci-preflight.yml
-    with:
-      miniupnp_ref: 4e7a10948004ca2085ac8103e14fc77edb898b4c
-      pcpnatpmp_ref: a6e787f837e507336a8774522c33b54264ef4a4b
 
   build-linux:
     name: build+test (ubuntu-24.04)

@@ -88,7 +88,8 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertIn("github.event.pull_request.draft == false", main["jobs"]["extra-platforms"]["if"])
         self.assertIn("preflight", main["jobs"]["extra-platforms"]["needs"])
         self.assertEqual(main["jobs"]["preflight"]["uses"], optional["jobs"]["preflight"]["uses"])
-        self.assertEqual(main["jobs"]["preflight"]["with"], optional["jobs"]["preflight"]["with"])
+        for workflow in (main, optional):
+            self.assertNotIn("with", workflow["jobs"]["preflight"])
         for name in ("build-macos", "build-android"):
             self.assertIn("preflight", optional["jobs"][name]["needs"])
             self.assertIn("needs.preflight.result == 'success'", optional["jobs"][name]["if"])
