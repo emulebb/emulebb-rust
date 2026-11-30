@@ -56,8 +56,9 @@ env:
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:9b647deb477f26a2bf7ccfc61615328f4cc1d53291d6081e92db7dfc793d83f6
   EMULEBB_BUILD_TESTS_REF: 973e38a120e1013f828429bdf1cbed01d81454af
   EMULEBB_TOOLING_REF: 904b0343483d60b1b6ed8e2a88c8d15c505e1cd0
-  EMULEBB_RELEASE_VALIDATOR_REF: eb0d7fe3688fa4a8c64e87f5e7fd2a81bb2a0369
-  EMULEBB_APK_BUILD_REF: eb0d7fe3688fa4a8c64e87f5e7fd2a81bb2a0369
+  # The release assembler uses the signed APK producer to bind its runtime proofs.
+  EMULEBB_RELEASE_VALIDATOR_REF: 2bfbab642fe4ff8bb9f3ba728d187cf8109dd03a
+  EMULEBB_APK_BUILD_REF: 2bfbab642fe4ff8bb9f3ba728d187cf8109dd03a
   EMULEBB_APK_BUILD_TESTS_REF: 973e38a120e1013f828429bdf1cbed01d81454af
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
@@ -358,7 +359,9 @@ jobs:
     name: ${{ matrix.slug }} packaged lifecycle
     needs: [prepare, native-package]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    # The harness can spend 19m on one parallel-transfer proof. Linux runs it
+    # independently for the .deb and AppImage before retaining diagnostics.
+    timeout-minutes: ${{ matrix.os == 'linux' && 50 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -450,7 +453,7 @@ jobs:
     name: ${{ matrix.slug }} packaged lifecycle
     needs: [prepare, optional-macos-package]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

@@ -102,6 +102,24 @@ class ReleasePreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "different Builder checkout"):
                 PREFLIGHT.check_prepared_builder(builder, revision, image)
 
+    def test_shell_preflight_requires_the_pinned_validator_to_confirm_the_producer(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            builder = Path(directory).resolve() / "builder"
+            validator = builder.with_name("validator")
+            producer = builder / "emule_workspace/android_package.py"
+            producer.parent.mkdir(parents=True)
+            producer.touch()
+            schema = "emulebb.android.native-package/1"
+            with patch.object(PREFLIGHT.subprocess, "run", return_value=SimpleNamespace(
+                    returncode=0, stdout=schema + "\n", stderr="")) as run:
+                self.assertEqual(PREFLIGHT.check_android_shell_schema(builder, validator), schema)
+                args, options = run.call_args
+                self.assertEqual(args[0][-2:], ["--shell-producer", str(producer)])
+                self.assertEqual(options["cwd"], validator)
+                run.return_value.stdout = ""
+                with self.assertRaisesRegex(RuntimeError, "validator did not return"):
+                    PREFLIGHT.check_android_shell_schema(builder, validator)
+
 
 if __name__ == "__main__":
     unittest.main()

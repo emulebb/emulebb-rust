@@ -551,7 +551,7 @@ def _github_api_failure(error: subprocess.CalledProcessError) -> tuple[str, bool
                          or re.search(r"(?:secondary|API) rate limit", stderr, re.IGNORECASE) is not None)
     )
     label = f"HTTP {code}" if code is not None else f"gh exited {error.returncode}"
-    if code is None and re.search(r"i/o timeout|TLS handshake timeout|connection reset by peer|unexpected EOF",
+    if code is None and re.search(r"i/o timeout|TLS handshake timeout|connection reset by peer|unexpected EOF|error connecting to api\.github\.com",
                                   stderr, re.IGNORECASE):
         retryable = True
         label = "GitHub transport interruption"
@@ -568,7 +568,7 @@ def _action_rows(endpoint: str, field: str, *, deadline: float | None = None) ->
     for attempt in range(1, 4):
         timeout = min(15, request_deadline - time.monotonic())
         if timeout <= 0:
-            raise SourceChecksNotReady(f"{failure}: {endpoint}")
+            raise SourceChecksPending(f"{failure}: {endpoint}")
         delay = 0.0
         try:
             response = run(("gh", "api", "--paginate", "--slurp", "--include", endpoint), timeout=timeout)
@@ -583,7 +583,7 @@ def _action_rows(endpoint: str, field: str, *, deadline: float | None = None) ->
             break
         delay = max(delay, 2 ** (attempt - 1))
         if attempt == 3 or time.monotonic() + delay >= request_deadline:
-            raise SourceChecksNotReady(f"{failure}: {endpoint}") from None
+            raise SourceChecksPending(f"{failure}: {endpoint}") from None
         print(f"{failure}: {endpoint}; retrying in {delay:.1f}s", file=sys.stderr, flush=True)
         time.sleep(delay)
     # gh interleaves the response headers inside the slurped JSON array.

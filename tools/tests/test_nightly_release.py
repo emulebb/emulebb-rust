@@ -634,10 +634,10 @@ class TestSourceQualificationWait(unittest.TestCase):
             self.assertEqual(NIGHTLY._action_rows("synthetic", "workflow_runs", deadline=10), [])
         self.assertEqual(run.call_args.kwargs["timeout"], 2)
 
-    def test_actions_timeout_is_terminal_after_bounded_retries(self):
+    def test_actions_timeout_returns_to_the_bounded_source_wait_after_request_retries(self):
         with mock.patch.object(NIGHTLY, "run", side_effect=subprocess.TimeoutExpired("gh", 15)) as run, \
                 mock.patch.object(NIGHTLY.time, "sleep") as sleep:
-            with self.assertRaisesRegex(NIGHTLY.SourceChecksNotReady, "Actions request timed out"):
+            with self.assertRaisesRegex(NIGHTLY.SourceChecksPending, "Actions request timed out"):
                 NIGHTLY._action_rows("synthetic", "workflow_runs")
         self.assertEqual(run.call_count, 3)
         self.assertEqual(sleep.call_args_list, [mock.call(1), mock.call(2)])

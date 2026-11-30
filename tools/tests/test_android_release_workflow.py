@@ -58,7 +58,7 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
                 self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
 
     def test_apk_api_and_authority_mutations_are_rejected(self):
-        for mutation in ("api", "source", "certificate", "version", "reader", "authority", "waiver"):
+        for mutation in ("api", "source", "certificate", "version", "reader", "apk-assembler", "apk-pin", "authority", "waiver"):
             workflow = deepcopy(self.workflow)
             job = workflow["jobs"]["android-apk-qualification"]
             step = next(step for step in job["steps"] if "qualify-rust-android-apk-ci" in step.get("run", ""))
@@ -74,6 +74,12 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
                 reader = next(step for step in workflow["jobs"]["assemble-candidate"]["steps"]
                               if step.get("with", {}).get("path") == "emulebb-build")
                 reader["with"]["ref"] = "${{ env.EMULEBB_BUILD_REF }}"
+            elif mutation == "apk-assembler":
+                assembler = next(step for step in workflow["jobs"]["assemble-candidate"]["steps"]
+                                 if "assemble-rust-android-apk-evidence-ci" in step.get("run", ""))
+                assembler["working-directory"] = "emulebb-image-build"
+            elif mutation == "apk-pin":
+                workflow["env"]["EMULEBB_APK_BUILD_REF"] = "b" * 40
             elif mutation == "authority":
                 workflow["env"].pop("EMULEBB_APK_BUILD_REF")
             else:
