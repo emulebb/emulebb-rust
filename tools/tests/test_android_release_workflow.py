@@ -26,7 +26,8 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
         condition = self.jobs["assemble-candidate"]["if"]
         mutations = [condition.replace(f"needs.{job}.result == 'success'", "true", 1)
                      for job in ("prepare", "native-package-smoke", "musl-package",
-                                 "image-native-validation", "android-package", "android-apk-package", "android-apk-qualification")]
+                                 "image-native-validation", "android-package", "android-apk-package",
+                                 "android-apk-admission", "android-apk-qualification")]
         mutations.extend((condition.replace("inputs.channel != 'nightly' && ", ""),
                           condition.replace("!cancelled()", "always()"),
                           condition.replace("'skipped'", "'failure'")))
@@ -34,6 +35,26 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
             with self.subTest(condition=mutated):
                 workflow = deepcopy(self.workflow)
                 workflow["jobs"]["assemble-candidate"]["if"] = mutated
+                self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
+
+    def test_pre_emulator_admission_cannot_be_bypassed_or_use_unqualified_artifacts(self):
+        for fault in ("runtime-edge", "wrong-harness", "wrong-archive", "self-expected-digest", "secrets", "waiver"):
+            with self.subTest(fault=fault):
+                workflow = deepcopy(self.workflow)
+                jobs = workflow["jobs"]
+                admission = jobs["android-apk-admission"]
+                if fault == "runtime-edge":
+                    jobs["android-apk-qualification"]["needs"].remove("android-apk-admission")
+                elif fault == "wrong-harness":
+                    admission["steps"][1]["with"]["ref"] = "${{ env.EMULEBB_BUILD_TESTS_REF }}"
+                elif fault == "wrong-archive":
+                    admission["steps"][3]["with"]["artifact-ids"] = "123"
+                elif fault == "self-expected-digest":
+                    admission["steps"][-1]["env"]["APK_SHA256"] = "${{ github.sha }}"
+                elif fault == "secrets":
+                    admission["steps"][-1]["env"]["TEST_SECRET"] = "${{ secrets.TEST_SECRET }}"
+                else:
+                    admission["continue-on-error"] = True
                 self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
 
     def test_apk_api_and_authority_mutations_are_rejected(self):
