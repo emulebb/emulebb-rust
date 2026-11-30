@@ -52,10 +52,10 @@ env:
   RELEASE_PLATFORM_PROFILE: ${{ inputs.platform_profile || 'full' }}
   RELEASE_CHANNEL: ${{ inputs.channel || (startsWith(github.ref, 'refs/tags/rust-v') && 'beta') || 'candidate' }}
   # WHY: the prepared image attestation binds this Builder source to this digest.
-  EMULEBB_BUILD_REF: 9f3c0571f6bc4031a8403e0d8221e7f146531c08
+  EMULEBB_BUILD_REF: 680c47a33e8e426c7abbba5d934bb08f03c0e941
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:ec8e833bd0db64ce14a7f3155502c89d456cdabbd0121f634a3e5a749b129e19
   EMULEBB_BUILD_TESTS_REF: 64c454a6c795ff4b847e4992bc4a4853f958314e
-  EMULEBB_TOOLING_REF: 4db8cec5d04f56c5ed1f4f9cdab43a6eb512789c
+  EMULEBB_TOOLING_REF: 0d088100439a0294035b06aaf6ee94ae25bd922e
   EMULEBB_RELEASE_VALIDATOR_REF: f9fd190ed6236c6ebb3a71aac8ff0e73e7a06b84
   EMULEBB_APK_BUILD_REF: f9fd190ed6236c6ebb3a71aac8ff0e73e7a06b84
   EMULEBB_APK_BUILD_TESTS_REF: 64c454a6c795ff4b847e4992bc4a4853f958314e
@@ -181,7 +181,28 @@ jobs:
           repository: emulebb/emulebb-tooling
           ref: ${{ env.EMULEBB_TOOLING_REF }}
           path: .ci/emulebb-tooling
-      - name: Verify prepared image attestation and OpenAPI release inputs
+      - name: Checkout the signed APK Builder
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ env.EMULEBB_APK_BUILD_REF }}
+          path: .ci/emulebb-apk-builder
+          persist-credentials: false
+      - name: Checkout the signed APK Harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
+          path: .ci/emulebb-apk-harness
+          persist-credentials: false
+      - name: Checkout the release validator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}
+          path: .ci/emulebb-release-validator
+          persist-credentials: false
+      - name: Verify APK schema, prepared image attestation and OpenAPI release inputs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
@@ -192,6 +213,9 @@ jobs:
           --harness-repo .ci/emulebb-build-tests --harness-sha "$EMULEBB_BUILD_TESTS_REF"
           --tooling-repo .ci/emulebb-tooling --tooling-sha "$EMULEBB_TOOLING_REF"
           --prepared-image "$EMULEBB_LINUX_PREPARED_IMAGE"
+          --apk-builder-repo .ci/emulebb-apk-builder --apk-builder-sha "$EMULEBB_APK_BUILD_REF"
+          --apk-harness-repo .ci/emulebb-apk-harness --apk-harness-sha "$EMULEBB_APK_BUILD_TESTS_REF"
+          --validator-repo .ci/emulebb-release-validator --validator-sha "$EMULEBB_RELEASE_VALIDATOR_REF"
       - name: Verify required checks on the exact source commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

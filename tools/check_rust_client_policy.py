@@ -1279,17 +1279,20 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
         and step.get("with", {}).get("repository")
     }
     repositories = {
-        "emulebb-build": "EMULEBB_BUILD_REF",
-        "emulebb-build-tests": "EMULEBB_BUILD_TESTS_REF",
-        "emulebb-tooling": "EMULEBB_TOOLING_REF",
+        ".ci/emulebb-build": ("emulebb-build", "EMULEBB_BUILD_REF"),
+        ".ci/emulebb-build-tests": ("emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF"),
+        ".ci/emulebb-tooling": ("emulebb-tooling", "EMULEBB_TOOLING_REF"),
+        ".ci/emulebb-apk-builder": ("emulebb-build", "EMULEBB_APK_BUILD_REF"),
+        ".ci/emulebb-apk-harness": ("emulebb-build-tests", "EMULEBB_APK_BUILD_TESTS_REF"),
+        ".ci/emulebb-release-validator": ("emulebb-build", "EMULEBB_RELEASE_VALIDATOR_REF"),
     }
     expected_checkouts = {
-        f".ci/{repo}": {"repository": f"emulebb/{repo}", "ref": f"${{{{ env.{pin} }}}}",
-                       "path": f".ci/{repo}", "persist-credentials": False}
-        for repo, pin in repositories.items()
+        path: {"repository": f"emulebb/{repo}", "ref": f"${{{{ env.{pin} }}}}",
+               "path": path, "persist-credentials": False}
+        for path, (repo, pin) in repositories.items()
     }
     if checkout_refs != expected_checkouts:
-        errors.append("Release input preflight must check out the exact Builder, Tooling and native Harness roles")
+        errors.append("Release input preflight must check out the exact native and signed APK source roles")
     commands = [step.get("run", "") for step in steps]
     preflight = next((step for step in steps if "tools/check_release_preflight.py" in step.get("run", "")), {})
     sequence = (
@@ -1303,6 +1306,9 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                 '--harness-repo .ci/emulebb-build-tests --harness-sha "$EMULEBB_BUILD_TESTS_REF"',
                 '--tooling-repo .ci/emulebb-tooling --tooling-sha "$EMULEBB_TOOLING_REF"',
                 '--prepared-image "$EMULEBB_LINUX_PREPARED_IMAGE"',
+                '--apk-builder-repo .ci/emulebb-apk-builder --apk-builder-sha "$EMULEBB_APK_BUILD_REF"',
+                '--apk-harness-repo .ci/emulebb-apk-harness --apk-harness-sha "$EMULEBB_APK_BUILD_TESTS_REF"',
+                '--validator-repo .ci/emulebb-release-validator --validator-sha "$EMULEBB_RELEASE_VALIDATOR_REF"',
             )) or preflight.get("env") != {
                 "EXPECTED_SOURCE_SHA": "${{ needs.prepare.outputs.source_sha }}",
                 "EMULEBB_WORKSPACE_ROOT": "${{ github.workspace }}",

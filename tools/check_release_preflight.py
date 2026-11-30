@@ -52,15 +52,41 @@ def check_openapi_routes(source: Path, harness: Path, contract: Path) -> None:
     ], check=True, env=environment, timeout=60)
 
 
-def check_prepared_builder(builder: Path, builder_sha: str, image: str) -> dict:
-    """Use the pinned Linux package producer's own attestation verifier."""
+def builder_module(builder: Path, name: str):
     sys.path.insert(0, str(builder))
     try:
-        producer = importlib.import_module("emule_workspace.prepared_native_ci")
+        module = importlib.import_module("emule_workspace." + name)
     finally:
         sys.path.pop(0)
-    if Path(producer.__file__).resolve() != builder / "emule_workspace/prepared_native_ci.py":
-        raise RuntimeError("Release image verification loaded a different Builder checkout")
+    if Path(module.__file__).resolve() != builder / "emule_workspace" / (name + ".py"):
+        raise RuntimeError("Release preflight loaded a different Builder checkout")
+    return module
+
+
+def check_apk_schema(builder: Path, *, producer: tuple[Path, str], harness: tuple[Path, str],
+                     validator: tuple[Path, str]) -> str:
+    """Read only the exact producer, Harness and validator sources selected by this release."""
+    producer_path, producer_sha = producer
+    harness_path, harness_sha = harness
+    validator_path, validator_sha = validator
+    roots = {("emulebb-build", producer_sha): producer_path, ("emulebb-build-tests", harness_sha): harness_path,
+             ("emulebb-build", validator_sha): validator_path}
+
+    def read(repo: str, revision: str, name: str) -> bytes:
+        root = roots[repo, revision]
+        source = root / name
+        if source.is_symlink() or not source.is_file() or not source.resolve().is_relative_to(root):
+            raise RuntimeError("APK schema source must belong to the exact selected checkout")
+        return source.read_bytes()
+
+    checker = builder_module(builder, "android_release_contract")
+    return checker.check_apk_manifest_contract(producer_sha=producer_sha, harness_sha=harness_sha,
+                                               validator_sha=validator_sha, read=read)
+
+
+def check_prepared_builder(builder: Path, builder_sha: str, image: str) -> dict:
+    """Use the pinned Linux package producer's own attestation verifier."""
+    producer = builder_module(builder, "prepared_native_ci")
     if re.fullmatch(re.escape(producer.PREPARED) + r"@sha256:[0-9a-f]{64}", image) is None:
         raise RuntimeError("Release requires an immutable prepared Builder image digest")
     # The launcher still revalidates this evidence and the selected native CPU
@@ -81,18 +107,30 @@ def main() -> None:
     parser.add_argument("--harness-repo", type=Path, required=True)
     parser.add_argument("--harness-sha", required=True)
     parser.add_argument("--prepared-image", required=True)
+    parser.add_argument("--apk-builder-repo", type=Path, required=True)
+    parser.add_argument("--apk-builder-sha", required=True)
+    parser.add_argument("--apk-harness-repo", type=Path, required=True)
+    parser.add_argument("--apk-harness-sha", required=True)
+    parser.add_argument("--validator-repo", type=Path, required=True)
+    parser.add_argument("--validator-sha", required=True)
     args = parser.parse_args()
     source = checked_checkout(ROOT, args.source_sha, label="Release preflight control")
     builder = checked_checkout(args.builder_repo, args.builder_sha, label="Prepared image Builder")
     tooling = checked_checkout(args.tooling_repo, args.tooling_sha, label="Release OpenAPI Tooling")
     harness = checked_checkout(args.harness_repo, args.harness_sha, label="Release OpenAPI Harness")
-
+    apk_builder = checked_checkout(args.apk_builder_repo, args.apk_builder_sha, label="Signed APK Builder")
+    apk_harness = checked_checkout(args.apk_harness_repo, args.apk_harness_sha, label="Signed APK Harness")
+    validator = checked_checkout(args.validator_repo, args.validator_sha, label="APK release validator")
+    apk_schema = check_apk_schema(builder, producer=(apk_builder, args.apk_builder_sha),
+                                 harness=(apk_harness, args.apk_harness_sha), validator=(validator, args.validator_sha))
     contract, openapi_sha256 = check_openapi_digest(source, tooling)
     check_openapi_routes(source, harness, contract)
     attestation = check_prepared_builder(builder, args.builder_sha, args.prepared_image)
     print(json.dumps({
         "sourceSha": args.source_sha, "toolingSha": args.tooling_sha, "harnessSha": args.harness_sha,
         "openapiSha256": openapi_sha256,
+        "apkSchema": apk_schema, "apkBuilderSha": args.apk_builder_sha, "apkHarnessSha": args.apk_harness_sha,
+        "validatorSha": args.validator_sha,
         "preparedImage": args.prepared_image, "preparedImageAttestation": attestation,
     }, sort_keys=True))
 
