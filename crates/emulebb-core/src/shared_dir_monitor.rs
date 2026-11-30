@@ -2253,9 +2253,15 @@ mod tests {
             },
         )
         .unwrap();
-        // Root registration initially includes the child. Remove only that
-        // native subscription, leaving the directory and consumer in place.
-        monitor.watcher.as_mut().unwrap().unwatch(&nested).unwrap();
+        // The recursive root owns the inherited child watch. Downgrade the
+        // explicit root registration to remove child coverage without
+        // replacing the live watcher or its event consumer.
+        monitor
+            .watcher
+            .as_mut()
+            .unwrap()
+            .watch(&long_path(&root), RecursiveMode::NonRecursive)
+            .unwrap();
         *core.shared_dir_monitor.lock().await = Some(monitor);
         let result = run_root_io(
             &core,
