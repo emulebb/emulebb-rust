@@ -1,0 +1,80 @@
+"""Exercise the release preflight's independent contract and image inputs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import check_release_preflight as PREFLIGHT
+
+
+class ReleasePreflightTests(unittest.TestCase):
+    def test_openapi_digest_binds_exact_tooling_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, tooling = root / "source", root / "tooling"
+            toolchain = source / "tools/ci-toolchain.json"
+            toolchain.parent.mkdir(parents=True)
+            contract = tooling / PREFLIGHT.OPENAPI_CONTRACT
+            contract.parent.mkdir(parents=True)
+            content = b"openapi: 3.1.0\n"
+            contract.write_bytes(content)
+            digest = hashlib.sha256(content).hexdigest()
+            toolchain.write_text(json.dumps({"openapi_sha256": digest}), encoding="utf-8")
+            self.assertEqual(PREFLIGHT.check_openapi_digest(source, tooling), (contract, digest))
+            contract.write_bytes(content + b"info: {}\n")
+            with self.assertRaisesRegex(RuntimeError, "differs from the Rust pin"):
+                PREFLIGHT.check_openapi_digest(source, tooling)
+
+    def test_openapi_routes_use_selected_sources_and_exclude_github_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, harness = root / "prepared-source", root / "pinned-harness"
+            checker = harness / "scripts/check-rust-openapi-routes.py"
+            checker.parent.mkdir(parents=True)
+            checker.touch()
+            contract = root / "openapi.yaml"
+            with patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "GITHUB_TOKEN": "fixture-token"}), \
+                    patch.object(PREFLIGHT.subprocess, "run") as process:
+                PREFLIGHT.check_openapi_routes(source, harness, contract)
+            args, options = process.call_args
+            self.assertEqual(args[0][:4], [sys.executable, "-I", "-B", str(checker)])
+            self.assertEqual(args[0][-2:], ["--openapi", str(contract)])
+            self.assertIn(str(source / "crates/emulebb-rest/src/route_metadata.rs"), args[0])
+            self.assertIn(str(source / "crates/emulebb-settings/src/surface.rs"), args[0])
+            self.assertTrue(options["check"])
+            self.assertNotIn("GH_TOKEN", options["env"])
+            self.assertNotIn("GITHUB_TOKEN", options["env"])
+
+    def test_image_requires_pinned_owner_and_successful_exact_attestation(self) -> None:
+        builder = Path("pinned-builder").resolve()
+        image_name = "ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust"
+        image = image_name + "@sha256:" + "a" * 64
+        revision = "b" * 40
+        verified = {"sourceSha": revision, "cryptographicallyVerified": True}
+        verify = Mock(return_value=verified)
+        module_path = builder / "emule_workspace/prepared_native_ci.py"
+        producer = SimpleNamespace(__file__=str(module_path), PREPARED=image_name, verify_attestation=verify)
+        with patch.object(PREFLIGHT.importlib, "import_module", return_value=producer):
+            self.assertEqual(PREFLIGHT.check_prepared_builder(builder, revision, image), verified)
+            verify.assert_called_once_with(image, revision)
+            with self.assertRaisesRegex(RuntimeError, "immutable prepared"):
+                PREFLIGHT.check_prepared_builder(builder, revision, image_name + ":latest")
+            verify.return_value = {**verified, "sourceSha": "c" * 40}
+            with self.assertRaisesRegex(RuntimeError, "does not identify the pinned Builder"):
+                PREFLIGHT.check_prepared_builder(builder, revision, image)
+            producer.__file__ = str(module_path.with_name("other.py"))
+            with self.assertRaisesRegex(RuntimeError, "different Builder checkout"):
+                PREFLIGHT.check_prepared_builder(builder, revision, image)
+
+
+if __name__ == "__main__":
+    unittest.main()

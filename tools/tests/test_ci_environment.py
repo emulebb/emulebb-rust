@@ -168,12 +168,12 @@ class CiEnvironmentTests(unittest.TestCase):
                          "${{ runner.temp }}/emulebb-rust-out")
         self.assertIn("build-android", workflow["jobs"]["optional-platform-ci"]["needs"])
 
-    def test_release_packaging_installs_policy_dependencies_before_policy_check(self):
+    def test_release_source_gate_installs_policy_dependencies_before_policy_check(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
-        steps = workflow["jobs"]["native-package"]["steps"]
+        steps = workflow["jobs"]["verify-source"]["steps"]
         checks = [index for index, step in enumerate(steps)
                   if "tools/check_rust_client_policy.py" in step.get("run", "")]
-        self.assertTrue(checks, "Native releases must check production feature policy")
+        self.assertEqual(len(checks), 1, "Release preflight must check production feature policy once")
         for index in checks:
             self.assertTrue(any("pip install" in step.get("run", "")
                                 and "-r tools/requirements-ci.txt" in step["run"]

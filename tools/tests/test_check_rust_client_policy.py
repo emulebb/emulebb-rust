@@ -479,6 +479,30 @@ ref: main
 
 
 class TestReleaseCiGate(unittest.TestCase):
+    def test_release_inputs_cannot_use_the_wrong_roles_or_bypass_preflight(self) -> None:
+        import yaml
+        text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertEqual(CHECKER.check_release_input_preflight(text), [])
+        for mutation in ("wrong-checkout", "wrong-image", "missing-edge", "waived-policy", "inputs-after-source"):
+            with self.subTest(mutation=mutation):
+                workflow = yaml.safe_load(text)
+                steps = workflow["jobs"]["verify-source"]["steps"]
+                gate = next(step for step in steps if "tools/check_release_preflight.py" in step.get("run", ""))
+                if mutation == "wrong-checkout":
+                    checkout = next(step for step in steps if step.get("with", {}).get("path") == ".ci/emulebb-build")
+                    checkout["with"]["ref"] = "${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}"
+                elif mutation == "wrong-image":
+                    gate["run"] = gate["run"].replace("$EMULEBB_LINUX_PREPARED_IMAGE", "$EMULEBB_OTHER_IMAGE")
+                elif mutation == "missing-edge":
+                    workflow["jobs"]["musl-package"]["needs"].remove("verify-source")
+                elif mutation == "waived-policy":
+                    policy = next(step for step in steps if "tools/check_rust_client_policy.py" in step.get("run", ""))
+                    policy["continue-on-error"] = True
+                else:
+                    steps.remove(gate)
+                    steps.append(gate)
+                self.assertTrue(CHECKER.check_release_input_preflight(yaml.safe_dump(workflow)))
+
     def test_current_workflow_requires_all_green_source_checks(self) -> None:
         self.assertEqual(CHECKER.check_release_ci_gate(), [])
 
