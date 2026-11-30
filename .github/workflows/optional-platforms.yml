@@ -211,10 +211,20 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  preflight:
+    name: Clippy + WebUI typecheck preflight
+    needs: [single-active-pr, workflow-lint, change-scope]
+    # A Ready PR reaches this workflow only after the same preflight in CI.
+    if: ${{ needs.change-scope.outputs.scope == 'full' && github.event_name != 'pull_request' }}
+    uses: ./.github/workflows/ci-preflight.yml
+    with:
+      miniupnp_ref: 4e7a10948004ca2085ac8103e14fc77edb898b4c
+      pcpnatpmp_ref: a6e787f837e507336a8774522c33b54264ef4a4b
+
   build-macos:
     name: build+test (${{ matrix.runner }})
-    needs: [single-active-pr, workflow-lint, change-scope]
-    if: ${{ needs.change-scope.outputs.scope == 'full' }}
+    needs: [single-active-pr, workflow-lint, change-scope, preflight]
+    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}
     runs-on: ${{ matrix.runner }}
     # WHY: the cold Intel macOS build reached the old deadline while tests
     # were still passing; retain the full suite with a bounded larger budget.
@@ -306,8 +316,8 @@ jobs:
 
   build-android:
     name: Android compile+ELF (${{ matrix.abi }})
-    needs: [single-active-pr, workflow-lint, change-scope]
-    if: ${{ needs.change-scope.outputs.scope == 'full' }}
+    needs: [single-active-pr, workflow-lint, change-scope, preflight]
+    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -392,7 +402,7 @@ jobs:
   optional-platform-ci:
     name: Optional Platform CI
     if: ${{ always() }}
-    needs: [change-scope, single-active-pr, workflow-lint, build-macos, build-android]
+    needs: [change-scope, single-active-pr, workflow-lint, preflight, build-macos, build-android]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -409,6 +419,8 @@ jobs:
           WORKFLOW_LINT_RESULT: ${{ needs.workflow-lint.result }}
           MACOS_RESULT: ${{ needs.build-macos.result }}
           ANDROID_RESULT: ${{ needs.build-android.result }}
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          PR_EVENT: ${{ github.event_name == 'pull_request' }}
         run: |
           set -euo pipefail
           test "$SCOPE_RESULT" = success
@@ -426,6 +438,11 @@ jobs:
           for result in "$COORDINATION_RESULT" "$WORKFLOW_LINT_RESULT"; do
             test "$result" = success
           done
+          case "$PR_EVENT" in
+            true) test "$PREFLIGHT_RESULT" = skipped ;;
+            false) test "$PREFLIGHT_RESULT" = "$expected" ;;
+            *) exit 1 ;;
+          esac
           for result in "$MACOS_RESULT" "$ANDROID_RESULT"; do
             test "$result" = "$expected"
           done
