@@ -75,6 +75,13 @@ jobs:
       source_sha: ${{ steps.source.outputs.sha }}
       apk_version_code: ${{ steps.android-code.outputs.apk_version_code }}
     steps:
+      - name: Require main for Nightly publication
+        if: ${{ inputs.channel == 'nightly' && inputs.publish }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo '::error::Nightly publication requires refs/heads/main'
+            exit 1
+          fi
       - name: Checkout trusted release-control helper
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

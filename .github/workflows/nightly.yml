@@ -76,6 +76,13 @@ jobs:
       previous_ref: ${{ steps.metadata.outputs.previous_ref }}
       should_build: ${{ steps.metadata.outputs.should_build }}
     steps:
+      - name: Require main for Nightly publication
+        if: ${{ github.event_name == 'schedule' || inputs.publish }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo '::error::Nightly publication requires refs/heads/main'
+            exit 1
+          fi
       - name: Checkout verified source with release tags
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
