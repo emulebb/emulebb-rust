@@ -268,7 +268,7 @@ async fn explicit_bootstrap_contacts_the_requested_endpoint() {
     let selected = swarm.nodes[1].addr;
     let unavailable = std::net::SocketAddr::new(bind_ip.into(), free_lan_tcp_port(bind_ip));
     let root = unique_test_dir("kad-explicit-bootstrap");
-    let core = open_network_core(
+    let (core, _) = open_network_core(
         &root,
         bind_ip,
         unavailable,
@@ -324,7 +324,7 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
     std::fs::write(shared_root.join(second_payload_name), &second_payload)
         .expect("write second shared payload");
 
-    let seed_core = open_network_core(
+    let (seed_core, _) = open_network_core(
         &runtime_dir.join("seed"),
         bind_ip,
         bootstrap,
@@ -347,7 +347,7 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
     seed_core.start_kad().await.expect("start seed Kad");
     wait_for_kad_connected(&seed_core).await;
 
-    let download_core = open_network_core(
+    let (download_core, download_metadata) = open_network_core(
         &runtime_dir.join("download"),
         bind_ip,
         bootstrap,
@@ -398,7 +398,8 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
         .expect("download admission capacity becomes available");
         assert!(created);
     }
-    let completed = wait_for_completed_download(&download_core, &share.hash).await;
+    let completed =
+        wait_for_completed_download(&download_core, &download_metadata, &share.hash).await;
     assert_eq!(completed.size_bytes, payload.len() as u64);
     assert_eq!(
         std::fs::read(&completed.path).expect("read completed Kad transfer payload"),
@@ -419,7 +420,8 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
     );
     drop(completed_page);
 
-    let second_completed = wait_for_completed_download(&download_core, &second_share.hash).await;
+    let second_completed =
+        wait_for_completed_download(&download_core, &download_metadata, &second_share.hash).await;
     assert_eq!(second_completed.size_bytes, second_payload.len() as u64);
     assert_eq!(
         std::fs::read(&second_completed.path).expect("read second completed Kad transfer payload"),

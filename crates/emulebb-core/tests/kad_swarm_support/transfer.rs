@@ -13,6 +13,7 @@ use emulebb_ed2k::{
     ed2k_tcp::Ed2kSecureIdent,
 };
 use emulebb_index::{FileIndex, KadLocalStoreConfig, SnoopQueueConfig};
+use emulebb_metadata::{JobId, LIBRARY_READ_MAX_BYTES, MetadataStore};
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -23,11 +24,13 @@ pub fn open_network_core(
     listen_port: u16,
     user_hash: [u8; 16],
     publish_shared_files: bool,
-) -> EmulebbCore {
+) -> (EmulebbCore, MetadataStore) {
     std::fs::create_dir_all(root).expect("create core root");
-    EmulebbCore::new_with_network(
+    let index = FileIndex::open(root.join("metadata.sqlite")).expect("open metadata");
+    let metadata = index.metadata_store();
+    let core = EmulebbCore::new_with_network(
         "kad-transfer-test",
-        FileIndex::open(root.join("metadata.sqlite")).expect("open metadata"),
+        index,
         root.join("transfers"),
         Some(test_network_config(
             root,
@@ -38,7 +41,8 @@ pub fn open_network_core(
             publish_shared_files,
         )),
     )
-    .expect("open network core")
+    .expect("open network core");
+    (core, metadata)
 }
 
 pub async fn wait_for_kad_connected(core: &EmulebbCore) {
@@ -50,6 +54,7 @@ pub async fn wait_for_kad_connected(core: &EmulebbCore) {
 
 pub async fn wait_for_completed_download(
     core: &EmulebbCore,
+    metadata: &MetadataStore,
     hash: &str,
 ) -> emulebb_core::LocalShare {
     let deadline = Instant::now() + TRANSFER_TIMEOUT;
@@ -61,22 +66,86 @@ pub async fn wait_for_completed_download(
             })
             .await;
         let share = core.share(hash).await;
-        if page
+        let completed = page
             .as_ref()
-            .is_ok_and(|page| page.downloads.iter().any(|download| download.hash == hash))
+            .ok()
+            .and_then(|page| page.downloads.iter().find(|download| download.hash == hash))
+            .map(|download| download.id);
+        if completed.is_some()
             && let Some(share) = share
         {
             return share;
         }
-        assert!(
-            Instant::now() < deadline,
-            "download did not finish delivery: headers={:?}, share={:?}",
-            page.as_ref().map(|page| &page.downloads),
-            share
-        );
+        if Instant::now() >= deadline {
+            let headers = format!("{:?}", page.as_ref().map(|page| &page.downloads));
+            drop(page);
+            let facts = tokio::time::timeout(
+                Duration::from_secs(5),
+                delivery_failure_facts(core, metadata, hash, completed),
+            )
+            .await;
+            panic!("download did not finish delivery: headers={headers}, evidence={facts:?}");
+        }
         drop(page);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+async fn delivery_failure_facts(
+    core: &EmulebbCore,
+    metadata: &MetadataStore,
+    hash: &str,
+    completed: Option<JobId>,
+) -> String {
+    let delivered = match completed {
+        None => "no completed job".to_owned(),
+        Some(id) => match core.download_detail(id).await {
+            Ok(Some(detail)) => match &detail.delivery.path {
+                Some(path) => {
+                    match tokio::fs::metadata(emulebb_core::long_path(Path::new(path))).await {
+                        Ok(stat) => format!("regular={}, size={}", stat.is_file(), stat.len()),
+                        Err(error) => format!("file stat {:?}", error.kind()),
+                    }
+                }
+                None => "no delivered path".to_owned(),
+            },
+            Ok(None) => "missing download detail".to_owned(),
+            Err(_) => "download detail error".to_owned(),
+        },
+    };
+    let metadata = metadata.clone();
+    let hash = hash.to_owned();
+    // The clone shares the original connection's TEMP verification state.
+    let library = tokio::task::spawn_blocking(move || {
+        let lookup = match metadata.active_local_share_entry(&hash) {
+            Ok(Some(_)) => "visible",
+            Ok(None) => "absent",
+            Err(_) => "lookup error",
+        };
+        let locations = metadata
+            .library_locations(&hash, 0, 2, LIBRARY_READ_MAX_BYTES)
+            .map(|page| {
+                page.map(|page| {
+                    page.locations
+                        .into_iter()
+                        .map(|row| {
+                            format!(
+                                "verified={}, rootConfigured={}, rootAccessible={}, excluded={}",
+                                row.verified_in_session,
+                                row.root_configured,
+                                row.root_accessible,
+                                row.identity_excluded,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .map_err(|_| "location lookup error");
+        format!("share={lookup}, locations={locations:?}")
+    })
+    .await
+    .unwrap_or_else(|_| "library worker failed".to_owned());
+    format!("delivered={delivered}, {library}")
 }
 
 pub fn free_lan_tcp_port(bind_ip: Ipv4Addr) -> u16 {
