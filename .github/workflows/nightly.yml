@@ -146,12 +146,12 @@ jobs:
     # WHY: use only a published release's exact bytes. Optional packages cannot
     # delay, replace, or invalidate the verified nightly assets.
     if: ${{ needs.package.result == 'success' && (github.event_name == 'schedule' || inputs.publish) }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@d51e21f71654f8ef32d2a65d1c11b0520dd71d1c
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@eb0d7fe3688fa4a8c64e87f5e7fd2a81bb2a0369
     permissions:
       contents: read
     with:
       release_version: ${{ needs.prepare.outputs.version }}
-      builder_ref: d51e21f71654f8ef32d2a65d1c11b0520dd71d1c
+      builder_ref: eb0d7fe3688fa4a8c64e87f5e7fd2a81bb2a0369
 
   apk-diagnostic:
     name: Read-only original APK diagnostic replay
