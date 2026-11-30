@@ -146,7 +146,7 @@ jobs:
     # WHY: use only a published release's exact bytes. Optional packages cannot
     # delay, replace, or invalidate the verified nightly assets.
     if: ${{ needs.package.result == 'success' && (github.event_name == 'schedule' || inputs.publish) }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@eb0d7fe3688fa4a8c64e87f5e7fd2a81bb2a0369
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@2bfbab642fe4ff8bb9f3ba728d187cf8109dd03a
     permissions:
       contents: read
     with:
