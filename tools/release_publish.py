@@ -333,16 +333,25 @@ def archive_identity_reader(args: argparse.Namespace):
     return read
 
 
-def release_download_guidance(data: dict, layout: dict, candidate_name: str) -> str:
+def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
+                              local_asset_urls: dict[str, str] | None = None) -> str:
     """Render downloads from the verified inventory and exact OCI identities."""
     version = data["releaseVersion"]
     stem = f"emulebb-rust-v{version}-"
     names = {artifact["name"] for artifact in data["artifacts"]}
-    repository = data["workflow"]["repository"]
-    base = f"https://github.com/{repository}/releases/download/rust-v{quote(version, safe='')}"
+    local = local_asset_urls is not None
+    if local:
+        if (data.get("origin") != "local-development" or "workflow" not in data or data["workflow"] is not None
+                or data.get("publicationEligible") is not False or set(local_asset_urls) != names | {candidate_name}):
+            raise RuntimeError("Local download guidance requires an unpublished inventory and exact artifact links")
+    else:
+        workflow = data["workflow"]
+        repository = workflow["repository"]
+        base = f"https://github.com/{repository}/releases/download/rust-v{quote(version, safe='')}"
 
     def link(name: str, label: str = "") -> str:
-        return f"[{label or name.removeprefix(stem)}]({base}/{quote(name, safe='')})"
+        target = local_asset_urls[name] if local else f"{base}/{quote(name, safe='')}"
+        return f"[{label or name.removeprefix(stem)}]({target})"
 
     groups = {"Native packages": [], "Portable Linux musl": []}
     platforms = {"windows-x64": "Windows x64", "windows-arm64": "Windows ARM64",
@@ -369,16 +378,19 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str) -> 
         payloads.update(name for _, name in android)
 
     lines = ["<!-- emulebb-release-downloads:start -->", "## Downloads", ""]
+    if local:
+        lines.extend(("Unpublished release candidate.", ""))
     for heading, rows in groups.items():
         if rows:
             lines.extend((f"### {heading}", ""))
             if heading == "Android application":
-                lines.extend((
-                    "Start the foreground service manually, including after reboot.",
-                    "The published APK passed emulator runtime qualification.",
-                    "See the [Android installation guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#android-application).",
-                    "",
-                ))
+                lines.append("Start the foreground service manually, including after reboot.")
+                if local:
+                    lines.append("The candidate APK passed local emulator runtime qualification.")
+                else:
+                    lines.extend(("The published APK passed emulator runtime qualification.",
+                        "See the [Android installation guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#android-application)."))
+                lines.append("")
             if heading == "Android native shell archives":
                 lines.extend((
                     "The shell archives have compilation and ELF checks. Runtime qualification is recorded separately for the APK.",
@@ -388,8 +400,8 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str) -> 
             lines.extend(("| Platform | Download |", "|---|---|"))
             lines.extend(f"| {platform} | {downloads} |" for platform, downloads in rows)
             lines.append("")
-    if data.get("channel") == "nightly":
-        build_run = f"https://github.com/{repository}/actions/runs/{data['workflow']['runId']}#artifacts"
+    if not local and data.get("channel") == "nightly":
+        build_run = f"https://github.com/{repository}/actions/runs/{workflow['runId']}#artifacts"
         lines.extend((
             "### Optional GitHub builds", "",
             "| Packages | GitHub Actions downloads |", "|---|---|",
@@ -399,17 +411,23 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str) -> 
     if data["images"]:
         lines.extend(("### Container images", "", "| Variant | Platforms | Immutable image |", "|---|---|---|"))
         for variant, image in sorted(data["images"].items()):
-            reference = f"ghcr.io/{repository.lower()}@{image['ociManifestDigest']}"
-            lines.append(f"| {variant.capitalize()} | {', '.join(sorted(image['platforms']))} | `{reference}` |")
+            digest = image["ociManifestDigest"]
+            if local:
+                archive = image["archiveName"]
+                reference = f"{link(archive, 'OCI archive')} · `{digest}`"
+                payloads.add(archive)
+            else:
+                reference = f"`ghcr.io/{repository.lower()}@{digest}`"
+            lines.append(f"| {variant.capitalize()} | {', '.join(sorted(image['platforms']))} | {reference} |")
         lines.append("")
 
     lines.extend(("### Verification and supporting files", ""))
     if "SHA256SUMS" in names:
         lines.append(f"- {link('SHA256SUMS')}")
     lines.append(f"- {link(candidate_name, 'Candidate manifest')}")
-    workflow = data["workflow"]
-    run = f"https://github.com/{repository}/actions/runs/{workflow['runId']}/attempts/{workflow['runAttempt']}"
-    lines.extend((f"- [GitHub workflow and build provenance]({run})", ""))
+    if not local:
+        run = f"https://github.com/{repository}/actions/runs/{workflow['runId']}/attempts/{workflow['runAttempt']}"
+        lines.extend((f"- [GitHub workflow and build provenance]({run})", ""))
     supporting = sorted(names - payloads - {"SHA256SUMS", f"RELEASE-{version}-NOTES.md"})
     if supporting:
         lines.extend(("<details>", "<summary>Package manifests, SBOMs and validation reports</summary>", ""))

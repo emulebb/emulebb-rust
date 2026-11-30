@@ -543,6 +543,29 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertIn("| Packages | GitHub Actions downloads |", rendered)
         self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
 
+    def test_unpublished_candidate_uses_exact_local_urls_without_hosted_provenance(self) -> None:
+        data = self.inventory(("windows-x64.zip", "android-universal.apk", "ubuntu-multiarch.oci.tar"))
+        data.update(origin="local-development", workflow=None, publicationEligible=False, channel="nightly")
+        data["artifacts"].append({"name": "SHA256SUMS"})
+        windows, _apk, oci, _checksums = (item["name"] for item in data["artifacts"])
+        data["images"] = {"ubuntu": {"archiveName": oci, "ociManifestDigest": "sha256:" + "a" * 64,
+                                     "platforms": {"linux/amd64": {}, "linux/arm64": {}}}}
+        manifest = "candidate-inventory.json"
+        urls = {item["name"]: f"../../verified/{item['name']}" for item in data["artifacts"]}
+        urls[manifest] = manifest
+        rendered = PUBLISH.release_download_guidance(data, {"windows-x64": (windows,)}, manifest, local_asset_urls=urls)
+        for target in urls.values():
+            self.assertEqual(rendered.count(f"]({target})"), 1)
+        self.assertIn("Unpublished release candidate.", rendered)
+        self.assertIn("passed local emulator runtime qualification", rendered)
+        self.assertNotIn("https://github.com", rendered)
+        self.assertNotIn("ghcr.io", rendered)
+        with self.assertRaisesRegex(RuntimeError, "exact artifact links"):
+            PUBLISH.release_download_guidance(data, {}, manifest, local_asset_urls={})
+        data["publicationEligible"] = True
+        with self.assertRaisesRegex(RuntimeError, "unpublished inventory"):
+            PUBLISH.release_download_guidance(data, {}, manifest, local_asset_urls=urls)
+
     def test_absent_platforms_and_empty_groups_are_omitted(self) -> None:
         data = self.inventory(("windows-x64.zip",))
         stem = f"emulebb-rust-v{self.version}-"
