@@ -525,11 +525,16 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertNotIn("android-x86_64", rendered)
         self.assertNotIn("Alpine", rendered)
 
-    def test_old_candidate_format_is_not_used_for_new_download_guidance(self) -> None:
-        data = self.inventory(())
+    def test_pinned_builder_inventory_links_android_from_verified_artifact_names(self) -> None:
+        data = self.inventory(("android-universal.apk", "android-arm64-v8a.tar.zst"))
         data["formatVersion"] = 4
-        with self.assertRaisesRegex(RuntimeError, "requires candidate format 5"):
-            PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        data["channel"] = "nightly"
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        self.assertIn("### Android application", rendered)
+        self.assertIn("Signed universal APK", rendered)
+        self.assertIn("### Android native shell archives", rendered)
+        self.assertIn("| arm64-v8a |", rendered)
+        self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
 
     def test_nightly_links_to_candidate_builds_from_the_same_run(self) -> None:
         data = self.inventory(("windows-x64.zip",))
