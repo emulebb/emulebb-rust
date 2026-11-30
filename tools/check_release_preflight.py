@@ -84,6 +84,23 @@ def check_apk_schema(builder: Path, *, producer: tuple[Path, str], harness: tupl
                                                validator_sha=validator_sha, read=read)
 
 
+def check_android_shell_schema(builder: Path, validator: Path) -> str:
+    """Run the pinned validator's manifest check against the exact shell producer source."""
+    producer = builder / "emule_workspace/android_package.py"
+    if producer.is_symlink() or not producer.is_file() or not producer.resolve().is_relative_to(builder):
+        raise RuntimeError("Android shell schema source must belong to the exact Builder checkout")
+    environment = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    result = subprocess.run(
+        [sys.executable, "-E", "-B", "-m", "emule_workspace.android_release_contract", "--shell-producer", str(producer)],
+        cwd=validator, env=environment, capture_output=True, text=True, timeout=30,
+    )
+    schema = result.stdout.strip()
+    if result.returncode or re.fullmatch(r"emulebb\.android\.native-package/[1-9][0-9]*", schema) is None:
+        detail = result.stderr.strip() or "validator did not return an Android shell schema"
+        raise RuntimeError(f"Android shell release preflight failed: {detail}")
+    return schema
+
+
 def check_prepared_builder(builder: Path, builder_sha: str, image: str) -> dict:
     """Use the pinned Linux package producer's own attestation verifier."""
     producer = builder_module(builder, "prepared_native_ci")
@@ -114,15 +131,18 @@ def main() -> None:
     parser.add_argument("--validator-repo", type=Path, required=True)
     parser.add_argument("--validator-sha", required=True)
     args = parser.parse_args()
+    if args.apk_builder_sha != args.validator_sha:
+        raise RuntimeError("The release assembler must use the exact signed APK producer revision")
     source = checked_checkout(ROOT, args.source_sha, label="Release preflight control")
     builder = checked_checkout(args.builder_repo, args.builder_sha, label="Prepared image Builder")
     tooling = checked_checkout(args.tooling_repo, args.tooling_sha, label="Release OpenAPI Tooling")
     harness = checked_checkout(args.harness_repo, args.harness_sha, label="Release OpenAPI Harness")
     apk_builder = checked_checkout(args.apk_builder_repo, args.apk_builder_sha, label="Signed APK Builder")
     apk_harness = checked_checkout(args.apk_harness_repo, args.apk_harness_sha, label="Signed APK Harness")
-    validator = checked_checkout(args.validator_repo, args.validator_sha, label="APK release validator")
+    validator = checked_checkout(args.validator_repo, args.validator_sha, label="Package release validator")
     apk_schema = check_apk_schema(builder, producer=(apk_builder, args.apk_builder_sha),
                                  harness=(apk_harness, args.apk_harness_sha), validator=(validator, args.validator_sha))
+    shell_schema = check_android_shell_schema(builder, validator)
     contract, openapi_sha256 = check_openapi_digest(source, tooling)
     check_openapi_routes(source, harness, contract)
     attestation = check_prepared_builder(builder, args.builder_sha, args.prepared_image)
@@ -130,6 +150,7 @@ def main() -> None:
         "sourceSha": args.source_sha, "toolingSha": args.tooling_sha, "harnessSha": args.harness_sha,
         "openapiSha256": openapi_sha256,
         "apkSchema": apk_schema, "apkBuilderSha": args.apk_builder_sha, "apkHarnessSha": args.apk_harness_sha,
+        "androidShellSchema": shell_schema,
         "validatorSha": args.validator_sha,
         "preparedImage": args.prepared_image, "preparedImageAttestation": attestation,
     }, sort_keys=True))

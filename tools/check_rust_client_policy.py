@@ -1002,9 +1002,9 @@ def check_workflow_job_timeouts(
             "prepare": 10,
             "verify-source": 15,
             "native-package": 45,
-            "native-package-smoke": 15,
+            "native-package-smoke": "${{ matrix.os == 'linux' && 50 || 30 }}",
             "optional-macos-package": 45,
-            "optional-macos-smoke": 15,
+            "optional-macos-smoke": 30,
             "optional-release-platforms": 5,
             "musl-package": 60,
             "android-package": 60,
@@ -1776,6 +1776,11 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
             errors.append(f"{command} must use the qualified source")
     if qualify.get("env", {}).get("EMULEBB_ANDROID_VERSION_CODE") != "${{ needs.prepare.outputs.apk_version_code }}":
         errors.append("APK runtime qualification must use the single prepared version code")
+    assembly_steps = assemble.get("steps", [])
+    apk_assembly = [step for step in assembly_steps if "assemble-rust-android-apk-evidence-ci" in step.get("run", "")]
+    if (authorities.get("EMULEBB_RELEASE_VALIDATOR_REF") != authorities.get("EMULEBB_APK_BUILD_REF")
+            or len(apk_assembly) != 1 or apk_assembly[0].get("working-directory") != "emulebb-build"):
+        errors.append("APK runtime evidence assembly must run from the exact signed APK producer revision")
     for name in ("assemble-candidate", "publish-image", "publish-native"):
         steps = jobs.get(name, {}).get("steps", [])
         readers = [step for step in steps if step.get("with", {}).get("path") == "emulebb-build"]
