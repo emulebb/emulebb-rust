@@ -54,6 +54,33 @@ class ReleasePreflightTests(unittest.TestCase):
             self.assertNotIn("GH_TOKEN", options["env"])
             self.assertNotIn("GITHUB_TOKEN", options["env"])
 
+    def test_apk_preflight_reads_each_exact_role_through_the_pinned_checker(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            builder, producer, harness, validator = (root / name for name in ("builder", "producer", "harness", "validator"))
+            apk, consumer, release = (digit * 40 for digit in "abc")
+            roles = (("emulebb-build", apk, producer), ("emulebb-build-tests", consumer, harness),
+                     ("emulebb-build", release, validator))
+            for _, revision, location in roles:
+                location.mkdir()
+                (location / "contract.py").write_bytes(revision.encode())
+
+            def check(*, producer_sha, harness_sha, validator_sha, read):
+                self.assertEqual((producer_sha, harness_sha, validator_sha), (apk, consumer, release))
+                for repo, revision, _ in roles:
+                    self.assertEqual(read(repo, revision, "contract.py"), revision.encode())
+                with self.assertRaisesRegex(RuntimeError, "exact selected checkout"):
+                    read("emulebb-build", apk, "../validator/contract.py")
+                return "emulebb.android.apk-package/1"
+
+            module = SimpleNamespace(__file__=str(builder / "emule_workspace/android_release_contract.py"),
+                                     check_apk_manifest_contract=check)
+            with patch.object(PREFLIGHT.importlib, "import_module", return_value=module) as imported:
+                schema = PREFLIGHT.check_apk_schema(builder, producer=(producer, apk), harness=(harness, consumer),
+                                                     validator=(validator, release))
+            self.assertEqual(schema, "emulebb.android.apk-package/1")
+            imported.assert_called_once_with("emule_workspace.android_release_contract")
+
     def test_image_requires_pinned_owner_and_successful_exact_attestation(self) -> None:
         builder = Path("pinned-builder").resolve()
         image_name = "ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust"
