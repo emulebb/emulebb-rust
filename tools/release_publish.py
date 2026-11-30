@@ -335,9 +335,6 @@ def archive_identity_reader(args: argparse.Namespace):
 
 def release_download_guidance(data: dict, layout: dict, candidate_name: str) -> str:
     """Render downloads from the verified inventory and exact OCI identities."""
-    if data.get("formatVersion") != 5:
-        raise RuntimeError("Release download guidance requires candidate format 5")
-
     version = data["releaseVersion"]
     stem = f"emulebb-rust-v{version}-"
     names = {artifact["name"] for artifact in data["artifacts"]}
@@ -359,16 +356,17 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str) -> 
             heading = "Portable Linux musl" if platform.endswith("-musl") else "Native packages"
             groups[heading].append((platforms.get(platform, platform), " · ".join(map(link, present))))
             payloads.update(present)
-    apk = data.get("androidApk")
-    if isinstance(apk, dict) and apk.get("asset") in names:
-        groups["Android application"] = [("Android 12+ · ARM64 and x86_64", link(apk["asset"], "Signed universal APK"))]
-        payloads.add(apk["asset"])
-    android = [item for item in data.get("androidNativePackages", []) if item["asset"] in names]
+    # WHY: Builder has already validated the candidate manifest and package
+    # proofs. Render its verified public filenames independently of evidence keys.
+    apk = stem + "android-universal.apk"
+    if apk in names:
+        groups["Android application"] = [("Android 12+ · ARM64 and x86_64", link(apk, "Signed universal APK"))]
+        payloads.add(apk)
+    native_archive = re.compile(re.escape(stem) + r"android-([a-z0-9_]+(?:-[a-z0-9_]+)*)\.tar\.zst")
+    android = [(match[1], name) for name in sorted(names) if (match := native_archive.fullmatch(name))]
     if android:
-        groups["Android native shell archives"] = [
-            (item["abi"], link(item["asset"])) for item in android
-        ]
-        payloads.update(item["asset"] for item in android)
+        groups["Android native shell archives"] = [(abi, link(name)) for abi, name in android]
+        payloads.update(name for _, name in android)
 
     lines = ["<!-- emulebb-release-downloads:start -->", "## Downloads", ""]
     for heading, rows in groups.items():
