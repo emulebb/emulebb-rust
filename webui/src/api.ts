@@ -821,6 +821,10 @@ export class RestClient {
     return this.request<T>("POST", path, body, "envelope", signal);
   }
 
+  async postWithStatus<T>(path: string, body: unknown, signal?: AbortSignal): Promise<{ data: T; status: number }> {
+    return this.requestWithStatus<T>("POST", path, body, "envelope", signal);
+  }
+
   async captureDiagnosticBundle(maxBytes: number): Promise<DiagnosticBundle> {
     // This endpoint deliberately returns the bundle itself, not a data envelope.
     const bundle = await this.request<Record<string, unknown>>(
@@ -873,6 +877,11 @@ export class RestClient {
   }
 
   private async request<T>(method: string, path: string, body?: unknown, responseKind: "envelope" | "json" = "envelope", signal?: AbortSignal): Promise<T> {
+    const response = await this.requestWithStatus<T>(method, path, body, responseKind, signal);
+    return response.data;
+  }
+
+  private async requestWithStatus<T>(method: string, path: string, body: unknown, responseKind: "envelope" | "json", signal?: AbortSignal): Promise<{ data: T; status: number }> {
     const headers: Record<string, string> = {};
     if (this.apiKey) {
       headers["X-API-Key"] = this.apiKey;
@@ -891,7 +900,7 @@ export class RestClient {
       const message = value?.error?.message ?? `${method} ${requestPath} failed`;
       throw new RestError(message, response.status, value?.error?.code, value?.error?.details);
     }
-    return (responseKind === "json" ? value : value?.data) as T;
+    return { data: (responseKind === "json" ? value : value?.data) as T, status: response.status };
   }
 }
 

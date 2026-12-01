@@ -608,17 +608,29 @@ export function queueSearchResult(
   );
 }
 
-function requestSearchDownload(
+async function requestSearchDownload(
   props: Pick<SearchViewProps, "client" | "queueDownload">,
-  result: SearchResult, searchId: string, category: string, paused: boolean, offerRedownload = true
+  result: Pick<SearchResult, "id" | "hash">, searchId: string, category: string, paused: boolean, offerRedownload = true
 ) {
-  return props.queueDownload(result.hash, (signal) => {
-    const create = (redownload: boolean) => props.client.post<DownloadSummary>(`searches/${searchId}/results/${result.id}/download`, {
+  let created = true;
+  await props.queueDownload(result.hash, async (signal) => {
+    const path = `searches/${searchId}/results/${result.id}/download`;
+    const body = (redownload: boolean) => ({
       intent: paused ? "stopped" : "started", category: category || null, redownload
-    }, signal);
-    return offerRedownload ? createDownloadWithChoice(create) : create(false);
+    });
+    if (offerRedownload) {
+      return createDownloadWithChoice((redownload) => props.client.post<DownloadSummary>(path, body(redownload), signal));
+    }
+    const reply = await props.client.postWithStatus<DownloadSummary>(path, body(false), signal);
+    created = reply.status === 201;
+    return reply.data;
   });
+  return created;
 }
+
+const SEARCH_BATCH_SELECTION_LIMIT = 200;
+type SelectedSearchResult = Pick<SearchResult, "id" | "hash" | "displayName">;
+type SearchBatchOutcome = { id: string; name: string; status: string };
 
 const searchTypeIcons = {
   audio: Music2, video: Film, image: FileImage, doc: FileText, arc: FileArchive,
@@ -651,7 +663,8 @@ export function SearchView(props: SearchViewProps) {
   const [paused, setPaused] = useState(false);
   const [observationSelection, setObservationSelection] = useState<{ session: string; claim: string } | null>(null);
   const queryInput = useRef<HTMLInputElement>(null);
-  const [batchStatus, setBatchStatus] = useState<{ session: string; text: string } | null>(null);
+  const [selection, setSelection] = useState<{ session: string; results: Map<string, SelectedSearchResult> } | null>(null);
+  const [batchStatus, setBatchStatus] = useState<{ session: string; queued: number; rows: SearchBatchOutcome[] } | null>(null);
   const [batchRunning, setBatchRunning] = useState(false);
   const batchController = useRef<AbortController | null>(null);
   useLayoutEffect(() => () => batchController.current?.abort(), [props.client]);
@@ -669,14 +682,27 @@ export function SearchView(props: SearchViewProps) {
   const selectedSummary = props.searches.find((search) => search.id === props.selectedSearchId);
   const displayedSearch = selectedSearch ?? selectedSummary;
   const results = props.resultPage?.data ?? [];
+  const selectedResults = selection?.session === props.selectedSearchId ? selection?.results : undefined;
   const eligibleResults = new Map<string, SearchResult>();
   for (const result of results) {
     const hash = result.hash.toLowerCase();
     if (!props.downloadStatus.has(hash) && !eligibleResults.has(hash)) eligibleResults.set(hash, result);
   }
-  const downloadPage = async () => {
+  const toggleBatchResult = (result: SearchResult) => {
+    const session = props.selectedSearchId;
+    if (!session) return;
+    const next = new Map(selectedResults);
+    if (next.has(result.id)) next.delete(result.id);
+    else if (next.size < SEARCH_BATCH_SELECTION_LIMIT) {
+      next.set(result.id, { id: result.id, hash: result.hash, displayName: result.displayName });
+    }
+    setSelection({ session, results: next });
+  };
+  const downloadBatch = async (batch: Iterable<SelectedSearchResult>) => {
     const searchId = props.selectedSearchId;
     if (!searchId || batchController.current) return;
+    // Snapshot exact claim IDs and names before a refresh or sort changes the page.
+    const requested = [...batch];
     const controller = new AbortController();
     batchController.current = controller;
     setBatchRunning(true);
@@ -684,27 +710,26 @@ export function SearchView(props: SearchViewProps) {
     try {
       await props.run(async () => {
         let queued = 0;
-        let skipped = 0;
-        let failed = 0;
-        let firstError = "";
-        for (const result of eligibleResults.values()) {
+        const rows: SearchBatchOutcome[] = [];
+        for (const result of requested) {
           if (controller.signal.aborted) return;
+          let status: string;
           try {
-            await requestSearchDownload(props, result, searchId, category, paused, false);
-            queued++;
+            const created = await requestSearchDownload(props, result, searchId, category, paused, false);
+            if (created) queued++;
+            status = created ? "Queued" : "Already in downloads";
           } catch (caught) {
-            if (caught instanceof OperationCancelledError ||
-                (caught instanceof RestError && caught.code === "LOCAL_CONTENT_CHOICE_REQUIRED")) skipped++;
-            else {
-              failed++;
-              firstError ||= errorMessage(caught);
-            }
+            if (caught instanceof OperationCancelledError) status = "Already in downloads";
+            else if (caught instanceof RestError && caught.code === "LOCAL_CONTENT_CHOICE_REQUIRED") status = "Already recorded locally";
+            else if (caught instanceof RestError && caught.status === 404) status = "Result no longer available";
+            else status = errorMessage(caught);
           }
+          rows.push({ id: result.id, name: result.displayName, status });
         }
-        if (!controller.signal.aborted) setBatchStatus({
-          session: searchId,
-          text: `${queued} queued · ${skipped} skipped · ${failed} failed${firstError ? ` · ${firstError}` : ""}`
-        });
+        if (!controller.signal.aborted) {
+          setBatchStatus({ session: searchId, queued, rows });
+          setSelection((current) => current?.session === searchId ? null : current);
+        }
       }, "");
     } finally {
       batchController.current = null;
@@ -991,17 +1016,24 @@ export function SearchView(props: SearchViewProps) {
                 <input class="form-check-input" type="checkbox" checked={paused} onInput={(event) => setPaused(event.currentTarget.checked)} />
                 Queue paused
               </label>
-          <button class="btn" type="button" disabled={batchRunning || !props.selectedSearchId || !eligibleResults.size}
-            onClick={() => void downloadPage()}><Download size={15} aria-hidden="true" />Download this page</button>
+          <button class="btn" type="button" disabled={batchRunning || !props.selectedSearchId || !(selectedResults?.size || eligibleResults.size)}
+            onClick={() => void downloadBatch((selectedResults?.size ? selectedResults : eligibleResults).values())}>
+            <Download size={15} aria-hidden="true" />
+            {selectedResults?.size ? `Download selected (${selectedResults.size})` : "Download this page"}
+          </button>
         </div>
       </div>
       {batchStatus?.session === props.selectedSearchId && batchStatus &&
-        <p class="subtle-row" role="status">{batchStatus.text}</p>}
+        <details class="subtle-row">
+          <summary><span role="status">{batchStatus.queued} of {batchStatus.rows.length} queued</span></summary>
+          <ul>{batchStatus.rows.map((row) => <li key={row.id}>{row.name} · {row.status}</li>)}</ul>
+        </details>}
       {!props.resultPage && props.readError && <div class="notice alert alert-danger" role="alert">{props.readError}</div>}
       <TableScroll label="Search results">
         <table class="table table-vcenter card-table workflow-table search-results-table" aria-label="Search results">
           <thead>
             <tr>
+              <th scope="col"><span class="visually-hidden">Select for batch</span></th>
               <th>Name</th>
               <th>Size</th>
               <th>Sources</th>
@@ -1018,6 +1050,12 @@ export function SearchView(props: SearchViewProps) {
               const downloadStatus = props.downloadStatus.get(result.hash.toLowerCase());
               return (
               <tr key={result.id}>
+                <td><input class="form-check-input" type="checkbox"
+                  aria-label={`Select ${result.displayName}`}
+                  checked={selectedResults?.has(result.id) ?? false}
+                  disabled={batchRunning || !props.selectedSearchId ||
+                    (selectedResults?.size === SEARCH_BATCH_SELECTION_LIMIT && !selectedResults.has(result.id))}
+                  onChange={() => toggleBatchResult(result)} /></td>
                 <td class="search-result-name-cell">
                   <ReportedNameTooltip client={props.client} session={props.selectedSearchId}
                     claim={result.id} name={result.displayName ?? result.hash} />
@@ -1027,12 +1065,12 @@ export function SearchView(props: SearchViewProps) {
                   {mediaSummary && <span class="search-result-media">{mediaSummary}</span>}
                   {result.aichHash && <span class="search-result-aich">AICH: {result.aichHash}</span>}
                 </td>
-                <td>{result.sizeBytes === null ? "Unknown" : formatBytes(result.sizeBytes)}</td>
-                <td>
+                <td class="search-result-number">{result.sizeBytes === null ? "Unknown" : formatBytes(result.sizeBytes)}</td>
+                <td class="search-result-number">
                   {result.sources ?? 0}
                   <span class="search-complete-sources">{result.completeSources ?? 0} complete</span>
                 </td>
-                <td>{(result.rating ?? 0) > 0 ? `${result.rating}/5` : "—"}</td>
+                <td class="search-result-number">{(result.rating ?? 0) > 0 ? `${result.rating}/5` : "—"}</td>
                 <td><SearchType type={result.fileType} /></td>
                 <td><button class="btn btn-icon btn-outline-secondary icon-button" type="button"
                   aria-label="Show result details" title="Show result details" aria-expanded={activeObservation?.claim === result.id}
@@ -1058,7 +1096,7 @@ export function SearchView(props: SearchViewProps) {
               );
             })}
             {results.length === 0 && !props.readError && (
-              <EmptyRow colSpan={8} text={resultLoading ? "Loading results…" : "No results."} />
+              <EmptyRow colSpan={9} text={resultLoading ? "Loading results…" : "No results."} />
             )}
           </tbody>
         </table>

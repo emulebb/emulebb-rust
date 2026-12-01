@@ -888,7 +888,7 @@ td {
     accent-color: var(--tblr-primary);
   }
 
-  .search-results-table td:nth-child(n+2):nth-child(-n+4) {
+  .search-results-table .search-result-number {
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }

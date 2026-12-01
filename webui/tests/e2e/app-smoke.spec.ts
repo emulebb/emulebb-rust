@@ -823,7 +823,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
         sizeBytes: 1_048_576, progress: 4096 / 1_048_576, downloadRateBytesPerSecond: 0,
         intent: "started", waitingReason: null, category: null, createdAt: 1, updatedAt: 1, completedAt: null }];
       state.downloads = { unfinished: 1, completed: 0 };
-      await fulfill(downloadRows[0]);
+      await route.fulfill({ status: 201, json: { data: downloadRows[0] } });
       return;
     }
     if (method === "POST" && path === "downloads/stop") {
@@ -934,7 +934,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
     new URLSearchParams(request.query).get("order") === "desc"
   )).toBe(true);
   await searchPanel.getByRole("button", { name: "Download this page" }).click();
-  await expect(page.getByText("1 queued · 0 skipped · 0 failed")).toBeVisible();
+  await expect(page.getByText("1 of 1 queued")).toBeVisible();
 
   page.once("dialog", async (dialog) => {
     expect(dialog.message()).toContain("Delete this search session");

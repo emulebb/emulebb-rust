@@ -12,6 +12,50 @@ function TestSearchView(props: Omit<ComponentProps<typeof SearchView>, "download
 }
 
 describe("SearchView", () => {
+  it("queues a stable selection across reordering and reports each outcome", async () => {
+    const client = new RestClient();
+    let finishFirst!: (reply: { data: unknown; status: number }) => void;
+    const first = new Promise<{ data: unknown; status: number }>((resolve) => { finishFirst = resolve; });
+    const submit = vi.spyOn(client, "postWithStatus").mockReturnValueOnce(first)
+      .mockResolvedValueOnce({ data: { id: "80" }, status: 200 })
+      .mockRejectedValueOnce(new RestError("Missing result", 404));
+    const search: SearchItem = { id: "7", query: "sample", status: "completed", resultCount: 4 };
+    const resultPage: CursorPage<SearchResult> = {
+      data: ["First", "Second", "Third", "Unselected"].map((name, index) => ({
+        id: String(index + 11), hash: String(index + 1).repeat(32), displayName: name,
+        sizeBytes: 1, local: emptySearchLocalEvidence
+      })),
+      meta: { apiVersion: "v1", nextCursor: null, hasMore: false }
+    };
+    const props: ComponentProps<typeof TestSearchView> = {
+      searches: [search], selectedSearch: search, selectedSearchId: search.id,
+      resultPage, resultCursor: null, sessionCursor: null, sessionNextCursor: null,
+      selectSearchSessionsPage: () => {}, categories: [], client,
+      run: async (operation) => { await operation(); }, selectSearch: () => {},
+      searchSort: "sources", searchOrder: "desc", selectSearchSort: () => {}, selectSearchPage: () => {},
+      onSearchCreated: () => {}, onSearchDeleted: () => {}, onSearchesCleared: () => {}
+    };
+    const { rerender } = render(<TestSearchView {...props} />);
+    for (const name of ["First", "Second", "Third"]) {
+      fireEvent.click(screen.getByRole("checkbox", { name: `Select ${name}` }));
+    }
+    fireEvent.click(screen.getByRole("checkbox", { name: "Queue paused" }));
+    fireEvent.click(screen.getByRole("button", { name: "Download selected (3)" }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    rerender(<TestSearchView {...props} resultPage={{ ...resultPage, data: [...resultPage.data].reverse() }} />);
+    finishFirst({ data: { id: "81" }, status: 201 });
+    await screen.findByText("1 of 3 queued");
+    expect(submit.mock.calls.map(([path]) => path)).toEqual([
+      "searches/7/results/11/download", "searches/7/results/12/download", "searches/7/results/13/download"
+    ]);
+    expect(submit.mock.calls.map(([, body]) => body)).toEqual(Array(3).fill({
+      intent: "stopped", category: null, redownload: false
+    }));
+    expect(screen.getByText("First · Queued")).toBeInTheDocument();
+    expect(screen.getByText("Second · Already in downloads")).toBeInTheDocument();
+    expect(screen.getByText("Third · Result no longer available")).toBeInTheDocument();
+  });
+
   it("confirms and retries an overrideable download conflict", async () => {
     const hash = "00112233445566778899aabbccddeeff";
     const client = new RestClient();
