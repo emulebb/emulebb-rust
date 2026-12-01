@@ -22,7 +22,7 @@ env:
   EMULEBB_BUILD_REF: eb0d7fe3688fa4a8c64e87f5e7fd2a81bb2a0369
   EMULEBB_ANDROID_BUILD_REF: eb0d7fe3688fa4a8c64e87f5e7fd2a81bb2a0369
   EMULEBB_BUILD_TESTS_REF: 0674b43cf895b641ee6170c8cb8d337277910496
-  EMULEBB_TOOLING_REF: c128ca3d7dac27e7026eb84a93c2510c82b3c7d3
+  EMULEBB_TOOLING_REF: 56359d5ac89e4bb6b79dfc68dcfa09ae09c7f9ad
   # Pin the native NAT sources linked by the sys crates.
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: a6e787f837e507336a8774522c33b54264ef4a4b
@@ -543,7 +543,7 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-tooling
-          ref: c128ca3d7dac27e7026eb84a93c2510c82b3c7d3
+          ref: 56359d5ac89e4bb6b79dfc68dcfa09ae09c7f9ad
           path: repos/emulebb-tooling
 
       - name: Download tested Linux daemon
