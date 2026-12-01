@@ -75,8 +75,7 @@ pub struct MetadataPartialOffer {
 
 pub(crate) const COLUMNS: &str = r#"lower(hex(known_files.ed2k_hash)), known_files.size_bytes,
                     verified_local_content.part_count,
-                    CASE WHEN verified_local_content.aich_root IS NULL THEN NULL
-                         ELSE lower(hex(verified_local_content.aich_root)) END,
+                    CASE WHEN verified_local_content.aich_root_verified THEN lower(hex(known_files.aich_root)) END,
                     known_files.upload_priority,
                     known_files.auto_upload_priority,
                     known_files.comment, known_files.rating,

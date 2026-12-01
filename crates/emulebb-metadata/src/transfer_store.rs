@@ -1,13 +1,13 @@
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
     DownloadIntent, JobId, JobToken, MetadataDownloadJobPublication, MetadataDownloadRetirement,
     NativeFileFingerprint, NativeFileIdentity, NativePath,
-    download_history_store::{record_completed_download, records_download_completion},
+    download_history_store::{record_download_verification, records_download_completion},
     native_path::{optional_path_from_row, path_from_row},
     store::{bool_to_i64, decode_fixed_hex, unix_s, upsert_local_path},
     transfer_model::{
@@ -142,27 +142,28 @@ impl super::MetadataStore {
             )?;
         }
         let verified = records_download_completion(manifest);
-        let previous: (bool, Option<i64>) = tx.query_row(
-            "SELECT completed=1 AND final_rehash_pending=0,completed_at_s
-            FROM download_jobs WHERE id=?1",
-            [manifest.token.job_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let transition = verified && !previous.0;
-        let history_completed: Option<i64> = tx
+        let (was_verified, previous_verified_at, known_file_id): (bool, Option<i64>, i64) = tx
             .query_row(
-                "SELECT last_completed_at_s FROM download_history WHERE ed2k_hash=?1",
-                [&hash],
+                "SELECT completed=1 AND final_rehash_pending=0,completed_at_s,known_file_id
+            FROM download_jobs WHERE id=?1",
+                [manifest.token.job_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+        let transition = verified && !was_verified;
+        let last_verified_at: Option<i64> = tx
+            .query_row(
+                "SELECT last_verified_at_s FROM download_content_verifications WHERE known_file_id=?1",
+                [known_file_id],
                 |row| row.get(0),
             )
             .optional()?;
-        let completed_at = if transition {
+        let verified_at = if transition {
             Some(
-                now.max(previous.1.unwrap_or(0))
-                    .max(history_completed.unwrap_or(0)),
+                now.max(previous_verified_at.unwrap_or(0))
+                    .max(last_verified_at.unwrap_or(0)),
             )
         } else {
-            previous.1
+            previous_verified_at
         };
         // Only whole-payload verification accepts a size fact. Claims remain on the job.
         if verified {
@@ -171,10 +172,13 @@ impl super::MetadataStore {
                 .ok_or_else(|| anyhow::anyhow!("verified job has unknown size"))?;
             tx.execute(
                 "UPDATE known_files SET size_bytes=?2,aich_root=coalesce(?3,aich_root),
-                aich_root_origin=CASE WHEN ?3 IS NULL THEN aich_root_origin ELSE ?4 END
-                WHERE id=(SELECT known_file_id FROM download_jobs WHERE id=?1)",
+                aich_root_origin=CASE
+                    WHEN ?3 IS NULL OR aich_root_origin = 'local_computed' THEN aich_root_origin
+                    WHEN aich_root_origin = 'stock_import' AND ?4 = 'operator_link' THEN aich_root_origin
+                    ELSE ?4 END
+                WHERE id=?1",
                 params![
-                    manifest.token.job_id,
+                    known_file_id,
                     i64::try_from(size)?,
                     accepted_root,
                     accepted_root.and(manifest.aich_root_origin.as_deref())
@@ -220,18 +224,20 @@ impl super::MetadataStore {
                 source,
                 payload,
                 now,
-                completed_at
+                verified_at
             ],
         )?;
         replace_transfer_children(&tx, manifest.token.job_id.get(), manifest, now)?;
-        record_completed_download(
-            &tx,
-            manifest,
-            &hash,
-            accepted_root,
-            completed_at,
-            transition,
-        )?;
+        if verified {
+            record_download_verification(
+                &tx,
+                known_file_id,
+                &manifest.display_name,
+                accepted_root.is_some(),
+                verified_at.context("verified download has no verification timestamp")?,
+                transition,
+            )?;
+        }
         if first_delivery {
             // WHY: delivery is durable before retirement can run. Record the
             // outcome here so a concurrent removal cannot classify it as cancelled.
@@ -1638,7 +1644,7 @@ fn publish_entries_after(
     let sql=format!("WITH selected AS (SELECT lower(hex(known_files.ed2k_hash)) hash,
         CASE WHEN {complete} THEN c.display_name ELSE t.display_name END name,
         CASE WHEN {complete} THEN known_files.size_bytes ELSE t.expected_size_bytes END size,
-        lower(hex(CASE WHEN {complete} THEN c.aich_root ELSE t.aich_root END)) root,
+        lower(hex(CASE WHEN {complete} THEN (CASE WHEN c.aich_root_verified THEN known_files.aich_root END) ELSE t.aich_root END)) root,
         known_files.upload_priority priority,
         known_files.auto_upload_priority auto,
         known_files.all_time_uploaded_bytes uploaded,known_files.all_time_upload_requests requests,

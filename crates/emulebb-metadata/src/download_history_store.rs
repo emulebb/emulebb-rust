@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 
 use crate::{
@@ -18,14 +18,12 @@ impl super::MetadataStore {
         self.connection()?
             .prepare_cached(
                 r#"
-                SELECT lower(hex(ed2k_hash)), CASE WHEN length(CAST(display_name AS BLOB))<=65536 THEN display_name END, size_bytes,
-                       CASE
-                           WHEN aich_root IS NULL THEN NULL
-                           ELSE lower(hex(aich_root))
-                       END,
-                       first_completed_at_s, last_completed_at_s,length(CAST(display_name AS BLOB))
-                FROM download_history
-                WHERE ed2k_hash = ?1
+                SELECT lower(hex(f.ed2k_hash)), CASE WHEN length(CAST(v.display_name AS BLOB))<=65536 THEN v.display_name END, f.size_bytes,
+                       CASE WHEN v.aich_root_verified THEN lower(hex(f.aich_root)) END,
+                       v.first_verified_at_s, v.last_verified_at_s, length(CAST(v.display_name AS BLOB))
+                FROM known_files f
+                JOIN download_content_verifications v ON v.known_file_id = f.id
+                WHERE f.ed2k_hash = ?1
                 "#,
             )?
             .query_row(params![hash], |row| {
@@ -178,83 +176,35 @@ impl super::MetadataStore {
     }
 }
 
-pub(crate) fn record_completed_download(
+pub(crate) fn record_download_verification(
     tx: &Transaction<'_>,
-    manifest: &MetadataTransferManifest,
-    hash: &[u8],
-    aich_root: Option<&[u8]>,
-    completed_at_s: Option<i64>,
-    completion_transition: bool,
+    known_file_id: i64,
+    display_name: &str,
+    aich_root_verified: bool,
+    verified_at_s: i64,
+    verification_transition: bool,
 ) -> Result<()> {
-    if !records_download_completion(manifest) {
-        return Ok(());
-    }
-    let completed_at_s = completed_at_s.ok_or_else(|| {
-        anyhow!(
-            "completed download {} has no completion timestamp",
-            manifest.file_hash
-        )
-    })?;
-
-    let existing = tx
-        .prepare_cached("SELECT size_bytes, aich_root FROM download_history WHERE ed2k_hash = ?1")?
-        .query_row(params![hash], |row| {
-            Ok((
-                crate::sql_value::unsigned::<u64>(row, 0)?,
-                row.get::<_, Option<Vec<u8>>>(1)?,
-            ))
-        })
-        .optional()?;
-    if let Some((existing_size, existing_aich_root)) = existing {
-        ensure!(
-            existing_size
-                == manifest
-                    .expected_size_bytes
-                    .context("verified download has unknown size")?,
-            "completed download history for {} has size {existing_size}, not {}",
-            manifest.file_hash,
-            manifest
-                .expected_size_bytes
-                .context("verified download has unknown size")?
-        );
-        if let (Some(existing_aich_root), Some(aich_root)) =
-            (existing_aich_root.as_deref(), aich_root)
-        {
-            ensure!(
-                existing_aich_root == aich_root,
-                "completed download history for {} has a conflicting AICH root",
-                manifest.file_hash
-            );
-        }
-    }
-
     tx.prepare_cached(
         r#"
-        INSERT INTO download_history(
-            ed2k_hash, size_bytes, display_name, aich_root,
-            first_completed_at_s, last_completed_at_s
+        INSERT INTO download_content_verifications(
+            known_file_id, display_name, aich_root_verified, first_verified_at_s, last_verified_at_s
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-        ON CONFLICT(ed2k_hash) DO UPDATE SET
+        VALUES (?1, ?2, ?3, ?4, ?4)
+        ON CONFLICT(known_file_id) DO UPDATE SET
             display_name = excluded.display_name,
-            aich_root = coalesce(excluded.aich_root, download_history.aich_root),
-            last_completed_at_s = CASE
-                WHEN ?6 THEN excluded.last_completed_at_s
-                ELSE download_history.last_completed_at_s
+            aich_root_verified = max(excluded.aich_root_verified, download_content_verifications.aich_root_verified),
+            last_verified_at_s = CASE
+                WHEN ?5 THEN excluded.last_verified_at_s
+                ELSE download_content_verifications.last_verified_at_s
             END
         "#,
     )?
     .execute(params![
-        hash,
-        i64::try_from(
-            manifest
-                .expected_size_bytes
-                .context("verified download has unknown size")?
-        )?,
-        manifest.display_name,
-        aich_root,
-        completed_at_s,
-        completion_transition,
+        known_file_id,
+        display_name,
+        aich_root_verified,
+        verified_at_s,
+        verification_transition,
     ])?;
     Ok(())
 }
@@ -348,6 +298,19 @@ mod tests {
         assert_eq!(history.file_size, manifest.expected_size_bytes.unwrap());
         assert_eq!(history.aich_root, manifest.aich_root);
         assert!(history.first_completed_at_s <= history.last_completed_at_s);
+        let conn = store.connection().unwrap();
+        let hash = crate::store::decode_fixed_hex(&manifest.file_hash, 16, "eD2K hash").unwrap();
+        assert!(
+            conn.execute("DELETE FROM known_files WHERE ed2k_hash = ?1", [&hash])
+                .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE known_files SET aich_root = zeroblob(20) WHERE ed2k_hash = ?1",
+                [&hash],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -399,8 +362,8 @@ mod tests {
             .unwrap();
             conn.execute(
                 r#"
-                UPDATE download_history
-                SET first_completed_at_s = ?1, last_completed_at_s = ?1
+                UPDATE download_content_verifications
+                SET first_verified_at_s = ?1, last_verified_at_s = ?1
                 "#,
                 rusqlite::params![FIRST_COMPLETION_S],
             )
@@ -597,8 +560,8 @@ mod tests {
             .unwrap();
             conn.execute(
                 r#"
-                UPDATE download_history
-                SET first_completed_at_s = ?1, last_completed_at_s = ?1
+                UPDATE download_content_verifications
+                SET first_verified_at_s = ?1, last_verified_at_s = ?1
                 "#,
                 rusqlite::params![FUTURE_COMPLETION_MS],
             )

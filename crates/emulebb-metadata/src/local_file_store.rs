@@ -503,7 +503,7 @@ impl MetadataStore {
         crate::transfer_store::reconcile_transfer_aich_authority_tx(tx, known_file_id)?;
         let inserted = tx.execute(
             "INSERT INTO verified_local_content(
-                known_file_id, display_name, part_size_bytes, part_count, aich_root
+                known_file_id, display_name, part_size_bytes, part_count, aich_root_verified
              ) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(known_file_id) DO NOTHING",
             params![
@@ -511,30 +511,22 @@ impl MetadataStore {
                 content.display_name,
                 part_size,
                 part_count,
-                aich_root,
+                aich_root.is_some(),
             ],
         )?;
         let mut write_aich = inserted != 0;
         if inserted == 0 {
-            let (stored_part_size, stored_part_count, stored_aich_root): (
-                i64,
-                i64,
-                Option<Vec<u8>>,
-            ) = tx.query_row(
-                "SELECT part_size_bytes, part_count, aich_root FROM verified_local_content
+            let (stored_part_size, stored_part_count, aich_root_verified): (i64, i64, bool) = tx
+                .query_row(
+                "SELECT part_size_bytes, part_count, aich_root_verified FROM verified_local_content
                      WHERE known_file_id = ?1",
                 params![known_file_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             ensure!(
-                stored_part_size == part_size
-                    && stored_part_count == part_count
-                    && stored_aich_root
-                        .as_ref()
-                        .zip(aich_root.as_ref())
-                        .is_none_or(|(stored, incoming)| stored == incoming),
+                stored_part_size == part_size && stored_part_count == part_count,
                 MetadataContentConflict(
-                    "ED2K identity has conflicting verified local content geometry or AICH root"
+                    "ED2K identity has conflicting verified local content geometry"
                 )
             );
             let (_, md4_matches) = compare_stored_hashes(
@@ -562,10 +554,10 @@ impl MetadataStore {
             // WHY: optional AICH data can be absent from a stock record. Missing
             // data is not a conflict and must not erase a richer cached hashset.
             write_aich = stored_aich_count == 0 && !aich_hashset.is_empty();
-            if stored_aich_root.is_none() && aich_root.is_some() {
+            if !aich_root_verified && aich_root.is_some() {
                 tx.execute(
-                    "UPDATE verified_local_content SET aich_root = ?2 WHERE known_file_id = ?1",
-                    params![known_file_id, aich_root],
+                    "UPDATE verified_local_content SET aich_root_verified = 1 WHERE known_file_id = ?1",
+                    params![known_file_id],
                 )?;
             }
         }
@@ -911,8 +903,7 @@ impl MetadataStore {
             .query_row(
             "SELECT verified_local_content.display_name, known_files.size_bytes,
                     verified_local_content.part_size_bytes,
-                    CASE WHEN verified_local_content.aich_root IS NULL THEN NULL
-                         ELSE lower(hex(verified_local_content.aich_root)) END,
+                    CASE WHEN verified_local_content.aich_root_verified THEN lower(hex(known_files.aich_root)) END,
                     known_files.upload_priority,
                     known_files.auto_upload_priority,
                     known_files.comment, known_files.rating
@@ -1238,6 +1229,16 @@ mod tests {
             rating: 0,
         };
         store.upsert_verified_local_content(&content).unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE known_files SET aich_root = ?1, aich_root_origin = 'operator_link'
+             WHERE id = (SELECT known_file_id FROM verified_local_content)",
+                [[0x44u8; 20].as_slice()],
+            )
+            .unwrap();
+        assert!(!store.has_live_aich_content(&[0x44; 20], 9_728_001).unwrap());
         content.path = std::env::temp_dir().join("stock-sample-richer.bin");
         content.aich_root = Some("44".repeat(20));
         content.aich_hashset = vec!["55".repeat(20), "66".repeat(20)];
@@ -1250,14 +1251,15 @@ mod tests {
             .connection()
             .unwrap()
             .query_row(
-                "SELECT lower(hex(aich_root)),
+                "SELECT CASE WHEN c.aich_root_verified THEN lower(hex(f.aich_root)) END,
                 (SELECT count(*) FROM verified_local_aich_hashes),
                 (SELECT count(*) FROM local_file_instances)
-             FROM verified_local_content",
+             FROM verified_local_content c JOIN known_files f ON f.id = c.known_file_id",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
+        assert!(store.has_live_aich_content(&[0x44; 20], 9_728_001).unwrap());
         assert_eq!(root, "44".repeat(20));
         assert_eq!(parts, 2);
         assert_eq!(paths, 3);
@@ -1304,10 +1306,11 @@ mod tests {
         let conn = store.connection().unwrap();
         let (root, part_hash, paths): (String, String, i64) = conn
             .query_row(
-                "SELECT lower(hex(verified_local_content.aich_root)),
+                "SELECT CASE WHEN verified_local_content.aich_root_verified THEN lower(hex(known_files.aich_root)) END,
                         lower(hex(verified_local_aich_hashes.aich_hash)),
                         (SELECT count(*) FROM local_file_instances)
                  FROM verified_local_content
+                 JOIN known_files ON known_files.id = verified_local_content.known_file_id
                  JOIN verified_local_aich_hashes USING (known_file_id)",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),

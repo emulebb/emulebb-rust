@@ -150,17 +150,15 @@ CREATE TABLE known_file_origins (
 CREATE INDEX known_file_origins_origin_idx
     ON known_file_origins(origin, availability_score DESC, last_seen_at_s DESC);
 
--- Durable content identity for successful downloads. This intentionally has
--- no foreign key to current known-file, transfer, share, or path rows: cleanup,
--- moving, or deleting a payload must not erase the fact it completed, and a
--- historical record must never imply that an obsolete path is still live.
-CREATE TABLE download_history (
-    ed2k_hash BLOB NOT NULL PRIMARY KEY CHECK(length(ed2k_hash) = 16),
-    size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0),
+-- Whole-payload verification survives delivery, job retirement and path removal.
+-- Accepted identity lives in known_files. Explicit purges must handle this
+-- evidence before deleting an accepted identity.
+CREATE TABLE download_content_verifications (
+    known_file_id INTEGER PRIMARY KEY REFERENCES known_files(id) ON DELETE RESTRICT,
     display_name TEXT NOT NULL,
-    aich_root BLOB CHECK(aich_root IS NULL OR length(aich_root) = 20),
-    first_completed_at_s INTEGER NOT NULL CHECK(first_completed_at_s >= 0),
-    last_completed_at_s INTEGER NOT NULL CHECK(last_completed_at_s >= first_completed_at_s)
+    aich_root_verified INTEGER NOT NULL DEFAULT 0 CHECK(aich_root_verified IN (0, 1)),
+    first_verified_at_s INTEGER NOT NULL CHECK(first_verified_at_s >= 0),
+    last_verified_at_s INTEGER NOT NULL CHECK(last_verified_at_s >= first_verified_at_s)
 ) STRICT;
 
 -- Terminal job outcomes outlive execution rows, paths and content membership.
@@ -249,7 +247,7 @@ CREATE TABLE verified_local_content (
     display_name TEXT NOT NULL,
     part_size_bytes INTEGER NOT NULL CHECK(part_size_bytes > 0),
     part_count INTEGER NOT NULL CHECK(part_count BETWEEN 0 AND 4294967295),
-    aich_root BLOB CHECK(aich_root IS NULL OR length(aich_root) = 20)
+    aich_root_verified INTEGER NOT NULL DEFAULT 0 CHECK(aich_root_verified IN (0, 1))
 ) STRICT;
 
 CREATE TABLE verified_local_md4_hashes (
@@ -265,7 +263,7 @@ CREATE TABLE aich_recovery_sets (
     PRIMARY KEY(root, size_bytes)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX verified_local_aich_root_idx ON verified_local_content(aich_root);
+CREATE INDEX known_files_aich_root_size_idx ON known_files(aich_root, size_bytes) WHERE aich_root IS NOT NULL;
 
 CREATE TABLE aich_recovery_parts (
     root BLOB NOT NULL,
@@ -598,6 +596,10 @@ BEGIN SELECT RAISE(ABORT, 'terminal download completion is immutable'); END;
 CREATE TRIGGER known_files_accepted_size_immutable BEFORE UPDATE OF size_bytes ON known_files
 WHEN old.size_bytes IS NOT NULL AND new.size_bytes IS NOT old.size_bytes
 BEGIN SELECT RAISE(ABORT, 'accepted content size is immutable'); END;
+
+CREATE TRIGGER known_files_accepted_aich_root_immutable BEFORE UPDATE OF aich_root ON known_files
+WHEN old.aich_root IS NOT NULL AND new.aich_root IS NOT old.aich_root
+BEGIN SELECT RAISE(ABORT, 'accepted AICH root is immutable'); END;
 
 CREATE INDEX known_files_latest_job_idx ON known_files(latest_download_job_id);
 
