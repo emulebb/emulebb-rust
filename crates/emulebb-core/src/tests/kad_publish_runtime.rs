@@ -430,3 +430,123 @@ fn persisted_kad_calendar_seconds_restore_monotonic_elapsed_time() {
         just_before_keyword_due + Duration::from_secs(1)
     ));
 }
+
+#[test]
+fn kad_keyword_load_deferral_survives_restart_and_expires_at_its_deadline() {
+    let path = unique_runtime_dir("kad-keyword-load-restart").join("metadata.sqlite");
+    let initial_s = 1_700_000_000;
+    let expiry_s = initial_s + 604_800;
+    let old_file = Ed2kHash([0x70; 16]).to_string();
+    let new_file = Ed2kHash([0x71; 16]).to_string();
+    let other_file = Ed2kHash([0x72; 16]).to_string();
+    let keyword = "sample";
+    let target = keyword_target(keyword);
+    // One valid load reply can come from an incomplete three-packet store.
+    let load = PublishAttemptStats {
+        acked_contacts: 0,
+        total_load: 100,
+        load_responses: 1,
+        ..Default::default()
+    };
+    let store = MetadataStore::open(&path).unwrap();
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let now = Instant::now();
+    mark_kad_keyword_publish_started(
+        &store,
+        &mut schedule,
+        std::slice::from_ref(&old_file),
+        keyword,
+        now,
+        initial_s * 1000,
+    );
+    assert!(
+        apply_kad_keyword_load_feedback(&store, &mut schedule, target, load, now, initial_s)
+            .unwrap()
+    );
+    drop(store);
+
+    let reopened = MetadataStore::open(&path).unwrap();
+    let restart = Instant::now();
+    let restore_s = expiry_s - 1;
+    let mut restored = kad_publish_schedule::KadPublishSchedule::new();
+    for clock in reopened
+        .load_kad_outbound_publish_schedule()
+        .unwrap()
+        .publishes
+    {
+        restored.hydrate_published(clock, restore_s, restart);
+    }
+    restore_kad_keyword_load_deferrals(&reopened, &mut restored, restart, restore_s).unwrap();
+    assert!(!restored.keyword_due(&old_file, keyword, restart));
+    assert!(!restored.keyword_due(&new_file, "Sample", restart));
+    assert!(restored.keyword_due(&other_file, "unrelated", restart));
+    let deadline = restart + Duration::from_secs(1);
+    assert!(!restored.keyword_due(&new_file, keyword, deadline - Duration::from_nanos(1)));
+    assert!(restored.keyword_due(&new_file, keyword, deadline));
+    restored.prune_keyword_load_deferrals(deadline);
+    assert!(restored.keyword_due(&old_file, keyword, deadline));
+    reopened.prune_kad_keyword_load_deferrals(expiry_s).unwrap();
+    drop(reopened);
+
+    let reopened = MetadataStore::open(&path).unwrap();
+    let mut expired = kad_publish_schedule::KadPublishSchedule::new();
+    restore_kad_keyword_load_deferrals(&reopened, &mut expired, restart, restore_s).unwrap();
+    assert!(
+        reopened
+            .load_kad_keyword_load_deferrals(restore_s)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(expired.keyword_due(&new_file, keyword, restart));
+}
+
+#[test]
+fn kad_keyword_load_deferral_requires_load_samples_and_guards_on_write_failure() {
+    let path = unique_runtime_dir("kad-keyword-load-failure").join("metadata.sqlite");
+    let store = MetadataStore::open(&path).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_load_deferral BEFORE INSERT ON kad_keyword_load_deferrals
+         BEGIN SELECT RAISE(ABORT, 'synthetic deferral write failure'); END;",
+        )
+        .unwrap();
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let keyword = "sample";
+    let target = keyword_target(keyword);
+    let now = Instant::now();
+    let wall_now_s = 1_700_000_000;
+    let no_load_sample = PublishAttemptStats {
+        acked_contacts: 1,
+        ..Default::default()
+    };
+    assert!(
+        !apply_kad_keyword_load_feedback(
+            &store,
+            &mut schedule,
+            target,
+            no_load_sample,
+            now,
+            wall_now_s,
+        )
+        .unwrap()
+    );
+    assert!(schedule.keyword_due("new", keyword, now));
+    let load = PublishAttemptStats {
+        acked_contacts: 1,
+        total_load: 100,
+        load_responses: 1,
+        ..Default::default()
+    };
+    assert!(
+        apply_kad_keyword_load_feedback(&store, &mut schedule, target, load, now, wall_now_s,)
+            .is_err()
+    );
+    assert!(!schedule.keyword_due("new", keyword, now));
+    assert!(
+        store
+            .load_kad_keyword_load_deferrals(wall_now_s)
+            .unwrap()
+            .is_empty()
+    );
+}

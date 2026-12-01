@@ -1056,6 +1056,14 @@ CREATE TABLE kad_outbound_publish_schedule (
     PRIMARY KEY(ed2k_hash, publish_kind, keyword)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE kad_keyword_load_deferrals (
+    target_node_id BLOB NOT NULL PRIMARY KEY CHECK(length(target_node_id) = 16),
+    deferred_until_s INTEGER NOT NULL CHECK(deferred_until_s > 0)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX kad_keyword_load_deferrals_expiry_idx
+ON kad_keyword_load_deferrals(deferred_until_s, target_node_id);
+
 -- Remote evidence never references session membership or accepted local identity.
 CREATE TABLE content_claims (
     id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0),

@@ -18,8 +18,12 @@
 //! over-publishes keywords ~48x and sources ~10x versus the master and risks a
 //! live-network ban. This tracker restores the per-file, per-kind due gating.
 
-use emulebb_metadata::{MetadataKadOutboundPublish, MetadataKadOutboundPublishKey};
-use std::collections::{HashMap, HashSet};
+use emulebb_kad_proto::NodeId;
+use emulebb_metadata::{
+    KAD_KEYWORD_LOAD_DEFERRAL_LIMIT, MetadataKadKeywordLoadDeferral, MetadataKadOutboundPublish,
+    MetadataKadOutboundPublishKey,
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
@@ -103,7 +107,45 @@ const KEYWORD_LOAD_DEFER_THRESHOLD: u32 = 20;
 /// Full-scale keyword load deferral (oracle `DAY2S(7)`): a keyword whose
 /// answering nodes average load 100 is not republished for 7 days; lower
 /// averages defer proportionally (`DAY2S(7) * (load / 100.0)`).
-const KEYWORD_LOAD_DEFER_FULL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const KEYWORD_LOAD_DEFER_FULL_SECS: u64 = 7 * 24 * 60 * 60;
+
+#[derive(Debug, Default)]
+struct KeywordLoadDeferrals {
+    by_target: HashMap<[u8; 16], Instant>,
+    by_deadline: BTreeSet<(Instant, [u8; 16])>,
+}
+
+impl KeywordLoadDeferrals {
+    fn insert(&mut self, target: [u8; 16], deadline: Instant, limit: usize) -> bool {
+        if let Some(&old_deadline) = self.by_target.get(&target) {
+            if old_deadline >= deadline {
+                return false;
+            }
+            self.by_deadline.remove(&(old_deadline, target));
+        } else if self.by_target.len() >= limit
+            && let Some(&(earliest, evicted)) = self.by_deadline.first()
+        {
+            if (deadline, target) <= (earliest, evicted) {
+                return false;
+            }
+            self.by_deadline.pop_first();
+            self.by_target.remove(&evicted);
+        }
+        self.by_target.insert(target, deadline);
+        self.by_deadline.insert((deadline, target));
+        true
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(deadline, target)) = self.by_deadline.first() {
+            if deadline > now {
+                break;
+            }
+            self.by_deadline.pop_first();
+            self.by_target.remove(&target);
+        }
+    }
+}
 
 /// Tracks per-file keyword/source last-publish times so each kind is only
 /// republished once its master interval has elapsed.
@@ -114,7 +156,7 @@ pub(crate) struct KadPublishSchedule {
     files: HashMap<String, FilePublishState>,
     /// Per-keyword load deferrals (oracle `CIndexed::AddLoad` keyed by the
     /// keyword target id — global across files sharing the keyword).
-    keyword_load_deferrals: HashMap<String, Instant>,
+    keyword_load_deferrals: KeywordLoadDeferrals,
     next_cursor: usize,
 }
 
@@ -123,7 +165,7 @@ impl KadPublishSchedule {
         Self {
             clock_epoch: Instant::now(),
             files: HashMap::new(),
-            keyword_load_deferrals: HashMap::new(),
+            keyword_load_deferrals: KeywordLoadDeferrals::default(),
             next_cursor: 0,
         }
     }
@@ -146,37 +188,75 @@ impl KadPublishSchedule {
     /// keyword itself is not load-deferred (oracle `CIndexed::SendStoreRequest`
     /// refuses a keyword with a live load entry).
     pub(crate) fn keyword_due(&self, file_hash: &str, keyword: &str, now: Instant) -> bool {
-        if let Some(deferred_until) = self.keyword_load_deferrals.get(keyword)
-            && now < *deferred_until
-        {
-            return false;
-        }
-        match self
+        let last_publish = self
             .files
             .get(file_hash)
             .and_then(|state| state.keywords.get(keyword))
-            .copied()
-        {
-            None => true,
-            Some(last) => {
-                elapsed_since_publish(self.monotonic_nanos(now), last)
-                    >= KAD_KEYWORD_REPUBLISH_INTERVAL
-            }
+            .copied();
+        if last_publish.is_some_and(|last| {
+            elapsed_since_publish(self.monotonic_nanos(now), last) < KAD_KEYWORD_REPUBLISH_INTERVAL
+        }) {
+            return false;
         }
+        self.keyword_load_deferrals.by_target.is_empty()
+            || self
+                .keyword_load_deferrals
+                .by_target
+                .get(&crate::keyword_target(keyword).to_be_bytes())
+                .is_none_or(|&deadline| now >= deadline)
     }
 
     /// Apply the average `KADEMLIA2_PUBLISH_RES` load of a completed keyword
     /// store: above the oracle threshold the keyword is deferred
     /// proportionally, up to 7 days at load 100 (Search.cpp:166-167 →
-    /// `CIndexed::AddLoad`). Expired/low-load results clear nothing — the
-    /// oracle keeps existing load entries until they lapse.
-    pub(crate) fn defer_keyword_by_load(&mut self, keyword: &str, node_load: u32, now: Instant) {
+    /// `CIndexed::AddLoad`). Return the wall-clock deadline for durable storage
+    /// after applying the monotonic deadline in memory.
+    pub(crate) fn defer_keyword_by_load(
+        &mut self,
+        target: NodeId,
+        node_load: u32,
+        now: Instant,
+        wall_now_s: i64,
+    ) -> Option<MetadataKadKeywordLoadDeferral> {
         if node_load <= KEYWORD_LOAD_DEFER_THRESHOLD {
-            return;
+            return None;
         }
-        let deferral = KEYWORD_LOAD_DEFER_FULL.mul_f64(f64::from(node_load.min(100)) / 100.0);
+        let seconds = KEYWORD_LOAD_DEFER_FULL_SECS * u64::from(node_load.min(100)) / 100;
+        let target_node_id = target.to_be_bytes();
+        self.prune_keyword_load_deferrals(now);
         self.keyword_load_deferrals
-            .insert(keyword.to_string(), now + deferral);
+            .insert(
+                target_node_id,
+                now + Duration::from_secs(seconds),
+                KAD_KEYWORD_LOAD_DEFERRAL_LIMIT,
+            )
+            .then_some(MetadataKadKeywordLoadDeferral {
+                target_node_id,
+                deferred_until_s: wall_now_s.saturating_add(seconds as i64),
+            })
+    }
+
+    pub(crate) fn hydrate_keyword_load_deferral(
+        &mut self,
+        deferral: MetadataKadKeywordLoadDeferral,
+        now: Instant,
+        wall_now_s: i64,
+    ) {
+        let remaining = deferral.deferred_until_s.saturating_sub(wall_now_s);
+        if remaining > 0 {
+            // WHY: A backward wall-clock adjustment must never restore more
+            // than the original seven-day monotonic deferral.
+            let seconds = (remaining as u64).min(KEYWORD_LOAD_DEFER_FULL_SECS);
+            self.keyword_load_deferrals.insert(
+                deferral.target_node_id,
+                now + Duration::from_secs(seconds),
+                KAD_KEYWORD_LOAD_DEFERRAL_LIMIT,
+            );
+        }
+    }
+
+    pub(crate) fn prune_keyword_load_deferrals(&mut self, now: Instant) {
+        self.keyword_load_deferrals.prune(now);
     }
 
     /// Whether the file's source publish is due (never published, or the 5h
@@ -483,26 +563,83 @@ mod tests {
     fn keyword_load_defers_republish_proportionally_and_across_files() {
         let mut sched = KadPublishSchedule::new();
         let t0 = Instant::now();
+        let wall_now_s = 1_700_000_000;
+        let target = crate::keyword_target(KEYWORD);
         sched.mark_keyword_published(HASH, KEYWORD, t0);
 
         // Load at/below the oracle threshold (20): no deferral recorded.
-        sched.defer_keyword_by_load(KEYWORD, 20, t0);
+        assert!(
+            sched
+                .defer_keyword_by_load(target, 20, t0, wall_now_s)
+                .is_none()
+        );
         let base_due = t0 + KAD_KEYWORD_REPUBLISH_INTERVAL;
         assert!(sched.keyword_due(HASH, KEYWORD, base_due));
+        assert_eq!(
+            sched
+                .defer_keyword_by_load(target, 21, t0, wall_now_s)
+                .unwrap()
+                .deferred_until_s,
+            wall_now_s + 127_008,
+        );
 
         // Load 50 -> deferred 3.5 days from completion (7d * 50/100), which
         // outlasts the base 24h interval, and applies to EVERY file sharing
         // the keyword (oracle AddLoad keys on the keyword target).
-        sched.defer_keyword_by_load(KEYWORD, 50, t0);
+        assert!(
+            sched
+                .defer_keyword_by_load(target, 50, t0, wall_now_s)
+                .is_some()
+        );
         assert!(!sched.keyword_due(HASH, KEYWORD, base_due));
         assert!(!sched.keyword_due("otherfilehash", KEYWORD, base_due));
         let after_deferral = t0 + Duration::from_secs(7 * 24 * 60 * 60 / 2);
         assert!(sched.keyword_due(HASH, KEYWORD, after_deferral));
 
         // Load is clamped at 100: never defers beyond 7 days.
-        sched.defer_keyword_by_load(KEYWORD, 250, t0);
+        assert_eq!(
+            sched
+                .defer_keyword_by_load(target, 250, t0, wall_now_s)
+                .unwrap()
+                .deferred_until_s,
+            wall_now_s + 604_800,
+        );
+        assert!(
+            sched
+                .defer_keyword_by_load(target, 50, t0, wall_now_s)
+                .is_none()
+        );
         assert!(!sched.keyword_due(HASH, KEYWORD, t0 + Duration::from_secs(6 * 24 * 60 * 60)));
         assert!(sched.keyword_due(HASH, KEYWORD, t0 + Duration::from_secs(7 * 24 * 60 * 60)));
+    }
+
+    #[test]
+    fn keyword_load_deferrals_bound_capacity_and_prune_in_deadline_order() {
+        let starts = KEYWORD_LOAD_DEFER_FULL_SECS as usize
+            / crate::KAD_SHARED_FILE_PUBLISH_TICK_SECS as usize
+            * crate::KAD_KEYWORD_PUBLISH_BUDGET;
+        assert_eq!(
+            KAD_KEYWORD_LOAD_DEFERRAL_LIMIT,
+            starts + 1 + crate::KAD_KEYWORD_PUBLISH_IN_FLIGHT_CAP
+        );
+
+        let mut deferrals = KeywordLoadDeferrals::default();
+        let start = Instant::now();
+        let earlier = start + Duration::from_secs(10);
+        let later = start + Duration::from_secs(20);
+        assert!(deferrals.insert([1; 16], earlier, 2));
+        assert!(deferrals.insert([2; 16], later, 2));
+        assert!(!deferrals.insert([3; 16], start, 2));
+        assert!(deferrals.insert([3; 16], earlier, 2)); // ties retain higher canonical target
+        assert!(!deferrals.by_target.contains_key(&[1; 16]));
+        assert_eq!(deferrals.by_target.len(), 2);
+        assert_eq!(deferrals.by_deadline.len(), 2);
+        deferrals.prune(earlier);
+        assert_eq!(deferrals.by_target.len(), 1);
+        assert!(deferrals.by_target.contains_key(&[2; 16]));
+        deferrals.prune(later);
+        assert!(deferrals.by_target.is_empty());
+        assert!(deferrals.by_deadline.is_empty());
     }
 
     #[test]

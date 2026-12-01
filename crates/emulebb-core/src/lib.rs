@@ -85,7 +85,7 @@ use emulebb_kad_dht::{
 use emulebb_kad_dht::{SearchResult as KadSearchResult, SourceResult};
 use emulebb_kad_proto::tag_name;
 use emulebb_kad_proto::{
-    CallbackReq, Ed2kHash, FindBuddyReq, FindBuddyRes, HelloResAck, KAD_VERSION, KadPacket,
+    CallbackReq, Ed2kHash, FindBuddyReq, FindBuddyRes, HelloResAck, KAD_VERSION, KadPacket, NodeId,
     PublishRes, Tag, TagValue, packet::ContactEntry,
 };
 #[cfg(test)]
@@ -3320,6 +3320,7 @@ const KAD_SHARED_FILE_PUBLISH_TICK_SECS: u64 = 2;
 /// Cadence of the periodic `kad_publish_snapshot` diag_event (A5), kept well above
 /// the fast publish tick so the log time-series is sampled, not flooded.
 const KAD_PUBLISH_SNAPSHOT_INTERVAL_SECS: u64 = 30;
+const KAD_KEYWORD_LOAD_DEFERRAL_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 /// Upper bound on files inspected in one Kad publish cycle. A large library may
 /// need several rounds to drain; this keeps each async loop slice bounded while
 /// the rotating cursor prevents first-file starvation.
@@ -3379,9 +3380,8 @@ impl KadSharedPublishKind {
 struct KadSharedPublishOutcome {
     kind: KadSharedPublishKind,
     file_hashes: Vec<String>,
-    /// The published keyword (`Keyword` kind only), so the drain can apply the
-    /// oracle load deferral to it.
-    keyword: Option<String>,
+    /// Keyword term and the canonical target used by the completed store request.
+    keyword: Option<(String, NodeId)>,
     started_at: Instant,
     result: Result<PublishAttemptStats, KadSharedPublishError>,
 }
@@ -3473,10 +3473,29 @@ async fn run_kad_shared_file_publish_loop(
 ) {
     let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
     hydrate_kad_outbound_publish_schedule(&runtime.metadata_store, &mut schedule);
+    if let Err(error) = restore_kad_keyword_load_deferrals(
+        &runtime.metadata_store,
+        &mut schedule,
+        Instant::now(),
+        Utc::now().timestamp(),
+    ) {
+        tracing::warn!("failed to restore Kad keyword load deferrals: {error:#}");
+    }
     let mut publish_tasks = JoinSet::new();
     let mut active_counts = KadSharedPublishActiveCounts::default();
     let mut last_publish_snapshot = std::time::Instant::now();
+    let mut last_load_deferral_prune = Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
+        if last_load_deferral_prune.elapsed() >= KAD_KEYWORD_LOAD_DEFERRAL_PRUNE_INTERVAL {
+            last_load_deferral_prune = Instant::now();
+            schedule.prune_keyword_load_deferrals(last_load_deferral_prune);
+            if let Err(error) = runtime
+                .metadata_store
+                .prune_kad_keyword_load_deferrals(Utc::now().timestamp())
+            {
+                tracing::warn!("failed to prune Kad keyword load deferrals: {error:#}");
+            }
+        }
         if !runtime.dht.is_bootstrapped() {
             let in_flight_budget = kad_shared_file_publish_in_flight_budget(&runtime);
             let available_search_permits = runtime.dht.available_search_permits();
@@ -3575,6 +3594,40 @@ fn hydrate_kad_outbound_publish_schedule(
     for publish in persisted.publishes {
         schedule.hydrate_published(publish, wall_now_s, instant_now);
     }
+}
+
+fn restore_kad_keyword_load_deferrals(
+    store: &MetadataStore,
+    schedule: &mut kad_publish_schedule::KadPublishSchedule,
+    now: Instant,
+    wall_now_s: i64,
+) -> Result<()> {
+    for deferral in store.load_kad_keyword_load_deferrals(wall_now_s)? {
+        schedule.hydrate_keyword_load_deferral(deferral, now, wall_now_s);
+    }
+    Ok(())
+}
+
+fn apply_kad_keyword_load_feedback(
+    store: &MetadataStore,
+    schedule: &mut kad_publish_schedule::KadPublishSchedule,
+    target: NodeId,
+    stats: PublishAttemptStats,
+    now: Instant,
+    wall_now_s: i64,
+) -> Result<bool> {
+    // Load samples count individual valid STORE replies. The contact total
+    // rounds down partial multi-packet keyword stores.
+    if stats.load_responses == 0 {
+        return Ok(false);
+    }
+    let Some(deferral) = schedule.defer_keyword_by_load(target, stats.node_load(), now, wall_now_s)
+    else {
+        return Ok(false);
+    };
+    // WHY: A storage failure must not allow this process to republish a hot target.
+    store.record_kad_keyword_load_deferral(deferral, wall_now_s)?;
+    Ok(true)
 }
 
 fn persist_kad_outbound_publish(
@@ -4209,7 +4262,7 @@ async fn publish_kad_due_shared_files(
                         KadSharedPublishOutcome {
                             kind: KadSharedPublishKind::Keyword,
                             file_hashes: keyword_file_hashes,
-                            keyword: Some(keyword),
+                            keyword: Some((keyword, keyword_hash)),
                             started_at,
                             result: match result {
                                 Ok(stats) => Ok(stats),
@@ -4438,11 +4491,12 @@ async fn drain_completed_kad_publish_tasks(
         };
         let elapsed_ms = outcome.started_at.elapsed().as_millis() as u64;
         let primary_file_hash = outcome.file_hashes.first().cloned().unwrap_or_default();
+        let keyword = outcome.keyword.as_ref().map(|(term, _)| term.as_str());
         active_counts.finished(outcome.kind);
         match outcome.result {
             Ok(stats) => match outcome.kind {
                 KadSharedPublishKind::Keyword => {
-                    if let Some(keyword) = outcome.keyword.as_deref() {
+                    if let Some(keyword) = keyword {
                         runtime.file_publication.keyword_finished(
                             &outcome.file_hashes,
                             keyword,
@@ -4458,15 +4512,24 @@ async fn drain_completed_kad_publish_tasks(
                     // Oracle load feedback (Search.cpp:166-167): a hot keyword
                     // (average answering-node load > 20) is deferred up to 7
                     // days instead of republishing on the base interval.
-                    if let Some(keyword) = outcome.keyword.as_deref() {
-                        let node_load = stats.node_load();
-                        schedule.defer_keyword_by_load(keyword, node_load, Instant::now());
-                        if node_load > 20 {
-                            tracing::debug!(
-                                keyword,
-                                node_load,
+                    if let Some((term, target)) = &outcome.keyword {
+                        match apply_kad_keyword_load_feedback(
+                            &runtime.metadata_store,
+                            schedule,
+                            *target,
+                            stats,
+                            Instant::now(),
+                            Utc::now().timestamp(),
+                        ) {
+                            Ok(true) => tracing::debug!(
+                                keyword = term.as_str(),
+                                node_load = stats.node_load(),
                                 "Kad keyword republish load-deferred (oracle AddLoad)"
-                            );
+                            ),
+                            Ok(false) => {}
+                            Err(error) => tracing::warn!(
+                                "failed to persist Kad keyword load deferral: {error:#}"
+                            ),
                         }
                     }
                     accumulate_publish_stats(keyword_totals, stats);
@@ -4508,7 +4571,7 @@ async fn drain_completed_kad_publish_tasks(
             Err(KadSharedPublishError::Busy) => {
                 match outcome.kind {
                     KadSharedPublishKind::Keyword => {
-                        if let Some(keyword) = outcome.keyword.as_deref() {
+                        if let Some(keyword) = keyword {
                             runtime
                                 .file_publication
                                 .keyword_busy(&outcome.file_hashes, keyword);
@@ -4529,7 +4592,7 @@ async fn drain_completed_kad_publish_tasks(
                     schedule,
                     outcome.kind,
                     &outcome.file_hashes,
-                    outcome.keyword.as_deref(),
+                    keyword,
                 );
                 diag_kad_event::publish_failure(
                     diag_publish_kind(outcome.kind),
@@ -4551,7 +4614,7 @@ async fn drain_completed_kad_publish_tasks(
                     runtime,
                     outcome.kind,
                     &outcome.file_hashes,
-                    outcome.keyword.as_deref(),
+                    keyword,
                     &primary_file_hash,
                 );
                 record_kad_publish_failure(runtime, outcome.kind, KadPublishFailureClass::TimedOut);
@@ -4575,7 +4638,7 @@ async fn drain_completed_kad_publish_tasks(
                     runtime,
                     outcome.kind,
                     &outcome.file_hashes,
-                    outcome.keyword.as_deref(),
+                    keyword,
                     &primary_file_hash,
                 );
                 record_kad_publish_failure(runtime, outcome.kind, KadPublishFailureClass::Other);

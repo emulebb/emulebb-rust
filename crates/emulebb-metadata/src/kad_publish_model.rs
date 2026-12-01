@@ -5,6 +5,17 @@ pub struct MetadataKadPublishCache {
     pub note_publishes: Vec<MetadataKadNotePublish>,
 }
 
+/// Seven days at one keyword start per two seconds, plus the boundary start
+/// and up to three earlier keyword publishes already in flight.
+pub const KAD_KEYWORD_LOAD_DEFERRAL_LIMIT: usize = 302_404;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataKadKeywordLoadDeferral {
+    /// Canonical big-endian Kad target bytes.
+    pub target_node_id: [u8; 16],
+    pub deferred_until_s: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MetadataKadOutboundPublishSchedule {
     pub publishes: Vec<MetadataKadOutboundPublish>,

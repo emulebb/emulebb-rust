@@ -3,9 +3,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     kad_publish_model::{
-        MetadataKadKeywordPublish, MetadataKadNotePublish, MetadataKadOutboundPublish,
-        MetadataKadOutboundPublishKey, MetadataKadOutboundPublishSchedule, MetadataKadPublishCache,
-        MetadataKadSourcePublish,
+        KAD_KEYWORD_LOAD_DEFERRAL_LIMIT, MetadataKadKeywordLoadDeferral, MetadataKadKeywordPublish,
+        MetadataKadNotePublish, MetadataKadOutboundPublish, MetadataKadOutboundPublishKey,
+        MetadataKadOutboundPublishSchedule, MetadataKadPublishCache, MetadataKadSourcePublish,
     },
     store::decode_fixed_hex,
 };
@@ -185,6 +185,107 @@ impl super::MetadataStore {
         }
         Ok(MetadataKadOutboundPublishSchedule { publishes })
     }
+
+    /// Record a live keyword target deadline and retain the later deadline on a collision.
+    pub fn record_kad_keyword_load_deferral(
+        &self,
+        deferral: MetadataKadKeywordLoadDeferral,
+        now_s: i64,
+    ) -> Result<()> {
+        self.record_kad_keyword_load_deferral_bounded(
+            deferral,
+            now_s,
+            KAD_KEYWORD_LOAD_DEFERRAL_LIMIT,
+        )
+    }
+
+    fn record_kad_keyword_load_deferral_bounded(
+        &self,
+        deferral: MetadataKadKeywordLoadDeferral,
+        now_s: i64,
+        limit: usize,
+    ) -> Result<()> {
+        if deferral.deferred_until_s <= now_s {
+            return Ok(());
+        }
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        prune_kad_keyword_load_deferrals_in(&tx, now_s)?;
+        let target = &deferral.target_node_id[..];
+        let until = deferral.deferred_until_s;
+        if tx.execute(
+            "UPDATE kad_keyword_load_deferrals SET deferred_until_s = max(deferred_until_s, ?2)
+             WHERE target_node_id = ?1",
+            params![target, until],
+        )? != 0
+        {
+            return tx.commit().map_err(Into::into);
+        }
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM kad_keyword_load_deferrals",
+            [],
+            |row| row.get(0),
+        )?;
+        if count >= i64::try_from(limit)? {
+            let evicted = tx.execute(
+                "DELETE FROM kad_keyword_load_deferrals WHERE target_node_id = (
+                     SELECT target_node_id FROM kad_keyword_load_deferrals
+                     WHERE (deferred_until_s, target_node_id) < (?2, ?1)
+                     ORDER BY deferred_until_s, target_node_id LIMIT 1
+                 )",
+                params![target, until],
+            )?;
+            if evicted == 0 {
+                return tx.commit().map_err(Into::into);
+            }
+        }
+        tx.execute(
+            "INSERT INTO kad_keyword_load_deferrals(target_node_id, deferred_until_s)
+             VALUES (?1, ?2)",
+            params![target, until],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Restore only live deadlines, removing expired rows before returning.
+    pub fn load_kad_keyword_load_deferrals(
+        &self,
+        now_s: i64,
+    ) -> Result<Vec<MetadataKadKeywordLoadDeferral>> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        prune_kad_keyword_load_deferrals_in(&tx, now_s)?;
+        let deferrals = {
+            let mut stmt = tx.prepare(
+                "SELECT target_node_id, deferred_until_s FROM kad_keyword_load_deferrals
+                 ORDER BY deferred_until_s DESC, target_node_id DESC LIMIT ?1",
+            )?;
+            let rows =
+                stmt.query_map([i64::try_from(KAD_KEYWORD_LOAD_DEFERRAL_LIMIT)?], |row| {
+                    Ok(MetadataKadKeywordLoadDeferral {
+                        target_node_id: row.get(0)?,
+                        deferred_until_s: row.get(1)?,
+                    })
+                })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok(deferrals)
+    }
+
+    pub fn prune_kad_keyword_load_deferrals(&self, now_s: i64) -> Result<()> {
+        let conn = self.connection()?;
+        prune_kad_keyword_load_deferrals_in(&conn, now_s)
+    }
+}
+
+fn prune_kad_keyword_load_deferrals_in(conn: &Connection, now_s: i64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM kad_keyword_load_deferrals WHERE deferred_until_s <= ?1",
+        [now_s],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn delete_kad_outbound_publish_in(
@@ -481,5 +582,63 @@ mod tests {
             .collect();
         assert_eq!(keywords, ["\0", "\0edge", " ", "café"]);
         assert_eq!(persisted.publishes.len(), 6);
+    }
+
+    #[test]
+    fn kad_keyword_load_deferrals_keep_the_longest_deadlines_within_capacity() {
+        let store = MetadataStore::in_memory().unwrap();
+        let deadline = |target, ends| MetadataKadKeywordLoadDeferral {
+            target_node_id: [target; 16],
+            deferred_until_s: ends,
+        };
+        let write = |target, ends| {
+            store
+                .record_kad_keyword_load_deferral_bounded(deadline(target, ends), 10, 2)
+                .unwrap();
+        };
+        write(1, 20);
+        write(2, 30);
+        write(3, 15);
+        assert_eq!(
+            store.load_kad_keyword_load_deferrals(10).unwrap(),
+            [deadline(2, 30), deadline(1, 20)],
+        );
+        write(3, 20);
+        write(3, 25);
+        write(3, 11);
+        write(4, 10); // equality has already expired
+        assert_eq!(
+            store.load_kad_keyword_load_deferrals(10).unwrap(),
+            [deadline(2, 30), deadline(3, 25)],
+        );
+        store.prune_kad_keyword_load_deferrals(25).unwrap();
+        assert_eq!(
+            store.load_kad_keyword_load_deferrals(10).unwrap(),
+            [deadline(2, 30)]
+        );
+        assert!(
+            store
+                .load_kad_keyword_load_deferrals(30)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .load_kad_keyword_load_deferrals(10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn kad_keyword_load_deferrals_sql_requires_canonical_target_and_expiry() {
+        let store = MetadataStore::in_memory().unwrap();
+        let connection = store.connection().unwrap();
+        for (target, expiry) in [(&[0_u8; 15][..], 100), (&[0_u8; 16][..], 0)] {
+            assert!(connection.execute(
+                "INSERT INTO kad_keyword_load_deferrals(target_node_id, deferred_until_s) VALUES (?1, ?2)",
+                params![target, expiry],
+            ).is_err());
+        }
     }
 }
