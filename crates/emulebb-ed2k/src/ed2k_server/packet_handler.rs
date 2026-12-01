@@ -31,6 +31,24 @@ pub(super) fn log_uncorrelated_server_reject(endpoint: SocketAddr, payload_len: 
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CallbackRefusal {
+    Untagged,
+    Target(u32),
+}
+
+pub(super) fn decode_callback_refusal(payload: &[u8]) -> Option<CallbackRefusal> {
+    match payload {
+        [] => Some(CallbackRefusal::Untagged),
+        // Current eD2K-server and eNode-go name the LowID for classic callback
+        // reasons: target gone (5), target unreachable (7), or rate limited (8).
+        [a, b, c, d, 5 | 7 | 8] => Some(CallbackRefusal::Target(u32::from_le_bytes([
+            *a, *b, *c, *d,
+        ]))),
+        _ => None,
+    }
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "linear protocol orchestration flow"
@@ -365,10 +383,11 @@ pub(super) async fn handle_server_packet(
             }
         }
         OP_CALLBACK_FAIL => {
-            let attributed = packet.payload.is_empty()
-                && session
+            let attributed = decode_callback_refusal(&packet.payload).is_some_and(|refusal| {
+                session
                     .callback_requests
-                    .refuse(tokio::time::Instant::now());
+                    .refuse(refusal, tokio::time::Instant::now())
+            });
             debug!(
                 endpoint = %session.endpoint,
                 attributed,

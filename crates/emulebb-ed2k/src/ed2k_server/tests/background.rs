@@ -106,6 +106,15 @@ async fn read_source_request_frame(peer: &mut TcpStream) -> (u8, Vec<u8>) {
 
 #[tokio::test]
 async fn background_callback_writes_only_on_the_expected_server_generation() {
+    assert_background_callback_refused(Vec::new()).await;
+}
+
+#[tokio::test]
+async fn background_callback_honors_named_refusal() {
+    assert_background_callback_refused(vec![0x56, 0x34, 0x12, 0x00, 5]).await;
+}
+
+async fn assert_background_callback_refused(refusal_payload: Vec<u8>) {
     let live_endpoint = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 4661));
     let generation = 7;
     let target_low_id = 0x0012_3456;
@@ -148,23 +157,25 @@ async fn background_callback_writes_only_on_the_expected_server_generation() {
     assert_eq!(opcode, OP_CALLBACKREQUEST);
     assert_eq!(payload, target_low_id.to_le_bytes());
     let context = background_test_context(Arc::clone(&session.state), Duration::from_secs(1));
+    for payload in [vec![1], vec![0x57, 0x34, 0x12, 0x00, 5]] {
+        handle_test_server_packet(
+            &mut session,
+            Ed2kPacket {
+                opcode: OP_CALLBACK_FAIL,
+                payload,
+            },
+            &context,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(refusal.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    }
     handle_test_server_packet(
         &mut session,
         Ed2kPacket {
             opcode: OP_CALLBACK_FAIL,
-            payload: vec![1],
-        },
-        &context,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(refusal.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-    handle_test_server_packet(
-        &mut session,
-        Ed2kPacket {
-            opcode: OP_CALLBACK_FAIL,
-            payload: vec![],
+            payload: refusal_payload,
         },
         &context,
         false,

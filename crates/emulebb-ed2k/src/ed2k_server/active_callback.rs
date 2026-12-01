@@ -15,7 +15,10 @@ use crate::{
     ed2k_transfer::{Ed2kSharedEntry, IndexedSharedCatalog},
 };
 
-use super::packet_handler::{decode_id_change_payload, log_uncorrelated_server_reject};
+use super::packet_handler::{
+    CallbackRefusal, decode_callback_refusal, decode_id_change_payload,
+    log_uncorrelated_server_reject,
+};
 use super::{
     Ed2kServerState, OP_CALLBACK_FAIL, OP_CALLBACKREQUEST, OP_IDCHANGE, OP_LOGINREQUEST, OP_REJECT,
     ServerSession, ServerSessionPhase, ServerSessionRole, encode_login_request,
@@ -171,9 +174,16 @@ pub async fn request_callback_on_server(options: Ed2kCallbackRequestOptions<'_>)
                     };
                     match packet.opcode {
                         OP_CALLBACK_FAIL => {
-                            anyhow::bail!(
-                                "ED2K server {transport_endpoint} reported callback failure for client_id={client_id}"
-                            );
+                            let matching = match decode_callback_refusal(&packet.payload) {
+                                Some(CallbackRefusal::Untagged) => true,
+                                Some(CallbackRefusal::Target(target)) => target == client_id,
+                                None => false,
+                            };
+                            if matching {
+                                anyhow::bail!(
+                                    "ED2K server {transport_endpoint} reported callback failure for client_id={client_id}"
+                                );
+                            }
                         }
                         OP_REJECT => {
                             log_uncorrelated_server_reject(
@@ -232,9 +242,13 @@ mod tests {
 
     #[tokio::test]
     async fn active_callback_ignores_reject_but_honors_typed_failure() {
-        for (response_opcode, expect_success) in [
-            (super::super::OP_REJECT, true),
-            (super::super::OP_CALLBACK_FAIL, false),
+        for (response_opcode, payload, expect_success) in [
+            (super::super::OP_REJECT, &[][..], true),
+            (super::super::OP_CALLBACK_FAIL, &[], false),
+            (super::super::OP_CALLBACK_FAIL, &[7, 0, 0, 0, 5], false),
+            (super::super::OP_CALLBACK_FAIL, &[8, 0, 0, 0, 7], true),
+            (super::super::OP_CALLBACK_FAIL, &[7], true),
+            (super::super::OP_CALLBACK_FAIL, &[7, 0, 0, 0, 3], true),
         ] {
             let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
             let endpoint = listener.local_addr().unwrap();
@@ -262,7 +276,7 @@ mod tests {
                 }
                 stream
                     .write_all(
-                        &super::super::encode_packet(response_opcode, &[0x01], false).unwrap(),
+                        &super::super::encode_packet(response_opcode, payload, false).unwrap(),
                     )
                     .await
                     .unwrap();
@@ -285,7 +299,11 @@ mod tests {
             })
             .await;
 
-            assert_eq!(result.is_ok(), expect_success);
+            assert_eq!(
+                result.is_ok(),
+                expect_success,
+                "{response_opcode:#x} {payload:?}: {result:?}"
+            );
             server_task.abort();
         }
     }
