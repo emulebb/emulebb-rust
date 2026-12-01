@@ -491,7 +491,7 @@ mod tests {
             database
                 .query_row(
                     "SELECT uploaded_bytes, downloaded_bytes, first_seen_at_s, last_seen_at_s
-                     FROM peers WHERE user_hash = ?1",
+                     FROM peer_credits WHERE user_hash = ?1",
                     [user.as_slice()],
                     |row| {
                         Ok((
@@ -507,7 +507,7 @@ mod tests {
         let before = stored_row();
         database
             .execute_batch(
-                "CREATE TRIGGER synthetic_peer_settlement_failure BEFORE INSERT ON peers
+                "CREATE TRIGGER synthetic_peer_settlement_failure BEFORE INSERT ON peer_credits
              BEGIN SELECT RAISE(ABORT, 'synthetic peer settlement failure'); END;",
             )
             .unwrap();

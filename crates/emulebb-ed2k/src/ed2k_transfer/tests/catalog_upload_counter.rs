@@ -240,7 +240,8 @@ async fn accepted_stint_checkpoint_failure_preserves_credit_bytes_and_exactly_on
     assert_eq!(totals(), (0, 0), "the entire batch rolls back together");
     assert_eq!(
         database
-            .query_row("SELECT count(*) FROM peers", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM peer_credits", [], |r| r
+                .get::<_, i64>(0))
             .unwrap(),
         0
     );
@@ -663,7 +664,8 @@ async fn cached_client_session_demand_survives_rejected_sql_write() {
     );
     assert_eq!(
         database
-            .query_row("SELECT count(*) FROM peers", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM peer_credits", [], |r| r
+                .get::<_, i64>(0))
             .unwrap(),
         0
     );
@@ -694,7 +696,7 @@ async fn cached_client_session_demand_survives_rejected_sql_write() {
     );
     assert_eq!(
         database
-            .query_row("SELECT uploaded_bytes FROM peers", [], |r| r
+            .query_row("SELECT uploaded_bytes FROM peer_credits", [], |r| r
                 .get::<_, i64>(0))
             .unwrap(),
         3

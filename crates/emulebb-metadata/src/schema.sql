@@ -800,36 +800,15 @@ CREATE TABLE servers (
 CREATE UNIQUE INDEX servers_live_endpoint_idx ON servers(address,port) WHERE deleted_at_s IS NULL;
 CREATE INDEX servers_live_id_idx ON servers(id) WHERE deleted_at_s IS NULL;
 
-CREATE TABLE peers (
-    id INTEGER PRIMARY KEY,
-    user_hash BLOB CHECK(user_hash IS NULL OR length(user_hash) = 16),
-    client_id TEXT,
-    user_name TEXT NOT NULL DEFAULT '',
-    client_software TEXT NOT NULL DEFAULT '',
-    client_mod TEXT NOT NULL DEFAULT '',
-    last_address TEXT,
-    last_tcp_port INTEGER CHECK(last_tcp_port IS NULL OR last_tcp_port BETWEEN 1 AND 65535),
-    last_udp_port INTEGER CHECK(last_udp_port IS NULL OR last_udp_port BETWEEN 1 AND 65535),
-    low_id INTEGER NOT NULL DEFAULT 0 CHECK(low_id IN (0, 1)),
-    secure_ident_state TEXT NOT NULL DEFAULT '',
-    -- Verified secure-identification public key bound to this peer on the first
-    -- successful secure-ident verify (eMule CClientCredits abySecureIdent[80] +
-    -- nKeySize, persisted in clients.met). A later verify with a DIFFERENT key
-    -- for the same user hash wipes this peer's credits (anti-takeover,
-    -- ClientCredits.cpp:338-356 CClientCredits::Verified).
-    secure_ident_pubkey BLOB,
-    secure_ident_pubkey_len INTEGER NOT NULL DEFAULT 0 CHECK(secure_ident_pubkey_len BETWEEN 0 AND 80),
-    friend INTEGER NOT NULL DEFAULT 0 CHECK(friend IN (0, 1)),
-    banned INTEGER NOT NULL DEFAULT 0 CHECK(banned IN (0, 1)),
+CREATE TABLE peer_credits (
+    user_hash BLOB PRIMARY KEY NOT NULL CHECK(length(user_hash) = 16),
+    -- The first successfully verified secure-ident key is pinned to the credit account.
+    secure_ident_pubkey BLOB CHECK(secure_ident_pubkey IS NULL OR length(secure_ident_pubkey) BETWEEN 1 AND 80),
     uploaded_bytes INTEGER NOT NULL DEFAULT 0 CHECK(uploaded_bytes >= 0),
     downloaded_bytes INTEGER NOT NULL DEFAULT 0 CHECK(downloaded_bytes >= 0),
     first_seen_at_s INTEGER NOT NULL CHECK(first_seen_at_s >= 0),
-    last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0),
-    CHECK((secure_ident_pubkey IS NULL AND secure_ident_pubkey_len = 0)
-          OR (secure_ident_pubkey IS NOT NULL AND length(secure_ident_pubkey) = secure_ident_pubkey_len
-              AND secure_ident_pubkey_len BETWEEN 1 AND 80)),
-    UNIQUE(user_hash)
-) STRICT;
+    last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE download_job_sources (
     id INTEGER PRIMARY KEY,

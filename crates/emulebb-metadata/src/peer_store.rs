@@ -40,7 +40,7 @@ impl super::MetadataStore {
         let now = unix_s();
         self.connection()?.execute(
             r#"
-            INSERT INTO peers(
+            INSERT INTO peer_credits(
                 user_hash, uploaded_bytes, downloaded_bytes, first_seen_at_s, last_seen_at_s
             )
             VALUES (?1, ?2, ?3, ?4, ?4)
@@ -65,7 +65,7 @@ impl super::MetadataStore {
             .prepare_cached(
                 r#"
                 SELECT lower(hex(user_hash)), uploaded_bytes, downloaded_bytes
-                FROM peers
+                FROM peer_credits
                 WHERE user_hash = ?1
                 "#,
             )?
@@ -94,7 +94,7 @@ impl super::MetadataStore {
             .prepare_cached(
                 r#"
                 SELECT uploaded_bytes, downloaded_bytes
-                FROM peers
+                FROM peer_credits
                 WHERE user_hash = ?1
                 "#,
             )?
@@ -110,7 +110,7 @@ impl super::MetadataStore {
         let downloaded_bytes = current.1.saturating_add(downloaded_delta);
         tx.prepare_cached(
             r#"
-            INSERT INTO peers(
+            INSERT INTO peer_credits(
                 user_hash, uploaded_bytes, downloaded_bytes, first_seen_at_s, last_seen_at_s
             )
             VALUES (?1, ?2, ?3, ?4, ?4)
@@ -150,7 +150,7 @@ impl super::MetadataStore {
                 .prepare_cached(
                     r#"
                     SELECT uploaded_bytes, downloaded_bytes
-                    FROM peers
+                    FROM peer_credits
                     WHERE user_hash = ?1
                     "#,
                 )?
@@ -164,7 +164,7 @@ impl super::MetadataStore {
                 .unwrap_or((0, 0));
             tx.prepare_cached(
                 r#"
-                INSERT INTO peers(
+                INSERT INTO peer_credits(
                     user_hash, uploaded_bytes, downloaded_bytes, first_seen_at_s, last_seen_at_s
                 )
                 VALUES (?1, ?2, ?3, ?4, ?4)
@@ -213,7 +213,7 @@ impl super::MetadataStore {
         const CREDIT_AGE_LIMIT_S: i64 = 150 * 24 * 60 * 60;
         let cutoff = now_s.saturating_sub(CREDIT_AGE_LIMIT_S);
         let pruned = self.connection()?.execute(
-            "DELETE FROM peers WHERE last_seen_at_s < ?1",
+            "DELETE FROM peer_credits WHERE last_seen_at_s < ?1",
             params![cutoff],
         )?;
         Ok(pruned)
@@ -227,7 +227,7 @@ impl super::MetadataStore {
             .prepare_cached(
                 r#"
                 SELECT secure_ident_pubkey
-                FROM peers
+                FROM peer_credits
                 WHERE user_hash = ?1
                 "#,
             )?
@@ -268,7 +268,7 @@ impl super::MetadataStore {
             .query_row(
                 r#"
                 SELECT secure_ident_pubkey, downloaded_bytes
-                FROM peers
+                FROM peer_credits
                 WHERE user_hash = ?1
                 "#,
                 params![user_hash_bytes],
@@ -281,7 +281,6 @@ impl super::MetadataStore {
             .and_then(|(key, _)| key)
             .filter(|key| !key.is_empty());
 
-        let key_len = i64::try_from(public_key.len()).unwrap_or(i64::MAX);
         let outcome = match bound_key {
             Some(stored) => (false, false, stored),
             None if prior_downloaded > 0 => {
@@ -289,15 +288,14 @@ impl super::MetadataStore {
                 // unsecured: wipe it (eMule Verified, ClientCredits.cpp:345-350).
                 tx.execute(
                     r#"
-                    UPDATE peers
+                    UPDATE peer_credits
                     SET secure_ident_pubkey = ?2,
-                        secure_ident_pubkey_len = ?3,
                         uploaded_bytes = 1,
                         downloaded_bytes = 1,
-                        last_seen_at_s = ?4
+                        last_seen_at_s = ?3
                     WHERE user_hash = ?1
                     "#,
-                    params![user_hash_bytes, public_key, key_len, now],
+                    params![user_hash_bytes, public_key, now],
                 )?;
                 (true, true, public_key.to_vec())
             }
@@ -306,17 +304,16 @@ impl super::MetadataStore {
                 // credits â€” there is nothing accumulated to wipe.
                 tx.execute(
                     r#"
-                    INSERT INTO peers(
-                        user_hash, secure_ident_pubkey, secure_ident_pubkey_len,
+                    INSERT INTO peer_credits(
+                        user_hash, secure_ident_pubkey,
                         first_seen_at_s, last_seen_at_s
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?4)
+                    VALUES (?1, ?2, ?3, ?3)
                     ON CONFLICT(user_hash) DO UPDATE SET
                         secure_ident_pubkey = excluded.secure_ident_pubkey,
-                        secure_ident_pubkey_len = excluded.secure_ident_pubkey_len,
                         last_seen_at_s = excluded.last_seen_at_s
                     "#,
-                    params![user_hash_bytes, public_key, key_len, now],
+                    params![user_hash_bytes, public_key, now],
                 )?;
                 (true, false, public_key.to_vec())
             }
@@ -354,7 +351,7 @@ mod tests {
         let conn = store.connection().unwrap();
         let times: (i64, i64) = conn
             .query_row(
-                "SELECT min(first_seen_at_s),max(last_seen_at_s) FROM peers",
+                "SELECT min(first_seen_at_s),max(last_seen_at_s) FROM peer_credits",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -362,7 +359,7 @@ mod tests {
         assert!(before <= times.0 && times.0 <= times.1 && times.1 <= unix_s());
         for (n, last_seen) in [(1u8, 99), (2, 100), (3, 101)] {
             conn.execute(
-                "UPDATE peers SET last_seen_at_s=?2 WHERE user_hash=?1",
+                "UPDATE peer_credits SET last_seen_at_s=?2 WHERE user_hash=?1",
                 params![&[n; 16][..], last_seen],
             )
             .unwrap();
@@ -509,7 +506,7 @@ mod tests {
             .connection()
             .unwrap()
             .execute(
-                "UPDATE peers SET last_seen_at_s = ?1 WHERE user_hash = ?2",
+                "UPDATE peer_credits SET last_seen_at_s = ?1 WHERE user_hash = ?2",
                 params![cutoff, stale_bytes],
             )
             .unwrap();
@@ -610,7 +607,8 @@ mod tests {
             store
                 .connection()
                 .unwrap()
-                .query_row("SELECT count(*) FROM peers", [], |r| r.get::<_, i64>(0))
+                .query_row("SELECT count(*) FROM peer_credits", [], |r| r
+                    .get::<_, i64>(0))
                 .unwrap(),
             0
         );
