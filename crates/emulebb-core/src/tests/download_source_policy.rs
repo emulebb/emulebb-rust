@@ -56,7 +56,7 @@ async fn solicited_sx2_low_ids_dispatch_to_their_own_servers() {
     network.kad_bind_addr = bind_addr;
     network.p2p_bind_ip = None;
     network.egress_route = EgressRoute::DirectSystemRoute;
-    network.vpn_guard.mode = "off".into();
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
     network.ed2k.egress_route = EgressRoute::DirectSystemRoute;
     network.ed2k.server_endpoints = servers.iter().map(ToString::to_string).collect();
     network.ed2k.callback_timeout_secs = 10;

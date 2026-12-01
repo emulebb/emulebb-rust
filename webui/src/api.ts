@@ -648,7 +648,7 @@ export type VpnGuardProbeStatus = {
 export type VpnGuardStatus = {
   enabled?: boolean;
   mode?: VpnGuardMode;
-  allowedPublicIpCidrs?: string;
+  allowedPublicIpCidrs?: string[];
   startupBlocked?: boolean;
   startupBlockReason?: string;
   publicIp?: string | null;
@@ -685,18 +685,20 @@ export type NetworkStatus = {
   [key: string]: unknown;
 };
 
+export type NatBackend = "pcp-natpmp" | "upnp";
+
 export type NatMapping = {
   name?: string;
   protocol?: string;
   localAddr?: string;
   externalAddr?: string;
   leaseExpiresInSecs?: number;
-  backend?: string;
+  backend?: NatBackend;
   [key: string]: unknown;
 };
 
 export type NatGateway = {
-  backend?: string;
+  backend?: NatBackend;
   controlUrl?: string;
   localIp?: string | null;
   gatewayIp?: string | null;
@@ -707,7 +709,7 @@ export type NatGateway = {
 export type NatStatus = {
   enabled?: boolean;
   gatewayDiscovered?: boolean;
-  backend?: string | null;
+  backend?: NatBackend | null;
   protocol?: string | null;
   bindIp?: string | null;
   pcpServerIp?: string | null;

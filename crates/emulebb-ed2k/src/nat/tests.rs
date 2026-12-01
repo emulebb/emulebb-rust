@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 
 struct FakeProvider {
-    name: &'static str,
+    backend: NatBackend,
     failures_before_success: AtomicUsize,
     reconcile_calls: AtomicUsize,
     release_calls: AtomicUsize,
@@ -11,8 +11,8 @@ struct FakeProvider {
 
 #[async_trait]
 impl PortMappingProvider for FakeProvider {
-    fn name(&self) -> &'static str {
-        self.name
+    fn backend(&self) -> NatBackend {
+        self.backend
     }
 
     async fn reconcile(
@@ -34,7 +34,7 @@ impl PortMappingProvider for FakeProvider {
         guard.ssdp_local_port = config.ssdp_local_port;
         guard.external_ip_override = config.external_ip_override.clone();
         guard.gateway_discovered = config.igd_ip.is_some();
-        guard.backend = Some(self.name.to_string());
+        guard.backend = Some(self.backend);
         guard.mappings = mappings
             .iter()
             .map(|spec| MappedEndpoint {
@@ -43,7 +43,7 @@ impl PortMappingProvider for FakeProvider {
                 local_addr: spec.local_addr,
                 external_addr: spec.local_addr,
                 lease_expires_in_secs: config.lease_duration_secs,
-                backend: self.name.to_string(),
+                backend: self.backend,
             })
             .collect();
         guard.observed_external_addresses = config
@@ -79,10 +79,7 @@ fn sample_mapping() -> MappingSpec {
 fn default_nat_config_prefers_pcp_natpmp_then_miniupnpc() {
     assert_eq!(
         NatConfig::default().backend_order,
-        vec![
-            PCP_NATPMP_BACKEND.to_string(),
-            UPNP_MINIUPNPC_BACKEND.to_string()
-        ]
+        vec![NatBackend::PcpNatpmp, NatBackend::Upnp]
     );
 }
 
@@ -90,16 +87,10 @@ fn default_nat_config_prefers_pcp_natpmp_then_miniupnpc() {
 fn built_in_providers_use_explicit_backend_ids() {
     let provider_names = built_in_port_mapping_providers()
         .into_iter()
-        .map(|provider| provider.name().to_string())
+        .map(|provider| provider.backend())
         .collect::<Vec<_>>();
 
-    assert_eq!(
-        provider_names,
-        [
-            PCP_NATPMP_BACKEND.to_string(),
-            UPNP_MINIUPNPC_BACKEND.to_string()
-        ]
-    );
+    assert_eq!(provider_names, [NatBackend::PcpNatpmp, NatBackend::Upnp]);
 }
 
 #[tokio::test]
@@ -122,9 +113,9 @@ async fn disabled_start_records_config_status_without_task() {
 }
 
 #[tokio::test]
-async fn reconcile_once_empty_backend_order_uses_pcp_natpmp() {
+async fn reconcile_once_uses_configured_default_order() {
     let provider = Arc::new(FakeProvider {
-        name: PCP_NATPMP_BACKEND,
+        backend: NatBackend::PcpNatpmp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
@@ -132,7 +123,6 @@ async fn reconcile_once_empty_backend_order_uses_pcp_natpmp() {
     let status = Arc::new(RwLock::new(NatStatus::default()));
     let config = NatConfig {
         enabled: true,
-        backend_order: Vec::new(),
         bind_ip: Some("192.0.2.10".to_string()),
         igd_ip: Some("192.0.2.1".to_string()),
         external_ip_override: Some("203.0.113.10".to_string()),
@@ -149,7 +139,7 @@ async fn reconcile_once_empty_backend_order_uses_pcp_natpmp() {
     .unwrap();
 
     let status = status.read().await.clone();
-    assert_eq!(status.backend.as_deref(), Some(PCP_NATPMP_BACKEND));
+    assert_eq!(status.backend, Some(NatBackend::PcpNatpmp));
     assert_eq!(status.bind_ip.as_deref(), Some("192.0.2.10"));
     assert_eq!(status.igd_ip.as_deref(), Some("192.0.2.1"));
     assert_eq!(status.observed_external_addresses, ["203.0.113.10"]);
@@ -159,13 +149,13 @@ async fn reconcile_once_empty_backend_order_uses_pcp_natpmp() {
 #[tokio::test]
 async fn reconcile_once_falls_back_to_miniupnpc_backend() {
     let pcp_natpmp = Arc::new(FakeProvider {
-        name: PCP_NATPMP_BACKEND,
+        backend: NatBackend::PcpNatpmp,
         failures_before_success: AtomicUsize::new(1),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
     });
     let miniupnpc = Arc::new(FakeProvider {
-        name: UPNP_MINIUPNPC_BACKEND,
+        backend: NatBackend::Upnp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
@@ -186,42 +176,20 @@ async fn reconcile_once_falls_back_to_miniupnpc_backend() {
 
     assert_eq!(pcp_natpmp.reconcile_calls.load(Ordering::SeqCst), 1);
     assert_eq!(miniupnpc.reconcile_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        status.read().await.backend.as_deref(),
-        Some(UPNP_MINIUPNPC_BACKEND)
-    );
-}
-
-#[tokio::test]
-async fn reconcile_once_rejects_retired_backend() {
-    let status = Arc::new(RwLock::new(NatStatus::default()));
-    let config = NatConfig {
-        enabled: true,
-        backend_order: vec!["upnp_rupnp".to_string()],
-        ..NatConfig::default()
-    };
-
-    let error = reconcile_once(&config, &[sample_mapping()], &[], Arc::clone(&status))
-        .await
-        .unwrap_err();
-
-    assert_eq!(
-        error.to_string(),
-        "nat.backendOrder supports only pcp_natpmp and upnp_miniupnpc; remove unsupported backend \"upnp_rupnp\" from the configuration"
-    );
+    assert_eq!(status.read().await.backend, Some(NatBackend::Upnp));
 }
 
 #[tokio::test]
 async fn stop_releases_selected_miniupnpc_backend() {
     let selected_provider = Arc::new(FakeProvider {
-        name: UPNP_MINIUPNPC_BACKEND,
+        backend: NatBackend::Upnp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
     });
     let manager = NatManagerBuilder::new(NatConfig {
         enabled: true,
-        backend_order: vec![UPNP_MINIUPNPC_BACKEND.to_string()],
+        backend_order: vec![NatBackend::Upnp],
         ..NatConfig::default()
     })
     .with_mappings(vec![sample_mapping()])
@@ -230,14 +198,14 @@ async fn stop_releases_selected_miniupnpc_backend() {
 
     {
         let mut status = manager.status.write().await;
-        status.backend = Some(UPNP_MINIUPNPC_BACKEND.to_string());
+        status.backend = Some(NatBackend::Upnp);
         status.mappings = vec![MappedEndpoint {
             name: "kad".to_string(),
             protocol: TransportProtocol::Udp,
             local_addr: "192.0.2.10:41000".parse().unwrap(),
             external_addr: "203.0.113.10:41000".parse().unwrap(),
             lease_expires_in_secs: 300,
-            backend: UPNP_MINIUPNPC_BACKEND.to_string(),
+            backend: NatBackend::Upnp,
         }];
     }
 
@@ -252,14 +220,14 @@ async fn reconcile_now_awaits_mapping_before_returning() {
     // caller can await the forwarded port BEFORE sending the eD2k login (HighID on
     // first connect). On return the mapped external port is already in status.
     let provider = Arc::new(FakeProvider {
-        name: UPNP_MINIUPNPC_BACKEND,
+        backend: NatBackend::Upnp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
     });
     let manager = NatManagerBuilder::new(NatConfig {
         enabled: true,
-        backend_order: vec![UPNP_MINIUPNPC_BACKEND.to_string()],
+        backend_order: vec![NatBackend::Upnp],
         bind_ip: Some("192.0.2.10".to_string()),
         ..NatConfig::default()
     })
@@ -272,20 +240,20 @@ async fn reconcile_now_awaits_mapping_before_returning() {
     assert_eq!(provider.reconcile_calls.load(Ordering::SeqCst), 1);
     let status = manager.status().await;
     assert_eq!(status.mappings.len(), 1);
-    assert_eq!(status.backend.as_deref(), Some(UPNP_MINIUPNPC_BACKEND));
+    assert_eq!(status.backend, Some(NatBackend::Upnp));
 }
 
 #[tokio::test]
 async fn start_waits_for_exactly_one_background_initial_reconcile() {
     let provider = Arc::new(FakeProvider {
-        name: PCP_NATPMP_BACKEND,
+        backend: NatBackend::PcpNatpmp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
     });
     let manager = NatManagerBuilder::new(NatConfig {
         enabled: true,
-        backend_order: vec![PCP_NATPMP_BACKEND.to_string()],
+        backend_order: vec![NatBackend::PcpNatpmp],
         lease_duration_secs: 3_600,
         ..NatConfig::default()
     })
@@ -296,24 +264,21 @@ async fn start_waits_for_exactly_one_background_initial_reconcile() {
     manager.start().await.unwrap();
 
     assert_eq!(provider.reconcile_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        manager.status().await.backend.as_deref(),
-        Some(PCP_NATPMP_BACKEND)
-    );
+    assert_eq!(manager.status().await.backend, Some(NatBackend::PcpNatpmp));
     manager.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn stop_waits_for_background_task_completion() {
     let provider = Arc::new(FakeProvider {
-        name: PCP_NATPMP_BACKEND,
+        backend: NatBackend::PcpNatpmp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
     });
     let manager = NatManagerBuilder::new(NatConfig {
         enabled: true,
-        backend_order: vec![PCP_NATPMP_BACKEND.to_string()],
+        backend_order: vec![NatBackend::PcpNatpmp],
         lease_duration_secs: 3_600,
         ..NatConfig::default()
     })
@@ -332,14 +297,14 @@ async fn stop_waits_for_background_task_completion() {
 #[tokio::test]
 async fn dropping_manager_aborts_background_task() {
     let provider = Arc::new(FakeProvider {
-        name: PCP_NATPMP_BACKEND,
+        backend: NatBackend::PcpNatpmp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
     });
     let manager = NatManagerBuilder::new(NatConfig {
         enabled: true,
-        backend_order: vec![PCP_NATPMP_BACKEND.to_string()],
+        backend_order: vec![NatBackend::PcpNatpmp],
         lease_duration_secs: 3_600,
         ..NatConfig::default()
     })
@@ -366,7 +331,7 @@ async fn reconcile_now_is_noop_when_disabled() {
     // returns Ok immediately so connect proceeds without waiting and never calls a
     // backend.
     let provider = Arc::new(FakeProvider {
-        name: UPNP_MINIUPNPC_BACKEND,
+        backend: NatBackend::Upnp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
@@ -389,14 +354,14 @@ async fn reconcile_now_propagates_backend_failure() {
     // Every backend failing surfaces as Err so the caller can log it and connect
     // best-effort with internal ports instead of blocking startup.
     let provider = Arc::new(FakeProvider {
-        name: UPNP_MINIUPNPC_BACKEND,
+        backend: NatBackend::Upnp,
         failures_before_success: AtomicUsize::new(1),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
     });
     let manager = NatManagerBuilder::new(NatConfig {
         enabled: true,
-        backend_order: vec![UPNP_MINIUPNPC_BACKEND.to_string()],
+        backend_order: vec![NatBackend::Upnp],
         ..NatConfig::default()
     })
     .with_mappings(vec![sample_mapping()])
@@ -411,7 +376,7 @@ async fn reconcile_now_propagates_backend_failure() {
 async fn status_snapshot_detaches_current_state() {
     let mut status = NatStatus {
         enabled: true,
-        backend: Some(UPNP_MINIUPNPC_BACKEND.to_string()),
+        backend: Some(NatBackend::Upnp),
         observed_external_addresses: vec!["203.0.113.10".to_string()],
         ..NatStatus::default()
     };
@@ -420,6 +385,6 @@ async fn status_snapshot_detaches_current_state() {
     status.observed_external_addresses.clear();
 
     assert!(snapshot.enabled);
-    assert_eq!(snapshot.backend.as_deref(), Some(UPNP_MINIUPNPC_BACKEND));
+    assert_eq!(snapshot.backend, Some(NatBackend::Upnp));
     assert_eq!(snapshot.observed_external_addresses, ["203.0.113.10"]);
 }

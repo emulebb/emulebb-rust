@@ -14,6 +14,8 @@ use emulebb_ed2k::{
     normalize_ed2k_file_name,
 };
 use emulebb_index::{KadLocalStoreConfig, SnoopQueueConfig};
+use emulebb_settings::product::VpnMode;
+use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1324,13 +1326,11 @@ pub struct Ed2kNetworkConfig {
     pub ip_filter_level: u32,
 }
 
-/// Configured VPN-binding guard. When enabled in `block` mode the client
-/// refuses to start public P2P unless the bind is VPN-confirmed.
+/// VPN-binding policy used by runtime admission and the egress guard.
 #[derive(Debug, Clone, Default)]
 pub struct VpnGuardConfig {
-    pub enabled: bool,
-    pub mode: String,
-    pub allowed_public_ip_cidrs: String,
+    pub mode: VpnMode,
+    pub allowed_public_ip_cidrs: Vec<Ipv4Net>,
 }
 
 /// One bound egress-probe outcome surfaced over REST (eMuleBB
@@ -1348,9 +1348,8 @@ pub struct VpnGuardProbeStatus {
 /// Resolved VPN-guard state surfaced through the REST status surfaces.
 #[derive(Debug, Clone, Default)]
 pub struct VpnGuardStatus {
-    pub enabled: bool,
-    pub mode: String,
-    pub allowed_public_ip_cidrs: String,
+    pub mode: VpnMode,
+    pub allowed_public_ip_cidrs: Vec<Ipv4Net>,
     pub startup_blocked: bool,
     pub startup_block_reason: String,
     /// The probe-confirmed public egress IPv4 (from the HTTP/STUN probes), when known.
@@ -1368,10 +1367,7 @@ pub struct VpnGuardStatus {
 impl VpnGuardStatus {
     /// Disabled guard with the master "off" REST mode token.
     pub fn off() -> Self {
-        Self {
-            mode: "off".to_string(),
-            ..Self::default()
-        }
+        Self::default()
     }
 }
 

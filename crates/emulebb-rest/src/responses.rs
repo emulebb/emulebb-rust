@@ -210,7 +210,7 @@ pub(crate) fn network_response(
 /// probe-confirmed `publicIp`, and the `egressVerified` verdict.
 pub(crate) fn vpn_guard_response(guard: &VpnGuardStatus) -> Value {
     json!({
-        "enabled": guard.enabled,
+        "enabled": guard.mode.is_blocking(),
         "mode": guard.mode,
         "allowedPublicIpCidrs": guard.allowed_public_ip_cidrs,
         "startupBlocked": guard.startup_blocked,
@@ -469,8 +469,8 @@ mod tests {
     use emulebb_index::FileIndex;
 
     use super::{
-        kad_response, network_response, server_connect_acknowledgement_value, server_status_value,
-        stats_response,
+        kad_response, nat_response, network_response, server_connect_acknowledgement_value,
+        server_status_value, stats_response, vpn_guard_response,
     };
 
     fn empty_server_summary() -> emulebb_core::ServerConnectionSummary {
@@ -523,6 +523,63 @@ mod tests {
         assert_eq!(value["indexedSources"], 0);
         assert_eq!(value["indexedKeywords"], 0);
         assert_eq!(value["firewallState"], "unknown");
+    }
+
+    #[test]
+    fn vpn_guard_response_uses_canonical_mode_and_typed_allowlist() {
+        let guard = VpnGuardStatus {
+            mode: emulebb_settings::product::VpnMode::Block,
+            allowed_public_ip_cidrs: vec!["8.8.8.0/24".parse().unwrap()],
+            ..VpnGuardStatus::default()
+        };
+        let value = vpn_guard_response(&guard);
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["mode"], "block");
+        assert_eq!(
+            value["allowedPublicIpCidrs"],
+            serde_json::json!(["8.8.8.0/24"])
+        );
+        assert_eq!(
+            vpn_guard_response(&VpnGuardStatus::off())["allowedPublicIpCidrs"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn nat_response_uses_product_backend_tokens_at_every_level() {
+        use emulebb_ed2k::{
+            MappedEndpoint, NatBackend, NatStatus, SelectedGateway, TransportProtocol,
+        };
+
+        for (backend, token) in [
+            (NatBackend::PcpNatpmp, "pcp-natpmp"),
+            (NatBackend::Upnp, "upnp"),
+        ] {
+            let status = NatStatus {
+                backend: Some(backend),
+                gateway: Some(SelectedGateway {
+                    backend,
+                    control_url: "http://192.0.2.1".into(),
+                    local_ip: None,
+                    gateway_ip: None,
+                    external_ip: None,
+                }),
+                mappings: vec![MappedEndpoint {
+                    backend,
+                    name: "ed2k_tcp".into(),
+                    protocol: TransportProtocol::Tcp,
+                    local_addr: "192.0.2.10:4662".parse().unwrap(),
+                    external_addr: "203.0.113.10:4662".parse().unwrap(),
+                    lease_expires_in_secs: 60,
+                }],
+                ..NatStatus::default()
+            }
+            .snapshot();
+            let value = nat_response(&status);
+            assert_eq!(value["backend"], token);
+            assert_eq!(value["gateway"]["backend"], token);
+            assert_eq!(value["mappings"][0]["backend"], token);
+        }
     }
 
     #[test]

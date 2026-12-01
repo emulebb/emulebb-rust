@@ -783,7 +783,7 @@ async fn server_connect_frontdoors_report_closed_persistence() {
     let root = unique_test_dir("server-persistence-fault");
     let mut network = test_network_config(&root);
     network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
-    network.vpn_guard.mode = "off".into();
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
     network.p2p_bind_ip = None;
     network.bind_ip = Ipv4Addr::LOCALHOST;
     network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
@@ -845,7 +845,7 @@ async fn kad_stop_frontdoor_reports_closed_persistence() {
     let root = unique_test_dir("kad-stop-persistence-fault");
     let mut network = test_network_config(&root);
     network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
-    network.vpn_guard.mode = "off".into();
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
     network.p2p_bind_ip = None;
     network.bind_ip = Ipv4Addr::LOCALHOST;
     network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();

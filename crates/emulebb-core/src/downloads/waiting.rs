@@ -79,7 +79,7 @@ mod tests {
             Default::default(),
             Default::default(),
         );
-        network.vpn_guard.enabled = false;
+        network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
         network.p2p_bind_ip = None;
         core.ed2k_network = Some(std::sync::Arc::new(network.clone()));
         let page = core.download_page(Default::default()).await.unwrap();

@@ -331,11 +331,7 @@ impl DaemonProfile {
             ed2k: self.ed2k.clone(),
             p2p_bind_ip: Some(bind_ip),
             p2p_bind_interface: self.p2p_bind_interface.clone(),
-            vpn_guard: VpnGuardConfig {
-                enabled: self.vpn_guard.enabled,
-                mode: self.vpn_guard.mode.clone(),
-                allowed_public_ip_cidrs: self.vpn_guard.allowed_public_ip_cidrs.clone(),
-            },
+            vpn_guard: self.vpn_guard.clone(),
             vpn_interface_bound,
             vpn_interface_bound_runtime: Some(Arc::new(AtomicBool::new(vpn_interface_bound))),
             ip_filter,
@@ -948,7 +944,7 @@ async fn log_regular_diagnostic_summary(core: &EmulebbCore) {
     let vpn_guard = core.vpn_guard_status();
     tracing::debug!(
         uptime_secs = status.uptime_secs,
-        vpn_guard_enabled = vpn_guard.enabled,
+        vpn_guard_enabled = vpn_guard.mode.is_blocking(),
         vpn_guard_startup_blocked = vpn_guard.startup_blocked,
         vpn_guard_egress_verified = vpn_guard.egress_verified,
         vpn_guard_http_attempted = vpn_guard.http_probe.attempted,

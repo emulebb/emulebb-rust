@@ -14,7 +14,7 @@ use tokio::{sync::RwLock, task};
 use tracing::{info, warn};
 
 use super::{
-    MappedEndpoint, MappingExposure, MappingSpec, NatConfig, NatStatus, PCP_NATPMP_BACKEND,
+    MappedEndpoint, MappingExposure, MappingSpec, NatBackend, NatConfig, NatStatus,
     PortMappingProvider, SelectedGateway, TransportProtocol,
 };
 
@@ -89,8 +89,8 @@ impl Drop for PcpNatPmpPortMappingProvider {
 
 #[async_trait]
 impl PortMappingProvider for PcpNatPmpPortMappingProvider {
-    fn name(&self) -> &'static str {
-        PCP_NATPMP_BACKEND
+    fn backend(&self) -> NatBackend {
+        NatBackend::PcpNatpmp
     }
 
     async fn reconcile(
@@ -130,7 +130,7 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
         let mut guard = status.write().await;
         guard.enabled = true;
         guard.gateway_discovered = true;
-        guard.backend = Some(PCP_NATPMP_BACKEND.to_string());
+        guard.backend = Some(NatBackend::PcpNatpmp);
         guard.protocol = Some(outcome.protocol);
         guard.bind_ip = status_config.bind_ip;
         guard.pcp_server_ip = status_config.pcp_server_ip;
@@ -336,7 +336,7 @@ fn outcome_from_infos(
                     info.external_addr.port(),
                 )),
                 lease_expires_in_secs: info.lifetime_secs,
-                backend: PCP_NATPMP_BACKEND.to_string(),
+                backend: NatBackend::PcpNatpmp,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -347,7 +347,7 @@ fn outcome_from_infos(
     );
     Ok(ReconcileOutcome {
         gateway: SelectedGateway {
-            backend: PCP_NATPMP_BACKEND.to_string(),
+            backend: NatBackend::PcpNatpmp,
             control_url: format!("pcp://{server_ip}:{PCP_PORT}"),
             local_ip: Some(first.internal_addr.ip().to_string()),
             gateway_ip: Some(server_ip.to_string()),

@@ -48,7 +48,7 @@ impl EmulebbCore {
         };
         // Only probe when there is a public-IP CIDR gate to verify; without one
         // there is nothing to check and no reason to emit external probe traffic.
-        if network.vpn_guard.allowed_public_ip_cidrs.trim().is_empty() {
+        if network.vpn_guard.allowed_public_ip_cidrs.is_empty() {
             return;
         }
         let bind_ip = network.bind_ip;

@@ -30,7 +30,7 @@ pub(crate) struct VpnGuardRuntimeMonitor {
 }
 
 pub(crate) fn monitor_config(network: &Ed2kNetworkConfig) -> Option<VpnGuardRuntimeMonitor> {
-    if !network.vpn_guard.enabled || !network.vpn_guard.mode.eq_ignore_ascii_case("block") {
+    if !network.vpn_guard.mode.is_blocking() {
         return None;
     }
     network

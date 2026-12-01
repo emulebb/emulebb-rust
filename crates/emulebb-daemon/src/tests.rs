@@ -652,7 +652,7 @@ fn load_parses_bootstrap_and_canonical_sqlite_settings() {
     assert!(!profile.nat.enabled);
     assert_eq!(
         profile.nat.backend_order,
-        vec![emulebb_ed2k::nat::UPNP_MINIUPNPC_BACKEND]
+        vec![emulebb_ed2k::NatBackend::Upnp]
     );
     assert!(!profile.initial_shared_directory_reload);
     assert!(!profile.kad.publish_shared_files_enabled);
@@ -1265,8 +1265,7 @@ fn p2p_bind_ip_and_interface_mismatch_starts_when_vpn_guard_blocks_p2p() {
         Some("192.0.2.10".parse().unwrap()),
     );
     profile.p2p_bind_interface = Some("hide.me".to_string());
-    profile.vpn_guard.enabled = true;
-    profile.vpn_guard.mode = "block".to_string();
+    profile.vpn_guard.mode = emulebb_settings::product::VpnMode::Block;
 
     let bind_ip = profile
         .resolve_p2p_bind_ip_from_interfaces(&[iface("Ethernet", "192.0.2.10")])
@@ -1470,8 +1469,7 @@ async fn daemon_finalization_drains_owner_and_stops_network_after_snapshot_sql_f
         .unwrap()
         .unwrap();
     network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
-    network.vpn_guard.mode = "off".into();
-    network.vpn_guard.enabled = false;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
     network.p2p_bind_ip = None;
     network.p2p_bind_interface = None;
     network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();

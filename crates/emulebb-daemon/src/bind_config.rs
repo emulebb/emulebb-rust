@@ -35,8 +35,7 @@ impl DaemonProfile {
                 .p2p_bind_interface
                 .as_deref()
                 .is_none_or(|name| name.trim().is_empty())
-            && !self.vpn_guard.enabled
-            && self.vpn_guard.mode.eq_ignore_ascii_case("off")
+            && !self.vpn_guard.mode.is_blocking()
         {
             EgressRoute::DirectSystemRoute
         } else {
@@ -126,7 +125,7 @@ impl DaemonProfile {
     }
 
     fn vpn_guard_blocks_p2p(&self) -> bool {
-        self.vpn_guard.enabled && self.vpn_guard.mode.eq_ignore_ascii_case("block")
+        self.vpn_guard.mode.is_blocking()
     }
 }
 
@@ -274,12 +273,7 @@ mod route_intent_tests {
         profile.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
         assert_eq!(profile.egress_route(), EgressRoute::StrictInterface);
         profile.p2p_bind_ip = None;
-        profile.vpn_guard.enabled = true;
-        assert_eq!(profile.egress_route(), EgressRoute::StrictInterface);
-        profile.vpn_guard.enabled = false;
-        profile.vpn_guard.mode = "block".into();
-        assert_eq!(profile.egress_route(), EgressRoute::StrictInterface);
-        profile.vpn_guard.mode = "unknown".into();
+        profile.vpn_guard.mode = emulebb_settings::product::VpnMode::Block;
         assert_eq!(profile.egress_route(), EgressRoute::StrictInterface);
     }
 }

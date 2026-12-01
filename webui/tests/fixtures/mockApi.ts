@@ -445,7 +445,7 @@ function dataFor(method: string, path: string): unknown {
         vpnGuard: {
           enabled: true,
           mode: "block",
-          allowedPublicIpCidrs: "203.0.113.0/24",
+          allowedPublicIpCidrs: ["8.8.8.0/24"],
           startupBlocked: false,
           startupBlockReason: "",
           publicIp: "203.0.113.10",
@@ -459,7 +459,7 @@ function dataFor(method: string, path: string): unknown {
       return {
         enabled: true,
         gatewayDiscovered: true,
-        backend: "upnp_miniupnpc",
+        backend: "upnp",
         protocol: "upnp_igd",
         bindIp: "192.0.2.10",
         pcpServerIp: null,
@@ -468,7 +468,7 @@ function dataFor(method: string, path: string): unknown {
         ssdpLocalPort: null,
         externalIpOverride: null,
         gateway: {
-          backend: "upnp_miniupnpc",
+          backend: "upnp",
           controlUrl: "http://192.0.2.1:5000/rootDesc.xml",
           localIp: "192.0.2.10",
           gatewayIp: "192.0.2.1",
@@ -500,7 +500,7 @@ function dataFor(method: string, path: string): unknown {
       return {
         enabled: true,
         mode: "block",
-        allowedPublicIpCidrs: "203.0.113.0/24",
+        allowedPublicIpCidrs: ["8.8.8.0/24"],
         startupBlocked: false,
         startupBlockReason: "",
         publicIp: "203.0.113.10",

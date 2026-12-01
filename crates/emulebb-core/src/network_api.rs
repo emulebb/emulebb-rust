@@ -1093,7 +1093,7 @@ mod ed2k_startup_candidate_tests {
     };
 
     use emulebb_ed2k::{
-        MappedEndpoint, MappingExposure, MappingSpec, NatConfig, NatStatus, PCP_NATPMP_BACKEND,
+        MappedEndpoint, MappingExposure, MappingSpec, NatBackend, NatConfig, NatStatus,
         PortMappingProvider, TransportProtocol,
     };
 
@@ -1112,8 +1112,8 @@ mod ed2k_startup_candidate_tests {
     }
 
     impl PortMappingProvider for StartupProvider {
-        fn name(&self) -> &'static str {
-            PCP_NATPMP_BACKEND
+        fn backend(&self) -> NatBackend {
+            NatBackend::PcpNatpmp
         }
 
         fn reconcile<'life0, 'life1, 'life2, 'async_trait>(
@@ -1131,7 +1131,7 @@ mod ed2k_startup_candidate_tests {
             Box::pin(async move {
                 let mut status = status.write().await;
                 status.enabled = true;
-                status.backend = Some(PCP_NATPMP_BACKEND.to_string());
+                status.backend = Some(NatBackend::PcpNatpmp);
                 status.mappings = mappings
                     .iter()
                     .map(|mapping| MappedEndpoint {
@@ -1140,7 +1140,7 @@ mod ed2k_startup_candidate_tests {
                         local_addr: mapping.local_addr,
                         external_addr: mapping.local_addr,
                         lease_expires_in_secs: config.lease_duration_secs,
-                        backend: PCP_NATPMP_BACKEND.to_string(),
+                        backend: NatBackend::PcpNatpmp,
                     })
                     .collect();
                 Ok(())
@@ -1174,7 +1174,7 @@ mod ed2k_startup_candidate_tests {
         let nat = Arc::new(
             NatManagerBuilder::new(NatConfig {
                 enabled: true,
-                backend_order: vec![PCP_NATPMP_BACKEND.to_string()],
+                backend_order: vec![NatBackend::PcpNatpmp],
                 lease_duration_secs: 3_600,
                 ..NatConfig::default()
             })

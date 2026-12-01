@@ -12,8 +12,8 @@ use tokio::{sync::RwLock, task};
 use tracing::{debug, info, warn};
 
 use super::{
-    MappedEndpoint, MappingExposure, MappingSpec, NatConfig, NatStatus, PortMappingProvider,
-    SelectedGateway, UPNP_MINIUPNPC_BACKEND,
+    MappedEndpoint, MappingExposure, MappingSpec, NatBackend, NatConfig, NatStatus,
+    PortMappingProvider, SelectedGateway,
 };
 
 #[derive(Debug, Default)]
@@ -29,8 +29,8 @@ struct ReconcileOutcome {
 
 #[async_trait]
 impl PortMappingProvider for MiniupnpcPortMappingProvider {
-    fn name(&self) -> &'static str {
-        UPNP_MINIUPNPC_BACKEND
+    fn backend(&self) -> NatBackend {
+        NatBackend::Upnp
     }
 
     async fn reconcile(
@@ -45,13 +45,13 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
 
         info!(
             "UPnP backend {} starting discovery: bind_ip={} igd_ip={} mappings={}",
-            self.name(),
+            self.backend(),
             option_display(config.bind_ip.as_deref(), "auto"),
             option_display(config.igd_ip.as_deref(), "auto"),
             mapping_specs_display(mappings)
         );
 
-        let backend_name = self.name().to_string();
+        let backend_name = self.backend();
         let config = config.clone();
         let status_config = config.clone();
         let mappings = mappings.to_vec();
@@ -60,21 +60,21 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
         // cycle (defensive; most IGDs honor the requested port).
         let previous_mappings = status.read().await.mappings.clone();
         let outcome = task::spawn_blocking(move || {
-            reconcile_blocking(&backend_name, &config, &mappings, &previous_mappings)
+            reconcile_blocking(backend_name, &config, &mappings, &previous_mappings)
         })
         .await
         .context("miniupnpc reconcile task failed")??;
 
         debug!(
             "UPnP backend {} selected gateway {} local_ip={} external_ip={}",
-            self.name(),
+            self.backend(),
             outcome.gateway.control_url,
             option_display(outcome.gateway.local_ip.as_deref(), "unknown"),
             option_display(outcome.gateway.external_ip.as_deref(), "unknown")
         );
         info!(
             "UPnP backend {} reconcile complete: mappings={}",
-            self.name(),
+            self.backend(),
             mapped_endpoints_display(&outcome.mappings)
         );
 
@@ -85,7 +85,7 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
         let mut guard = status.write().await;
         guard.enabled = true;
         guard.gateway_discovered = true;
-        guard.backend = Some(self.name().to_string());
+        guard.backend = Some(self.backend());
         guard.protocol = Some("upnp_igd".to_string());
         guard.bind_ip = status_config.bind_ip.clone();
         guard.pcp_server_ip = status_config.pcp_server_ip.clone();
@@ -113,7 +113,7 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
 
         info!(
             "UPnP backend {} releasing mappings: {}",
-            self.name(),
+            self.backend(),
             mapped_endpoints_display(mappings)
         );
 
@@ -123,7 +123,7 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
             .await
             .context("miniupnpc release task failed")??;
 
-        info!("UPnP backend {} release complete", self.name());
+        info!("UPnP backend {} release complete", self.backend());
 
         let mut guard = status.write().await;
         guard.mappings.clear();
@@ -136,7 +136,7 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
     reason = "linear protocol orchestration flow"
 )]
 fn reconcile_blocking(
-    backend_name: &str,
+    backend_name: NatBackend,
     config: &NatConfig,
     mappings: &[MappingSpec],
     previous_mappings: &[MappedEndpoint],
@@ -322,7 +322,7 @@ fn reconcile_blocking(
             local_addr: spec.local_addr,
             external_addr: SocketAddr::new(external_ip, external_port),
             lease_expires_in_secs: config.lease_duration_secs,
-            backend: backend_name.to_string(),
+            backend: backend_name,
         });
     }
 
@@ -336,7 +336,7 @@ fn reconcile_blocking(
 
     Ok(ReconcileOutcome {
         gateway: SelectedGateway {
-            backend: backend_name.to_string(),
+            backend: backend_name,
             control_url: gateway.control_url().to_string(),
             local_ip: gateway.local_ip().map(ToString::to_string),
             gateway_ip: gateway.gateway_ip().map(ToString::to_string),
@@ -352,13 +352,13 @@ fn release_blocking(config: &NatConfig, mappings: &[MappedEndpoint]) -> Result<(
     let gateway = discover_gateway(config).context("gateway discovery failed during release")?;
     debug!(
         "UPnP backend {} releasing mappings via gateway {}",
-        UPNP_MINIUPNPC_BACKEND,
+        NatBackend::Upnp,
         gateway.control_url()
     );
     for mapping in mappings {
         debug!(
             "UPnP backend {} releasing {} mapping {} external_port={}",
-            UPNP_MINIUPNPC_BACKEND,
+            NatBackend::Upnp,
             mapping.name,
             mapping.protocol.as_upnp_token(),
             mapping.external_addr.port()
@@ -369,7 +369,7 @@ fn release_blocking(config: &NatConfig, mappings: &[MappedEndpoint]) -> Result<(
         ) {
             warn!(
                 "UPnP backend {} failed to release {} mapping {} external_port={}: {}",
-                UPNP_MINIUPNPC_BACKEND,
+                NatBackend::Upnp,
                 mapping.name,
                 mapping.protocol.as_upnp_token(),
                 mapping.external_addr.port(),
@@ -400,7 +400,7 @@ fn discovery_options(config: &NatConfig) -> DiscoveryOptions {
 fn discover_gateway(config: &NatConfig) -> Result<Gateway> {
     debug!(
         "UPnP backend {} discovery starting: bind_ip={} igd_ip={}",
-        UPNP_MINIUPNPC_BACKEND,
+        NatBackend::Upnp,
         option_display(config.bind_ip.as_deref(), "auto"),
         option_display(config.igd_ip.as_deref(), "auto")
     );
@@ -409,7 +409,9 @@ fn discover_gateway(config: &NatConfig) -> Result<Gateway> {
             if let Some(gateway) = gateway_from_url(&root_description_url)? {
                 debug!(
                     "UPnP backend {} direct IGD probe succeeded for configured gateway {} via {}",
-                    UPNP_MINIUPNPC_BACKEND, igd_ip, root_description_url
+                    NatBackend::Upnp,
+                    igd_ip,
+                    root_description_url
                 );
                 return Ok(gateway);
             }
@@ -421,7 +423,7 @@ fn discover_gateway(config: &NatConfig) -> Result<Gateway> {
 
     debug!(
         "UPnP backend {} discovery found {} device(s); gateway discovered={}",
-        UPNP_MINIUPNPC_BACKEND,
+        NatBackend::Upnp,
         discovery.devices.len(),
         discovery.gateway.is_some()
     );

@@ -2,7 +2,7 @@
 // metadata and key dispatch. Fields/defaults are never maintained separately.
 macro_rules! setting_group {
     ($values:ident,$saved:ident,$partial:ident,$prefix:literal, {
-        leaves { $($field:ident:$ty:ty = $default:expr => ($wire:literal,$rule:expr,$apply:ident,$unit:literal)),* $(,)? }
+        leaves { $($field:ident:$ty:ty = $default:expr => ($wire:literal,$rule:expr,$apply:ident,$unit:literal $(,$key:ident)?)),* $(,)? }
         branches { $($group:ident:($child:ident,$saved_child:ident,$partial_child:ident) => $group_wire:literal),* $(,)? }
     }) => {
         #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
@@ -17,6 +17,7 @@ macro_rules! setting_group {
         #[serde(default,deny_unknown_fields)]
         pub struct $partial { $(#[serde(rename=$wire,skip_serializing_if="PartialValue::is_unchanged")] pub $field:PartialValue<$ty>,)* $(#[serde(rename=$group_wire)] pub $group:$partial_child,)* }
         impl $values {
+            $($(pub(super) const $key: SettingKey = SettingKey(concat!($prefix,".",$wire));)?)*
             pub(super) fn schema()->Value {
                 schema::object_schema([
                     $(($wire,schema::leaf_schema::<$ty>($rule)),)*
@@ -46,7 +47,7 @@ macro_rules! setting_group {
                 $($child::append_specs(out);)*
             }
             pub(super) fn validate_fields(&self,issues:&mut Vec<ValidationIssue>) {
-                $(validate_field(&self.$field,concat!($prefix,".",$wire),$rule,issues);)*
+                $(validate_field(&self.$field,SettingKey(concat!($prefix,".",$wire)),$rule,issues);)*
                 $(self.$group.validate_fields(issues);)*
             }
         }
@@ -81,10 +82,10 @@ macro_rules! setting_group {
             pub(super) fn validate_json_fields(value:&Value,issues:&mut Vec<ValidationIssue>,object_groups:&mut bool) {
                 let Some(object)=value.as_object() else {*object_groups=false;return;};
                 $(if let Some(value)=object.get($wire) {
-                    let key=concat!($prefix,".",$wire);
+                    let key=SettingKey(concat!($prefix,".",$wire));
                     match serde_json::from_value::<$ty>(value.clone()) {
                         Ok(value)=>validate_field(&value,key,$rule,issues),
-                        Err(_)=>issue(issues,key,"invalid-type","Value does not match the supported setting type."),
+                        Err(_)=>issue(issues,key,ValidationCode::InvalidType,"Value does not match the supported setting type."),
                     }
                 })*
                 $(if let Some(value)=object.get($group_wire) {$partial_child::validate_json_fields(value,issues,object_groups);})*

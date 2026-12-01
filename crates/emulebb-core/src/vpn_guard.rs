@@ -2,7 +2,7 @@ use std::{net::Ipv4Addr, sync::atomic::Ordering};
 
 use emulebb_ed2k::NetworkInterface;
 use emulebb_ed2k::public_ip_probe::BoundProbeResult;
-use ipnet::Ipv4Net;
+use emulebb_settings::product::is_public_ipv4_range_only;
 
 use crate::{Ed2kNetworkConfig, VpnGuardConfig, VpnGuardProbeStatus, VpnGuardStatus};
 
@@ -31,7 +31,7 @@ pub(crate) fn status(
     report: &EgressProbeReport,
 ) -> VpnGuardStatus {
     let guard = &network.vpn_guard;
-    let blocking = is_blocking_mode(guard);
+    let blocking = guard.mode.is_blocking();
     let vpn_interface_bound = network
         .vpn_interface_bound_runtime
         .as_ref()
@@ -53,7 +53,7 @@ pub(crate) fn status(
     let learned_block = blocking
         .then(|| public_ip_block_reason(guard, public_ip))
         .flatten();
-    let cidr_gate = !guard.allowed_public_ip_cidrs.trim().is_empty();
+    let cidr_gate = !guard.allowed_public_ip_cidrs.is_empty();
     let egress_verified =
         blocking && cidr_gate && egress_block.is_none() && egress_probe_verified(guard, report);
     let startup_block_reason = interface_block_reason
@@ -67,8 +67,7 @@ pub(crate) fn status(
         .or(public_ip)
         .map(|ip| ip.to_string());
     VpnGuardStatus {
-        enabled: guard.enabled,
-        mode: if blocking { "block" } else { "off" }.to_string(),
+        mode: guard.mode,
         allowed_public_ip_cidrs: guard.allowed_public_ip_cidrs.clone(),
         startup_blocked: !startup_block_reason.is_empty(),
         startup_block_reason,
@@ -88,7 +87,7 @@ pub(crate) fn egress_probe_block_reason(
     guard: &VpnGuardConfig,
     report: &EgressProbeReport,
 ) -> Option<String> {
-    if guard.allowed_public_ip_cidrs.trim().is_empty() {
+    if guard.allowed_public_ip_cidrs.is_empty() {
         return None;
     }
     let mut attempted_failures = Vec::new();
@@ -121,19 +120,13 @@ pub(crate) fn egress_probe_block_reason(
 }
 
 pub(crate) fn egress_probe_verified(guard: &VpnGuardConfig, report: &EgressProbeReport) -> bool {
-    if guard.allowed_public_ip_cidrs.trim().is_empty() {
+    if guard.allowed_public_ip_cidrs.is_empty() {
         return false;
     }
     [report.stun.public_ip, report.http.public_ip]
         .into_iter()
         .flatten()
         .any(|ip| public_ip_block_reason(guard, Some(ip)).is_none())
-}
-
-fn is_blocking_mode(guard: &VpnGuardConfig) -> bool {
-    // Master parity (ParseModePreferenceText / GetVpnGuardModeRestToken): only
-    // the "Block" token enables guarding; every other text maps to "off".
-    guard.enabled && guard.mode.eq_ignore_ascii_case("block")
 }
 
 pub fn binding_confirmed(
@@ -150,88 +143,25 @@ pub(crate) fn public_ip_block_reason(
     guard: &VpnGuardConfig,
     public_ip: Option<Ipv4Addr>,
 ) -> Option<String> {
-    let cidrs = guard.allowed_public_ip_cidrs.trim();
+    let cidrs = &guard.allowed_public_ip_cidrs;
     if cidrs.is_empty() {
         return None;
     }
 
-    let mut networks = Vec::new();
-    for token in cidrs
-        .split(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
+    // Settings validate these ranges before saving. Keep the runtime guard
+    // fail-closed for callers that construct its typed configuration directly.
+    if let Some(network) = cidrs
+        .iter()
+        .find(|network| !is_public_ipv4_range_only(network))
     {
-        let Ok(network) = parse_allowed_public_ipv4_range(token) else {
-            return Some(format!("invalid VPN Guard allowed public IP CIDR: {token}"));
-        };
-        if !is_public_ipv4_range_only(&network) {
-            return Some(format!(
-                "VPN Guard allowed public IP CIDR is not public IPv4: {token}"
-            ));
-        }
-        networks.push(network);
+        return Some(format!(
+            "VPN Guard allowed public IP CIDR is not public IPv4: {network}"
+        ));
     }
 
     let public_ip = public_ip?;
-    if networks.iter().any(|network| network.contains(&public_ip)) {
-        return None;
-    }
-    (!networks.is_empty())
+    (!cidrs.iter().any(|network| network.contains(&public_ip)))
         .then(|| format!("public IP {public_ip} is outside VPN Guard allowed public IP CIDRs"))
-}
-
-fn parse_allowed_public_ipv4_range(token: &str) -> Result<Ipv4Net, ()> {
-    token
-        .parse::<Ipv4Net>()
-        .or_else(|_| {
-            token
-                .parse::<Ipv4Addr>()
-                .map_err(|_| ())
-                .and_then(|ip| Ipv4Net::new(ip, 32).map_err(|_| ()))
-        })
-        .map_err(|_| ())
-}
-
-fn is_public_ipv4_range_only(network: &Ipv4Net) -> bool {
-    let non_public = [
-        (0x0000_0000, 8),
-        (0x0a00_0000, 8),
-        (0x6440_0000, 10),
-        (0x7f00_0000, 8),
-        (0xa9fe_0000, 16),
-        (0xac10_0000, 12),
-        (0xc000_0000, 24),
-        (0xc000_0200, 24),
-        (0xc0a8_0000, 16),
-        (0xc612_0000, 15),
-        (0xc633_6400, 24),
-        (0xcb00_7100, 24),
-        (0xe000_0000, 4),
-        (0xffff_ffff, 32),
-    ];
-    non_public.iter().all(|(base, prefix)| {
-        !ipv4_ranges_overlap(
-            u32::from(network.network()),
-            network.prefix_len(),
-            *base,
-            *prefix,
-        )
-    })
-}
-
-fn ipv4_ranges_overlap(
-    first_base: u32,
-    first_prefix: u8,
-    second_base: u32,
-    second_prefix: u8,
-) -> bool {
-    let shared_prefix = first_prefix.min(second_prefix);
-    let mask = if shared_prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - u32::from(shared_prefix))
-    };
-    (first_base & mask) == (second_base & mask)
 }
 
 #[cfg(test)]
@@ -240,9 +170,11 @@ mod tests {
 
     fn guard(cidrs: &str) -> VpnGuardConfig {
         VpnGuardConfig {
-            enabled: true,
-            mode: "block".to_string(),
-            allowed_public_ip_cidrs: cidrs.to_string(),
+            mode: emulebb_settings::product::VpnMode::Block,
+            allowed_public_ip_cidrs: cidrs
+                .split_whitespace()
+                .map(|cidr| cidr.parse().unwrap())
+                .collect(),
         }
     }
 
@@ -332,59 +264,19 @@ mod tests {
     }
 
     #[test]
-    fn mode_only_blocks_for_block_token() {
-        let mut guard = guard("");
-        guard.mode = "enforce".to_string();
-        assert!(!is_blocking_mode(&guard));
-
-        guard.mode = "Block".to_string();
-        assert!(is_blocking_mode(&guard));
-
-        guard.enabled = false;
-        assert!(!is_blocking_mode(&guard));
-    }
-
-    #[test]
-    fn public_ip_cidr_allows_host_address_without_prefix() {
-        let guard = guard("8.8.8.8");
-
-        assert!(public_ip_block_reason(&guard, Some(Ipv4Addr::new(8, 8, 8, 8))).is_none());
-        assert!(
-            public_ip_block_reason(&guard, Some(Ipv4Addr::new(8, 8, 8, 9)))
-                .unwrap()
-                .contains("outside VPN Guard allowed public IP CIDRs")
-        );
-    }
-
-    #[test]
-    fn public_ip_cidr_waits_for_public_ip_observation_and_reports_invalid_cidr() {
+    fn public_ip_cidr_waits_for_public_ip_observation() {
         assert!(public_ip_block_reason(&guard("8.8.8.0/24"), None).is_none());
-        assert!(
-            public_ip_block_reason(&guard("not-a-cidr"), Some(Ipv4Addr::new(203, 0, 113, 5)))
-                .unwrap()
-                .contains("invalid VPN Guard allowed public IP CIDR")
-        );
     }
 
     #[test]
-    fn public_ip_cidr_rejects_non_ipv4_and_non_public_ranges_before_matching() {
-        assert!(
-            public_ip_block_reason(&guard("2001:db8::/32"), Some(Ipv4Addr::new(8, 8, 8, 8)))
-                .unwrap()
-                .contains("invalid VPN Guard allowed public IP CIDR")
-        );
-        assert!(
-            public_ip_block_reason(&guard("10.0.0.0/8"), Some(Ipv4Addr::new(10, 1, 2, 3)))
-                .unwrap()
-                .contains("not public IPv4")
-        );
+    fn direct_runtime_caller_cannot_allow_a_non_public_range() {
         assert!(
             public_ip_block_reason(
-                &guard("8.8.8.0/24 not-a-cidr"),
+                &guard("8.8.8.0/24 10.0.0.0/8"),
                 Some(Ipv4Addr::new(8, 8, 8, 8))
             )
             .unwrap()
-            .contains("invalid VPN Guard allowed public IP CIDR")
+            .contains("not public IPv4")
         );
     }
 }

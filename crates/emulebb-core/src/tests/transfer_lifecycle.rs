@@ -26,7 +26,7 @@ async fn retained_category_entry_wakes_the_real_server_publish_pump() {
         SnoopQueueConfig::default(),
     );
     network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
-    network.vpn_guard.mode = "off".into();
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
     network.bind_ip = Ipv4Addr::LOCALHOST;
     network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
     network.listen_port = 0;

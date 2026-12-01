@@ -47,6 +47,22 @@ fn complete_schemas_match_actual_serde_shapes_and_all_canonical_keys() {
         );
         assert_eq!(saved["required"], json!(["mode", "value"]));
     }
+    let validation_schema = &schemas["SettingsValidationIssue"];
+    let mut values = SettingsValues::default();
+    values.network.hostname_lookup.enabled = true;
+    let issues = values.validate();
+    let issue = serde_json::to_value(&issues[0]).unwrap();
+    assert_complete_shape(&issue, validation_schema);
+    assert_eq!(issue["key"], "network.hostnameLookup.dnsServers");
+    assert_eq!(issue["code"], "required");
+    assert_eq!(
+        validation_schema["properties"]["key"],
+        schemas["SettingKey"]
+    );
+    assert_eq!(
+        validation_schema["properties"]["code"]["enum"],
+        json!(["invalid-type", "invalid-value", "dependency", "required"])
+    );
     // Keep a compiled contract artifact for documentation generation. No
     // independent field/default catalog is introduced by the OpenAPI tooling.
     if let Some(output) = std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT") {
@@ -182,7 +198,7 @@ fn unicode_byte_constraints_do_not_claim_character_counts_or_limit_paths() {
         values
             .validate()
             .iter()
-            .any(|issue| issue.key == "network.nickname")
+            .any(|issue| issue.key.as_str() == "network.nickname")
     );
     let path = leaf(&schemas["SettingsValues"], "storage.incomingDirectory");
     assert_eq!(path["type"], "string");

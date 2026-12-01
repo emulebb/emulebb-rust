@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+pub use emulebb_settings::product::NatBackend;
 use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -29,6 +30,7 @@ pub use pcpnatpmp::PcpNatPmpPortMappingProvider;
 mod types {
     use std::net::SocketAddr;
 
+    use super::NatBackend;
     use serde::{Deserialize, Serialize};
 
     /// Transport protocol for one NAT port mapping.
@@ -73,7 +75,7 @@ mod types {
     /// Gateway selected by a NAT backend during discovery.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct SelectedGateway {
-        pub backend: String,
+        pub backend: NatBackend,
         pub control_url: String,
         pub local_ip: Option<String>,
         pub gateway_ip: Option<String>,
@@ -88,7 +90,7 @@ mod types {
         pub local_addr: SocketAddr,
         pub external_addr: SocketAddr,
         pub lease_expires_in_secs: u32,
-        pub backend: String,
+        pub backend: NatBackend,
     }
 
     /// Serializable NAT status view for diagnostics and REST surfaces.
@@ -96,7 +98,7 @@ mod types {
     pub struct NatStatusSnapshot {
         pub enabled: bool,
         pub gateway_discovered: bool,
-        pub backend: Option<String>,
+        pub backend: Option<NatBackend>,
         pub protocol: Option<String>,
         pub bind_ip: Option<String>,
         pub pcp_server_ip: Option<String>,
@@ -118,7 +120,7 @@ mod types {
     pub struct NatStatus {
         pub enabled: bool,
         pub gateway_discovered: bool,
-        pub backend: Option<String>,
+        pub backend: Option<NatBackend>,
         pub protocol: Option<String>,
         pub bind_ip: Option<String>,
         pub pcp_server_ip: Option<String>,
@@ -140,7 +142,7 @@ mod types {
             NatStatusSnapshot {
                 enabled: self.enabled,
                 gateway_discovered: self.gateway_discovered,
-                backend: self.backend.clone(),
+                backend: self.backend,
                 protocol: self.protocol.clone(),
                 bind_ip: self.bind_ip.clone(),
                 pcp_server_ip: self.pcp_server_ip.clone(),
@@ -163,17 +165,13 @@ pub use types::{
     TransportProtocol,
 };
 
-/// MiniUPnPc backend identifier inherited from the original Rust agent.
-pub const UPNP_MINIUPNPC_BACKEND: &str = "upnp_miniupnpc";
-/// Shared libpcpnatpmp PCP/NAT-PMP backend identifier.
-pub const PCP_NATPMP_BACKEND: &str = "pcp_natpmp";
 /// NAT traversal configuration loaded from the daemon config.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct NatConfig {
     pub enabled: bool,
     pub require_initial_mapping: bool,
-    pub backend_order: Vec<String>,
+    pub backend_order: Vec<NatBackend>,
     pub bind_ip: Option<String>,
     pub pcp_server_ip: Option<String>,
     pub igd_ip: Option<String>,
@@ -205,20 +203,16 @@ impl Default for NatConfig {
 }
 
 impl NatConfig {
-    /// Validate the bounded migration form of `nat.backendOrder`.
-    ///
-    /// An explicitly empty list keeps the default. Retired or unknown provider
-    /// names fail instead of being ignored or silently falling back.
+    /// Check backend selection and the optional PCP server address.
     pub fn validate(&self) -> Result<()> {
-        for backend in &self.backend_order {
-            if ![PCP_NATPMP_BACKEND, UPNP_MINIUPNPC_BACKEND].contains(&backend.as_str()) {
-                bail!(
-                    "nat.backendOrder supports only {} and {}; remove unsupported backend {:?} from the configuration",
-                    PCP_NATPMP_BACKEND,
-                    UPNP_MINIUPNPC_BACKEND,
-                    backend
-                );
-            }
+        if self.backend_order.is_empty()
+            || self
+                .backend_order
+                .iter()
+                .enumerate()
+                .any(|(index, backend)| self.backend_order[..index].contains(backend))
+        {
+            bail!("network.nat.backendOrder must select distinct NAT backends");
         }
         if let Some(server_ip) = self.pcp_server_ip.as_deref() {
             server_ip.parse::<std::net::Ipv4Addr>().with_context(|| {
@@ -226,14 +220,6 @@ impl NatConfig {
             })?;
         }
         Ok(())
-    }
-
-    fn effective_backend_order(&self) -> Vec<String> {
-        if self.backend_order.is_empty() {
-            default_nat_backend_order()
-        } else {
-            self.backend_order.clone()
-        }
     }
 }
 
@@ -247,7 +233,7 @@ pub trait NatCapableAgent: Send + Sync + 'static {
 /// Backend interface for UPnP/NAT-PMP-style port mapping providers.
 #[async_trait]
 pub trait PortMappingProvider: Send + Sync + 'static {
-    fn name(&self) -> &'static str;
+    fn backend(&self) -> NatBackend;
 
     async fn reconcile(
         &self,
@@ -279,11 +265,8 @@ impl ReachabilityStrategy for NoopReachabilityStrategy {}
 
 /// Returns the preferred NAT providers, trying PCP/NAT-PMP before UPnP IGD.
 #[must_use]
-pub fn default_nat_backend_order() -> Vec<String> {
-    vec![
-        PCP_NATPMP_BACKEND.to_string(),
-        UPNP_MINIUPNPC_BACKEND.to_string(),
-    ]
+pub fn default_nat_backend_order() -> Vec<NatBackend> {
+    NatBackend::DEFAULT_ORDER.to_vec()
 }
 
 /// Returns compiled-in port mapping providers.
@@ -486,24 +469,29 @@ impl NatManager {
         let _reconcile_guard = self.reconcile_lock.lock().await;
 
         let status = self.status.read().await.clone();
-        let mappings = if status.mappings.is_empty() {
-            release_targets_from_specs(&self.mappings, self.config.lease_duration_secs)
-        } else {
-            status.mappings
-        };
-        if mappings.is_empty() {
+        if status.mappings.is_empty() && self.mappings.is_empty() {
             return task_result;
         }
 
-        let configured_order = self.config.effective_backend_order();
-        for backend_name in release_backend_order(&status.backend, &configured_order) {
+        for backend in release_backend_order(status.backend, &self.config.backend_order) {
             if let Some(provider) = self
                 .providers
                 .iter()
-                .find(|provider| provider.name() == backend_name.as_str())
+                .find(|provider| provider.backend() == backend)
             {
+                let fallback;
+                let mappings = if status.mappings.is_empty() {
+                    fallback = release_targets_from_specs(
+                        &self.mappings,
+                        self.config.lease_duration_secs,
+                        backend,
+                    );
+                    &fallback
+                } else {
+                    &status.mappings
+                };
                 let _ = provider
-                    .release(&self.config, &mappings, Arc::clone(&self.status))
+                    .release(&self.config, mappings, Arc::clone(&self.status))
                     .await;
             }
         }
@@ -601,7 +589,7 @@ async fn run_manager_loop(
             option_display(config.bind_ip.as_deref(), "auto"),
             option_display(config.pcp_server_ip.as_deref(), "auto"),
             option_display(config.igd_ip.as_deref(), "auto"),
-            backend_order_display(&config.effective_backend_order()),
+            backend_order_display(&config.backend_order),
             requested_mappings_display(&mappings)
         );
         let result = {
@@ -616,7 +604,7 @@ async fn run_manager_loop(
                 let snapshot = status.read().await.clone();
                 info!(
                     "NAT reconcile succeeded via backend {} protocol {}: external_ip={} mappings={}",
-                    option_display(snapshot.backend.as_deref(), "unknown"),
+                    option_display(snapshot.backend.map(NatBackend::as_str), "unknown"),
                     option_display(snapshot.protocol.as_deref(), "unknown"),
                     observed_external_ip_display(&snapshot.observed_external_addresses),
                     mapped_endpoints_display(&snapshot.mappings)
@@ -666,12 +654,12 @@ async fn reconcile_once(
     status: Arc<RwLock<NatStatus>>,
 ) -> Result<()> {
     config.validate()?;
-    let backend_order = config.effective_backend_order();
+    let backend_order = &config.backend_order;
     let mut backend_errors = Vec::new();
-    for backend_name in &backend_order {
+    for backend_name in backend_order {
         let Some(provider) = providers
             .iter()
-            .find(|provider| provider.name() == backend_name.as_str())
+            .find(|provider| provider.backend() == *backend_name)
         else {
             backend_errors.push(format!(
                 "{backend_name}: backend not available in this build"
@@ -699,6 +687,7 @@ async fn reconcile_once(
 fn release_targets_from_specs(
     mappings: &[MappingSpec],
     lease_duration_secs: u32,
+    backend: NatBackend,
 ) -> Vec<MappedEndpoint> {
     mappings
         .iter()
@@ -708,38 +697,31 @@ fn release_targets_from_specs(
             local_addr: spec.local_addr,
             external_addr: spec.local_addr,
             lease_expires_in_secs: lease_duration_secs,
-            backend: String::new(),
+            backend,
         })
         .collect()
 }
 
 fn release_backend_order(
-    selected_backend: &Option<String>,
-    configured_order: &[String],
-) -> Vec<String> {
-    let mut order = Vec::new();
-    if let Some(selected_backend) = selected_backend {
-        order.push(selected_backend.clone());
-    }
-    if selected_backend.is_none() {
-        for backend in configured_order {
-            if !order.iter().any(|existing| existing == backend) {
-                order.push(backend.clone());
-            }
-        }
-    }
-    order
+    selected_backend: Option<NatBackend>,
+    configured_order: &[NatBackend],
+) -> Vec<NatBackend> {
+    selected_backend.map_or_else(|| configured_order.to_vec(), |backend| vec![backend])
 }
 
 fn option_display(value: Option<&str>, fallback: &str) -> String {
     value.unwrap_or(fallback).to_string()
 }
 
-fn backend_order_display(backends: &[String]) -> String {
+fn backend_order_display(backends: &[NatBackend]) -> String {
     if backends.is_empty() {
         return "none".to_string();
     }
-    backends.join(",")
+    backends
+        .iter()
+        .map(|backend| backend.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn requested_mappings_display(mappings: &[MappingSpec]) -> String {

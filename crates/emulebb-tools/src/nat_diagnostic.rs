@@ -7,11 +7,11 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use emulebb_ed2k::{
-    MappedEndpoint, MappingExposure, MappingSpec, MiniupnpcPortMappingProvider, NatConfig,
-    NatStatus, NatStatusSnapshot, PCP_NATPMP_BACKEND, PcpNatPmpPortMappingProvider,
-    PortMappingProvider, TransportProtocol, UPNP_MINIUPNPC_BACKEND,
+    MappedEndpoint, MappingExposure, MappingSpec, MiniupnpcPortMappingProvider, NatBackend,
+    NatConfig, NatStatus, NatStatusSnapshot, PcpNatPmpPortMappingProvider, PortMappingProvider,
+    TransportProtocol,
 };
 use tokio::{sync::RwLock, time::sleep};
 use tracing::info;
@@ -32,34 +32,16 @@ enum Command {
     Cleanup(CleanupArgs),
 }
 
-#[derive(Debug, Clone, Copy, Default, ValueEnum)]
-enum NatBackend {
-    #[default]
-    #[value(name = "pcp_natpmp")]
-    PcpNatpmp,
-    #[value(name = "upnp_miniupnpc")]
-    Miniupnpc,
-}
-
-impl NatBackend {
-    fn name(self) -> &'static str {
-        match self {
-            Self::PcpNatpmp => PCP_NATPMP_BACKEND,
-            Self::Miniupnpc => UPNP_MINIUPNPC_BACKEND,
-        }
-    }
-
-    fn provider(self) -> Arc<dyn PortMappingProvider> {
-        match self {
-            Self::PcpNatpmp => Arc::new(PcpNatPmpPortMappingProvider::default()),
-            Self::Miniupnpc => Arc::new(MiniupnpcPortMappingProvider),
-        }
+fn provider(backend: NatBackend) -> Arc<dyn PortMappingProvider> {
+    match backend {
+        NatBackend::PcpNatpmp => Arc::new(PcpNatPmpPortMappingProvider::default()),
+        NatBackend::Upnp => Arc::new(MiniupnpcPortMappingProvider),
     }
 }
 
 #[derive(Debug, Args, Clone)]
 struct SharedArgs {
-    #[arg(long, value_enum, default_value_t = NatBackend::default())]
+    #[arg(long, default_value_t = NatBackend::PcpNatpmp)]
     backend: NatBackend,
     #[arg(long)]
     bind_ip: Option<String>,
@@ -128,7 +110,7 @@ fn init_tracing() {
     reason = "linear protocol orchestration flow"
 )]
 async fn run_map(args: MapArgs) -> Result<()> {
-    let provider = args.shared.backend.provider();
+    let provider = provider(args.shared.backend);
     let config = build_config(&args.shared);
     let mappings = build_mappings(args.shared.udp_port, args.shared.tcp_port);
     let status = Arc::new(RwLock::new(NatStatus::default()));
@@ -147,14 +129,14 @@ async fn run_map(args: MapArgs) -> Result<()> {
 
     info!(
         "reconciling backend={} bind_ip={:?} igd_ip={:?}",
-        provider.name(),
+        provider.backend(),
         args.shared.bind_ip,
         args.shared.igd_ip
     );
     provider
         .reconcile(&config, &mappings, Arc::clone(&status))
         .await
-        .with_context(|| format!("backend {} reconcile failed", provider.name()))?;
+        .with_context(|| format!("backend {} reconcile failed", provider.backend()))?;
     print_status("after_reconcile", &status).await?;
 
     if args.hold_secs > 0 {
@@ -168,7 +150,7 @@ async fn run_map(args: MapArgs) -> Result<()> {
         provider
             .release(&config, &mapped, Arc::clone(&status))
             .await
-            .with_context(|| format!("backend {} release failed", provider.name()))?;
+            .with_context(|| format!("backend {} release failed", provider.backend()))?;
         print_status("after_release", &status).await?;
     }
 
@@ -176,7 +158,7 @@ async fn run_map(args: MapArgs) -> Result<()> {
 }
 
 async fn run_cleanup(args: CleanupArgs) -> Result<()> {
-    let provider = args.shared.backend.provider();
+    let provider = provider(args.shared.backend);
     let config = build_config(&args.shared);
     let status = Arc::new(RwLock::new(NatStatus::default()));
 
@@ -196,7 +178,7 @@ fn build_config(args: &SharedArgs) -> NatConfig {
     NatConfig {
         enabled: true,
         require_initial_mapping: true,
-        backend_order: vec![args.backend.name().to_string()],
+        backend_order: vec![args.backend],
         bind_ip: args.bind_ip.clone(),
         pcp_server_ip: args.pcp_server_ip.clone(),
         igd_ip: args.igd_ip.clone(),
@@ -236,14 +218,19 @@ async fn cleanup_standard_ports(
     status: &Arc<RwLock<NatStatus>>,
 ) -> Result<()> {
     let dummy = vec![
-        dummy_mapping("kad", TransportProtocol::Udp, udp_port),
-        dummy_mapping("ed2k", TransportProtocol::Tcp, tcp_port),
+        dummy_mapping(provider.backend(), "kad", TransportProtocol::Udp, udp_port),
+        dummy_mapping(provider.backend(), "ed2k", TransportProtocol::Tcp, tcp_port),
     ];
     let _ = provider.release(config, &dummy, Arc::clone(status)).await;
     Ok(())
 }
 
-fn dummy_mapping(name: &str, protocol: TransportProtocol, port: u16) -> MappedEndpoint {
+fn dummy_mapping(
+    backend: NatBackend,
+    name: &str,
+    protocol: TransportProtocol,
+    port: u16,
+) -> MappedEndpoint {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     MappedEndpoint {
         name: name.to_string(),
@@ -251,7 +238,7 @@ fn dummy_mapping(name: &str, protocol: TransportProtocol, port: u16) -> MappedEn
         local_addr: addr,
         external_addr: addr,
         lease_expires_in_secs: 0,
-        backend: String::new(),
+        backend,
     }
 }
 
@@ -289,7 +276,7 @@ mod tests {
         });
 
         assert!(config.enabled);
-        assert_eq!(config.backend_order, ["pcp_natpmp"]);
+        assert_eq!(config.backend_order, [NatBackend::PcpNatpmp]);
         assert_eq!(config.bind_ip.as_deref(), Some("192.0.2.10"));
         assert_eq!(config.pcp_server_ip.as_deref(), Some("192.0.2.1"));
         assert_eq!(config.igd_ip.as_deref(), Some("192.0.2.1"));
@@ -316,7 +303,7 @@ mod tests {
 
     #[test]
     fn dummy_mapping_targets_requested_external_port() {
-        let mapping = dummy_mapping("kad", TransportProtocol::Udp, 41000);
+        let mapping = dummy_mapping(NatBackend::PcpNatpmp, "kad", TransportProtocol::Udp, 41000);
 
         assert_eq!(mapping.name, "kad");
         assert_eq!(mapping.protocol, TransportProtocol::Udp);

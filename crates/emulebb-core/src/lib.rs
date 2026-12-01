@@ -631,8 +631,7 @@ impl EmulebbCore {
             // alongside an explicit interface or VPN guard. The bind IP here may
             // be auto-resolved, so only the original profile can classify it.
             anyhow::ensure!(
-                !network.vpn_guard.enabled
-                    && network.vpn_guard.mode.eq_ignore_ascii_case("off")
+                !network.vpn_guard.mode.is_blocking()
                     && network
                         .p2p_bind_interface
                         .as_deref()

@@ -158,7 +158,10 @@ mod tests {
             panic!("expected field issues");
         };
         assert_eq!(
-            issues.iter().map(|i| (i.key, i.code)).collect::<Vec<_>>(),
+            issues
+                .iter()
+                .map(|i| (i.key.as_str(), i.code.as_str()))
+                .collect::<Vec<_>>(),
             vec![
                 ("network.nickname", "invalid-value"),
                 ("network.nat.enabled", "invalid-type"),

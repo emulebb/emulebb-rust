@@ -582,7 +582,7 @@ mod tests {
             local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), internal),
             external_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), external),
             lease_expires_in_secs: 0,
-            backend: "test".to_string(),
+            backend: emulebb_ed2k::NatBackend::PcpNatpmp,
         }
     }
 

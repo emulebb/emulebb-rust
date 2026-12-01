@@ -239,9 +239,8 @@ async fn vpn_guard_allows_kad_start_until_public_ip_disproves_allowed_cidr() {
     network.kad_bind_addr.set_ip(Ipv4Addr::LOCALHOST.into());
     network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
     network.vpn_guard = VpnGuardConfig {
-        enabled: true,
-        mode: "block".to_string(),
-        allowed_public_ip_cidrs: "8.8.8.0/24".to_string(),
+        mode: emulebb_settings::product::VpnMode::Block,
+        allowed_public_ip_cidrs: vec!["8.8.8.0/24".parse().unwrap()],
     };
     network.vpn_interface_bound = true;
     let core = EmulebbCore::new_with_network(
@@ -1022,7 +1021,7 @@ async fn cancelled_actual_startup_before_install_retires_owner_handoff() {
         SnoopQueueConfig::default(),
     );
     network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
-    network.vpn_guard.mode = "off".into();
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
     network.bind_ip = Ipv4Addr::LOCALHOST;
     network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
     network.listen_port = 0;
