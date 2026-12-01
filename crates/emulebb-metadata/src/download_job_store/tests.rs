@@ -1108,8 +1108,14 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
         .admit_download_job(&request(130, Some(16)))
         .unwrap()
         .job;
-    store.connection().unwrap().execute(
-        "UPDATE download_jobs SET payload_complete=1,visible_state='completed',final_rehash_pending=0 WHERE id=?1", [job.token.job_id]).unwrap();
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE download_jobs SET payload_complete=1,final_rehash_pending=0 WHERE id=?1",
+            [job.token.job_id],
+        )
+        .unwrap();
     assert_eq!(
         store.pending_delivery_jobs_after(None, 256).unwrap(),
         vec![job.token.job_id]

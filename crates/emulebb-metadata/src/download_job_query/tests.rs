@@ -85,7 +85,7 @@ fn waiting_counter_tracks_lifecycle_and_excludes_only_matching_selected_jobs() {
         "storage_failure_code=NULL, storage_failure_message=NULL, storage_failed_at_s=NULL",
     );
     check(2);
-    update(aid, "payload_complete=1, visible_state='completed'");
+    update(aid, "payload_complete=1");
     check(1);
     update(aid, "final_rehash_pending=1");
     check(2);
@@ -401,8 +401,8 @@ fn initial_page_includes_the_largest_sqlite_job_id() {
     let store = MetadataStore::in_memory().unwrap();
     let original = add(&store, 45, None, 8);
     store.remove_download_job(original.token.job_id).unwrap();
-    store.connection().unwrap().execute("INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,visible_state,delivery_state,created_at_s,updated_at_s)
-        SELECT 9223372036854775807,known_file_id,'maximum-id',16,0,'queued','pending',0,0 FROM download_jobs WHERE id=?1", [original.token.job_id]).unwrap();
+    store.connection().unwrap().execute("INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,delivery_state,created_at_s,updated_at_s)
+        SELECT 9223372036854775807,known_file_id,'maximum-id',16,0,'pending',0,0 FROM download_jobs WHERE id=?1", [original.token.job_id]).unwrap();
     let first = store.download_job_page(Default::default()).unwrap();
     assert_eq!(ids(&first), vec![i64::MAX]);
     assert!(!first.has_more);
@@ -525,8 +525,8 @@ fn mixed_100k_keysets_use_exact_indexes_and_summary_never_scans_jobs() {
             WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<100000)
             INSERT INTO known_files(id,ed2k_hash,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
                 SELECT id,CAST(printf('%016x',id) AS BLOB),'retained-sample',0,0,0 FROM ids;
-            INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,visible_state,intent,delivery_state,delivery_ownership,delivered_path_id,payload_complete,finalized_at_s,removed_at_s,category_id,created_at_s,updated_at_s)
-                SELECT id,id,'retained-sample',16,0,CASE WHEN id%3=0 THEN 'completed' ELSE 'queued' END,'stopped',
+            INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,intent,delivery_state,delivery_ownership,delivered_path_id,payload_complete,finalized_at_s,removed_at_s,category_id,created_at_s,updated_at_s)
+                SELECT id,id,'retained-sample',16,0,'stopped',
                 CASE WHEN id%3=0 THEN 'delivered' ELSE 'pending' END,CASE WHEN id%3=0 THEN 'unowned' ELSE 'none' END,
                 CASE WHEN id%3=0 THEN 1 END,id%3=0,CASE WHEN id%3=0 THEN 1 END,CASE WHEN id%7=0 THEN 1 END,
                 CASE WHEN id%10=0 THEN 1 WHEN id%13=0 THEN 2 END,0,0 FROM known_files;

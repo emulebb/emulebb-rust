@@ -117,7 +117,7 @@ impl super::MetadataStore {
         // Progress owns payload state, not operator presentation. An explicit
         // metadata update may have committed after this writer took its snapshot.
         let (priority, automatic, comment, rating) = tx.query_row(
-            "SELECT k.upload_priority,k.auto_upload_priority,k.comment,k.rating FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id WHERE j.id=?1",
+            "SELECT k.upload_priority,(k.upload_priority = 'auto'),k.comment,k.rating FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id WHERE j.id=?1",
             [manifest.token.job_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?,
                 row.get::<_, String>(2)?, row.get::<_, u8>(3)?)),
         )?;
@@ -196,9 +196,9 @@ impl super::MetadataStore {
         tx.execute(
             "UPDATE download_jobs SET expected_size_bytes=?2,display_name=?3,payload_complete=?4,
             md4_hashset_acquired=?5,aich_hashset_acquired=?6,aich_root=?7,aich_root_origin=?8,
-            aich_trust_generation=?9,visible_state=?10,final_rehash_pending=?11,
-            part_size_bytes=?12,part_count=?13,delivery_state=?14,delivery_ownership=?15,delivered_path_id=?16,
-            source_fingerprint=?17,payload_fingerprint=?18,updated_at_s=?19,payload_verified_at_s=?20
+            aich_trust_generation=?9,final_rehash_pending=?10,
+            part_size_bytes=?11,part_count=?12,delivery_state=?13,delivery_ownership=?14,delivered_path_id=?15,
+            source_fingerprint=?16,payload_fingerprint=?17,updated_at_s=?18,payload_verified_at_s=?19
             WHERE id=?1",
             params![
                 manifest.token.job_id,
@@ -213,7 +213,6 @@ impl super::MetadataStore {
                 aich_root,
                 manifest.aich_root_origin,
                 i64::try_from(manifest.aich_trust_generation)?,
-                visible_state(manifest),
                 manifest.final_rehash_pending,
                 i64::try_from(manifest.piece_size)?,
                 i64::try_from(manifest.pieces.len())?,
@@ -312,7 +311,7 @@ impl super::MetadataStore {
             return Ok(None);
         }
         let (display_name,file_size,aich_root,upload_priority,auto_upload_priority,comment,rating) = conn.query_row(
-            "SELECT t.display_name,t.expected_size_bytes,CASE WHEN t.aich_root IS NULL THEN NULL ELSE lower(hex(t.aich_root)) END,k.upload_priority,k.auto_upload_priority,k.comment,k.rating FROM download_jobs t JOIN known_files k ON k.id=t.known_file_id WHERE t.id=?1", [id],
+            "SELECT t.display_name,t.expected_size_bytes,CASE WHEN t.aich_root IS NULL THEN NULL ELSE lower(hex(t.aich_root)) END,k.upload_priority,(k.upload_priority = 'auto'),k.comment,k.rating FROM download_jobs t JOIN known_files k ON k.id=t.known_file_id WHERE t.id=?1", [id],
             |row| Ok((row.get::<_,String>(0)?,crate::sql_value::unsigned::<u64>(row,1)?,row.get::<_,Option<String>>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)? != 0,row.get::<_,String>(5)?,row.get::<_,u8>(6)?)),
         )?;
         let mut stmt = conn.prepare_cached("SELECT start_offset,end_offset FROM download_job_verified_ranges WHERE job_id=?1 ORDER BY start_offset,end_offset")?;
@@ -367,7 +366,7 @@ impl super::MetadataStore {
         let identity = read_download_job_aich_identity(&conn, token)?
             .ok_or_else(|| anyhow::anyhow!("stale or missing download job AICH identity"))?;
         let state = conn.query_row(
-            "SELECT k.sharing_enabled,j.display_name,k.upload_priority,k.auto_upload_priority,k.comment,k.rating FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id WHERE j.id=?1",
+            "SELECT k.sharing_enabled,j.display_name,k.upload_priority,(k.upload_priority = 'auto'),k.comment,k.rating FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id WHERE j.id=?1",
             [token.job_id.get()], |row| Ok(MetadataDownloadJobPublication {
                 identity: identity.clone(),
                 sharing_enabled: row.get(0)?,
@@ -542,7 +541,7 @@ impl super::MetadataStore {
                        WHEN known_files.aich_root IS NULL THEN NULL
                        ELSE lower(hex(known_files.aich_root))
                    END,
-                   CASE WHEN length(CAST(known_files.upload_priority AS BLOB))<=65536 THEN known_files.upload_priority END, known_files.auto_upload_priority,
+                   CASE WHEN length(CAST(known_files.upload_priority AS BLOB))<=65536 THEN known_files.upload_priority END, (known_files.upload_priority = 'auto'),
                    CASE WHEN length(CAST(known_files.comment AS BLOB))<=65536 THEN known_files.comment END, known_files.rating,
                    known_files.all_time_uploaded_bytes,
                    known_files.all_time_upload_requests,
@@ -1648,7 +1647,7 @@ fn publish_entries_after(
         CASE WHEN {complete} THEN known_files.size_bytes ELSE t.expected_size_bytes END size,
         lower(hex(CASE WHEN {complete} THEN (CASE WHEN c.aich_root_verified THEN known_files.aich_root END) ELSE t.aich_root END)) root,
         known_files.upload_priority priority,
-        known_files.auto_upload_priority auto,
+        (known_files.upload_priority = 'auto') auto,
         known_files.all_time_uploaded_bytes uploaded,known_files.all_time_upload_requests requests,
         known_files.all_time_upload_accepts accepts,known_files.last_upload_requested_at_s last_request,
         known_files.comment comment,
@@ -2591,18 +2590,6 @@ pub(crate) fn delivery_ownership_from_sql(
     }
 }
 
-fn visible_state(manifest: &MetadataTransferManifest) -> &'static str {
-    if manifest.completed {
-        "completed"
-    } else if manifest.final_rehash_pending {
-        "completing"
-    } else if manifest.pieces.iter().any(|piece| piece.prefix_bytes != 0) {
-        "downloading"
-    } else {
-        "queued"
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -2623,7 +2610,7 @@ pub(crate) fn read_transfer_row(
                            WHEN download_jobs.aich_root IS NULL THEN NULL
                            ELSE lower(hex(download_jobs.aich_root))
                        END,
-                       known_files.upload_priority, known_files.auto_upload_priority,
+                       known_files.upload_priority, (known_files.upload_priority = 'auto'),
                        known_files.comment, known_files.rating,
                        download_jobs.category_id, download_jobs.intent, download_jobs.removed_at_s,
                        delivered_paths.platform, delivered_paths.native_path,

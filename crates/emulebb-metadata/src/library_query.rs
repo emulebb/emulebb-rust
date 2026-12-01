@@ -285,7 +285,7 @@ impl MetadataStore {
             CASE WHEN length(CAST(k.comment AS BLOB))<=65536 THEN k.comment END,
             length(CAST(k.upload_priority AS BLOB)),
             CASE WHEN length(CAST(k.upload_priority AS BLOB))<=64 THEN k.upload_priority END,
-            k.auto_upload_priority,k.rating,k.aich_root",
+            (k.upload_priority = 'auto'),k.rating,k.aich_root",
             |row| {
                 crate::download_job_store::bounded_row_bytes(row, &[(14, 65_536, 8), (16, 64, 8)])?;
                 let aich_root = match row.get_ref(20)? {

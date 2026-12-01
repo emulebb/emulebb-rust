@@ -262,8 +262,8 @@ fn executable_download_sizes_follow_the_ed2k_limit() {
     conn.execute_batch(
         "INSERT INTO known_files(id, ed2k_hash, display_name, first_seen_at_s, last_seen_at_s, updated_at_s)
          VALUES (1, zeroblob(16), 'sample', 0, 0, 0);
-         INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,visible_state,delivery_state,created_at_s,updated_at_s)
-         VALUES (1,1,'sample',1,0,'queued','pending',0,0);",
+         INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,delivery_state,created_at_s,updated_at_s)
+         VALUES (1,1,'sample',1,0,'pending',0,0);",
     ).unwrap();
     let job = "UPDATE download_jobs SET expected_size_bytes=?1 WHERE id=1";
     let outcome = "INSERT INTO download_job_outcomes VALUES (?2,zeroblob(16),?1,'cancelled',0)";
@@ -292,8 +292,8 @@ fn aich_origin_codec_matches_job_and_accepted_content_domains() {
     conn.execute_batch(
         "INSERT INTO known_files(id,ed2k_hash,size_bytes,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
          VALUES (1,zeroblob(16),1,'sample',0,0,0);
-         INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,visible_state,delivery_state,created_at_s,updated_at_s)
-         VALUES (1,1,'sample',1,0,'queued','pending',0,0);",
+         INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,delivery_state,created_at_s,updated_at_s)
+         VALUES (1,1,'sample',1,0,'pending',0,0);",
     ).unwrap();
     for origin in [
         Ed2kAichRootOrigin::LocalComputed,

@@ -176,7 +176,7 @@ fn complete_unowned(store: &MetadataStore, id: JobId) -> PathBuf {
     let tx = conn.transaction().unwrap();
     let path_id = upsert_local_path(&tx, &path).unwrap();
     tx.execute(
-        "UPDATE download_jobs SET payload_complete=1,visible_state='completed',
+        "UPDATE download_jobs SET payload_complete=1,
         delivery_state='delivered',delivery_ownership='unowned',delivered_path_id=?2,
         payload_verified_at_s=3,finalized_at_s=3,internal_storage_retired=1 WHERE id=?1",
         params![id, path_id],

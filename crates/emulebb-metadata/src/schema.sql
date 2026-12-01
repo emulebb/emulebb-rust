@@ -82,7 +82,6 @@ CREATE TABLE known_files (
     sharing_enabled INTEGER NOT NULL DEFAULT 1 CHECK(sharing_enabled IN (0, 1)),
     upload_priority TEXT NOT NULL DEFAULT 'normal'
         CHECK(upload_priority IN ('auto', 'verylow', 'low', 'normal', 'high', 'release')),
-    auto_upload_priority INTEGER NOT NULL DEFAULT 0 CHECK(auto_upload_priority IN (0, 1)),
     comment TEXT NOT NULL DEFAULT '',
     rating INTEGER NOT NULL DEFAULT 0 CHECK(rating BETWEEN 0 AND 5),
     aich_root BLOB CHECK(aich_root IS NULL OR length(aich_root) = 20),
@@ -466,7 +465,6 @@ CREATE TABLE download_jobs (
     aich_root_origin TEXT CHECK(aich_root_origin IN
         ('local_computed', 'operator_link', 'stock_import', 'network_consensus')),
     aich_trust_generation INTEGER NOT NULL DEFAULT 0 CHECK(aich_trust_generation >= 0),
-    visible_state TEXT NOT NULL CHECK(visible_state IN ('completed', 'completing', 'downloading', 'queued')),
     -- Set after all parts verify and cleared only after the authoritative
     -- whole-file ED2K MD4 completion rehash succeeds or demotes bad parts.
     final_rehash_pending INTEGER NOT NULL DEFAULT 0
@@ -513,7 +511,6 @@ CREATE TABLE download_jobs (
     ),
     CHECK((aich_root IS NULL) = (aich_root_origin IS NULL)),
     CHECK(aich_hashset_acquired = 0 OR aich_root IS NOT NULL),
-    CHECK((payload_complete = 1) = (visible_state = 'completed')),
     CHECK(payload_fingerprint IS NULL OR (payload_complete = 1 AND final_rehash_pending = 0)),
     CHECK(delivery_state != 'delivered' OR (payload_complete = 1 AND final_rehash_pending = 0)),
     CHECK(finalized_at_s IS NULL OR (payload_complete = 1 AND final_rehash_pending = 0 AND delivery_state = 'delivered')),

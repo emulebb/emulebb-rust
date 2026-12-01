@@ -1183,11 +1183,11 @@ mod tests {
             .unwrap();
             conn.execute(
                 "INSERT INTO download_jobs(
-                     id, known_file_id, visible_state, delivery_state,
+                     id, known_file_id, delivery_state,
                      created_at_s, updated_at_s, removed_at_s, display_name, part_size_bytes, part_count
                  )
-                 VALUES (1, 1, 'downloading', 'pending', 0, 0, NULL, 'a.bin', 1, 1),
-                        (2, 2, 'downloading', 'pending', 0, 0, ?1, 'b.bin', 1, 1)",
+                 VALUES (1, 1, 'pending', 0, 0, NULL, 'a.bin', 1, 1),
+                        (2, 2, 'pending', 0, 0, ?1, 'b.bin', 1, 1)",
                 params![now],
             )
             .unwrap();

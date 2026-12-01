@@ -622,7 +622,7 @@ fn payload_verification_does_not_freeze_name_but_attempt_and_terminal_completion
         .connection()
         .unwrap()
         .execute(
-            "UPDATE download_jobs SET payload_complete=1,visible_state='completed' WHERE id=?1",
+            "UPDATE download_jobs SET payload_complete=1 WHERE id=?1",
             [current.token.job_id],
         )
         .unwrap();

@@ -143,6 +143,46 @@ pub struct MetadataContentEdit {
     pub rating_changed: bool,
 }
 
+/// One persisted mode. A stock exchange can supply a separate manual tier
+/// alongside its automatic flag, so choose the mode at intake.
+#[derive(Clone, Copy)]
+enum UploadPriority {
+    Auto,
+    VeryLow,
+    Low,
+    Normal,
+    High,
+    Release,
+}
+
+impl UploadPriority {
+    fn from_input(tier: &str, automatic: bool) -> Result<Self> {
+        if automatic {
+            return Ok(Self::Auto);
+        }
+        match tier {
+            "auto" => Ok(Self::Auto),
+            "verylow" => Ok(Self::VeryLow),
+            "low" => Ok(Self::Low),
+            "normal" => Ok(Self::Normal),
+            "high" => Ok(Self::High),
+            "release" => Ok(Self::Release),
+            _ => anyhow::bail!("invalid upload priority"),
+        }
+    }
+
+    fn token(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::VeryLow => "verylow",
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+            Self::Release => "release",
+        }
+    }
+}
+
 impl MetadataStore {
     /// Update the client hash's persistent presentation independently of copies.
     /// The optional current token fences its active execution cache publication;
@@ -153,10 +193,9 @@ impl MetadataStore {
         priority: Option<(&str, bool)>,
         comment_rating: Option<(&str, u8)>,
     ) -> Result<Option<MetadataContentEdit>> {
-        ensure!(
-            priority.is_none_or(|(value, _)| value.len() <= 64),
-            "upload priority exceeds allowance"
-        );
+        let priority = priority
+            .map(|(tier, automatic)| UploadPriority::from_input(tier, automatic))
+            .transpose()?;
         ensure!(
             comment_rating.is_none_or(|(value, _)| value.len() <= 65_536),
             "share comment exceeds allowance"
@@ -194,9 +233,14 @@ impl MetadataStore {
             )
             .optional()?;
         tx.execute(
-            "UPDATE known_files SET upload_priority=coalesce(?2,upload_priority),auto_upload_priority=coalesce(?3,auto_upload_priority),
-             comment=coalesce(?4,comment),rating=coalesce(?5,rating) WHERE id=?1",
-            params![known_id,priority.map(|v|v.0),priority.map(|v|v.1),comment_rating.map(|v|v.0),comment_rating.map(|v|v.1)],
+            "UPDATE known_files SET upload_priority=coalesce(?2,upload_priority),
+             comment=coalesce(?3,comment),rating=coalesce(?4,rating) WHERE id=?1",
+            params![
+                known_id,
+                priority.map(UploadPriority::token),
+                comment_rating.map(|v| v.0),
+                comment_rating.map(|v| v.1)
+            ],
         )?;
         if notes_changed {
             tx.execute(
@@ -488,14 +532,13 @@ impl MetadataStore {
             "INSERT INTO known_files(
                 ed2k_hash, size_bytes, display_name, aich_root, aich_root_origin,
                 first_seen_at_s, last_seen_at_s, updated_at_s,
-                upload_priority, auto_upload_priority, comment, rating
-             ) VALUES (?1, ?2, ?3, ?4, ?6, ?5, ?5, ?5, ?7, ?8, ?9, ?10)
+                upload_priority, comment, rating
+             ) VALUES (?1, ?2, ?3, ?4, ?6, ?5, ?5, ?5, ?7, ?8, ?9)
              ON CONFLICT(ed2k_hash) DO UPDATE SET
                  display_name = CASE
                     WHEN EXISTS(SELECT 1 FROM library_files WHERE known_file_id=known_files.id)
                     THEN known_files.display_name ELSE excluded.display_name END,
                  upload_priority = CASE WHEN EXISTS(SELECT 1 FROM library_files WHERE known_file_id=known_files.id) THEN known_files.upload_priority ELSE excluded.upload_priority END,
-                 auto_upload_priority = CASE WHEN EXISTS(SELECT 1 FROM library_files WHERE known_file_id=known_files.id) THEN known_files.auto_upload_priority ELSE excluded.auto_upload_priority END,
                  comment = CASE WHEN EXISTS(SELECT 1 FROM library_files WHERE known_file_id=known_files.id) THEN known_files.comment ELSE excluded.comment END,
                  rating = CASE WHEN EXISTS(SELECT 1 FROM library_files WHERE known_file_id=known_files.id) THEN known_files.rating ELSE excluded.rating END,
                  size_bytes = excluded.size_bytes,
@@ -506,7 +549,7 @@ impl MetadataStore {
                     ELSE excluded.aich_root_origin END,
                 last_seen_at_s = excluded.last_seen_at_s,
                 updated_at_s = excluded.updated_at_s",
-            params![hash, size, content.display_name, aich_root, now, aich_root.as_ref().map(|_| origin), content.upload_priority, content.auto_upload_priority, content.comment, content.rating],
+            params![hash, size, content.display_name, aich_root, now, aich_root.as_ref().map(|_| origin), UploadPriority::from_input(&content.upload_priority, content.auto_upload_priority)?.token(), content.comment, content.rating],
         )?;
         let (known_file_id, stored_size): (i64, i64) = tx.query_row(
             "SELECT id, size_bytes FROM known_files WHERE ed2k_hash = ?1",
@@ -922,7 +965,7 @@ impl MetadataStore {
                     verified_local_content.part_size_bytes,
                     CASE WHEN verified_local_content.aich_root_verified THEN lower(hex(known_files.aich_root)) END,
                     known_files.upload_priority,
-                    known_files.auto_upload_priority,
+                    (known_files.upload_priority = 'auto'),
                     known_files.comment, known_files.rating
                  FROM known_files
                  JOIN verified_local_content ON verified_local_content.known_file_id = known_files.id

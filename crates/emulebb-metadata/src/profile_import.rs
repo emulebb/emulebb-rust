@@ -206,7 +206,9 @@ mod tests {
     #[test]
     fn accepted_stock_batch_is_atomic_and_requires_matching_file_metadata() {
         let store = MetadataStore::in_memory().unwrap();
-        let file = imported_file("00112233445566778899aabbccddeeff");
+        let mut file = imported_file("00112233445566778899aabbccddeeff");
+        file.upload_priority = "high".into();
+        file.auto_upload_priority = true;
         let fingerprint = NativeFileFingerprint {
             identity: crate::NativeFileIdentity::Unix {
                 device_id: 7,
@@ -239,6 +241,14 @@ mod tests {
                 evidence,
             )])
             .unwrap();
+        let priority: String = store
+            .connection()
+            .unwrap()
+            .query_row("SELECT upload_priority FROM known_files", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(priority, "auto");
         let mut enriched = file.clone();
         enriched.aich_root = Some("11".repeat(20));
         store

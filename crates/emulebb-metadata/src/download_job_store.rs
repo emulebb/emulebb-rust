@@ -334,8 +334,8 @@ impl MetadataStore {
             "unsupported eD2K download size"
         );
         tx.execute("INSERT INTO download_jobs(known_file_id,expected_size_bytes,display_name,part_size_bytes,part_count,
-            intent,category_id,visible_state,delivery_state,created_at_s,updated_at_s,aich_root,aich_root_origin)
-            VALUES(?1,?2,?3,?4,0,?5,?6,'queued','pending',?7,?7,?8,CASE WHEN ?8 IS NOT NULL THEN 'operator_link' END)",
+            intent,category_id,delivery_state,created_at_s,updated_at_s,aich_root,aich_root_origin)
+            VALUES(?1,?2,?3,?4,0,?5,?6,'pending',?7,?7,?8,CASE WHEN ?8 IS NOT NULL THEN 'operator_link' END)",
             params![known,expected,request.display_name,i64::try_from(request.piece_size)?,request.intent.as_str(),request.category_id,unix_s(),aich])?;
         let id = JobId::new(tx.last_insert_rowid())?;
         tx.execute(

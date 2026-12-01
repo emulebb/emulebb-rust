@@ -77,7 +77,7 @@ pub(crate) const COLUMNS: &str = r#"lower(hex(known_files.ed2k_hash)), known_fil
                     verified_local_content.part_count,
                     CASE WHEN verified_local_content.aich_root_verified THEN lower(hex(known_files.aich_root)) END,
                     known_files.upload_priority,
-                    known_files.auto_upload_priority,
+                    (known_files.upload_priority = 'auto'),
                     known_files.comment, known_files.rating,
                     known_files.all_time_uploaded_bytes,
                     known_files.all_time_upload_requests,
