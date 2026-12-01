@@ -1,5 +1,4 @@
 //! Ordinary manifest persistence retains its exact I/O cut and preadmitted backing.
-use super::aich_demand::AichRecoveryWork;
 use super::manifest::manifest_progress_bytes;
 use super::store::ScopedLockGuard;
 use super::transfer_sql::{manifest_from_metadata, manifest_to_metadata};
@@ -9,11 +8,6 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use emulebb_metadata::{JobId, MetadataTransferManifest};
 use std::{ops::Range, sync::Arc, time::Instant};
-
-enum RecoveryPartVerdict {
-    Corrupt(u16),
-    Verified(u16),
-}
 
 fn require_payload_authority(
     manifest: &Ed2kResumeManifest,
@@ -66,25 +60,34 @@ impl Ed2kTransferRuntime {
         let work = self.aich_recovery_work(manifest.token);
         match *outcome {
             PieceWriteOutcome::Verified | PieceWriteOutcome::IchSalvaged { .. } => {
-                let verdict = work
-                    .zip(u16::try_from(range.start / manifest.piece_size).ok())
-                    .map(|(work, part)| (work, RecoveryPartVerdict::Verified(part)));
-                self.store_manifest_with_recovery_verdict(
+                let verdict = work.zip(u16::try_from(range.start / manifest.piece_size).ok());
+                self.store_manifest_with_after_commit(
                     manifest,
                     io,
                     require_payload_authority(manifest),
-                    verdict,
+                    move |_| {
+                        if let Some((work, part)) = verdict {
+                            work.finish_part(part);
+                        }
+                    },
                 )
                 .await?;
                 // Credit every sender of the part only after its verdict commits.
                 self.cbb_record_verified_data(manifest.token, range.start, range.end);
             }
             PieceWriteOutcome::VerificationFailed { part_index } => {
-                let verdict = work
-                    .zip(u16::try_from(part_index).ok())
-                    .map(|(work, part)| (work, RecoveryPartVerdict::Corrupt(part)));
-                self.store_manifest_with_recovery_verdict(manifest, io, |_| Ok(()), verdict)
-                    .await?;
+                let verdict = work.zip(u16::try_from(part_index).ok());
+                self.store_manifest_with_after_commit(
+                    manifest,
+                    io,
+                    |_| Ok(()),
+                    move |current| {
+                        if let Some((work, part)) = verdict {
+                            work.record_failure(current, part);
+                        }
+                    },
+                )
+                .await?;
             }
             PieceWriteOutcome::AichConflict => {
                 self.store_aich_conflict_unlocked(manifest, io).await?;
@@ -116,17 +119,19 @@ impl Ed2kTransferRuntime {
         io: ScopedLockGuard<JobId>,
         check: impl FnOnce(&emulebb_metadata::MetadataTransferManifest) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        self.store_manifest_with_recovery_verdict(manifest, io, check, None)
+        self.store_manifest_with_after_commit(manifest, io, check, |_| {})
             .await
     }
 
-    async fn store_manifest_with_recovery_verdict(
+    /// Run the committed verdict while the publication worker still owns the
+    /// job and content guards, including when the waiting caller disconnects.
+    pub(super) async fn store_manifest_with_after_commit<T: Send + 'static>(
         &self,
         manifest: &Ed2kResumeManifest,
         io: ScopedLockGuard<JobId>,
         check: impl FnOnce(&MetadataTransferManifest) -> Result<()> + Send + 'static,
-        recovery: Option<(Arc<AichRecoveryWork>, RecoveryPartVerdict)>,
-    ) -> Result<()> {
+        after_commit: impl FnOnce(&Ed2kResumeManifest) -> T + Send + 'static,
+    ) -> Result<T> {
         ensure!(
             *io.key() == manifest.token.job_id,
             "manifest I/O guard belongs to another job"
@@ -170,7 +175,7 @@ impl Ed2kTransferRuntime {
         // predecessor's SQL commits. The worker owns I/O/content/category fences
         // and prepares reconciled resident backing while SQL can still roll back.
         // Global cache locks cover publication only, never SQLite fsync.
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        tokio::task::spawn_blocking(move || -> Result<T> {
             let (_io, _content, _category) = (io, content, category);
             let current = metadata.upsert_transfer_manifest_reconciled(&row, |stored| {
                 check(&stored)?;
@@ -181,14 +186,7 @@ impl Ed2kTransferRuntime {
                 let _ = reached.send(());
                 let _ = release.recv();
             }
-            // The retained worker publishes recovery demand even when the
-            // download task awaiting this commit has been cancelled.
-            if let Some((work, verdict)) = recovery {
-                match verdict {
-                    RecoveryPartVerdict::Corrupt(part) => work.record_failure(&current, part),
-                    RecoveryPartVerdict::Verified(part) => work.finish_part(part),
-                }
-            }
+            let verdict = after_commit(&current);
             let token = current.token;
             let progress = manifest_progress_bytes(&current);
             let mut cache = cache.blocking_lock();
@@ -204,11 +202,10 @@ impl Ed2kTransferRuntime {
                 },
                 checkpoint_claim,
             );
-            Ok(())
+            Ok(verdict)
         })
         .await
-        .context("ED2K manifest upsert task panicked")??;
-        Ok(())
+        .context("ED2K manifest upsert task panicked")?
     }
 }
 

@@ -375,6 +375,8 @@ pub struct Ed2kTransferRuntime {
     aich_requests: aich_request::AichRequestRegistry,
     /// Each salvage worker owns up to one full eD2K part of retained bytes.
     aich_salvage_workers: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    aich_salvage_worker_gate: StdMutex<Option<salvage::SalvageWorkerGate>>,
     next_download_block_lease_id: Arc<AtomicU64>,
     /// Cached read+write payload handles, one per transfer with active piece
     /// writes, so the per-block download path does not re-open the piece
@@ -476,7 +478,7 @@ pub struct Ed2kTransferRuntime {
     ich_enabled: AtomicBool,
     /// Per-runtime test probe, incremented before attempting to open a raw part.
     #[cfg(test)]
-    raw_part_read_attempts: AtomicUsize,
+    raw_part_read_attempts: Arc<AtomicUsize>,
     /// In-memory client ban store (eMule `CClientList` ban lists), keyed by IP +
     /// user hash with a 4h `CLIENTBANTIME` TTL. Shared with the inbound listener,
     /// the download driver, the UDP reask runtime, and core via this runtime's
@@ -958,6 +960,8 @@ impl Ed2kTransferRuntime {
             download_block_leases: block_lease::DownloadBlockLeaseRegistry::default(),
             aich_requests: aich_request::AichRequestRegistry::default(),
             aich_salvage_workers: Arc::new(tokio::sync::Semaphore::new(2)),
+            #[cfg(test)]
+            aich_salvage_worker_gate: StdMutex::new(None),
             next_download_block_lease_id: Arc::new(AtomicU64::new(1)),
             payload_handles: Arc::new(StdMutex::new(HashMap::new())),
             source_exchange: SourceExchangeState::default(),
@@ -998,7 +1002,7 @@ impl Ed2kTransferRuntime {
             browse_catalog_reads: tokio::sync::Semaphore::new(2),
             ich_enabled: AtomicBool::new(true),
             #[cfg(test)]
-            raw_part_read_attempts: AtomicUsize::new(0),
+            raw_part_read_attempts: Arc::new(AtomicUsize::new(0)),
             ban_store,
             tracked_client_identities,
             corruption_blackbox: Arc::new(StdMutex::new(HashMap::new())),

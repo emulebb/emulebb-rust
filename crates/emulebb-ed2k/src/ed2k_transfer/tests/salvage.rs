@@ -22,11 +22,18 @@ use super::super::{
 use crate::paths::unique_test_dir;
 use emulebb_kad_proto::Ed2kHash;
 use std::fs;
+use std::future::{Future, poll_fn};
 use std::net::Ipv4Addr;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
+use std::task::Poll;
+use std::time::Duration;
+
+use super::super::PieceWriteOutcome;
+use super::super::salvage::PartSalvageOutcome;
 
 const GOOD_SENDER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
 const BAD_SENDER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 20);
+const GATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Distinct byte for block `idx` so each 180 KB block hashes differently and a
 /// corruption stays localized to one block.
@@ -281,6 +288,276 @@ async fn recovery_checks_current_piece_and_trust_before_payload_reads() {
         assert_eq!(runtime.manifest(token).await.unwrap(), before);
         drop(replacement);
     }
+}
+
+#[tokio::test]
+async fn queued_recovery_cannot_replace_new_blocks_or_a_verified_part() {
+    for verify in [false, true] {
+        let (runtime, token, data, _) = initialized_salvage_transfer("queued-aich-write").await;
+        let request = runtime
+            .reserve_aich_recovery(token, 0, ([192, 0, 2, 1], 4662).into(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let workers = &runtime.aich_salvage_workers;
+        let held = Arc::clone(workers)
+            .acquire_many_owned(workers.available_permits().try_into().unwrap())
+            .await
+            .unwrap();
+        let body = recovery_body_for(&data, 0);
+        let recovery = runtime.salvage_requested_part(request, &body);
+        tokio::pin!(recovery);
+        poll_fn(|cx| {
+            assert!(recovery.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let part_size = ED2K_PART_SIZE as usize;
+        if verify {
+            runtime
+                .store_piece_data_unfinalized(token, 0, &data[..part_size])
+                .await
+                .unwrap();
+        } else {
+            let mut incomplete = data.clone();
+            incomplete[part_size - 1] ^= 0xff;
+            fs::write(runtime.payload_path(token.job_id).unwrap(), incomplete).unwrap();
+            assert!(!matches!(
+                runtime
+                    .append_piece_block(
+                        token,
+                        0,
+                        0,
+                        ED2K_EMBLOCK_SIZE,
+                        &data[..ED2K_EMBLOCK_SIZE as usize],
+                    )
+                    .await
+                    .unwrap(),
+                PieceWriteOutcome::Verified | PieceWriteOutcome::IchSalvaged { .. }
+            ),);
+        }
+        let newer = runtime.manifest(token).await.unwrap();
+        assert_eq!(newer.pieces[0].state == Ed2kTransferState::Verified, verify);
+        assert_eq!(
+            newer.pieces[0].bytes_written,
+            if verify {
+                ED2K_PART_SIZE
+            } else {
+                ED2K_EMBLOCK_SIZE
+            }
+        );
+        let reads = runtime.recovery_payload_reads();
+        drop(held);
+        assert!(recovery.await.unwrap().is_none());
+        assert_eq!(runtime.recovery_payload_reads(), reads);
+        assert_eq!(runtime.manifest(token).await.unwrap(), newer);
+    }
+}
+
+async fn spawn_salvage(
+    runtime: &Arc<Ed2kTransferRuntime>,
+    token: emulebb_metadata::JobToken,
+    body: Vec<u8>,
+) -> tokio::task::JoinHandle<anyhow::Result<Option<PartSalvageOutcome>>> {
+    let request = runtime
+        .reserve_aich_recovery(token, 0, ([192, 0, 2, 1], 4662).into(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = Arc::clone(runtime);
+    tokio::spawn(async move { runtime.salvage_requested_part(request, &body).await })
+}
+
+fn hold_salvage_worker(
+    runtime: &Ed2kTransferRuntime,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (reached, ready) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    *runtime.aich_salvage_worker_gate.lock().unwrap() = Some((reached, gate));
+    (ready, release)
+}
+
+#[tokio::test]
+async fn in_flight_recovery_cannot_publish_after_stop_deletion_or_trust_change() {
+    enum Retire {
+        Stop,
+        Delete,
+        ChangeTrust,
+    }
+
+    for action in [Retire::Stop, Retire::Delete, Retire::ChangeTrust] {
+        let (runtime, token, data, _) = initialized_salvage_transfer("in-flight-aich-fence").await;
+        let runtime = Arc::new(runtime);
+        runtime.cbb_record_received_data(token, 0, ED2K_PART_SIZE, GOOD_SENDER, None);
+        let (ready, release) = hold_salvage_worker(&runtime);
+        let recovery = spawn_salvage(&runtime, token, recovery_body_for(&data, 0)).await;
+        tokio::time::timeout(GATE_TIMEOUT, ready)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(runtime.recovery_payload_reads(), 1);
+        tokio::time::timeout(GATE_TIMEOUT, async {
+            match action {
+                Retire::Stop => assert!(runtime.stop_download_job(token).await.unwrap()),
+                Retire::Delete => assert!(
+                    runtime
+                        .remove_download_job(token.job_id, true)
+                        .await
+                        .unwrap()
+                ),
+                Retire::ChangeTrust => {
+                    let before = runtime
+                        .metadata
+                        .download_job_manifest(token.job_id)
+                        .unwrap()
+                        .unwrap();
+                    let new_identity = emulebb_metadata::MetadataTransferAichIdentity {
+                        root: before.aich_root.clone(),
+                        origin: Some(super::super::Ed2kAichRootOrigin::StockImport),
+                        generation: before.aich_trust_generation + 1,
+                    };
+                    let updated = runtime
+                        .metadata
+                        .activate_download_aich(
+                            token,
+                            before.aich_trust_generation,
+                            emulebb_metadata::MetadataDownloadAichState {
+                                identity: new_identity,
+                                acquired: before.aich_hashset_acquired,
+                                hashes: before.aich_hashset,
+                            },
+                        )
+                        .unwrap()
+                        .unwrap();
+                    assert!(updated.identity.generation > before.aich_trust_generation);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let read_manifest = || {
+            match action {
+                Retire::Delete => runtime
+                    .metadata
+                    .pending_download_job_deletion_manifest(token.job_id),
+                _ => runtime.metadata.download_job_manifest(token.job_id),
+            }
+            .unwrap()
+            .unwrap()
+        };
+        let fenced = read_manifest();
+        assert!(fenced.pieces[0].ich_corrupted);
+        assert!(fenced.pieces[0].block_bitmap.is_none());
+        let attribution = format!("{:?}", runtime.corruption_blackbox.lock().unwrap());
+        release.send(()).unwrap();
+        let result = tokio::time::timeout(GATE_TIMEOUT, recovery)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err() || result.unwrap().is_none());
+        assert_eq!(read_manifest(), fenced);
+        assert_eq!(
+            format!("{:?}", runtime.corruption_blackbox.lock().unwrap()),
+            attribution
+        );
+        assert_eq!(runtime.recovery_payload_reads(), 1);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_recovery_keeps_worker_capacity_until_blocking_comparison_finishes() {
+    let (runtime, token, data, _) = initialized_salvage_transfer("aich-worker-cancel").await;
+    let runtime = Arc::new(runtime);
+    let workers = &runtime.aich_salvage_workers;
+    let capacity = workers.available_permits();
+    let before = runtime.manifest(token).await.unwrap();
+    let durable_before = runtime
+        .metadata
+        .download_job_manifest(token.job_id)
+        .unwrap();
+    let (ready, release) = hold_salvage_worker(&runtime);
+    let recovery = spawn_salvage(&runtime, token, recovery_body_for(&data, 0)).await;
+    tokio::time::timeout(GATE_TIMEOUT, ready)
+        .await
+        .unwrap()
+        .unwrap();
+    // A current-thread executor can drive other futures while the worker is blocked.
+    let heartbeat = tokio::spawn(async { tokio::task::yield_now().await });
+    tokio::time::timeout(GATE_TIMEOUT, heartbeat)
+        .await
+        .unwrap()
+        .unwrap();
+    recovery.abort();
+    assert!(recovery.await.unwrap_err().is_cancelled());
+    assert_eq!(workers.available_permits(), capacity - 1);
+    assert_eq!(runtime.recovery_payload_reads(), 1);
+    assert_eq!(
+        runtime
+            .metadata
+            .download_job_manifest(token.job_id)
+            .unwrap(),
+        durable_before,
+    );
+    release.send(()).unwrap();
+    let _drained = tokio::time::timeout(
+        GATE_TIMEOUT,
+        workers.acquire_many(capacity.try_into().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(runtime.manifest(token).await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn committed_salvage_attributes_the_result_after_caller_disconnects() {
+    let (runtime, token, mut data, _) = initialized_salvage_transfer("aich-committed-cancel").await;
+    let runtime = Arc::new(runtime);
+    let body = recovery_body_for(&data, 0);
+    data[0] ^= 0xff;
+    fs::write(runtime.payload_path(token.job_id).unwrap(), data).unwrap();
+    runtime.cbb_record_received_data(token, 0, ED2K_EMBLOCK_SIZE, BAD_SENDER, None);
+    runtime.cbb_record_received_data(token, ED2K_EMBLOCK_SIZE, ED2K_PART_SIZE, GOOD_SENDER, None);
+
+    let (reached, ready) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    runtime
+        .local_mutations
+        .install_publication_gate(reached, gate);
+    let recovery = spawn_salvage(&runtime, token, body).await;
+    tokio::time::timeout(GATE_TIMEOUT, ready)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored = runtime
+        .metadata
+        .download_job_manifest(token.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.pieces[0].present_bytes,
+        ED2K_PART_SIZE - ED2K_EMBLOCK_SIZE
+    );
+    assert_eq!(runtime.cbb_verified_bytes_for_test(token, GOOD_SENDER), 0);
+    assert!(!runtime.is_client_banned(Some(BAD_SENDER), None));
+    recovery.abort();
+    assert!(recovery.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+
+    // Publication retains the same I/O fence even after the caller disconnects.
+    let _published = tokio::time::timeout(GATE_TIMEOUT, runtime.lock_manifest(token))
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.cbb_verified_bytes_for_test(token, GOOD_SENDER),
+        ED2K_PART_SIZE - ED2K_EMBLOCK_SIZE
+    );
+    assert!(runtime.is_client_banned(Some(BAD_SENDER), None));
+    assert!(!runtime.is_client_banned(Some(GOOD_SENDER), None));
+    assert_eq!(runtime.recovery_payload_reads(), 1);
 }
 
 #[tokio::test]
