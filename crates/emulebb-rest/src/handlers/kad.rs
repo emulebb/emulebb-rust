@@ -72,7 +72,7 @@ pub(crate) async fn kad_import_nodes_url(
         Ok(true) => api_ok(json!({ "ok": true, "imported": true })).into_response(),
         Ok(false) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "EMULE_ERROR",
+            ErrorCode::EmuleError,
             "failed to update nodes.dat from URL",
         )
         .into_response(),
@@ -92,7 +92,7 @@ pub(crate) async fn kad_bootstrap(
     if address.is_empty() {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "address must not be empty",
         )
         .into_response();
@@ -100,7 +100,7 @@ pub(crate) async fn kad_bootstrap(
     if request.port == 0 {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "port must be between 1 and 65535",
         )
         .into_response();

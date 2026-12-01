@@ -38,7 +38,7 @@ pub(crate) async fn create_search(
         }
         Err(error) if error.is::<emulebb_metadata::MissingSearchParent>() => api_error(
             StatusCode::NOT_FOUND,
-            "NOT_FOUND",
+            ErrorCode::NotFound,
             "parent search not found",
         )
         .into_response(),
@@ -52,9 +52,12 @@ pub(crate) async fn stop_search(
 ) -> impl IntoResponse {
     match state.core.stop_search(&search_id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => {
-            api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "search not found").into_response()
-        }
+        Ok(false) => api_error(
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            "search not found",
+        )
+        .into_response(),
         Err(error) => super::persistence::persistence_error(error),
     }
 }
@@ -65,9 +68,12 @@ pub(crate) async fn delete_search(
 ) -> impl IntoResponse {
     match state.core.delete_search(&search_id).await {
         Ok(true) => api_ok(json!({ "ok": true })).into_response(),
-        Ok(false) => {
-            api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "search not found").into_response()
-        }
+        Ok(false) => api_error(
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            "search not found",
+        )
+        .into_response(),
         Err(error) => super::persistence::persistence_error(error),
     }
 }
@@ -83,7 +89,7 @@ pub(crate) async fn delete_searches(
     if query.confirm != Some(true) {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "confirm must be true",
         )
         .into_response();
@@ -118,7 +124,7 @@ pub(crate) async fn download_search_result(
         ),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
-            "NOT_FOUND",
+            ErrorCode::NotFound,
             "search result not found",
         )
         .into_response(),

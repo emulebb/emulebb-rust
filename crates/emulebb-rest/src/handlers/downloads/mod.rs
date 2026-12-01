@@ -20,7 +20,12 @@ use emulebb_core::{DownloadCreate, DownloadPatchError, DownloadUpdate, JobId};
 use serde::{Deserialize, Serialize};
 
 fn missing() -> Response {
-    api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "download not found").into_response()
+    api_error(
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+        "download not found",
+    )
+    .into_response()
 }
 fn job_id(value: &str) -> Result<JobId, Box<Response>> {
     value
@@ -113,11 +118,18 @@ pub(crate) async fn update_download(
                 DownloadPatchError::NameFixed
                 | DownloadPatchError::SizeConflict
                 | DownloadPatchError::Stale,
-            ) => api_error(StatusCode::CONFLICT, "DOWNLOAD_CONFLICT", error.to_string())
-                .into_response(),
-            Some(DownloadPatchError::CategoryNotFound) => {
-                api_error(StatusCode::NOT_FOUND, "NOT_FOUND", error.to_string()).into_response()
-            }
+            ) => api_error(
+                StatusCode::CONFLICT,
+                ErrorCode::DownloadConflict,
+                error.to_string(),
+            )
+            .into_response(),
+            Some(DownloadPatchError::CategoryNotFound) => api_error(
+                StatusCode::NOT_FOUND,
+                ErrorCode::NotFound,
+                error.to_string(),
+            )
+            .into_response(),
             _ => super::persistence::persistence_error(error),
         },
     }

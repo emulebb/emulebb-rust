@@ -1,6 +1,8 @@
 //! Immutable root resources and the single retained library scan operation.
+
 use super::prelude::*;
 use super::resource::{decode_cursor, encode_cursor, identity, item, page};
+use crate::ErrorCode;
 use axum::{
     body::Bytes,
     extract::{Path, RawQuery, State},
@@ -30,7 +32,12 @@ struct Paging {
 }
 
 fn missing() -> Response {
-    api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "library root not found").into_response()
+    api_error(
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+        "library root not found",
+    )
+    .into_response()
 }
 
 pub(crate) async fn library_roots(
@@ -110,7 +117,7 @@ pub(crate) async fn create_library_root(State(state): State<RestState>, body: By
         }
         Ok(None) => api_error(
             StatusCode::CONFLICT,
-            "ROOT_CONFLICT",
+            ErrorCode::RootConflict,
             "an existing library root overlaps this path",
         )
         .into_response(),
@@ -157,7 +164,7 @@ pub(crate) async fn delete_library_root(
         Ok(emulebb_metadata::MetadataLibraryRootDelete::Missing) => missing(),
         Ok(emulebb_metadata::MetadataLibraryRootDelete::Managed) => api_error(
             StatusCode::CONFLICT,
-            "ROOT_MANAGED",
+            ErrorCode::RootManaged,
             "library root is required by settings or a category",
         )
         .into_response(),

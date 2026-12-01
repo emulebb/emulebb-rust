@@ -1,6 +1,8 @@
 //! Session-scoped raw provenance, independent of summary browsing.
+
 use super::super::resource;
 use super::*;
+use crate::ErrorCode;
 use axum::response::Response;
 use emulebb_metadata::MetadataSearchResultObservation;
 
@@ -37,7 +39,7 @@ pub(crate) async fn search_result_observations(
             let Some(page) = reply.value() else {
                 return api_error(
                     StatusCode::NOT_FOUND,
-                    "NOT_FOUND",
+                    ErrorCode::NotFound,
                     "search result not found",
                 )
                 .into_response();

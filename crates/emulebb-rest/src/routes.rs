@@ -5,6 +5,8 @@
 //! behavior is unchanged. The route table wires the per-domain handlers from
 //! `crate::handlers`.
 
+use crate::ErrorCode;
+
 use std::sync::Arc;
 
 use axum::{
@@ -368,7 +370,7 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
 fn unauthorized_api_key() -> Response {
     api_error(
         StatusCode::UNAUTHORIZED,
-        "UNAUTHORIZED",
+        ErrorCode::Unauthorized,
         "missing or invalid API key",
     )
     .into_response()
@@ -414,7 +416,11 @@ async fn add_security_headers(mut response: Response) -> Response {
 }
 
 async fn fallback() -> impl IntoResponse {
-    api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "API route not found")
+    api_error(
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+        "API route not found",
+    )
 }
 
 /// Replaces axum's default 405 body with the standard REST error envelope while
@@ -427,7 +433,7 @@ async fn rewrite_method_not_allowed(response: Response) -> Response {
     let (mut parts, _body) = response.into_parts();
     let body = serde_json::to_vec(&json!({
         "error": {
-            "code": "METHOD_NOT_ALLOWED",
+            "code": ErrorCode::MethodNotAllowed,
             "message": "HTTP method is not allowed for this API route",
             "details": {}
         }

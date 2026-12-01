@@ -4,23 +4,33 @@ use axum::{http::StatusCode, response::IntoResponse};
 use emulebb_core::{LocalMutationError, PersistenceError};
 use serde_json::{Value, json};
 
-pub(super) fn persistence_fields(error: &PersistenceError) -> (StatusCode, &'static str, Value) {
+pub(super) fn persistence_fields(error: &PersistenceError) -> (StatusCode, ErrorCode, Value) {
     let (status, code) = match error {
         PersistenceError::CommittedAfterWorkerFailure
         | PersistenceError::CommittedPublicationFailed => {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "PERSISTENCE_COMMITTED",
+                ErrorCode::PersistenceCommitted,
                 json!({"committed": true}),
             );
         }
-        PersistenceError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "PERSISTENCE_BUSY"),
-        PersistenceError::Closing => (StatusCode::SERVICE_UNAVAILABLE, "PERSISTENCE_CLOSING"),
-        PersistenceError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "PERSISTENCE_TOO_LARGE"),
-        PersistenceError::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, "PERSISTENCE_FAILED"),
-        PersistenceError::CommitUnknown | PersistenceError::Worker => {
-            (StatusCode::SERVICE_UNAVAILABLE, "PERSISTENCE_UNAVAILABLE")
-        }
+        PersistenceError::Busy => (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::PersistenceBusy),
+        PersistenceError::Closing => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::PersistenceClosing,
+        ),
+        PersistenceError::TooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::PersistenceTooLarge,
+        ),
+        PersistenceError::Storage(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::PersistenceFailed,
+        ),
+        PersistenceError::CommitUnknown | PersistenceError::Worker => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::PersistenceUnavailable,
+        ),
     };
     (status, code, json!({}))
 }
@@ -35,7 +45,7 @@ pub(crate) fn persistence_error(error: anyhow::Error) -> axum::response::Respons
     }
     api_error(
         StatusCode::BAD_REQUEST,
-        "INVALID_ARGUMENT",
+        ErrorCode::InvalidArgument,
         error.to_string(),
     )
     .into_response()

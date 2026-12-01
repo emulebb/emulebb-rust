@@ -23,7 +23,7 @@ pub(crate) async fn friends(State(state): State<RestState>) -> impl IntoResponse
         Ok(friends) => api_collection(friends).into_response(),
         Err(error) => api_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "PERSISTENCE_UNAVAILABLE",
+            ErrorCode::PersistenceUnavailable,
             error.to_string(),
         )
         .into_response(),
@@ -50,9 +50,12 @@ pub(crate) async fn delete_friend(
 ) -> impl IntoResponse {
     match state.core.delete_friend(&user_hash).await {
         Ok(Some(_friend)) => api_ok(json!({ "ok": true })).into_response(),
-        Ok(None) => {
-            api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "friend not found").into_response()
-        }
+        Ok(None) => api_error(
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            "friend not found",
+        )
+        .into_response(),
         Err(error) => persistence_error(error),
     }
 }

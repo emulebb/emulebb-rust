@@ -12,6 +12,8 @@ mod protocol_fixtures;
 mod diagnostic_bundle;
 mod dto;
 mod envelope;
+mod error_code;
+pub use error_code::ErrorCode;
 mod handlers;
 mod process_resources;
 mod request_body_policy;

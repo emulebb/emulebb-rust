@@ -13,7 +13,7 @@ pub(crate) async fn shared_file_ignores(State(state): State<RestState>) -> impl 
         Ok(exclusions) => api_ok(exclusions).into_response(),
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
+            ErrorCode::InternalError,
             error.to_string(),
         )
         .into_response(),
@@ -36,7 +36,7 @@ pub(crate) async fn add_shared_file_ignore_pattern(
         Ok(exclusions) => api_ok(exclusions).into_response(),
         Err(error) => api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             error.to_string(),
         )
         .into_response(),
@@ -54,7 +54,7 @@ pub(crate) async fn remove_shared_file_ignore_pattern(
     let Some(pattern) = query.pattern else {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "pattern is required",
         )
         .into_response();
@@ -63,7 +63,7 @@ pub(crate) async fn remove_shared_file_ignore_pattern(
         Ok(exclusions) => api_ok(exclusions).into_response(),
         Err(error) => api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             error.to_string(),
         )
         .into_response(),
@@ -87,7 +87,7 @@ pub(crate) async fn update_shared_file_ignore_rule(
         Ok(exclusions) => api_ok(exclusions).into_response(),
         Err(error) => api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             error.to_string(),
         )
         .into_response(),

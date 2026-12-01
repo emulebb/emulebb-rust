@@ -1,6 +1,8 @@
 //! Immutable tag resources and explicit, bounded hash assignment actions.
+
 use super::prelude::*;
 use super::resource::{HashOutcome, decode_cursor, encode_cursor, invalid, item, page};
+use crate::ErrorCode;
 use axum::{
     body::Bytes,
     extract::{Path, RawQuery, State},
@@ -34,7 +36,7 @@ fn error(error: anyhow::Error) -> Response {
         Some(LibraryTagError::InvalidName) => invalid("invalid tag name"),
         Some(LibraryTagError::AlreadyExists) => api_error(
             StatusCode::CONFLICT,
-            "TAG_NAME_CONFLICT",
+            ErrorCode::TagNameConflict,
             "tag name already exists",
         )
         .into_response(),
@@ -44,7 +46,7 @@ fn error(error: anyhow::Error) -> Response {
     }
 }
 fn missing(message: &'static str) -> Response {
-    api_error(StatusCode::NOT_FOUND, "NOT_FOUND", message).into_response()
+    api_error(StatusCode::NOT_FOUND, ErrorCode::NotFound, message).into_response()
 }
 fn unexpected() -> Response {
     super::persistence::persistence_error(emulebb_core::PersistenceError::Worker.into())
@@ -221,14 +223,14 @@ async fn change(state: RestState, body: Bytes, assigned: bool) -> Response {
                             LibraryTagChange::NotFound => HashOutcome::failed(
                                 value.hash,
                                 StatusCode::NOT_FOUND,
-                                "NOT_FOUND",
+                                ErrorCode::NotFound,
                                 "library file not found",
                                 serde_json::json!({}),
                             ),
                             LibraryTagChange::StorageFailed => HashOutcome::failed(
                                 value.hash,
                                 StatusCode::INTERNAL_SERVER_ERROR,
-                                "PERSISTENCE_FAILED",
+                                ErrorCode::PersistenceFailed,
                                 "database operation failed",
                                 serde_json::json!({}),
                             ),

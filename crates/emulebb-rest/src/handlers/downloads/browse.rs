@@ -1,4 +1,5 @@
 use super::*;
+use crate::ErrorCode;
 use axum::extract::RawQuery;
 use emulebb_core::{DownloadJobQuery, DownloadJobView};
 
@@ -183,7 +184,7 @@ pub(crate) async fn download_source(
         Ok(Some(value)) => item(StatusCode::OK, &*value),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
-            "NOT_FOUND",
+            ErrorCode::NotFound,
             "download source not found",
         )
         .into_response(),

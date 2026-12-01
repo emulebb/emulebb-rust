@@ -4,6 +4,8 @@
 //! route, decoded unique query fields, query value checks, DELETE-body
 //! rejection, then JSON content-type validation.
 
+use crate::ErrorCode;
+
 use std::collections::HashSet;
 
 use axum::{
@@ -50,7 +52,7 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
         if !allowed_query_fields.contains(&name.as_str()) {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 format!("unknown query parameter: {name}"),
             )
             .into_response();
@@ -82,7 +84,7 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
         if name == "category" && !emulebb_core::valid_category_name(value) {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 "category must be a valid category name",
             )
             .into_response();
@@ -91,7 +93,7 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
         {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 "sort must be one of displayName, sizeBytes, sources, completeSources, rating, fileType, artist, album, title, lengthSeconds, bitrateKbps, codec",
             )
             .into_response();
@@ -99,7 +101,7 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
         if name == "order" && !matches!(value.as_str(), "asc" | "desc") {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 "order must be one of asc, desc",
             )
             .into_response();
@@ -107,7 +109,7 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
         if is_boolean_query_field(name) && !is_boolean_query_value(value) {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 format!("{name} must be true or false"),
             )
             .into_response();
@@ -137,7 +139,7 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
         if is_delete {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 "DELETE request bodies are not supported",
             )
             .into_response();
@@ -145,7 +147,7 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
         if !is_json_content {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 "Content-Type must be application/json for JSON request bodies",
             )
             .into_response();
@@ -175,7 +177,7 @@ fn parse_query_fields(query: &str) -> Result<Vec<(String, String)>, Box<Response
         Box::new(
             api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 error.to_string(),
             )
             .into_response(),
@@ -187,7 +189,7 @@ fn parse_query_fields(query: &str) -> Result<Vec<(String, String)>, Box<Response
             return Err(Box::new(
                 api_error(
                     StatusCode::BAD_REQUEST,
-                    "INVALID_ARGUMENT",
+                    ErrorCode::InvalidArgument,
                     format!("duplicate query parameter: {name}"),
                 )
                 .into_response(),
@@ -240,7 +242,7 @@ fn validate_destructive_query_confirmation(
         return Err(Box::new(
             api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 "confirm must be true",
             )
             .into_response(),
@@ -287,7 +289,7 @@ fn query_scalar_error_response(error: QueryScalarError) -> Response {
     match error {
         QueryScalarError::NotUnsigned { field } => api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             format!("{field} must be an unsigned number"),
         )
         .into_response(),
@@ -296,7 +298,7 @@ fn query_scalar_error_response(error: QueryScalarError) -> Response {
         }
         QueryScalarError::OutOfRange { field, .. } => api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             format!("{field} is out of range"),
         )
         .into_response(),
@@ -315,7 +317,7 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
                 return Err(Box::new(
                     api_error(
                         StatusCode::BAD_REQUEST,
-                        "INVALID_ARGUMENT",
+                        ErrorCode::InvalidArgument,
                         "tagName must be a valid tag name",
                     )
                     .into_response(),
@@ -331,7 +333,7 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
                 return Err(Box::new(
                     api_error(
                         StatusCode::BAD_REQUEST,
-                        "INVALID_ARGUMENT",
+                        ErrorCode::InvalidArgument,
                         "categoryName must be a valid category name",
                     )
                     .into_response(),
@@ -360,7 +362,7 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
                 Box::new(
                     api_error(
                         StatusCode::BAD_REQUEST,
-                        "INVALID_ARGUMENT",
+                        ErrorCode::InvalidArgument,
                         "id must be a positive decimal i64 string",
                     )
                     .into_response(),
@@ -386,7 +388,7 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
                 Box::new(
                     api_error(
                         StatusCode::BAD_REQUEST,
-                        "INVALID_ARGUMENT",
+                        ErrorCode::InvalidArgument,
                         "id must be a positive decimal i64 string",
                     )
                     .into_response(),
@@ -405,7 +407,7 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
                 return Err(Box::new(
                     api_error(
                         StatusCode::BAD_REQUEST,
-                        "INVALID_ARGUMENT",
+                        ErrorCode::InvalidArgument,
                         "id must be a lowercase hyphenated UUID",
                     )
                     .into_response(),
@@ -430,7 +432,7 @@ fn decode_path_parameter(value: &str, field: &'static str) -> Result<String, Box
             Box::new(
                 api_error(
                     StatusCode::BAD_REQUEST,
-                    "INVALID_ARGUMENT",
+                    ErrorCode::InvalidArgument,
                     format!("{field} must be valid UTF-8 after URL decoding"),
                 )
                 .into_response(),
@@ -453,7 +455,7 @@ fn validate_positive_decimal_id(value: &str, field: &'static str) -> Result<(), 
     Err(Box::new(
         api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             format!("{field} must be a positive decimal i64 string"),
         )
         .into_response(),
@@ -467,7 +469,7 @@ fn validate_lowercase_md4_hex(value: &str, field: &'static str) -> Result<(), Bo
     Err(Box::new(
         api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             format!("{field} must be a 32-character lowercase hex string"),
         )
         .into_response(),
@@ -488,7 +490,7 @@ fn validate_client_id_path_token(value: &str) -> Result<(), Box<Response>> {
     Err(Box::new(
         api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "clientId must be a 32-character lowercase hex string or address:port",
         )
         .into_response(),

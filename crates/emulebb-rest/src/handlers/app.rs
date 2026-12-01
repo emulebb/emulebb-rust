@@ -2,6 +2,8 @@
 //! (`/app`, `/app/shutdown`, `/diagnostics/*`, `/status`,
 //! `/stats`, `/snapshot`).
 
+use crate::ErrorCode;
+
 use axum::{
     body::{Body, Bytes},
     extract::{RawQuery, State},
@@ -125,7 +127,7 @@ pub(crate) async fn shutdown_app(State(state): State<RestState>, body: Bytes) ->
     if !request.confirm_shutdown {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "confirmShutdown must be true",
         )
         .into_response();
@@ -160,7 +162,7 @@ pub(crate) async fn capture_diagnostic_bundle(
     if !request.confirm_capture {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "confirmCapture must be true",
         )
         .into_response();
@@ -168,7 +170,7 @@ pub(crate) async fn capture_diagnostic_bundle(
     if !(MIN_DIAGNOSTIC_BUNDLE_BYTES..=MAX_DIAGNOSTIC_BUNDLE_BYTES).contains(&request.max_bytes) {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             format!(
                 "maxBytes must be in the range {MIN_DIAGNOSTIC_BUNDLE_BYTES}..={MAX_DIAGNOSTIC_BUNDLE_BYTES}"
             ),
@@ -180,7 +182,7 @@ pub(crate) async fn capture_diagnostic_bundle(
     let Ok(capture) = state.diagnostic_capture.clone().try_acquire_owned() else {
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "SERVICE_BUSY",
+            ErrorCode::ServiceBusy,
             "a diagnostic capture or its response is already active",
         )
         .into_response();
@@ -207,7 +209,7 @@ pub(crate) async fn trigger_diagnostic_crash_test(body: Bytes) -> impl IntoRespo
     if !request.confirm_crash {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "confirmCrash must be true",
         )
         .into_response();

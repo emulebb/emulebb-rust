@@ -1,5 +1,7 @@
 //! Bounded cached locations for one client-owned content hash.
 
+use crate::ErrorCode;
+
 use super::prelude::*;
 use super::resource::{decode_cursor, encode_cursor, identity, invalid, page_document};
 use axum::{
@@ -46,8 +48,12 @@ pub(crate) async fn library_file_locations(
     let page = match state.core.library_locations(&hash, after, limit).await {
         Ok(Some(page)) => page,
         Ok(None) => {
-            return api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "library file not found")
-                .into_response();
+            return api_error(
+                StatusCode::NOT_FOUND,
+                ErrorCode::NotFound,
+                "library file not found",
+            )
+            .into_response();
         }
         Err(error) => return super::persistence::persistence_error(error),
     };

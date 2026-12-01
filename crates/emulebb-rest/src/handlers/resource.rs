@@ -1,4 +1,6 @@
 //! Shared typed resource envelopes and bounded, collection-scoped cursors.
+
+use crate::ErrorCode;
 use crate::envelope::api_error;
 use axum::{
     Json,
@@ -93,7 +95,7 @@ pub(super) fn page<T: Serialize>(data: T, next_cursor: Option<String>, has_more:
         .into_response()
 }
 pub(super) fn invalid(message: impl Into<String>) -> Response {
-    api_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", message).into_response()
+    api_error(StatusCode::BAD_REQUEST, ErrorCode::InvalidArgument, message).into_response()
 }
 
 pub(super) fn page_document<T: Serialize>(
@@ -161,7 +163,7 @@ impl HashOutcome {
     pub(super) fn failed(
         hash: String,
         status: StatusCode,
-        code: &'static str,
+        code: ErrorCode,
         message: impl Into<String>,
         details: serde_json::Value,
     ) -> Self {

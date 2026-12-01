@@ -23,7 +23,7 @@ use emulebb_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::RestState;
-use crate::envelope::{api_error, parse_required_json_body};
+use crate::envelope::parse_required_json_body;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -129,7 +129,12 @@ pub(crate) async fn create_queued_lowid_source_fixture(
     let fixture = match validate_fixture(request) {
         Ok(fixture) => fixture,
         Err(message) => {
-            return api_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", message).into_response();
+            return fixture_error(
+                StatusCode::BAD_REQUEST,
+                FixtureErrorCode::InvalidArgument,
+                message,
+            )
+            .into_response();
         }
     };
     match state
@@ -153,7 +158,12 @@ pub(crate) async fn wake_queued_source_reask(
     let control = match validate_control(request) {
         Ok(control) => control,
         Err(message) => {
-            return api_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", message).into_response();
+            return fixture_error(
+                StatusCode::BAD_REQUEST,
+                FixtureErrorCode::InvalidArgument,
+                message,
+            )
+            .into_response();
         }
     };
     match state.core.wake_queued_source_reask(&control.core).await {
@@ -173,13 +183,18 @@ pub(crate) async fn prepare_client_udp_queue_pressure_fixture(
     let file_hash = match parse_lower_hex_16("fileHash", &request.file_hash) {
         Ok(file_hash) => file_hash,
         Err(message) => {
-            return api_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", message).into_response();
+            return fixture_error(
+                StatusCode::BAD_REQUEST,
+                FixtureErrorCode::InvalidArgument,
+                message,
+            )
+            .into_response();
         }
     };
     if request.source_udp_port == 0 {
-        return api_error(
+        return fixture_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            FixtureErrorCode::InvalidArgument,
             "sourceUdpPort must be in the range 1..65535",
         )
         .into_response();
@@ -339,35 +354,43 @@ fn hex_nibble(byte: u8) -> u8 {
 
 fn fixture_error_response(error: QueuedLowIdSourceFixtureError) -> Response {
     let (status, code) = match error.kind {
-        QueuedLowIdSourceFixtureErrorKind::TransferNotFound => (StatusCode::NOT_FOUND, "NOT_FOUND"),
+        QueuedLowIdSourceFixtureErrorKind::TransferNotFound => {
+            (StatusCode::NOT_FOUND, FixtureErrorCode::NotFound)
+        }
         QueuedLowIdSourceFixtureErrorKind::TransferNotActive
         | QueuedLowIdSourceFixtureErrorKind::Ed2kRuntimeNotRunning
         | QueuedLowIdSourceFixtureErrorKind::Ed2kNotConnected
-        | QueuedLowIdSourceFixtureErrorKind::UdpReaskDisabled => {
-            (StatusCode::CONFLICT, "FIXTURE_PRECONDITION_FAILED")
-        }
+        | QueuedLowIdSourceFixtureErrorKind::UdpReaskDisabled => (
+            StatusCode::CONFLICT,
+            FixtureErrorCode::FixturePreconditionFailed,
+        ),
         QueuedLowIdSourceFixtureErrorKind::RegistrationRejected
-        | QueuedLowIdSourceFixtureErrorKind::WakeFailed => {
-            (StatusCode::SERVICE_UNAVAILABLE, "FIXTURE_UNAVAILABLE")
-        }
+        | QueuedLowIdSourceFixtureErrorKind::WakeFailed => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            FixtureErrorCode::FixtureUnavailable,
+        ),
     };
-    api_error(status, code, error.to_string()).into_response()
+    fixture_error(status, code, error.to_string()).into_response()
 }
 
 fn control_error_response(error: QueuedSourceReaskControlError) -> Response {
     let (status, code) = match error.kind {
-        QueuedSourceReaskControlErrorKind::TransferNotFound => (StatusCode::NOT_FOUND, "NOT_FOUND"),
+        QueuedSourceReaskControlErrorKind::TransferNotFound => {
+            (StatusCode::NOT_FOUND, FixtureErrorCode::NotFound)
+        }
         QueuedSourceReaskControlErrorKind::TransferNotActive
         | QueuedSourceReaskControlErrorKind::Ed2kRuntimeNotRunning
         | QueuedSourceReaskControlErrorKind::Ed2kNotConnected
-        | QueuedSourceReaskControlErrorKind::UdpReaskDisabled => {
-            (StatusCode::CONFLICT, "CONTROL_PRECONDITION_FAILED")
-        }
-        QueuedSourceReaskControlErrorKind::WakeFailed => {
-            (StatusCode::SERVICE_UNAVAILABLE, "CONTROL_UNAVAILABLE")
-        }
+        | QueuedSourceReaskControlErrorKind::UdpReaskDisabled => (
+            StatusCode::CONFLICT,
+            FixtureErrorCode::ControlPreconditionFailed,
+        ),
+        QueuedSourceReaskControlErrorKind::WakeFailed => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            FixtureErrorCode::ControlUnavailable,
+        ),
     };
-    api_error(status, code, error.to_string()).into_response()
+    fixture_error(status, code, error.to_string()).into_response()
 }
 
 fn client_udp_queue_pressure_fixture_error_response(
@@ -375,26 +398,52 @@ fn client_udp_queue_pressure_fixture_error_response(
 ) -> Response {
     let (status, code) = match error.kind {
         ClientUdpQueuePressureFixtureErrorKind::FileNotShared => {
-            (StatusCode::NOT_FOUND, "NOT_FOUND")
+            (StatusCode::NOT_FOUND, FixtureErrorCode::NotFound)
         }
         ClientUdpQueuePressureFixtureErrorKind::Ed2kRuntimeNotRunning
         | ClientUdpQueuePressureFixtureErrorKind::SenderStillQueued
-        | ClientUdpQueuePressureFixtureErrorKind::SenderAmbiguous => {
-            (StatusCode::CONFLICT, "FIXTURE_PRECONDITION_FAILED")
-        }
+        | ClientUdpQueuePressureFixtureErrorKind::SenderAmbiguous => (
+            StatusCode::CONFLICT,
+            FixtureErrorCode::FixturePreconditionFailed,
+        ),
     };
-    api_error(status, code, error.to_string()).into_response()
+    fixture_error(status, code, error.to_string()).into_response()
 }
 
 fn buddy_relay_fixture_error_response(error: BuddyRelayEligibilityFixtureError) -> Response {
     let (status, code) = match error.kind {
-        BuddyRelayEligibilityFixtureErrorKind::Ed2kRuntimeNotRunning => {
-            (StatusCode::CONFLICT, "FIXTURE_PRECONDITION_FAILED")
-        }
+        BuddyRelayEligibilityFixtureErrorKind::Ed2kRuntimeNotRunning => (
+            StatusCode::CONFLICT,
+            FixtureErrorCode::FixturePreconditionFailed,
+        ),
     };
-    api_error(status, code, error.to_string()).into_response()
+    fixture_error(status, code, error.to_string()).into_response()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum FixtureErrorCode {
+    ControlPreconditionFailed,
+    ControlUnavailable,
+    FixturePreconditionFailed,
+    FixtureUnavailable,
+    InvalidArgument,
+    NotFound,
+}
+
+fn fixture_error(
+    status: StatusCode,
+    code: FixtureErrorCode,
+    message: impl Into<String>,
+) -> Response {
+    (
+        status,
+        axum::Json(
+            serde_json::json!({"error": {"code": code, "message": message.into(), "details": {}}}),
+        ),
+    )
+        .into_response()
+}
 #[cfg(test)]
 mod tests {
     use super::*;

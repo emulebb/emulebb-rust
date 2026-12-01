@@ -1,4 +1,5 @@
 use super::*;
+use crate::ErrorCode;
 use axum::extract::RawQuery;
 use emulebb_core::PeerBrowseStatus;
 use serde_json::json;
@@ -50,7 +51,7 @@ async fn apply(
         Ok(Some(value)) => api_ok(value).into_response(),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
-            "NOT_FOUND",
+            ErrorCode::NotFound,
             "download source or friend not found",
         )
         .into_response(),
@@ -157,7 +158,7 @@ pub(crate) async fn download_source_browse_page(
 fn missing_browse() -> Response {
     api_error(
         StatusCode::NOT_FOUND,
-        "NOT_FOUND",
+        ErrorCode::NotFound,
         "download source or browse request not found",
     )
     .into_response()
