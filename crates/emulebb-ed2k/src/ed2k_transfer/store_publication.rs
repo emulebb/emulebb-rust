@@ -20,13 +20,13 @@ fn require_payload_authority(
 ) -> impl FnOnce(&MetadataTransferManifest) -> Result<()> + Send + 'static + use<> {
     let generation = manifest.aich_trust_generation;
     let root = manifest.aich_root.clone();
-    let origin = manifest.aich_root_origin.map(|origin| origin.as_str());
+    let origin = manifest.aich_root_origin;
     let acquired = manifest.aich_hashset_acquired;
     move |stored| {
         ensure!(
             stored.aich_trust_generation == generation
                 && stored.aich_root == root
-                && stored.aich_root_origin.as_deref() == origin
+                && stored.aich_root_origin == origin
                 && stored.aich_hashset_acquired == acquired,
             "ED2K AICH authority changed during payload verification"
         );

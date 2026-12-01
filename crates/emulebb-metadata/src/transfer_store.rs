@@ -128,11 +128,10 @@ impl super::MetadataStore {
         reconcile_manifest_aich_identity(&tx, &hash, &mut reconciled)?;
         let manifest = &reconciled;
         let aich_root = optional_fixed_hex(manifest.aich_root.as_deref(), 20, "AICH root")?;
-        let accepted_root = if manifest.aich_root_origin.as_deref() == Some("network_consensus") {
-            None
-        } else {
-            aich_root.as_deref()
-        };
+        let accepted_origin = manifest
+            .aich_root_origin
+            .and_then(crate::Ed2kAichRootOrigin::accepted);
+        let accepted_root = accepted_origin.and(aich_root.as_deref());
         if let Some(size) = manifest.expected_size_bytes {
             crate::content_identity::check_accepted_identity(
                 &tx,
@@ -181,7 +180,7 @@ impl super::MetadataStore {
                     known_file_id,
                     i64::try_from(size)?,
                     accepted_root,
-                    accepted_root.and(manifest.aich_root_origin.as_deref())
+                    accepted_origin
                 ],
             )?;
         }
@@ -2056,7 +2055,7 @@ pub(crate) fn reconcile_aich_identity(
         // A checkpoint may contain newer payload progress but older authority.
         // Keep the former, and never resurrect its old acquired AICH part set.
         identity.root = current.root.clone();
-        identity.origin = current.origin.clone();
+        identity.origin = current.origin;
         identity.generation = current.generation;
         invalidate_parts = true;
     }
@@ -2065,7 +2064,12 @@ pub(crate) fn reconcile_aich_identity(
             "SELECT lower(hex(aich_root)), aich_root_origin FROM known_files
          WHERE ed2k_hash = ?1 AND aich_root IS NOT NULL AND aich_root_origin IS NOT NULL",
             params![hash],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, crate::transfer_model::AcceptedAichRootOrigin>(1)?,
+                ))
+            },
         )
         .optional()?;
     if let Some((root, stored_origin)) = accepted {
@@ -2077,11 +2081,20 @@ pub(crate) fn reconcile_aich_identity(
         }
         // Preserve legitimate local/import enrichment of the same accepted
         // root; lower-authority checkpoints cannot downgrade its provenance.
-        let origin = match identity.origin.as_deref() {
-            Some("local_computed") => "local_computed".to_owned(),
-            Some("stock_import") if stored_origin != "local_computed" => "stock_import".to_owned(),
+        use crate::transfer_model::AcceptedAichRootOrigin;
+        let accepted = match identity
+            .origin
+            .and_then(crate::Ed2kAichRootOrigin::accepted)
+        {
+            Some(AcceptedAichRootOrigin::LocalComputed) => AcceptedAichRootOrigin::LocalComputed,
+            Some(AcceptedAichRootOrigin::StockImport)
+                if stored_origin != AcceptedAichRootOrigin::LocalComputed =>
+            {
+                AcceptedAichRootOrigin::StockImport
+            }
             _ => stored_origin,
         };
+        let origin = crate::Ed2kAichRootOrigin::from(accepted);
         if identity.root.as_ref() != Some(&root) || identity.origin.as_ref() != Some(&origin) {
             if identity.root.as_ref() != Some(&root) {
                 invalidate_parts = true;
@@ -2140,9 +2153,9 @@ pub(crate) fn reconcile_transfer_aich_authority_tx(
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, crate::transfer_model::AcceptedAichRootOrigin>(2)?,
                     row.get::<_, Option<Vec<u8>>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<crate::Ed2kAichRootOrigin>>(4)?,
                     crate::sql_value::unsigned::<u64>(row, 5)?,
                 ))
             },
@@ -2152,7 +2165,7 @@ pub(crate) fn reconcile_transfer_aich_authority_tx(
         return Ok(());
     };
     let root_changed = previous_root.as_ref() != Some(&root);
-    if !root_changed && previous_origin.as_ref() == Some(&origin) {
+    if !root_changed && previous_origin == Some(origin.into()) {
         return Ok(());
     }
     let generation = generation
@@ -2193,7 +2206,7 @@ pub(crate) struct TransferRow {
     pub(crate) md4_hashset_acquired: bool,
     pub(crate) aich_hashset_acquired: bool,
     pub(crate) aich_root: Option<String>,
-    pub(crate) aich_root_origin: Option<String>,
+    pub(crate) aich_root_origin: Option<crate::Ed2kAichRootOrigin>,
     pub(crate) aich_trust_generation: u64,
     pub(crate) upload_priority: String,
     pub(crate) auto_upload_priority: bool,

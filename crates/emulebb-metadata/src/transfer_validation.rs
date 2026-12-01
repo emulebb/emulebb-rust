@@ -21,15 +21,6 @@ pub(crate) fn validate_manifest(manifest: &MetadataTransferManifest) -> Result<(
         manifest.aich_root.is_some() == manifest.aich_root_origin.is_some(),
         "AICH root and accepted origin must be present together"
     );
-    if let Some(origin) = manifest.aich_root_origin.as_deref() {
-        ensure!(
-            matches!(
-                origin,
-                "local_computed" | "operator_link" | "stock_import" | "network_consensus"
-            ),
-            "invalid AICH root origin"
-        );
-    }
     ensure!(
         !manifest.aich_hashset_acquired || manifest.aich_root.is_some(),
         "acquired AICH part hashes require an accepted master"

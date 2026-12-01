@@ -426,7 +426,12 @@ impl MetadataStore {
         content: &MetadataVerifiedLocalContent,
         now: i64,
     ) -> Result<()> {
-        Self::upsert_verified_local_content_with_origin_tx(tx, content, now, "local_computed")
+        Self::upsert_verified_local_content_with_origin_tx(
+            tx,
+            content,
+            now,
+            crate::transfer_model::AcceptedAichRootOrigin::LocalComputed,
+        )
     }
 
     /// Stock cache acceptance shares geometry/fingerprint admission with native
@@ -435,7 +440,7 @@ impl MetadataStore {
         tx: &rusqlite::Transaction<'_>,
         content: &MetadataVerifiedLocalContent,
         now: i64,
-        origin: &'static str,
+        origin: crate::transfer_model::AcceptedAichRootOrigin,
     ) -> Result<()> {
         let evidence = crate::NativeFileIdentityEvidence::new(
             content.fingerprint.identity,
@@ -444,7 +449,11 @@ impl MetadataStore {
         crate::delivery_exclusion_store::ensure_evidence_not_excluded(tx, evidence)?;
         crate::delivery_exclusion_store::ensure_not_excluded(tx, &content.path)?;
         ensure!(
-            matches!(origin, "local_computed" | "stock_import"),
+            matches!(
+                origin,
+                crate::transfer_model::AcceptedAichRootOrigin::LocalComputed
+                    | crate::transfer_model::AcceptedAichRootOrigin::StockImport
+            ),
             "invalid local AICH origin"
         );
         ensure!(

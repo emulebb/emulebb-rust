@@ -19,7 +19,7 @@ pub struct MetadataDownloadExecutionHeader {
     pub md4_hashset_acquired: bool,
     pub aich_hashset_acquired: bool,
     pub aich_root: Option<String>,
-    pub aich_root_origin: Option<String>,
+    pub aich_root_origin: Option<crate::Ed2kAichRootOrigin>,
     pub aich_trust_generation: u64,
     pub upload_priority: String,
     pub auto_upload_priority: bool,

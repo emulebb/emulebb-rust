@@ -332,7 +332,8 @@ impl Ed2kTransferRuntime {
         manifest: &mut Ed2kResumeManifest,
     ) -> Result<()> {
         let identity = self.persisted_aich_identity(manifest.token).await?;
-        super::aich_trust::merge_persisted_identity(manifest, &identity)
+        super::aich_trust::merge_persisted_identity(manifest, &identity);
+        Ok(())
     }
 
     /// Merge only durable AICH identity into cached progress. Accepted local or
@@ -345,13 +346,8 @@ impl Ed2kTransferRuntime {
         let manifest = self.load_manifest_unlocked(token).await?;
         let file_hash = manifest.file_hash.clone();
         let identity = self.persisted_aich_identity(token).await?;
-        let origin = identity
-            .origin
-            .as_deref()
-            .map(super::Ed2kAichRootOrigin::parse)
-            .transpose()?;
         if manifest.aich_root != identity.root
-            || manifest.aich_root_origin != origin
+            || manifest.aich_root_origin != identity.origin
             || manifest.aich_trust_generation != identity.generation
         {
             let metadata = self.metadata.clone();
@@ -394,7 +390,8 @@ impl Ed2kTransferRuntime {
                     let identity = state.identity;
                     manifest.write_with(resident_write, |manifest| {
                         manifest.category_id = category_id;
-                        super::aich_trust::merge_persisted_identity(manifest, &identity)
+                        super::aich_trust::merge_persisted_identity(manifest, &identity);
+                        Ok(())
                     })?;
                     if manifest.aich_root_origin
                         != Some(super::Ed2kAichRootOrigin::NetworkConsensus)

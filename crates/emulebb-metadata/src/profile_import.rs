@@ -78,7 +78,7 @@ impl MetadataStore {
                 rating: 0,
             },
             unix_s(),
-            "stock_import",
+            crate::transfer_model::AcceptedAichRootOrigin::StockImport,
         )?;
         tx.execute("UPDATE known_files SET all_time_uploaded_bytes=max(all_time_uploaded_bytes,?2),all_time_upload_requests=max(all_time_upload_requests,?3),all_time_upload_accepts=max(all_time_upload_accepts,?4),last_upload_requested_at_s=CASE WHEN ?5 IS NULL THEN last_upload_requested_at_s ELSE max(coalesce(last_upload_requested_at_s,?5),?5) END WHERE ed2k_hash=?1",params![hash,i64::try_from(entry.all_time_uploaded_bytes)?,i64::try_from(entry.all_time_upload_requests)?,i64::try_from(entry.all_time_upload_accepts)?,entry.last_upload_requested_at_s])?;
         tx.commit()?;
@@ -158,7 +158,7 @@ impl MetadataStore {
                     rating: 0,
                 },
                 now,
-                "stock_import",
+                crate::transfer_model::AcceptedAichRootOrigin::StockImport,
             )?;
             tx.execute(
                 "UPDATE known_files SET

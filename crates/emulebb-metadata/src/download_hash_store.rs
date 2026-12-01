@@ -111,15 +111,6 @@ impl MetadataStore {
             !state.acquired || state.identity.root.is_some(),
             "AICH parts require authority"
         );
-        if let Some(origin) = state.identity.origin.as_deref() {
-            ensure!(
-                matches!(
-                    origin,
-                    "local_computed" | "stock_import" | "operator_link" | "network_consensus"
-                ),
-                "invalid AICH origin"
-            );
-        }
         for hash in &state.hashes {
             ensure!(
                 hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -195,7 +186,7 @@ mod tests {
         let state = || MetadataDownloadAichState {
             identity: crate::MetadataTransferAichIdentity {
                 root: Some("11".repeat(20)),
-                origin: Some("operator_link".into()),
+                origin: Some(crate::Ed2kAichRootOrigin::OperatorLink),
                 generation: 1,
             },
             acquired: true,

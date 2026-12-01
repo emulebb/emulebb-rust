@@ -291,11 +291,7 @@ impl LocalMutationRegistry {
                             let (_, permit) = resident_writes.swap_remove(index);
                             manifest.write_with(permit, |manifest| {
                                 manifest.aich_root = aich.root;
-                                manifest.aich_root_origin = aich
-                                    .origin
-                                    .as_deref()
-                                    .map(transfer::Ed2kAichRootOrigin::parse)
-                                    .transpose()?;
+                                manifest.aich_root_origin = aich.origin;
                                 manifest.aich_trust_generation = aich.generation;
                                 manifest.aich_hashset.clear();
                                 manifest.aich_hashset_acquired = false;

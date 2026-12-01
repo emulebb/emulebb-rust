@@ -37,6 +37,7 @@ mod aich_recovery;
 mod aich_request;
 pub use aich_cache::validate_aich_recovery_set;
 pub(crate) use aich_request::AichRecoveryPermit;
+pub use emulebb_metadata::Ed2kAichRootOrigin;
 pub(crate) use hashset::expected_md4_hash_count;
 pub use hashset::{validate_aich_part_hashes, validate_md4_hashset};
 mod aich_tree;
@@ -148,11 +149,11 @@ use manifest::Ed2kManifestCheckpointState;
 pub(crate) use manifest::expected_piece_length;
 pub use manifest::new_transfer_job;
 pub use model::{
-    ED2K_CALLBACK_TICKET_MAX_LIFETIME, Ed2kAichRootOrigin, Ed2kCallbackDispatchOutcome,
-    Ed2kCallbackDispatchPermit, Ed2kCallbackDownload, Ed2kCallbackReservation, Ed2kCallbackRoute,
-    Ed2kCallbackTicketError, Ed2kCallbackTicketId, Ed2kCallbackTicketRequest,
-    Ed2kDeliveryOwnership, Ed2kDeliveryState, Ed2kFileServingView, Ed2kLocalIngestSummary,
-    Ed2kPieceState, Ed2kResumeManifest, Ed2kSourceHint, Ed2kTransferJob, Ed2kTransferState,
+    ED2K_CALLBACK_TICKET_MAX_LIFETIME, Ed2kCallbackDispatchOutcome, Ed2kCallbackDispatchPermit,
+    Ed2kCallbackDownload, Ed2kCallbackReservation, Ed2kCallbackRoute, Ed2kCallbackTicketError,
+    Ed2kCallbackTicketId, Ed2kCallbackTicketRequest, Ed2kDeliveryOwnership, Ed2kDeliveryState,
+    Ed2kFileServingView, Ed2kLocalIngestSummary, Ed2kPieceState, Ed2kResumeManifest,
+    Ed2kSourceHint, Ed2kTransferJob, Ed2kTransferState,
 };
 pub(crate) use model::{
     Ed2kAichHashset, Ed2kCallbackClaim, Ed2kCallbackClaimError, Ed2kCallbackClaimToken,

@@ -45,9 +45,7 @@ impl LocalMutationRegistry {
         let proposed = MetadataDownloadAichState {
             identity: MetadataTransferAichIdentity {
                 root: manifest.aich_root.clone(),
-                origin: manifest
-                    .aich_root_origin
-                    .map(|origin| origin.as_str().to_owned()),
+                origin: manifest.aich_root_origin,
                 generation: manifest.aich_trust_generation,
             },
             acquired: manifest.aich_hashset_acquired,
@@ -119,7 +117,7 @@ impl LocalMutationRegistry {
                                 transfer::aich_trust::merge_persisted_identity(
                                     current,
                                     &stored.identity,
-                                )?;
+                                );
                                 current.aich_hashset = stored.hashes.clone();
                                 current.aich_hashset_acquired = stored.acquired;
                                 Ok(())
@@ -127,8 +125,8 @@ impl LocalMutationRegistry {
                         }
                         if let Some(votes) = votes
                             && matches!(
-                                stored.identity.origin.as_deref(),
-                                None | Some("network_consensus")
+                                stored.identity.origin,
+                                None | Some(transfer::Ed2kAichRootOrigin::NetworkConsensus)
                             )
                         {
                             map.insert(token, votes);

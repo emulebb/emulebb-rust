@@ -282,3 +282,51 @@ fn executable_download_sizes_follow_the_ed2k_limit() {
         }
     }
 }
+
+#[test]
+fn aich_origin_codec_matches_job_and_accepted_content_domains() {
+    use crate::{Ed2kAichRootOrigin, transfer_model::AcceptedAichRootOrigin};
+
+    let store = MetadataStore::in_memory().unwrap();
+    let conn = store.connection().unwrap();
+    conn.execute_batch(
+        "INSERT INTO known_files(id,ed2k_hash,size_bytes,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
+         VALUES (1,zeroblob(16),1,'sample',0,0,0);
+         INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,visible_state,delivery_state,created_at_s,updated_at_s)
+         VALUES (1,1,'sample',1,0,'queued','pending',0,0);",
+    ).unwrap();
+    for origin in [
+        Ed2kAichRootOrigin::LocalComputed,
+        Ed2kAichRootOrigin::OperatorLink,
+        Ed2kAichRootOrigin::StockImport,
+        Ed2kAichRootOrigin::NetworkConsensus,
+    ] {
+        conn.execute(
+            "UPDATE download_jobs SET aich_root=zeroblob(20),aich_root_origin=?1",
+            [origin],
+        )
+        .unwrap();
+        let (stored, token): (Ed2kAichRootOrigin, String) = conn
+            .query_row(
+                "SELECT aich_root_origin,aich_root_origin FROM download_jobs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, origin);
+        assert_eq!(serde_json::to_value(origin).unwrap(), token);
+
+        let update = "UPDATE known_files SET aich_root=zeroblob(20),aich_root_origin=?1";
+        if let Some(accepted) = origin.accepted() {
+            conn.execute(update, [accepted]).unwrap();
+            let stored: AcceptedAichRootOrigin = conn
+                .query_row("SELECT aich_root_origin FROM known_files", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(stored, accepted);
+        } else {
+            assert!(conn.execute(update, [origin]).is_err());
+        }
+    }
+}

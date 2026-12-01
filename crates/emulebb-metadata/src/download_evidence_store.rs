@@ -244,7 +244,7 @@ mod tests {
             md4_hashset: Vec::new(),
             aich_hashset_acquired: true,
             aich_root: Some("1111111111111111111111111111111111111111".to_string()),
-            aich_root_origin: Some("local_computed".to_string()),
+            aich_root_origin: Some(crate::Ed2kAichRootOrigin::LocalComputed),
             aich_trust_generation: 1,
             aich_hashset: Vec::new(),
             verified_ranges: vec![MetadataTransferRange {

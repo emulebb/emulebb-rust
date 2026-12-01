@@ -1146,7 +1146,7 @@ fn accepted_network_decision_roundtrips_without_becoming_known_content_identity(
     manifest.completed = false;
     manifest.payload_fingerprint = None;
     manifest.aich_root = Some("11".repeat(20));
-    manifest.aich_root_origin = Some("network_consensus".to_string());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::NetworkConsensus);
     manifest.aich_trust_generation = 1;
     store.upsert_transfer_manifest(&manifest).unwrap();
     assert_eq!(
@@ -1178,7 +1178,7 @@ fn root_origin_and_part_set_cannot_manufacture_an_accepted_decision() {
     invalid.aich_root = Some("11".repeat(20));
     assert!(store.upsert_transfer_manifest(&invalid).is_err());
     invalid = manifest.clone();
-    invalid.aich_root_origin = Some("network_consensus".to_string());
+    invalid.aich_root_origin = Some(crate::Ed2kAichRootOrigin::NetworkConsensus);
     assert!(store.upsert_transfer_manifest(&invalid).is_err());
     invalid = manifest.clone();
     invalid.aich_hashset_acquired = true;
@@ -1194,7 +1194,7 @@ fn accepted_local_identity_and_stale_checkpoint_preserve_md4_verified_progress()
     let mut stale = completed_download_manifest(&store);
     stale.completed = false;
     stale.aich_root = Some("11".repeat(20));
-    stale.aich_root_origin = Some("network_consensus".to_owned());
+    stale.aich_root_origin = Some(crate::Ed2kAichRootOrigin::NetworkConsensus);
     stale.aich_trust_generation = 1;
     stale.aich_hashset_acquired = true;
     stale.aich_hashset = vec!["33".repeat(20)];
@@ -1229,7 +1229,10 @@ fn accepted_local_identity_and_stale_checkpoint_preserve_md4_verified_progress()
         .unwrap()
         .unwrap();
     assert_eq!(accepted.aich_root, content.aich_root);
-    assert_eq!(accepted.aich_root_origin.as_deref(), Some("local_computed"));
+    assert_eq!(
+        accepted.aich_root_origin,
+        Some(crate::Ed2kAichRootOrigin::LocalComputed)
+    );
     assert_eq!(accepted.aich_trust_generation, 2);
     assert!(!accepted.aich_hashset_acquired);
     assert!(accepted.aich_hashset.is_empty());
@@ -1271,7 +1274,7 @@ fn local_acceptance_of_same_master_preserves_acquired_parts_and_progress() {
     let mut manifest = completed_pending_download_manifest(&store);
     manifest.md4_hashset = vec!["22".repeat(16)];
     manifest.aich_root = Some("11".repeat(20));
-    manifest.aich_root_origin = Some("network_consensus".to_owned());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::NetworkConsensus);
     manifest.aich_trust_generation = 7;
     manifest.aich_hashset_acquired = true;
     manifest.aich_hashset = vec!["33".repeat(20)];
@@ -1293,7 +1296,7 @@ fn local_acceptance_of_same_master_preserves_acquired_parts_and_progress() {
         rating: 0,
     };
     store.upsert_verified_local_content(&content).unwrap();
-    manifest.aich_root_origin = Some("local_computed".to_owned());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::LocalComputed);
     manifest.aich_trust_generation = 8;
     // Provenance changed, but the acquired set is still bound to the same
     // master. Whole-manifest equality also preserves independent MD4/progress.
@@ -1314,12 +1317,12 @@ fn unverified_operator_claim_does_not_override_verified_content_authority() {
     let mut manifest = completed_download_manifest(&store);
     manifest.completed = false;
     manifest.aich_root = Some("11".repeat(20));
-    manifest.aich_root_origin = Some("operator_link".to_string());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::OperatorLink);
     manifest.aich_trust_generation = 1;
     store.upsert_transfer_manifest(&manifest).unwrap();
     let mut proposal = manifest.clone();
     proposal.aich_root = Some("22".repeat(20));
-    proposal.aich_root_origin = Some("network_consensus".to_string());
+    proposal.aich_root_origin = Some(crate::Ed2kAichRootOrigin::NetworkConsensus);
     proposal.aich_trust_generation = 2;
     store.upsert_transfer_manifest(&proposal).unwrap();
 
@@ -1345,7 +1348,10 @@ fn unverified_operator_claim_does_not_override_verified_content_authority() {
         .unwrap()
         .unwrap();
     assert_eq!(accepted.aich_root, content.aich_root);
-    assert_eq!(accepted.aich_root_origin.as_deref(), Some("local_computed"));
+    assert_eq!(
+        accepted.aich_root_origin,
+        Some(crate::Ed2kAichRootOrigin::LocalComputed)
+    );
     store.upsert_transfer_manifest(&manifest).unwrap();
     assert_eq!(
         store
@@ -1465,7 +1471,7 @@ fn accepted_identity_survives_conflicting_transfer_and_index_observations() {
     let mut manifest = completed_download_manifest(&store);
     manifest.completed = false;
     manifest.aich_root = Some("11".repeat(20));
-    manifest.aich_root_origin = Some("operator_link".to_string());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::OperatorLink);
     manifest.aich_trust_generation = 1;
     store.upsert_transfer_manifest(&manifest).unwrap();
     store
@@ -1672,7 +1678,7 @@ fn transfer_manifest_roundtrips_sql_tables() {
             .changed
     );
     manifest.aich_root = Some("1111111111111111111111111111111111111111".to_string());
-    manifest.aich_root_origin = Some("operator_link".to_string());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::OperatorLink);
     manifest.aich_trust_generation = 1;
     manifest.aich_hashset_acquired = true;
     manifest.aich_hashset = vec!["2222222222222222222222222222222222222222".to_string()];
@@ -2000,7 +2006,7 @@ fn deleting_download_preserves_same_hash_local_content() {
     // A newly accepted master retires parts stored without that authority. MD4
     // hashes and verified progress remain independent of this AICH transition.
     manifest.aich_root = content.aich_root.clone();
-    manifest.aich_root_origin = Some("local_computed".to_string());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::LocalComputed);
     manifest.aich_trust_generation += 1;
     manifest.aich_hashset.clear();
     manifest.aich_hashset_acquired = false;
