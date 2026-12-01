@@ -79,6 +79,7 @@ impl crate::MetadataStore {
             "invalid search result cursor identity"
         );
         let conn = self.connection()?;
+        let conn = conn.unchecked_transaction()?;
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM search_sessions WHERE id=?1)",
             [query.session_id],
@@ -102,13 +103,15 @@ impl crate::MetadataStore {
             query.after_claim_id,
             count
         ])?;
-        Ok(Some(collect_page(
+        let mut page = collect_page(
             &mut rows,
             query.limit,
             &[3, 8, 9, 10, 11, 14, 18],
             SUMMARY_BOUNDS,
             result_from_row,
-        )?))
+        )?;
+        local_evidence::attach(&conn, &mut page.items)?;
+        Ok(Some(page))
     }
 }
 #[cfg(test)]

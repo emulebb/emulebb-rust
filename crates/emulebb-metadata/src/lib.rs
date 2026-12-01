@@ -169,11 +169,12 @@ pub use profile_store::{FriendWriteTiming, valid_category_name};
 pub use schema::{SCHEMA_ID, SCHEMA_SQL, SCHEMA_VERSION};
 pub use search_model::{
     MetadataSearchData, MetadataSearchDownloadSeed, MetadataSearchHeader,
-    MetadataSearchNameQuality, MetadataSearchNameVote, MetadataSearchPage,
-    MetadataSearchProjection, MetadataSearchPublication, MetadataSearchResultFields,
-    MetadataSearchResultHeader, MetadataSearchResultObservation, MetadataSearchResultSort,
-    MetadataSearchResultSummary, MetadataSearchResultsQuery, MetadataSearchSortOrder,
-    MetadataSearchSpec, MetadataSearchTransitionReceipt, MissingSearchParent,
+    MetadataSearchLocalEvidence, MetadataSearchNameQuality, MetadataSearchNameVote,
+    MetadataSearchPage, MetadataSearchProjection, MetadataSearchPublication,
+    MetadataSearchResultFields, MetadataSearchResultHeader, MetadataSearchResultObservation,
+    MetadataSearchResultSort, MetadataSearchResultSummary, MetadataSearchResultsQuery,
+    MetadataSearchSortOrder, MetadataSearchSpec, MetadataSearchTransitionReceipt,
+    MissingSearchParent,
 };
 pub use search_store::normalized_search_query;
 pub use shared_membership_store::ObservedRootChanged;

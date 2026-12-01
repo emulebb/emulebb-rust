@@ -1,6 +1,7 @@
 import { createPortal } from "preact/compat";
 import { useEffect, useId, useState } from "preact/hooks";
-import { type CursorPage, type RestClient, type SearchObservation } from "./api";
+import { type CursorPage, type RestClient, type SearchObservation, type SearchResult } from "./api";
+import { SearchLocalDetails } from "./searchLocalEvidence";
 
 function observationPath(session: string, claim: string) {
   return `searches/${session}/results/${claim}/observations`;
@@ -84,6 +85,17 @@ export function SearchObservations(props: {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [retry, setRetry] = useState(0);
+  const [result, setResult] = useState<SearchResult | null>(null);
+  const [detailError, setDetailError] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    setResult(null);
+    setDetailError(false);
+    void props.client.get<SearchResult>(`searches/${props.session}/results/${props.claim}`, controller.signal)
+      .then((value) => { if (!controller.signal.aborted) setResult(value); })
+      .catch(() => { if (!controller.signal.aborted) setDetailError(true); });
+    return () => controller.abort();
+  }, [props.client, props.session, props.claim, retry]);
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -100,9 +112,12 @@ export function SearchObservations(props: {
   }, [props.client, props.session, props.claim, cursor, retry]);
   return <section class="card" aria-label="Search result observations">
     <div class="form-row">
-      <h3>Reported observations</h3>
+      <h3>Result details</h3>
       <button class="btn" type="button" onClick={props.close}>Close observations</button>
     </div>
+    {result && <SearchLocalDetails client={props.client} local={result.local} />}
+    {detailError && <p>Local evidence unavailable. <button class="btn" type="button"
+      onClick={() => setRetry((value) => value + 1)}>Retry details</button></p>}
     {loading && <p role="status">Loading observations…</p>}
     {error && <p role="alert">{error} <button class="btn" type="button" onClick={() => setRetry((value) => value + 1)}>Retry observations</button></p>}
     {page && <>

@@ -5,6 +5,7 @@ import type { SearchItem } from "./api";
 import type { Appearance, AppearancePreference } from "./appearance";
 import { UpdateWarning } from "./components";
 import { formatBytes, formatProgress } from "./format";
+import { SearchLocalDetails, SearchLocalLabels } from "./searchLocalEvidence";
 import { pathForRoute, type AppRoute, type Tab } from "./routes";
 import {
   DownloadStateLabel,
@@ -263,6 +264,8 @@ export function MobileSearch(props: SearchViewProps) {
       const status = props.downloadStatus.get(result.hash.toLowerCase());
       return <article class="phone-card phone-list" key={result.id}>
         <strong>{result.displayName ?? result.hash}</strong>
+        <SearchLocalLabels local={result.local} />
+        <PhoneSearchLocalDetails client={props.client} local={result.local} />
         <div class="phone-card-meta">
           <span>{result.sizeBytes === null ? "Unknown size" : formatBytes(result.sizeBytes)} · {result.sources ?? 0} sources</span>
           {typeof status === "string" ? <span class="phone-queued">Queued</span>
@@ -273,4 +276,14 @@ export function MobileSearch(props: SearchViewProps) {
     })}
     <PhonePages cursor={props.resultCursor} next={props.resultPage?.meta.nextCursor} change={props.selectSearchPage} label="Search result pages" />
   </section>;
+}
+
+function PhoneSearchLocalDetails(props: Parameters<typeof SearchLocalDetails>[0]) {
+  const [open, setOpen] = useState(false);
+  const local = props.local;
+  if (!local.inLibrary && local.downloadId === null && local.lastCompletedAt === null && local.lastCancellation === null) return null;
+  return <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>Local details</summary>
+    {open && <SearchLocalDetails {...props} />}
+  </details>;
 }

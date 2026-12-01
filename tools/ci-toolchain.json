@@ -32,9 +32,9 @@
     "emulebb-miniupnp": "4e7a10948004ca2085ac8103e14fc77edb898b4c",
     "emulebb-libpcpnatpmp": "a6e787f837e507336a8774522c33b54264ef4a4b",
     "emulebb-build-tests": "973e38a120e1013f828429bdf1cbed01d81454af",
-    "emulebb-tooling": "904b0343483d60b1b6ed8e2a88c8d15c505e1cd0"
+    "emulebb-tooling": "ecf212feb1c2b750b08a917d41b1f03e66f3831f"
   },
   "node": "26.13.0",
   "npm": "11.20.0",
-  "openapi_sha256": "69ca60dc1bfa9dd1e42cee0738565211617bb8d9daf2a781eab77a3d0187c469"
+  "openapi_sha256": "208eb89ad7f0ab34f61673fabe80a6896639d41e673c3fb253b83dafaa181f51"
 }

@@ -230,6 +230,15 @@ export type SearchResultMedia = {
   codec: string;
 };
 
+export type SearchLocalEvidence = {
+  inLibrary: boolean;
+  onDisk: boolean;
+  shared: boolean;
+  downloadId: string | null;
+  lastCompletedAt: number | null;
+  lastCancellation: { downloadId: string; cancelledAt: number } | null;
+};
+
 export type SearchResult = {
   id: string;
   searchId?: string;
@@ -245,6 +254,7 @@ export type SearchResult = {
   rating?: number;
   aichHash?: string | null;
   complete?: boolean;
+  local: SearchLocalEvidence;
 };
 
 export type SearchObservation = {

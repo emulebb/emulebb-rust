@@ -677,9 +677,13 @@ async fn search_result_download_accepts_stopped_intent() {
     let value: Value = serde_json::from_slice(&body).unwrap();
     let search_id = &observed_search_id;
     let result_id = value["data"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(value["data"][0]["local"]["downloadId"], Value::Null);
+    assert_eq!(value["data"][0]["local"]["inLibrary"], false);
+    assert_eq!(value["data"][0]["local"]["onDisk"], false);
 
     let download_uri = format!("/api/v1/searches/{search_id}/results/{result_id}/download");
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -697,6 +701,51 @@ async fn search_result_download_accepts_stopped_intent() {
     assert!(value["data"]["id"].is_string());
     assert_eq!(value["data"]["intent"], "stopped");
     assert_eq!(value["data"]["hash"], "00112233445566778899aabbccddeeff");
+    let id = value["data"]["id"].as_str().unwrap();
+    let result_uri = format!("/api/v1/searches/{search_id}/results/{result_id}");
+    for cancelled in [false, true] {
+        if cancelled {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/v1/downloads/remove")
+                        .header("X-API-Key", "secret")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({"ids": [id], "deleteData": false}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(result_uri.as_str())
+                    .header("X-API-Key", "secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let local = &value["data"]["local"];
+        assert_eq!(local["inLibrary"], true);
+        assert_eq!(local["onDisk"], false);
+        assert_eq!(local["lastCompletedAt"], Value::Null);
+        if cancelled {
+            assert_eq!(local["downloadId"], Value::Null);
+            assert_eq!(local["lastCancellation"]["downloadId"], id);
+            assert!(local["lastCancellation"]["cancelledAt"].as_i64().unwrap() > 0);
+        } else {
+            assert_eq!(local["downloadId"], id);
+            assert_eq!(local["lastCancellation"], Value::Null);
+        }
+    }
 }
 
 #[tokio::test]

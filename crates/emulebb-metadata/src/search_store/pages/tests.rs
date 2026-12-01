@@ -3,6 +3,131 @@ use crate::search_store::tests::{event, fields, name_vote, project, sample_searc
 use crate::{MetadataSearchProjection, MetadataStore};
 
 #[test]
+fn job_and_cancellation_evidence_respect_claim_size_and_job_order() {
+    let store = MetadataStore::in_memory().unwrap();
+    let session = store.create_search(&sample_search()).unwrap();
+    let small = project(&store, session, Some(32), "sample.bin");
+    let large = project(&store, session, Some(64), "sample.bin");
+    let unknown = project(&store, session, None, "sample.bin");
+    let add = |size| {
+        store
+            .admit_download_job(&crate::DownloadJobRequest {
+                file_hash: "42".repeat(16),
+                display_name: "sample.bin".into(),
+                expected_size_bytes: Some(size),
+                category_id: None,
+                intent: crate::DownloadIntent::Stopped,
+                piece_size: 1024,
+            })
+            .unwrap()
+            .job
+            .token
+            .job_id
+    };
+    let older = add(32);
+    assert!(store.remove_download_job(older).unwrap());
+    let newer = add(64);
+    assert!(store.remove_download_job(newer).unwrap());
+    let active = add(32);
+    {
+        let conn = store.connection().unwrap();
+        conn.execute(
+            "UPDATE download_job_outcomes SET outcome_at_s=2 WHERE job_id=?1",
+            [older],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE download_job_outcomes SET outcome_at_s=1 WHERE job_id=?1",
+            [newer],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO download_job_outcomes VALUES(NULL,zeroblob(16),NULL,'cancelled',0)",
+                []
+            )
+            .is_err()
+        );
+    }
+    let read = |claim| {
+        store
+            .search_result_header(session, claim)
+            .unwrap()
+            .unwrap()
+            .local
+    };
+    let small = read(small);
+    assert_eq!(small.last_cancellation, Some((older, 2)));
+    assert_eq!(small.download_id, Some(active));
+    let large = read(large);
+    assert_eq!(large.last_cancellation, Some((newer, 1)));
+    assert_eq!(large.download_id, None);
+    assert_eq!(read(unknown).last_cancellation, Some((newer, 1)));
+}
+
+#[test]
+fn local_search_evidence_distinguishes_unshared_verified_copies_and_conflicts() {
+    let store = MetadataStore::in_memory().unwrap();
+    let session = store.create_search(&sample_search()).unwrap();
+    let claim = project(&store, session, Some(32), "sample.bin");
+    let conflicting = project(&store, session, Some(33), "sample.bin");
+    let request = crate::DownloadJobRequest {
+        file_hash: "42".repeat(16),
+        display_name: "sample.bin".into(),
+        expected_size_bytes: Some(32),
+        category_id: None,
+        intent: crate::DownloadIntent::Stopped,
+        piece_size: 1024,
+    };
+    let job = store.admit_download_job(&request).unwrap().job.token.job_id;
+    // A local catalog read relies on this session's already admitted fingerprint.
+    let path = {
+        let mut conn = store.connection().unwrap();
+        let tx = conn.transaction().unwrap();
+        let path =
+            crate::store::upsert_local_path(&tx, &std::env::temp_dir().join("sample.bin")).unwrap();
+        tx.execute(
+            "UPDATE known_files SET size_bytes=32 WHERE ed2k_hash=?1",
+            [vec![0x42_u8; 16]],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO local_file_instances(path_id,known_file_id,size_bytes,native_identity,verified_fingerprint,verified_at_s)
+             SELECT ?1,id,32,x'01',x'02',0 FROM known_files WHERE ed2k_hash=?2",
+            params![path, vec![0x42_u8; 16]],
+        ).unwrap();
+        tx.execute(
+            "INSERT INTO temp.session_verified_local_paths VALUES (?1,x'02')",
+            [path],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        path
+    };
+    let evidence = |id| {
+        store
+            .search_result_header(session, id)
+            .unwrap()
+            .unwrap()
+            .local
+    };
+    let current = evidence(claim);
+    assert!(current.in_library && current.on_disk && !current.shared);
+    assert_eq!(current.download_id, Some(job));
+    assert_eq!(evidence(conflicting), Default::default());
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "DELETE FROM temp.session_verified_local_paths WHERE path_id=?1",
+            [path],
+        )
+        .unwrap();
+    assert!(!evidence(claim).on_disk);
+    assert!(evidence(claim).in_library);
+}
+
+#[test]
 fn stored_counts_track_claim_membership_without_counting_packets_or_overwriting_headers() {
     let store = MetadataStore::in_memory().unwrap();
     let first = store.create_search(&sample_search()).unwrap();

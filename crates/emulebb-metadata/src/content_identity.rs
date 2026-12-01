@@ -23,7 +23,7 @@ pub(crate) fn check_accepted_claims(
 ) -> Result<()> {
     // WHY: a removed download's completion history remains identity authority,
     // while an incomplete job still needs to learn provisional size/root claims.
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT size_bytes, aich_root FROM download_history WHERE ed2k_hash = ?1
              UNION ALL
              SELECT f.size_bytes, coalesce(c.aich_root, f.aich_root)

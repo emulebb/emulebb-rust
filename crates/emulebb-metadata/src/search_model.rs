@@ -150,6 +150,18 @@ pub struct MetadataSearchResultHeader {
     pub file_hash: String,
     pub size_bytes: Option<u64>,
     pub summary: MetadataSearchResultSummary,
+    pub local: MetadataSearchLocalEvidence,
+}
+
+/// Current catalog facts and durable outcomes for the exact local identity.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MetadataSearchLocalEvidence {
+    pub in_library: bool,
+    pub on_disk: bool,
+    pub shared: bool,
+    pub download_id: Option<crate::JobId>,
+    pub last_completed_at_s: Option<i64>,
+    pub last_cancellation: Option<(crate::JobId, i64)>,
 }
 
 #[derive(Debug)]

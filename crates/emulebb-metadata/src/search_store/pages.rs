@@ -1,4 +1,5 @@
 //! Indexed search browsing with independent row and owned-byte bounds.
+mod local_evidence;
 mod sorted;
 use super::*;
 use crate::{MetadataSearchHeader, MetadataSearchPage, MetadataSearchResultHeader};
@@ -194,6 +195,7 @@ impl super::super::MetadataStore {
             "invalid search result page identity"
         );
         let conn = self.connection()?;
+        let conn = conn.unchecked_transaction()?;
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM search_sessions WHERE id=?1)",
             [session_id],
@@ -204,13 +206,15 @@ impl super::super::MetadataStore {
         }
         let mut statement = conn.prepare(&result_sql(true))?;
         let mut rows = statement.query(params![session_id, after, count])?;
-        Ok(Some(collect_page(
+        let mut page = collect_page(
             &mut rows,
             limit,
             &[3, 8, 9, 10, 11, 14, 18],
             SUMMARY_BOUNDS,
             result_from_row,
-        )?))
+        )?;
+        local_evidence::attach(&conn, &mut page.items)?;
+        Ok(Some(page))
     }
     pub fn search_result_header(
         &self,
@@ -222,12 +226,15 @@ impl super::super::MetadataStore {
             "invalid search result identity"
         );
         let conn = self.connection()?;
+        let conn = conn.unchecked_transaction()?;
         let mut statement = conn.prepare(&result_sql(false))?;
         let mut rows = statement.query(params![session_id, claim_id])?;
         rows.next()?
             .map(|row| {
                 row_bytes(row, &[3, 8, 9, 10, 11, 14, 18], SUMMARY_BOUNDS.0)?;
-                result_from_row(row)
+                let mut result = result_from_row(row)?;
+                local_evidence::attach(&conn, std::slice::from_mut(&mut result))?;
+                Ok(result)
             })
             .transpose()
     }
@@ -310,6 +317,7 @@ fn result_from_row(row: &Row<'_>) -> Result<MetadataSearchResultHeader> {
         claim_id: row.get(0)?,
         file_hash: hex::encode(row.get::<_, Vec<u8>>(1)?),
         size_bytes: decode_optional_u64(row.get(2)?, 2)?,
+        local: Default::default(),
         summary: MetadataSearchResultSummary {
             name: row.get(3)?,
             source_count: row.get(4)?,

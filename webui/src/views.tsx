@@ -1,6 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ReportedNameTooltip, SearchObservations } from "./searchObservations";
+import { SearchLocalLabels } from "./searchLocalEvidence";
 import { LibraryTags } from "./libraryTags";
 import { clearEd2kHandoff, readEd2kHandoff } from "./ed2kHandoff";
 import { useRefreshRead } from "./useRefreshRead";
@@ -1020,6 +1021,7 @@ export function SearchView(props: SearchViewProps) {
                 <td class="search-result-name-cell">
                   <ReportedNameTooltip client={props.client} session={props.selectedSearchId}
                     claim={result.id} name={result.displayName ?? result.hash} />
+                  <SearchLocalLabels local={result.local} />
                   {result.complete && <span class="search-result-complete">Complete file</span>}
                   {result.directory && <span class="search-result-directory">Folder: {result.directory}</span>}
                   {mediaSummary && <span class="search-result-media">{mediaSummary}</span>}

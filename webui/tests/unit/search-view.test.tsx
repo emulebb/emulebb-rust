@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { RestClient, RestError, type SearchItem, type CursorPage, type SearchResult } from "../../src/api";
 import { SearchView } from "../../src/views";
+import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
 function TestSearchView(props: Omit<ComponentProps<typeof SearchView>, "downloadStatus" | "queueDownload">) {
   return <SearchView {...props} downloadStatus={new Map()}
@@ -25,7 +26,9 @@ describe("SearchView", () => {
       resultCount: 1,
 
     };
-    const resultPage: CursorPage<SearchResult> = { data: [{ id: "11", hash, displayName: "Sample.bin", sizeBytes: 1 }], meta: { apiVersion: "v1", nextCursor: "next", hasMore: true } };
+    const resultPage: CursorPage<SearchResult> = { data: [{ id: "11", hash, displayName: "Sample.bin", sizeBytes: 1,
+      local: { ...emptySearchLocalEvidence, inLibrary: true, lastCancellation: { downloadId: "3", cancelledAt: 100 } } }],
+      meta: { apiVersion: "v1", nextCursor: "next", hasMore: true } };
 
     render(
       <TestSearchView
@@ -51,6 +54,7 @@ describe("SearchView", () => {
       />
     );
 
+    expect(screen.getByText("Previously cancelled")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Download" }));
 
     await waitFor(() => expect(post).toHaveBeenCalledTimes(2));
@@ -80,8 +84,8 @@ describe("SearchView", () => {
 
     };
     const resultPage: CursorPage<SearchResult> = { data: [
-        { id: "11", hash: "00112233445566778899aabbccddeeff", displayName: "Result 101.bin", sizeBytes: null },
-        { id: "12", hash: "ffeeddccbbaa99887766554433221100", displayName: "Result 102.bin", sizeBytes: 0 }
+        { id: "11", hash: "00112233445566778899aabbccddeeff", displayName: "Result 101.bin", sizeBytes: null, local: emptySearchLocalEvidence },
+        { id: "12", hash: "ffeeddccbbaa99887766554433221100", displayName: "Result 102.bin", sizeBytes: 0, local: emptySearchLocalEvidence }
       ], meta: { apiVersion: "v1", nextCursor: "next", hasMore: true } };
 
     render(
@@ -158,6 +162,8 @@ describe("SearchView", () => {
         hash: "00112233445566778899aabbccddeeff",
         displayName: "Primary.flac",
         sizeBytes: 4096,
+        local: { ...emptySearchLocalEvidence, inLibrary: true, onDisk: true, shared: true, downloadId: "8",
+          lastCompletedAt: 200, lastCancellation: { downloadId: "3", cancelledAt: 100 } },
         sources: 12,
         completeSources: 5,
         rating: 4,
@@ -206,6 +212,10 @@ describe("SearchView", () => {
     expect(screen.getByText("Extension: .flac")).toBeInTheDocument();
     expect(screen.getByText("Minimum complete: 2")).toBeInTheDocument();
     expect(screen.getByText("Complete file")).toBeInTheDocument();
+    for (const label of ["On disk", "Shared", "In downloads", "Previously completed"]) {
+      expect(screen.getByText(label)).toBeVisible();
+    }
+    expect(screen.queryByText("Previously cancelled")).not.toBeInTheDocument();
     expect(screen.getByText("AICH: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Show result details" })).toBeInTheDocument();
     expect(screen.getByText("Folder: Curated Audio")).toBeInTheDocument();
@@ -241,7 +251,7 @@ describe("SearchView collection control", () => {
     const post = vi.spyOn(client, "post").mockResolvedValue(undefined);
     const onDeleted = vi.fn();
     const search: SearchItem = { id:"9007199254740993",query:"sample",status:"running",resultCount:1 };
-    const page: CursorPage<SearchResult> = {data:[{id:"11",hash:"11".repeat(16),displayName:"Sample.bin",sizeBytes:4096}],meta:{apiVersion:"v1",nextCursor:null,hasMore:false}};
+    const page: CursorPage<SearchResult> = {data:[{id:"11",hash:"11".repeat(16),displayName:"Sample.bin",sizeBytes:4096,local:emptySearchLocalEvidence}],meta:{apiVersion:"v1",nextCursor:null,hasMore:false}};
     const props = {
       searches:[search],selectedSearch:search,selectedSearchId:search.id,
       resultPage:page,resultCursor:null,sessionCursor:null,sessionNextCursor:null,

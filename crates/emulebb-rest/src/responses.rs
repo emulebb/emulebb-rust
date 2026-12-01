@@ -435,7 +435,11 @@ pub(crate) fn search_summary_response(
         "fileType":s.file_type,"media":{"artist":s.media_artist,"album":s.media_album,"title":s.media_title,
             "lengthSeconds":s.media_length_seconds,"bitrateKbps":s.media_bitrate_kbps,"codec":s.media_codec},
         "rating":s.rating,"aichHash":(!s.aich_hash.is_empty()).then_some(&s.aich_hash),"complete":s.complete,"directory":s.directory,
-        "extension":FsPath::new(&s.name).extension().and_then(|v|v.to_str()).unwrap_or_default()})
+        "extension":FsPath::new(&s.name).extension().and_then(|v|v.to_str()).unwrap_or_default(),
+        "local":{"inLibrary":row.local.in_library,"onDisk":row.local.on_disk,"shared":row.local.shared,
+            "downloadId":row.local.download_id.map(|id|id.to_string()),
+            "lastCompletedAt":row.local.last_completed_at_s,
+            "lastCancellation":row.local.last_cancellation.map(|(id,at)|json!({"downloadId":id.to_string(),"cancelledAt":at}))}})
 }
 
 fn search_criteria_response(spec: &SearchSpec) -> Value {
