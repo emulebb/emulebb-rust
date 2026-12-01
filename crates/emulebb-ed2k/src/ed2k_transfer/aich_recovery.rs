@@ -11,22 +11,31 @@
 //!
 //! Arithmetic mirrors eMule `srchybrid/SHAHashSet.cpp` exactly.
 
-use anyhow::{Result, bail};
+use std::ops::Range;
+
+use anyhow::{Context, Result, bail, ensure};
 
 use super::aich_tree::{AichHashTree, sha1_block};
 use super::{ED2K_EMBLOCK_SIZE, ED2K_PART_SIZE};
 
 const HASHSIZE: usize = 20;
 
-/// Number of parts for a file size (`(size + PARTSIZE - 1) / PARTSIZE`).
-fn part_count(file_size: u64) -> u64 {
-    file_size.div_ceil(ED2K_PART_SIZE)
+/// AICH proofs address nonempty data parts; an exact-multiple ED2K EOF
+/// status slice has no corresponding recovery proof.
+fn checked_part_range(file_size: u64, part: u64) -> Result<Range<u64>> {
+    let start = part
+        .checked_mul(ED2K_PART_SIZE)
+        .context("AICH part offset overflow")?;
+    ensure!(start < file_size, "AICH recovery part is out of range");
+    let size = (file_size - start).min(ED2K_PART_SIZE);
+    Ok(start..start + size)
 }
 
-/// Size in bytes of part `n` for a file of `file_size`.
-fn part_size(file_size: u64, part: u64) -> u64 {
-    let start = part * ED2K_PART_SIZE;
-    (file_size - start).min(ED2K_PART_SIZE)
+fn checked_payload_slice(data: &[u8], range: Range<u64>) -> Result<&[u8]> {
+    let start = usize::try_from(range.start).context("AICH payload offset does not fit usize")?;
+    let end = usize::try_from(range.end).context("AICH payload end does not fit usize")?;
+    data.get(start..end)
+        .context("AICH payload range is out of bounds")
 }
 
 /// A whole-file AICH recovery hash set, mirroring `CAICHRecoveryHashSet`.
@@ -76,33 +85,31 @@ impl AichRecoveryHashSet {
         part: u16,
         packed: &[u8],
     ) -> Result<Self> {
+        let part = checked_part_range(file_size, u64::from(part))?;
         let specs = super::hashset::aich_part_specs_for_size(file_size)?;
-        anyhow::ensure!(
-            roots.len() == specs.len() && usize::from(part) < specs.len(),
-            "invalid recovery part geometry"
-        );
+        ensure!(roots.len() == specs.len(), "invalid recovery part geometry");
         let mut set = Self::new(file_size);
         for (index, (spec, hash)) in specs.iter().zip(roots).enumerate() {
+            let range = checked_part_range(file_size, u64::try_from(index)?)?;
             let mut level = 0;
             let node = set
                 .root
-                .find_hash_mut(index as u64 * ED2K_PART_SIZE, spec.size, &mut level)
-                .ok_or_else(|| anyhow::anyhow!("invalid AICH part node"))?;
+                .find_hash_mut(range.start, spec.size, &mut level)
+                .context("invalid AICH part node")?;
             node.hash = *hash;
             node.hash_valid = true;
         }
-        let length = specs[usize::from(part)].size;
-        anyhow::ensure!(
-            packed.len() as u64 == length.div_ceil(ED2K_EMBLOCK_SIZE) * 20,
+        let expected = (part.end - part.start).div_ceil(ED2K_EMBLOCK_SIZE);
+        let (leaves, remainder) = packed.as_chunks::<HASHSIZE>();
+        ensure!(
+            leaves.len() == usize::try_from(expected)? && remainder.is_empty(),
             "invalid recovery leaves"
         );
-        for (block, hash) in packed.as_chunks::<20>().0.iter().enumerate() {
-            let offset = block as u64 * ED2K_EMBLOCK_SIZE;
-            set.root.set_block_hash(
-                u64::from(part) * ED2K_PART_SIZE + offset,
-                (length - offset).min(ED2K_EMBLOCK_SIZE),
-                *hash,
-            )?;
+        let mut start = part.start;
+        for hash in leaves {
+            let size = (part.end - start).min(ED2K_EMBLOCK_SIZE);
+            set.root.set_block_hash(start, size, *hash)?;
+            start += size;
         }
         anyhow::ensure!(
             set.root.recalculate_hash(false) && set.master_hash() == master,
@@ -119,25 +126,24 @@ impl AichRecoveryHashSet {
         if self.file_size == 0 {
             bail!("cannot build AICH tree for zero-sized file");
         }
-        if file_data.len() as u64 != self.file_size {
+        if file_data.len()
+            != usize::try_from(self.file_size).context("AICH file size does not fit usize")?
+        {
             bail!(
                 "AICH build_from_data: data len {} != file size {}",
                 file_data.len(),
                 self.file_size
             );
         }
-        let parts = part_count(self.file_size);
-        for part in 0..parts {
-            let p_start = part * ED2K_PART_SIZE;
-            let p_size = part_size(self.file_size, part);
-            let mut pos = 0u64;
-            while pos < p_size {
-                let block = (p_size - pos).min(ED2K_EMBLOCK_SIZE);
-                let s = (p_start + pos) as usize;
-                let e = s + block as usize;
-                let hash = sha1_block(&file_data[s..e]);
-                self.root.set_block_hash(p_start + pos, block, hash)?;
-                pos += block;
+        for part in 0..self.file_size.div_ceil(ED2K_PART_SIZE) {
+            let part = checked_part_range(self.file_size, part)?;
+            let mut start = part.start;
+            while start < part.end {
+                let size = (part.end - start).min(ED2K_EMBLOCK_SIZE);
+                let end = start + size;
+                let hash = sha1_block(checked_payload_slice(file_data, start..end)?);
+                self.root.set_block_hash(start, size, hash)?;
+                start = end;
             }
         }
         if !self.root.recalculate_hash(false) {
@@ -148,22 +154,24 @@ impl AichRecoveryHashSet {
 
     /// Number of hashes a recovery packet for `part` must carry, mirroring
     /// `(nLevel - 1) + nPartSize/EMBLOCKSIZE + (nPartSize%EMBLOCKSIZE != 0)`.
-    fn recovery_hash_count(&mut self, part: u64) -> Result<u16> {
-        let p_start = part * ED2K_PART_SIZE;
-        let p_size = part_size(self.file_size, part);
+    fn recovery_hash_count(&mut self, part: &Range<u64>) -> Result<u16> {
+        let size = part.end - part.start;
         let mut level = 0u8;
-        self.root.find_hash_mut(p_start, p_size, &mut level);
-        let blocks =
-            p_size / ED2K_EMBLOCK_SIZE + u64::from(!p_size.is_multiple_of(ED2K_EMBLOCK_SIZE));
-        let count = u64::from(level - 1) + blocks;
-        u16::try_from(count).map_err(|_| anyhow::anyhow!("AICH recovery hash count overflow"))
+        self.root
+            .find_hash_mut(part.start, size, &mut level)
+            .context("AICH recovery part is missing from the tree")?;
+        let siblings = level
+            .checked_sub(1)
+            .context("invalid AICH part tree level")?;
+        let count = u64::from(siblings) + size.div_ceil(ED2K_EMBLOCK_SIZE);
+        u16::try_from(count).context("AICH recovery hash count overflow")
     }
 
     /// Build the OP_AICHANSWER recovery payload body (the part after the 16-byte
     /// file hash + 2-byte part + 20-byte master hash). Mirrors
     /// `CAICHRecoveryHashSet::CreatePartRecoveryData`.
     ///
-    /// For files up to 4 GiB the 16-bit ident form is emitted:
+    /// Through `u32::MAX` file bytes the 16-bit ident form is emitted:
     /// `<count1 u16> (ident u16, hash[20])[count1] <count2 u16 = 0>`.
     ///
     /// For large files (>`u32::MAX` bytes, `IsLargeFile()`) the 32-bit ident
@@ -175,16 +183,13 @@ impl AichRecoveryHashSet {
         if self.root.data_size <= ED2K_EMBLOCK_SIZE {
             bail!("AICH CreatePartRecoveryData: file too small for recovery");
         }
-        let p_start = part * ED2K_PART_SIZE;
-        if p_start >= self.file_size {
-            bail!("AICH CreatePartRecoveryData: part out of range");
-        }
-        let p_size = part_size(self.file_size, part);
-        let hashes_to_write = self.recovery_hash_count(part)?;
-        // eMule writes 32-bit identifiers for files larger than 4 GiB so the
-        // hash idents (which can exceed 16 bits for the deeper trees of large
-        // files) fit. Mirrors `bUse32BitIdentifier = m_pOwner->IsLargeFile()`.
-        let use_32bit = self.file_size > u64::from(u32::MAX);
+        // Mirrors `bUse32BitIdentifier = m_pOwner->IsLargeFile()`.
+        self.write_part_recovery_data(part, self.file_size > u64::from(u32::MAX))
+    }
+
+    fn write_part_recovery_data(&mut self, part: u64, use_32bit: bool) -> Result<Vec<u8>> {
+        let part = checked_part_range(self.file_size, part)?;
+        let hashes_to_write = self.recovery_hash_count(&part)?;
         let ident_size = if use_32bit { 4usize } else { 2usize };
         let mut out = Vec::new();
         if use_32bit {
@@ -193,8 +198,13 @@ impl AichRecoveryHashSet {
         }
         out.extend_from_slice(&hashes_to_write.to_le_bytes());
         let body_start = out.len();
-        self.root
-            .create_part_recovery_data(p_start, p_size, &mut out, 0, use_32bit)?;
+        self.root.create_part_recovery_data(
+            part.start,
+            part.end - part.start,
+            &mut out,
+            0,
+            use_32bit,
+        )?;
         let written = out.len() - body_start;
         if written != usize::from(hashes_to_write) * (HASHSIZE + ident_size) {
             bail!(
@@ -217,23 +227,7 @@ impl AichRecoveryHashSet {
     /// `<count1 u16 = 0> <count2 u16> (ident u32, hash[20])[count2]`.
     #[cfg(test)]
     pub(super) fn create_part_recovery_data_force_32bit(&mut self, part: u64) -> Result<Vec<u8>> {
-        let p_start = part * ED2K_PART_SIZE;
-        let p_size = part_size(self.file_size, part);
-        let hashes_to_write = self.recovery_hash_count(part)?;
-        let mut out = Vec::new();
-        out.extend_from_slice(&0u16.to_le_bytes()); // no 16-bit hashes
-        out.extend_from_slice(&hashes_to_write.to_le_bytes());
-        let body_start = out.len();
-        self.root
-            .create_part_recovery_data(p_start, p_size, &mut out, 0, true)?;
-        let written = out.len() - body_start;
-        if written != usize::from(hashes_to_write) * (HASHSIZE + 4) {
-            bail!(
-                "AICH 32-bit recovery data wrong length: {written} != {}",
-                usize::from(hashes_to_write) * (HASHSIZE + 4)
-            );
-        }
-        Ok(out)
+        self.write_part_recovery_data(part, true)
     }
 
     /// Read a peer's recovery data body into the tree (requires a trusted master
@@ -243,25 +237,19 @@ impl AichRecoveryHashSet {
         if !self.root.hash_valid {
             bail!("AICH ReadRecoveryData: no trusted master hash");
         }
-        let p_start = part * ED2K_PART_SIZE;
-        let p_size = part_size(self.file_size, part);
-        let mut level = 0u8;
-        self.root.find_hash_mut(p_start, p_size, &mut level);
-        let blocks =
-            p_size / ED2K_EMBLOCK_SIZE + u64::from(!p_size.is_multiple_of(ED2K_EMBLOCK_SIZE));
-        let hashes_to_read = (u64::from(level - 1) + blocks) as usize;
+        let part = checked_part_range(self.file_size, part)?;
+        let hashes_to_read = self.recovery_hash_count(&part)?;
 
         let mut cur = Reader::new(body);
         let n16 = cur.read_u16()?;
-        let available16 = usize::from(n16);
-        if available16 != 0 && available16 != hashes_to_read {
+        if n16 != 0 && n16 != hashes_to_read {
             bail!("AICH ReadRecoveryData: 16-bit hash count mismatch");
         }
-        if available16 != 0 {
-            if cur.remaining() < available16 * (HASHSIZE + 2) {
+        if n16 != 0 {
+            if cur.remaining() < usize::from(n16) * (HASHSIZE + 2) {
                 bail!("AICH ReadRecoveryData: short 16-bit hash data");
             }
-            for _ in 0..available16 {
+            for _ in 0..n16 {
                 let ident = u32::from(cur.read_u16()?);
                 let hash = cur.read_hash()?;
                 if ident == 1 {
@@ -272,14 +260,13 @@ impl AichRecoveryHashSet {
         } else {
             // 32-bit ident form (large files)
             let n32 = cur.read_u16()?;
-            let available32 = usize::from(n32);
-            if available32 != hashes_to_read {
+            if n32 != hashes_to_read {
                 bail!("AICH ReadRecoveryData: 32-bit hash count mismatch");
             }
-            if cur.remaining() < available32 * (HASHSIZE + 4) {
+            if cur.remaining() < usize::from(n32) * (HASHSIZE + 4) {
                 bail!("AICH ReadRecoveryData: short 32-bit hash data");
             }
-            for _ in 0..available32 {
+            for _ in 0..n32 {
                 let ident = cur.read_u32()?;
                 let hash = cur.read_hash()?;
                 if ident == 1 || ident > 0x40_0000 {
@@ -293,13 +280,14 @@ impl AichRecoveryHashSet {
             bail!("AICH ReadRecoveryData: hash tree verification failed");
         }
         // final check: all lowest-level block hashes for the part are present
-        let mut pos = 0u64;
-        while pos < p_size {
-            let block = (p_size - pos).min(ED2K_EMBLOCK_SIZE);
-            if self.root.existing(p_start + pos, block).is_none() {
-                bail!("AICH ReadRecoveryData: missing lowest-level block hash");
-            }
-            pos += block;
+        let mut start = part.start;
+        while start < part.end {
+            let size = (part.end - start).min(ED2K_EMBLOCK_SIZE);
+            ensure!(
+                self.root.existing(start, size).is_some(),
+                "AICH ReadRecoveryData: missing lowest-level block hash"
+            );
+            start += size;
         }
         Ok(())
     }
@@ -308,18 +296,17 @@ impl AichRecoveryHashSet {
     /// Requires `read_recovery_data` (or `build_from_data`) to have populated
     /// the part's block hashes. Used to drive ICH salvage.
     pub(super) fn part_block_hashes(&self, part: u64) -> Result<Vec<[u8; 20]>> {
-        let p_start = part * ED2K_PART_SIZE;
-        let p_size = part_size(self.file_size, part);
+        let part = checked_part_range(self.file_size, part)?;
         let mut hashes = Vec::new();
-        let mut pos = 0u64;
-        while pos < p_size {
-            let block = (p_size - pos).min(ED2K_EMBLOCK_SIZE);
+        let mut start = part.start;
+        while start < part.end {
+            let size = (part.end - start).min(ED2K_EMBLOCK_SIZE);
             let node = self
                 .root
-                .existing(p_start + pos, block)
-                .ok_or_else(|| anyhow::anyhow!("AICH part_block_hashes: missing block hash"))?;
+                .existing(start, size)
+                .context("AICH part_block_hashes: missing block hash")?;
             hashes.push(node.hash);
-            pos += block;
+            start += size;
         }
         Ok(hashes)
     }
@@ -375,9 +362,9 @@ pub(super) fn compute_part_recovery(
     part_data: &[u8],
     trusted_block_hashes: &[[u8; 20]],
 ) -> Result<AichRecoveryOutcome> {
-    let p_start = part * ED2K_PART_SIZE;
-    let p_size = part_size(file_size, part);
-    if part_data.len() as u64 != p_size {
+    let part = checked_part_range(file_size, part)?;
+    let p_size = part.end - part.start;
+    if part_data.len() != usize::try_from(p_size).context("AICH part size does not fit usize")? {
         bail!(
             "AICH compute_part_recovery: data len {} != part size {p_size}",
             part_data.len()
@@ -389,13 +376,11 @@ pub(super) fn compute_part_recovery(
     let mut idx = 0usize;
     while pos < p_size {
         let block = (p_size - pos).min(ED2K_EMBLOCK_SIZE);
-        let s = pos as usize;
-        let e = s + block as usize;
-        let our = sha1_block(&part_data[s..e]);
+        let our = sha1_block(checked_payload_slice(part_data, pos..pos + block)?);
         let trusted = trusted_block_hashes
             .get(idx)
             .ok_or_else(|| anyhow::anyhow!("AICH compute_part_recovery: missing trusted hash"))?;
-        let abs = (p_start + pos, p_start + pos + block);
+        let abs = (part.start + pos, part.start + pos + block);
         if &our == trusted {
             recovered_ranges.push(abs);
         } else {
@@ -447,5 +432,30 @@ impl<'a> Reader<'a> {
         h.copy_from_slice(&self.buf[self.pos..self.pos + HASHSIZE]);
         self.pos += HASHSIZE;
         Ok(h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_rejects_non_data_parts_before_tree_or_payload_access() {
+        let mut set = AichRecoveryHashSet::new(ED2K_PART_SIZE);
+        set.set_master_hash([0x59; HASHSIZE]);
+        for part in [1, u64::MAX] {
+            assert!(set.create_part_recovery_data(part).is_err());
+            assert!(set.read_recovery_data(part, &[]).is_err());
+            assert!(set.part_block_hashes(part).is_err());
+            assert!(compute_part_recovery(ED2K_PART_SIZE, part, &[], &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn payload_slice_rejects_offset_at_32bit_width_without_wrapping() {
+        let start = u64::from(u32::MAX);
+        assert_eq!(checked_payload_slice(b"ab", 1..2).unwrap(), b"b");
+        assert!(checked_payload_slice(b"ab", start..start + 1).is_err());
+        assert!(checked_payload_slice(b"ab", start + 1..start + 2).is_err());
     }
 }

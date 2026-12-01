@@ -142,39 +142,48 @@ mod tests {
     }
 
     #[test]
-    fn large_file_recovery_uses_32bit_framing_without_a_payload() {
-        let size = u64::from(u32::MAX) + 2;
-        let parts: Vec<Vec<u8>> = (0..size.div_ceil(ED2K_PART_SIZE))
-            .map(|index| {
-                vec![
-                    0x59;
-                    ((size - index * ED2K_PART_SIZE)
-                        .min(ED2K_PART_SIZE)
-                        .div_ceil(ED2K_EMBLOCK_SIZE)
-                        * 20) as usize
-                ]
-            })
-            .collect();
-        let (master, roots) = recovery_roots(size, &parts).unwrap();
-        for index in [0, parts.len() - 1] {
-            let mut cached = AichRecoveryHashSet::from_cached_part(
-                size,
-                master,
-                &roots,
-                index as u16,
-                &parts[index],
-            )
-            .unwrap();
-            let body = cached.create_part_recovery_data(index as u64).unwrap();
-            assert_eq!(&body[..2], &[0, 0]);
-            let leaves = super::super::aich_recovery::trusted_part_block_hashes_from_recovery(
-                size,
-                master,
-                index as u64,
-                &body,
-            )
-            .unwrap();
-            assert_eq!(leaves.len() * 20, parts[index].len());
+    fn recovery_framing_switches_at_exact_32bit_file_size_boundary() {
+        let normal_max = u64::from(u32::MAX);
+        for (size, use_32bit) in [(normal_max, false), (normal_max + 1, true)] {
+            let packed_parts = (0..size.div_ceil(ED2K_PART_SIZE))
+                .map(|index| {
+                    let part_size = (size - index * ED2K_PART_SIZE).min(ED2K_PART_SIZE);
+                    let leaf_count =
+                        usize::try_from(part_size.div_ceil(ED2K_EMBLOCK_SIZE)).unwrap();
+                    vec![0x59; leaf_count * 20]
+                })
+                .collect::<Vec<_>>();
+            let (master, roots) = recovery_roots(size, &packed_parts).unwrap();
+            for index in [0, packed_parts.len() - 1] {
+                let part = u16::try_from(index).unwrap();
+                let packed = &packed_parts[index];
+                let mut cached =
+                    AichRecoveryHashSet::from_cached_part(size, master, &roots, part, packed)
+                        .unwrap();
+                let body = cached.create_part_recovery_data(u64::from(part)).unwrap();
+                let count = if use_32bit {
+                    assert_eq!(&body[..2], &[0, 0]);
+                    u16::from_le_bytes(body[2..4].try_into().unwrap())
+                } else {
+                    assert_eq!(&body[body.len() - 2..], &[0, 0]);
+                    u16::from_le_bytes(body[..2].try_into().unwrap())
+                };
+                assert!(count > 0);
+                assert_eq!(
+                    body.len(),
+                    4 + usize::from(count) * if use_32bit { 24 } else { 22 }
+                );
+                let leaves = super::super::aich_recovery::trusted_part_block_hashes_from_recovery(
+                    size,
+                    master,
+                    u64::from(part),
+                    &body,
+                )
+                .unwrap();
+                let (expected, remainder) = packed.as_chunks::<20>();
+                assert!(remainder.is_empty());
+                assert_eq!(leaves.as_slice(), expected);
+            }
         }
     }
 
