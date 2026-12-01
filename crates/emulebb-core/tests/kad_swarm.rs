@@ -219,6 +219,7 @@ async fn local_kad_swarm_publishes_and_searches_notes() {
     let hash = file_hash(0x71);
     let publisher_id = node_id(0x72);
     let tags = vec![
+        Tag::filename("Note Sample.bin"),
         Tag::filesize(FILE_SIZE),
         Tag::new_short(
             tag_name::DESCRIPTION,
@@ -254,9 +255,14 @@ async fn local_kad_swarm_publishes_and_searches_notes() {
     cancel.cancel();
 
     assert_eq!(
-        found.source_id,
+        found.publisher_id,
         Ed2kHash::from_bytes(publisher_id.to_be_bytes())
     );
+    let reporter = std::net::SocketAddr::V4(found.reporter_endpoint);
+    assert!(swarm.nodes.iter().any(|node| node.addr == reporter));
+    assert_ne!(reporter, swarm.nodes[1].addr);
+    assert_eq!(found.reported_file_name.as_deref(), Some("Note Sample.bin"));
+    assert_eq!(found.reported_size_bytes, Some(FILE_SIZE));
     assert_eq!(found.rating, Some(4));
     assert_eq!(found.comment.as_deref(), Some("useful sample"));
 }
