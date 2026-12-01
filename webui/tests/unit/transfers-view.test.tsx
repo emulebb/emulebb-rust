@@ -2,10 +2,35 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/pre
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { RestClient, RestError, type DownloadSummary } from "../../src/api";
-import { DownloadsView } from "../../src/views";
+import { DownloadsView, FriendsView } from "../../src/views";
 
 afterEach(() => {
   window.history.replaceState(null, "", "/");
+});
+
+it("reads and filters an offline peer's stored browse before queueing a file", async () => {
+  const client = new RestClient();
+  const hash = "11".repeat(16);
+  const peer = { id: "3", userHash: hash, endpoint: "192.0.2.20:4662", friendName: null,
+    connected: false, browseAvailable: false, lastSeenAt: 100, lastAttemptAt: 150,
+    lastAttemptStatus: "timeout", lastSuccessfulAt: 120 };
+  const file = { fileHash: hash, displayName: "Canary.bin", sizeBytes: 12, directory: "Samples" };
+  const get = vi.spyOn(client, "get").mockImplementation(async (path) =>
+    path.startsWith("peers?") ? { items: [peer], hasMore: false }
+      : { files: [file], total: 1, offset: 0, savedAt: 120 });
+  const post = vi.spyOn(client, "post").mockResolvedValue({});
+  render(<FriendsView client={client} friends={[]} run={async (operation) => { await operation(); }} />);
+  fireEvent.click(await screen.findByRole("button", { name: "View saved files" }));
+  expect(await screen.findByText("Canary.bin")).toBeVisible();
+  expect(post).not.toHaveBeenCalled();
+  fireEvent.input(screen.getByRole("textbox", { name: "Filter shared files" }), { target: { value: "canary" } });
+  await waitFor(() => expect(get).toHaveBeenCalledWith("peers/3/browse-snapshot?offset=0&limit=100&filter=canary"));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select Canary.bin" }));
+  fireEvent.click(screen.getByRole("button", { name: "Queue selected (1)" }));
+  await waitFor(() => expect(post).toHaveBeenCalledWith("downloads", {
+    source: { type: "content", hash, name: "Canary.bin", sizeBytes: 12 },
+    intent: "started", redownload: false,
+  }));
 });
 
 describe("DownloadsView", () => {

@@ -287,7 +287,7 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
   await expect(page).toHaveTitle("↓ 2.0 KiB/s · ↑ 1.0 KiB/s | eMuleBB WebUI");
   await expect(page.getByRole("button", { name: "Refresh", exact: true })).toHaveCount(0);
   const destinations = ["Dashboard", "Kad", "Servers", "Search", "Downloads", "Uploads", "Library",
-    "Sharing", "Categories", "Friends", "Network", "Settings", "Diagnostics", "Logs"];
+    "Sharing", "Categories", "Peers", "Network", "Settings", "Diagnostics", "Logs"];
   expect(await primaryViews.getByRole("link").evaluateAll((links) =>
     links.map((link) => link.getAttribute("aria-label")))).toEqual(destinations);
   await expect(page.locator(".page-header")).toHaveCount(0);
@@ -1231,7 +1231,8 @@ test("friends display nullable calendar seconds including epoch zero", async ({ 
     ] }, meta: { apiVersion: "v1" } } });
   });
   await page.goto("/");
-  await page.getByRole("link", { name: "Friends" }).click();
+  await page.getByRole("link", { name: "Peers" }).click();
+  await page.getByRole("button", { name: "Friends", exact: true }).click();
   for (const [name, seconds] of [["Epoch Peer", 0], ["Unknown Peer", null], ["Recent Peer", 1_800_000_000]] as const) {
     const expected = await page.evaluate(time => time == null ? "" : new Date(time * 1000).toLocaleString(), seconds);
     await expect(page.getByRole("row").filter({ hasText: name }).getByRole("cell").nth(3)).toHaveText(expected);
@@ -1243,7 +1244,8 @@ test("friend create form validates hash and name", async ({ page }) => {
   await page.route("**/api/v1/**", installMockApi(requests));
 
   await page.goto("/");
-  await page.getByRole("link", { name: "Friends" }).click();
+  await page.getByRole("link", { name: "Peers" }).click();
+  await page.getByRole("button", { name: "Friends", exact: true }).click();
   const friendsPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Friends" }) });
   const addFriend = friendsPanel.getByRole("button", { name: "Add" });
   const initialFriendPosts = requests.filter((request) => request.method === "POST" && request.path === "friends").length;

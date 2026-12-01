@@ -24,6 +24,8 @@ use crate::{
 };
 
 const PAGE: &[&str] = &["offset", "limit"];
+const BROWSE_PAGE: &[&str] = &["offset", "limit", "filter", "directory"];
+const KNOWN_PEERS: &[&str] = &["offset", "limit", "userHash"];
 
 pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) -> Response {
     let method = request.method().as_str().to_owned();
@@ -65,6 +67,8 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
                     || path.starts_with("/api/v1/downloads/")
                     || path.starts_with("/api/v1/library/")
                     || path.starts_with("/api/v1/searches")
+                    || path == "/api/v1/peers"
+                    || path.starts_with("/api/v1/peers/")
                     || path == "/api/v1/servers"
                 {
                     200
@@ -341,6 +345,14 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
             }
         }
         ("DELETE", ["friends", user_hash]) => validate_lowercase_md4_hex(user_hash, "userHash")?,
+        ("GET", ["peers", peer, "browse-snapshot"])
+        | ("POST", ["peers", peer, "operations", "browse"]) => {
+            validate_positive_decimal_id(peer, "peerId")?;
+        }
+        ("GET", ["peers", peer, "operations", "browse", search]) => {
+            validate_positive_decimal_id(peer, "peerId")?;
+            validate_positive_decimal_id(search, "searchId")?;
+        }
         ("GET" | "DELETE", ["searches", search_id]) | ("POST", ["searches", search_id, "stop"]) => {
             validate_search_id(search_id)?
         }
@@ -584,6 +596,7 @@ fn route_query_fields(
         | ("GET", "/api/v1/categories")
         | ("POST", "/api/v1/categories")
         | ("GET", "/api/v1/friends")
+        | ("POST", "/api/v1/peers/{peerId}/operations/browse")
         | ("POST", "/api/v1/friends")
         | ("GET", "/api/v1/ip-filter")
         | ("POST", "/api/v1/ip-filter/operations/reload")
@@ -618,8 +631,11 @@ fn route_query_fields(
         ("GET", "/api/v1/library/files") => Some(LIBRARY_FILES),
         ("GET", "/api/v1/uploads") => Some(CURSOR_PAGE),
         ("GET", "/api/v1/kad/nodes") => Some(PAGE),
+        ("GET", "/api/v1/peers") => Some(KNOWN_PEERS),
+        ("GET", "/api/v1/peers/{peerId}/operations/browse/{searchId}") => Some(BROWSE_PAGE),
+        ("GET", "/api/v1/peers/{peerId}/browse-snapshot") => Some(BROWSE_PAGE),
         #[rustfmt::skip]
-        ("GET", "/api/v1/downloads/{id}/sources/{clientId}/operations/browse/{searchId}") => Some(PAGE),
+        ("GET", "/api/v1/downloads/{id}/sources/{clientId}/operations/browse/{searchId}") => Some(BROWSE_PAGE),
         ("POST", "/api/v1/library/files/sharing") => Some(NONE),
         ("GET", "/api/v1/library/tags") => Some(LIBRARY_TAGS),
         ("GET", "/api/v1/library/roots") => Some(LIBRARY_TAGS),

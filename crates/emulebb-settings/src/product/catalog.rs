@@ -98,6 +98,12 @@ setting_group!(SecurityValues,SavedSecurity,SecurityPartial,"security", { leaves
     tcp_error_flood_detection:(SecurityTcpErrorFloodDetectionValues,SavedSecurityTcpErrorFloodDetection,SecurityTcpErrorFloodDetectionPartial) => "tcpErrorFloodDetection",
 }});
 
+setting_group!(NetworkPeerBrowsingValues,SavedNetworkPeerBrowsing,NetworkPeerBrowsingPartial,"network.peerBrowsing", { leaves {
+    auto_browse_enabled:bool = false => ("autoBrowseEnabled",Rule::Boolean,Live,"none"),
+    auto_browse_interval_days:u32 = 7 => ("autoBrowseIntervalDays",Rule::Integer {min:1,max:30,step:1},Live,"days"),
+} branches {
+}});
+
 setting_group!(NetworkValues,SavedNetwork,NetworkPartial,"network", { leaves {
     ed2k_enabled:bool = true => ("ed2kEnabled",Rule::Boolean,Restart,"none"),
     kad_enabled:bool = true => ("kadEnabled",Rule::Boolean,Restart,"none"),
@@ -110,6 +116,7 @@ setting_group!(NetworkValues,SavedNetwork,NetworkPartial,"network", { leaves {
     servers:(NetworkServersValues,SavedNetworkServers,NetworkServersPartial) => "servers",
     hostname_lookup:(NetworkHostnameLookupValues,SavedNetworkHostnameLookup,NetworkHostnameLookupPartial) => "hostnameLookup",
     nat:(NetworkNatValues,SavedNetworkNat,NetworkNatPartial) => "nat",
+    peer_browsing:(NetworkPeerBrowsingValues,SavedNetworkPeerBrowsing,NetworkPeerBrowsingPartial) => "peerBrowsing",
 }});
 
 setting_group!(SharingValues,SavedSharing,SharingPartial,"sharing", { leaves {

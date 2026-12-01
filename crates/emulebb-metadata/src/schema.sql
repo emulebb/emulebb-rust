@@ -72,6 +72,42 @@ CREATE TABLE friends (
     browse_key_sha256 BLOB CHECK(length(browse_key_sha256) = 32)
 ) STRICT;
 
+CREATE TABLE known_peers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_hash BLOB NOT NULL CHECK(length(user_hash) = 16),
+    endpoint TEXT NOT NULL,
+    direct_route INTEGER NOT NULL CHECK(direct_route IN (0, 1)),
+    last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0),
+    last_browse_at_s INTEGER CHECK(last_browse_at_s >= 0),
+    browse_generation INTEGER NOT NULL DEFAULT 0 CHECK(browse_generation >= 0),
+    browse_status TEXT CHECK(browse_status IN ('pending', 'complete', 'denied', 'timeout', 'disconnected', 'malformed', 'limit')),
+    UNIQUE(user_hash, endpoint)
+) STRICT;
+
+CREATE INDEX known_peers_by_recency ON known_peers(last_seen_at_s DESC, id DESC);
+
+CREATE TABLE peer_browse_snapshots (
+    peer_id INTEGER PRIMARY KEY REFERENCES known_peers(id) ON DELETE CASCADE,
+    saved_at_s INTEGER NOT NULL CHECK(saved_at_s >= 0),
+    logical_bytes INTEGER NOT NULL CHECK(logical_bytes >= 0)
+) STRICT;
+
+CREATE INDEX peer_browse_snapshots_by_age ON peer_browse_snapshots(saved_at_s, peer_id);
+
+CREATE TABLE peer_browse_snapshot_files (
+    peer_id INTEGER NOT NULL REFERENCES peer_browse_snapshots(peer_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+    directory TEXT,
+    file_hash BLOB NOT NULL CHECK(length(file_hash) = 16),
+    display_name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0),
+    search_text TEXT NOT NULL,
+    PRIMARY KEY(peer_id, ordinal)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX peer_browse_snapshot_files_by_directory
+    ON peer_browse_snapshot_files(peer_id, directory, ordinal);
+
 CREATE TABLE known_files (
     id INTEGER PRIMARY KEY,
     ed2k_hash BLOB NOT NULL UNIQUE CHECK(length(ed2k_hash) = 16),

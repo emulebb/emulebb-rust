@@ -832,7 +832,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     { tab: "library", label: "Library", icon: <Share2 size={16} />, value: typeof stats.sharedFiles === "number" ? `${stats.sharedFiles.toLocaleString()} shared` : undefined },
     { tab: "sharing", label: "Sharing", icon: <FolderTree size={16} /> },
     { tab: "categories", label: "Categories", icon: <ListChecks size={16} /> },
-    { tab: "friends", label: "Friends", icon: <Users size={16} /> },
+    { tab: "friends", label: "Peers", icon: <Users size={16} /> },
     { tab: "network", label: "Network", icon: <Network size={16} /> },
     { tab: "settings", label: "Settings", icon: <Settings size={16} /> },
     { tab: "diagnostics", label: "Diagnostics", icon: <Gauge size={16} /> },

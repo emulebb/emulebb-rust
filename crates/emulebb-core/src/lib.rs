@@ -21,7 +21,7 @@ pub use discovery_fetch::{
 use emulebb_ed2k::config::Ed2kUploadQueueRuntimeConfig;
 #[cfg(test)]
 use emulebb_ed2k::ed2k_server::Ed2kSearchFile;
-pub use emulebb_ed2k::ed2k_tcp::PeerBrowseStatus;
+pub use emulebb_ed2k::ed2k_tcp::{PeerBrowsePage, PeerBrowseQuery, PeerBrowseStatus};
 pub use emulebb_ed2k::ed2k_transfer::LocalMutationError;
 pub use emulebb_ed2k::ed2k_transfer::RetainedRead;
 pub use emulebb_ed2k::long_path::{long_path, normal_path_display};
@@ -216,6 +216,7 @@ mod server_api;
 mod server_list;
 mod server_read;
 pub use server_read::{ServerConnectionSummary, ServerResource, ServerResourcePage};
+mod peer_browse_api;
 mod shared_catalog_publisher;
 mod shared_dir_monitor;
 mod shared_directories;
@@ -223,6 +224,7 @@ mod shared_file_api;
 mod shared_file_publication;
 mod source_publish;
 mod transfer_control_api;
+pub use peer_browse_api::{KnownPeerView, SavedBrowseFile, SavedBrowsePage};
 mod transfer_create_api;
 mod transfer_state_api;
 mod upload_api;
@@ -716,6 +718,11 @@ impl EmulebbCore {
                 .transfers
                 .upload
                 .shared_files_visibility,
+        );
+        let peer_browsing = &core_state.settings.values().network.peer_browsing;
+        ed2k_transfers.peer_browse_registry().set_auto_browse(
+            peer_browsing.auto_browse_enabled,
+            peer_browsing.auto_browse_interval_days,
         );
         let kad_local_store = ed2k_network.as_ref().map(|network| {
             let mut store = KadLocalStore::new(network.kad_local_store);

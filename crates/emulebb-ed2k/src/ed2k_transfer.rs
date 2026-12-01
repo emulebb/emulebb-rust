@@ -928,6 +928,10 @@ impl Ed2kTransferRuntime {
         let tracked_client_identities =
             Arc::new(crate::tracked_client_identity::TrackedClientIdentityStore::new());
         let mut upload_queue_state = Ed2kUploadQueueState::new(upload_queue_config);
+        let peer_browse = crate::ed2k_tcp::PeerBrowseRegistry::with_store(
+            metadata.clone(),
+            Arc::clone(&ban_store),
+        );
         upload_queue_state.set_ban_store(Arc::clone(&ban_store));
         upload_queue_state.set_shared_catalog(&shared_catalog);
         let runtime = Self {
@@ -997,7 +1001,7 @@ impl Ed2kTransferRuntime {
             shared_source_invalidations: Ed2kSharedSourceInvalidationSignal::default(),
             credit_system_enabled: AtomicBool::new(true),
             shared_files_visibility: AtomicU8::new(SharedFilesVisibility::Everyone as u8),
-            peer_browse: crate::ed2k_tcp::PeerBrowseRegistry::default(),
+            peer_browse,
             known_server_ports: parking_lot::RwLock::default(),
             browse_catalog_reads: tokio::sync::Semaphore::new(2),
             ich_enabled: AtomicBool::new(true),

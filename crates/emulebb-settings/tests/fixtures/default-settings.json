@@ -30,6 +30,16 @@
       "mode": "default",
       "value": true
     },
+    "peerBrowsing": {
+      "autoBrowseEnabled": {
+        "mode": "default",
+        "value": false
+      },
+      "autoBrowseIntervalDays": {
+        "mode": "default",
+        "value": 7
+      }
+    },
     "hostnameLookup": {
       "dnsServers": {
         "mode": "default",

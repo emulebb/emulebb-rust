@@ -1,4 +1,5 @@
 //! One outstanding browse per established peer. The wire has no request identifier.
+mod persistence;
 use std::{
     collections::{BTreeMap, VecDeque},
     net::SocketAddr,
@@ -7,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+pub use emulebb_metadata::PeerBrowseStatus;
 use tokio::sync::watch;
 
 use crate::{
@@ -33,17 +35,6 @@ const RETAINED_BYTES: usize = 64 * 1024 * 1024;
 pub(in crate::ed2k_tcp) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const RETENTION: Duration = Duration::from_secs(10 * 60);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PeerBrowseStatus {
-    Pending,
-    Complete,
-    Denied,
-    Timeout,
-    Disconnected,
-    Malformed,
-    Limit,
-}
-
 #[derive(Debug, Clone)]
 pub struct PeerBrowseStart {
     pub search_id: u64,
@@ -63,6 +54,14 @@ pub struct PeerBrowsePage {
     pub total: usize,
     pub offset: usize,
     pub files: Vec<PeerBrowseResult>,
+}
+
+#[derive(Default)]
+pub struct PeerBrowseQuery {
+    pub offset: usize,
+    pub limit: usize,
+    pub filter: String,
+    pub directory: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +85,7 @@ struct Connection {
     pending: Option<u64>,
     // Late replies from an abandoned request cannot be distinguished on this connection.
     abandoned: bool,
+    direct_route: bool,
 }
 
 enum Phase {
@@ -104,10 +104,12 @@ struct Record {
     status: PeerBrowseStatus,
     touched: Instant,
     strings: Ed2kStringEncoding,
-    chunks: VecDeque<Box<[PeerBrowseResult]>>,
+    chunks: VecDeque<Arc<[PeerBrowseResult]>>,
     total: usize,
     bytes: usize,
     revision: u64,
+    automatic: bool,
+    persisting: bool,
 }
 
 impl Record {
@@ -126,6 +128,7 @@ struct RegistryState {
     next: u64,
     connections: BTreeMap<u64, Connection>,
     searches: BTreeMap<u64, Record>,
+    auto_starts: VecDeque<Instant>,
 }
 
 impl RegistryState {
@@ -173,7 +176,9 @@ impl RegistryState {
             self.finish(id, PeerBrowseStatus::Timeout, now);
         }
         self.searches.retain(|_, r| {
-            r.status == PeerBrowseStatus::Pending || now.duration_since(r.touched) < RETENTION
+            r.persisting
+                || r.status == PeerBrowseStatus::Pending
+                || now.duration_since(r.touched) < RETENTION
         });
     }
 
@@ -201,7 +206,7 @@ impl RegistryState {
         let oldest = self
             .searches
             .iter()
-            .filter(|(_, r)| r.status != PeerBrowseStatus::Pending)
+            .filter(|(_, r)| r.status != PeerBrowseStatus::Pending && !r.persisting)
             .min_by_key(|(_, r)| r.touched)
             .map(|(&id, _)| id);
         oldest.is_some_and(|id| self.searches.remove(&id).is_some())
@@ -227,6 +232,8 @@ impl RegistryState {
                 total: 0,
                 bytes: 0,
                 revision: 0,
+                automatic: false,
+                persisting: false,
             },
         );
         Ok(id)
@@ -292,6 +299,7 @@ impl RegistryState {
 #[derive(Default, Clone)]
 pub struct PeerBrowseRegistry {
     state: Arc<Mutex<RegistryState>>,
+    persistence: Option<Arc<persistence::BrowsePersistence>>,
 }
 
 impl std::fmt::Debug for PeerBrowseRegistry {
@@ -329,12 +337,14 @@ impl PeerBrowseRegistry {
                 strings,
                 pending: None,
                 abandoned: false,
+                direct_route: false,
             },
         );
         Some(PeerBrowseSession {
             registry: self.clone(),
             id,
             rx,
+            preparing: None,
         })
     }
 
@@ -471,6 +481,64 @@ impl PeerBrowseRegistry {
         }
         state.page(search_id, offset, limit)
     }
+
+    pub fn filtered_page_for_peer(
+        &self,
+        hash: Option<[u8; 16]>,
+        endpoint: SocketAddr,
+        search_id: u64,
+        query: &PeerBrowseQuery,
+    ) -> Option<PeerBrowsePage> {
+        let PeerBrowseQuery {
+            offset,
+            limit,
+            filter,
+            directory,
+        } = query;
+        let (offset, limit, directory) = (*offset, *limit, directory.as_deref());
+        if filter.is_empty() && directory.is_none() {
+            return self.page_for_peer(hash, endpoint, search_id, offset, limit);
+        }
+        let (status, chunks) = {
+            let mut state = self.state.lock().ok()?;
+            state.expire(Instant::now());
+            let record = state.searches.get(&search_id)?;
+            if !record.matches_peer(hash, endpoint) {
+                return None;
+            }
+            (record.status, record.chunks.clone())
+        };
+        let filter = emulebb_metadata::normalize_search_text(filter);
+        let mut files = Vec::new();
+        let mut total = 0;
+        for file in chunks.iter().flat_map(|chunk| chunk.iter()) {
+            let label = file.directory.as_deref();
+            if directory.is_some_and(|directory| Some(directory) != label) {
+                continue;
+            }
+            if !filter.is_empty()
+                && !emulebb_metadata::normalize_search_text(&format!(
+                    "{} {}",
+                    file.file.display_name,
+                    label.unwrap_or("")
+                ))
+                .contains(&filter)
+            {
+                continue;
+            }
+            if total >= offset && files.len() < limit.min(MAX_PAGE) {
+                files.push(file.clone());
+            }
+            total += 1;
+        }
+        Some(PeerBrowsePage {
+            search_id,
+            status,
+            offset: offset.min(total),
+            total,
+            files,
+        })
+    }
 }
 
 /// Owns one disconnected browse until it hands the request to a negotiated session.
@@ -544,6 +612,7 @@ pub(crate) struct PeerBrowseSession {
     registry: PeerBrowseRegistry,
     id: u64,
     rx: watch::Receiver<Option<u64>>,
+    preparing: Option<(u64, tokio::task::JoinHandle<bool>)>,
 }
 
 impl Drop for PeerBrowseSession {
@@ -607,13 +676,28 @@ impl PeerBrowseSession {
     }
 
     pub(crate) async fn recv(&mut self) -> Option<Vec<u8>> {
-        while self.rx.changed().await.is_ok() {
-            let id = (*self.rx.borrow_and_update())?;
-            if let Some(frame) = self.take_command(id) {
+        loop {
+            if self.preparing.is_none() {
+                self.rx.changed().await.ok()?;
+                let id = (*self.rx.borrow_and_update())?;
+                let registry = self.registry.clone();
+                let connection_id = self.id;
+                // The session can select another ready event while this task is running.
+                let task = tokio::spawn(async move {
+                    registry
+                        .prepare_persistent_dispatch(connection_id, id)
+                        .await
+                });
+                self.preparing = Some((id, task));
+            }
+            let (id, task) = self.preparing.as_mut()?;
+            let prepared = task.await.unwrap_or(false);
+            let id = *id;
+            self.preparing = None;
+            if prepared && let Some(frame) = self.take_command(id) {
                 return Some(frame);
             }
         }
-        None
     }
 
     #[cfg(test)]
@@ -755,7 +839,7 @@ impl PeerBrowseRegistry {
             Received::Files(files, _) => {
                 r.total += files.len();
                 if !files.is_empty() {
-                    r.chunks.push_back(files);
+                    r.chunks.push_back(files.into());
                 }
                 if let Phase::Files(dirs) = &mut r.phase {
                     dirs.pop_front();

@@ -508,15 +508,31 @@ const peerBrowseStatus: Record<PeerBrowsePage["status"], string> = {
   limit: "The browse response reached the results limit.",
 };
 
-function SourceBrowsePanel(props: { path: string; peer: string; client: RestClient; close: () => void }) {
+type SavedPeerPage = Pick<PeerBrowsePage, "total" | "offset" | "files"> & { savedAt: number };
+type BrowsedFile = PeerBrowsePage["files"][number];
+
+function SourceBrowsePanel(props: { path: string; peer: string; client: RestClient; close: () => void; snapshot?: string; canBrowse?: boolean }) {
   const [searchId, setSearchId] = useState("");
+  const [request, setRequest] = useState(props.snapshot ? 0 : 1);
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<PeerBrowsePage | null>(null);
+  const [savedAt, setSavedAt] = useState<number | null>(null);
+  const [filter, setFilter] = useState("");
+  const [directory, setDirectory] = useState("");
+  const [selection, setSelection] = useState<Map<string, BrowsedFile>>(new Map());
+  const [queueStatus, setQueueStatus] = useState("");
+  const [queueing, setQueueing] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    if (!request) return;
     let cancelled = false;
+    setSearchId("");
+    setError("");
+    setLoading(true);
+    setPage(null);
+    setSavedAt(null);
     void props.client.post<PeerBrowseStart>(props.path).then((value) => {
       if (!cancelled) setSearchId(value.searchId);
     }).catch((caught) => {
@@ -526,15 +542,25 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
       }
     });
     return () => { cancelled = true; };
-  }, [props.client, props.path]);
+  }, [props.client, props.path, request]);
 
   useEffect(() => {
-    if (!searchId) return;
+    if (!searchId && (!props.snapshot || request)) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const loadPage = async () => {
       try {
-        const value = await props.client.get<PeerBrowsePage>(`${props.path}/${encodeSegment(searchId)}?offset=${offset}&limit=${peerBrowsePageSize}`);
+        const query = new URLSearchParams({ offset: String(offset), limit: String(peerBrowsePageSize) });
+        if (filter) query.set("filter", filter);
+        if (directory) query.set("directory", directory);
+        let value: PeerBrowsePage;
+        if (searchId) {
+          value = await props.client.get<PeerBrowsePage>(`${props.path}/${encodeSegment(searchId)}?${query}`);
+        } else {
+          const saved = await props.client.get<SavedPeerPage>(`${props.snapshot}?${query}`);
+          if (!cancelled) setSavedAt(saved.savedAt);
+          value = { ...saved, searchId: "", status: "complete" };
+        }
         if (cancelled) return;
         setPage(value);
         if (value.status === "pending") timer = setTimeout(() => void loadPage(), 1_000);
@@ -548,26 +574,61 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
     setError("");
     void loadPage();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [props.client, props.path, searchId, offset]);
+  }, [props.client, props.path, props.snapshot, request, searchId, offset, filter, directory]);
+
+  const fileKey = (file: BrowsedFile) => `${file.fileHash}:${file.sizeBytes}`;
+  const toggle = (file: BrowsedFile) => setSelection((current) => {
+    const next = new Map(current);
+    if (next.has(fileKey(file))) next.delete(fileKey(file));
+    else next.set(fileKey(file), file);
+    return next;
+  });
+  const queue = async () => {
+    setQueueing(true);
+    const results: string[] = [];
+    try {
+      for (const file of selection.values()) {
+        try {
+          await createDownloadWithChoice((redownload) => props.client.post("downloads", {
+            source: { type: "content", hash: file.fileHash, name: file.displayName, sizeBytes: file.sizeBytes },
+            intent: "started", redownload,
+          }));
+          results.push(`${file.displayName}: queued`);
+        } catch (caught) { results.push(`${file.displayName}: ${errorMessage(caught)}`); }
+      }
+      setQueueStatus(results.join("\n"));
+    } finally { setQueueing(false); }
+  };
 
   const status = page ? peerBrowseStatus[page.status] : "Requesting shared files…";
   return <section class="panel card">
     <div class="section-title"><h2>Shared files from {props.peer}</h2>
       <div class="row-actions">
+        {props.canBrowse !== false && <button type="button" class="btn" disabled={loading || page?.status === "pending"} onClick={() => { setOffset(0); setSelection(new Map()); setRequest(request + 1); }}>Browse now</button>}
         <button type="button" class="btn" disabled={loading || offset === 0} onClick={() => setOffset(Math.max(0, offset - peerBrowsePageSize))}>Previous</button>
         <button type="button" class="btn" disabled={loading || !page || offset + page.files.length >= page.total} onClick={() => setOffset(offset + peerBrowsePageSize)}>Next</button>
         <button type="button" class="btn" onClick={props.close}>Close</button>
       </div>
     </div>
+    {props.snapshot && request > 0 && <button type="button" class="btn" onClick={() => {setSearchId(""); setOffset(0); setRequest(0);}}>View last saved list</button>}
+    {savedAt !== null && <p>Saved {new Date(savedAt * 1000).toLocaleString()}</p>}
+    <div class="form-row">
+      <input class="form-control" aria-label="Filter shared files" placeholder="Filter files" maxLength={64} value={filter} onInput={(event) => {setOffset(0); setFilter(event.currentTarget.value);}} />
+      <button type="button" class="btn" disabled={!directory} onClick={() => {setOffset(0); setDirectory("");}}>All folders</button>
+      {directory && <span>{directory}</span>}
+      <button type="button" class="btn" disabled={queueing || !selection.size || page?.status !== "complete"} onClick={() => void queue()}>Queue selected ({selection.size})</button>
+    </div>
+    {queueStatus && <pre role="status">{queueStatus}</pre>}
     {error ? <div class="notice alert alert-danger" role="alert">{error}</div>
       : <p role="status">{status}{page && page.total > 0 ? ` · ${page.total} files` : ""}</p>}
     {page && <TableScroll label="Peer shared files"><table class="table table-vcenter card-table">
-      <thead><tr><th>Name</th><th>Directory</th><th>Size</th><th>File hash</th></tr></thead>
+      <thead><tr><th>Select</th><th>Name</th><th>Directory</th><th>Size</th><th>File hash</th></tr></thead>
       <tbody>
         {page.files.map((file, index) => <tr key={`${page.offset + index}:${file.fileHash}`}>
-          <td>{file.displayName}</td><td>{file.directory ?? "—"}</td><td>{formatBytes(file.sizeBytes)}</td><td>{file.fileHash}</td>
+          <td><input type="checkbox" aria-label={`Select ${file.displayName}`} disabled={page.status !== "complete"} checked={selection.has(fileKey(file))} onChange={() => toggle(file)} /></td>
+          <td>{file.displayName}</td><td>{file.directory ? <button type="button" class="btn" onClick={() => {setOffset(0); setDirectory(file.directory ?? "");}}>{file.directory}</button> : "—"}</td><td>{formatBytes(file.sizeBytes)}</td><td>{file.fileHash}</td>
         </tr>)}
-        {page.status === "complete" && page.files.length === 0 && <EmptyRow colSpan={4} text="No shared files." />}
+        {page.status === "complete" && page.files.length === 0 && <EmptyRow colSpan={5} text="No shared files." />}
       </tbody>
     </table></TableScroll>}
   </section>;
@@ -2674,7 +2735,74 @@ function CategoryRow(props: { category: Category; client: RestClient; run: RunFu
   </tr>;
 }
 
+type KnownPeer = {
+  id: string;
+  userHash: string;
+  endpoint: string;
+  friendName: string | null;
+  connected: boolean;
+  browseAvailable: boolean;
+  lastSeenAt: number;
+  lastAttemptAt: number | null;
+  lastAttemptStatus: PeerBrowsePage["status"] | null;
+  lastSuccessfulAt: number | null;
+};
+
+function WelcomePeers(props: { client: RestClient; hash?: string; onBrowse: (peer: KnownPeer) => void }) {
+  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState<{ items: KnownPeer[]; hasMore: boolean } | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const query = new URLSearchParams({ offset: String(offset), limit: "50" });
+    if (props.hash) query.set("userHash", props.hash);
+    const read = async () => {
+      try {
+        const value = await props.client.get<{ items: KnownPeer[]; hasMore: boolean }>(`peers?${query}`);
+        if (active) {
+          setPage(value);
+          setError("");
+        }
+      } catch (caught) {
+        if (active) setError(errorMessage(caught));
+      } finally {
+        if (active) timer = setTimeout(() => void read(), 5_000);
+      }
+    };
+    void read();
+    return () => { active = false; clearTimeout(timer); };
+  }, [props.client, props.hash, offset]);
+  return <section class="panel card">
+    <div class="section-title"><h2>{props.hash ? "Friend connections" : "Known Clients"}</h2>
+      <div class="row-actions">
+        <button type="button" class="btn" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous</button>
+        <button type="button" class="btn" disabled={!page?.hasMore} onClick={() => setOffset(offset + 50)}>Next</button>
+      </div>
+    </div>
+    {error && <p class="notice" role="alert">{error}</p>}
+    <TableScroll label="Known clients"><table class="table table-vcenter card-table">
+      <thead><tr><th>Peer</th><th>Connection</th><th>Last seen</th><th>Last attempt</th><th>Last successful browse</th><th>Shared files</th></tr></thead>
+      <tbody>{page?.items.map((peer) => <tr key={peer.id}>
+        <td>{peer.friendName || peer.endpoint}<br />{peer.userHash}</td>
+        <td>{peer.connected ? "Connected" : "Offline"}</td>
+        <td>{new Date(peer.lastSeenAt * 1000).toLocaleString()}</td>
+        <td>{peer.lastAttemptAt === null ? "—" : new Date(peer.lastAttemptAt * 1000).toLocaleString()}
+          {peer.lastAttemptStatus && <><br />{peerBrowseStatus[peer.lastAttemptStatus]}</>}</td>
+        <td>{peer.lastSuccessfulAt === null ? "—" : new Date(peer.lastSuccessfulAt * 1000).toLocaleString()}</td>
+        <td>{peer.browseAvailable || peer.lastSuccessfulAt !== null
+          ? <button type="button" class="btn" onClick={() => props.onBrowse(peer)}>{peer.lastSuccessfulAt === null ? "Browse" : "View saved files"}</button>
+          : "No browsable session or direct route"}</td>
+      </tr>)}
+      {page?.items.length === 0 && <EmptyRow colSpan={6} text="No remembered connections." />}</tbody>
+    </table></TableScroll>
+  </section>;
+}
+
 export function FriendsView(props: { friends: Friend[]; client: RestClient; run: RunFunction }) {
+  const [view, setView] = useState<"known" | "friends">("known");
+  const [friendHash, setFriendHash] = useState("");
+  const [browsePeer, setBrowsePeer] = useState<KnownPeer | null>(null);
   const [userHash, setUserHash] = useState("");
   const [name, setName] = useState("");
   const [browseKeySha256, setBrowseKeySha256] = useState("");
@@ -2695,6 +2823,18 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
     setBrowseKeySha256("");
   };
   return (
+    <>
+    <nav class="row-actions" aria-label="Peer views">
+      <button type="button" class="btn" aria-pressed={view === "known"} onClick={() => setView("known")}>Known Clients</button>
+      <button type="button" class="btn" aria-pressed={view === "friends"} onClick={() => setView("friends")}>Friends</button>
+    </nav>
+    {browsePeer && <SourceBrowsePanel key={browsePeer.id} client={props.client}
+      path={`peers/${encodeSegment(browsePeer.id)}/operations/browse`}
+      peer={browsePeer.friendName || browsePeer.endpoint}
+      snapshot={browsePeer.lastSuccessfulAt === null ? undefined : `peers/${encodeSegment(browsePeer.id)}/browse-snapshot`}
+      canBrowse={browsePeer.browseAvailable} close={() => setBrowsePeer(null)} />}
+    {view === "known" ? <WelcomePeers client={props.client} onBrowse={setBrowsePeer} /> :
+    <>
     <section class="panel card">
       <div class="section-title">
         <h2>Friends</h2>
@@ -2732,7 +2872,8 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
                   <td>{hash}</td>
                   <td>{friend.address ?? ""}{friend.port ? `:${friend.port}` : ""}</td>
                   <td>{friend.lastSeen == null ? "" : new Date(friend.lastSeen * 1000).toLocaleString()}</td>
-                  <td><Action title="Delete" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.delete(`friends/${hash}`), "Friend deleted")} /></td>
+                  <td><button type="button" class="btn" onClick={() => setFriendHash(hash)}>Show connections</button>
+                    <Action title="Delete" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.delete(`friends/${hash}`), "Friend deleted")} /></td>
                 </tr>
               );
             })}
@@ -2741,6 +2882,9 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
         </table>
       </TableScroll>
     </section>
+    {friendHash && <WelcomePeers key={friendHash} client={props.client} hash={friendHash} onBrowse={setBrowsePeer} />}
+    </>}
+    </>
   );
 }
 

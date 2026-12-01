@@ -9,19 +9,19 @@ fn edit(value: Value) -> SettingsEdit {
 }
 
 #[test]
-fn complete_defaults_and_metadata_have_exactly_the_same_61_typed_leaves() {
+fn complete_defaults_and_metadata_have_exactly_the_same_typed_leaves() {
     let saved = SavedSettings::default();
     let values = saved.values();
     assert!(values.validate().is_empty());
     let specs = setting_specs();
-    assert_eq!(specs.len(), 61);
+    assert_eq!(specs.len(), 63);
     assert_eq!(
         specs
             .iter()
             .map(|spec| spec.key)
             .collect::<HashSet<_>>()
             .len(),
-        61
+        63
     );
     let plain = serde_json::to_value(values).unwrap();
     let document = serde_json::to_value(&saved).unwrap();

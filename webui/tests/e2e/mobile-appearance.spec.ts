@@ -7,7 +7,7 @@ import { pathForRoute, type Tab } from "../../src/routes";
 const views: Tab[] = ["overview", "downloads", "search", "sharing", "library", "uploads", "network", "servers", "kad", "categories", "friends", "settings", "diagnostics", "logs"];
 const headings: Record<Tab, string> = { overview: "Startup & Indexing", downloads: "Downloads", search: "Search", sharing: "Shared Folders",
   "library": "Library", uploads: "Upload Queue Inspector", network: "Network Health", servers: "Servers", kad: "Kad",
-  categories: "Categories", friends: "Friends", settings: "Settings", diagnostics: "Diagnostics", logs: "Logs" };
+  categories: "Categories", friends: "Known Clients", settings: "Settings", diagnostics: "Diagnostics", logs: "Logs" };
 async function chooseAppearance(page: Page, label: string) {
   await page.getByRole("button", { name: "Appearance", exact: true }).click();
   await page.getByRole("group", { name: "Appearance choices" }).getByRole("button", { name: label, exact: true }).click();

@@ -77,8 +77,8 @@ pub(in crate::ed2k_tcp) use codec::{
 // availability-returning variants above.
 pub(in crate::ed2k_tcp) use aich_salvage::handle_aich_recovery_answer;
 pub use browse::requests::{
-    PeerBrowseDial, PeerBrowsePage, PeerBrowseRegistry, PeerBrowseResult, PeerBrowseStart,
-    PeerBrowseStatus,
+    PeerBrowseDial, PeerBrowsePage, PeerBrowseQuery, PeerBrowseRegistry, PeerBrowseResult,
+    PeerBrowseStart, PeerBrowseStatus,
 };
 pub use buddy_link::{BuddyLinkEnd, OutboundBuddyLinkOptions, run_outbound_buddy_link};
 #[cfg(test)]

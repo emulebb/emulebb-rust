@@ -73,6 +73,10 @@ mod kad_publish_model;
 mod kad_publish_store;
 mod kad_routing_store;
 mod library_policy_store;
+mod peer_browse_store;
+pub use peer_browse_store::{
+    KnownPeer, PeerBrowseAttempt, PeerBrowseStatus, SavedPeerBrowse, SavedPeerFile,
+};
 mod library_projection;
 mod library_query;
 pub use library_query::{

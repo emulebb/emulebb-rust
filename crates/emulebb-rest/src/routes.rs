@@ -108,6 +108,19 @@ pub fn router_with_shutdown(
         )
         .route("/api/v1/friends", get(friends).post(create_friend))
         .route("/api/v1/friends/{userHash}", delete(delete_friend))
+        .route("/api/v1/peers", get(known_peers))
+        .route(
+            "/api/v1/peers/{peerId}/operations/browse",
+            post(peer_browse),
+        )
+        .route(
+            "/api/v1/peers/{peerId}/operations/browse/{searchId}",
+            get(peer_browse_page),
+        )
+        .route(
+            "/api/v1/peers/{peerId}/browse-snapshot",
+            get(peer_browse_snapshot),
+        )
         .route("/api/v1/ip-filter", get(ip_filter))
         .route(
             "/api/v1/ip-filter/operations/reload",

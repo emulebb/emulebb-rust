@@ -31,6 +31,8 @@ pub(super) struct BrowsePeer {
     pub(super) allows_browse: bool,
     pub(super) supports_dirs: bool,
     listen_port: u16,
+    high_id: Option<std::net::Ipv4Addr>,
+    pub(super) requires_obfuscation: bool,
     encoding: PeerBrowseEncoding,
 }
 
@@ -42,6 +44,9 @@ impl BrowsePeer {
             allows_browse: !hello.misc_options1.no_view_shared_files,
             supports_dirs: hello.is_mule_hello,
             listen_port: hello.identity.tcp_port,
+            high_id: (!crate::ed2k_transfer::is_low_id_client_id(hello.identity.client_id))
+                .then(|| std::net::Ipv4Addr::from(hello.identity.client_id.to_le_bytes())),
+            requires_obfuscation: hello.connect_options & super::EMULE_CRYPT_REQUIRES != 0,
             encoding: PeerBrowseEncoding {
                 strings: Ed2kStringEncoding::from_unicode_support(
                     hello.misc_options1.unicode_support,
@@ -71,6 +76,14 @@ impl BrowsePeer {
             SocketAddr::new(remote.ip(), self.listen_port)
         };
         *session = self.register(runtime, user_hash, endpoint);
+        if let Some(session) = session {
+            let direct = self.listen_port != 0
+                && !self.requires_obfuscation
+                && self
+                    .high_id
+                    .is_some_and(|ip| remote.ip() == std::net::IpAddr::V4(ip));
+            session.observe_connected(direct);
+        }
     }
 
     pub(super) fn register(

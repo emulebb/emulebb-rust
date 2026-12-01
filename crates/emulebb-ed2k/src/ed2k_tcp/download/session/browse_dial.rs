@@ -193,6 +193,7 @@ async fn drive_browse(
                         return Ok(());
                     };
                     dial.attach(&browse)?;
+                    browse.observe_connected(!peer.requires_obfuscation);
                     dispatcher.browse.session = Some(browse);
                 }
                 session.browse_peer = Some(peer);

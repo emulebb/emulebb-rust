@@ -1,7 +1,7 @@
 use super::*;
 use crate::ErrorCode;
+use crate::handlers::peers::{PeerBrowseQuery, browse_page_response};
 use axum::extract::RawQuery;
-use emulebb_core::PeerBrowseStatus;
 use serde_json::json;
 
 enum Action {
@@ -78,13 +78,6 @@ pub(crate) async fn download_source_browse(
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BrowsePaging {
-    offset: Option<usize>,
-    limit: Option<usize>,
-}
-
 pub(crate) async fn download_source_browse_page(
     State(state): State<RestState>,
     Path((id, client, search_id)): Path<(String, String, String)>,
@@ -101,55 +94,20 @@ pub(crate) async fn download_source_browse_page(
     else {
         return invalid("searchId must be a positive decimal u64 string");
     };
-    let query = match parse_optional_query::<BrowsePaging>(raw.as_deref()) {
+    let query = match parse_optional_query::<PeerBrowseQuery>(raw.as_deref()) {
         Ok(value) => value,
         Err(error) => return *error,
     };
-    let limit = match (PageQuery {
-        limit: query.limit,
-        cursor: None,
-    })
-    .limit()
-    {
-        Ok(limit) => limit,
-        Err(error) => return *error,
+    let query = match query.into_query() {
+        Ok(window) => window,
+        Err(error) => return error,
     };
     match state
         .core
-        .download_source_browse_page(id, &client, search_id, query.offset.unwrap_or(0), limit)
+        .filtered_download_source_browse_page(id, &client, search_id, query)
         .await
     {
-        Ok(Some(page)) => {
-            let status = match page.status {
-                PeerBrowseStatus::Pending => "pending",
-                PeerBrowseStatus::Complete => "complete",
-                PeerBrowseStatus::Denied => "denied",
-                PeerBrowseStatus::Timeout => "timeout",
-                PeerBrowseStatus::Disconnected => "disconnected",
-                PeerBrowseStatus::Malformed => "malformed",
-                PeerBrowseStatus::Limit => "limit",
-            };
-            let files: Vec<_> = page
-                .files
-                .into_iter()
-                .map(|result| {
-                    json!({
-                        "directory": result.directory.as_deref(),
-                        "fileHash": result.file.file_hash.to_string(),
-                        "displayName": result.file.display_name,
-                        "sizeBytes": result.file.file_size,
-                    })
-                })
-                .collect();
-            api_ok(json!({
-                "searchId": page.search_id.to_string(),
-                "status": status,
-                "total": page.total,
-                "offset": page.offset,
-                "files": files,
-            }))
-            .into_response()
-        }
+        Ok(Some(page)) => browse_page_response(page),
         Ok(None) => missing_browse(),
         Err(error) => super::super::persistence::persistence_error(error),
     }
