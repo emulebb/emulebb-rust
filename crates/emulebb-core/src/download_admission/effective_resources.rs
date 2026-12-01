@@ -31,7 +31,7 @@ fn process_memory_limit(ram: u64) -> Option<u64> {
     Some(if limit == libc::RLIM_INFINITY {
         ram
     } else {
-        ram.min(limit as u64)
+        u128::from(ram).min(u128::from(limit)) as u64
     })
 }
 

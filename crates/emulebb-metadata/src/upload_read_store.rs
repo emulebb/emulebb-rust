@@ -74,7 +74,8 @@ fn upload_file_batch_sql(count: usize) -> String {
                  SELECT coalesce(sum(max(0, r.end_offset/d.part_size_bytes
                    + CASE WHEN r.end_offset=d.expected_size_bytes AND r.end_offset%d.part_size_bytes!=0
                           THEN 1 ELSE 0 END
-                   - r.start_offset/d.part_size_bytes)),0)
+                   - r.start_offset/d.part_size_bytes
+                   - CASE WHEN r.start_offset%d.part_size_bytes!=0 THEN 1 ELSE 0 END)),0)
                  FROM download_job_verified_ranges r WHERE r.job_id=d.id)
              END,
              c.known_file_id IS NOT NULL, prefix.ordinal
