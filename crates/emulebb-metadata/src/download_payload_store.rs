@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub(crate) const ELIGIBLE: &str = "j.payload_complete=1 AND j.final_rehash_pending=0
     AND j.md4_hashset_acquired=1 AND j.payload_fingerprint IS NOT NULL
     AND j.storage_path_id IS NOT NULL AND j.storage_directory_identity IS NOT NULL
-    AND j.expected_size_bytes>0 AND j.expected_size_bytes<=274877906944
+    AND j.expected_size_bytes IS NOT NULL
     AND j.part_size_bytes>0 AND j.part_count>0
     AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL
     AND j.delete_requested_at_s IS NULL AND j.internal_storage_retired=0

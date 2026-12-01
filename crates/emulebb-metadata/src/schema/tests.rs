@@ -194,3 +194,91 @@ fn observation_only_name_updates_do_not_rewrite_fts() {
     )
     .unwrap();
 }
+
+#[test]
+fn verification_requires_immutable_accepted_content_identity() {
+    let store = MetadataStore::in_memory().unwrap();
+    let conn = store.connection().unwrap();
+    conn.execute_batch(
+        "INSERT INTO known_files(id, ed2k_hash, display_name, first_seen_at_s, last_seen_at_s, updated_at_s)
+         VALUES (1, zeroblob(16), 'sample', 0, 0, 0), (2, x'01010101010101010101010101010101', 'other', 0, 0, 0);",
+    ).unwrap();
+    for (table, insert) in [
+        (
+            "download_content_verifications",
+            "INSERT INTO download_content_verifications VALUES (1, 'sample', ?1, 0, 0)",
+        ),
+        (
+            "verified_local_content",
+            "INSERT INTO verified_local_content VALUES (1, 'sample', 1, 0, ?1)",
+        ),
+    ] {
+        assert!(conn.execute(insert, [0]).is_err(), "{table}");
+    }
+    conn.execute("UPDATE known_files SET size_bytes=1", [])
+        .unwrap();
+    for (table, insert) in [
+        (
+            "download_content_verifications",
+            "INSERT INTO download_content_verifications VALUES (1, 'sample', ?1, 0, 0)",
+        ),
+        (
+            "verified_local_content",
+            "INSERT INTO verified_local_content VALUES (1, 'sample', 1, 0, ?1)",
+        ),
+    ] {
+        assert!(conn.execute(insert, [1]).is_err(), "{table}");
+        conn.execute(insert, [0]).unwrap();
+        assert!(
+            conn.execute(&format!("UPDATE {table} SET aich_root_verified=1"), [])
+                .is_err(),
+            "{table}"
+        );
+        assert!(
+            conn.execute(&format!("UPDATE {table} SET known_file_id=2"), [])
+                .is_err(),
+            "{table}"
+        );
+    }
+    conn.execute("UPDATE known_files SET aich_root=zeroblob(20), aich_root_origin='local_computed' WHERE id=1", []).unwrap();
+    conn.execute_batch(
+        "UPDATE download_content_verifications SET aich_root_verified=1;
+                        UPDATE verified_local_content SET aich_root_verified=1;",
+    )
+    .unwrap();
+    assert!(
+        conn.execute(
+            "UPDATE known_files SET ed2k_hash=x'02020202020202020202020202020202' WHERE id=1",
+            []
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn executable_download_sizes_follow_the_ed2k_limit() {
+    let store = MetadataStore::in_memory().unwrap();
+    let conn = store.connection().unwrap();
+    conn.execute_batch(
+        "INSERT INTO known_files(id, ed2k_hash, display_name, first_seen_at_s, last_seen_at_s, updated_at_s)
+         VALUES (1, zeroblob(16), 'sample', 0, 0, 0);
+         INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,visible_state,delivery_state,created_at_s,updated_at_s)
+         VALUES (1,1,'sample',1,0,'queued','pending',0,0);",
+    ).unwrap();
+    let job = "UPDATE download_jobs SET expected_size_bytes=?1 WHERE id=1";
+    let outcome = "INSERT INTO download_job_outcomes VALUES (?2,zeroblob(16),?1,'cancelled',0)";
+    let recovery = "INSERT INTO aich_recovery_sets VALUES (zeroblob(20),?1)";
+    let max = i64::try_from(crate::ED2K_MAX_FILE_SIZE).unwrap();
+    for size in [0, max + 1] {
+        assert!(conn.execute(job, [size]).is_err());
+        assert!(conn.execute(outcome, [size, 1]).is_err());
+        assert!(conn.execute(recovery, [size]).is_err());
+    }
+    for (id, size) in [(1, None), (2, Some(1)), (3, Some(max))] {
+        conn.execute(job, [size]).unwrap();
+        conn.execute(outcome, params![size, id]).unwrap();
+        if let Some(size) = size {
+            conn.execute(recovery, [size]).unwrap();
+        }
+    }
+}

@@ -704,23 +704,6 @@ fn nullable_sizes_are_distinct_from_zero_and_pages_are_bounded() {
             .all(|job| job.expected_size_bytes.is_none() && job.accepted_size_bytes.is_none())
     );
     assert!(store.download_jobs_after(None, 257, false).is_err());
-    // Storage can express future real zero-byte facts without calling them unknown.
-    store
-        .connection()
-        .unwrap()
-        .execute(
-            "UPDATE download_jobs SET expected_size_bytes=0 WHERE id=?1",
-            [first[0].token.job_id],
-        )
-        .unwrap();
-    assert_eq!(
-        store
-            .download_job(first[0].token.job_id)
-            .unwrap()
-            .unwrap()
-            .expected_size_bytes,
-        Some(0)
-    );
 }
 
 #[test]

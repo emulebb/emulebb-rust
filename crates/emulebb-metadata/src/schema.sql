@@ -161,11 +161,28 @@ CREATE TABLE download_content_verifications (
     last_verified_at_s INTEGER NOT NULL CHECK(last_verified_at_s >= first_verified_at_s)
 ) STRICT;
 
+CREATE TRIGGER download_content_verifications_accepted_identity_insert BEFORE INSERT ON download_content_verifications
+WHEN NOT EXISTS (
+    SELECT 1 FROM known_files
+    WHERE id = new.known_file_id AND size_bytes IS NOT NULL
+      AND (new.aich_root_verified = 0 OR aich_root IS NOT NULL)
+)
+BEGIN SELECT RAISE(ABORT, 'verification requires accepted content identity'); END;
+
+CREATE TRIGGER download_content_verifications_accepted_identity_update
+BEFORE UPDATE OF known_file_id, aich_root_verified ON download_content_verifications
+WHEN new.known_file_id IS NOT old.known_file_id OR NOT EXISTS (
+    SELECT 1 FROM known_files
+    WHERE id = new.known_file_id AND size_bytes IS NOT NULL
+      AND (new.aich_root_verified = 0 OR aich_root IS NOT NULL)
+)
+BEGIN SELECT RAISE(ABORT, 'verification requires the same accepted content identity'); END;
+
 -- Terminal job outcomes outlive execution rows, paths and content membership.
 CREATE TABLE download_job_outcomes (
     job_id INTEGER PRIMARY KEY CHECK(job_id > 0),
     ed2k_hash BLOB NOT NULL CHECK(length(ed2k_hash) = 16),
-    expected_size_bytes INTEGER CHECK(expected_size_bytes > 0),
+    expected_size_bytes INTEGER CHECK(expected_size_bytes BETWEEN 1 AND (1 << 38)),
     outcome TEXT NOT NULL CHECK(outcome IN ('completed', 'cancelled')),
     outcome_at_s INTEGER NOT NULL CHECK(outcome_at_s >= 0),
     CHECK(outcome != 'completed' OR expected_size_bytes IS NOT NULL)
@@ -250,6 +267,23 @@ CREATE TABLE verified_local_content (
     aich_root_verified INTEGER NOT NULL DEFAULT 0 CHECK(aich_root_verified IN (0, 1))
 ) STRICT;
 
+CREATE TRIGGER verified_local_content_accepted_identity_insert BEFORE INSERT ON verified_local_content
+WHEN NOT EXISTS (
+    SELECT 1 FROM known_files
+    WHERE id = new.known_file_id AND size_bytes IS NOT NULL
+      AND (new.aich_root_verified = 0 OR aich_root IS NOT NULL)
+)
+BEGIN SELECT RAISE(ABORT, 'verification requires accepted content identity'); END;
+
+CREATE TRIGGER verified_local_content_accepted_identity_update
+BEFORE UPDATE OF known_file_id, aich_root_verified ON verified_local_content
+WHEN new.known_file_id IS NOT old.known_file_id OR NOT EXISTS (
+    SELECT 1 FROM known_files
+    WHERE id = new.known_file_id AND size_bytes IS NOT NULL
+      AND (new.aich_root_verified = 0 OR aich_root IS NOT NULL)
+)
+BEGIN SELECT RAISE(ABORT, 'verification requires the same accepted content identity'); END;
+
 CREATE TABLE verified_local_md4_hashes (
     known_file_id INTEGER NOT NULL REFERENCES verified_local_content(known_file_id) ON DELETE CASCADE,
     part_index INTEGER NOT NULL CHECK(part_index BETWEEN 0 AND 4294967295),
@@ -259,7 +293,7 @@ CREATE TABLE verified_local_md4_hashes (
 
 CREATE TABLE aich_recovery_sets (
     root BLOB NOT NULL CHECK(length(root) = 20),
-    size_bytes INTEGER NOT NULL CHECK(size_bytes > 0 AND size_bytes <= 274877906944),
+    size_bytes INTEGER NOT NULL CHECK(size_bytes BETWEEN 1 AND (1 << 38)),
     PRIMARY KEY(root, size_bytes)
 ) STRICT, WITHOUT ROWID;
 
@@ -406,7 +440,7 @@ INSERT INTO download_job_counts(id) VALUES(1);
 CREATE TABLE download_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0),
     known_file_id INTEGER NOT NULL REFERENCES known_files(id) ON DELETE RESTRICT,
-    expected_size_bytes INTEGER CHECK(expected_size_bytes IS NULL OR expected_size_bytes >= 0),
+    expected_size_bytes INTEGER CHECK(expected_size_bytes BETWEEN 1 AND (1 << 38)),
     -- Current durable piece bytes, including unverified data; retirement removes them.
     checkpointed_bytes INTEGER NOT NULL DEFAULT 0 CHECK(checkpointed_bytes >= 0),
     execution_generation INTEGER NOT NULL DEFAULT 0 CHECK(execution_generation >= 0),
@@ -594,6 +628,10 @@ WHEN old.finalized_at_s IS NOT NULL AND (
     new.finalized_at_s IS NOT old.finalized_at_s OR new.payload_complete != 1
     OR new.final_rehash_pending != 0 OR new.delivery_state != 'delivered')
 BEGIN SELECT RAISE(ABORT, 'terminal download completion is immutable'); END;
+
+CREATE TRIGGER known_files_ed2k_hash_immutable BEFORE UPDATE OF ed2k_hash ON known_files
+WHEN new.ed2k_hash IS NOT old.ed2k_hash
+BEGIN SELECT RAISE(ABORT, 'eD2K content hash is immutable'); END;
 
 CREATE TRIGGER known_files_accepted_size_immutable BEFORE UPDATE OF size_bytes ON known_files
 WHEN old.size_bytes IS NOT NULL AND new.size_bytes IS NOT old.size_bytes
