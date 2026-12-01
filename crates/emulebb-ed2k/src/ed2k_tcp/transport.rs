@@ -373,6 +373,11 @@ impl Ed2kTransport {
         peer_connect_options: Option<u8>,
         timeout: Duration,
     ) -> Result<Self> {
+        let obfuscated = should_enable_outgoing_obfuscation(
+            local_connect_options,
+            peer_user_hash,
+            peer_connect_options,
+        )?;
         let bind_ip = binding.address;
         let socket = match peer_addr {
             SocketAddr::V4(_) => {
@@ -403,11 +408,7 @@ impl Ed2kTransport {
             .set_nodelay(true)
             .with_context(|| format!("failed to enable TCP_NODELAY for peer {peer_addr}"))?;
 
-        if should_enable_outgoing_obfuscation(
-            local_connect_options,
-            peer_user_hash,
-            peer_connect_options,
-        )? {
+        if obfuscated {
             let peer_user_hash = peer_user_hash.expect("validated above");
             let (receive_cipher, send_cipher) = tokio::time::timeout(
                 timeout,

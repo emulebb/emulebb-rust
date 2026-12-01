@@ -1140,8 +1140,8 @@ pub struct IpFilterStatus {
 #[serde(rename_all = "camelCase")]
 pub struct DownloadSource {
     pub client_id: String,
-    // The next four are internal-only; not in the eMuleBB `DownloadSource`
-    // contract (peer is conveyed via `address`), so they are never serialized.
+    // Internal source identifiers and connection options are omitted from the
+    // eMuleBB `DownloadSource` contract. The peer is conveyed via `address`.
     #[serde(skip_serializing)]
     pub hash: String,
     #[serde(skip_serializing)]
@@ -1151,6 +1151,8 @@ pub struct DownloadSource {
     pub port: u16,
     #[serde(skip_serializing)]
     pub endpoint: String,
+    #[serde(skip_serializing)]
+    pub connect_options: Option<u8>,
     /// Per-source file description received through OP_FILEDESC. Exposed via
     /// the dedicated transfer-comments collection, not the source contract.
     #[serde(skip_serializing)]

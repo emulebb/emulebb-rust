@@ -635,13 +635,20 @@ impl Ed2kFoundSource {
     /// Returns `true` when this source can be dialed directly over TCP.
     #[must_use]
     pub fn is_direct_dialable(&self) -> bool {
+        Self::can_dial_directly(self.low_id, self.obfuscation_options, self.user_hash)
+    }
+
+    /// Apply the same direct TCP admission rule to persisted source metadata.
+    #[must_use]
+    pub fn can_dial_directly(
+        low_id: bool,
+        obfuscation_options: Option<u8>,
+        user_hash: Option<[u8; 16]>,
+    ) -> bool {
         const EMULE_CRYPT_REQUIRES: u8 = 0x04;
-        if self.low_id {
-            return false;
-        }
-        !self
-            .obfuscation_options
-            .is_some_and(|options| options & EMULE_CRYPT_REQUIRES != 0 && self.user_hash.is_none())
+        !low_id
+            && !obfuscation_options
+                .is_some_and(|options| options & EMULE_CRYPT_REQUIRES != 0 && user_hash.is_none())
     }
 
     /// Returns `true` when this is a firewalled LowID Kad source whose Kad buddy

@@ -30,7 +30,7 @@ const MAX_SESSIONS: usize = 4096;
 const MAX_SEARCHES: usize = 128;
 const MAX_PAGE: usize = 512;
 const RETAINED_BYTES: usize = 64 * 1024 * 1024;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+pub(in crate::ed2k_tcp) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const RETENTION: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,13 +67,13 @@ pub struct PeerBrowsePage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Peer {
-    hash: [u8; 16],
+    hash: Option<[u8; 16]>,
     endpoint: SocketAddr,
 }
 
 impl Peer {
     fn matches(self, hash: Option<[u8; 16]>, endpoint: SocketAddr) -> bool {
-        self.endpoint == endpoint && hash.is_none_or(|hash| hash == self.hash)
+        self.endpoint == endpoint && hash.is_none_or(|hash| Some(hash) == self.hash)
     }
 }
 
@@ -89,6 +89,7 @@ struct Connection {
 }
 
 enum Phase {
+    Connecting,
     Queued,
     Flat,
     Directories,
@@ -97,7 +98,7 @@ enum Phase {
 }
 
 struct Record {
-    connection: u64,
+    connection: Option<u64>,
     peer: Peer,
     phase: Phase,
     status: PeerBrowseStatus,
@@ -107,6 +108,17 @@ struct Record {
     total: usize,
     bytes: usize,
     revision: u64,
+}
+
+impl Record {
+    fn matches_peer(&self, hash: Option<[u8; 16]>, endpoint: SocketAddr) -> bool {
+        self.peer.matches(hash, endpoint)
+            // A hash learned by another connection can identify the original
+            // endpoint before this browse authenticates any listing.
+            || (self.connection.is_none()
+                && self.peer.hash.is_none()
+                && self.peer.endpoint == endpoint)
+    }
 }
 
 #[derive(Default)]
@@ -129,11 +141,13 @@ impl RegistryState {
         if record.status != PeerBrowseStatus::Pending {
             return;
         }
-        let on_wire = !matches!(record.phase, Phase::Queued);
+        let on_wire = !matches!(record.phase, Phase::Connecting | Phase::Queued);
         record.status = status;
         record.phase = Phase::Finished;
         record.touched = now;
-        if let Some(conn) = self.connections.get_mut(&record.connection) {
+        if let Some(connection) = record.connection
+            && let Some(conn) = self.connections.get_mut(&connection)
+        {
             conn.pending = None;
             conn.abandoned |= on_wire
                 && matches!(
@@ -191,6 +205,44 @@ impl RegistryState {
             .min_by_key(|(_, r)| r.touched)
             .map(|(&id, _)| id);
         oldest.is_some_and(|id| self.searches.remove(&id).is_some())
+    }
+
+    fn new_search(&mut self, peer: Peer, phase: Phase, now: Instant) -> Result<u64> {
+        if self.searches.len() >= MAX_SEARCHES {
+            ensure!(self.evict_finished(), "too many pending peer browses");
+        }
+        let id = self
+            .next_id()
+            .context("browse identifier space exhausted")?;
+        self.searches.insert(
+            id,
+            Record {
+                connection: None,
+                peer,
+                strings: Ed2kStringEncoding::from_unicode_support(false),
+                status: PeerBrowseStatus::Pending,
+                phase,
+                touched: now,
+                chunks: VecDeque::new(),
+                total: 0,
+                bytes: 0,
+                revision: 0,
+            },
+        );
+        Ok(id)
+    }
+
+    fn attach_search(&mut self, search: u64, connection: u64) {
+        let conn = self
+            .connections
+            .get_mut(&connection)
+            .expect("established connection");
+        let record = self.searches.get_mut(&search).expect("admitted search");
+        record.connection = Some(connection);
+        record.peer = conn.peer;
+        record.phase = Phase::Queued;
+        conn.pending = Some(search);
+        conn.commands.send_replace(Some(search));
     }
 
     fn reserve_bytes(&mut self, id: u64, charge: usize) -> bool {
@@ -268,7 +320,7 @@ impl PeerBrowseRegistry {
             id,
             Connection {
                 peer: Peer {
-                    hash: user_hash,
+                    hash: Some(user_hash),
                     endpoint,
                 },
                 commands: tx,
@@ -286,26 +338,22 @@ impl PeerBrowseRegistry {
         })
     }
 
-    pub fn supports(&self, user_hash: Option<[u8; 16]>, endpoint: SocketAddr) -> bool {
+    /// Return negotiated browse support and pending browse state.
+    pub fn peer_state(&self, user_hash: Option<[u8; 16]>, endpoint: SocketAddr) -> (bool, bool) {
         let Ok(mut state) = self.state.lock() else {
-            return false;
+            return (false, false);
         };
         state.expire(Instant::now());
-        state
+        let connection = state
             .connection_for(user_hash, endpoint)
-            .and_then(|id| state.connections.get(&id))
-            .is_some_and(|conn| conn.allows && !conn.abandoned)
-    }
-
-    pub fn pending(&self, user_hash: Option<[u8; 16]>, endpoint: SocketAddr) -> bool {
-        let Ok(mut state) = self.state.lock() else {
-            return false;
-        };
-        state.expire(Instant::now());
-        state
-            .connection_for(user_hash, endpoint)
-            .and_then(|id| state.connections.get(&id))
-            .is_some_and(|conn| conn.pending.is_some())
+            .and_then(|id| state.connections.get(&id));
+        let pending = state.searches.values().any(|record| {
+            record.status == PeerBrowseStatus::Pending && record.matches_peer(user_hash, endpoint)
+        });
+        (
+            connection.is_some_and(|conn| conn.allows && !conn.abandoned),
+            pending,
+        )
     }
 
     pub fn start(
@@ -313,60 +361,92 @@ impl PeerBrowseRegistry {
         user_hash: Option<[u8; 16]>,
         endpoint: SocketAddr,
     ) -> Result<PeerBrowseStart> {
+        self.start_or_dial(user_hash, endpoint, false)
+            .map(|(start, _)| start)
+    }
+
+    /// Reuse a negotiated connection or reserve the existing result page before a
+    /// single admitted dial. Dropping the reservation terminates disconnected work.
+    pub fn start_or_dial(
+        &self,
+        user_hash: Option<[u8; 16]>,
+        endpoint: SocketAddr,
+        can_dial: bool,
+    ) -> Result<(PeerBrowseStart, Option<PeerBrowseDial>)> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("peer browse registry unavailable"))?;
         let now = Instant::now();
         state.expire(now);
-        let connection = state
-            .connection_for(user_hash, endpoint)
-            .context("no established browse connection for source")?;
-        let conn = &state.connections[&connection];
-        if let Some(search_id) = conn.pending {
-            return Ok(PeerBrowseStart {
-                search_id,
-                already_pending: true,
-            });
+        if let Some((&search_id, record)) = state.searches.iter().find(|(_, record)| {
+            matches!(record.phase, Phase::Connecting) && record.peer.endpoint == endpoint
+        }) {
+            ensure!(
+                record.matches_peer(user_hash, endpoint),
+                "peer browse identity differs"
+            );
+            return Ok((
+                PeerBrowseStart {
+                    search_id,
+                    already_pending: true,
+                },
+                None,
+            ));
         }
+        if let Some(connection) = state.connection_for(user_hash, endpoint) {
+            let conn = &state.connections[&connection];
+            if let Some(search_id) = conn.pending {
+                return Ok((
+                    PeerBrowseStart {
+                        search_id,
+                        already_pending: true,
+                    },
+                    None,
+                ));
+            }
+            ensure!(
+                conn.allows && !conn.abandoned,
+                "peer shared-file browsing unavailable on this connection"
+            );
+            let peer = conn.peer;
+            let search_id = state.new_search(peer, Phase::Queued, now)?;
+            state.attach_search(search_id, connection);
+            return Ok((
+                PeerBrowseStart {
+                    search_id,
+                    already_pending: false,
+                },
+                None,
+            ));
+        }
+        ensure!(can_dial, "no established browse connection for source");
         ensure!(
-            conn.allows && !conn.abandoned,
-            "peer shared-file browsing unavailable on this connection"
+            !state
+                .connections
+                .values()
+                .any(|conn| conn.peer.endpoint == endpoint),
+            "peer browse identity differs"
         );
-        let peer = conn.peer;
-        let strings = conn.strings;
-        if state.searches.len() >= MAX_SEARCHES {
-            ensure!(state.evict_finished(), "too many pending peer browses");
-        }
-        let search_id = state
-            .next_id()
-            .context("browse identifier space exhausted")?;
-        let conn = state
-            .connections
-            .get_mut(&connection)
-            .expect("established connection");
-        // A timed-out command which never reached the wire can be replaced safely.
-        conn.commands.send_replace(Some(search_id));
-        conn.pending = Some(search_id);
-        state.searches.insert(
-            search_id,
-            Record {
-                connection,
-                peer,
-                strings,
-                status: PeerBrowseStatus::Pending,
-                phase: Phase::Queued,
-                touched: now,
-                chunks: VecDeque::new(),
-                total: 0,
-                bytes: 0,
-                revision: 0,
+        let search_id = state.new_search(
+            Peer {
+                hash: user_hash,
+                endpoint,
             },
-        );
-        Ok(PeerBrowseStart {
-            search_id,
-            already_pending: false,
-        })
+            Phase::Connecting,
+            now,
+        )?;
+        Ok((
+            PeerBrowseStart {
+                search_id,
+                already_pending: false,
+            },
+            Some(PeerBrowseDial {
+                registry: self.clone(),
+                search_id,
+                attached: false,
+            }),
+        ))
     }
 
     pub fn page(&self, search_id: u64, offset: usize, limit: usize) -> Option<PeerBrowsePage> {
@@ -386,10 +466,76 @@ impl PeerBrowseRegistry {
         let mut state = self.state.lock().ok()?;
         state.expire(Instant::now());
         let record = state.searches.get(&search_id)?;
-        if !record.peer.matches(user_hash, endpoint) {
+        if !record.matches_peer(user_hash, endpoint) {
             return None;
         }
         state.page(search_id, offset, limit)
+    }
+}
+
+/// Owns one disconnected browse until it hands the request to a negotiated session.
+pub struct PeerBrowseDial {
+    registry: PeerBrowseRegistry,
+    search_id: u64,
+    attached: bool,
+}
+
+impl PeerBrowseDial {
+    pub(in crate::ed2k_tcp) fn attach(&mut self, session: &PeerBrowseSession) -> Result<()> {
+        let mut state = self
+            .registry
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("peer browse registry unavailable"))?;
+        let now = Instant::now();
+        state.expire(now);
+        let record = state
+            .searches
+            .get(&self.search_id)
+            .context("peer browse retired")?;
+        ensure!(
+            matches!(record.phase, Phase::Connecting),
+            "peer browse retired"
+        );
+        let conn = state
+            .connections
+            .get(&session.id)
+            .context("peer browse connection unavailable")?;
+        ensure!(
+            conn.peer.matches(record.peer.hash, record.peer.endpoint) && conn.pending.is_none(),
+            "peer browse connection differs from admitted request"
+        );
+        if conn.allows {
+            state.attach_search(self.search_id, session.id);
+        } else {
+            state.finish(self.search_id, PeerBrowseStatus::Denied, now);
+        }
+        self.attached = true;
+        Ok(())
+    }
+
+    pub(in crate::ed2k_tcp) fn pending(&self) -> bool {
+        self.registry.state.lock().is_ok_and(|mut state| {
+            state.expire(Instant::now());
+            state
+                .searches
+                .get(&self.search_id)
+                .is_some_and(|record| record.status == PeerBrowseStatus::Pending)
+        })
+    }
+
+    pub(in crate::ed2k_tcp) fn finish(&self, status: PeerBrowseStatus) {
+        if let Ok(mut state) = self.registry.state.lock() {
+            state.finish(self.search_id, status, Instant::now());
+        }
+    }
+}
+
+impl Drop for PeerBrowseDial {
+    fn drop(&mut self) {
+        if !self.attached {
+            self.finish(PeerBrowseStatus::Disconnected);
+        }
     }
 }
 
@@ -526,7 +672,7 @@ impl PeerBrowseRegistry {
         state.expire(Instant::now());
         let search = state.connections.get(&connection)?.pending?;
         let record = state.searches.get(&search)?;
-        if matches!(record.phase, Phase::Queued) {
+        if matches!(record.phase, Phase::Connecting | Phase::Queued) {
             return None;
         }
         Some(ReplyTarget {
@@ -745,7 +891,7 @@ mod tests {
         let reg = PeerBrowseRegistry::default();
         let mut guard = session(&reg, false);
         let id = reg.start(Some(HASH), endpoint()).unwrap().search_id;
-        assert!(reg.pending(Some(HASH), endpoint()));
+        assert!(reg.peer_state(Some(HASH), endpoint()).1);
         let duplicate = reg.start(None, endpoint()).unwrap();
         assert_eq!(duplicate.search_id, id);
         assert!(duplicate.already_pending);
@@ -764,9 +910,36 @@ mod tests {
         assert_eq!(page.total, 2);
         assert_eq!(page.status, PeerBrowseStatus::Complete);
         assert_eq!(page.files[0].file, file(2));
-        assert!(!reg.pending(Some(HASH), endpoint()));
+        assert!(!reg.peer_state(Some(HASH), endpoint()).1);
         assert!(
             reg.page_for_peer(Some([8; 16]), endpoint(), id, 0, 8)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn hashless_reservation_survives_hash_discovery_until_the_listing_is_bound() {
+        let reg = PeerBrowseRegistry::default();
+        let (start, dial) = reg.start_or_dial(None, endpoint(), true).unwrap();
+        let mut dial = dial.unwrap();
+        let id = start.search_id;
+        assert_eq!(reg.peer_state(Some(HASH), endpoint()), (false, true));
+        let (duplicate, new_dial) = reg.start_or_dial(Some(HASH), endpoint(), true).unwrap();
+        assert!(new_dial.is_none() && duplicate.already_pending);
+        assert_eq!(duplicate.search_id, id);
+        assert!(
+            reg.page_for_peer(Some(HASH), endpoint(), id, 0, 1)
+                .is_some()
+        );
+
+        let _guard = session(&reg, false);
+        dial.attach(&_guard).unwrap();
+        assert!(
+            reg.page_for_peer(Some(HASH), endpoint(), id, 0, 1)
+                .is_some()
+        );
+        assert!(
+            reg.page_for_peer(Some([8; 16]), endpoint(), id, 0, 1)
                 .is_none()
         );
     }
@@ -842,7 +1015,7 @@ mod tests {
         let reg = PeerBrowseRegistry::default();
         let mut guard = session(&reg, false);
         guard.update(false, false, Ed2kStringEncoding::Legacy);
-        assert!(!reg.supports(Some(HASH), endpoint()));
+        assert!(!reg.peer_state(Some(HASH), endpoint()).0);
         assert!(reg.start(Some(HASH), endpoint()).is_err());
         guard.update(true, false, Ed2kStringEncoding::Legacy);
         let id = reg.start(Some(HASH), endpoint()).unwrap().search_id;

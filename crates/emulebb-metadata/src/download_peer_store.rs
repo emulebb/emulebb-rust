@@ -47,6 +47,7 @@ pub struct MetadataDownloadPeerChange {
 pub struct MetadataDownloadSourceEntry {
     pub id: i64,
     pub source: MetadataTransferSource,
+    pub route: Option<MetadataDownloadSourceRoute>,
     pub reported_file_names: Vec<MetadataTransferFileNameObservation>,
     pub reported_file_names_has_more: bool,
 }
@@ -87,6 +88,20 @@ pub enum MetadataDownloadSourceRoute {
         client_id: u32,
         server: SocketAddrV4,
     },
+}
+
+fn download_source_route(
+    row: &rusqlite::Row<'_>,
+    first: usize,
+) -> rusqlite::Result<Option<MetadataDownloadSourceRoute>> {
+    let Some(server_ip) = row.get::<_, Option<u32>>(first + 1)? else {
+        return Ok(None);
+    };
+    let server = SocketAddrV4::new(Ipv4Addr::from(server_ip), row.get(first + 2)?);
+    Ok(Some(match row.get::<_, Option<u32>>(first)? {
+        Some(client_id) => MetadataDownloadSourceRoute::ServerLowId { client_id, server },
+        None => MetadataDownloadSourceRoute::DirectWithServer(server),
+    }))
 }
 
 #[derive(Debug)]
@@ -582,24 +597,13 @@ impl MetadataStore {
             } else {
                 Some(hash.as_blob()?.try_into()?)
             };
-            let route = if let Some(server_ip) = row.get::<_, Option<u32>>(6)? {
-                let server = SocketAddrV4::new(Ipv4Addr::from(server_ip), row.get(7)?);
-                Some(match row.get::<_, Option<u32>>(5)? {
-                    Some(client_id) => {
-                        MetadataDownloadSourceRoute::ServerLowId { client_id, server }
-                    }
-                    None => MetadataDownloadSourceRoute::DirectWithServer(server),
-                })
-            } else {
-                None
-            };
             result.push(MetadataDownloadSourceEndpoint {
                 id: row.get(0)?,
                 ip: ip.parse()?,
                 tcp_port: row.get(2)?,
                 user_hash: hash,
                 connect_options: row.get(4)?,
-                route,
+                route: download_source_route(row, 5)?,
             });
         }
         Ok(result)
@@ -714,7 +718,8 @@ impl MetadataStore {
             ),
         };
         let sql = format!(
-            "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.connect_options,s.file_comment,s.file_rating
+            "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.connect_options,s.file_comment,s.file_rating,
+                    s.low_client_id,s.server_ip,s.server_port
             FROM download_job_sources s INDEXED BY {index} JOIN download_jobs j ON j.id=s.job_id
             WHERE s.job_id=?1 AND s.id>?2 AND j.execution_generation=?3 AND j.removed_at_s IS NULL
             {predicate} ORDER BY s.id LIMIT ?4"
@@ -759,6 +764,7 @@ impl MetadataStore {
             result.push(MetadataDownloadSourceEntry {
                 id: row.get(0)?,
                 source,
+                route: download_source_route(row, 7)?,
                 reported_file_names,
                 reported_file_names_has_more,
             });

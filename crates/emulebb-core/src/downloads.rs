@@ -273,8 +273,9 @@ impl EmulebbCore {
         {
             let registry = self.ed2k_transfers.peer_browse_registry();
             let user_hash = crate::parse_ban_hash(source.user_hash.as_deref());
-            source.view_shared_files = registry.supports(user_hash, endpoint);
-            source.shared_files_request_pending = registry.pending(user_hash, endpoint);
+            let (supports_browse, pending) = registry.peer_state(user_hash, endpoint);
+            source.view_shared_files = supports_browse;
+            source.shared_files_request_pending = pending;
         }
         crate::apply_download_source_stats(
             &self.ed2k_transfers,

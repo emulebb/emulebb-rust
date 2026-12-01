@@ -157,7 +157,10 @@ async fn accepted_probe_preserves_listener_ownership_without_hydration_or_payloa
                 page.status,
                 crate::ed2k_tcp::browse::requests::PeerBrowseStatus::Complete
             );
-            assert!(browse.supports(Some([0x42; 16]), peer_addr));
+            assert_eq!(
+                browse.peer_state(Some([0x42; 16]), peer_addr),
+                (true, false)
+            );
         }
         assert_eq!(
             runtime.download_resource_snapshot().resident_bytes,

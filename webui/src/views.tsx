@@ -471,7 +471,8 @@ export function DownloadsView(props: DownloadsViewProps) {
           {sources.map((source) => {
             const peer = source.clientId ?? "";
             const path = `downloads/${selectedId}/sources/${encodeSegment(peer)}/operations`;
-            const canBrowse = Boolean(peer && source.viewSharedFiles);
+            const reachableRememberedSource = source.downloadState === "remembered" && !source.lowId && Boolean(source.port);
+            const canBrowse = Boolean(peer && (source.viewSharedFiles || source.sharedFilesRequestPending || reachableRememberedSource));
             const browseTitle = !canBrowse ? "Shared-file browsing unavailable" : source.sharedFilesRequestPending ? "View browse progress" : "Browse shared files";
             return <tr key={peer}>
             <td>{source.userName ?? peer}</td><td><StatusPill value={source.downloadState ?? "unknown"} /></td><td>{formatRate(source.downloadRateBytesPerSecond)}</td>

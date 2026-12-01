@@ -70,13 +70,22 @@ impl BrowsePeer {
         } else {
             SocketAddr::new(remote.ip(), self.listen_port)
         };
-        *session = runtime.peer_browse_registry().register(
+        *session = self.register(runtime, user_hash, endpoint);
+    }
+
+    pub(super) fn register(
+        self,
+        runtime: &Ed2kTransferRuntime,
+        user_hash: [u8; 16],
+        endpoint: SocketAddr,
+    ) -> Option<PeerBrowseSession> {
+        runtime.peer_browse_registry().register(
             user_hash,
             endpoint,
             self.allows_browse,
             self.supports_dirs,
             self.encoding.strings,
-        );
+        )
     }
 
     pub(super) fn update(self, session: &PeerBrowseSession) {

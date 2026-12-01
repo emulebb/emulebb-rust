@@ -27,6 +27,7 @@ fn populated_download_source() -> DownloadSource {
         ip: "192.0.2.10".to_string(),
         tcp_port: 4662,
         endpoint: "192.0.2.10:4662".to_string(),
+        connect_options: Some(3),
         file_comment: "helpful".to_string(),
         file_rating: 4,
         banned: true,

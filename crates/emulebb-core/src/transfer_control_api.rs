@@ -1,6 +1,9 @@
 use super::*;
 
-use emulebb_ed2k::ed2k_tcp::{PeerBrowsePage, PeerBrowseStart};
+use emulebb_ed2k::{
+    ed2k_tcp::{PeerBrowseDialOptions, PeerBrowsePage, PeerBrowseStart, browse_disconnected_peer},
+    networking::EgressBinding,
+};
 
 impl EmulebbCore {
     pub async fn browse_download_source(
@@ -11,17 +14,62 @@ impl EmulebbCore {
         let Some(source) = self.download_source(id, client_id).await? else {
             return Ok(None);
         };
-        ensure!(
-            source.view_shared_files,
-            "transfer source is not connected for shared-file browsing"
-        );
-        self.ed2k_transfers
-            .peer_browse_registry()
-            .start(
-                parse_ban_hash(source.user_hash.as_deref()),
-                source.endpoint.parse()?,
-            )
-            .map(Some)
+        let endpoint: std::net::SocketAddrV4 = source.endpoint.parse()?;
+        let user_hash = parse_ban_hash(source.user_hash.as_deref());
+        let registry = self.ed2k_transfers.peer_browse_registry();
+        ensure!(!source.banned, "transfer source is banned");
+        let network = self.ed2k_network.as_ref().filter(|network| {
+            let reachability = self.ed2k_reachability.snapshot();
+            !self.vpn_guard_status().startup_blocked
+                && !network.ip_filter.is_filtered(*endpoint.ip())
+                && user_hash != Some(network.user_hash)
+                && endpoint != std::net::SocketAddrV4::new(network.bind_ip, network.listen_port)
+                && !reachability.public_ip().is_some_and(|public_ip| {
+                    endpoint
+                        == std::net::SocketAddrV4::new(
+                            public_ip,
+                            reachability.advertised_tcp_port(network.listen_port),
+                        )
+                })
+        });
+        // Keep the runtime generation live until the supervisor admits the
+        // job-independent browse task. It then owns cancellation on disconnect.
+        let runtime = self.ed2k_runtime.lock().await;
+        let can_dial = network.is_some()
+            && runtime.is_some()
+            && Ed2kFoundSource::can_dial_directly(source.low_id, source.connect_options, user_hash)
+            && endpoint.port() != 0
+            && !endpoint.ip().is_unspecified()
+            && !endpoint.ip().is_multicast()
+            && !endpoint.ip().is_broadcast();
+        let (start, dial) = registry.start_or_dial(user_hash, endpoint.into(), can_dial)?;
+        if let Some(dial) = dial {
+            let network = network.expect("direct browse requires the network configuration");
+            let hello = self.ed2k_hello_identity(network);
+            let secure_ident = Arc::clone(&network.secure_ident);
+            let transfers = Arc::clone(&self.ed2k_transfers);
+            let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
+            let connect_timeout = Duration::from_secs(network.ed2k.connect_timeout_secs.max(10));
+            let peer_connect_options = source.connect_options;
+            self.ed2k_download_tasks.spawn(move |shutdown| async move {
+                let options = PeerBrowseDialOptions {
+                    binding,
+                    endpoint,
+                    expected_hash: user_hash,
+                    peer_connect_options,
+                    hello,
+                    secure_ident: &secure_ident,
+                    runtime: &transfers,
+                    connect_timeout,
+                };
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {},
+                    () = browse_disconnected_peer(dial, options) => {},
+                }
+            });
+        }
+        Ok(Some(start))
     }
 
     pub async fn download_source_browse_page(

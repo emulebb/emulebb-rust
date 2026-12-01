@@ -47,6 +47,100 @@ pub(crate) fn local_preparation_core(
 }
 
 #[tokio::test]
+async fn stopped_download_browses_a_disconnected_hashless_link_source() {
+    use emulebb_ed2k::ed2k_tcp::PeerBrowseStatus;
+    use emulebb_metadata::DownloadIntent;
+
+    let root = unique_runtime_dir("stopped-link-source-browse");
+    let library = root.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(library.join("Sample.bin"), [0x61; 2048]).unwrap();
+    let (seed, network) = local_preparation_core(&root.join("seed"), [0x61; 16], None);
+    seed.create_library_root(&library.to_string_lossy(), false)
+        .await
+        .unwrap()
+        .unwrap();
+    let shares = seed.reload_shared_directories().await.unwrap();
+    let hash = shares
+        .iter()
+        .find(|share| share.name == "Sample.bin")
+        .unwrap()
+        .hash
+        .clone();
+    drop(shares);
+    seed.connect_ed2k().await.unwrap();
+
+    let endpoint = format!("127.0.0.1:{}", network.listen_port);
+    let (requester, _) = local_preparation_core(&root.join("requester"), [0x62; 16], None);
+    requester.connect_ed2k().await.unwrap();
+    let (_, admitted) = requester
+        .create_download(DownloadCreate {
+            source: DownloadCreateSource::Ed2kLink {
+                link: format!("ed2k://|file|Sample.bin||{hash}|sources,{endpoint}|/"),
+            },
+            intent: DownloadIntent::Stopped,
+            category: None,
+            redownload: false,
+        })
+        .await
+        .unwrap();
+    let id = admitted.id;
+    let source = requester
+        .download_source(id, &endpoint)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.download_state, "remembered");
+    assert!(source.user_hash.is_none());
+    assert!(!source.view_shared_files);
+    drop(source);
+    let before = requester
+        .ed2k_transfers
+        .download_job(id)
+        .await
+        .unwrap()
+        .unwrap();
+    let start = requester
+        .browse_download_source(id, &endpoint)
+        .await
+        .unwrap()
+        .unwrap();
+    let page = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let page = requester
+                .download_source_browse_page(id, &endpoint, start.search_id, 0, 10)
+                .await
+                .unwrap()
+                .unwrap();
+            if page.status != PeerBrowseStatus::Pending {
+                break page;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(page.status, PeerBrowseStatus::Complete);
+    assert_eq!(page.total, 1);
+    let row = &page.files[0].file;
+    assert_eq!(row.file_hash.to_string(), hash);
+    assert_eq!(row.file_size, 2048);
+    assert_eq!(row.display_name, "Sample.bin");
+    let after = requester
+        .ed2k_transfers
+        .download_job(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.intent, DownloadIntent::Stopped);
+    assert_eq!(after.token, before.token);
+    assert_eq!(after.expected_size_bytes, None);
+    drop((before, after, admitted));
+    requester.disconnect_ed2k().await.unwrap();
+    seed.disconnect_ed2k().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_probe_capacity_refusal_releases_only_its_exact_core_reservation() {
     use emulebb_ed2k::{
         ed2k_tcp::{Ed2kPeerProbeOptions, Ed2kPeerProbeOutcome, probe_file_from_peer},

@@ -55,6 +55,7 @@ use super::{
     next_download_read_timeout, pump_aich_recovery_requests, pump_download_request_window,
     reconcile_download_manifest_metadata,
 };
+mod browse_dial;
 mod notify;
 mod parts;
 mod probe;
@@ -63,6 +64,7 @@ mod secure_ident;
 mod startup;
 mod state;
 
+pub use browse_dial::{PeerBrowseDialOptions, browse_disconnected_peer};
 use parts::{DownloadPartPacket, handle_download_part_packet};
 pub(in crate::ed2k_tcp) use probe::{
     AcceptedFileProbeOptions, AcceptedFileProbeOutcome, probe_accepted_file,

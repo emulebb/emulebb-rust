@@ -77,7 +77,8 @@ pub(in crate::ed2k_tcp) use codec::{
 // availability-returning variants above.
 pub(in crate::ed2k_tcp) use aich_salvage::handle_aich_recovery_answer;
 pub use browse::requests::{
-    PeerBrowsePage, PeerBrowseRegistry, PeerBrowseResult, PeerBrowseStart, PeerBrowseStatus,
+    PeerBrowseDial, PeerBrowsePage, PeerBrowseRegistry, PeerBrowseResult, PeerBrowseStart,
+    PeerBrowseStatus,
 };
 pub use buddy_link::{BuddyLinkEnd, OutboundBuddyLinkOptions, run_outbound_buddy_link};
 #[cfg(test)]
@@ -102,6 +103,7 @@ use codec::{
     encode_sending_part, encode_shared_browse_denied_answer,
 };
 pub(in crate::ed2k_tcp) use download::PendingCompressedPart;
+pub use download::session::{PeerBrowseDialOptions, browse_disconnected_peer};
 #[cfg(test)]
 pub(in crate::ed2k_tcp) use download::{DownloadSessionOptions, drive_download_session};
 #[cfg(test)]

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/preact";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { RestClient, RestError, type DownloadSummary } from "../../src/api";
@@ -9,6 +9,36 @@ afterEach(() => {
 });
 
 describe("DownloadsView", () => {
+  it("browses a remembered direct source without an active transfer session", async () => {
+    const client = new RestClient();
+    const download = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped" };
+    const sources = [
+      { clientId: "direct", userName: "Direct source", downloadState: "remembered", port: 4662, lowId: false, viewSharedFiles: false },
+      { clientId: "lowid", userName: "LowID source", downloadState: "remembered", port: 4662, lowId: true, viewSharedFiles: false },
+    ];
+    vi.spyOn(client, "getPage").mockImplementation(async (path) => ({
+      data: path.startsWith("downloads?") ? [download] : sources,
+      meta: { apiVersion: "v1", nextCursor: null, hasMore: false },
+    }));
+    vi.spyOn(client, "get").mockImplementation(async (path) => path === "downloads/1" ? download : {
+      status: "complete", searchId: "7", total: 1, offset: 0,
+      files: [{ displayName: "Canary.bin", sizeBytes: 8, fileHash: download.hash, directory: null }],
+    });
+    const post = vi.spyOn(client, "post").mockResolvedValue({ ok: true, alreadyPending: false, searchId: "7" });
+    render(<DownloadsView categories={[]} client={client} refreshGeneration={0} run={async (operation) => { await operation(); }} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sample.bin" }));
+    const disclosure = screen.getByText("Sources").closest("details")!;
+    disclosure.open = true;
+    fireEvent(disclosure, new Event("toggle"));
+
+    const direct = await screen.findByRole("row", { name: /Direct source/ });
+    const lowId = screen.getByRole("row", { name: /LowID source/ });
+    expect(within(lowId).getByRole("button", { name: "Shared-file browsing unavailable" })).toBeDisabled();
+    fireEvent.click(within(direct).getByRole("button", { name: "Browse shared files" }));
+    expect(await screen.findByText("Canary.bin")).toBeVisible();
+    expect(post).toHaveBeenCalledWith("downloads/1/sources/direct/operations/browse");
+  });
+
   it.each([
     ["network", "Waiting for network"],
     ["sources", "Waiting for useful sources"],
