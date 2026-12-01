@@ -72,7 +72,7 @@ impl MetadataDownloadPatch {
         }) {
             return Err(DownloadPatchError::InvalidName);
         }
-        if size_bytes.is_some_and(|size| size == 0 || i64::try_from(size).is_err()) {
+        if size_bytes.is_some_and(|size| !(1..=crate::ED2K_MAX_FILE_SIZE).contains(&size)) {
             return Err(DownloadPatchError::InvalidSize);
         }
         if category_id.flatten().is_some_and(|id| id <= 0) {

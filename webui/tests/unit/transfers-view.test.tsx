@@ -114,8 +114,8 @@ describe("DownloadsView", () => {
     await waitFor(() => expect(patch).toHaveBeenLastCalledWith("downloads/1", { category: null }));
   });
 
-  it("prefills an encoded external link, waits for submission and consumes the fragment", async () => {
-    const link = "ed2k://|file|Sample%20%26%20Guide.bin|42|00112233445566778899aabbccddeeff|/";
+  it.each(["42", ""])("prefills an encoded external link with size %j and submits only on confirmation", async (size) => {
+    const link = `ed2k://|file|Sample%20%26%20Guide.bin|${size}|00112233445566778899aabbccddeeff|/`;
     window.history.replaceState(null, "", `/downloads#ed2k=${encodeURIComponent(link)}`);
     const client = new RestClient();
     vi.spyOn(client, "getPage").mockResolvedValue({ data: [{ id: "1", hash: "00112233445566778899aabbccddeeff", name: "Sample.bin", category: "Sample-Category", progress: 0, state: "stopped", intent: "stopped" }], meta: { apiVersion: "2.0.0", nextCursor: null, hasMore: false } });

@@ -6925,7 +6925,7 @@ fn ed2k_part_count(size_bytes: u64) -> u32 {
 struct ParsedEd2kLink {
     file_hash: String,
     name: String,
-    size_bytes: u64,
+    size_bytes: Option<u64>,
     aich_root: Option<[u8; 20]>,
     sources: Vec<Ed2kSourceHint>,
 }
@@ -6954,6 +6954,16 @@ fn parse_ed2k_link(link: &str) -> Result<ParsedEd2kLink> {
         .split('|')
         .collect::<Vec<_>>();
     anyhow::ensure!(parts.len() >= 3, "invalid ED2K file link");
+    let size_bytes = if parts[1].is_empty() {
+        None
+    } else {
+        let size = parts[1].parse::<u64>().context("invalid ED2K file size")?;
+        ensure!(
+            (1..=emulebb_metadata::ED2K_MAX_FILE_SIZE).contains(&size),
+            "unsupported ED2K download size"
+        );
+        Some(size)
+    };
     let sections = &parts[3..];
     Ok(ParsedEd2kLink {
         file_hash: parts[2].to_ascii_lowercase(),
@@ -6961,7 +6971,7 @@ fn parse_ed2k_link(link: &str) -> Result<ParsedEd2kLink> {
             .decode_utf8()
             .context("ED2K file name is not valid UTF-8")?
             .into_owned(),
-        size_bytes: parts[1].parse()?,
+        size_bytes,
         aich_root: parse_ed2k_link_aich_root(sections.iter().copied())?,
         sources: parse_ed2k_link_sources(sections.iter().copied()),
     })

@@ -26,7 +26,7 @@ impl EmulebbCore {
                 (
                     parsed.file_hash,
                     parsed.name,
-                    Some(parsed.size_bytes),
+                    parsed.size_bytes,
                     parsed.aich_root.map(hex::encode),
                     parsed.sources,
                 )

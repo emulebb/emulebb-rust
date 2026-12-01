@@ -124,6 +124,37 @@ async fn conflicting_size_returns_conflict_and_link_source_is_parsed_server_side
 }
 
 #[tokio::test]
+async fn blank_size_ed2k_link_queues_then_accepts_one_supported_size() {
+    let app = test_router();
+    let uri = "/api/v1/downloads";
+    let hash = "35".repeat(16);
+    let link = |size: &str| {
+        json!({
+            "source": {"type": "ed2k-link", "link": format!("ed2k://|file|Unknown.bin|{size}|{hash}|/")}
+        })
+    };
+    let (status, created) = request(&app, "POST", uri, Some(link(""))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["data"]["sizeBytes"], Value::Null);
+    assert_eq!(created["data"]["state"], "waiting-metadata");
+    let job = format!("{uri}/{}", created["data"]["id"].as_str().unwrap());
+
+    for size in [0, emulebb_metadata::ED2K_MAX_FILE_SIZE + 1] {
+        let (status, result) = request(&app, "PATCH", &job, Some(json!({"sizeBytes": size}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        let (status, result) = request(&app, "POST", uri, Some(link(&size.to_string()))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    }
+    let (status, result) = request(&app, "PATCH", &job, Some(json!({"sizeBytes": 8192}))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{result}");
+    let (status, result) = request(&app, "POST", uri, Some(link("8193"))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    let (status, result) = request(&app, "GET", &job, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["data"]["sizeBytes"], 8192);
+}
+
+#[tokio::test]
 async fn newest_id_pages_have_scoped_opaque_continuation_and_independent_evidence() {
     let app = test_router();
     for hash in 1..=5 {

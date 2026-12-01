@@ -1517,6 +1517,55 @@ async fn a_late_worker_refresh_cannot_overwrite_a_durable_stop() {
 }
 
 #[tokio::test]
+async fn blank_size_link_reopens_waiting_for_metadata_and_keeps_its_job_id() {
+    let root = unique_runtime_dir("core-unknown-link-restart");
+    let db = root.join("metadata.sqlite");
+    let open = || {
+        EmulebbCore::new(
+            "test",
+            FileIndex::open(&db).unwrap(),
+            root.join("transfers"),
+        )
+        .unwrap()
+    };
+    let core = open();
+    let (created, download) = core
+        .create_download(link_download(
+            "ed2k://|file|Unknown.bin||00112233445566778899aabbccddeeff|/",
+            DownloadIntent::Started,
+        ))
+        .await
+        .unwrap();
+    assert!(created);
+    assert_eq!(download.size_bytes, None);
+    assert_eq!(download.state, DownloadState::WaitingMetadata);
+    let id = download.id;
+    drop(download);
+    drop(core);
+
+    let core = open();
+    let reopened = core.download_detail(id).await.unwrap().unwrap();
+    assert_eq!(reopened.summary.id, id);
+    assert_eq!(reopened.summary.size_bytes, None);
+    assert_eq!(reopened.summary.state, DownloadState::WaitingMetadata);
+    drop(reopened);
+    let mutation = core
+        .patch_download(
+            id,
+            DownloadUpdate {
+                size_bytes: Some(8192),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(mutation, DownloadChange::Changed);
+    let resolved = core.download_detail(id).await.unwrap().unwrap();
+    assert_eq!(resolved.summary.size_bytes, Some(8192));
+    assert_eq!(resolved.summary.state, DownloadState::Queued);
+}
+
+#[tokio::test]
 async fn stopped_job_survives_restart_and_an_explicit_start_reuses_its_identity() {
     let root = unique_runtime_dir("core-stopped-restart");
     let db = root.join("metadata.sqlite");
