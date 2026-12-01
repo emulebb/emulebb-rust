@@ -1,8 +1,18 @@
 //! Cached library root resources; reads never inspect the filesystem.
 use crate::{EmulebbCore, LibraryReply};
 use anyhow::{Result, ensure};
-use emulebb_metadata::MetadataLibraryRootPage;
+use emulebb_metadata::{MetadataLibraryRoot, MetadataLibraryRootPage};
 use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum LibraryRootWatchState {
+    Disabled,
+    Starting,
+    Watching,
+    Degraded,
+    Reconciling,
+}
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -10,6 +20,7 @@ pub struct LibraryRoot {
     pub id: String,
     pub path: String,
     pub watch_enabled: bool,
+    pub watch_state: LibraryRootWatchState,
     pub scan_required: bool,
     pub managed: bool,
     pub accessible: bool,
@@ -18,12 +29,16 @@ pub struct LibraryRoot {
     pub last_scanned_at: Option<i64>,
 }
 
-impl From<emulebb_metadata::MetadataLibraryRoot> for LibraryRoot {
-    fn from(root: emulebb_metadata::MetadataLibraryRoot) -> Self {
+impl LibraryRoot {
+    pub(crate) fn from_record(
+        root: MetadataLibraryRoot,
+        watch_state: LibraryRootWatchState,
+    ) -> Self {
         Self {
             id: root.id.to_string(),
             path: emulebb_metadata::NativePath::from(root.path).display_path(),
             watch_enabled: root.watch_enabled,
+            watch_state,
             scan_required: root.scan_required,
             managed: root.managed,
             accessible: root.accessible,
@@ -51,7 +66,7 @@ pub(crate) enum Query {
     Page { after: i64, limit: usize },
 }
 pub(crate) enum Value {
-    Root(Option<LibraryRoot>),
+    Root(Option<MetadataLibraryRoot>),
     Page(MetadataLibraryRootPage),
 }
 
@@ -63,7 +78,22 @@ impl EmulebbCore {
             reload_progress: self.shared_directory_reload_progress(),
         }
     }
+    pub fn project_library_root(&self, root: MetadataLibraryRoot) -> LibraryRoot {
+        let watch_state = crate::shared_dir_monitor::library_root_watch_state(self, &root);
+        LibraryRoot::from_record(root, watch_state)
+    }
+
     pub async fn library_root(&self, id: i64) -> Result<LibraryReply<Option<LibraryRoot>>> {
+        Ok(self
+            .native_library_root(id)
+            .await?
+            .map(|root| root.map(|record| self.project_library_root(record))))
+    }
+
+    pub(crate) async fn native_library_root(
+        &self,
+        id: i64,
+    ) -> Result<LibraryReply<Option<MetadataLibraryRoot>>> {
         ensure!(id > 0, "root id must be positive");
         let owner = self
             .persistence_owner
@@ -88,7 +118,11 @@ impl EmulebbCore {
             .native_library_root_page(after, limit)
             .await?
             .map(|page| LibraryRootPage {
-                roots: page.items.into_iter().map(Into::into).collect(),
+                roots: page
+                    .items
+                    .into_iter()
+                    .map(|root| self.project_library_root(root))
+                    .collect(),
                 total: page.total,
                 next_id: page.next_id,
             }))

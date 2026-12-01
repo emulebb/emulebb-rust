@@ -16,6 +16,10 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
+mod watch_recovery;
+use watch_recovery::WatchRecovery;
+pub(crate) use watch_recovery::queue_watch_recovery;
+
 mod root_paths;
 pub(crate) use root_paths::SharedRootPaths;
 
@@ -792,13 +796,19 @@ pub(crate) fn collect_shared_directory_files(
     root: &Path,
     output: &mut Vec<ScannedSharedFile>,
 ) -> Result<usize> {
-    collect_shared_directory_files_with_policy(root, output, &SharedFileIgnorePolicy::default())
+    collect_shared_directory_files_with_policy(
+        root,
+        output,
+        &SharedFileIgnorePolicy::default(),
+        false,
+    )
 }
 
 fn collect_shared_directory_files_with_policy(
     root: &Path,
     output: &mut Vec<ScannedSharedFile>,
     policy: &SharedFileIgnorePolicy,
+    strict: bool,
 ) -> Result<usize> {
     // Resolve the physical disk once per configured root. On a 100k-file
     // library this avoids 100k volume opens + disk-extent IOCTLs, while every
@@ -828,6 +838,7 @@ fn collect_shared_directory_files_with_policy(
     {
         let entry = match entry {
             Ok(entry) => entry,
+            Err(error) if strict => return Err(error).context("incomplete watched-root walk"),
             Err(error) => {
                 skipped_intake_count.set(skipped_intake_count.get() + 1);
                 tracing::warn!(
@@ -841,6 +852,9 @@ fn collect_shared_directory_files_with_policy(
         if entry.file_type().is_file() {
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
+                Err(error) if strict => {
+                    return Err(error).context("failed to stat watched-root candidate");
+                }
                 Err(error) => {
                     skipped_intake_count.set(skipped_intake_count.get() + 1);
                     tracing::warn!(
@@ -858,6 +872,10 @@ fn collect_shared_directory_files_with_policy(
             let path = entry.into_path();
             let (key, file_size, source_fingerprint) =
                 Ed2kTransferRuntime::scanned_source_identity_from_metadata(&path, &metadata);
+            anyhow::ensure!(
+                !strict || source_fingerprint.is_some(),
+                "failed to identify watched-root candidate"
+            );
             output.push(ScannedSharedFile {
                 path,
                 key,
@@ -1028,7 +1046,12 @@ pub(crate) async fn scan_shared_directory_roots(
                 continue;
             }
             let mut collected = Vec::new();
-            match collect_shared_directory_files_with_policy(&root_path, &mut collected, &policy) {
+            match collect_shared_directory_files_with_policy(
+                &root_path,
+                &mut collected,
+                &policy,
+                false,
+            ) {
                 Ok(skipped) => {
                     skipped_intake_count += skipped;
                     let mut members = Vec::with_capacity(collected.len());
@@ -1409,20 +1432,32 @@ async fn plan_incremental_reload(
     core: &EmulebbCore,
     files: Vec<ScannedSharedFile>,
 ) -> Result<ReloadPlan> {
-    plan_incremental_reload_with_pruning(core, files, true).await
+    plan_incremental_reload_for(core, files, ReloadScope::Full).await
 }
 
-async fn plan_incremental_reload_with_pruning(
+enum ReloadScope {
+    Full,
+    Bootstrap,
+    WatchRecovery,
+}
+
+async fn plan_incremental_reload_for(
     core: &EmulebbCore,
     files: Vec<ScannedSharedFile>,
-    prune_missing_sources: bool,
+    scope: ReloadScope,
 ) -> Result<ReloadPlan> {
     let metadata = core.metadata_store.clone();
-    let failure_entries = load_shared_source_failures(core).await?;
+    let failure_entries = if matches!(scope, ReloadScope::WatchRecovery) {
+        // A recovery attempt can repair transient failures on unchanged
+        // files. Reuse verified fingerprints before taking any payload reads.
+        Vec::new()
+    } else {
+        load_shared_source_failures(core).await?
+    };
     tokio::task::spawn_blocking(move || {
         // WHY: a warm scan already retains the catalog and current inventory.
         // Keep only compact pruning identities; read fingerprints by path.
-        let original_identities = if prune_missing_sources {
+        let original_identities = if matches!(scope, ReloadScope::Full) {
             metadata.local_reload_identities()?
         } else {
             Vec::new()
@@ -2028,6 +2063,8 @@ pub(crate) struct ReloadControl {
 struct ReloadState {
     reservations: usize,
     pending: bool,
+    recovery: Option<WatchRecovery>,
+    recovery_running: bool,
     running: bool,
     sealed: bool,
     join_failed: bool,
@@ -2069,12 +2106,20 @@ impl Drop for ReloadReservation {
     }
 }
 
+enum ReloadWork {
+    Full,
+    Recover(WatchRecovery),
+    Idle,
+    Wait,
+}
+
 fn start_reload_worker(core: &EmulebbCore, state: &mut ReloadState) {
     // Lock order is control state, then task slot. No join holds either lock
     // across an await; the async join gate only serializes drain callers.
     let mut slot = core.shared_reload_task.task.lock().unwrap();
     if state.running && slot.as_ref().is_some_and(|task| task.is_finished()) {
         state.running = false;
+        state.recovery_running = false;
     }
     if state.running {
         return;
@@ -2100,28 +2145,41 @@ fn start_reload_worker(core: &EmulebbCore, state: &mut ReloadState) {
                 let mut state = core.shared_reload_control.state.lock().unwrap();
                 if state.sealed {
                     state.pending = false;
+                    state.recovery.take();
                     core.shared_reload_pending.store(false, Ordering::Release);
                 }
                 if state.pending {
                     state.pending = false;
                     core.shared_reload_pending.store(false, Ordering::Release);
-                    Some(true)
+                    ReloadWork::Full
+                } else if let Some(recovery) = state.recovery.take() {
+                    state.recovery_running = true;
+                    ReloadWork::Recover(recovery)
                 } else if state.reservations == 0 {
                     state.running = false;
                     core.shared_reload_running.store(false, Ordering::Release);
-                    Some(false)
+                    ReloadWork::Idle
                 } else {
-                    None
+                    ReloadWork::Wait
                 }
             };
             match run {
-                Some(true) => {
+                ReloadWork::Full => {
                     if let Err(error) = run_shared_directories_reload_job(core.clone()).await {
                         tracing::warn!(%error, "background shared-directory reload failed");
                     }
                 }
-                Some(false) => break,
-                None => notified.await,
+                ReloadWork::Recover(recovery) => {
+                    let (settlement, result) = recovery.run(&core).await;
+                    core.shared_reload_control
+                        .state
+                        .lock()
+                        .unwrap()
+                        .recovery_running = false;
+                    let _ = settlement.send(result);
+                }
+                ReloadWork::Idle => break,
+                ReloadWork::Wait => notified.await,
             }
         }
     }));
@@ -2151,6 +2209,7 @@ pub(crate) fn seal_reload(core: &EmulebbCore) {
     let mut state = core.shared_reload_control.state.lock().unwrap();
     state.sealed = true;
     state.pending = false;
+    state.recovery.take();
     core.shared_reload_pending.store(false, Ordering::Release);
     core.shared_reload_control.wake.notify_one();
 }
@@ -2232,7 +2291,7 @@ async fn bootstrap_initial_publish_catalog(
     });
     // A bounded cohort is not authoritative for absence. Never prune persisted
     // sources until the exhaustive scan has seen the complete configured tree.
-    let plan = plan_incremental_reload_with_pruning(core, cohort.clone(), false).await?;
+    let plan = plan_incremental_reload_for(core, cohort.clone(), ReloadScope::Bootstrap).await?;
     let queued = plan.to_hash.len();
     let reused = plan.reused_shares.len();
     record_reload_progress(core, |diagnostics| {
@@ -2248,7 +2307,7 @@ async fn bootstrap_initial_publish_catalog(
         )
         .await;
     }
-    hash_reload_targets(core, plan.to_hash).await;
+    let _ = hash_reload_targets(core, plan.to_hash).await;
     for file in cohort {
         if core.lifecycle_state_name() != "running" {
             break;
@@ -2358,7 +2417,7 @@ fn merge_initial_publish_progress(
     refresh_reload_rates(diagnostics, Instant::now());
 }
 
-async fn hash_reload_targets(core: &EmulebbCore, mut to_hash: Vec<ReloadHashTarget>) {
+async fn hash_reload_targets(core: &EmulebbCore, mut to_hash: Vec<ReloadHashTarget>) -> bool {
     core.shared_hashing_count
         .store(to_hash.len() as i64, Ordering::Relaxed);
     let _guard = HashingCountGuard(core.shared_hashing_count.clone());
@@ -2393,11 +2452,13 @@ async fn hash_reload_targets(core: &EmulebbCore, mut to_hash: Vec<ReloadHashTarg
         let core = core.clone();
         workers.spawn(async move {
             let files = targets.len();
+            let mut complete = true;
             for target in targets {
                 if core.lifecycle_state_name() != "running" {
+                    complete = false;
                     break;
                 }
-                hash_one_reload_target(&core, target).await;
+                complete &= hash_one_reload_target(&core, target).await;
                 tokio::task::yield_now().await;
             }
             tracing::debug!(
@@ -2405,13 +2466,18 @@ async fn hash_reload_targets(core: &EmulebbCore, mut to_hash: Vec<ReloadHashTarg
                 files,
                 "shared-directory hashing worker finished"
             );
+            complete
         });
     }
     tracing::info!(
         workers = worker_count,
         "background shared-directory reload hash workers started"
     );
-    while workers.join_next().await.is_some() {}
+    let mut complete = true;
+    while let Some(result) = workers.join_next().await {
+        complete &= result.unwrap_or(false);
+    }
+    complete
 }
 
 async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
@@ -2518,7 +2584,7 @@ async fn run_shared_directories_reload_pass(core: &EmulebbCore) -> Result<()> {
         .await;
     }
 
-    hash_reload_targets(core, plan.to_hash).await;
+    let _ = hash_reload_targets(core, plan.to_hash).await;
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }
@@ -2589,7 +2655,7 @@ async fn run_shared_directories_reload_pass(core: &EmulebbCore) -> Result<()> {
 /// Hash and share one reloaded file, then prune a now-stale duplicate manifest
 /// and decrement the live `hashingCount`. A file that fails to hash is logged and
 /// skipped so one bad file never aborts indexing of the rest of the library.
-async fn hash_one_reload_target(core: &EmulebbCore, target: ReloadHashTarget) {
+async fn hash_one_reload_target(core: &EmulebbCore, target: ReloadHashTarget) -> bool {
     record_hash_target_started(core, &target);
     let progress_state = Arc::clone(&core.shared_directory_reload_progress);
     let progress_running = Arc::clone(&core.shared_reload_running);
@@ -2607,7 +2673,7 @@ async fn hash_one_reload_target(core: &EmulebbCore, target: ReloadHashTarget) {
         );
     });
     let source_path = target.path.clone();
-    match core
+    let succeeded = match core
         .share_native_local_file_with_progress(&target.path, None, Some(progress))
         .await
     {
@@ -2620,6 +2686,7 @@ async fn hash_one_reload_target(core: &EmulebbCore, target: ReloadHashTarget) {
             )
             .await;
             record_hash_target_finished(core, &target, Some(&share.hash), None);
+            true
         }
         Err(error) => {
             let error_message = error.to_string();
@@ -2630,9 +2697,11 @@ async fn hash_one_reload_target(core: &EmulebbCore, target: ReloadHashTarget) {
                 error = %error,
                 "failed to hash/share file during background shared-directory reload (skipping)",
             );
+            false
         }
-    }
+    };
     core.shared_hashing_count.fetch_sub(1, Ordering::Relaxed);
+    succeeded
 }
 
 async fn record_reload_target_failure(core: &EmulebbCore, target: &ReloadHashTarget, reason: &str) {

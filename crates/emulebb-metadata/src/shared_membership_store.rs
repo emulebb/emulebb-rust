@@ -574,6 +574,34 @@ impl MetadataStore {
     where
         M: Borrow<(PathBuf, PathBuf, NativeFileFingerprint)>,
     {
+        self.commit_root_memberships(root, watermark, paths, false)
+            .map(|_| ())
+    }
+
+    /// Reconcile a degraded watch only if the exact scan/loss authority is
+    /// still current. Return the identities whose committed eligibility changed.
+    pub fn recover_watched_root_memberships<M>(
+        &self,
+        root: &Path,
+        watermark: &crate::MetadataRootScanWatermark,
+        paths: impl IntoIterator<Item = M>,
+    ) -> Result<Vec<[u8; 16]>>
+    where
+        M: Borrow<(PathBuf, PathBuf, NativeFileFingerprint)>,
+    {
+        self.commit_root_memberships(root, watermark, paths, true)
+    }
+
+    fn commit_root_memberships<M>(
+        &self,
+        root: &Path,
+        watermark: &crate::MetadataRootScanWatermark,
+        paths: impl IntoIterator<Item = M>,
+        watched_recovery: bool,
+    ) -> Result<Vec<[u8; 16]>>
+    where
+        M: Borrow<(PathBuf, PathBuf, NativeFileFingerprint)>,
+    {
         let paths = paths.into_iter();
         let started = std::time::Instant::now();
         tracing::debug!(
@@ -603,9 +631,24 @@ impl MetadataStore {
             root_id == watermark.root_id,
             "root was replaced during scan"
         );
+        let catalog_revision = if watched_recovery {
+            let current = crate::library_scan_store::watched_root_recovery_watermark_on_connection(
+                &tx, root_id, root,
+            )?;
+            ensure!(current == *watermark, "watch recovery changed during scan");
+            Some(tx.query_row(
+                "SELECT revision FROM library_catalog_revision WHERE id=1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        } else {
+            None
+        };
         let now = unix_s();
         tx.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS scanned_membership_paths(path_id INTEGER PRIMARY KEY);
+            "CREATE TEMP TABLE IF NOT EXISTS scanned_membership_paths(
+                path_id INTEGER PRIMARY KEY, verified_known_file_id INTEGER
+            );
             DELETE FROM temp.scanned_membership_paths;",
         )?;
         // WHY: reservations share this transaction's snapshot. An empty table
@@ -638,15 +681,16 @@ impl MetadataStore {
                     row.get::<_, Vec<u8>>(2)?, crate::native_file::optional_identity_from_row(row, 3)?)),
             ) {
                 Ok(cached) => cached,
-                Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+                Err(rusqlite::Error::QueryReturnedNoRows) if !watched_recovery => continue,
                 Err(error) => return Err(error.into()),
             };
-            let Some(stored_fingerprint) =
-                NativeFileFingerprint::from_storage_bytes(&fingerprint_bytes)
-            else {
-                continue;
-            };
-            if !stored_fingerprint.safely_matches(current_fingerprint) {
+            let matched = NativeFileFingerprint::from_storage_bytes(&fingerprint_bytes)
+                .is_some_and(|stored| stored.safely_matches(current_fingerprint));
+            if !matched {
+                ensure!(
+                    !watched_recovery,
+                    "watched-root candidate changed since its scan"
+                );
                 continue;
             }
             let evidence =
@@ -657,8 +701,10 @@ impl MetadataStore {
             {
                 continue;
             }
-            tx.prepare_cached("INSERT OR IGNORE INTO temp.scanned_membership_paths VALUES(?1)")?
-                .execute([path_id])?;
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO temp.scanned_membership_paths(path_id) VALUES(?1)",
+            )?
+            .execute([path_id])?;
             tx.prepare_cached(
                 "INSERT INTO shared_file_memberships(
                     root_id, path_id, known_file_id, relative_path, first_seen_at_s, last_seen_at_s, removed_at_s
@@ -678,13 +724,19 @@ impl MetadataStore {
                     now
                 ],
             )?;
-            tx.prepare_cached(
+            let verified = tx.prepare_cached(
                 "INSERT INTO temp.session_verified_local_paths(path_id, verified_fingerprint)
                  VALUES (?1, ?2)
                  ON CONFLICT(path_id) DO UPDATE SET verified_fingerprint = excluded.verified_fingerprint
                  WHERE session_verified_local_paths.verified_fingerprint IS NOT excluded.verified_fingerprint")?.execute(
                 params![path_id, fingerprint_bytes],
             )?;
+            if watched_recovery && verified != 0 {
+                tx.prepare_cached(
+                    "UPDATE temp.scanned_membership_paths SET verified_known_file_id=?2 WHERE path_id=?1",
+                )?
+                .execute(params![path_id, known_file_id])?;
+            }
         }
         tx.execute(
             "UPDATE shared_file_memberships SET removed_at_s = ?2
@@ -692,7 +744,6 @@ impl MetadataStore {
               AND path_id NOT IN (SELECT path_id FROM temp.scanned_membership_paths)",
             params![root_id, now],
         )?;
-        tx.execute("DELETE FROM temp.scanned_membership_paths", [])?;
         tracing::debug!(
             phase = "membershipsBound",
             elapsed_ms = started.elapsed().as_millis(),
@@ -713,8 +764,44 @@ impl MetadataStore {
                 watermark.watch_loss_revision
             ],
         )?;
+        let changed_hashes = match catalog_revision {
+            Some(before) => {
+                let after: i64 = tx.query_row(
+                    "SELECT revision FROM library_catalog_revision WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                // WHY: the same transaction owns the revision window. It
+                // captures additions and removals without loading sibling
+                // memberships or refreshing the unchanged paths we restamped.
+                // Rollover resets older rows to zero before the first change.
+                let floor = if after < before { -1 } else { before };
+                let mut statement = tx.prepare_cached(
+                    "SELECT k.ed2k_hash FROM (
+                         SELECT known_file_id FROM library_catalog_changes
+                         INDEXED BY library_catalog_changes_revision_idx
+                         WHERE revision>?1 AND revision<=?2
+                         UNION
+                         SELECT verified_known_file_id FROM temp.scanned_membership_paths
+                         WHERE verified_known_file_id IS NOT NULL
+                     ) changed JOIN known_files k ON k.id=changed.known_file_id",
+                )?;
+                let mut rows = statement.query(params![floor, after])?;
+                let mut hashes = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let hash: Vec<u8> = row.get(0)?;
+                    hashes.push(
+                        hash.try_into()
+                            .map_err(|_| anyhow::anyhow!("invalid content hash"))?,
+                    );
+                }
+                hashes
+            }
+            None => Vec::new(),
+        };
+        tx.execute("DELETE FROM temp.scanned_membership_paths", [])?;
         tx.commit()?;
-        Ok(())
+        Ok(changed_hashes)
     }
 
     /// Withdraw a root immediately without losing cached path/hash identities.

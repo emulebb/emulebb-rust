@@ -9,7 +9,6 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use emulebb_core::LibraryRoot;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -108,7 +107,7 @@ pub(crate) async fn create_library_root(State(state): State<RestState>, body: By
     {
         Ok(Some(root)) => {
             let location = format!("/api/v1/library/roots/{}", root.id);
-            let mut response = item(StatusCode::CREATED, LibraryRoot::from(root));
+            let mut response = item(StatusCode::CREATED, state.core.project_library_root(root));
             response.headers_mut().insert(
                 header::LOCATION,
                 location.parse().expect("decimal root identity"),
@@ -143,7 +142,7 @@ pub(crate) async fn update_library_root(
         .patch_library_root_watch(id, request.watch_enabled)
         .await
     {
-        Ok(Some(root)) => item(StatusCode::OK, LibraryRoot::from(root)),
+        Ok(Some(root)) => item(StatusCode::OK, state.core.project_library_root(root)),
         Ok(None) => missing(),
         Err(error) => super::persistence::persistence_error(error),
     }
