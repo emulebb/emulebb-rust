@@ -133,6 +133,8 @@ export type DownloadEventRuntimeDiagnostics = {
 
 export type DownloadWaitingReason = "network" | "sources" | "resources";
 export type DownloadState = "queued" | "waiting-metadata" | "downloading" | "stopping" | "stopped" | "verifying" | "delivering" | "completed" | "removing" | "failed";
+export type SourceCounts = { completeSources: number; partialSources: number };
+
 export type DownloadSummary = {
   id: string;
   hash: string;
@@ -140,6 +142,7 @@ export type DownloadSummary = {
   sizeBytes: number | null;
   progress: number | null;
   downloadRateBytesPerSecond: number;
+  observedSourceCounts: SourceCounts | null;
   intent: "started" | "stopped";
   category: string | null;
   createdAt: number;
@@ -249,6 +252,7 @@ export type SearchResult = {
   sizeBytes: number | null;
   sources?: number;
   completeSources?: number;
+  reportedSourceCounts: SourceCounts | null;
   fileType?: string;
   media?: SearchResultMedia;
   extension?: string;

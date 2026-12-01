@@ -52,6 +52,7 @@ import {
   SearchItem,
   SearchResultMedia,
   SearchResult,
+  SourceCounts,
   ServerItem,
   ServerStatus,
   LibraryScan,
@@ -419,7 +420,7 @@ export function DownloadsView(props: DownloadsViewProps) {
         </form>
         {linksError && <p class="field-error">{linksError}</p>}
       </div>
-      <TableScroll label="Downloads"><table class="table table-vcenter card-table workflow-table transfers-table" aria-label="Downloads"><thead><tr><th>Name</th><th>State</th><th>Progress</th><th>Speed</th><th>Category</th><th>Actions</th></tr></thead><tbody>
+      <TableScroll label="Downloads"><table class="table table-vcenter card-table workflow-table transfers-table" aria-label="Downloads"><thead><tr><th>Name</th><th>State</th><th>Progress</th><th>Speed</th><th title="Distinct sources observed with complete or partial copies">Seeds / Peers</th><th>Category</th><th>Actions</th></tr></thead><tbody>
         {(page?.data ?? []).map((job) => <tr key={job.id} class={selectedId === job.id ? "selected-row" : ""} onClick={(event) => {
           if (event.target instanceof Element && !event.target.closest("button, select, a, input, textarea")) selectDownload(job.id);
         }}>
@@ -431,6 +432,7 @@ export function DownloadsView(props: DownloadsViewProps) {
             <span>{formatProgress(job)}</span>
           </div>}</td>
           <td class="transfer-speed">{formatRate(job.downloadRateBytesPerSecond)}</td>
+          <td><SourceCountPair counts={job.observedSourceCounts} /></td>
           <td><select class="form-select" aria-label={`Category for ${job.name}`} value={job.category ?? ""} onInput={(event) => void props.run(() => props.client.patch(`downloads/${job.id}`, { category: event.currentTarget.value || null }), "Category updated")}>
             <option value="">Uncategorized</option>{props.categories.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
           </select></td>
@@ -443,7 +445,7 @@ export function DownloadsView(props: DownloadsViewProps) {
             <Action title="Delete" icon={<Trash2 size={15} />} onClick={() => remove(job, true)} />
           </div></td>
         </tr>)}
-        {page?.data.length === 0 && <EmptyRow colSpan={6} text="No downloads." />}
+        {page?.data.length === 0 && <EmptyRow colSpan={7} text="No downloads." />}
       </tbody></table></TableScroll>
       <div class="workflow-results-pagination" role="group" aria-label="Download pages">
         <CursorControls cursor={cursor} nextCursor={page?.meta.nextCursor ?? null} loading={loading && !page} change={changePage} />
@@ -1052,8 +1054,8 @@ export function SearchView(props: SearchViewProps) {
               props.selectSearchSort(sort, order);
             }}
           >
-            <option value="sources:desc">Sources, most first</option>
-            <option value="completeSources:desc">Complete sources, most first</option>
+            <option value="sources:desc">Reported total sources, most first</option>
+            <option value="completeSources:desc">Reported complete sources, most first</option>
             <option value="rating:desc">Rating, highest first</option>
             <option value="sizeBytes:desc">Size, largest first</option>
             <option value="sizeBytes:asc">Size, smallest first</option>
@@ -1097,7 +1099,7 @@ export function SearchView(props: SearchViewProps) {
               <th scope="col"><span class="visually-hidden">Select for batch</span></th>
               <th>Name</th>
               <th>Size</th>
-              <th>Sources</th>
+              <th title="Reported complete and partial source estimates from one search observation">Seeds / Peers</th>
               <th>Rating</th>
               <th>Type</th>
               <th>Details</th>
@@ -1128,8 +1130,7 @@ export function SearchView(props: SearchViewProps) {
                 </td>
                 <td class="search-result-number">{result.sizeBytes === null ? "Unknown" : formatBytes(result.sizeBytes)}</td>
                 <td class="search-result-number">
-                  {result.sources ?? 0}
-                  <span class="search-complete-sources">{result.completeSources ?? 0} complete</span>
+                  <SourceCountPair counts={result.reportedSourceCounts} />
                 </td>
                 <td class="search-result-number">{(result.rating ?? 0) > 0 ? `${result.rating}/5` : "—"}</td>
                 <td><SearchType type={result.fileType} /></td>
@@ -3188,6 +3189,14 @@ export function LogsView(props: { logs: LogRecord[]; client: RestClient; run: Ru
       </div>
     </section>
   );
+}
+
+export function SourceCountPair({ counts }: { counts?: SourceCounts | null }) {
+  if (!counts) return <><span aria-hidden="true">—</span><span class="visually-hidden">Unknown source counts</span></>;
+  return <>
+    <span aria-hidden="true">{counts.completeSources} / {counts.partialSources}</span>
+    <span class="visually-hidden">{counts.completeSources} seeds, {counts.partialSources} peers</span>
+  </>;
 }
 
 export function DownloadStateLabel({ download }: { download: DownloadSummary }) {

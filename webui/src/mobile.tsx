@@ -9,6 +9,7 @@ import { SearchLocalDetails, SearchLocalLabels } from "./searchLocalEvidence";
 import { pathForRoute, type AppRoute, type Tab } from "./routes";
 import {
   DownloadStateLabel,
+  SourceCountPair,
   normalizeSearchQuery,
   queueSearchResult,
   searchQueryValidationError,
@@ -182,6 +183,7 @@ export function MobileDownloads(props: DownloadsViewProps) {
           : <button type="button" onClick={() => void props.run(() => props.client.controlDownloads("stop", [job.id]), "Download stopped")}>Stop</button>)}
       </div>
       <div class="phone-card-meta"><DownloadStateLabel download={job} /><span>{formatProgress(job)}</span></div>
+      <div class="phone-card-meta"><span title="Distinct sources observed with complete or partial copies">Seeds / Peers <SourceCountPair counts={job.observedSourceCounts} /></span></div>
       {job.progress !== null && <progress value={job.progress} max={1} aria-label={`Progress for ${job.name}`} />}
     </article>)}
     <PhonePages cursor={downloads.cursor} next={downloads.page?.meta.nextCursor} change={downloads.changePage} label="Download pages" />
@@ -267,7 +269,8 @@ export function MobileSearch(props: SearchViewProps) {
         <SearchLocalLabels local={result.local} />
         <PhoneSearchLocalDetails client={props.client} local={result.local} />
         <div class="phone-card-meta">
-          <span>{result.sizeBytes === null ? "Unknown size" : formatBytes(result.sizeBytes)} · {result.sources ?? 0} sources</span>
+          <span>{result.sizeBytes === null ? "Unknown size" : formatBytes(result.sizeBytes)}</span>
+          <span title="Reported complete and partial source estimates from one search observation">Seeds / Peers <SourceCountPair counts={result.reportedSourceCounts} /></span>
           {typeof status === "string" ? <span class="phone-queued">Queued</span>
             : <button type="button" class="phone-primary" disabled={typeof status === "symbol" || !props.selectedSearchId}
               onClick={() => void queueSearchResult(props, result)}>{typeof status === "symbol" ? "Queuing…" : "Download"}</button>}

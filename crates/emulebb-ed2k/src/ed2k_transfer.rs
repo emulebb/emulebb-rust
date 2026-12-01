@@ -124,7 +124,7 @@ pub use catalog::{
 pub(crate) use completion_rehash::mark_final_rehash_pending;
 pub use deliver::Ed2kDeliveryOutcome;
 use download_activity::{Ed2kDownloadActivity, Ed2kSourceActivity};
-pub use download_activity::{Ed2kLiveSource, Ed2kLiveSourceStats};
+pub use download_activity::{Ed2kLiveSource, Ed2kLiveSourceStats, Ed2kObservedSourceCounts};
 use download_coordinator::{
     DEFAULT_CONNECTION_WINDOW, DEFAULT_REASK_PACING_INTERVAL, Ed2kDownloadCoordinator,
 };

@@ -432,6 +432,7 @@ pub(crate) fn search_summary_response(
     let s = &row.summary;
     json!({"id":row.claim_id.to_string(),"searchId":session.to_string(),"hash":row.file_hash,"displayName":s.name,
         "sizeBytes":row.size_bytes,"sources":s.source_count,"completeSources":s.complete_source_count,
+        "reportedSourceCounts":row.reported_source_counts.map(|counts|json!({"completeSources":counts.complete_sources,"partialSources":counts.partial_sources})),
         "fileType":s.file_type,"media":{"artist":s.media_artist,"album":s.media_album,"title":s.media_title,
             "lengthSeconds":s.media_length_seconds,"bitrateKbps":s.media_bitrate_kbps,"codec":s.media_codec},
         "rating":s.rating,"aichHash":(!s.aich_hash.is_empty()).then_some(&s.aich_hash),"complete":s.complete,"directory":s.directory,

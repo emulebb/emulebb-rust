@@ -110,7 +110,7 @@ impl crate::MetadataStore {
             SUMMARY_BOUNDS,
             result_from_row,
         )?;
-        local_evidence::attach(&conn, &mut page.items)?;
+        attach_evidence(&conn, query.session_id, &mut page.items)?;
         Ok(Some(page))
     }
 }

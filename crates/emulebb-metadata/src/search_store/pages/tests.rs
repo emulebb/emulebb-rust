@@ -3,6 +3,63 @@ use crate::search_store::tests::{event, fields, name_vote, project, sample_searc
 use crate::{MetadataSearchProjection, MetadataStore};
 
 #[test]
+fn reported_source_counts_keep_pairs_from_the_same_session_and_observation() {
+    let store = MetadataStore::in_memory().unwrap();
+    let session = store.create_search(&sample_search()).unwrap();
+    let other = store.create_search(&sample_search()).unwrap();
+    let ingest = |session, name: &str, words: (Option<u32>, Option<u32>), at| {
+        let mut evidence = event(Some(32), name);
+        evidence.metadata.source_count = words.0;
+        evidence.metadata.complete_source_count = words.1;
+        evidence.observed_at_s = at;
+        store
+            .ingest_search_observations(
+                &[evidence],
+                &MetadataSearchProjection {
+                    session_id: session,
+                    fields: vec![fields()],
+                    name_votes: vec![name_vote(name)],
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .claim_id
+    };
+    let claim = ingest(session, "sample.bin", (Some(10), None), 100);
+    let read = |session| {
+        store
+            .search_result_header(session, claim)
+            .unwrap()
+            .unwrap()
+            .reported_source_counts
+            .map(|counts| (counts.complete_sources, counts.partial_sources))
+    };
+    ingest(other, "sample.bin", (Some(8), Some(2)), 101);
+    ingest(session, "sample.bin", (None, Some(8)), 102);
+    ingest(session, "sample.bin", (Some(2), Some(8)), 103);
+    assert_eq!(read(session), None);
+    assert_eq!(read(other), Some((2, 6)));
+    ingest(session, "sample.bin", (Some(0), Some(0)), 104);
+    assert_eq!(read(session), Some((0, 0)));
+    ingest(session, "sample.bin", (Some(4), Some(1)), 105);
+    let page = store
+        .search_results_page(&crate::MetadataSearchResultsQuery {
+            session_id: session,
+            after_claim_id: None,
+            sort: crate::MetadataSearchResultSort::Name,
+            order: crate::MetadataSearchSortOrder::Asc,
+            limit: 10,
+        })
+        .unwrap()
+        .unwrap();
+    let pair = page.items[0].reported_source_counts.unwrap();
+    assert_eq!((pair.complete_sources, pair.partial_sources), (1, 3));
+    assert_eq!(read(session), Some((1, 3)));
+    ingest(session, "sample.bin", (Some(0), Some(0)), 106);
+    assert_eq!(read(session), Some((0, 0)));
+}
+
+#[test]
 fn job_and_cancellation_evidence_respect_claim_size_and_job_order() {
     let store = MetadataStore::in_memory().unwrap();
     let session = store.create_search(&sample_search()).unwrap();

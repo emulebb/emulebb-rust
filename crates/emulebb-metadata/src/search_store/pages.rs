@@ -213,7 +213,7 @@ impl super::super::MetadataStore {
             SUMMARY_BOUNDS,
             result_from_row,
         )?;
-        local_evidence::attach(&conn, &mut page.items)?;
+        attach_evidence(&conn, session_id, &mut page.items)?;
         Ok(Some(page))
     }
     pub fn search_result_header(
@@ -233,7 +233,7 @@ impl super::super::MetadataStore {
             .map(|row| {
                 row_bytes(row, &[3, 8, 9, 10, 11, 14, 18], SUMMARY_BOUNDS.0)?;
                 let mut result = result_from_row(row)?;
-                local_evidence::attach(&conn, std::slice::from_mut(&mut result))?;
+                attach_evidence(&conn, session_id, std::slice::from_mut(&mut result))?;
                 Ok(result)
             })
             .transpose()
@@ -311,6 +311,43 @@ fn header_from_row(row: &Row<'_>) -> Result<MetadataSearchHeader> {
         },
     })
 }
+fn attach_evidence(
+    conn: &rusqlite::Connection,
+    session_id: i64,
+    results: &mut [MetadataSearchResultHeader],
+) -> Result<()> {
+    use crate::search_model::MetadataSearchReportedSourceCounts;
+    use rusqlite::OptionalExtension;
+    const OBSERVATION_LIMIT: i64 = 32;
+    if results.is_empty() {
+        return Ok(());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT o.source_count,o.complete_source_count
+         FROM (SELECT observation_id,last_seen_at_s FROM search_result_observations
+               WHERE session_id=?1 AND claim_id=?2 ORDER BY observation_id DESC LIMIT ?3) recent
+         JOIN content_claim_observations o ON o.id=recent.observation_id
+         WHERE o.complete_source_count BETWEEN 0 AND o.source_count
+         ORDER BY recent.last_seen_at_s DESC,recent.observation_id DESC LIMIT 1",
+    )?;
+    for result in results.iter_mut() {
+        result.reported_source_counts = statement
+            .query_row(
+                params![session_id, result.claim_id, OBSERVATION_LIMIT],
+                |row| {
+                    let total: u32 = row.get(0)?;
+                    let complete: u32 = row.get(1)?;
+                    Ok(MetadataSearchReportedSourceCounts {
+                        complete_sources: complete,
+                        partial_sources: total - complete,
+                    })
+                },
+            )
+            .optional()?;
+    }
+    local_evidence::attach(conn, results)
+}
+
 fn result_from_row(row: &Row<'_>) -> Result<MetadataSearchResultHeader> {
     let root: Option<Vec<u8>> = row.get(16)?;
     Ok(MetadataSearchResultHeader {
@@ -318,6 +355,7 @@ fn result_from_row(row: &Row<'_>) -> Result<MetadataSearchResultHeader> {
         file_hash: hex::encode(row.get::<_, Vec<u8>>(1)?),
         size_bytes: decode_optional_u64(row.get(2)?, 2)?,
         local: Default::default(),
+        reported_source_counts: None,
         summary: MetadataSearchResultSummary {
             name: row.get(3)?,
             source_count: row.get(4)?,

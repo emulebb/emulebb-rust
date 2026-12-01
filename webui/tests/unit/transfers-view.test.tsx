@@ -34,6 +34,19 @@ it("reads and filters an offline peer's stored browse before queueing a file", a
 });
 
 describe("DownloadsView", () => {
+  it("distinguishes unknown source counts from an observed zero", async () => {
+    const client = new RestClient();
+    vi.spyOn(client, "getPage").mockResolvedValue({
+      data: [job("1", "Unknown.bin"), { ...job("2", "Empty.bin"),
+        observedSourceCounts: { completeSources: 0, partialSources: 0 } }],
+      meta: { apiVersion: "v1", nextCursor: null, hasMore: false },
+    });
+    render(<DownloadsView categories={[]} client={client} refreshGeneration={0} run={async (operation) => { await operation(); }} />);
+    expect(await screen.findByText("Unknown source counts")).toBeInTheDocument();
+    expect(screen.getByText("0 seeds, 0 peers")).toBeInTheDocument();
+    expect(screen.getByText("0 / 0")).toBeVisible();
+  });
+
   it("browses a remembered direct source without an active transfer session", async () => {
     const client = new RestClient();
     const download = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped" };
@@ -246,6 +259,6 @@ describe("DownloadsView", () => {
 
 function job(id: string, name: string): DownloadSummary {
   return { id, name, hash: "00112233445566778899aabbccddeeff", sizeBytes: 1, progress: 0,
-    downloadRateBytesPerSecond: 0, intent: "started", state: "queued", waitingReason: "sources",
+    downloadRateBytesPerSecond: 0, observedSourceCounts: null, intent: "started", state: "queued", waitingReason: "sources",
     category: null, createdAt: 1, updatedAt: 1, completedAt: null };
 }

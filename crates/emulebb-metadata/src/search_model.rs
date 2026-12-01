@@ -151,6 +151,14 @@ pub struct MetadataSearchResultHeader {
     pub size_bytes: Option<u64>,
     pub summary: MetadataSearchResultSummary,
     pub local: MetadataSearchLocalEvidence,
+    pub reported_source_counts: Option<MetadataSearchReportedSourceCounts>,
+}
+
+/// Paired counts from one search observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataSearchReportedSourceCounts {
+    pub complete_sources: u32,
+    pub partial_sources: u32,
 }
 
 /// Current catalog facts and durable outcomes for the exact local identity.

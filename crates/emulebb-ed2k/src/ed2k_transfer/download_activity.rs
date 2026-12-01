@@ -95,12 +95,21 @@ pub(super) struct Ed2kSourceActivity {
     /// Per-part availability advertised by the peer (OP_FILESTATUS). `None`
     /// until a status frame is seen.
     part_bitmap: Option<Vec<bool>>,
+    part_bitmap_at: Option<Instant>,
     /// Our queue position at this peer (OP_QUEUERANK / OP_QUEUERANKING). `None`
     /// until the peer sends a ranking.
     queue_rank: Option<u32>,
     /// Peer software string from the HELLO CT_EMULE_VERSION tag (e.g.
     /// `eMule v0.60.0`). `None` until the peer's hello is seen.
     client_software: Option<String>,
+}
+
+/// Distinct complete and partial copies established by protocol status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ed2kObservedSourceCounts {
+    pub complete_sources: u32,
+    pub partial_sources: u32,
 }
 
 /// Snapshot of one live source for the REST transfer-source/detail views.
@@ -226,12 +235,20 @@ impl Ed2kTransferRuntime {
                 last_payload_at: None,
                 window: DatarateWindow::default(),
                 part_bitmap: None,
+                part_bitmap_at: None,
                 queue_rank: None,
                 client_software: None,
             });
         entry.endpoint = peer;
-        if user_hash.is_some() {
-            entry.user_hash = user_hash;
+        if let Some(user_hash) = user_hash {
+            if entry
+                .user_hash
+                .is_some_and(|previous| previous != user_hash)
+            {
+                entry.part_bitmap = None;
+                entry.part_bitmap_at = None;
+            }
+            entry.user_hash = Some(user_hash);
         }
         if connect_options.is_some() {
             entry.connect_options = connect_options;
@@ -306,9 +323,13 @@ impl Ed2kTransferRuntime {
                 last_payload_at: None,
                 window: DatarateWindow::default(),
                 part_bitmap: None,
+                part_bitmap_at: None,
                 queue_rank: None,
                 client_software: None,
             });
+        if entry.part_bitmap_at.is_some_and(|received| now < received) {
+            return false;
+        }
         entry.endpoint = peer;
         if user_hash.is_some() {
             entry.user_hash = user_hash;
@@ -316,8 +337,9 @@ impl Ed2kTransferRuntime {
         if connect_options.is_some() {
             entry.connect_options = connect_options;
         }
-        entry.last_seen_at = now;
+        entry.last_seen_at = entry.last_seen_at.max(now);
         entry.part_bitmap = Some(bitmap);
+        entry.part_bitmap_at = Some(now);
         true
     }
 
@@ -385,6 +407,7 @@ impl Ed2kTransferRuntime {
                 last_payload_at: None,
                 window: DatarateWindow::default(),
                 part_bitmap: None,
+                part_bitmap_at: None,
                 queue_rank: None,
                 client_software: None,
             });
@@ -420,6 +443,7 @@ impl Ed2kTransferRuntime {
                 last_payload_at: None,
                 window: DatarateWindow::default(),
                 part_bitmap: None,
+                part_bitmap_at: None,
                 queue_rank: None,
                 client_software: None,
             });
@@ -538,6 +562,61 @@ impl Ed2kTransferRuntime {
             .collect()
     }
 
+    pub fn observed_download_source_counts(
+        &self,
+        token: JobToken,
+        total_parts: usize,
+    ) -> Option<Ed2kObservedSourceCounts> {
+        self.observed_download_source_counts_at(token, total_parts, Instant::now())
+    }
+
+    pub(super) fn observed_download_source_counts_at(
+        &self,
+        token: JobToken,
+        total_parts: usize,
+        now: Instant,
+    ) -> Option<Ed2kObservedSourceCounts> {
+        if total_parts == 0 {
+            return None;
+        }
+        let sources = self.download_sources.lock().ok()?;
+        let peers = sources.get(&token)?;
+        let mut identities = HashMap::new();
+        for peer in peers.values() {
+            let (Some(bitmap), Some(received)) = (&peer.part_bitmap, peer.part_bitmap_at) else {
+                continue;
+            };
+            if bitmap.len() != total_parts || is_protocol_stale(received, now) {
+                continue;
+            }
+            let identity = (
+                peer.user_hash,
+                peer.user_hash.is_none().then_some(peer.endpoint),
+            );
+            let latest = identities
+                .entry(identity)
+                .or_insert((received, peer.endpoint, bitmap));
+            if (received, peer.endpoint) > (latest.0, latest.1) {
+                *latest = (received, peer.endpoint, bitmap);
+            }
+        }
+        if identities.is_empty() {
+            return None;
+        }
+        let mut counts = Ed2kObservedSourceCounts {
+            complete_sources: 0,
+            partial_sources: 0,
+        };
+        for (_, _, bitmap) in identities.into_values() {
+            if bitmap.iter().all(|part| *part) {
+                counts.complete_sources += 1;
+            } else if bitmap.iter().any(|part| *part) {
+                counts.partial_sources += 1;
+            }
+        }
+        Some(counts)
+    }
+
     /// Number of sources actively transferring payload for a file.
     pub fn transferring_source_count(&self, token: JobToken) -> u32 {
         self.transferring_source_count_at(token, Instant::now())
@@ -597,7 +676,8 @@ impl Ed2kTransferRuntime {
             let live = peers
                 .values()
                 .filter(|peer| {
-                    !is_activity_stale(peer.last_seen_at, now) && peer.part_bitmap.is_some()
+                    peer.part_bitmap_at
+                        .is_some_and(|received| !is_activity_stale(received, now))
                 })
                 .count();
             // A filtered collect may reserve up to twice its final pointer count.
@@ -611,7 +691,10 @@ impl Ed2kTransferRuntime {
         // quadratically while suppressing duplicate endpoint votes.
         let mut live = peers
             .values()
-            .filter(|peer| !is_activity_stale(peer.last_seen_at, now) && peer.part_bitmap.is_some())
+            .filter(|peer| {
+                peer.part_bitmap_at
+                    .is_some_and(|received| !is_activity_stale(received, now))
+            })
             .collect::<Vec<_>>();
         live.sort_unstable_by_key(|peer| peer.user_hash);
         let mut seen = vec![0u8; counts.len().div_ceil(8)];

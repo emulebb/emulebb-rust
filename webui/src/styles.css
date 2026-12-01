@@ -1187,16 +1187,14 @@ td {
 .search-result-complete,
 .search-result-directory,
 .search-result-media,
-.search-result-aich,
-.search-complete-sources {
+.search-result-aich {
   display: block;
 }
 
 .search-result-alternates,
 .search-result-directory,
 .search-result-media,
-.search-result-aich,
-.search-complete-sources {
+.search-result-aich {
   color: var(--tblr-secondary);
   font-size: 0.78rem;
   margin-top: 2px;

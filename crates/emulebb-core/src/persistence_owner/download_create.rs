@@ -128,13 +128,13 @@ pub(super) async fn process(
         + category.map_or(0, |category| category.name.len());
     let projected = admitted
         .try_project(bytes, |admitted| {
-            Ok(crate::downloads::summary_from_job(
+            Ok(crate::downloads::live_download_summary(
+                &command.runtime,
                 admitted.job,
                 category.map(|category| category.name.as_str()),
                 &running,
                 &verifying,
                 &waiting,
-                |token| command.runtime.download_speed_bytes_per_sec(token),
             ))
         })
         .context("job admission completed; response projection failed")?;
