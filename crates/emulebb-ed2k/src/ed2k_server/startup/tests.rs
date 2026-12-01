@@ -850,7 +850,28 @@ async fn exclusive_hard_limit_of_one_sends_no_offer_packet() {
 }
 
 #[tokio::test]
+async fn legacy_refresh_does_not_consume_another_distinct_candidate_slot() {
+    assert_refresh_keeps_connection_candidate_budget(
+        super::super::session::OfferFilesPacingMode::Legacy {
+            reason: "disabled by client setting".to_string(),
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn negotiated_refresh_does_not_consume_another_distinct_candidate_slot() {
+    assert_refresh_keeps_connection_candidate_budget(
+        super::super::session::OfferFilesPacingMode::Negotiated(
+            super::super::offer_policy::OfferFilesPolicy::validate(1, 200, 1, 1, 201).unwrap(),
+        ),
+    )
+    .await;
+}
+
+async fn assert_refresh_keeps_connection_candidate_budget(
+    pacing: super::super::session::OfferFilesPacingMode,
+) {
     use std::sync::Arc;
 
     use tokio::{
@@ -866,9 +887,8 @@ async fn negotiated_refresh_does_not_consume_another_distinct_candidate_slot() {
     let (server_stream, peer_addr) = listener.accept().await.unwrap();
     let _peer = peer_task.await.unwrap();
     let mut session = super::ServerSession::from_stream_for_test(server_stream, peer_addr);
-    session.offer_files_pacing = super::super::session::OfferFilesPacingMode::Negotiated(
-        super::super::offer_policy::OfferFilesPolicy::validate(1, 200, 1, 1, 201).unwrap(),
-    );
+    session.offer_files_pacing = pacing;
+    session.apply_legacy_server_offer_limits(Some(1), Some(201));
     let original = shared_entry(0);
     let shared_catalog = Arc::new(RwLock::new(IndexedSharedCatalog::from_entries(vec![
         original.clone(),
@@ -896,7 +916,12 @@ async fn negotiated_refresh_does_not_consume_another_distinct_candidate_slot() {
     assert_eq!(session.offer_files_distinct_published_hashes.len(), 1);
     assert_eq!(session.offer_files_new_candidate_limit(), 0);
 
-    shared_catalog.write().await.push(shared_entry(1));
+    // A TCP write does not prove the server indexed the offer. Removing it
+    // from the catalog still must not give a different hash its candidate slot.
+    shared_catalog
+        .write()
+        .await
+        .replace_with(vec![shared_entry(1)]);
     session.offer_files_refresh_catalog = true;
 
     let third =
