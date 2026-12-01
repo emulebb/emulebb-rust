@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Clipboard, Save, Search } from "lucide-preact";
-import { RestError, type CursorPage, type LibraryFile, type LibraryFileDetail, type LibraryRoot, type RestClient } from "./api";
+import { CURSOR_EXPIRED, RestError, type CursorPage, type LibraryFile, type LibraryFileDetail, type LibraryRoot, type RestClient } from "./api";
 import { EmptyRow, StatusPill, TableScroll } from "./components";
 import { errorMessage, formatBytes } from "./format";
 import { FileTags } from "./libraryTags";
@@ -78,7 +78,7 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
       if (current) setPage(value);
     }).catch((caught) => {
       if (!current) return;
-      if (caught instanceof RestError && caught.status === 409 && cursor) { setPage(null); reset(); }
+      if (caught instanceof RestError && caught.code === CURSOR_EXPIRED && cursor) { setPage(null); reset(); }
       else { setPage(null); setError(errorMessage(caught)); }
     }).finally(() => { if (current) setLoading(false); });
     return () => { current = false; };

@@ -62,6 +62,7 @@ import {
   DownloadSource,
   Upload,
   VpnGuardStatus,
+  CURSOR_EXPIRED,
   RestError,
   encodeSegment
 } from "./api";
@@ -1572,7 +1573,7 @@ function useUploadPage(client: RestClient, refreshGeneration: number, resource: 
       if (current) setPage(page);
     }).catch((error) => {
       if (!current) return;
-      if (error instanceof RestError && error.status === 409 && cursor) {
+      if (error instanceof RestError && error.code === CURSOR_EXPIRED && cursor) {
         setPage(null);
         setCursor(null);
       } else setError(errorMessage(error));

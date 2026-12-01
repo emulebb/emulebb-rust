@@ -35,7 +35,7 @@ describe("canonical view mappings", () => {
     const pages = vi.spyOn(client, "getPage").mockImplementation(async (path) => {
       if (path.startsWith("uploads?")) return { data: [], meta: { apiVersion: "v1", nextCursor: null, hasMore: false, total: 0 } };
       attempt++;
-      if (attempt === 2) throw new RestError("upload queue cursor expired", 409, "CONFLICT");
+      if (attempt === 2) throw new RestError("upload queue cursor expired", 409, "CURSOR_EXPIRED");
       return { data: [uploadFixture({ address: attempt === 1 ? "192.0.2.1" : "192.0.2.2", uploadState: "queued", queueRank: 1 })],
         meta: { apiVersion: "v1", nextCursor: attempt === 1 ? "next-one" : null, hasMore: attempt === 1, total: attempt === 1 ? 3 : 2 } } as never;
     });

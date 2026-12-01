@@ -26,6 +26,8 @@ export class RestError extends Error {
   }
 }
 
+export const CURSOR_EXPIRED = "CURSOR_EXPIRED";
+
 export type Page<T> = {
   items: T[];
   total?: number;

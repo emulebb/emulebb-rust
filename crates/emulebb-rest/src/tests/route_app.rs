@@ -883,7 +883,7 @@ async fn upload_queue_cursors_are_scoped_and_departed_anchors_require_refresh() 
         if status == StatusCode::CONFLICT {
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let value: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(value["error"]["code"], "CONFLICT");
+            assert_eq!(value["error"]["code"], "CURSOR_EXPIRED");
             assert!(
                 value["error"]["message"]
                     .as_str()
