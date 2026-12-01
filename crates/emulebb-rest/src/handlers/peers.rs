@@ -27,16 +27,14 @@ pub(crate) struct PeerBrowseQuery {
 }
 
 impl PeerBrowseQuery {
-    pub(crate) fn into_query(self) -> Result<emulebb_core::PeerBrowseQuery, Response> {
+    pub(crate) fn into_query(self) -> Result<emulebb_core::PeerBrowseQuery, Box<Response>> {
         if self.filter.as_ref().is_some_and(|value| value.len() > 256)
             || self
                 .directory
                 .as_ref()
                 .is_some_and(|value| value.len() > 4096)
         {
-            return Err(invalid(
-                "peer browse filter or directory exceeds its byte limit",
-            ));
+            return Err(invalid("peer browse filter or directory exceeds its byte limit").into());
         }
         let (offset, limit) = page_window(self.offset, self.limit)?;
         Ok(emulebb_core::PeerBrowseQuery {
@@ -48,14 +46,17 @@ impl PeerBrowseQuery {
     }
 }
 
-fn page_window(offset: Option<usize>, limit: Option<usize>) -> Result<(usize, usize), Response> {
+fn page_window(
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<(usize, usize), Box<Response>> {
     let offset = offset.unwrap_or_default();
     if offset > 100_000 {
-        return Err(invalid("offset must be between 0 and 100000"));
+        return Err(invalid("offset must be between 0 and 100000").into());
     }
     let limit = limit.unwrap_or(100);
     if !(1..=200).contains(&limit) {
-        return Err(out_of_range_response("limit", 1, 200).into_response());
+        return Err(out_of_range_response("limit", 1, 200).into());
     }
     Ok((offset, limit))
 }
@@ -84,7 +85,7 @@ pub(crate) async fn known_peers(
     };
     let (offset, limit) = match page_window(query.offset, query.limit) {
         Ok(page) => page,
-        Err(error) => return error,
+        Err(error) => return *error,
     };
     let hash = if let Some(value) = query.user_hash {
         let mut hash = [0; 16];
@@ -163,7 +164,7 @@ pub(crate) async fn peer_browse_page(
     };
     let query = match query.into_query() {
         Ok(page) => page,
-        Err(error) => return error,
+        Err(error) => return *error,
     };
     match state.core.known_peer_browse_page(id, search, query).await {
         Ok(Some(page)) => browse_page_response(page),
@@ -186,7 +187,7 @@ pub(crate) async fn peer_browse_snapshot(
     };
     let query = match query.into_query() {
         Ok(page) => page,
-        Err(error) => return error,
+        Err(error) => return *error,
     };
     match state.core.saved_peer_browse_page(id, query).await {
         Ok(Some(page)) => api_ok(json!(page)).into_response(),

@@ -100,7 +100,7 @@ pub(crate) async fn download_source_browse_page(
     };
     let query = match query.into_query() {
         Ok(window) => window,
-        Err(error) => return error,
+        Err(error) => return *error,
     };
     match state
         .core
