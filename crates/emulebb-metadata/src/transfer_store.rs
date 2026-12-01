@@ -99,6 +99,8 @@ impl super::MetadataStore {
                 "durable delivery cannot be undone by a progress checkpoint"
             );
         }
+        let first_delivery = persisted_delivery.is_none()
+            && manifest.delivery_state == MetadataTransferDeliveryState::Delivered;
         let mut reconciled = manifest.clone();
         if let Some((_, ownership, fingerprint)) = persisted_delivery {
             // WHY: a same-generation checkpoint can predate the dedicated
@@ -230,6 +232,15 @@ impl super::MetadataStore {
             completed_at,
             transition,
         )?;
+        if first_delivery {
+            // WHY: delivery is durable before retirement can run. Record the
+            // outcome here so a concurrent removal cannot classify it as cancelled.
+            tx.execute(
+                "INSERT INTO download_job_outcomes(job_id,ed2k_hash,expected_size_bytes,outcome,outcome_at_s)
+                 SELECT id,?2,expected_size_bytes,'completed',?3 FROM download_jobs WHERE id=?1",
+                params![manifest.token.job_id, &hash, now],
+            )?;
+        }
         let prepared = prepare(reconciled)?;
         tx.commit()?;
         Ok(prepared)
@@ -1878,10 +1889,10 @@ pub(crate) fn request_job_removal(
         // WHY: history must commit with removal before cleanup can delete
         // the job. A later output-delete request keeps the original receipt.
         conn.execute(
-            "INSERT INTO download_job_cancellations(job_id,ed2k_hash,cancelled_at_s)
-             SELECT j.id,k.ed2k_hash,j.removed_at_s
+            "INSERT INTO download_job_outcomes(job_id,ed2k_hash,expected_size_bytes,outcome,outcome_at_s)
+             SELECT j.id,k.ed2k_hash,j.expected_size_bytes,'cancelled',j.removed_at_s
              FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
-             WHERE j.id=?1 AND j.terminal_completed_at_s IS NULL
+             WHERE j.id=?1 AND j.delivery_state='pending'
              ON CONFLICT(job_id) DO NOTHING",
             [id],
         )?;

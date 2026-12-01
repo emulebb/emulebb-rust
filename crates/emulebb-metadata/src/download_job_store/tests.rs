@@ -41,7 +41,8 @@ fn explicit_cancellation_survives_job_retirement_and_allows_readding() {
     let conn = store.connection().unwrap();
     let cancellation = conn
         .query_row(
-            "SELECT job_id,lower(hex(ed2k_hash)),cancelled_at_s FROM download_job_cancellations",
+            "SELECT job_id,lower(hex(ed2k_hash)),outcome_at_s FROM download_job_outcomes
+             WHERE outcome='cancelled'",
             [],
             |row| {
                 Ok((
@@ -56,11 +57,10 @@ fn explicit_cancellation_survives_job_retirement_and_allows_readding() {
     assert_eq!(cancellation.1, wanted.file_hash);
     assert!(cancellation.2 > 0);
     assert_eq!(
-        conn.query_row(
-            "SELECT COUNT(*) FROM download_job_cancellations",
-            [],
-            |row| row.get::<_, u32>(0)
-        )
+        conn.query_row("SELECT COUNT(*) FROM download_job_outcomes", [], |row| row
+            .get::<_, u32>(
+            0
+        ))
         .unwrap(),
         1
     );

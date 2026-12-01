@@ -163,15 +163,22 @@ CREATE TABLE download_history (
     last_completed_at_s INTEGER NOT NULL CHECK(last_completed_at_s >= first_completed_at_s)
 ) STRICT;
 
--- Explicit cancellations belong to jobs and outlive their execution rows.
-CREATE TABLE download_job_cancellations (
+-- Terminal job outcomes outlive execution rows, paths and content membership.
+CREATE TABLE download_job_outcomes (
     job_id INTEGER PRIMARY KEY CHECK(job_id > 0),
     ed2k_hash BLOB NOT NULL CHECK(length(ed2k_hash) = 16),
-    cancelled_at_s INTEGER NOT NULL CHECK(cancelled_at_s >= 0)
-) STRICT;
+    expected_size_bytes INTEGER CHECK(expected_size_bytes > 0),
+    outcome TEXT NOT NULL CHECK(outcome IN ('completed', 'cancelled')),
+    outcome_at_s INTEGER NOT NULL CHECK(outcome_at_s >= 0),
+    CHECK(outcome != 'completed' OR expected_size_bytes IS NOT NULL)
+) STRICT, WITHOUT ROWID;
 
-CREATE INDEX download_job_cancellations_latest_idx
-    ON download_job_cancellations(ed2k_hash, cancelled_at_s DESC, job_id DESC);
+CREATE INDEX download_job_outcomes_latest_idx
+    ON download_job_outcomes(ed2k_hash, outcome, job_id DESC);
+
+CREATE INDEX download_job_outcomes_cancelled_size_idx
+    ON download_job_outcomes(ed2k_hash, expected_size_bytes, job_id DESC)
+    WHERE outcome = 'cancelled';
 
 CREATE TABLE file_names (
     id INTEGER PRIMARY KEY,
@@ -474,6 +481,7 @@ CREATE TABLE download_jobs (
     CHECK(aich_hashset_acquired = 0 OR aich_root IS NOT NULL),
     CHECK((completed = 1) = (visible_state = 'completed')),
     CHECK(payload_fingerprint IS NULL OR (completed = 1 AND final_rehash_pending = 0)),
+    CHECK(delivery_state != 'delivered' OR (completed = 1 AND final_rehash_pending = 0)),
     CHECK(terminal_completed_at_s IS NULL OR (completed = 1 AND final_rehash_pending = 0 AND delivery_state = 'delivered')),
     CHECK(internal_storage_retired = 0 OR terminal_completed_at_s IS NOT NULL OR removed_at_s IS NOT NULL)
 ) STRICT;

@@ -812,6 +812,78 @@ fn old_generation_cannot_checkpoint_or_begin_delivery_after_stop() {
 }
 
 #[test]
+fn verified_delivery_and_removal_record_only_the_first_job_outcome() {
+    for remove_first in [true, false] {
+        let store = MetadataStore::in_memory().unwrap();
+        let mut manifest = completed_download_manifest(&store);
+        store.upsert_transfer_manifest(&manifest).unwrap();
+        assert!(
+            store
+                .download_history_by_hash(&manifest.file_hash)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(store.table_count("download_job_outcomes").unwrap(), 0);
+        let id = manifest.token.job_id;
+        let mut unverified = manifest.clone();
+        unverified.delivery_state = MetadataTransferDeliveryState::Delivered;
+        unverified.delivery_ownership = MetadataTransferDeliveryOwnership::Unowned;
+        unverified.delivered_path = Some(std::env::temp_dir().join("job-outcome.bin"));
+        unverified.final_rehash_pending = true;
+        assert!(store.upsert_transfer_manifest(&unverified).is_err());
+        {
+            let mut conn = store.connection().unwrap();
+            let tx = conn.transaction().unwrap();
+            let path_id =
+                crate::store::upsert_local_path(&tx, unverified.delivered_path.as_deref().unwrap())
+                    .unwrap();
+            assert!(tx.execute(
+                "UPDATE download_jobs SET delivery_state='delivered',delivery_ownership='unowned',delivered_path_id=?2,final_rehash_pending=1 WHERE id=?1",
+                params![id, path_id],
+            ).is_err());
+        }
+        if remove_first {
+            assert!(store.remove_download_job(id).unwrap());
+        }
+        manifest.delivery_state = MetadataTransferDeliveryState::Delivered;
+        manifest.delivery_ownership = MetadataTransferDeliveryOwnership::Unowned;
+        manifest.delivered_path = Some(std::env::temp_dir().join("job-outcome.bin"));
+        let delivery = store.upsert_transfer_manifest(&manifest);
+        if remove_first {
+            assert!(delivery.is_err());
+        } else {
+            delivery.unwrap();
+            store.upsert_transfer_manifest(&manifest).unwrap();
+            assert!(store.remove_download_job(id).unwrap());
+        }
+        let cleanup = store
+            .removed_download_cleanup_snapshot(id)
+            .unwrap()
+            .unwrap();
+        assert!(store.finalize_transfer_retirement(id).unwrap());
+        assert!(store.finalize_removed_download_job(cleanup.token).unwrap());
+        assert!(store.download_job(id).unwrap().is_none());
+        let outcome = store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT outcome FROM download_job_outcomes WHERE job_id=?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            if remove_first {
+                "cancelled"
+            } else {
+                "completed"
+            }
+        );
+    }
+}
+
+#[test]
 fn terminal_job_survives_retirement_and_old_callbacks_cannot_touch_redownload() {
     let store = MetadataStore::in_memory().unwrap();
     let mut manifest = completed_download_manifest(&store);
@@ -938,12 +1010,12 @@ fn terminal_job_survives_retirement_and_old_callbacks_cannot_touch_redownload() 
             .connection()
             .unwrap()
             .query_row(
-                "SELECT COUNT(*) FROM download_job_cancellations",
-                [],
-                |row| row.get::<_, u32>(0)
+                "SELECT outcome FROM download_job_outcomes WHERE job_id=?1",
+                [manifest.token.job_id],
+                |row| row.get::<_, String>(0)
             )
             .unwrap(),
-        0
+        "completed"
     );
     assert_eq!(
         store

@@ -66,6 +66,11 @@ pub(crate) fn validate_manifest(manifest: &MetadataTransferManifest) -> Result<(
 
 fn validate_delivery_state(manifest: &MetadataTransferManifest) -> Result<()> {
     let size = manifest.expected_size_bytes;
+    ensure!(
+        manifest.delivery_state != MetadataTransferDeliveryState::Delivered
+            || (manifest.completed && !manifest.final_rehash_pending),
+        "download delivery requires whole-file verification"
+    );
     let valid = match (manifest.delivery_state, manifest.delivery_ownership) {
         (MetadataTransferDeliveryState::Pending, MetadataTransferDeliveryOwnership::None) => {
             manifest.delivered_path.is_none()
