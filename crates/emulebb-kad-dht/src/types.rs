@@ -196,7 +196,7 @@ pub struct SearchResult {
     pub names: Vec<String>,
     pub size: Option<u64>,
     pub file_type: Option<String>,
-    /// Remote availability parsed from the oracle `TAG_SOURCES` tag.
+    /// Valid remote availability from `TAG_SOURCES`, including explicit zero.
     pub source_count: Option<u32>,
     pub media_artist: Option<String>,
     pub media_album: Option<String>,
@@ -213,7 +213,7 @@ impl SearchResult {
         let mut names = Vec::new();
         let mut size: Option<u64> = None;
         let mut size_low: Option<u32> = None;
-        let mut size_high: Option<u32> = None;
+        let mut size_high = Some(0);
         let mut file_type = None;
         let mut source_count: Option<u32> = None;
         let mut media_artist = None;
@@ -231,30 +231,25 @@ impl SearchResult {
                     }
                 }
                 TagName::Short(n) if *n == tag_name::FILESIZE => match &tag.value {
-                    TagValue::UInt(v) => size = Some(*v),
                     TagValue::U64(v) => size = Some(*v),
-                    TagValue::U32(v) => size_low = Some(*v),
-                    TagValue::U16(v) => size_low = Some((*v).into()),
-                    TagValue::U8(v) => size_low = Some((*v).into()),
-                    _ => {}
+                    TagValue::UInt(v) if *v > u64::from(u32::MAX) => size = Some(*v),
+                    value => {
+                        if let Some(low) = unsigned_u32(value) {
+                            size_low = Some(low);
+                        }
+                    }
                 },
-                TagName::Short(n) if *n == tag_name::FILESIZE_HI => match &tag.value {
-                    TagValue::UInt(v) => size_high = Some(*v as u32),
-                    TagValue::U32(v) => size_high = Some(*v),
-                    TagValue::U16(v) => size_high = Some((*v).into()),
-                    TagValue::U8(v) => size_high = Some((*v).into()),
-                    _ => {}
-                },
+                TagName::Short(n) if *n == tag_name::FILESIZE_HI => {
+                    size_high = unsigned_u32(&tag.value);
+                }
                 TagName::Short(n) if *n == tag_name::FILETYPE && file_type.is_none() => {
                     file_type = nonempty_string(&tag.value);
                 }
                 TagName::Short(n) if *n == tag_name::SOURCES => {
-                    if let Some(value) = unsigned_u32(&tag.value) {
-                        source_count = Some(if value > MAX_KAD_KEYWORD_AVAILABILITY {
-                            0
-                        } else {
-                            value
-                        });
+                    if let Some(value) = unsigned_u32(&tag.value)
+                        .filter(|value| *value <= MAX_KAD_KEYWORD_AVAILABILITY)
+                    {
+                        source_count = Some(value);
                     }
                 }
                 TagName::Short(n) if *n == tag_name::MEDIA_ARTIST && media_artist.is_none() => {
@@ -283,12 +278,12 @@ impl SearchResult {
             }
         }
 
-        if size.is_none()
-            && let Some(low) = size_low
-        {
-            let high = size_high.unwrap_or(0);
-            size = Some(((high as u64) << 32) | low as u64);
-        }
+        // WHY: Zero is the default only when no high word appeared. A
+        // malformed high word must not promote the low word into an exact size.
+        let size = size.or_else(|| {
+            let (low, high) = (size_low?, size_high?);
+            Some((u64::from(high) << 32) | u64::from(low))
+        });
 
         SearchResult {
             hash,
@@ -378,7 +373,7 @@ fn unsigned_u32(value: &TagValue) -> Option<u32> {
         TagValue::U8(value) => Some(u32::from(*value)),
         TagValue::U16(value) => Some(u32::from(*value)),
         TagValue::U32(value) => Some(*value),
-        TagValue::UInt(value) => u32::try_from(*value).ok(),
+        TagValue::UInt(value) | TagValue::U64(value) => u32::try_from(*value).ok(),
         _ => None,
     }
 }
@@ -729,7 +724,18 @@ mod tests {
                 TagValue::U32(MAX_KAD_KEYWORD_AVAILABILITY + 1),
             )],
         );
-        assert_eq!(poisoned.source_count, Some(0));
+        assert_eq!(poisoned.source_count, None);
+        assert_eq!(SearchResult::from_tags(hash, Vec::new()).source_count, None);
+
+        for (value, expected) in [
+            (TagValue::U64(0), Some(0)),
+            (TagValue::U64(u64::from(u32::MAX) + 1), None),
+            (TagValue::String("0".into()), None),
+        ] {
+            let result =
+                SearchResult::from_tags(hash, vec![Tag::new_short(tag_name::SOURCES, value)]);
+            assert_eq!(result.source_count, expected);
+        }
     }
 
     #[test]
@@ -750,6 +756,25 @@ mod tests {
         ];
         let result = SearchResult::from_tags(hash, tags);
         assert_eq!(result.size, Some((2u64 << 32) | 1));
+    }
+
+    #[test]
+    fn test_search_result_overwide_high_word_does_not_make_an_exact_size() {
+        let hash = Ed2kHash::from_bytes([4; 16]);
+        let overwide = u64::from(u32::MAX) + 1;
+        for invalid in [TagValue::UInt(overwide), TagValue::U64(overwide)] {
+            let high = Tag::new_short(tag_name::FILESIZE_HI, invalid);
+            let omitted_low = SearchResult::from_tags(hash, vec![high.clone()]);
+            assert_eq!(omitted_low.size, None);
+            let split = SearchResult::from_tags(
+                hash,
+                vec![Tag::filesize(7), high.clone(), Tag::filename("Sample.bin")],
+            );
+            assert_eq!(split.size, None);
+            assert_eq!(split.names, ["Sample.bin"]);
+            let full = SearchResult::from_tags(hash, vec![Tag::filesize(u64::MAX), high]);
+            assert_eq!(full.size, Some(u64::MAX));
+        }
     }
 
     #[test]

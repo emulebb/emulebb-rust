@@ -2312,25 +2312,66 @@ async fn raw_search_evidence_counts_once_survives_filters_and_freezes_terminal_m
 
 #[tokio::test]
 async fn search_state_survives_core_restart_and_downloads_result() {
+    use super::download_source_policy::{read_sx2_fixture_frame, write_sx2_fixture_frame};
+    use emulebb_ed2k::networking::EgressRoute;
+    use emulebb_metadata::MetadataObservationOrigin;
+
+    let loopback = (Ipv4Addr::LOCALHOST, 0);
+    let server = TcpListener::bind(loopback).await.unwrap();
+    let SocketAddr::V4(reporter) = server.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let bind_probe = std::net::TcpListener::bind(loopback).unwrap();
+    let listen_port = bind_probe.local_addr().unwrap().port();
+    drop(bind_probe);
     let runtime_dir = unique_runtime_dir("search-state");
     let transfer_root = runtime_dir.join("transfers");
     let metadata_path = runtime_dir.join("metadata.sqlite");
+    let mut network = test_network_config_with_store(
+        &transfer_root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
+    network.kad_bind_addr = SocketAddr::from(loopback);
+    network.listen_port = listen_port;
+    network.egress_route = EgressRoute::DirectSystemRoute;
+    network.nat_config.enabled = false;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.ed2k.egress_route = EgressRoute::DirectSystemRoute;
+    network.ed2k.listen_port = Some(listen_port);
+    network.ed2k.server_entries.clear();
+    network.ed2k.server_endpoints = vec![reporter.to_string()];
+    network.ed2k.obfuscation_enabled = false;
     let open = || {
         EmulebbCore::new_with_network(
             "test",
-            FileIndex::open(&metadata_path).unwrap(),
+            test_index_with_settings(
+                FileIndex::open(&metadata_path).unwrap(),
+                serde_json::json!({"network": {"kadEnabled": false}}),
+            ),
             &transfer_root,
-            Some(test_network_config_with_store(
-                &transfer_root,
-                KadLocalStoreConfig::default(),
-                SnoopQueueConfig::default(),
-            )),
+            Some(network.clone()),
         )
         .unwrap()
     };
 
     let (search_id, file_hash) = {
         let core = open();
+        core.connect_ed2k().await.unwrap();
+        let mut server_stream = tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let (protocol, opcode, _) = read_sx2_fixture_frame(&mut stream).await;
+            assert_eq!((protocol, opcode), (0xE3, 0x01)); // OP_LOGINREQUEST
+            write_sx2_fixture_frame(&mut stream, 0xE3, 0x40, &[127, 0, 0, 1]).await; // OP_IDCHANGE
+            while core.connected_ed2k_server_endpoint().await != Some(reporter.into()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            stream
+        })
+        .await
+        .expect("Core must log in to the test server");
         let search = core
             .create_search(SearchCreate {
                 parent_search_id: None,
@@ -2359,30 +2400,63 @@ async fn search_state_survives_core_restart_and_downloads_result() {
                 .result_count,
             0
         );
-        let mut raw = crate::search_observations::tests::raw_file();
-        raw.file_name = Some("Sample Search Payload.bin".into());
-        raw.file_size = Some(1234);
-        raw.file_type = Some("Arc".into());
-        raw.source_count = Some(7);
-        let reporter = "192.0.2.4:4661".parse().unwrap();
-        let projected = crate::search_query::search_result_from_ed2k(
-            &search.id,
-            &search.spec,
-            "server",
-            Some(reporter),
-            raw.clone(),
-        );
-        let update = crate::search_observations::ed2k(
-            projected,
-            emulebb_metadata::MetadataObservationOrigin::Server,
-            Some(reporter),
-            &raw,
-        );
-        core.apply_search_live_update(&search.id, &search.spec, update)
-            .await
-            .unwrap();
-        core.complete_search_with_results(&search.id, &search.spec, "server", None, None)
-            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (protocol, opcode, _) = read_sx2_fixture_frame(&mut server_stream).await;
+                if (protocol, opcode) == (0xE3, 0x16) {
+                    // OP_SEARCHREQUEST
+                    break;
+                }
+            }
+            let mut payload = 2_u32.to_le_bytes().to_vec();
+            for (hash, valid) in [(0x55, true), (0x56, false)] {
+                payload.extend_from_slice(&[hash; 16]);
+                payload.extend_from_slice(&[1, 2, 3, 4]);
+                payload.extend_from_slice(&4662_u16.to_le_bytes());
+                payload.extend_from_slice(&6_u32.to_le_bytes());
+                for (tag, value) in [(0x01, "Sample Search Payload.bin"), (0x03, "Arc")] {
+                    payload.extend_from_slice(&[0x82, tag]); // compact-name string
+                    payload.extend_from_slice(&(value.len() as u16).to_le_bytes());
+                    payload.extend_from_slice(value.as_bytes());
+                }
+                for (tag, value) in [(0x02, 1234_u32), (0x15, 7_u32)] {
+                    payload.extend_from_slice(&[0x83, tag]); // compact-name uint32
+                    payload.extend_from_slice(&value.to_le_bytes());
+                }
+                if valid {
+                    for tag in [0x30, 0xD3] {
+                        // complete sources, duration: explicit zero
+                        payload.extend_from_slice(&[0x83, tag]);
+                        payload.extend_from_slice(&0_u32.to_le_bytes());
+                    }
+                } else {
+                    for tag in [0x3A, 0xD4] {
+                        // split high word, bitrate: overwide
+                        payload.extend_from_slice(&[0x8B, tag]);
+                        payload.extend_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
+                    }
+                }
+            }
+            payload.push(0); // terminal page
+            write_sx2_fixture_frame(&mut server_stream, 0xE3, 0x33, &payload).await;
+            let id = search.id.parse().unwrap();
+            loop {
+                if core
+                    .metadata_store
+                    .search_header(id)
+                    .unwrap()
+                    .unwrap()
+                    .data
+                    .status
+                    == "completed"
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the native search page must settle");
         let recorded = core
             .metadata_store
             .search_result_headers_page(search.id.parse().unwrap(), 0, 1)
@@ -2390,7 +2464,9 @@ async fn search_state_survives_core_restart_and_downloads_result() {
             .unwrap();
         assert_eq!(recorded.items.len(), 1);
         assert!(core.state.lock().await.searches.is_empty());
-        (search.id, recorded.items[0].file_hash.clone())
+        let file_hash = recorded.items[0].file_hash.clone();
+        core.disconnect_ed2k().await.unwrap();
+        (search.id, file_hash)
     };
 
     let reloaded = open();
@@ -2416,7 +2492,7 @@ async fn search_state_survives_core_restart_and_downloads_result() {
     assert_eq!(searches.items[0].data.spec.artist, "");
     assert_eq!(
         searches.items[0].data.resolved_method.as_deref(),
-        Some("server")
+        Some("global")
     );
     let results = reloaded
         .metadata_store
@@ -2426,16 +2502,35 @@ async fn search_state_survives_core_restart_and_downloads_result() {
     assert_eq!(results.items[0].summary.name, "Sample Search Payload.bin");
     assert_eq!(results.items[0].summary.file_type, "Arc");
 
-    assert_eq!(
-        reloaded
-            .metadata_store
-            .content_observations_page(1, 0, 10)
-            .unwrap()
-            .items[0]
-            .receipt
-            .observation_count,
-        1
-    );
+    let precise = reloaded
+        .metadata_store
+        .content_observations_page(results.items[0].claim_id, 0, 10)
+        .unwrap();
+    assert_eq!(precise.items.len(), 1);
+    let precise = &precise.items[0];
+    assert_eq!(precise.receipt.observation_count, 1);
+    assert_eq!(precise.event.origin, MetadataObservationOrigin::Server);
+    assert_eq!(precise.event.reporter_endpoint, Some(reporter));
+    assert_eq!(precise.event.claim.size_bytes, Some(1234));
+    assert_eq!(precise.event.metadata.source_count, Some(7));
+    assert_eq!(precise.event.metadata.complete_source_count, Some(0));
+    assert_eq!(precise.event.metadata.source_client_id, Some(0x0403_0201));
+    assert_eq!(precise.event.metadata.source_client_port, Some(4662));
+    assert_eq!(precise.event.metadata.media_length_seconds, Some(0));
+    assert_eq!(precise.event.metadata.media_bitrate_kbps, None);
+
+    let unknown = reloaded
+        .metadata_store
+        .content_observations_page(results.items[0].claim_id + 1, 0, 10)
+        .unwrap();
+    assert_eq!(unknown.items.len(), 1);
+    let unknown = &unknown.items[0].event;
+    assert_eq!(unknown.claim.hash, [0x56; 16]);
+    assert_eq!(unknown.claim.size_bytes, None);
+    assert_eq!(unknown.reporter_endpoint, Some(reporter));
+    assert_eq!(unknown.metadata.source_count, Some(7));
+    assert_eq!(unknown.metadata.complete_source_count, None);
+    assert_eq!(unknown.metadata.media_bitrate_kbps, None);
     assert_eq!(results.items[0].file_hash, file_hash);
 
     let (_, download) = reloaded

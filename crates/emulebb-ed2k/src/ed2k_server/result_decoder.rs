@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use emulebb_kad_proto::Ed2kHash;
 
 use crate::ed2k_string::Ed2kStringEncoding;
@@ -9,7 +9,7 @@ use super::{
     Ed2kFoundSource, Ed2kSearchFile, FT_AICH_HASH, FT_COMPLETE_SOURCES, FT_FILENAME, FT_FILERATING,
     FT_FILESIZE, FT_FILESIZE_HI, FT_FILETYPE, FT_FOLDERNAME, FT_MEDIA_ALBUM, FT_MEDIA_ARTIST,
     FT_MEDIA_BITRATE, FT_MEDIA_CODEC, FT_MEDIA_LENGTH, FT_MEDIA_TITLE, FT_SOURCES, OP_EDONKEYPROT,
-    OP_GLOBFOUNDSOURCES, OP_GLOBSEARCHRES, SOURCE_OBFUSCATION_USER_HASH_PRESENT,
+    OP_GLOBFOUNDSOURCES, OP_GLOBSEARCHRES, SOURCE_OBFUSCATION_USER_HASH_PRESENT, TAGTYPE_UINT64,
     ipv4_from_client_id,
 };
 
@@ -191,8 +191,9 @@ fn decode_search_result_entry(payload: &[u8]) -> Result<(Ed2kSearchFile, &[u8])>
     let tag_count = u32::from_le_bytes(cursor[..4].try_into().unwrap());
     cursor = &cursor[4..];
     let mut name = None;
-    let mut size = None;
-    let mut size_hi = None;
+    let mut size_full = None;
+    let mut size_low = None;
+    let mut size_high = Some(0);
     let mut file_type = None;
     let mut media_artist = None;
     let mut media_album = None;
@@ -214,11 +215,19 @@ fn decode_search_result_entry(payload: &[u8]) -> Result<(Ed2kSearchFile, &[u8])>
             {
                 name = Some(value.clone());
             }
-            (DecodedTagName::Numeric(FT_FILESIZE), Some(DecodedTagValue::Unsigned(value))) => {
-                size = Some(*value);
+            (DecodedTagName::Numeric(FT_FILESIZE), Some(DecodedTagValue::Unsigned(value)))
+                if tag.base_type == TAGTYPE_UINT64 =>
+            {
+                size_full = Some(*value);
             }
-            (DecodedTagName::Numeric(FT_FILESIZE_HI), Some(DecodedTagValue::Unsigned(value))) => {
-                size_hi = Some(*value);
+            (DecodedTagName::Numeric(FT_FILESIZE), Some(DecodedTagValue::Unsigned(value))) => {
+                size_low = u32::try_from(*value).ok();
+            }
+            (DecodedTagName::Numeric(FT_FILESIZE_HI), value) => {
+                size_high = match value {
+                    Some(DecodedTagValue::Unsigned(value)) => u32::try_from(*value).ok(),
+                    _ => None,
+                };
             }
             (DecodedTagName::Numeric(FT_FILETYPE), Some(DecodedTagValue::String(value)))
                 if file_type.is_none() =>
@@ -264,22 +273,22 @@ fn decode_search_result_entry(payload: &[u8]) -> Result<(Ed2kSearchFile, &[u8])>
             (DecodedTagName::Numeric(FT_MEDIA_LENGTH), Some(value))
                 if media_length_seconds.is_none() =>
             {
-                media_length_seconds = decode_media_length(value)?;
+                media_length_seconds = decode_media_length(value);
             }
             (DecodedTagName::Text(tag_name), Some(value))
                 if tag_name.eq_ignore_ascii_case("length") && media_length_seconds.is_none() =>
             {
-                media_length_seconds = decode_media_length(value)?;
+                media_length_seconds = decode_media_length(value);
             }
             (DecodedTagName::Numeric(FT_MEDIA_BITRATE), Some(value))
                 if media_bitrate_kbps.is_none() =>
             {
-                media_bitrate_kbps = decode_media_u32(value, "bitrate")?;
+                media_bitrate_kbps = decode_media_u32(value);
             }
             (DecodedTagName::Text(tag_name), Some(value))
                 if tag_name.eq_ignore_ascii_case("bitrate") && media_bitrate_kbps.is_none() =>
             {
-                media_bitrate_kbps = decode_media_u32(value, "bitrate")?;
+                media_bitrate_kbps = decode_media_u32(value);
             }
             (DecodedTagName::Numeric(FT_MEDIA_CODEC), Some(DecodedTagValue::String(value)))
                 if media_codec.is_none() && !value.is_empty() =>
@@ -294,14 +303,17 @@ fn decode_search_result_entry(payload: &[u8]) -> Result<(Ed2kSearchFile, &[u8])>
                 media_codec = Some(value.clone());
             }
             (DecodedTagName::Numeric(FT_SOURCES), Some(DecodedTagValue::Unsigned(value))) => {
-                source_count = Some(u32::try_from(*value).context("ED2K source count overflow")?);
+                if let Ok(value) = u32::try_from(*value) {
+                    source_count = Some(value);
+                }
             }
             (
                 DecodedTagName::Numeric(FT_COMPLETE_SOURCES),
                 Some(DecodedTagValue::Unsigned(value)),
             ) => {
-                complete_source_count =
-                    Some(u32::try_from(*value).context("ED2K complete source count overflow")?);
+                if let Ok(value) = u32::try_from(*value) {
+                    complete_source_count = Some(value);
+                }
             }
             (DecodedTagName::Numeric(FT_FILERATING), Some(DecodedTagValue::Unsigned(value))) => {
                 let packed_average = (*value & u64::from(u8::MAX)) as u8;
@@ -318,14 +330,12 @@ fn decode_search_result_entry(payload: &[u8]) -> Result<(Ed2kSearchFile, &[u8])>
             _ => {}
         }
     }
-    let file_size = match (size, size_hi) {
-        (Some(value), Some(upper)) if value <= u32::MAX as u64 && upper != 0 => {
-            Some((upper << 32) | value)
-        }
-        (Some(value), _) => Some(value),
-        (None, Some(upper)) => Some(upper << 32),
-        (None, None) => None,
-    };
+    // WHY: An explicitly overwide high word is not an omitted high word.
+    // Substituting zero would fabricate an exact size for the split encoding.
+    let file_size = size_full.or_else(|| {
+        let (low, high) = (size_low?, size_high?);
+        Some((u64::from(high) << 32) | u64::from(low))
+    });
     Ok((
         Ed2kSearchFile {
             file_hash,
@@ -350,21 +360,18 @@ fn decode_search_result_entry(payload: &[u8]) -> Result<(Ed2kSearchFile, &[u8])>
     ))
 }
 
-fn decode_media_length(value: &DecodedTagValue) -> Result<Option<u32>> {
+fn decode_media_length(value: &DecodedTagValue) -> Option<u32> {
     match value {
-        DecodedTagValue::Unsigned(_) => decode_media_u32(value, "length"),
-        DecodedTagValue::String(value) => Ok(parse_media_length(value)),
-        _ => Ok(None),
+        DecodedTagValue::String(value) => parse_media_length(value),
+        _ => decode_media_u32(value),
     }
 }
 
-fn decode_media_u32(value: &DecodedTagValue, field: &str) -> Result<Option<u32>> {
+fn decode_media_u32(value: &DecodedTagValue) -> Option<u32> {
     match value {
-        DecodedTagValue::Unsigned(value) => Ok(Some(
-            u32::try_from(*value).with_context(|| format!("ED2K media {field} overflow"))?,
-        )),
-        DecodedTagValue::String(value) => Ok(value.trim().parse::<u32>().ok()),
-        _ => Ok(None),
+        DecodedTagValue::Unsigned(value) => u32::try_from(*value).ok(),
+        DecodedTagValue::String(value) => value.trim().parse().ok(),
+        _ => None,
     }
 }
 
@@ -494,6 +501,71 @@ mod tests {
         let page = decode_search_result_page(&payload).expect("legitimate page decodes");
         assert_eq!(page.files.len(), 1);
         assert_eq!(page.files[0].file_name.as_deref(), Some("a.txt"));
+    }
+
+    #[test]
+    fn search_result_overwide_optional_numbers_leave_the_page_and_other_fields_intact() {
+        let mut payload = 2_u32.to_le_bytes().to_vec();
+        for (hash, tag_count) in [(0x11, 6_u32), (0x22, 5_u32)] {
+            payload.extend_from_slice(&[hash; 16]);
+            payload.extend_from_slice(&[0; 6]);
+            payload.extend_from_slice(&tag_count.to_le_bytes());
+            push_short_string_tag(
+                &mut payload,
+                FT_FILENAME,
+                "Sample.bin",
+                Ed2kStringEncoding::Utf8,
+            );
+            let overwide = u64::from(u32::MAX) + 1;
+            if hash == 0x11 {
+                push_short_int_tag(&mut payload, FT_FILESIZE, 17);
+                push_short_int_tag(&mut payload, FT_FILESIZE_HI, overwide);
+                push_short_int_tag(&mut payload, FT_SOURCES, overwide);
+                push_short_int_tag(&mut payload, FT_COMPLETE_SOURCES, overwide);
+                push_short_int_tag(&mut payload, FT_MEDIA_LENGTH, overwide);
+            } else {
+                push_short_int_tag(&mut payload, FT_FILESIZE, u64::MAX);
+                push_short_int_tag(&mut payload, FT_SOURCES, 0);
+                push_short_int_tag(&mut payload, FT_COMPLETE_SOURCES, u64::from(u32::MAX));
+                push_named_int_tag(&mut payload, "bitrate", overwide);
+            }
+        }
+        payload.push(1);
+        let page = decode_search_result_page(&payload).unwrap();
+        assert!(page.more_results_available);
+        assert_eq!(page.files.len(), 2);
+        let [first, second] = page.files.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(first.file_name.as_deref(), Some("Sample.bin"));
+        assert_eq!(first.file_size, None);
+        assert_eq!(first.source_count, None);
+        assert_eq!(first.complete_source_count, None);
+        assert_eq!(first.media_length_seconds, None);
+        assert_eq!(second.file_size, Some(u64::MAX));
+        assert_eq!(second.source_count, Some(0));
+        assert_eq!(second.complete_source_count, Some(u32::MAX));
+        assert_eq!(second.media_bitrate_kbps, None);
+    }
+
+    #[test]
+    fn search_result_accepts_complete_split_size_and_rejects_high_without_low() {
+        use super::super::tag_codec::push_short_u32_tag;
+
+        let mut entry = vec![0; 22];
+        entry.extend_from_slice(&1_u32.to_le_bytes());
+        push_short_u32_tag(&mut entry, FT_FILESIZE_HI, 2);
+        assert_eq!(
+            decode_search_result_entry(&entry).unwrap().0.file_size,
+            None
+        );
+
+        entry[22] = 2;
+        push_short_u32_tag(&mut entry, FT_FILESIZE, 7);
+        assert_eq!(
+            decode_search_result_entry(&entry).unwrap().0.file_size,
+            Some((2_u64 << 32) | 7)
+        );
     }
 
     fn udp_found_source_set(hash_byte: u8, client_id: u32, tcp_port: u16) -> Vec<u8> {

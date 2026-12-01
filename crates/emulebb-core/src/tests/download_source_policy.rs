@@ -1,6 +1,6 @@
 use super::*;
 
-async fn write_sx2_fixture_frame(
+pub(super) async fn write_sx2_fixture_frame(
     stream: &mut tokio::net::TcpStream,
     protocol: u8,
     opcode: u8,
@@ -15,7 +15,9 @@ async fn write_sx2_fixture_frame(
     stream.write_all(&frame).await.unwrap();
 }
 
-async fn read_sx2_fixture_frame(stream: &mut tokio::net::TcpStream) -> (u8, u8, Vec<u8>) {
+pub(super) async fn read_sx2_fixture_frame(
+    stream: &mut tokio::net::TcpStream,
+) -> (u8, u8, Vec<u8>) {
     use tokio::io::AsyncReadExt;
 
     let protocol = stream.read_u8().await.unwrap();
