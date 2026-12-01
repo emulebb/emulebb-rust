@@ -232,6 +232,7 @@ impl transfer::Ed2kTransferRuntime {
             .await
     }
     async fn publish_lifecycle(&self, change: LifecycleChange) -> Result<bool> {
+        let mut priority = None;
         loop {
             let capacity_revision = self.local_mutations.capacity_revision();
             match self.local_mutations.submit_lifecycle(self, change) {
@@ -242,11 +243,14 @@ impl transfer::Ed2kTransferRuntime {
                     ) =>
                 {
                     self.local_mutations
-                        .wait_for_completion(capacity_revision)
+                        .wait_for_durable_capacity(capacity_revision, &mut priority)
                         .await?
                 }
                 Err(error) => return Err(error),
-                Ok(receipt) => return receipt.await.map_err(|_| LocalMutationError::Unknown)?,
+                Ok(receipt) => {
+                    drop(priority.take());
+                    return receipt.await.map_err(|_| LocalMutationError::Unknown)?;
+                }
             }
         }
     }

@@ -623,7 +623,7 @@ impl Ed2kTransferRuntime {
         count_total: bool,
     ) -> anyhow::Result<super::RetainedRead<super::Ed2kUploadQueuePage>> {
         self.local_mutations
-            .retain_read(1024 * 1024, || async {
+            .retain_upload_read(1024 * 1024, || async {
                 let queue = self.upload_queue.lock().await;
                 Ok(queue.waiting_page(after, limit, count_total, Instant::now())?)
             })
@@ -639,7 +639,7 @@ impl Ed2kTransferRuntime {
         count_total: bool,
     ) -> anyhow::Result<super::RetainedRead<super::Ed2kUploadQueuePage>> {
         self.local_mutations
-            .retain_read(1024 * 1024, || async {
+            .retain_upload_read(1024 * 1024, || async {
                 let queue = self.upload_queue.lock().await;
                 Ok(queue.active_page(after, limit, count_total, Instant::now())?)
             })

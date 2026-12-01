@@ -15,6 +15,7 @@ pub(in crate::ed2k_transfer) enum JobRead {
     Counts,
     Waiting(Vec<JobId>),
     UploadFile([u8; 16]),
+    UploadFiles(Vec<[u8; 16]>, Arc<super::capacity::UploadReadPermit>),
     ServerPage(emulebb_metadata::MetadataServerQuery),
     Server(i64),
     ServerSummary(Option<(String, u16)>),
@@ -64,6 +65,7 @@ pub(in crate::ed2k_transfer) enum JobReadResult {
     Counts(RetainedRead<emulebb_metadata::DownloadJobCounts>),
     Waiting(RetainedRead<u64>),
     UploadFile(Option<RetainedRead<emulebb_metadata::MetadataUploadFileSummary>>),
+    UploadFiles(RetainedRead<emulebb_metadata::MetadataUploadFileBatch>),
     ServerPage(RetainedRead<emulebb_metadata::MetadataServerPage>),
     Server(Option<RetainedRead<emulebb_metadata::MetadataServerRecord>>),
     ServerSummary(RetainedRead<emulebb_metadata::MetadataServerSummary>),
@@ -106,7 +108,9 @@ impl LocalMutationRegistry {
                 2 * 1024 * 1024 + 4096
             }
             JobRead::Counts | JobRead::TransferCounts => 4096,
-            JobRead::UploadFile(_) => 256 * 1024,
+            JobRead::UploadFile(_) | JobRead::UploadFiles(..) => {
+                emulebb_metadata::UPLOAD_FILE_BATCH_BYTES
+            }
             JobRead::ServerPage(query) => {
                 ensure!(
                     (1..=200).contains(&query.limit) && query.after_id.is_none_or(|id| id > 0),
@@ -220,8 +224,16 @@ impl LocalMutationRegistry {
                     Self::reserve_unit(&mut state, charge, false, false)
                 })?;
                 (lease, Some(resident))
+            } else if let JobRead::UploadFiles(_, ref permit) = request {
+                (
+                    Self::reserve_upload_worker(&mut state, charge, Arc::clone(permit))?,
+                    None,
+                )
             } else {
-                (Self::reserve_unit(&mut state, charge, false, false)?, None)
+                (
+                    Self::reserve_task(&mut state, charge, false, false, false)?,
+                    None,
+                )
             };
         let metadata = runtime.metadata.clone();
         let accounting = runtime.parked_credit_flush_parts();
@@ -254,6 +266,11 @@ impl LocalMutationRegistry {
                 JobRead::Waiting(ids) => metadata.waiting_download_count(&ids).map(|value| {
                     JobReadResult::Waiting(RetainedRead::new(value, capacity.take_result()))
                 }),
+                JobRead::UploadFiles(hashes, _permit) => {
+                    metadata.upload_file_summaries(&hashes).map(|value| {
+                        JobReadResult::UploadFiles(RetainedRead::new(value, capacity.take_result()))
+                    })
+                }
                 JobRead::UploadFile(hash) => metadata.upload_file_summary(&hash).map(|value| {
                     JobReadResult::UploadFile(
                         value.map(|value| RetainedRead::new(value, capacity.take_result())),
@@ -634,6 +651,21 @@ impl transfer::Ed2kTransferRuntime {
             unreachable!()
         };
         Ok(page)
+    }
+
+    /// Read the admitted caption prefix under the caller's list request.
+    pub async fn upload_file_summaries(
+        &self,
+        hashes: Vec<[u8; 16]>,
+        permit: Arc<super::capacity::UploadReadPermit>,
+    ) -> Result<RetainedRead<emulebb_metadata::MetadataUploadFileBatch>> {
+        let JobReadResult::UploadFiles(summaries) = self
+            .read_job_metadata(JobRead::UploadFiles(hashes, permit))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(summaries)
     }
 
     /// Cached upload captions through the existing bounded metadata worker.

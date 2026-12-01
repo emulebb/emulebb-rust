@@ -812,7 +812,23 @@ async fn snapshot_returns_bounded_emulebb_polling_shape() {
         },
     );
 
+    let upload_request = |uri: &'static str| {
+        app.clone().oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("X-API-Key", "secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let active = upload_request("/api/v1/uploads").await.unwrap();
+    assert_eq!(active.status(), StatusCode::OK);
+    let waiting = upload_request("/api/v1/upload-queue").await.unwrap();
+    assert_eq!(waiting.status(), StatusCode::OK);
+    let saturated = upload_request("/api/v1/uploads").await.unwrap();
+    assert_eq!(saturated.status(), StatusCode::SERVICE_UNAVAILABLE);
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/v1/snapshot?limit=1")
@@ -838,6 +854,10 @@ async fn snapshot_returns_bounded_emulebb_polling_shape() {
     assert!(data["network"]["binding"].is_object());
     assert!(data["network"]["vpnGuard"].is_object());
     assert!(data["logs"].as_array().unwrap().len() <= 1);
+    drop(active);
+    let recovered = upload_request("/api/v1/uploads").await.unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
+    drop(waiting);
 }
 
 #[tokio::test]

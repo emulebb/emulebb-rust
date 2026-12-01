@@ -200,6 +200,7 @@ impl transfer::Ed2kTransferRuntime {
     )> {
         let token = manifest.token;
         let mut proposal = Some(manifest);
+        let mut priority = None;
         loop {
             let capacity_revision = self.local_mutations.capacity_revision();
             match self.local_mutations.submit_aich_decision(
@@ -210,6 +211,7 @@ impl transfer::Ed2kTransferRuntime {
                 guard,
             ) {
                 Ok(receipt) => {
+                    drop(priority.take());
                     let (_identity, _acquired, guard) =
                         receipt.await.map_err(|_| LocalMutationError::Unknown)??;
                     // The owner published the current identity without retaining
@@ -224,7 +226,7 @@ impl transfer::Ed2kTransferRuntime {
                     ) =>
                 {
                     self.local_mutations
-                        .wait_for_completion(capacity_revision)
+                        .wait_for_durable_capacity(capacity_revision, &mut priority)
                         .await?;
                     guard = self.lock_manifest(token).await;
                 }

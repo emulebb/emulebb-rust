@@ -94,7 +94,9 @@ pub use local_catalog::{
     MetadataVerifiedShareBatch, normalize_library_search,
 };
 mod upload_read_store;
-pub use upload_read_store::MetadataUploadFileSummary;
+pub use upload_read_store::{
+    MetadataUploadFileBatch, MetadataUploadFileSummary, UPLOAD_FILE_BATCH_BYTES,
+};
 mod local_file_store;
 mod local_ingest_store;
 pub use local_ingest_store::{

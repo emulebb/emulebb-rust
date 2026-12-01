@@ -178,6 +178,7 @@ impl transfer::Ed2kTransferRuntime {
         after: Option<JobId>,
         limit: usize,
     ) -> Result<PayloadPage> {
+        let mut priority = None;
         loop {
             let capacity_revision = self.local_mutations.capacity_revision();
             match self
@@ -185,6 +186,7 @@ impl transfer::Ed2kTransferRuntime {
                 .submit_payload_read(&self.metadata, Request::Page(after, limit))
             {
                 Ok(receipt) => {
+                    drop(priority.take());
                     let Output::Page(page) =
                         receipt.await.map_err(|_| LocalMutationError::Unknown)??
                     else {
@@ -199,7 +201,7 @@ impl transfer::Ed2kTransferRuntime {
                     ) =>
                 {
                     self.local_mutations
-                        .wait_for_completion(capacity_revision)
+                        .wait_for_durable_capacity(capacity_revision, &mut priority)
                         .await?;
                 }
                 Err(error) => return Err(error),

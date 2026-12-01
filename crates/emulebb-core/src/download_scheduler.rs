@@ -329,6 +329,9 @@ impl EmulebbCore {
             return;
         };
         let available = memory.available().await;
+        self.ed2k_transfers.set_persistence_memory_pressure(
+            available.is_some_and(|bytes| bytes < 32 * 1024 * 1024),
+        );
         let native = self.ed2k_transfers.download_resource_snapshot();
         let (previous, active) = self.download_attempts.admission_counts();
         let next = next_window(

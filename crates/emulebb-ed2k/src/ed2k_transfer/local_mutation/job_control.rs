@@ -401,6 +401,7 @@ impl transfer::Ed2kTransferRuntime {
     /// first; admitted fencing/cache publication survives caller cancellation.
     pub async fn release_download_job_execution(&self, token: JobToken) -> Result<()> {
         let _lifecycle = self.lock_lifecycle(token.job_id).await;
+        let mut priority = None;
         loop {
             self.checkpoint_download_progress(token).await?;
             let revision = self.local_mutations.capacity_revision();
@@ -409,7 +410,10 @@ impl transfer::Ed2kTransferRuntime {
                 .local_mutations
                 .submit_control(self, Control::End(token, guard));
             let result = match submitted {
-                Ok(receipt) => receipt.await.map_err(|_| LocalMutationError::Unknown)?,
+                Ok(receipt) => {
+                    drop(priority.take());
+                    receipt.await.map_err(|_| LocalMutationError::Unknown)?
+                }
                 Err(error) => Err(error),
             };
             match result {
@@ -420,7 +424,9 @@ impl transfer::Ed2kTransferRuntime {
                         Some(LocalMutationError::Busy)
                     ) =>
                 {
-                    self.local_mutations.wait_for_completion(revision).await?;
+                    self.local_mutations
+                        .wait_for_durable_capacity(revision, &mut priority)
+                        .await?;
                 }
                 Err(error) => return Err(error),
             }

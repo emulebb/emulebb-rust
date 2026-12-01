@@ -613,6 +613,7 @@ dependencies = [
  "globset",
  "hex",
  "ipnet",
+ "libc",
  "md4",
  "notify",
  "parking_lot",

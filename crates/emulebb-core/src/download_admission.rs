@@ -1,6 +1,30 @@
 //! Coarse adaptive admission; actual producers retain their existing budgets.
 use emulebb_ed2k::ed2k_transfer::DownloadResourceSnapshot;
 
+mod effective_resources;
+
+pub(crate) fn persistence_limits() -> emulebb_ed2k::ed2k_transfer::TransferPersistenceLimits {
+    use emulebb_ed2k::ed2k_transfer::TransferPersistenceLimits;
+
+    let resources = sysinfo::System::new().ok().and_then(|mut system| {
+        system.refresh_memory();
+        effective_resources::detect(&system)
+    });
+    let limits = resources.map_or_else(TransferPersistenceLimits::default, |resources| {
+        TransferPersistenceLimits::for_resources(resources.memory_bytes, resources.cpus)
+    });
+    tracing::info!(
+        target: "transfer_persistence",
+        source = resources.map_or("fallback", |resources| resources.source),
+        memory_bytes = resources.map(|resources| resources.memory_bytes),
+        effective_cpus = resources.map(|resources| resources.cpus),
+        transient_bytes = limits.transient_bytes(),
+        work_units = limits.work_units(),
+        "resolved transfer persistence limits"
+    );
+    limits
+}
+
 pub(crate) const SOFT_RESIDENT_BYTES: usize = 64 * 1024 * 1024;
 const PEER_FRAME_BYTES: usize = 2_000_000;
 const INITIAL_ACTIVE: usize = 16;

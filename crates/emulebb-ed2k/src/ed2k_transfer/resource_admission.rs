@@ -14,6 +14,9 @@ pub struct DownloadResourceSnapshot {
 }
 
 impl Ed2kTransferRuntime {
+    pub fn set_persistence_memory_pressure(&self, pressure: bool) {
+        self.local_mutations.set_memory_pressure(pressure);
+    }
     /// Coarse scheduler sample only: every producer still needs its own Native
     /// reservation. Read independent short controls without a cache/SQL lock.
     pub fn download_resource_snapshot(&self) -> DownloadResourceSnapshot {

@@ -79,6 +79,7 @@ mod inbound_admission;
 mod ingest;
 mod local_mutation;
 pub use local_mutation::StorageSpaceReservation;
+pub use local_mutation::capacity::{TransferPersistenceLimits, UploadReadPermit};
 pub use local_mutation::{LocalMutationError, read_result::RetainedRead};
 mod manifest;
 mod media_metadata;
@@ -831,7 +832,10 @@ impl Ed2kTransferRuntime {
             metadata,
             upload_queue_config_from_policy(&config.upload_queue),
             config.download_limit_bytes_per_sec,
-            download_coordinator_config_from_policy(config),
+            (
+                download_coordinator_config_from_policy(config),
+                config.persistence_limits,
+            ),
             defer_completed_catalog,
         )
     }
@@ -867,7 +871,7 @@ impl Ed2kTransferRuntime {
             metadata,
             upload_queue_config,
             download_limit_bytes_per_sec,
-            coordinator_config,
+            (coordinator_config, TransferPersistenceLimits::default()),
             false,
         )
     }
@@ -877,7 +881,10 @@ impl Ed2kTransferRuntime {
         metadata: MetadataStore,
         upload_queue_config: Ed2kUploadQueueConfig,
         download_limit_bytes_per_sec: u64,
-        coordinator_config: Ed2kDownloadCoordinatorConfig,
+        (coordinator_config, persistence_limits): (
+            Ed2kDownloadCoordinatorConfig,
+            TransferPersistenceLimits,
+        ),
         defer_completed_catalog: bool,
     ) -> Result<Self> {
         fs::create_dir_all(root_dir).with_context(|| {
@@ -896,7 +903,9 @@ impl Ed2kTransferRuntime {
         let category_root_dirty = Arc::new(AtomicBool::new(false));
         let share_publication_failed = Arc::new(AtomicBool::new(false));
         let stripes = Arc::new(std::sync::Mutex::new(catalog::ShareStripes::default()));
-        let local_mutations = Arc::new(local_mutation::LocalMutationRegistry::default());
+        let local_mutations = Arc::new(local_mutation::LocalMutationRegistry::new(
+            persistence_limits,
+        ));
         let manifest_cache = Arc::new(Mutex::new(resident_table::ResidentCache::new(Arc::clone(
             &local_mutations.residents,
         ))?));

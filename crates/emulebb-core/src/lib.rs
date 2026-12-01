@@ -675,6 +675,11 @@ impl EmulebbCore {
             .download_limit_bytes_per_second;
         let transfer_config = Ed2kRuntimeConfig {
             upload_queue: upload_queue_policy,
+            persistence_limits: if progressive_catalog {
+                download_admission::persistence_limits()
+            } else {
+                Default::default()
+            },
             download_limit_bytes_per_sec,
             ..Ed2kRuntimeConfig::default()
         };

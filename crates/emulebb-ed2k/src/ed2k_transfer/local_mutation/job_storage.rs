@@ -185,6 +185,7 @@ impl transfer::Ed2kTransferRuntime {
         &self,
         token: JobToken,
     ) -> Result<DownloadJobStorage> {
+        let mut priority = None;
         loop {
             let capacity_revision = self.local_mutations.capacity_revision();
             let submitted = {
@@ -206,11 +207,14 @@ impl transfer::Ed2kTransferRuntime {
                     ) =>
                 {
                     self.local_mutations
-                        .wait_for_completion(capacity_revision)
+                        .wait_for_durable_capacity(capacity_revision, &mut priority)
                         .await?;
                 }
                 Err(error) => return Err(error),
-                Ok(receipt) => return receipt.await.map_err(|_| LocalMutationError::Unknown)?,
+                Ok(receipt) => {
+                    drop(priority.take());
+                    return receipt.await.map_err(|_| LocalMutationError::Unknown)?;
+                }
             }
         }
     }
@@ -465,7 +469,8 @@ mod tests {
             assert_eq!(state.tasks.len(), 1);
             assert_eq!(state.capacity.usage().bytes, STORAGE_WORKSPACE);
             assert!(
-                MAX_BYTES - state.capacity.usage().bytes >= PUBLICATION_WORKSPACE + 1024 * 1024
+                FALLBACK_TRANSIENT_BYTES - state.capacity.usage().bytes
+                    >= PUBLICATION_WORKSPACE + 1024 * 1024
             );
             assert_eq!(state.capacity.usage().long_fs_units, 1);
         }

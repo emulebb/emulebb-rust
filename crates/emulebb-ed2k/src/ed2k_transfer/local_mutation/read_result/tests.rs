@@ -1,4 +1,4 @@
-use super::super::{LocalMutationError, MAX_BYTES, capacity::CapacityControl};
+use super::super::{FALLBACK_TRANSIENT_BYTES, LocalMutationError, capacity::CapacityControl};
 use super::*;
 use std::sync::{
     Arc,
@@ -16,7 +16,7 @@ fn borrowed_framing_charges_exact_wire_bytes_without_another_full_input_allowanc
         data: &'a str,
     }
     let capacity = Arc::new(CapacityControl::default());
-    let input_charge = MAX_BYTES - ENCODED_BYTES - 64;
+    let input_charge = FALLBACK_TRANSIENT_BYTES - ENCODED_BYTES - 64;
     let input = RetainedRead::new(
         "\0".repeat(TEXT_BYTES),
         capacity.reserve(input_charge, false, false).unwrap(),
@@ -115,12 +115,19 @@ fn input(
 fn worst_case_escaped_text_admits_simultaneous_exact_backing_before_encoding() {
     let capacity = Arc::new(CapacityControl::default());
     let headroom = capacity
-        .reserve(MAX_BYTES - INPUT_CHARGE - ENCODED_BYTES, false, false)
+        .reserve(
+            FALLBACK_TRANSIENT_BYTES - INPUT_CHARGE - ENCODED_BYTES,
+            false,
+            false,
+        )
         .unwrap();
     let (value, calls) = input(
         &capacity,
         TEXT_BYTES,
-        [MAX_BYTES - ENCODED_BYTES, MAX_BYTES],
+        [
+            FALLBACK_TRANSIENT_BYTES - ENCODED_BYTES,
+            FALLBACK_TRANSIENT_BYTES,
+        ],
         Mode::Same,
     );
     let encoded = value.serialize_json().unwrap();
@@ -135,7 +142,10 @@ fn worst_case_escaped_text_admits_simultaneous_exact_backing_before_encoding() {
             .all(|chunk| chunk == br"\u0000")
     );
     assert_eq!(encoded[encoded.len() - 1], b'"');
-    assert_eq!(capacity.usage().bytes, MAX_BYTES - INPUT_CHARGE);
+    assert_eq!(
+        capacity.usage().bytes,
+        FALLBACK_TRANSIENT_BYTES - INPUT_CHARGE
+    );
     drop(headroom);
     // Boxed encoded backing has exactly this length and no spare Vec capacity.
     assert_eq!(capacity.usage().bytes, ENCODED_BYTES);
@@ -147,16 +157,24 @@ fn worst_case_escaped_text_admits_simultaneous_exact_backing_before_encoding() {
 fn escaped_text_admission_failure_never_enters_buffered_encoding_and_releases_input() {
     let capacity = Arc::new(CapacityControl::default());
     let headroom = capacity
-        .reserve(MAX_BYTES - INPUT_CHARGE, false, false)
+        .reserve(FALLBACK_TRANSIENT_BYTES - INPUT_CHARGE, false, false)
         .unwrap();
-    let (value, calls) = input(&capacity, TEXT_BYTES, [MAX_BYTES, 0], Mode::Same);
+    let (value, calls) = input(
+        &capacity,
+        TEXT_BYTES,
+        [FALLBACK_TRANSIENT_BYTES, 0],
+        Mode::Same,
+    );
     let error = value.serialize_json().unwrap_err();
     assert!(matches!(
         error.downcast_ref::<LocalMutationError>(),
         Some(LocalMutationError::Busy)
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(capacity.usage().bytes, MAX_BYTES - INPUT_CHARGE);
+    assert_eq!(
+        capacity.usage().bytes,
+        FALLBACK_TRANSIENT_BYTES - INPUT_CHARGE
+    );
     drop(headroom);
     assert_eq!(capacity.usage().bytes, 0);
 }
@@ -164,7 +182,7 @@ fn escaped_text_admission_failure_never_enters_buffered_encoding_and_releases_in
 #[test]
 fn escaped_output_larger_than_entire_budget_fails_without_encoded_backing() {
     let capacity = Arc::new(CapacityControl::default());
-    let bytes = MAX_BYTES / 6 + 1;
+    let bytes = FALLBACK_TRANSIENT_BYTES / 6 + 1;
     let (value, calls) = input(&capacity, bytes, [bytes + 4096, 0], Mode::Same);
     assert!(value.serialize_json().is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -270,7 +288,9 @@ fn consumer_projection_admits_before_conversion_and_keeps_output_charged() {
 #[test]
 fn consumer_projection_refusal_never_runs_conversion() {
     let capacity = Arc::new(CapacityControl::default());
-    let headroom = capacity.reserve(MAX_BYTES - 4096, false, false).unwrap();
+    let headroom = capacity
+        .reserve(FALLBACK_TRANSIENT_BYTES - 4096, false, false)
+        .unwrap();
     let input = RetainedRead::new(
         vec![1u8; 4096],
         capacity.reserve(4096, false, false).unwrap(),
@@ -285,7 +305,7 @@ fn consumer_projection_refusal_never_runs_conversion() {
             .is_err()
     );
     assert!(!called);
-    assert_eq!(capacity.usage().bytes, MAX_BYTES - 4096);
+    assert_eq!(capacity.usage().bytes, FALLBACK_TRANSIENT_BYTES - 4096);
     drop(headroom);
 }
 #[test]
@@ -310,4 +330,45 @@ fn consumer_projection_error_and_panic_release_both_allowances() {
     }));
     assert!(result.is_err());
     assert_eq!(capacity.usage().bytes, 0);
+}
+
+#[test]
+fn upload_read_admission_survives_response_encoding_and_releases_on_drop() {
+    let capacity = Arc::new(CapacityControl::default());
+    let page = |text: &str| {
+        let permit = capacity.start_upload_read().unwrap();
+        let lease = capacity.reserve_upload(1024 * 1024, false, permit).unwrap();
+        RetainedRead::new(text.to_owned(), lease)
+            .serialize_json()
+            .unwrap()
+    };
+    let active = page("active");
+    let waiting = page("waiting");
+    assert!(capacity.start_upload_read().is_err());
+    let checkpoint = capacity.reserve(1024, false, false).unwrap();
+    drop(active);
+    let priority = capacity.durable_waiter().unwrap();
+    assert!(capacity.start_upload_read().is_err());
+    drop(priority);
+    let recovered = page("active");
+    drop((checkpoint, waiting, recovered));
+    assert_eq!(capacity.used_bytes(), 0);
+}
+
+#[test]
+fn adaptive_worker_and_byte_ceilings_are_bounded_independently() {
+    use super::super::capacity::TransferPersistenceLimits;
+    const MIB: u64 = 1024 * 1024;
+    for (memory, cpus, bytes, workers) in [
+        (0, 12, 8, 4),
+        (4096, 0, 8, 4),
+        (512, 12, 8, 4),
+        (1024, 1, 16, 4),
+        (1024, 5, 16, 8),
+        (4096, 16, 64, 12),
+    ] {
+        let limits = TransferPersistenceLimits::for_resources(memory * MIB, cpus);
+        assert_eq!(limits.transient_bytes() as u64, bytes * MIB);
+        assert_eq!(limits.work_units(), workers);
+    }
 }

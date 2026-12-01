@@ -29,6 +29,9 @@ pub struct Ed2kRuntimeConfig {
     /// Internal route intent, derived from the active profile rather than persisted settings.
     #[serde(skip)]
     pub egress_route: crate::networking::EgressRoute,
+    /// Startup-resolved transient admission policy.
+    #[serde(skip)]
+    pub persistence_limits: crate::ed2k_transfer::TransferPersistenceLimits,
     /// Local ED2K peer TCP listener port, resolved by the daemon from config.
     pub listen_port: Option<u16>,
     /// Ordered ED2K server bootstrap entries mirrored from `server.met`.
@@ -258,6 +261,7 @@ impl Default for Ed2kRuntimeConfig {
     fn default() -> Self {
         Self {
             egress_route: crate::networking::EgressRoute::StrictInterface,
+            persistence_limits: Default::default(),
             listen_port: None,
             server_entries: Vec::new(),
             server_endpoints: Vec::new(),
