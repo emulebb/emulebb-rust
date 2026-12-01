@@ -927,6 +927,24 @@ fn terminal_job_survives_retirement_and_old_callbacks_cannot_touch_redownload() 
         2
     );
     assert!(store.remove_download_job(manifest.token.job_id).unwrap());
+    assert!(
+        store
+            .download_history_by_hash(&manifest.file_hash)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM download_job_cancellations",
+                [],
+                |row| row.get::<_, u32>(0)
+            )
+            .unwrap(),
+        0
+    );
     assert_eq!(
         store
             .latest_download_job(&manifest.file_hash)

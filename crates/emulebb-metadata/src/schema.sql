@@ -163,6 +163,16 @@ CREATE TABLE download_history (
     last_completed_at_s INTEGER NOT NULL CHECK(last_completed_at_s >= first_completed_at_s)
 ) STRICT;
 
+-- Explicit cancellations belong to jobs and outlive their execution rows.
+CREATE TABLE download_job_cancellations (
+    job_id INTEGER PRIMARY KEY CHECK(job_id > 0),
+    ed2k_hash BLOB NOT NULL CHECK(length(ed2k_hash) = 16),
+    cancelled_at_s INTEGER NOT NULL CHECK(cancelled_at_s >= 0)
+) STRICT;
+
+CREATE INDEX download_job_cancellations_latest_idx
+    ON download_job_cancellations(ed2k_hash, cancelled_at_s DESC, job_id DESC);
+
 CREATE TABLE file_names (
     id INTEGER PRIMARY KEY,
     known_file_id INTEGER NOT NULL REFERENCES known_files(id) ON DELETE CASCADE,

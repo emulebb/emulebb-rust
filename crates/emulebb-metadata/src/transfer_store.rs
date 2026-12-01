@@ -1875,6 +1875,16 @@ pub(crate) fn request_job_removal(
         AND execution_generation<9223372036854775807",
         params![id,crate::store::unix_s(),delete_output])? != 0;
     if changed {
+        // WHY: history must commit with removal before cleanup can delete
+        // the job. A later output-delete request keeps the original receipt.
+        conn.execute(
+            "INSERT INTO download_job_cancellations(job_id,ed2k_hash,cancelled_at_s)
+             SELECT j.id,k.ed2k_hash,j.removed_at_s
+             FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
+             WHERE j.id=?1 AND j.terminal_completed_at_s IS NULL
+             ON CONFLICT(job_id) DO NOTHING",
+            [id],
+        )?;
         conn.execute(
             "UPDATE known_files SET latest_download_job_id=NULL WHERE latest_download_job_id=?1",
             [id],

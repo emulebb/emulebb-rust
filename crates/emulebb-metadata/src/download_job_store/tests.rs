@@ -12,6 +12,61 @@ fn request(hash: u8, size: Option<u64>) -> DownloadJobRequest {
 }
 
 #[test]
+fn explicit_cancellation_survives_job_retirement_and_allows_readding() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.db");
+    let store = MetadataStore::open(&path).unwrap();
+    let wanted = request(0x62, Some(100));
+    let first = store.admit_download_job(&wanted).unwrap().job.token.job_id;
+    assert!(store.remove_download_job(first).unwrap());
+    assert!(!store.remove_download_job(first).unwrap());
+    assert!(store.request_transfer_deletion(first).unwrap());
+    let cleanup = store
+        .removed_download_cleanup_snapshot(first)
+        .unwrap()
+        .unwrap();
+    assert!(store.finalize_transfer_retirement(first).unwrap());
+    assert!(store.finalize_removed_download_job(cleanup.token).unwrap());
+    drop(store);
+
+    let store = MetadataStore::open(&path).unwrap();
+    let second = store.admit_download_job(&wanted).unwrap().job.token.job_id;
+    assert_ne!(first, second);
+    assert!(
+        store
+            .download_history_by_hash(&wanted.file_hash)
+            .unwrap()
+            .is_none()
+    );
+    let conn = store.connection().unwrap();
+    let cancellation = conn
+        .query_row(
+            "SELECT job_id,lower(hex(ed2k_hash)),cancelled_at_s FROM download_job_cancellations",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, JobId>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(cancellation.0, first);
+    assert_eq!(cancellation.1, wanted.file_hash);
+    assert!(cancellation.2 > 0);
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM download_job_cancellations",
+            [],
+            |row| row.get::<_, u32>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn download_size_is_bounded_at_admission_and_metadata_discovery() {
     let store = MetadataStore::in_memory().unwrap();
     let rejected = request(0x61, Some(ED2K_MAX_FILE_SIZE + 1));
