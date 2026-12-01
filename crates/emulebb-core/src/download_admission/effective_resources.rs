@@ -23,10 +23,11 @@ pub(super) fn detect(system: &sysinfo::System) -> Option<Resources> {
 #[cfg(unix)]
 fn process_memory_limit(ram: u64) -> Option<u64> {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-    // SAFETY: getrlimit initializes the supplied rlimit on success.
+    // SAFETY: limit supplies writable storage for one rlimit.
     if unsafe { libc::getrlimit(libc::RLIMIT_AS, limit.as_mut_ptr()) } != 0 {
         return None;
     }
+    // SAFETY: The successful getrlimit call initialized limit.
     let limit = unsafe { limit.assume_init() }.rlim_cur;
     Some(if limit == libc::RLIM_INFINITY {
         ram
@@ -137,10 +138,9 @@ fn linux_cgroup_limits(
                 });
                 if matches("memory")
                     && let Some(contents) = read(&memory_file)?
+                    && contents.trim() != "max"
                 {
-                    if contents.trim() != "max" {
-                        detected = detected.min(contents.trim().parse().ok()?);
-                    }
+                    detected = detected.min(contents.trim().parse().ok()?);
                 }
                 if matches("cpu") && unified {
                     let cpu_file = group.join("cpu.max");
@@ -154,14 +154,13 @@ fn linux_cgroup_limits(
                             )?);
                         }
                     }
-                } else if matches("cpu") {
-                    if let Some(quota) = read(&group.join("cpu.cfs_quota_us"))?
-                        && let Ok(quota) = quota.trim().parse::<i64>()
-                        && quota > 0
-                    {
-                        let period = read(&group.join("cpu.cfs_period_us"))??;
-                        cpus = cpus.min(quota_cpus(quota as u64, period.trim().parse().ok()?)?);
-                    }
+                } else if matches("cpu")
+                    && let Some(quota) = read(&group.join("cpu.cfs_quota_us"))?
+                    && let Ok(quota) = quota.trim().parse::<i64>()
+                    && quota > 0
+                {
+                    let period = read(&group.join("cpu.cfs_period_us"))??;
+                    cpus = cpus.min(quota_cpus(quota as u64, period.trim().parse().ok()?)?);
                 }
             }
         }
