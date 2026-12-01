@@ -88,6 +88,7 @@ CREATE INDEX known_peers_by_recency ON known_peers(last_seen_at_s DESC, id DESC)
 
 CREATE TABLE peer_browse_snapshots (
     peer_id INTEGER PRIMARY KEY REFERENCES known_peers(id) ON DELETE CASCADE,
+    attempt_generation INTEGER NOT NULL CHECK(attempt_generation > 0),
     saved_at_s INTEGER NOT NULL CHECK(saved_at_s >= 0),
     logical_bytes INTEGER NOT NULL CHECK(logical_bytes >= 0)
 ) STRICT;

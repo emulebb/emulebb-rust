@@ -227,11 +227,26 @@ impl MetadataStore {
     ) -> Result<()> {
         let mut connection = self.connection()?;
         let tx = connection.transaction()?;
-        let changed = tx.execute(
+        tx.execute(
             "UPDATE known_peers SET browse_status=?3 WHERE id=?1 AND browse_generation=?2",
             params![attempt.peer_id, attempt.generation, status.as_str()],
         )?;
-        if let Some(files) = files.filter(|_| changed != 0) {
+        if let Some(files) = files {
+            // A newer attempt may already be running. Preserve this success
+            // unless the peer was removed or a newer success was saved.
+            let retain = tx.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM known_peers p
+                    LEFT JOIN peer_browse_snapshots s ON s.peer_id=p.id
+                    WHERE p.id=?1 AND
+                        (s.attempt_generation IS NULL OR s.attempt_generation<?2))",
+                params![attempt.peer_id, attempt.generation],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !retain {
+                tx.commit()?;
+                return Ok(());
+            }
             ensure!(
                 status == PeerBrowseStatus::Complete && files.len() <= 100_000,
                 "invalid browse snapshot"
@@ -264,8 +279,10 @@ impl MetadataStore {
                 [attempt.peer_id],
             )?;
             tx.execute(
-                "INSERT INTO peer_browse_snapshots VALUES (?1, ?2, ?3)",
-                params![attempt.peer_id, now, charge],
+                "INSERT INTO peer_browse_snapshots
+                    (peer_id, attempt_generation, saved_at_s, logical_bytes)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![attempt.peer_id, attempt.generation, now, charge],
             )?;
             {
                 let mut insert = tx.prepare(
@@ -361,6 +378,73 @@ impl MetadataStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browse_attempt_and_snapshot_generations_progress_independently() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = MetadataStore::open(directory.path().join("metadata.db")).unwrap();
+        let hash = [1; 16];
+        let endpoint = "192.0.2.1:4662".parse().unwrap();
+        let now = 1_000_000;
+        let peer = store
+            .observe_browse_peer(hash, endpoint, true, now)
+            .unwrap();
+        let begin = |at| {
+            store
+                .begin_peer_browse(hash, endpoint, at, None)
+                .unwrap()
+                .unwrap()
+        };
+        let first = begin(now);
+        let second = begin(now + 1);
+        let file = |name: &str| SavedPeerFile {
+            directory: None,
+            file_hash: [2; 16],
+            display_name: name.into(),
+            size_bytes: 10,
+        };
+        store
+            .finish_peer_browse(
+                first,
+                PeerBrowseStatus::Complete,
+                now + 2,
+                Some(vec![file("first.bin")]),
+            )
+            .unwrap();
+        let pending = store.known_peer(peer, now + 2).unwrap().unwrap();
+        assert_eq!(pending.browse_status, Some(PeerBrowseStatus::Pending));
+        assert_eq!(pending.saved_at_s, Some(now + 2));
+        store
+            .finish_peer_browse(second, PeerBrowseStatus::Timeout, now + 3, None)
+            .unwrap();
+        let saved = || {
+            store
+                .saved_peer_browse(peer, "", None, 0, 10)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(saved().files[0].display_name, "first.bin");
+
+        let third = begin(now + 4);
+        let fourth = begin(now + 5);
+        store
+            .finish_peer_browse(
+                fourth,
+                PeerBrowseStatus::Complete,
+                now + 6,
+                Some(vec![file("latest.bin")]),
+            )
+            .unwrap();
+        store
+            .finish_peer_browse(
+                third,
+                PeerBrowseStatus::Complete,
+                now + 7,
+                Some(vec![file("stale.bin")]),
+            )
+            .unwrap();
+        assert_eq!(saved().files[0].display_name, "latest.bin");
+    }
 
     #[test]
     fn saved_peer_browse_survives_restart_and_failed_refresh() {
