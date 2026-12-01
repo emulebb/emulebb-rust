@@ -44,6 +44,8 @@ mod aich_tree;
 mod aich_trust;
 mod block_bitmap;
 mod block_lease;
+pub use block_lease::Ed2kRarePartOpportunity;
+pub(crate) use block_lease::{DownloadPiecePreference, ED2K_RARE_PART_EVIDENCE_MAX_AGE};
 mod callback;
 mod catalog;
 mod category_cache;

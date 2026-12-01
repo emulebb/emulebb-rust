@@ -103,7 +103,7 @@ const PAGE_SQL: &str = "SELECT a.source_id,s.ip,s.tcp_port,a.observed_user_hash,
     a.part_count,a.part_status,a.observed_at_s FROM download_job_source_availability a
     JOIN download_job_sources s ON s.job_id=a.job_id AND s.id=a.source_id
     JOIN download_jobs j ON j.id=a.job_id
-    WHERE a.job_id=?1 AND a.source_id>?2 AND a.execution_generation=?3 AND a.session_id=?4
+    WHERE a.job_id=?1 AND a.source_id>?2 AND (?8 OR a.execution_generation=?3) AND a.session_id=?4
     AND a.observed_at_s BETWEEN ?5 AND ?6 AND s.user_hash=a.observed_user_hash
     AND j.execution_generation=?3 AND j.intent='started' AND j.removed_at_s IS NULL
     AND j.finalized_at_s IS NULL AND j.delete_requested_at_s IS NULL AND j.storage_failure_code IS NULL
@@ -119,18 +119,20 @@ impl MetadataStore {
         &self,
         query: MetadataDownloadScarcityQuery,
     ) -> Result<bool> {
-        self.source_scarcity(query, None)
+        self.source_scarcity(query, None).map(|part| part.is_some())
     }
 
-    /// A listener-owned callback supplies fresh status without creating a
-    /// dialable endpoint. Other reporter claims and verified parts use the
+    /// A prepared socket supplies its exact fresh status, regardless of whether
+    /// the endpoint is dialable. Other reporter claims and verified parts use the
     /// same database snapshot and identity rules as persisted observations.
-    pub fn download_job_live_source_has_rare_part(
+    /// Same-daemon receipts from a prior slot can rule a part out as rare;
+    /// only the prepared socket's own bitmap can establish this offer.
+    pub fn download_job_live_source_rare_part(
         &self,
         query: MetadataDownloadScarcityQuery,
         file_size: u64,
         parts: &[bool],
-    ) -> Result<bool> {
+    ) -> Result<Option<u32>> {
         self.source_scarcity(query, Some((file_size, parts)))
     }
 
@@ -138,7 +140,7 @@ impl MetadataStore {
         &self,
         query: MetadataDownloadScarcityQuery,
         live: Option<(u64, &[bool])>,
-    ) -> Result<bool> {
+    ) -> Result<Option<u32>> {
         ensure!(
             query.observed_since_s >= 0 && query.observed_until_s >= query.observed_since_s,
             "invalid scarcity observation interval"
@@ -147,7 +149,7 @@ impl MetadataStore {
         let tx = conn.transaction()?;
         let geometry = tx
             .query_row(
-                "SELECT expected_size_bytes,
+                "SELECT expected_size_bytes,part_size_bytes,
             1+(expected_size_bytes-1)/part_size_bytes FROM download_jobs
             WHERE id=?1 AND execution_generation=?2 AND intent='started'
             AND removed_at_s IS NULL AND finalized_at_s IS NULL
@@ -157,13 +159,14 @@ impl MetadataStore {
                 |row| {
                     Ok((
                         crate::sql_value::unsigned::<u64>(row, 0)?,
-                        crate::sql_value::unsigned::<usize>(row, 1)?,
+                        crate::sql_value::unsigned::<u64>(row, 1)?,
+                        crate::sql_value::unsigned::<usize>(row, 2)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((size, part_count)) = geometry else {
-            return Ok(false);
+        let Some((size, part_size, part_count)) = geometry else {
+            return Ok(None);
         };
         ensure!(
             (1..=65534).contains(&part_count),
@@ -191,7 +194,8 @@ impl MetadataStore {
                 query.session_id.as_slice(),
                 query.observed_since_s,
                 query.observed_until_s,
-                -1
+                -1,
+                live.is_some()
             ])?;
             while let Some(row) = rows.next()? {
                 let count = crate::sql_value::unsigned::<usize>(row, 5)?;
@@ -223,23 +227,29 @@ impl MetadataStore {
         }
         {
             let mut stmt = tx.prepare_cached(
-                "SELECT piece_index FROM download_job_pieces
-                WHERE job_id=?1 AND state='Verified' ORDER BY piece_index",
+                "SELECT piece_index,present_bytes FROM download_job_pieces
+                WHERE job_id=?1 AND present_bytes>0 ORDER BY piece_index",
             )?;
             let mut rows = stmt.query([query.token.job_id])?;
             while let Some(row) = rows.next()? {
                 let index = crate::sql_value::unsigned::<usize>(row, 0)?;
                 ensure!(index < part_count, "verified part outside job geometry");
-                offered[index / 8] &= !(1 << (index % 8));
+                let extent = (size - (index as u64) * part_size).min(part_size);
+                if crate::sql_value::unsigned::<u64>(row, 1)? >= extent {
+                    offered[index / 8] &= !(1 << (index % 8));
+                }
             }
         }
         // WHY: status padding is not a data part and cannot establish rarity.
         if !part_count.is_multiple_of(8) {
             *offered.last_mut().expect("nonempty part geometry") &= (1 << (part_count % 8)) - 1;
         }
-        let rare = offered.iter().any(|byte| *byte != 0);
+        let part = offered
+            .iter()
+            .position(|byte| *byte != 0)
+            .map(|index| (index as u32) * 8 + offered[index].trailing_zeros());
         tx.commit()?;
-        Ok(rare)
+        Ok(part)
     }
 
     /// Byte-bounded keyset page over observed peers, independent of hint count.
@@ -263,7 +273,8 @@ impl MetadataStore {
             query.session_id.as_slice(),
             query.observed_since_s,
             query.observed_until_s,
-            i64::try_from(query.limit)?
+            i64::try_from(query.limit)?,
+            false
         ])?;
         let mut result = Vec::new();
         let mut bytes = 0;

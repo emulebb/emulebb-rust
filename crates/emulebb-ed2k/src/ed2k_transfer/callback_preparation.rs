@@ -1,5 +1,5 @@
 //! Bounded, linear Core decisions for listener-owned callback preparation.
-use super::{Ed2kCallbackDownload, Ed2kTransferRuntime};
+use super::{Ed2kCallbackDownload, Ed2kRarePartOpportunity, Ed2kTransferRuntime};
 use crate::ed2k_tcp::{Ed2kPeerAvailability, Ed2kPeerDownloadOutcome};
 use anyhow::{Context, Result, ensure};
 use emulebb_metadata::JobToken;
@@ -20,7 +20,7 @@ pub enum Ed2kCallbackPreparationOutcome {
 }
 
 enum Admission {
-    Start(JobToken),
+    Start(JobToken, Option<Ed2kRarePartOpportunity>),
     Skip,
 }
 
@@ -118,13 +118,17 @@ impl Ed2kCallbackPreparation {
     }
 
     /// Authorize only this job's current successor execution after hydration.
-    pub fn start(&mut self, token: JobToken) -> Result<()> {
+    pub fn start(
+        &mut self,
+        token: JobToken,
+        opportunity: Option<Ed2kRarePartOpportunity>,
+    ) -> Result<()> {
         ensure!(
             token.job_id == self.download.job_token.job_id
                 && token.generation >= self.download.job_token.generation,
             "callback start differs from prepared job"
         );
-        self.decide(Admission::Start(token))
+        self.decide(Admission::Start(token, opportunity))
     }
     pub fn skip(&mut self) -> Result<()> {
         self.decide(Admission::Skip)
@@ -189,16 +193,16 @@ impl CallbackPreparationSession {
     pub(crate) async fn admit(
         &mut self,
         runtime: &Ed2kTransferRuntime,
-    ) -> Result<Option<JobToken>> {
+    ) -> Result<Option<(JobToken, Option<Ed2kRarePartOpportunity>)>> {
         let decision = tokio::select! {
             biased;
             () = self.pending.cancel.cancelled() => anyhow::bail!("callback preparation cancelled"),
             result = tokio::time::timeout_at(self.pending.deadline, &mut self.pending.admission) =>
                 result.context("callback decision expired")?.context("callback decision owner ended")?,
         };
-        let token = match decision {
+        let (token, opportunity) = match decision {
             Admission::Skip => return Ok(None),
-            Admission::Start(token) => token,
+            Admission::Start(token, opportunity) => (token, opportunity),
         };
         ensure!(
             token.job_id == self.pending.token.job_id
@@ -225,7 +229,7 @@ impl CallbackPreparationSession {
             "callback admission cancelled"
         );
         drop(self.pending.capacity.take());
-        Ok(Some(token))
+        Ok(Some((token, opportunity)))
     }
     pub(crate) fn complete(mut self, outcome: Ed2kPeerDownloadOutcome) {
         let sender = self.pending.completion.take();

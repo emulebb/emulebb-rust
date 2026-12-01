@@ -261,9 +261,14 @@ pub(in crate::ed2k_tcp) struct DownloadSessionOptions<'a> {
     pub(in crate::ed2k_tcp) reask_register: Option<crate::ed2k_client_udp::ReaskSourceHandle>,
 }
 
+struct ReceivedDownloadPacket {
+    packet: crate::ed2k_tcp::EmuleTcpPacket,
+    received_at: std::time::Instant,
+}
+
 pub(in crate::ed2k_tcp) struct PreparedDownloadSession {
     state: DownloadSessionState,
-    metadata: std::collections::VecDeque<crate::ed2k_tcp::EmuleTcpPacket>,
+    metadata: std::collections::VecDeque<ReceivedDownloadPacket>,
 }
 impl PreparedDownloadSession {
     pub(in crate::ed2k_tcp) fn source_exchange_allowed(&self) -> bool {
@@ -422,6 +427,8 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         active_piece_request: &mut session_state.active_piece_request,
                         pending_part_requests: &mut pending_part_requests,
                         peer_part_bitmap: session_state.peer_part_bitmap.as_deref(),
+                        peer_user_hash: session_state.peer_user_hash,
+                        rare_opportunity: &mut session_state.rare_opportunity,
                         upload_accepted_at: session_state.last_upload_grant_at
                             .unwrap_or_else(tokio::time::Instant::now),
                         completed_block_count: session_state.completed_block_count,
@@ -497,7 +504,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
             // WHY: packet handlers have settled their accepted storage work.
             // Interrupting this read closes the connection through the incomplete
             // outcome; its partially read frame must never be reused for A4AF.
-            let read_result = tokio::select! {
+            let (read_result, prepared_received_at) = tokio::select! {
                 biased;
                 () = scheduling_yield.cancelled() => {
                     tracing::debug!(%peer_addr, job_id = %job_token.job_id,
@@ -512,16 +519,16 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                 event = async {
                     // WHY: apply already-received metadata through the normal
                     // AICH/name/availability handlers, without another wire ask.
-                    if let Some(packet) = prepared_metadata.pop_front() {
-                        PeerOrBrowse::Packet(Ok(Ok(Some(packet))))
+                    if let Some(ReceivedDownloadPacket { packet, received_at }) = prepared_metadata.pop_front() {
+                        (PeerOrBrowse::Packet(Ok(Ok(Some(packet)))), Some(received_at))
                     } else {
-                        read_peer_or_browse(transport, read_timeout, "native_download", peer_addr, async {
+                        (read_peer_or_browse(transport, read_timeout, "native_download", peer_addr, async {
                             if let Some(source) = &mut aich_source {
                                 source.wait(session_state.aich_request.as_ref().map(|permit| permit.deadline())).await;
                             } else {
                                 std::future::pending::<()>().await;
                             }
-                        }).await
+                        }).await, None)
                     }
                 } => event,
             };
@@ -545,6 +552,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     read
                 },
             };
+            let received_at = prepared_received_at.unwrap_or_else(std::time::Instant::now);
             let packet = match read_result {
                 Ok(Ok(Some(packet))) => packet,
                 Ok(Ok(None)) => {
@@ -1144,6 +1152,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         peer_addr,
                         &mut session_state,
                         manifest.pieces.len(),
+                        received_at,
                     );
                     request_file_identifier = Ed2kFileIdentifier::from_manifest(&manifest)?;
                     session_state.startup_file_response_received = true;
@@ -1165,10 +1174,10 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         transfer_runtime,
                         job_token,
                         peer_addr,
-                        session_state.peer_user_hash,
-                        session_state.peer_connect_options,
+                        &session_state,
                         availability,
                         manifest.pieces.len(),
+                        received_at,
                     );
                     if !peer_holds_needed_part(&manifest, &bitmap) {
                         dump_ed2k_tcp_download_meta(
@@ -1224,10 +1233,10 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                                         transfer_runtime,
                                         job_token,
                                         peer_addr,
-                                        session_state.peer_user_hash,
-                                        session_state.peer_connect_options,
+                                        &session_state,
                                         availability,
                                         manifest.pieces.len(),
+                                        received_at,
                                     ).into());
                                 remaining = rest;
                             }
@@ -1290,6 +1299,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             peer_addr,
                             &mut session_state,
                             manifest.pieces.len(),
+                            received_at,
                         );
                     }
                     request_file_identifier = Ed2kFileIdentifier::from_manifest(&manifest)?;
@@ -1341,10 +1351,10 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                                         transfer_runtime,
                                         job_token,
                                         peer_addr,
-                                        session_state.peer_user_hash,
-                                        session_state.peer_connect_options,
+                                        &session_state,
                                         availability,
                                         manifest.pieces.len(),
+                                        received_at,
                                     ).into());
                                 remaining = rest;
                             }
@@ -1378,6 +1388,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             peer_addr,
                             &mut session_state,
                             manifest.pieces.len(),
+                            received_at,
                         );
                     }
                     reconcile_download_manifest_metadata(
@@ -1941,22 +1952,23 @@ fn record_source_part_availability(
     transfer_runtime: &Ed2kTransferRuntime,
     job_token: emulebb_metadata::JobToken,
     peer_addr: SocketAddr,
-    peer_user_hash: Option<[u8; 16]>,
-    peer_connect_options: Option<u8>,
+    session_state: &DownloadSessionState,
     availability: Vec<bool>,
     manifest_part_count: usize,
+    received_at: std::time::Instant,
 ) -> Vec<bool> {
     let bitmap = if availability.is_empty() {
         vec![true; manifest_part_count]
     } else {
         availability
     };
-    transfer_runtime.note_download_source_part_bitmap(
+    transfer_runtime.note_download_source_part_bitmap_at(
         job_token,
         peer_addr,
-        peer_user_hash,
-        peer_connect_options,
+        session_state.peer_user_hash,
+        session_state.peer_connect_options,
         bitmap.clone(),
+        received_at,
     );
     bitmap
 }
@@ -1971,6 +1983,7 @@ fn record_filename_answer_availability(
     peer_addr: SocketAddr,
     session_state: &mut DownloadSessionState,
     manifest_part_count: usize,
+    received_at: std::time::Instant,
 ) {
     let Some(bitmap) = inferred_filename_answer_availability(
         manifest_part_count,
@@ -1978,12 +1991,13 @@ fn record_filename_answer_availability(
     ) else {
         return;
     };
-    transfer_runtime.note_download_source_part_bitmap(
+    transfer_runtime.note_download_source_part_bitmap_at(
         job_token,
         peer_addr,
         session_state.peer_user_hash,
         session_state.peer_connect_options,
         bitmap.clone(),
+        received_at,
     );
     session_state.peer_part_bitmap = Some(bitmap.into());
 }

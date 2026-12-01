@@ -742,6 +742,7 @@ pub(super) struct JobStorageSession {
     pub(super) token: JobToken,
     pub(super) storage: emulebb_metadata::DownloadJobStorage,
     pub(super) scheduling_yield: tokio_util::sync::CancellationToken,
+    pub(super) new_useful_parts: Arc<tokio::sync::Notify>,
     pub(super) aich_recovery: Arc<super::aich_demand::AichRecoveryWork>,
 }
 

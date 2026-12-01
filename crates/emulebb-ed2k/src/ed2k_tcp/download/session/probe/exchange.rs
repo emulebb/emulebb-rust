@@ -20,7 +20,7 @@ pub(super) struct ProbeExchangeOptions<'a> {
 pub(super) struct PreparedPeerMetadata {
     pub availability: Ed2kPeerAvailability,
     pub state: DownloadSessionState,
-    pub metadata: std::collections::VecDeque<EmuleTcpPacket>,
+    pub metadata: std::collections::VecDeque<ReceivedDownloadPacket>,
     pub profile: DecodedHelloProfile,
 }
 
@@ -88,6 +88,7 @@ pub(super) async fn exchange_probe(
             }
             Err(error) => return Err(error),
         };
+        let received_at = std::time::Instant::now();
         match (packet.protocol, packet.opcode) {
             (OP_EDONKEYPROT, OP_HELLO | OP_HELLOANSWER) => {
                 let profile = if packet.opcode == OP_HELLO {
@@ -264,7 +265,10 @@ pub(super) async fn exchange_probe(
                         )));
                     }
                     ProbeReply::Parts(available_parts) => {
-                        metadata.push_back(packet);
+                        metadata.push_back(ReceivedDownloadPacket {
+                            packet,
+                            received_at,
+                        });
                         return Ok(ProbeExchangeOutcome::Available(Box::new(
                             PreparedPeerMetadata {
                                 availability: Ed2kPeerAvailability {
@@ -273,7 +277,8 @@ pub(super) async fn exchange_probe(
                                         .peer_user_hash
                                         .context("missing probe identity")?,
                                     file_name,
-                                    available_parts,
+                                    available_parts: std::sync::Arc::new(available_parts),
+                                    observed_at: received_at,
                                 },
                                 state,
                                 metadata,
@@ -293,7 +298,10 @@ pub(super) async fn exchange_probe(
                             // Keep at most the last incomplete metadata answer
                             // before final status; never retain unrelated frames.
                             metadata.clear();
-                            metadata.push_back(packet);
+                            metadata.push_back(ReceivedDownloadPacket {
+                                packet,
+                                received_at,
+                            });
                         }
                     }
                 }

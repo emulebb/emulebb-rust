@@ -20,6 +20,23 @@ use super::{Ed2kTransferRuntime, Ed2kTransferState};
 
 type BlockKey = (u32, u64, u64);
 
+pub(crate) const ED2K_RARE_PART_EVIDENCE_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// Unique missing data part evidenced by a particular prepared socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ed2kRarePartOpportunity {
+    pub(super) prepared_token: JobToken,
+    pub(super) peer: SocketAddr,
+    pub(crate) user_hash: [u8; 16],
+    pub(super) part_index: u32,
+    pub(super) observed_at: Instant,
+}
+
+pub(crate) enum DownloadPiecePreference {
+    Active(u32),
+    PreparedRare(Ed2kRarePartOpportunity),
+}
+
 #[derive(Debug, Clone)]
 struct BlockLeaseOwner {
     lease_id: u64,
@@ -250,7 +267,7 @@ impl Ed2kTransferRuntime {
         job: JobToken,
         peer_addr: SocketAddr,
         peer_bitmap: Option<&[bool]>,
-        preferred_piece: Option<u32>,
+        preference: Option<DownloadPiecePreference>,
         peer_rate_bytes_per_sec: u32,
         completed_elsewhere: &CancellationToken,
     ) -> Result<Option<Ed2kDownloadBlockLease>> {
@@ -267,6 +284,37 @@ impl Ed2kTransferRuntime {
         let part_total = manifest.pieces.len();
         let frequencies =
             self.available_sources_per_part(job, u32::try_from(part_total).unwrap_or(u32::MAX));
+        let preferred_piece = match preference {
+            Some(DownloadPiecePreference::PreparedRare(opportunity)) => {
+                // WHY: admission advances preparation by one generation. A
+                // later execution cannot inherit this socket's exact proof.
+                let index = opportunity.part_index as usize;
+                if opportunity.prepared_token.job_id == job.job_id
+                    && opportunity.prepared_token.generation.checked_add(1) == Some(job.generation)
+                    && opportunity.peer == peer_addr
+                    && opportunity.observed_at.elapsed() <= ED2K_RARE_PART_EVIDENCE_MAX_AGE
+                    && peer_bitmap.and_then(|bits| bits.get(index)) == Some(&true)
+                    && frequencies.get(index).is_some_and(|count| *count <= 1)
+                    && let Some(lease) = self.try_lease_block_in_piece(
+                        &manifest,
+                        job,
+                        opportunity.part_index,
+                        LeaseRequest {
+                            peer_addr,
+                            peer_rate_bytes_per_sec,
+                            policy,
+                            allow_takeover: false,
+                            completed_elsewhere,
+                        },
+                    )
+                {
+                    return Ok(Some(lease));
+                }
+                None
+            }
+            Some(DownloadPiecePreference::Active(index)) => Some(index),
+            None => None,
+        };
         let mut eligible = peer_bitmap.map_or_else(
             || vec![true; part_total],
             |bitmap| {
@@ -623,7 +671,7 @@ mod tests {
                 job.token,
                 peer,
                 Some(&[true; 3]),
-                Some(0),
+                Some(DownloadPiecePreference::Active(0)),
                 0,
                 &CancellationToken::new(),
             )
@@ -645,7 +693,7 @@ mod tests {
                 job.token,
                 peer,
                 Some(&[true; 3]),
-                Some(2),
+                Some(DownloadPiecePreference::Active(2)),
                 0,
                 &CancellationToken::new(),
             )
@@ -655,6 +703,108 @@ mod tests {
         assert_eq!(lease.piece_index(), 2);
         drop(lease);
         assert_eq!(runtime.active_download_block_lease_count(job.token), 0);
+    }
+
+    #[tokio::test]
+    async fn prepared_rare_part_gets_first_lease_on_its_immediate_successor() {
+        let root = crate::paths::unique_test_dir("prepared-rare-part-lease");
+        let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        let size = super::super::ED2K_PART_SIZE * 3;
+        let hash = emulebb_kad_proto::Ed2kHash::from_bytes([0x64; 16]);
+        let preparation = super::super::test_support::admit_download_job(
+            &runtime,
+            hash,
+            "Prepared.bin".into(),
+            size,
+        );
+        let peer = "192.0.2.1:4662".parse().unwrap();
+        let other = "192.0.2.2:4662".parse::<SocketAddr>().unwrap();
+        let observed_at = Instant::now();
+        runtime
+            .remember_source_availability(
+                preparation.token,
+                super::super::Ed2kSourceHint {
+                    ip: other.ip().to_string(),
+                    tcp_port: other.port(),
+                    user_hash: Some(hex::encode([2; 16])),
+                    connect_options: None,
+                    file_comment: String::new(),
+                    file_rating: 0,
+                },
+                size,
+                vec![true, false, false],
+                observed_at,
+            )
+            .await
+            .unwrap();
+        let bitmap = [true, true, false];
+        let opportunity = runtime
+            .download_live_source_rare_opportunity(
+                preparation.token,
+                size,
+                peer,
+                [1; 16],
+                Arc::new(bitmap.to_vec()),
+                observed_at,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(opportunity.part_index, 1);
+        let selected = runtime
+            .begin_download_job_execution(preparation.token, None)
+            .await
+            .unwrap();
+        let job = selected.as_ref().unwrap().token;
+        let execution = super::super::new_transfer_job(job, hash, "Prepared.bin".into(), size);
+        drop(selected);
+        drop(runtime.ensure_job(&execution).await.unwrap());
+
+        let signal = CancellationToken::new();
+        for (evidence, advertised, expected) in [
+            (Some(opportunity), bitmap, 1),
+            (None, bitmap, 0),
+            (Some(opportunity), [true, false, false], 0),
+            (
+                Some(Ed2kRarePartOpportunity {
+                    observed_at: observed_at - Duration::from_secs(31),
+                    ..opportunity
+                }),
+                bitmap,
+                0,
+            ),
+            (
+                Some(Ed2kRarePartOpportunity {
+                    prepared_token: job,
+                    ..opportunity
+                }),
+                bitmap,
+                0,
+            ),
+            (
+                Some(Ed2kRarePartOpportunity {
+                    peer: other,
+                    ..opportunity
+                }),
+                bitmap,
+                0,
+            ),
+        ] {
+            let lease = runtime
+                .lease_next_download_block(
+                    job,
+                    peer,
+                    Some(&advertised),
+                    evidence.map(DownloadPiecePreference::PreparedRare),
+                    0,
+                    &signal,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(lease.piece_index(), expected);
+        }
+        assert_eq!(runtime.active_download_block_lease_count(job), 0);
     }
 
     fn owner(now: Instant, age: Duration, rate: u32, transferred_bytes: u64) -> BlockLeaseOwner {

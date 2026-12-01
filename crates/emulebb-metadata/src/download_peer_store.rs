@@ -6,6 +6,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 mod availability;
+mod useful;
 pub use availability::{
     MetadataDownloadAvailabilityQuery, MetadataDownloadScarcityQuery,
     MetadataDownloadSourceAvailability,

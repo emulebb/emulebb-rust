@@ -740,20 +740,20 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                                 Ed2kPeerDownloadOutcome::FileNotFound
                             }
                             AcceptedFileProbeOutcome::Available(prepared) => {
-                                let execution_token = if let Some(owner) = pending.as_mut() {
+                                let (execution_token, opportunity) = if let Some(owner) = pending.as_mut() {
                                     owner.publish(crate::ed2k_transfer::Ed2kCallbackPreparationOutcome::Available(prepared.availability().clone()))?;
                                     match owner.admit(transfer_runtime).await? {
-                                        Some(token) => token,
+                                        Some(admission) => admission,
                                         None => {
-                                            let (_, connection) = prepared.into_session(false);
+                                            let (_, connection) = prepared.into_session(false, None);
                                             connection_state = connection;
                                             return Ok(Some(Ed2kPeerDownloadOutcome::NoNeededParts));
                                         }
                                     }
-                                } else { download.job_token };
+                                } else { (download.job_token, None) };
                                 debug!(peer = %peer_addr, parts = prepared.availability().available_parts.len(),
                                     "prepared ticketed callback availability");
-                                let (prepared_state, connection) = prepared.into_session(true);
+                                let (prepared_state, connection) = prepared.into_session(true, opportunity);
                                 connection_state = connection;
                             drive_download_session(DownloadSessionOptions {
                             dispatcher: &mut transport,

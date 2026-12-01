@@ -278,6 +278,7 @@ impl Ed2kTransferRuntime {
 
     /// Record the peer's advertised per-part availability (OP_FILESTATUS).
     /// Returns whether the live-source registry accepted the update.
+    #[cfg(test)]
     pub(crate) fn note_download_source_part_bitmap(
         &self,
         token: JobToken,
@@ -305,7 +306,59 @@ impl Ed2kTransferRuntime {
         bitmap: Vec<bool>,
         now: Instant,
     ) -> bool {
-        let Some(_session) = self.active_job_session(token) else {
+        self.record_download_source_status(
+            token,
+            peer,
+            (user_hash, connect_options),
+            bitmap,
+            now,
+            None,
+        )
+    }
+
+    /// A detached source reporting newly useful parts can wake its existing
+    /// selected owner while that owner is between network rounds.
+    pub(crate) fn note_download_source_reask_bitmap(
+        &self,
+        token: JobToken,
+        peer: SocketAddr,
+        bitmap: Vec<bool>,
+        received_at: Instant,
+        our_parts: Option<&[bool]>,
+    ) -> bool {
+        self.record_download_source_status(
+            token,
+            peer,
+            (None, None),
+            bitmap,
+            received_at,
+            our_parts,
+        )
+    }
+
+    pub async fn wait_for_useful_download_parts(&self, token: JobToken) {
+        let wake = self.active_job_session(token).and_then(|sessions| {
+            sessions
+                .get(&token.job_id)
+                .map(|session| session.new_useful_parts.clone())
+        });
+        match wake {
+            Some(wake) => wake.notified().await,
+            None => std::future::pending::<()>().await,
+        }
+    }
+
+    fn record_download_source_status(
+        &self,
+        token: JobToken,
+        peer: SocketAddr,
+        identity: (Option<[u8; 16]>, Option<u8>),
+        bitmap: Vec<bool>,
+        now: Instant,
+        our_parts: Option<&[bool]>,
+    ) -> bool {
+        let (user_hash, connect_options) = identity;
+        let Some(sessions) = self.active_job_session(token) else {
             return false;
         };
         let Ok(mut sources) = self.download_sources.lock() else {
@@ -338,8 +391,27 @@ impl Ed2kTransferRuntime {
             entry.connect_options = connect_options;
         }
         entry.last_seen_at = entry.last_seen_at.max(now);
+        let previous = entry
+            .part_bitmap_at
+            .filter(|received| !is_activity_stale(*received, now))
+            .and(entry.part_bitmap.as_deref());
+        let newly_useful = our_parts.is_some_and(|ours| {
+            ours.len() == bitmap.len()
+                && ours
+                    .iter()
+                    .zip(&bitmap)
+                    .enumerate()
+                    .any(|(index, (have, offered))| {
+                        !*have
+                            && *offered
+                            && previous.and_then(|bits| bits.get(index)) != Some(&true)
+                    })
+        });
         entry.part_bitmap = Some(bitmap);
         entry.part_bitmap_at = Some(now);
+        if newly_useful && let Some(session) = sessions.get(&token.job_id) {
+            session.new_useful_parts.notify_one();
+        }
         true
     }
 

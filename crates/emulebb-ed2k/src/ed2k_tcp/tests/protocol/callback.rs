@@ -179,33 +179,33 @@ async fn callback_preparation_waits_for_start_skip_or_cancellation_without_early
         else {
             panic!("expected accepted peer availability");
         };
-        let user_hash = availability.user_hash;
-        let availability = std::sync::Arc::new(availability.available_parts.clone());
+        let opportunity = runtime
+            .transfer_runtime
+            .download_live_source_rare_opportunity(
+                job.token,
+                16,
+                availability.peer,
+                availability.user_hash,
+                std::sync::Arc::clone(&availability.available_parts),
+                availability.observed_at,
+            )
+            .await
+            .unwrap();
+        assert!(opportunity.is_some());
         assert!(
             runtime
                 .transfer_runtime
-                .download_live_source_has_rare_part(
+                .download_live_source_rare_opportunity(
                     job.token,
                     16,
-                    user_hash,
-                    std::sync::Arc::clone(&availability),
-                    std::time::Instant::now()
+                    availability.peer,
+                    availability.user_hash,
+                    std::sync::Arc::clone(&availability.available_parts),
+                    availability.observed_at - Duration::from_secs(31),
                 )
                 .await
                 .unwrap()
-        );
-        assert!(
-            !runtime
-                .transfer_runtime
-                .download_live_source_has_rare_part(
-                    job.token,
-                    16,
-                    user_hash,
-                    std::sync::Arc::clone(&availability),
-                    std::time::Instant::now() - Duration::from_secs(31)
-                )
-                .await
-                .unwrap()
+                .is_none()
         );
         assert!(
             runtime
@@ -265,7 +265,7 @@ async fn callback_preparation_waits_for_start_skip_or_cancellation_without_early
                     ));
                 }
             }
-            owner.start(token).unwrap();
+            owner.start(token, opportunity).unwrap();
             if decision == 3 {
                 yield_point_rx.await.unwrap();
                 assert!(

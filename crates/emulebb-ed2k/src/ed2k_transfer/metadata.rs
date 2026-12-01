@@ -507,7 +507,10 @@ impl Ed2kTransferRuntime {
         source: Ed2kSourceHint,
         file_size_bytes: u64,
         available_parts: Vec<bool>,
+        observed_at: std::time::Instant,
     ) -> Result<()> {
+        let age = chrono::TimeDelta::from_std(observed_at.elapsed())?;
+        let observed_at_s = (chrono::Utc::now() - age).timestamp().max(0);
         self.apply_peer_delta(
             token,
             emulebb_metadata::MetadataDownloadPeerDelta::Availability {
@@ -515,7 +518,7 @@ impl Ed2kTransferRuntime {
                 session_id: self.source_discovery_session,
                 file_size_bytes,
                 available_parts,
-                observed_at_s: chrono::Utc::now().timestamp().max(0),
+                observed_at_s,
             },
         )
         .await?;

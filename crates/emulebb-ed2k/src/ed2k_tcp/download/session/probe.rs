@@ -41,7 +41,8 @@ pub struct Ed2kPeerAvailability {
     pub user_hash: [u8; 16],
     pub file_name: Option<String>,
     /// Data parts only; the protocol EOF slice is excluded.
-    pub available_parts: Vec<bool>,
+    pub available_parts: std::sync::Arc<Vec<bool>>,
+    pub observed_at: std::time::Instant,
 }
 
 #[derive(Debug)]
@@ -57,7 +58,7 @@ pub enum Ed2kPeerProbeOutcome {
 pub struct Ed2kPreparedPeer {
     dispatcher: Ed2kPeerDispatcher,
     state: Option<DownloadSessionState>,
-    metadata: std::collections::VecDeque<EmuleTcpPacket>,
+    metadata: std::collections::VecDeque<ReceivedDownloadPacket>,
     availability: Ed2kPeerAvailability,
     profile: crate::ed2k_tcp::hello::DecodedHelloProfile,
     peer: Ed2kFoundSource,
@@ -96,6 +97,24 @@ impl Ed2kPreparedPeer {
         &self.availability
     }
 
+    pub fn file_size(&self) -> u64 {
+        self.file_size
+    }
+
+    pub fn rare_opportunity(&self) -> Option<crate::ed2k_transfer::Ed2kRarePartOpportunity> {
+        self.state.as_ref().and_then(|state| state.rare_opportunity)
+    }
+
+    pub fn set_rare_opportunity(
+        &mut self,
+        opportunity: Option<crate::ed2k_transfer::Ed2kRarePartOpportunity>,
+    ) {
+        self.state
+            .as_mut()
+            .expect("prepared state has one owner")
+            .rare_opportunity = opportunity;
+    }
+
     /// Persist this exact reply under the captured job's current authority.
     /// The immutable content match is checked before the owned delta's SQL fence.
     pub async fn remember_availability(&self, token: emulebb_metadata::JobToken) -> Result<()> {
@@ -112,7 +131,8 @@ impl Ed2kPreparedPeer {
                     file_rating: 0,
                 },
                 self.file_size,
-                self.availability.available_parts.clone(),
+                self.availability.available_parts.as_ref().clone(),
+                self.availability.observed_at,
             )
             .await
     }

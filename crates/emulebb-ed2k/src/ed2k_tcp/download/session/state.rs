@@ -139,6 +139,7 @@ pub(super) struct DownloadSessionState {
     /// until a status frame is seen. Gates part picking so we only request parts
     /// the peer holds (master `sender->IsPartAvailable`).
     pub(super) peer_part_bitmap: Option<Arc<[bool]>>,
+    pub(super) rare_opportunity: Option<crate::ed2k_transfer::Ed2kRarePartOpportunity>,
     /// Parts whose MD4 verification just failed and which need an OP_AICHREQUEST
     /// to drive ICH block salvage. Drained by the session once a trusted AICH
     /// root is known and the peer supports AICH.
@@ -225,6 +226,7 @@ impl DownloadSessionState {
             peer_identity: connection_state.peer_identity,
             peer_buddy_endpoint: connection_state.peer_buddy_endpoint,
             peer_part_bitmap: None,
+            rare_opportunity: None,
             aich_request: None,
             stale_block_guard: StaleBlockPacketGuard::default(),
         }

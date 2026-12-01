@@ -1104,6 +1104,7 @@ async fn assert_ready_admission_order(prefer_rare: bool) {
                     },
                     *size,
                     vec![true],
+                    std::time::Instant::now(),
                 )
                 .await
                 .unwrap();

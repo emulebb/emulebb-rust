@@ -858,6 +858,7 @@ async fn assert_a4af_handoff_order(prefer_rare: bool) {
                     },
                     size,
                     vec![true],
+                    std::time::Instant::now(),
                 )
                 .await
                 .unwrap();
@@ -875,6 +876,7 @@ async fn assert_a4af_handoff_order(prefer_rare: bool) {
                         },
                         size,
                         vec![true],
+                        std::time::Instant::now(),
                     )
                     .await
                     .unwrap();

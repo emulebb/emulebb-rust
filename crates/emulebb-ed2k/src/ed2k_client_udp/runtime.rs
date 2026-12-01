@@ -846,12 +846,12 @@ async fn handle_inbound_datagram(
                         #[cfg(feature = "packet-diagnostics")]
                         let diagnostic_source_bitmap = source_bitmap.clone();
                         let part_status_applied = transfer_runtime
-                            .note_download_source_part_bitmap(
+                            .note_download_source_reask_bitmap(
                                 job_token,
                                 peer,
-                                None,
-                                None,
                                 source_bitmap,
+                                received_at,
+                                request_part_status.as_deref(),
                             );
                         if part_status_applied && let Some(no_needed_parts) = no_needed_parts {
                             let _no_needed_parts_applied = service.set_no_needed_parts(

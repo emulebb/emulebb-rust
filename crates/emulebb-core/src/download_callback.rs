@@ -55,8 +55,10 @@ pub(crate) struct PreparedCallbackSource {
     pub admission_deadline: tokio::time::Instant,
     pub available_parts: std::sync::Arc<Vec<bool>>,
     pub user_hash: [u8; 16],
+    pub peer: std::net::SocketAddr,
     pub observed_at: Instant,
     pub file_size: u64,
+    pub rare_opportunity: Option<emulebb_ed2k::ed2k_transfer::Ed2kRarePartOpportunity>,
 }
 impl PreparedCallbackSource {
     pub(crate) async fn cancel_and_settle(mut self) {
@@ -75,7 +77,7 @@ impl PreparedCallbackSource {
             self.cancel_and_settle().await;
             return Ok(None);
         }
-        if let Err(error) = self.preparation.start(token) {
+        if let Err(error) = self.preparation.start(token, self.rare_opportunity) {
             self.cancel_and_settle().await;
             return Err(error);
         }
@@ -195,7 +197,12 @@ impl EmulebbCore {
                         let useful = availability.available_parts.len() == verified_parts.len()
                             && availability.available_parts.iter().zip(verified_parts)
                                 .any(|(available, verified)| *available && !*verified);
-                        let proof = useful.then(|| (availability.user_hash, std::sync::Arc::new(availability.available_parts.clone()), Instant::now()));
+                        let proof = useful.then(|| (
+                            availability.user_hash,
+                            availability.peer,
+                            std::sync::Arc::clone(&availability.available_parts),
+                            availability.observed_at,
+                        ));
                         if !useful {
                             preparation.skip()?;
                             skipped = true;
@@ -213,14 +220,16 @@ impl EmulebbCore {
         // caller is cancelled. Drain that producer before releasing preparation.
         dispatch_cancel.cancel();
         while findsource_tasks.join_next().await.is_some() {}
-        if let Ok(Some((user_hash, available_parts, observed_at))) = result {
+        if let Ok(Some((user_hash, peer, available_parts, observed_at))) = result {
             return Ok(Some(PreparedCallbackSource {
                 preparation,
                 admission_deadline,
                 user_hash,
+                peer,
                 available_parts,
                 observed_at,
                 file_size: size_bytes,
+                rare_opportunity: None,
             }));
         }
         if !skipped {

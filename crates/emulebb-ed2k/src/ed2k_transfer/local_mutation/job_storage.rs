@@ -121,10 +121,15 @@ impl LocalMutationRegistry {
                     let _ = release.recv();
                 }
                 let mut resident = resident.lock().map_err(|_| LocalMutationError::Unknown)?;
-                let aich_recovery = resident
+                let (aich_recovery, new_useful_parts) = resident
                     .get(&token.job_id)
                     .filter(|session| session.token == token)
-                    .map(|session| Arc::clone(&session.aich_recovery))
+                    .map(|session| {
+                        (
+                            Arc::clone(&session.aich_recovery),
+                            Arc::clone(&session.new_useful_parts),
+                        )
+                    })
                     .unwrap_or_default();
                 resident.insert(
                     token.job_id,
@@ -132,6 +137,7 @@ impl LocalMutationRegistry {
                         token,
                         storage: storage.clone(),
                         scheduling_yield: tokio_util::sync::CancellationToken::new(),
+                        new_useful_parts,
                         aich_recovery,
                     },
                 );
