@@ -118,8 +118,8 @@ export function installMockApi(requests: RecordedApiRequest[]) {
   const searches: SearchItem[] = [];
   let nextRootId = 3;
   let roots = [
-    { id: "1", path: "C:\\Sample\\Shared", watchEnabled: false, managed: false, shareable: true, accessible: true, scanRequired: false, lastScannedAt: null },
-    { id: "2", path: longSharedRoot, watchEnabled: false, managed: true, shareable: true, accessible: true, scanRequired: false, lastScannedAt: null }
+    { id: "1", path: "C:\\Sample\\Shared", watchEnabled: false, watchState: "disabled", managed: false, shareable: true, accessible: true, scanRequired: false, lastScannedAt: null },
+    { id: "2", path: longSharedRoot, watchEnabled: false, watchState: "disabled", managed: true, shareable: true, accessible: true, scanRequired: false, lastScannedAt: null }
   ];
   return async (route: Route): Promise<void> => {
     const request = route.request();
@@ -192,6 +192,7 @@ export function installMockApi(requests: RecordedApiRequest[]) {
     if (request.method() === "POST" && path === "library/roots") {
       const body = request.postDataJSON();
       const root = { id: String(nextRootId++), path: body.path, watchEnabled: body.watchEnabled ?? false,
+        watchState: body.watchEnabled ? "watching" : "disabled",
         managed: false, shareable: true, accessible: true, scanRequired: false, lastScannedAt: null };
       roots.push(root);
       await route.fulfill({ status: 201, contentType: "application/json",
@@ -207,7 +208,10 @@ export function installMockApi(requests: RecordedApiRequest[]) {
         roots = roots.filter(value => value.id !== root.id);
         await route.fulfill({ status: 204, body: "" });
       } else {
-        if (request.method() === "PATCH") root.watchEnabled = request.postDataJSON().watchEnabled;
+        if (request.method() === "PATCH") {
+          root.watchEnabled = request.postDataJSON().watchEnabled;
+          root.watchState = root.watchEnabled ? "watching" : "disabled";
+        }
         await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data: root }) });
       }
       return;

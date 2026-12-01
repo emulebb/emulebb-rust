@@ -57,6 +57,7 @@ import {
   ServerStatus,
   LibraryScan,
   LibraryRoot,
+  LibraryRootWatchState,
   SharedFileIgnores,
   Snapshot,
   Status,
@@ -1215,6 +1216,14 @@ function formatMediaDuration(totalSeconds: number): string {
     : `${minutes}:${String(remainder).padStart(2, "0")}`;
 }
 
+const ROOT_WATCH_LABEL: Record<LibraryRootWatchState, string> = {
+  disabled: "Watch disabled",
+  starting: "Starting watcher",
+  watching: "Watching",
+  degraded: "Watcher degraded",
+  reconciling: "Recovering watcher",
+};
+
 export function SharingView(props: {
   refreshGeneration: number;
   directories: LibraryScan | null;
@@ -1335,7 +1344,9 @@ export function SharingView(props: {
                       void props.run(() => props.client.patch(`library/roots/${root.id}`, { watchEnabled }), "Watch policy updated");
                     }} /></td>
                   <td><StatusPill value={root.accessible === false || root.shareable === false ? "unavailable" : "available"} />
-                    {root.scanRequired && <div role="status"><strong>Scan required</strong><small> Use Reload to refresh library files.</small></div>}</td>
+                    {root.watchEnabled && <div role="status">{ROOT_WATCH_LABEL[root.watchState]}</div>}
+                    {root.scanRequired && <div><strong>Scan required</strong>
+                      {root.watchState !== "reconciling" && <small> Use Reload to refresh library files.</small>}</div>}</td>
                   <td>
                     {!root.managed && <Action title="Remove" icon={<Trash2 size={15} />} onClick={() => {
                       if (window.confirm("Remove this shared folder tree?")) {

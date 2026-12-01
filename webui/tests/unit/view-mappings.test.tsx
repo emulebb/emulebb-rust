@@ -110,7 +110,7 @@ describe("canonical view mappings", () => {
   it("updates a managed root watch policy by its ID", async () => {
     const client = new RestClient();
     vi.spyOn(client, "getPage").mockResolvedValue({ data: [
-      { id: "17", path: "/intake", watchEnabled: false, managed: true, accessible: true, shareable: true, scanRequired: true, lastScannedAt: null }
+      { id: "17", path: "/intake", watchEnabled: false, watchState: "disabled", managed: true, accessible: true, shareable: true, scanRequired: true, lastScannedAt: null }
     ], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
     const patch = vi.spyOn(client, "patch").mockResolvedValue({});
     render(<SharingView refreshGeneration={0} directories={null} ignores={null} stats={{}} client={client} run={run} />);
@@ -118,6 +118,21 @@ describe("canonical view mappings", () => {
     expect(screen.getByText("Scan required")).toBeVisible();
     await waitFor(() => expect(patch).toHaveBeenCalledWith("library/roots/17", { watchEnabled: true }));
     expect(screen.queryByTitle("Remove")).not.toBeInTheDocument();
+  });
+
+  it("shows degraded coverage separately from watch policy and scan loss", async () => {
+    const client = new RestClient();
+    vi.spyOn(client, "getPage").mockResolvedValue({ data: [
+      { id: "17", path: "/intake", watchEnabled: true, watchState: "degraded", managed: true,
+        accessible: true, shareable: true, scanRequired: true, lastScannedAt: null },
+      { id: "18", path: "/music", watchEnabled: true, watchState: "reconciling", managed: false,
+        accessible: true, shareable: true, scanRequired: true, lastScannedAt: null },
+    ], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
+    render(<SharingView refreshGeneration={0} directories={null} ignores={null} stats={{}} client={client} run={run} />);
+    expect(await screen.findByText("Watcher degraded")).toBeVisible();
+    expect(screen.getByText("Recovering watcher")).toBeVisible();
+    expect(screen.getAllByText("Scan required")).toHaveLength(2);
+    expect(screen.getByLabelText("Watch /intake")).toBeChecked();
   });
 
   it("uses total shared-file diagnostics rather than a bounded snapshot page and does not invent shared bytes", () => {

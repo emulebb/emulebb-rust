@@ -506,10 +506,13 @@ export type LibraryFilePublication = {
   kadSource: LibraryFilePublishLane;
 };
 
+export type LibraryRootWatchState = "disabled" | "starting" | "watching" | "degraded" | "reconciling";
+
 export type LibraryRoot = {
   id: string;
   path: string;
   watchEnabled: boolean;
+  watchState: LibraryRootWatchState;
   scanRequired: boolean;
   managed: boolean;
   shareable: boolean;
