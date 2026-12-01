@@ -31,8 +31,8 @@
   "inputs": {
     "emulebb-miniupnp": "4e7a10948004ca2085ac8103e14fc77edb898b4c",
     "emulebb-libpcpnatpmp": "a6e787f837e507336a8774522c33b54264ef4a4b",
-    "emulebb-build-tests": "5bef41adab46b415f20e0a97c95e8e8a085d8d9e",
-    "emulebb-tooling": "51b0fb6600eb3f1bc57f5da7a8fb28f4e8a5c672"
+    "emulebb-build-tests": "9dc96ba5552a746b753b43c98e1bf41c6efcbc53",
+    "emulebb-tooling": "31953de299a57edd9ff4cf3cc44cb56b01f40995"
   },
   "node": "26.13.0",
   "npm": "11.20.0",
