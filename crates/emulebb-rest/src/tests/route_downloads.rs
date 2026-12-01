@@ -191,6 +191,15 @@ async fn link_contract_preserves_literal_names_and_rejects_empty_patch() {
         request(&app, "PATCH", &path, Some(json!({}))).await.0,
         StatusCode::BAD_REQUEST
     );
+    let patched_name = "Changed%C3%A9.bin";
+    assert_eq!(
+        request(&app, "PATCH", &path, Some(json!({"name": patched_name})))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, updated) = request(&app, "GET", &path, None).await;
+    assert_eq!(updated["data"]["name"], patched_name);
 }
 
 #[tokio::test]
