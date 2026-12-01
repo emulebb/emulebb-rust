@@ -6933,27 +6933,36 @@ struct ParsedEd2kLink {
 /// Validate an external file-link handoff without opening a profile or queuing work.
 /// Transfer creation remains an explicit, separately authenticated operation.
 pub fn validate_ed2k_file_link(link: &str) -> Result<()> {
-    ensure!(
-        link.len() <= 2048 && !link.chars().any(|c| c.is_whitespace() || c.is_control()),
-        "ED2K file link must be bounded and contain no whitespace or controls"
-    );
-    let parsed = parse_ed2k_link(link)?;
-    let _: Ed2kHash = parsed.file_hash.parse().context("invalid ED2K file hash")?;
-    ensure!(
-        !parsed.name.is_empty() && !parsed.name.chars().any(char::is_control),
-        "invalid ED2K file name"
-    );
-    Ok(())
+    parse_ed2k_link(link).map(|_| ())
 }
 
+const MAX_ED2K_LINK_CHARACTERS: usize = 2048;
+
 fn parse_ed2k_link(link: &str) -> Result<ParsedEd2kLink> {
+    ensure!(
+        link.chars().take(MAX_ED2K_LINK_CHARACTERS + 1).count() <= MAX_ED2K_LINK_CHARACTERS
+            && !link
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '\u{feff}'),
+        "ED2K file link must be bounded and contain no whitespace or controls"
+    );
     let parts = link
-        .strip_prefix("ed2k://|file|")
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("ed2k"))
+        .and_then(|(_, rest)| rest.strip_prefix("|file|"))
         .and_then(|rest| rest.strip_suffix("|/"))
         .ok_or_else(|| anyhow::anyhow!("invalid ED2K link"))?
         .split('|')
         .collect::<Vec<_>>();
-    anyhow::ensure!(parts.len() >= 3, "invalid ED2K file link");
+    ensure!(parts.len() >= 3, "invalid ED2K file link");
+    let name = percent_encoding::percent_decode_str(parts[0])
+        .decode_utf8()
+        .context("ED2K file name is not valid UTF-8")?;
+    ensure!(
+        !name.trim().is_empty() && !name.chars().any(char::is_control),
+        "invalid ED2K file name"
+    );
+    let file_hash: Ed2kHash = parts[2].parse().context("invalid ED2K file hash")?;
     let size_bytes = if parts[1].is_empty() {
         None
     } else {
@@ -6966,11 +6975,8 @@ fn parse_ed2k_link(link: &str) -> Result<ParsedEd2kLink> {
     };
     let sections = &parts[3..];
     Ok(ParsedEd2kLink {
-        file_hash: parts[2].to_ascii_lowercase(),
-        name: percent_encoding::percent_decode_str(parts[0])
-            .decode_utf8()
-            .context("ED2K file name is not valid UTF-8")?
-            .into_owned(),
+        file_hash: file_hash.to_string(),
+        name: name.into_owned(),
         size_bytes,
         aich_root: parse_ed2k_link_aich_root(sections.iter().copied())?,
         sources: parse_ed2k_link_sources(sections.iter().copied()),

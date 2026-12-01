@@ -8,10 +8,17 @@ export function readEd2kHandoff(fragment: string): Ed2kHandoff | null {
   const fields = new URLSearchParams(fragment.slice(1));
   if (!fields.has("ed2k")) return null;
   const link = fields.get("ed2k") ?? "";
-  if (fields.size !== 1 || link.length > 2048 || !/^ed2k:\/\/\|file\|[^\s\u0000-\u001f\u007f-\u009f]+\|\/$/.test(link)) {
+  if (fields.size !== 1 || !isEd2kFileLink(link)) {
     return invalid;
   }
   return { link };
+}
+
+const MAX_ED2K_LINK_CHARACTERS = 2048;
+
+export function isEd2kFileLink(value: string): boolean {
+  return [...value].length <= MAX_ED2K_LINK_CHARACTERS
+    && /^[eE][dD]2[kK]:\/\/\|file\|[^\s\u0000-\u001f\u007f-\u009f]+\|\/$/.test(value);
 }
 
 export function clearEd2kHandoff(): void {

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ReportedNameTooltip, SearchObservations } from "./searchObservations";
 import { SearchLocalLabels } from "./searchLocalEvidence";
 import { LibraryTags } from "./libraryTags";
-import { clearEd2kHandoff, readEd2kHandoff } from "./ed2kHandoff";
+import { clearEd2kHandoff, isEd2kFileLink, readEd2kHandoff } from "./ed2kHandoff";
 import { useRefreshRead } from "./useRefreshRead";
 import {
   Ban,
@@ -2767,14 +2767,10 @@ function transferLinksValidationError(value: string): string | undefined {
   if (links.length > 100) {
     return "Add links accepts at most 100 eD2K links.";
   }
-  if (links.some((link) => !isTransferAddLinkText(link))) {
+  if (links.some((link) => !isEd2kFileLink(link))) {
     return TRANSFER_ADD_LINK_TEXT_ERROR;
   }
   return undefined;
-}
-
-function isTransferAddLinkText(value: string): boolean {
-  return value.length <= 2048 && /^[eE][dD]2[kK]:\/\/[^\s\u0000-\u001f\u007f-\u009f]+$/.test(value);
 }
 
 function parseUrlImportText(value: string): string | null {

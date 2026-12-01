@@ -155,6 +155,45 @@ async fn blank_size_ed2k_link_queues_then_accepts_one_supported_size() {
 }
 
 #[tokio::test]
+async fn link_contract_preserves_literal_names_and_rejects_empty_patch() {
+    let app = test_router();
+    let source = |scheme: &str, name: &str| {
+        json!({"source":{"type":"ed2k-link",
+        "link":format!("{scheme}://|file|{name}||{}|/", "36".repeat(16))}})
+    };
+    for bad_name in ["raw space", "%20", "%00"] {
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/downloads",
+                Some(source("ed2k", bad_name))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, result) = request(
+        &app,
+        "POST",
+        "/api/v1/downloads",
+        Some(source("ED2K", "Literal%25C3%25A9.bin")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(result["data"]["name"], "Literal%C3%A9.bin");
+    let path = format!(
+        "/api/v1/downloads/{}",
+        result["data"]["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        request(&app, "PATCH", &path, Some(json!({}))).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
 async fn newest_id_pages_have_scoped_opaque_continuation_and_independent_evidence() {
     let app = test_router();
     for hash in 1..=5 {
