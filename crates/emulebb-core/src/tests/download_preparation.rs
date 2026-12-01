@@ -72,7 +72,6 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
 
     let endpoint = format!("127.0.0.1:{}", network.listen_port);
     let (requester, _) = local_preparation_core(&root.join("requester"), [0x62; 16], None);
-    requester.connect_ed2k().await.unwrap();
     let (_, admitted) = requester
         .create_download(DownloadCreate {
             source: DownloadCreateSource::Ed2kLink {
@@ -100,6 +99,9 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
         .await
         .unwrap()
         .unwrap();
+    // WHY: install the stopped link before starting background discovery so
+    // its metadata work cannot contend with the fixture's download creation.
+    requester.connect_ed2k().await.unwrap();
     let start = requester
         .browse_download_source(id, &endpoint)
         .await
