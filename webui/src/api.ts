@@ -741,8 +741,6 @@ export type Snapshot = {
   status?: Status;
   downloads?: { unfinished: number; completed: number };
   kad?: KadStatus;
-  uploads?: Upload[];
-  uploadQueue?: Upload[];
   network?: NetworkStatus;
   logs?: LogRecord[];
   [key: string]: unknown;

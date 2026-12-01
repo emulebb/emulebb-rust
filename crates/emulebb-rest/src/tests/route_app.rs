@@ -831,8 +831,8 @@ async fn snapshot_returns_bounded_emulebb_polling_shape() {
     assert_eq!(data["status"]["lifecycle"]["state"], "running");
     assert_eq!(data["downloads"], json!({"unfinished":0,"completed":0}));
     assert_eq!(data["status"]["servers"]["serverCount"], 1);
-    assert_eq!(data["uploads"].as_array().unwrap().len(), 0);
-    assert_eq!(data["uploadQueue"].as_array().unwrap().len(), 0);
+    assert!(data.get("uploads").is_none());
+    assert!(data.get("uploadQueue").is_none());
     assert!(data["kad"].is_object());
     assert!(data["network"]["ports"].is_object());
     assert!(data["network"]["binding"].is_object());

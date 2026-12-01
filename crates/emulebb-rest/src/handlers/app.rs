@@ -301,35 +301,12 @@ pub(crate) async fn snapshot(
         Ok(downloads) => downloads,
         Err(error) => return super::persistence::persistence_error(error),
     };
-    // WHY: unrelated persistence work must finish before retaining both upload
-    // pages, so their response allowances do not compete with metadata workspaces.
-    let upload_queue = match state
-        .core
-        .upload_queue_page(None, limit.min(200), false)
-        .await
-    {
-        Ok(page) => page,
-        Err(error) => return super::persistence::persistence_error(error),
-    };
-    let uploads = match state
-        .core
-        .active_upload_page(None, limit.min(200), false)
-        .await
-    {
-        Ok(page) => page,
-        Err(error) => return super::persistence::persistence_error(error),
-    };
-    // WHY: a JSON value tree would copy both admitted upload pages and release
-    // their charges before a slow receiver drops the encoded body. Borrow the
-    // rows and admit exact wire backing through the existing read registry.
     super::resource::retained_json(
         &downloads,
         &super::resource::item_document(SnapshotResponse {
             app: app_info_response(state.core.app_info()),
             status,
             downloads: &downloads,
-            uploads: &uploads.uploads,
-            upload_queue: &upload_queue.uploads,
             kad,
             network: network_response(network.as_ref(), &state.core.vpn_guard_status()),
             logs: recent_log_values(limit),
@@ -337,15 +314,13 @@ pub(crate) async fn snapshot(
     )
 }
 
-/// Borrow admitted transfer rows while encoding the dashboard envelope.
+/// Borrow the admitted download counts while encoding the dashboard envelope.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SnapshotResponse<'a> {
     app: serde_json::Value,
     status: serde_json::Value,
     downloads: &'a emulebb_core::DownloadCounts,
-    uploads: &'a [emulebb_core::Upload],
-    upload_queue: &'a [emulebb_core::Upload],
     kad: serde_json::Value,
     network: serde_json::Value,
     logs: Vec<serde_json::Value>,

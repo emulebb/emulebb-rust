@@ -114,8 +114,6 @@ export function Overview(props: {
   snapshot: Snapshot | null;
   stats: Partial<Stats>;
   transfers: DownloadSummary[];
-  uploads: Upload[];
-  uploadQueue: Upload[];
   libraryScan: LibraryScan | null;
   kad: KadStatus;
 }) {
@@ -1222,8 +1220,6 @@ export function SharingView(props: {
   ignores: SharedFileIgnores | null;
   stats: Record<string, unknown>;
   sharedFileCount?: number;
-  uploads: Upload[];
-  uploadQueue: Upload[];
   client: RestClient;
   run: RunFunction;
 }) {
@@ -1620,28 +1616,35 @@ type UploadRow = {
   item: Upload;
 };
 
-function useUploadPage(client: RestClient, refreshGeneration: number, resource: "uploads" | "upload-queue") {
+function useUploadPage(client: RestClient, refreshGeneration: number, resource: "uploads" | "upload-queue", countTotal = true) {
   const [cursor, setCursor] = useState<string | null>(null);
   const [page, setPage] = useState<CursorPage<Upload> | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => {
-    let current = true;
+  const read = useCallback(async (signal: AbortSignal) => {
     setLoading(true);
-    setError("");
-    const query = new URLSearchParams({ limit: "100", countTotal: "true" });
+    const query = new URLSearchParams({ limit: "100" });
+    if (countTotal) query.set("countTotal", "true");
     if (cursor) query.set("cursor", cursor);
-    void client.getPage<Upload>(`${resource}?${query}`).then((page) => {
-      if (current) setPage(page);
-    }).catch((error) => {
-      if (!current) return;
+    try {
+      const result = await client.getPage<Upload>(`${resource}?${query}`, signal);
+      if (!signal.aborted) {
+        setPage(result);
+        setError("");
+      }
+    } catch (error) {
+      if (signal.aborted) return;
       if (error instanceof RestError && error.code === CURSOR_EXPIRED && cursor) {
         setPage(null);
         setCursor(null);
-      } else setError(errorMessage(error));
-    }).finally(() => { if (current) setLoading(false); });
-    return () => { current = false; };
-  }, [client, refreshGeneration, cursor, resource]);
+      } else {
+        setError(errorMessage(error));
+      }
+    } finally {
+      if (!signal.aborted) setLoading(false);
+    }
+  }, [client, countTotal, cursor, resource]);
+  useRefreshRead(read, refreshGeneration);
   return { cursor, page, loading, error, change: (value: string | null) => { setPage(null); setCursor(value); } };
 }
 
@@ -1959,14 +1962,17 @@ type NetworkDownloadSource = DownloadSource & {
 };
 
 export function NetworkHealthView(props: {
+  refreshGeneration: number;
   serverStatus: ServerStatus | undefined;
   transfers: DownloadSummary[];
-  uploads: Upload[];
-  uploadQueue: Upload[];
   kad: KadStatus;
   settings: SettingsSnapshot | null;
   client: RestClient;
 }) {
+  const activeUploads = useUploadPage(props.client, props.refreshGeneration, "uploads", false);
+  const waitingUploads = useUploadPage(props.client, props.refreshGeneration, "upload-queue", false);
+  const uploads = activeUploads.page?.data;
+  const uploadQueue = waitingUploads.page?.data;
   const [nodes, setNodes] = useState<KadNode[]>([]);
   const [sources, setSources] = useState<NetworkDownloadSource[]>([]);
   const [filter, setFilter] = useState("");
@@ -2037,8 +2043,8 @@ export function NetworkHealthView(props: {
 
   const bindPolicy = networkBindPolicy(props.settings);
   const rows = useMemo(
-    () => networkEndpointRows(servers, nodes, sources, props.uploads, props.uploadQueue, bindPolicy),
-    [bindPolicy, nodes, servers, props.uploadQueue, props.uploads, sources]
+    () => networkEndpointRows(servers, nodes, sources, uploads ?? [], uploadQueue ?? [], bindPolicy),
+    [bindPolicy, nodes, servers, uploadQueue, uploads, sources]
   );
   const filteredRows = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -2066,7 +2072,7 @@ export function NetworkHealthView(props: {
       <section class="view-grid">
         <Metric label="Kad Nodes" value={String(nodes.length)} />
         <Metric label="Servers" value={`${props.serverStatus?.connected ? 1 : 0}/${props.serverStatus?.serverCount ?? "unknown"}`} />
-        <Metric label="Peer Endpoints (page)" value={String(sources.length + props.uploads.length + props.uploadQueue.length)} />
+        <Metric label="Peer Endpoints (page)" value={String(sources.length + (uploads?.length ?? 0) + (uploadQueue?.length ?? 0))} />
         <Metric label="DNS Pending" value={String(unresolved)} />
         <Metric label="DNS Failed" value={String(dnsFailed)} />
         <Metric label="Bind Policy" value={bindPolicy.label} />
@@ -2085,7 +2091,7 @@ export function NetworkHealthView(props: {
           <h2>Network Health</h2>
           <span>{rows.length} endpoints</span>
         </div>
-        {loadError && <div class="notice alert alert-danger">{loadError}</div>}
+        {(loadError || activeUploads.error || waitingUploads.error) && <div class="notice alert alert-danger">{[loadError, activeUploads.error, waitingUploads.error].filter(Boolean).join(" · ")}</div>}
         <div class="network-summary">
           <div class="kv compact">
             <span>P2P bind</span><strong>{bindPolicy.detail}</strong>

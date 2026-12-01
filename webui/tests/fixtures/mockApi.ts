@@ -73,6 +73,9 @@ const snapshot = {
   downloads: { unfinished: 1, completed: 0 },
   searches: [],
   kad: { enabled: true, connected: true, firewalled: false },
+};
+
+const uploadPages = {
   uploads: [uploadFixture()],
   uploadQueue: [uploadFixture({ id: "12345678-1234-4234-8234-123456789abd", address: "192.0.2.11",
     uploadState: "queued", uploadRateBytesPerSec: 0, sessionUploadedBytes: 0,
@@ -179,7 +182,7 @@ export function installMockApi(requests: RecordedApiRequest[]) {
       return;
     }
     if (request.method() === "GET" && (path === "upload-queue" || path === "uploads")) {
-      const waiting = path === "uploads" ? snapshot.uploads : snapshot.uploadQueue;
+      const waiting = path === "uploads" ? uploadPages.uploads : uploadPages.uploadQueue;
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
         data: waiting, meta: { apiVersion: "v1", nextCursor: null, hasMore: false, total: waiting.length }
       }) });
@@ -524,9 +527,9 @@ function dataFor(method: string, path: string): unknown {
     case "settings/surface":
       return settingsSurfaceFixture;
     case "uploads/12345678-1234-4234-8234-123456789abc":
-      return { ...snapshot.uploads[0], scoreBreakdown: uploadScore(100) };
+      return { ...uploadPages.uploads[0], scoreBreakdown: uploadScore(100) };
     case "upload-queue/12345678-1234-4234-8234-123456789abd":
-      return { ...snapshot.uploadQueue[0], scoreBreakdown: uploadScore(50) };
+      return { ...uploadPages.uploadQueue[0], scoreBreakdown: uploadScore(50) };
     case "app":
       return {
         name: "eMuleBB",
