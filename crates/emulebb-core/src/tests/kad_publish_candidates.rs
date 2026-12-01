@@ -1,5 +1,7 @@
 use super::*;
 
+mod scheduler_experiment;
+
 #[test]
 fn kad_publishable_shared_files_follow_mfc_publish_rank() {
     let shared = MetadataTransferPublishEntry {

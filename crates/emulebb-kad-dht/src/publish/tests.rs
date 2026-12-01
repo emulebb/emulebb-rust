@@ -623,3 +623,5 @@ fn record_keyword_publish_results_single_packet_matches_unchunked_counting() {
     assert_eq!(stats.total_load, 12);
     assert_eq!(stats.timed_out_contacts, 1);
 }
+
+mod republish_seed_experiment;
