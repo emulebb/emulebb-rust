@@ -145,6 +145,114 @@ async fn partial_recheck_uses_trusted_part_roots_when_the_payload_is_incomplete(
 }
 
 #[tokio::test]
+async fn final_part_above_four_gib_requires_agreement_with_both_hashsets() {
+    use super::super::{
+        ED2K_EMBLOCK_SIZE, Ed2kAichHashset, hashset::aich_part_specs_for_size,
+        manifest::verify_piece_against_manifest,
+    };
+
+    const FULL_PARTS: usize = 442;
+    let tail = vec![0x42; (2 * ED2K_EMBLOCK_SIZE + 5) as usize];
+    let tail_offset = FULL_PARTS as u64 * ED2K_PART_SIZE;
+    let size = tail_offset + tail.len() as u64;
+    assert!(tail_offset > u64::from(u32::MAX));
+
+    // Stock tree rules applied to 442 zero-filled parts and a 0x42 tail,
+    // with the first tail byte changed to 0x43 for the disagreement cases.
+    // The full parts are represented by independent MD4 and SHA-1 goldens.
+    let full_md4 = hex::decode("d7def262a127cd79096a108e7a9fc138")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let full_aich_left = hex::decode("e8f6de1e0745190fa29f0760b7ad1e89e56747e1")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let full_aich_right = hex::decode("f46125e8f401b3354ad7fd4dbf87143a099ee540")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let specs = aich_part_specs_for_size(size).unwrap();
+    assert_eq!(specs.len(), FULL_PARTS + 1);
+    assert_eq!(specs[FULL_PARTS].size, tail.len() as u64);
+    assert!(!specs[FULL_PARTS].is_left_branch);
+    let full_aich_parts: Vec<_> = specs[..FULL_PARTS]
+        .iter()
+        .map(|spec| {
+            if spec.is_left_branch {
+                full_aich_left
+            } else {
+                full_aich_right
+            }
+        })
+        .collect();
+    let root = unique_test_dir("ed2k-large-tail-verification");
+    for (case, file_hash, tail_md4, aich_master, tail_aich) in [
+        (
+            "matching",
+            "3c65587b72ef38c15a5df510c32d4460",
+            "d13f57e2f24feaa4750b9f960913479b",
+            "26da9eee7bf4a0afeaf732efddbd55c1869da15d",
+            "413bcbbca7158e04e3d271b48e864f3e9e19654f",
+        ),
+        (
+            "aich-mismatch",
+            "3c65587b72ef38c15a5df510c32d4460",
+            "d13f57e2f24feaa4750b9f960913479b",
+            "c904f784ac76a402648f7b52cf4e80831257fbc8",
+            "0b6d2fc38793241bc2c28906ad9df1a02ed7a80a",
+        ),
+        (
+            "md4-mismatch",
+            "cfc8cc8d609ddbf2c75faff4152ac89d",
+            "64d51bef9b4bd11f41f73b65ee281919",
+            "26da9eee7bf4a0afeaf732efddbd55c1869da15d",
+            "413bcbbca7158e04e3d271b48e864f3e9e19654f",
+        ),
+    ] {
+        let runtime = Ed2kTransferRuntime::load_or_create(&root.join(case)).unwrap();
+        let job = super::super::test_support::admit_download_job(
+            &runtime,
+            file_hash.parse().unwrap(),
+            "sample.bin".to_string(),
+            size,
+        );
+        runtime.ensure_job(&job).await.unwrap();
+        let mut md4_parts = vec![full_md4; FULL_PARTS];
+        md4_parts.push(hex::decode(tail_md4).unwrap().try_into().unwrap());
+        runtime
+            .store_md4_hashset(job.token, md4_parts)
+            .await
+            .unwrap();
+        let master_hash = hex::decode(aich_master).unwrap().try_into().unwrap();
+        runtime
+            .reconcile_aich_root(job.token, Some(master_hash))
+            .await
+            .unwrap();
+        let mut part_hashes = full_aich_parts.clone();
+        part_hashes.push(hex::decode(tail_aich).unwrap().try_into().unwrap());
+        runtime
+            .store_aich_hashset(
+                job.token,
+                Ed2kAichHashset {
+                    master_hash,
+                    part_hashes,
+                },
+            )
+            .await
+            .unwrap();
+        let manifest = runtime.manifest(job.token).await.unwrap();
+        assert!(manifest.md4_hashset_acquired);
+        assert!(manifest.aich_hashset_acquired);
+        assert_eq!(
+            verify_piece_against_manifest(&manifest, FULL_PARTS as u32, &tail).unwrap(),
+            case == "matching",
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn clean_completion_persists_pending_before_restart_finalizer_accepts() {
     let root = unique_test_dir("ed2k-final-rehash-clean-restart");
     let payload = b"completion barrier payload";
