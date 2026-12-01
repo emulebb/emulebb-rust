@@ -93,7 +93,7 @@ impl EmulebbCore {
             };
             if job.token != selected
                 || job.removed_at_s.is_some()
-                || job.completed_at_s.is_some()
+                || job.finalized_at_s.is_some()
                 || job.storage_failure.is_some()
                 || job.intent != DownloadIntent::Started
             {

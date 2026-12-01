@@ -4,16 +4,16 @@ use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 
 use crate::{
-    MetadataCurrentSharedFile, MetadataDownloadHistoryEntry, MetadataSharedCopyCandidate,
+    MetadataCurrentSharedFile, MetadataDownloadContentVerification, MetadataSharedCopyCandidate,
     native_path::path_from_row, store::decode_fixed_hex, transfer_model::MetadataTransferManifest,
     transfer_store::optional_fingerprint_from_row,
 };
 
 impl super::MetadataStore {
-    pub fn download_history_by_hash(
+    pub fn download_content_verification_by_hash(
         &self,
         file_hash: &str,
-    ) -> Result<Option<MetadataDownloadHistoryEntry>> {
+    ) -> Result<Option<MetadataDownloadContentVerification>> {
         let hash = decode_fixed_hex(file_hash, 16, "ED2K hash")?;
         self.connection()?
             .prepare_cached(
@@ -28,13 +28,13 @@ impl super::MetadataStore {
             )?
             .query_row(params![hash], |row| {
                 crate::download_job_store::bounded_row_bytes(row,&[(6,65536,2)])?;
-                Ok(MetadataDownloadHistoryEntry {
+                Ok(MetadataDownloadContentVerification {
                     file_hash: row.get(0)?,
                     display_name: row.get(1)?,
                     file_size: crate::sql_value::unsigned::<u64>(row, 2)?,
                     aich_root: row.get(3)?,
-                    first_completed_at_s: row.get(4)?,
-                    last_completed_at_s: row.get(5)?,
+                    first_verified_at_s: row.get(4)?,
+                    last_verified_at_s: row.get(5)?,
                 })
             })
             .optional()
@@ -209,7 +209,7 @@ pub(crate) fn record_download_verification(
     Ok(())
 }
 
-pub(crate) fn records_download_completion(manifest: &MetadataTransferManifest) -> bool {
+pub(crate) fn payload_is_verified(manifest: &MetadataTransferManifest) -> bool {
     manifest.completed && !manifest.final_rehash_pending
 }
 
@@ -274,8 +274,12 @@ mod tests {
         }
     }
 
-    fn transfer_completed_at_s(store: &MetadataStore, id: crate::JobId) -> Option<i64> {
-        store.download_job_timestamps(id).unwrap().unwrap().1
+    fn transfer_payload_verified_at_s(store: &MetadataStore, id: crate::JobId) -> Option<i64> {
+        store
+            .download_job_verification_timestamps(id)
+            .unwrap()
+            .unwrap()
+            .1
     }
 
     #[test]
@@ -290,14 +294,14 @@ mod tests {
         );
 
         let history = store
-            .download_history_by_hash(&manifest.file_hash)
+            .download_content_verification_by_hash(&manifest.file_hash)
             .unwrap()
             .unwrap();
         assert_eq!(history.file_hash, manifest.file_hash);
         assert_eq!(history.display_name, manifest.display_name);
         assert_eq!(history.file_size, manifest.expected_size_bytes.unwrap());
         assert_eq!(history.aich_root, manifest.aich_root);
-        assert!(history.first_completed_at_s <= history.last_completed_at_s);
+        assert!(history.first_verified_at_s <= history.last_verified_at_s);
         let conn = store.connection().unwrap();
         let hash = crate::store::decode_fixed_hex(&manifest.file_hash, 16, "eD2K hash").unwrap();
         assert!(
@@ -324,7 +328,7 @@ mod tests {
         store.upsert_transfer_manifest(&manifest).unwrap();
         assert!(
             store
-                .download_history_by_hash(&manifest.file_hash)
+                .download_content_verification_by_hash(&manifest.file_hash)
                 .unwrap()
                 .is_none()
         );
@@ -339,10 +343,13 @@ mod tests {
         manifest.delivery_ownership = MetadataTransferDeliveryOwnership::None;
         manifest.delivered_path = None;
         store.upsert_transfer_manifest(&manifest).unwrap();
-        assert_eq!(transfer_completed_at_s(&store, manifest.token.job_id), None);
+        assert_eq!(
+            transfer_payload_verified_at_s(&store, manifest.token.job_id),
+            None
+        );
         assert!(
             store
-                .download_history_by_hash(&manifest.file_hash)
+                .download_content_verification_by_hash(&manifest.file_hash)
                 .unwrap()
                 .is_none()
         );
@@ -356,7 +363,7 @@ mod tests {
         {
             let conn = store.connection().unwrap();
             conn.execute(
-                "UPDATE download_jobs SET completed_at_s = ?1",
+                "UPDATE download_jobs SET payload_verified_at_s = ?1",
                 rusqlite::params![FIRST_COMPLETION_S],
             )
             .unwrap();
@@ -376,7 +383,7 @@ mod tests {
         manifest.aich_hashset_acquired = false;
         store.upsert_transfer_manifest(&manifest).unwrap();
         let metadata_refresh = store
-            .download_history_by_hash(&manifest.file_hash)
+            .download_content_verification_by_hash(&manifest.file_hash)
             .unwrap()
             .unwrap();
         // Checkpoint replay cannot rename the chosen job or its completion fact.
@@ -393,10 +400,10 @@ mod tests {
             metadata_refresh.aich_root.as_deref(),
             Some("1111111111111111111111111111111111111111")
         );
-        assert_eq!(metadata_refresh.first_completed_at_s, FIRST_COMPLETION_S);
-        assert_eq!(metadata_refresh.last_completed_at_s, FIRST_COMPLETION_S);
+        assert_eq!(metadata_refresh.first_verified_at_s, FIRST_COMPLETION_S);
+        assert_eq!(metadata_refresh.last_verified_at_s, FIRST_COMPLETION_S);
         assert_eq!(
-            transfer_completed_at_s(&store, manifest.token.job_id),
+            transfer_payload_verified_at_s(&store, manifest.token.job_id),
             Some(FIRST_COMPLETION_S)
         );
 
@@ -457,17 +464,20 @@ mod tests {
         manifest.pieces[0].prefix_bytes = 0;
         manifest.pieces[0].present_bytes = 0;
         store.upsert_transfer_manifest(&manifest).unwrap();
-        assert_eq!(transfer_completed_at_s(&store, second.token.job_id), None);
         assert_eq!(
-            transfer_completed_at_s(&store, first_token.job_id),
+            transfer_payload_verified_at_s(&store, second.token.job_id),
+            None
+        );
+        assert_eq!(
+            transfer_payload_verified_at_s(&store, first_token.job_id),
             Some(FIRST_COMPLETION_S)
         );
         assert_eq!(
             store
-                .download_history_by_hash(&manifest.file_hash)
+                .download_content_verification_by_hash(&manifest.file_hash)
                 .unwrap()
                 .unwrap()
-                .last_completed_at_s,
+                .last_verified_at_s,
             FIRST_COMPLETION_S
         );
         manifest.completed = true;
@@ -492,17 +502,18 @@ mod tests {
         manifest.delivery_ownership = MetadataTransferDeliveryOwnership::Unowned;
         manifest.delivered_path = Some(std::env::temp_dir().join("completed-again.bin"));
         store.upsert_transfer_manifest(&manifest).unwrap();
-        let recompleted_at_s = transfer_completed_at_s(&store, manifest.token.job_id).unwrap();
+        let recompleted_at_s =
+            transfer_payload_verified_at_s(&store, manifest.token.job_id).unwrap();
         let recompleted_history = store
-            .download_history_by_hash(&manifest.file_hash)
+            .download_content_verification_by_hash(&manifest.file_hash)
             .unwrap()
             .unwrap();
         assert!(recompleted_at_s > FIRST_COMPLETION_S);
-        assert_eq!(recompleted_history.first_completed_at_s, FIRST_COMPLETION_S);
-        assert_eq!(recompleted_history.last_completed_at_s, recompleted_at_s);
+        assert_eq!(recompleted_history.first_verified_at_s, FIRST_COMPLETION_S);
+        assert_eq!(recompleted_history.last_verified_at_s, recompleted_at_s);
         assert_eq!(recompleted_history.display_name, "completed-again.bin");
         assert_eq!(
-            transfer_completed_at_s(&store, first_token.job_id),
+            transfer_payload_verified_at_s(&store, first_token.job_id),
             Some(FIRST_COMPLETION_S)
         );
     }
@@ -519,12 +530,12 @@ mod tests {
             .upsert_transfer_manifest(&rehash_manifest)
             .unwrap();
         assert_eq!(
-            transfer_completed_at_s(&rehash_store, rehash_manifest.token.job_id),
+            transfer_payload_verified_at_s(&rehash_store, rehash_manifest.token.job_id),
             None
         );
         assert!(
             rehash_store
-                .download_history_by_hash(&rehash_manifest.file_hash)
+                .download_content_verification_by_hash(&rehash_manifest.file_hash)
                 .unwrap()
                 .is_none()
         );
@@ -534,13 +545,13 @@ mod tests {
             .upsert_transfer_manifest(&rehash_manifest)
             .unwrap();
         let rehash_completed_at =
-            transfer_completed_at_s(&rehash_store, rehash_manifest.token.job_id).unwrap();
+            transfer_payload_verified_at_s(&rehash_store, rehash_manifest.token.job_id).unwrap();
         assert_eq!(
             rehash_store
-                .download_history_by_hash(&rehash_manifest.file_hash)
+                .download_content_verification_by_hash(&rehash_manifest.file_hash)
                 .unwrap()
                 .unwrap()
-                .last_completed_at_s,
+                .last_verified_at_s,
             rehash_completed_at
         );
     }
@@ -554,7 +565,7 @@ mod tests {
         {
             let conn = store.connection().unwrap();
             conn.execute(
-                "UPDATE download_jobs SET completed_at_s = ?1",
+                "UPDATE download_jobs SET payload_verified_at_s = ?1",
                 rusqlite::params![FUTURE_COMPLETION_MS],
             )
             .unwrap();
@@ -575,7 +586,7 @@ mod tests {
         );
         assert!(
             store
-                .download_job_timestamps(manifest.token.job_id)
+                .download_job_verification_timestamps(manifest.token.job_id)
                 .unwrap()
                 .is_none()
         );
@@ -583,15 +594,15 @@ mod tests {
         store.upsert_transfer_manifest(&manifest).unwrap();
 
         assert_eq!(
-            transfer_completed_at_s(&store, manifest.token.job_id),
+            transfer_payload_verified_at_s(&store, manifest.token.job_id),
             Some(FUTURE_COMPLETION_MS)
         );
         let history = store
-            .download_history_by_hash(&manifest.file_hash)
+            .download_content_verification_by_hash(&manifest.file_hash)
             .unwrap()
             .unwrap();
-        assert_eq!(history.first_completed_at_s, FUTURE_COMPLETION_MS);
-        assert_eq!(history.last_completed_at_s, FUTURE_COMPLETION_MS);
+        assert_eq!(history.first_verified_at_s, FUTURE_COMPLETION_MS);
+        assert_eq!(history.last_verified_at_s, FUTURE_COMPLETION_MS);
     }
 
     #[test]

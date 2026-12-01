@@ -223,7 +223,7 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
         .unwrap();
     assert!(verified.payload_verified);
     assert!(
-        verified.completed_at_s.is_none(),
+        verified.finalized_at_s.is_none(),
         "output delivery is still held"
     );
     drop(verified);

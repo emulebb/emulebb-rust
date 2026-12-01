@@ -47,9 +47,9 @@ fn waiting_counter_tracks_lifecycle_and_excludes_only_matching_selected_jobs() {
         assert_eq!(store.waiting_download_count(&[]).unwrap(), expected);
         let actual: u64 = store.connection().unwrap().query_row(
             "SELECT count(*) FROM download_jobs WHERE removed_at_s IS NULL
-             AND terminal_completed_at_s IS NULL AND delete_requested_at_s IS NULL
+             AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL
              AND intent='started' AND storage_failure_code IS NULL AND expected_size_bytes IS NOT NULL
-             AND (completed=0 OR final_rehash_pending=1)",
+             AND (payload_complete=0 OR final_rehash_pending=1)",
             [], |row| crate::sql_value::unsigned(row, 0),
         ).unwrap();
         assert_eq!(actual, expected);
@@ -85,7 +85,7 @@ fn waiting_counter_tracks_lifecycle_and_excludes_only_matching_selected_jobs() {
         "storage_failure_code=NULL, storage_failure_message=NULL, storage_failed_at_s=NULL",
     );
     check(2);
-    update(aid, "completed=1, visible_state='completed'");
+    update(aid, "payload_complete=1, visible_state='completed'");
     check(1);
     update(aid, "final_rehash_pending=1");
     check(2);
@@ -133,7 +133,7 @@ fn dashboard_counters_track_intent_delete_admission_removal_and_rollback() {
         let conn = store.connection().unwrap();
         let actual = conn
             .query_row(
-                "SELECT count(*),coalesce(sum(terminal_completed_at_s IS NOT NULL),0)
+                "SELECT count(*),coalesce(sum(finalized_at_s IS NOT NULL),0)
              FROM download_jobs WHERE removed_at_s IS NULL AND delete_requested_at_s IS NULL",
                 [],
                 |row| {
@@ -479,7 +479,7 @@ fn summary_rolls_back_admission_completion_removal_and_deletion_failures() {
     let a = store.admit_download_job(&request).unwrap().job;
     prepare_completion(&store, &a);
     counts(&store, 1, 0); // Verified payload alone is not terminal completion.
-    store.connection().unwrap().execute_batch("CREATE TEMP TRIGGER reject_completion AFTER UPDATE OF terminal_completed_at_s ON download_jobs WHEN new.terminal_completed_at_s IS NOT NULL BEGIN SELECT RAISE(ABORT,'injected completion rejection'); END;").unwrap();
+    store.connection().unwrap().execute_batch("CREATE TEMP TRIGGER reject_completion AFTER UPDATE OF finalized_at_s ON download_jobs WHEN new.finalized_at_s IS NOT NULL BEGIN SELECT RAISE(ABORT,'injected completion rejection'); END;").unwrap();
     assert!(store.request_transfer_retirement(a.token).is_err());
     counts(&store, 1, 0);
     assert!(
@@ -487,7 +487,7 @@ fn summary_rolls_back_admission_completion_removal_and_deletion_failures() {
             .download_job(a.token.job_id)
             .unwrap()
             .unwrap()
-            .completed_at_s
+            .finalized_at_s
             .is_none()
     );
     store
@@ -525,7 +525,7 @@ fn mixed_100k_keysets_use_exact_indexes_and_summary_never_scans_jobs() {
             WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<100000)
             INSERT INTO known_files(id,ed2k_hash,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
                 SELECT id,CAST(printf('%016x',id) AS BLOB),'retained-sample',0,0,0 FROM ids;
-            INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,visible_state,intent,delivery_state,delivery_ownership,delivered_path_id,completed,terminal_completed_at_s,removed_at_s,category_id,created_at_s,updated_at_s)
+            INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,visible_state,intent,delivery_state,delivery_ownership,delivered_path_id,payload_complete,finalized_at_s,removed_at_s,category_id,created_at_s,updated_at_s)
                 SELECT id,id,'retained-sample',16,0,CASE WHEN id%3=0 THEN 'completed' ELSE 'queued' END,'stopped',
                 CASE WHEN id%3=0 THEN 'delivered' ELSE 'pending' END,CASE WHEN id%3=0 THEN 'unowned' ELSE 'none' END,
                 CASE WHEN id%3=0 THEN 1 END,id%3=0,CASE WHEN id%3=0 THEN 1 END,CASE WHEN id%7=0 THEN 1 END,

@@ -96,7 +96,7 @@ pub(crate) fn summary_from_job(
         category: category.map(str::to_owned),
         created_at: job.created_at_s,
         updated_at: job.updated_at_s,
-        completed_at: job.completed_at_s,
+        completed_at: job.finalized_at_s,
     }
 }
 
@@ -105,7 +105,7 @@ pub(crate) fn observed_state(
     running: &[(JobToken, bool)],
     verifying: &[JobToken],
 ) -> DownloadState {
-    if job.completed_at_s.is_some() {
+    if job.finalized_at_s.is_some() {
         return DownloadState::Completed;
     }
     if job.removed_at_s.is_some() {

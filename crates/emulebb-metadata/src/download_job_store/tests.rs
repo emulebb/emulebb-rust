@@ -34,7 +34,7 @@ fn explicit_cancellation_survives_job_retirement_and_allows_readding() {
     assert_ne!(first, second);
     assert!(
         store
-            .download_history_by_hash(&wanted.file_hash)
+            .download_content_verification_by_hash(&wanted.file_hash)
             .unwrap()
             .is_none()
     );
@@ -881,7 +881,7 @@ fn stop_preserves_internal_data_but_remove_reserves_only_its_exact_internal_reti
     );
     assert!(store.remove_download_job(first.token.job_id).unwrap());
     let removed = store.download_job(first.token.job_id).unwrap().unwrap();
-    assert!(removed.completed_at_s.is_none());
+    assert!(removed.finalized_at_s.is_none());
     assert!(removed.removed_at_s.is_some());
     assert!(
         !store
@@ -1126,7 +1126,7 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
         .unwrap()
         .job;
     store.connection().unwrap().execute(
-        "UPDATE download_jobs SET completed=1,visible_state='completed',final_rehash_pending=0 WHERE id=?1", [job.token.job_id]).unwrap();
+        "UPDATE download_jobs SET payload_complete=1,visible_state='completed',final_rehash_pending=0 WHERE id=?1", [job.token.job_id]).unwrap();
     assert_eq!(
         store.pending_delivery_jobs_after(None, 256).unwrap(),
         vec![job.token.job_id]
@@ -1173,7 +1173,7 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
         let tx = conn.transaction().unwrap();
         let path =
             upsert_local_path(&tx, &std::env::temp_dir().join("sample-completed.bin")).unwrap();
-        tx.execute("UPDATE download_jobs SET delivery_state='delivered',delivery_ownership='unowned',delivered_path_id=?2,terminal_completed_at_s=124 WHERE id=?1", params![job.token.job_id,path]).unwrap();
+        tx.execute("UPDATE download_jobs SET delivery_state='delivered',delivery_ownership='unowned',delivered_path_id=?2,finalized_at_s=124 WHERE id=?1", params![job.token.job_id,path]).unwrap();
         tx.commit().unwrap();
     }
     let terminal = store.download_job(job.token.job_id).unwrap().unwrap();

@@ -114,7 +114,7 @@ impl Ed2kTransferRuntime {
         anyhow::ensure!(record.token == token, "stale delivery generation");
         let file_hash = record.file_hash.as_str();
         if record.delivery_state == emulebb_metadata::MetadataTransferDeliveryState::Pending
-            && record.completed_at_s.is_none()
+            && record.finalized_at_s.is_none()
         {
             self.recover_delivery_attempt_unlocked(token, &lifecycle_guard)
                 .await?;

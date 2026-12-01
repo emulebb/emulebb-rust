@@ -8,12 +8,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 // A sole visible unfinished attempt can own an independently verified payload.
 // Terminal history and any accepted retirement never reopen internal serving.
-pub(crate) const ELIGIBLE: &str = "j.completed=1 AND j.final_rehash_pending=0
+pub(crate) const ELIGIBLE: &str = "j.payload_complete=1 AND j.final_rehash_pending=0
     AND j.md4_hashset_acquired=1 AND j.payload_fingerprint IS NOT NULL
     AND j.storage_path_id IS NOT NULL AND j.storage_directory_identity IS NOT NULL
     AND j.expected_size_bytes>0 AND j.expected_size_bytes<=274877906944
     AND j.part_size_bytes>0 AND j.part_count>0
-    AND j.removed_at_s IS NULL AND j.terminal_completed_at_s IS NULL
+    AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL
     AND j.delete_requested_at_s IS NULL AND j.internal_storage_retired=0
     AND NOT EXISTS(SELECT 1 FROM download_retirements r WHERE r.job_id=j.id)";
 const IDS: &str = "SELECT id FROM download_jobs INDEXED BY download_jobs_visible_page_idx
@@ -205,7 +205,7 @@ impl MetadataStore {
             .query_row(
                 "SELECT j.id FROM known_files k JOIN download_jobs j
             INDEXED BY download_jobs_unremoved_unfinished_content_idx ON j.known_file_id=k.id
-            WHERE k.ed2k_hash=?1 AND j.removed_at_s IS NULL AND j.terminal_completed_at_s IS NULL",
+            WHERE k.ed2k_hash=?1 AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL",
                 [raw],
                 |r| r.get::<_, JobId>(0),
             )

@@ -97,7 +97,7 @@ impl MetadataStore {
             .query_row(
                 "SELECT j.execution_generation,lower(hex(k.ed2k_hash)),
             CASE WHEN length(CAST(j.display_name AS BLOB))<=65536 THEN j.display_name END,
-            j.expected_size_bytes,j.category_id,j.terminal_completed_at_s,j.delivery_state,
+            j.expected_size_bytes,j.category_id,j.finalized_at_s,j.delivery_state,
             EXISTS(SELECT 1 FROM download_delivery_attempts d WHERE d.job_id=j.id),
             length(CAST(j.display_name AS BLOB))
             FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id

@@ -53,20 +53,20 @@ fn page_sql(query: &DownloadJobQuery) -> String {
         (false, DownloadJobView::All) => ("download_jobs_visible_page_idx", ""),
         (false, DownloadJobView::Unfinished) => (
             "download_jobs_unfinished_page_idx",
-            "AND j.terminal_completed_at_s IS NULL",
+            "AND j.finalized_at_s IS NULL",
         ),
         (false, DownloadJobView::Completed) => (
             "download_jobs_completed_page_idx",
-            "AND j.terminal_completed_at_s IS NOT NULL",
+            "AND j.finalized_at_s IS NOT NULL",
         ),
         (true, DownloadJobView::All) => ("download_jobs_category_page_idx", ""),
         (true, DownloadJobView::Unfinished) => (
             "download_jobs_category_unfinished_page_idx",
-            "AND j.terminal_completed_at_s IS NULL",
+            "AND j.finalized_at_s IS NULL",
         ),
         (true, DownloadJobView::Completed) => (
             "download_jobs_category_completed_page_idx",
-            "AND j.terminal_completed_at_s IS NOT NULL",
+            "AND j.finalized_at_s IS NOT NULL",
         ),
     };
     let category = if query.category_id.is_some() {
@@ -103,10 +103,10 @@ impl MetadataStore {
         )?;
         let mut stmt = tx.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1
-             AND removed_at_s IS NULL AND terminal_completed_at_s IS NULL
+             AND removed_at_s IS NULL AND finalized_at_s IS NULL
              AND delete_requested_at_s IS NULL AND intent='started'
              AND storage_failure_code IS NULL AND expected_size_bytes IS NOT NULL
-             AND NOT(completed AND NOT final_rehash_pending))",
+             AND NOT(payload_complete AND NOT final_rehash_pending))",
         )?;
         // WHY: eligibility can change while an execution drains. Subtract only
         // owners that still belong to the counter, rather than the cohort size.

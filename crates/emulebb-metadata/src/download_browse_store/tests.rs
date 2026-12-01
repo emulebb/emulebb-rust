@@ -176,9 +176,9 @@ fn complete_unowned(store: &MetadataStore, id: JobId) -> PathBuf {
     let tx = conn.transaction().unwrap();
     let path_id = upsert_local_path(&tx, &path).unwrap();
     tx.execute(
-        "UPDATE download_jobs SET completed=1,visible_state='completed',
+        "UPDATE download_jobs SET payload_complete=1,visible_state='completed',
         delivery_state='delivered',delivery_ownership='unowned',delivered_path_id=?2,
-        completed_at_s=3,terminal_completed_at_s=3,internal_storage_retired=1 WHERE id=?1",
+        payload_verified_at_s=3,finalized_at_s=3,internal_storage_retired=1 WHERE id=?1",
         params![id, path_id],
     )
     .unwrap();
@@ -207,7 +207,7 @@ fn detail_reads_recorded_output_without_granting_ownership_or_hydrating_parts() 
         completed.ownership,
         MetadataTransferDeliveryOwnership::Unowned
     );
-    assert_eq!(completed.job.completed_at_s, Some(3));
+    assert_eq!(completed.job.finalized_at_s, Some(3));
     assert!(completed.job.storage.is_none());
     assert!(
         store

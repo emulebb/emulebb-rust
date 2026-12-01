@@ -79,7 +79,7 @@ impl EmulebbCore {
             .and_then(|id| state.categories.get(&id))
             .map(|category| category.name.clone());
         transfer.added_at = Some(job.created_at_s);
-        transfer.completed_at = job.completed_at_s;
+        transfer.completed_at = job.finalized_at_s;
         if let Some(existing) = state.transfers.get(&transfer.hash) {
             preserve_transfer_public_metadata(&mut transfer, existing);
         }

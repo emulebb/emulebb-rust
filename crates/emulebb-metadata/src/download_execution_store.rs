@@ -72,7 +72,7 @@ impl MetadataStore {
         observed.check(self, &tx)?;
         let active: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1 AND execution_generation=?2
-             AND intent='started' AND removed_at_s IS NULL AND terminal_completed_at_s IS NULL
+             AND intent='started' AND removed_at_s IS NULL AND finalized_at_s IS NULL
              AND delete_requested_at_s IS NULL AND internal_storage_retired=0
              AND storage_failure_code IS NULL)",
             params![token.job_id, i64::try_from(token.generation)?],

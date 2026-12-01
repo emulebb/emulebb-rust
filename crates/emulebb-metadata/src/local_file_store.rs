@@ -180,11 +180,19 @@ impl MetadataStore {
         let Some((known_id, notes_changed, rating_changed)) = changed else {
             return Ok(None);
         };
-        let token = tx.query_row(
-            "SELECT id,execution_generation FROM download_jobs WHERE known_file_id=?1
-             AND removed_at_s IS NULL AND terminal_completed_at_s IS NULL AND delete_requested_at_s IS NULL",
-            [known_id], |row| Ok(crate::JobToken { job_id: row.get(0)?, generation: crate::sql_value::unsigned(row,1)? }),
-        ).optional()?;
+        let token = tx
+            .query_row(
+                "SELECT id,execution_generation FROM download_jobs WHERE known_file_id=?1
+             AND removed_at_s IS NULL AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL",
+                [known_id],
+                |row| {
+                    Ok(crate::JobToken {
+                        job_id: row.get(0)?,
+                        generation: crate::sql_value::unsigned(row, 1)?,
+                    })
+                },
+            )
+            .optional()?;
         tx.execute(
             "UPDATE known_files SET upload_priority=coalesce(?2,upload_priority),auto_upload_priority=coalesce(?3,auto_upload_priority),
              comment=coalesce(?4,comment),rating=coalesce(?5,rating) WHERE id=?1",

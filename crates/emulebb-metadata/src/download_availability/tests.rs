@@ -87,8 +87,8 @@ fn delivered_fact_survives_terminal_internal_retirement() {
     let store = MetadataStore::in_memory().unwrap();
     let job = store.admit_download_job(&request()).unwrap().job;
     let (_, path) = root_and_file(&store);
-    store.connection().unwrap().execute("UPDATE download_jobs SET completed=1,visible_state='completed',delivery_state='delivered',
-        delivery_ownership='unowned',delivered_path_id=?2,terminal_completed_at_s=1,internal_storage_retired=1 WHERE id=?1",params![job.token.job_id,path]).unwrap();
+    store.connection().unwrap().execute("UPDATE download_jobs SET payload_complete=1,visible_state='completed',delivery_state='delivered',
+        delivery_ownership='unowned',delivered_path_id=?2,finalized_at_s=1,internal_storage_retired=1 WHERE id=?1",params![job.token.job_id,path]).unwrap();
     let cut = store.capture_download_availability().unwrap();
     let step = store
         .next_download_availability(

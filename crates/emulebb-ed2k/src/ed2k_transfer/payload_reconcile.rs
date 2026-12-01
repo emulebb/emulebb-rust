@@ -59,7 +59,7 @@ impl Ed2kTransferRuntime {
         );
         // Historical completion is never revoked by a later missing/replaced
         // output or pending internal retirement. Explicit re-download is a new job.
-        if job.completed_at_s.is_some() || job.removed_at_s.is_some() {
+        if job.finalized_at_s.is_some() || job.removed_at_s.is_some() {
             return Ok(reconciliation);
         }
         self.prepare_download_job_storage(token).await?;
@@ -1223,7 +1223,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(current.token, next.token);
-        assert!(current.completed_at_s.is_none() && current.removed_at_s.is_none());
+        assert!(current.finalized_at_s.is_none() && current.removed_at_s.is_none());
     }
 
     #[tokio::test]
@@ -1365,7 +1365,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(after, before);
-        assert!(after.completed_at_s.is_some());
+        assert!(after.finalized_at_s.is_some());
         assert!(!payload_path.exists());
         assert_eq!(fs::read(&delivered_path).unwrap(), foreign);
         assert!(

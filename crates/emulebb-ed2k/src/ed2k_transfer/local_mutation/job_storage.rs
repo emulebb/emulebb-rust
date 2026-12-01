@@ -47,7 +47,7 @@ impl LocalMutationRegistry {
                         && (access == StorageAccess::Verify
                             || job.intent == DownloadIntent::Started)
                         && job.removed_at_s.is_none()
-                        && job.completed_at_s.is_none(),
+                        && job.finalized_at_s.is_none(),
                     "stale or inactive job storage request"
                 );
                 let mut storage = job
@@ -111,7 +111,7 @@ impl LocalMutationRegistry {
                             && (access == StorageAccess::Verify
                                 || current.intent == DownloadIntent::Started)
                             && current.removed_at_s.is_none()
-                            && current.completed_at_s.is_none(),
+                            && current.finalized_at_s.is_none(),
                         "job generation changed during allocation validation"
                     );
                 }

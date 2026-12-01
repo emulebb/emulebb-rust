@@ -959,7 +959,7 @@ impl Ed2kTransferRuntime {
             unreachable!()
         };
         Ok(job
-            .filter(|job| job.removed_at_s.is_none() && job.completed_at_s.is_none())
+            .filter(|job| job.removed_at_s.is_none() && job.finalized_at_s.is_none())
             .map(|job| job.token))
     }
 

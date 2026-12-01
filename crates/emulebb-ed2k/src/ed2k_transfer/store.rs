@@ -619,7 +619,7 @@ impl Ed2kTransferRuntime {
             .await?
             .context("missing job while publishing progress")?;
         anyhow::ensure!(
-            job.token == token && job.removed_at_s.is_none() && job.completed_at_s.is_none(),
+            job.token == token && job.removed_at_s.is_none() && job.finalized_at_s.is_none(),
             "stale execution cannot publish a manifest"
         );
         let mut cache = self.manifest_cache.lock().await;

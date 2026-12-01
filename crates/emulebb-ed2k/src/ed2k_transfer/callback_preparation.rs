@@ -216,7 +216,7 @@ impl CallbackPreparationSession {
                 && job.intent == emulebb_metadata::DownloadIntent::Started
                 && job.storage_failure.is_none()
                 && job.removed_at_s.is_none()
-                && job.completed_at_s.is_none(),
+                && job.finalized_at_s.is_none(),
             "callback admission is no longer current"
         );
         drop(job);

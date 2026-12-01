@@ -633,7 +633,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
                     .await
                     .unwrap()
                     .unwrap();
-                if job.completed_at_s.is_some() {
+                if job.finalized_at_s.is_some() {
                     break share;
                 }
             }
@@ -677,7 +677,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
         .await
         .unwrap()
         .unwrap();
-    assert!(job.completed_at_s.is_some());
+    assert!(job.finalized_at_s.is_some());
     assert!(job.storage_failure.is_none());
     assert!(
         job.token.generation <= selected.generation + 1,
@@ -1138,7 +1138,7 @@ async fn assert_ready_job_published(core: &EmulebbCore, id: emulebb_metadata::Jo
                 "ready job {id} failed: {:?}",
                 job.storage_failure
             );
-            let completed = job.completed_at_s.is_some();
+            let completed = job.finalized_at_s.is_some();
             drop(job);
             if completed && core.share(hash).await.is_some() {
                 break;
@@ -1155,7 +1155,7 @@ async fn assert_ready_job_published(core: &EmulebbCore, id: emulebb_metadata::Jo
                 job.token,
                 job.checkpointed_bytes,
                 job.payload_verified,
-                job.completed_at_s,
+                job.finalized_at_s,
                 &job.storage_failure,
             ))
         );

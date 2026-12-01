@@ -819,7 +819,7 @@ fn verified_delivery_and_removal_record_only_the_first_job_outcome() {
         store.upsert_transfer_manifest(&manifest).unwrap();
         assert!(
             store
-                .download_history_by_hash(&manifest.file_hash)
+                .download_content_verification_by_hash(&manifest.file_hash)
                 .unwrap()
                 .is_some()
         );
@@ -920,7 +920,7 @@ fn terminal_job_survives_retirement_and_old_callbacks_cannot_touch_redownload() 
     store.upsert_transfer_manifest(&manifest).unwrap();
     assert!(store.request_transfer_retirement(manifest.token).unwrap());
     let completed = store.download_job(manifest.token.job_id).unwrap().unwrap();
-    assert!(completed.completed_at_s.is_some());
+    assert!(completed.finalized_at_s.is_some());
     assert_eq!(completed.checkpointed_bytes, 16);
     assert_eq!(completed.progress(), Some(1.0));
     assert!(completed.removed_at_s.is_none());
@@ -948,7 +948,7 @@ fn terminal_job_survives_retirement_and_old_callbacks_cannot_touch_redownload() 
     );
     assert_eq!(store.table_count("download_job_pieces").unwrap(), 0);
     let retired = store.download_job(manifest.token.job_id).unwrap().unwrap();
-    assert_eq!(retired.completed_at_s, completed.completed_at_s);
+    assert_eq!(retired.finalized_at_s, completed.finalized_at_s);
     assert!(retired.internal_storage_retired);
     assert_eq!(retired.checkpointed_bytes, 0);
     assert_eq!(retired.progress(), Some(1.0));
@@ -1001,7 +1001,7 @@ fn terminal_job_survives_retirement_and_old_callbacks_cannot_touch_redownload() 
     assert!(store.remove_download_job(manifest.token.job_id).unwrap());
     assert!(
         store
-            .download_history_by_hash(&manifest.file_hash)
+            .download_content_verification_by_hash(&manifest.file_hash)
             .unwrap()
             .is_some()
     );
@@ -2590,7 +2590,7 @@ fn destructive_deletion_intent_is_idempotent_and_required_for_finalization() {
     );
     assert!(
         store
-            .download_job_timestamps(manifest.token.job_id)
+            .download_job_verification_timestamps(manifest.token.job_id)
             .unwrap()
             .is_some()
     );
@@ -2658,7 +2658,7 @@ fn destructive_deletion_intent_is_idempotent_and_required_for_finalization() {
     );
     assert!(
         store
-            .download_job_timestamps(manifest.token.job_id)
+            .download_job_verification_timestamps(manifest.token.job_id)
             .unwrap()
             .is_none()
     );
@@ -3407,8 +3407,8 @@ fn delivered_verification_refresh_is_exact_unowned_and_preserves_terminal_histor
             .download_job(manifest.token.job_id)
             .unwrap()
             .unwrap()
-            .completed_at_s,
-        completed.completed_at_s
+            .finalized_at_s,
+        completed.finalized_at_s
     );
     let replacement = fingerprint(16, 93);
     assert!(
@@ -3542,7 +3542,7 @@ fn delivered_before_retirement_survives_reopen_without_becoming_pending() {
             .download_job(manifest.token.job_id)
             .unwrap()
             .unwrap()
-            .completed_at_s
+            .finalized_at_s
             .is_none()
     );
     drop(store);

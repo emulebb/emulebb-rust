@@ -412,7 +412,8 @@ CREATE TABLE download_jobs (
     execution_generation INTEGER NOT NULL DEFAULT 0 CHECK(execution_generation >= 0),
     selected_temp_path_id INTEGER REFERENCES local_paths(id),
     storage_path_id INTEGER UNIQUE REFERENCES local_paths(id),
-    terminal_completed_at_s INTEGER CHECK(terminal_completed_at_s IS NULL OR terminal_completed_at_s >= 0),
+    -- Verified delivery entered terminal job history; storage retirement may still be pending.
+    finalized_at_s INTEGER CHECK(finalized_at_s IS NULL OR finalized_at_s >= 0),
     storage_failure_code TEXT CHECK(storage_failure_code IS NULL OR
         (length(CAST(storage_failure_code AS BLOB)) BETWEEN 1 AND 64 AND instr(storage_failure_code, char(0)) = 0)),
     storage_failure_message TEXT CHECK(storage_failure_message IS NULL OR
@@ -422,7 +423,7 @@ CREATE TABLE download_jobs (
     display_name TEXT NOT NULL,
     part_size_bytes INTEGER NOT NULL CHECK(part_size_bytes > 0),
     part_count INTEGER NOT NULL CHECK(part_count BETWEEN 0 AND 4294967295),
-    completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0, 1)),
+    payload_complete INTEGER NOT NULL DEFAULT 0 CHECK(payload_complete IN (0, 1)),
     md4_hashset_acquired INTEGER NOT NULL DEFAULT 0 CHECK(md4_hashset_acquired IN (0, 1)),
     aich_hashset_acquired INTEGER NOT NULL DEFAULT 0 CHECK(aich_hashset_acquired IN (0, 1)),
     -- A live consensus belongs to the transfer, never accepted known/local
@@ -453,7 +454,8 @@ CREATE TABLE download_jobs (
     payload_fingerprint BLOB,
     created_at_s INTEGER NOT NULL CHECK(created_at_s >= 0),
     updated_at_s INTEGER NOT NULL CHECK(updated_at_s >= 0),
-    completed_at_s INTEGER CHECK(completed_at_s IS NULL OR completed_at_s >= 0),
+    -- Last whole-payload verification; the current state also checks final_rehash_pending.
+    payload_verified_at_s INTEGER CHECK(payload_verified_at_s IS NULL OR payload_verified_at_s >= 0),
     removed_at_s INTEGER CHECK(removed_at_s IS NULL OR removed_at_s >= 0),
     -- Terminal destructive-delete intent. Once set, active selectors suppress
     -- the transfer until cleanup removes the row; ordinary manifest upserts
@@ -477,34 +479,34 @@ CREATE TABLE download_jobs (
     ),
     CHECK((aich_root IS NULL) = (aich_root_origin IS NULL)),
     CHECK(aich_hashset_acquired = 0 OR aich_root IS NOT NULL),
-    CHECK((completed = 1) = (visible_state = 'completed')),
-    CHECK(payload_fingerprint IS NULL OR (completed = 1 AND final_rehash_pending = 0)),
-    CHECK(delivery_state != 'delivered' OR (completed = 1 AND final_rehash_pending = 0)),
-    CHECK(terminal_completed_at_s IS NULL OR (completed = 1 AND final_rehash_pending = 0 AND delivery_state = 'delivered')),
-    CHECK(internal_storage_retired = 0 OR terminal_completed_at_s IS NOT NULL OR removed_at_s IS NOT NULL)
+    CHECK((payload_complete = 1) = (visible_state = 'completed')),
+    CHECK(payload_fingerprint IS NULL OR (payload_complete = 1 AND final_rehash_pending = 0)),
+    CHECK(delivery_state != 'delivered' OR (payload_complete = 1 AND final_rehash_pending = 0)),
+    CHECK(finalized_at_s IS NULL OR (payload_complete = 1 AND final_rehash_pending = 0 AND delivery_state = 'delivered')),
+    CHECK(internal_storage_retired = 0 OR finalized_at_s IS NOT NULL OR removed_at_s IS NOT NULL)
 ) STRICT;
 
 -- A logically removed job with pending cleanup does not own future admission.
 CREATE UNIQUE INDEX download_jobs_unremoved_unfinished_content_idx
 ON download_jobs(known_file_id)
-WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL;
+WHERE removed_at_s IS NULL AND finalized_at_s IS NULL;
 CREATE INDEX download_jobs_visible_page_idx ON download_jobs(id) WHERE removed_at_s IS NULL;
 CREATE INDEX download_jobs_work_page_idx ON download_jobs(intent, id)
-WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL AND storage_failure_code IS NULL;
+WHERE removed_at_s IS NULL AND finalized_at_s IS NULL AND storage_failure_code IS NULL;
 CREATE INDEX download_jobs_pending_delivery_page_idx ON download_jobs(id)
-WHERE completed=1 AND final_rehash_pending=0 AND terminal_completed_at_s IS NULL
+WHERE payload_complete=1 AND final_rehash_pending=0 AND finalized_at_s IS NULL
 AND removed_at_s IS NULL AND delete_requested_at_s IS NULL
 AND intent='started' AND storage_failure_code IS NULL;
 CREATE INDEX download_jobs_unfinished_page_idx ON download_jobs(id)
-WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL;
+WHERE removed_at_s IS NULL AND finalized_at_s IS NULL;
 CREATE INDEX download_jobs_completed_page_idx ON download_jobs(id)
-WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NOT NULL;
+WHERE removed_at_s IS NULL AND finalized_at_s IS NOT NULL;
 CREATE INDEX download_jobs_category_page_idx ON download_jobs(category_id, id)
 WHERE removed_at_s IS NULL;
 CREATE INDEX download_jobs_category_unfinished_page_idx ON download_jobs(category_id, id)
-WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL;
+WHERE removed_at_s IS NULL AND finalized_at_s IS NULL;
 CREATE INDEX download_jobs_category_completed_page_idx ON download_jobs(category_id, id)
-WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NOT NULL;
+WHERE removed_at_s IS NULL AND finalized_at_s IS NOT NULL;
 CREATE INDEX download_jobs_removed_page_idx ON download_jobs(id) WHERE removed_at_s IS NOT NULL;
 CREATE INDEX download_jobs_content_history_idx ON download_jobs(known_file_id, id);
 -- Subtract the old bucket before adding the new one. Explicit capacity guards
@@ -512,61 +514,61 @@ CREATE INDEX download_jobs_content_history_idx ON download_jobs(known_file_id, i
 CREATE TRIGGER download_jobs_counts_insert AFTER INSERT ON download_jobs
 WHEN new.removed_at_s IS NULL
 BEGIN
-    SELECT CASE WHEN (new.terminal_completed_at_s IS NULL AND unfinished=9223372036854775807)
-        OR (new.terminal_completed_at_s IS NOT NULL AND completed=9223372036854775807)
+    SELECT CASE WHEN (new.finalized_at_s IS NULL AND unfinished=9223372036854775807)
+        OR (new.finalized_at_s IS NOT NULL AND completed=9223372036854775807)
         THEN RAISE(ABORT, 'download job count overflow') END FROM download_job_counts WHERE id=1;
-    UPDATE download_job_counts SET unfinished=unfinished+(new.terminal_completed_at_s IS NULL),
-        completed=completed+(new.terminal_completed_at_s IS NOT NULL),
-        awaiting_execution=awaiting_execution+(new.terminal_completed_at_s IS NULL AND new.intent='started' AND new.delete_requested_at_s IS NULL
-            AND new.storage_failure_code IS NULL AND new.expected_size_bytes IS NOT NULL AND NOT(new.completed AND NOT new.final_rehash_pending)),
-        delete_requested_unfinished=delete_requested_unfinished+(new.terminal_completed_at_s IS NULL AND new.delete_requested_at_s IS NOT NULL),
-        delete_requested_completed=delete_requested_completed+(new.terminal_completed_at_s IS NOT NULL AND new.delete_requested_at_s IS NOT NULL)
+    UPDATE download_job_counts SET unfinished=unfinished+(new.finalized_at_s IS NULL),
+        completed=completed+(new.finalized_at_s IS NOT NULL),
+        awaiting_execution=awaiting_execution+(new.finalized_at_s IS NULL AND new.intent='started' AND new.delete_requested_at_s IS NULL
+            AND new.storage_failure_code IS NULL AND new.expected_size_bytes IS NOT NULL AND NOT(new.payload_complete AND NOT new.final_rehash_pending)),
+        delete_requested_unfinished=delete_requested_unfinished+(new.finalized_at_s IS NULL AND new.delete_requested_at_s IS NOT NULL),
+        delete_requested_completed=delete_requested_completed+(new.finalized_at_s IS NOT NULL AND new.delete_requested_at_s IS NOT NULL)
         WHERE id=1;
 END;
-CREATE TRIGGER download_jobs_counts_update AFTER UPDATE OF removed_at_s, terminal_completed_at_s, intent, delete_requested_at_s,
-    storage_failure_code, expected_size_bytes, completed, final_rehash_pending ON download_jobs
+CREATE TRIGGER download_jobs_counts_update AFTER UPDATE OF removed_at_s, finalized_at_s, intent, delete_requested_at_s,
+    storage_failure_code, expected_size_bytes, payload_complete, final_rehash_pending ON download_jobs
 WHEN (old.removed_at_s IS NULL) != (new.removed_at_s IS NULL)
-    OR (old.terminal_completed_at_s IS NULL) != (new.terminal_completed_at_s IS NULL)
+    OR (old.finalized_at_s IS NULL) != (new.finalized_at_s IS NULL)
     OR old.intent != new.intent
     OR (old.delete_requested_at_s IS NULL) != (new.delete_requested_at_s IS NULL)
     OR (old.storage_failure_code IS NULL) != (new.storage_failure_code IS NULL)
     OR (old.expected_size_bytes IS NULL) != (new.expected_size_bytes IS NULL)
-    OR old.completed != new.completed OR old.final_rehash_pending != new.final_rehash_pending
+    OR old.payload_complete != new.payload_complete OR old.final_rehash_pending != new.final_rehash_pending
 BEGIN
     SELECT CASE WHEN
-        (new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NULL
-            AND NOT(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NULL) AND unfinished=9223372036854775807)
-        OR (new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NOT NULL
-            AND NOT(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NOT NULL) AND completed=9223372036854775807)
+        (new.removed_at_s IS NULL AND new.finalized_at_s IS NULL
+            AND NOT(old.removed_at_s IS NULL AND old.finalized_at_s IS NULL) AND unfinished=9223372036854775807)
+        OR (new.removed_at_s IS NULL AND new.finalized_at_s IS NOT NULL
+            AND NOT(old.removed_at_s IS NULL AND old.finalized_at_s IS NOT NULL) AND completed=9223372036854775807)
         THEN RAISE(ABORT, 'download job count overflow') END FROM download_job_counts WHERE id=1;
     UPDATE download_job_counts SET unfinished=unfinished
-        -(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NULL)
-        +(new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NULL),
+        -(old.removed_at_s IS NULL AND old.finalized_at_s IS NULL)
+        +(new.removed_at_s IS NULL AND new.finalized_at_s IS NULL),
         completed=completed
-        -(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NOT NULL)
-        +(new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NOT NULL),
+        -(old.removed_at_s IS NULL AND old.finalized_at_s IS NOT NULL)
+        +(new.removed_at_s IS NULL AND new.finalized_at_s IS NOT NULL),
         awaiting_execution=awaiting_execution
-        -(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NULL AND old.intent='started' AND old.delete_requested_at_s IS NULL
-            AND old.storage_failure_code IS NULL AND old.expected_size_bytes IS NOT NULL AND NOT(old.completed AND NOT old.final_rehash_pending))
-        +(new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NULL AND new.intent='started' AND new.delete_requested_at_s IS NULL
-            AND new.storage_failure_code IS NULL AND new.expected_size_bytes IS NOT NULL AND NOT(new.completed AND NOT new.final_rehash_pending)),
+        -(old.removed_at_s IS NULL AND old.finalized_at_s IS NULL AND old.intent='started' AND old.delete_requested_at_s IS NULL
+            AND old.storage_failure_code IS NULL AND old.expected_size_bytes IS NOT NULL AND NOT(old.payload_complete AND NOT old.final_rehash_pending))
+        +(new.removed_at_s IS NULL AND new.finalized_at_s IS NULL AND new.intent='started' AND new.delete_requested_at_s IS NULL
+            AND new.storage_failure_code IS NULL AND new.expected_size_bytes IS NOT NULL AND NOT(new.payload_complete AND NOT new.final_rehash_pending)),
         delete_requested_unfinished=delete_requested_unfinished
-        -(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NULL AND old.delete_requested_at_s IS NOT NULL)
-        +(new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NULL AND new.delete_requested_at_s IS NOT NULL),
+        -(old.removed_at_s IS NULL AND old.finalized_at_s IS NULL AND old.delete_requested_at_s IS NOT NULL)
+        +(new.removed_at_s IS NULL AND new.finalized_at_s IS NULL AND new.delete_requested_at_s IS NOT NULL),
         delete_requested_completed=delete_requested_completed
-        -(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NOT NULL AND old.delete_requested_at_s IS NOT NULL)
-        +(new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NOT NULL AND new.delete_requested_at_s IS NOT NULL)
+        -(old.removed_at_s IS NULL AND old.finalized_at_s IS NOT NULL AND old.delete_requested_at_s IS NOT NULL)
+        +(new.removed_at_s IS NULL AND new.finalized_at_s IS NOT NULL AND new.delete_requested_at_s IS NOT NULL)
         WHERE id=1;
 END;
 CREATE TRIGGER download_jobs_counts_delete AFTER DELETE ON download_jobs
 WHEN old.removed_at_s IS NULL
 BEGIN
-    UPDATE download_job_counts SET unfinished=unfinished-(old.terminal_completed_at_s IS NULL),
-        completed=completed-(old.terminal_completed_at_s IS NOT NULL),
-        awaiting_execution=awaiting_execution-(old.terminal_completed_at_s IS NULL AND old.intent='started' AND old.delete_requested_at_s IS NULL
-            AND old.storage_failure_code IS NULL AND old.expected_size_bytes IS NOT NULL AND NOT(old.completed AND NOT old.final_rehash_pending)),
-        delete_requested_unfinished=delete_requested_unfinished-(old.terminal_completed_at_s IS NULL AND old.delete_requested_at_s IS NOT NULL),
-        delete_requested_completed=delete_requested_completed-(old.terminal_completed_at_s IS NOT NULL AND old.delete_requested_at_s IS NOT NULL)
+    UPDATE download_job_counts SET unfinished=unfinished-(old.finalized_at_s IS NULL),
+        completed=completed-(old.finalized_at_s IS NOT NULL),
+        awaiting_execution=awaiting_execution-(old.finalized_at_s IS NULL AND old.intent='started' AND old.delete_requested_at_s IS NULL
+            AND old.storage_failure_code IS NULL AND old.expected_size_bytes IS NOT NULL AND NOT(old.payload_complete AND NOT old.final_rehash_pending)),
+        delete_requested_unfinished=delete_requested_unfinished-(old.finalized_at_s IS NULL AND old.delete_requested_at_s IS NOT NULL),
+        delete_requested_completed=delete_requested_completed-(old.finalized_at_s IS NOT NULL AND old.delete_requested_at_s IS NOT NULL)
         WHERE id=1;
 END;
 
@@ -584,12 +586,12 @@ BEGIN SELECT RAISE(ABORT, 'download job storage is immutable once selected'); EN
 CREATE TRIGGER download_jobs_delivered_history BEFORE UPDATE ON download_jobs
 WHEN old.delivery_state = 'delivered' AND (
     new.delivery_state != 'delivered' OR new.delivered_path_id IS NOT old.delivered_path_id
-    OR new.completed != 1 OR new.final_rehash_pending != 0)
+    OR new.payload_complete != 1 OR new.final_rehash_pending != 0)
 BEGIN SELECT RAISE(ABORT, 'durable download delivery is immutable'); END;
 
 CREATE TRIGGER download_jobs_terminal_history BEFORE UPDATE ON download_jobs
-WHEN old.terminal_completed_at_s IS NOT NULL AND (
-    new.terminal_completed_at_s IS NOT old.terminal_completed_at_s OR new.completed != 1
+WHEN old.finalized_at_s IS NOT NULL AND (
+    new.finalized_at_s IS NOT old.finalized_at_s OR new.payload_complete != 1
     OR new.final_rehash_pending != 0 OR new.delivery_state != 'delivered')
 BEGIN SELECT RAISE(ABORT, 'terminal download completion is immutable'); END;
 

@@ -106,7 +106,7 @@ const PAGE_SQL: &str = "SELECT a.source_id,s.ip,s.tcp_port,a.observed_user_hash,
     WHERE a.job_id=?1 AND a.source_id>?2 AND a.execution_generation=?3 AND a.session_id=?4
     AND a.observed_at_s BETWEEN ?5 AND ?6 AND s.user_hash=a.observed_user_hash
     AND j.execution_generation=?3 AND j.intent='started' AND j.removed_at_s IS NULL
-    AND j.terminal_completed_at_s IS NULL AND j.delete_requested_at_s IS NULL AND j.storage_failure_code IS NULL
+    AND j.finalized_at_s IS NULL AND j.delete_requested_at_s IS NULL AND j.storage_failure_code IS NULL
     AND j.expected_size_bytes=a.file_size_bytes
     AND 1+(j.expected_size_bytes-1)/j.part_size_bytes=a.part_count
     ORDER BY a.source_id LIMIT ?7";
@@ -150,7 +150,7 @@ impl MetadataStore {
                 "SELECT expected_size_bytes,
             1+(expected_size_bytes-1)/part_size_bytes FROM download_jobs
             WHERE id=?1 AND execution_generation=?2 AND intent='started'
-            AND removed_at_s IS NULL AND terminal_completed_at_s IS NULL
+            AND removed_at_s IS NULL AND finalized_at_s IS NULL
             AND delete_requested_at_s IS NULL AND storage_failure_code IS NULL
             AND internal_storage_retired=0 AND expected_size_bytes>0",
                 params![query.token.job_id, i64::try_from(query.token.generation)?],

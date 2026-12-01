@@ -129,7 +129,7 @@ impl LocalMutationRegistry {
                                     .is_none_or(|current| current.token != token
                                         || current.intent
                                             != emulebb_metadata::DownloadIntent::Started
-                                        || current.completed_at_s.is_some()
+                                        || current.finalized_at_s.is_some()
                                         || current.removed_at_s.is_some()),
                                 LocalMutationError::Busy
                             );

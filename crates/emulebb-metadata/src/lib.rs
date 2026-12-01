@@ -25,10 +25,10 @@ mod delivery_exclusion_store;
 mod discovery_store;
 mod download_cleanup_store;
 pub use download_cleanup_store::MetadataDownloadCleanupSnapshot;
+mod download_evidence_model;
+mod download_evidence_store;
 mod download_execution_store;
 mod download_hash_store;
-mod download_history_model;
-mod download_history_store;
 mod download_job_model;
 mod download_job_query;
 pub use download_job_query::{
@@ -133,8 +133,8 @@ mod transfer_validation;
 
 pub use aich_recovery_store::MetadataAichRecoverySet;
 pub use discovery_store::{DiscoveryDomain, DiscoveryInitializationStatus};
-pub use download_history_model::{
-    MetadataCurrentSharedFile, MetadataDownloadHistoryEntry, MetadataSharedCopyCandidate,
+pub use download_evidence_model::{
+    MetadataCurrentSharedFile, MetadataDownloadContentVerification, MetadataSharedCopyCandidate,
 };
 pub use identity_model::MetadataLocalIdentity;
 pub use identity_store::KadNodeId;
