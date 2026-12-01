@@ -235,7 +235,7 @@ fn kad_outbound_publish_schedule_advances_when_store_search_starts() {
         &store,
         &mut schedule,
         &source_hash,
-        MetadataKadOutboundPublishKind::Source,
+        MetadataKadOutboundPublishKey::Source,
         started_at,
         published_at_ms,
         None,
@@ -244,7 +244,7 @@ fn kad_outbound_publish_schedule_advances_when_store_search_starts() {
         &store,
         &mut schedule,
         &notes_hash,
-        MetadataKadOutboundPublishKind::Notes,
+        MetadataKadOutboundPublishKey::Notes,
         started_at,
         published_at_ms,
         None,
@@ -260,20 +260,17 @@ fn kad_outbound_publish_schedule_advances_when_store_search_starts() {
     assert_eq!(persisted.publishes.len(), 4);
     assert!(persisted.publishes.iter().any(|publish| {
         publish.file_hash == keyword_hashes[0]
-            && publish.publish_kind == MetadataKadOutboundPublishKind::Keyword
-            && publish.keyword == keyword
+            && matches!(&publish.key, MetadataKadOutboundPublishKey::Keyword(term) if term.as_str() == keyword)
             && publish.published_at_s == published_at_ms / 1000
     }));
     assert!(persisted.publishes.iter().any(|publish| {
         publish.file_hash == source_hash
-            && publish.publish_kind == MetadataKadOutboundPublishKind::Source
-            && publish.keyword.is_empty()
+            && publish.key == MetadataKadOutboundPublishKey::Source
             && publish.published_at_s == published_at_ms / 1000
     }));
     assert!(persisted.publishes.iter().any(|publish| {
         publish.file_hash == notes_hash
-            && publish.publish_kind == MetadataKadOutboundPublishKind::Notes
-            && publish.keyword.is_empty()
+            && publish.key == MetadataKadOutboundPublishKey::Notes
             && publish.published_at_s == published_at_ms / 1000
     }));
 }
@@ -285,11 +282,13 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
     // clock back to due so the file retries next tick; a `TimedOut`/`Failed`
     // outcome does NOT roll back (the search WAS created and sent), so that
     // file keeps waiting its interval.
-    let store = MetadataStore::in_memory().unwrap();
+    let path = unique_runtime_dir("kad-publish-clock-rollback").join("metadata.sqlite");
+    let store = MetadataStore::open(&path).unwrap();
     let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
     let started_at = Instant::now();
-    let published_at_ms = 42;
+    let published_at_ms = Utc::now().timestamp_millis();
     let keyword = "ubuntu";
+    let sibling = "linux";
     let busy_keyword_hash = Ed2kHash::from_bytes([0x11; 16]).to_string();
     let busy_source_hash = Ed2kHash::from_bytes([0x22; 16]).to_string();
     let busy_notes_hash = Ed2kHash::from_bytes([0x33; 16]).to_string();
@@ -304,10 +303,18 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
         started_at,
         published_at_ms,
     );
+    mark_kad_keyword_publish_started(
+        &store,
+        &mut schedule,
+        std::slice::from_ref(&busy_keyword_hash),
+        sibling,
+        started_at,
+        published_at_ms,
+    );
     for (hash, kind) in [
-        (&busy_source_hash, MetadataKadOutboundPublishKind::Source),
-        (&timeout_source_hash, MetadataKadOutboundPublishKind::Source),
-        (&busy_notes_hash, MetadataKadOutboundPublishKind::Notes),
+        (&busy_source_hash, MetadataKadOutboundPublishKey::Source),
+        (&timeout_source_hash, MetadataKadOutboundPublishKey::Source),
+        (&busy_notes_hash, MetadataKadOutboundPublishKey::Notes),
     ] {
         mark_kad_file_publish_started(
             &store,
@@ -320,6 +327,7 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
         );
     }
     assert!(!schedule.keyword_due(&busy_keyword_hash, keyword, started_at));
+    assert!(!schedule.keyword_due(&busy_keyword_hash, sibling, started_at));
     assert!(!schedule.source_due(&busy_source_hash, started_at, None));
     assert!(!schedule.source_due(&timeout_source_hash, started_at, None));
     assert!(!schedule.notes_due(&busy_notes_hash, started_at));
@@ -349,30 +357,76 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
 
     // Busy targets are due again immediately (re-selectable next tick).
     assert!(schedule.keyword_due(&busy_keyword_hash, keyword, started_at));
+    assert!(!schedule.keyword_due(&busy_keyword_hash, sibling, started_at));
     assert!(schedule.source_due(&busy_source_hash, started_at, None));
     assert!(schedule.notes_due(&busy_notes_hash, started_at));
     // The timed-out source (created + sent, no rollback) keeps its clock.
     assert!(!schedule.source_due(&timeout_source_hash, started_at, None));
 
-    // Persistence mirrors the in-memory rollback: busy rows are cleared, the
-    // timed-out source row survives.
-    let persisted = store.load_kad_outbound_publish_schedule().unwrap();
-    assert_eq!(persisted.publishes.len(), 1);
-    assert_eq!(persisted.publishes[0].file_hash, timeout_source_hash);
+    // Restart restores the unaffected sibling and timed-out source only.
+    drop(store);
+    let reopened = MetadataStore::open(&path).unwrap();
+    let mut restored = kad_publish_schedule::KadPublishSchedule::new();
+    hydrate_kad_outbound_publish_schedule(&reopened, &mut restored);
+    let now = Instant::now();
     assert_eq!(
-        persisted.publishes[0].publish_kind,
-        MetadataKadOutboundPublishKind::Source
+        reopened
+            .load_kad_outbound_publish_schedule()
+            .unwrap()
+            .publishes
+            .len(),
+        2
     );
+    assert!(restored.keyword_due(&busy_keyword_hash, keyword, now));
+    assert!(!restored.keyword_due(&busy_keyword_hash, sibling, now));
+    assert!(restored.source_due(&busy_source_hash, now, None));
+    assert!(!restored.source_due(&timeout_source_hash, now, None));
+    assert!(restored.notes_due(&busy_notes_hash, now));
 }
 
 #[test]
 fn persisted_kad_calendar_seconds_restore_monotonic_elapsed_time() {
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
     let now = Instant::now();
+    let wall_now_s = 1_700_000_000;
+    let file_hash = Ed2kHash::from_bytes([0x99; 16]).to_string();
+    let keyword = "ubuntu";
+    for (key, published_at_s) in [
+        (MetadataKadOutboundPublishKey::Source, 100),
+        (MetadataKadOutboundPublishKey::Notes, wall_now_s + 1),
+        (
+            MetadataKadOutboundPublishKey::Keyword(
+                MetadataKadOutboundKeyword::new(keyword).unwrap(),
+            ),
+            wall_now_s - 10,
+        ),
+    ] {
+        schedule.hydrate_published(
+            MetadataKadOutboundPublish {
+                file_hash: file_hash.clone(),
+                key,
+                published_at_s,
+            },
+            wall_now_s,
+            now,
+        );
+    }
+    assert!(schedule.source_due(&file_hash, now, None));
     assert_eq!(
-        instant_from_persisted_wall_s(90, 100, now),
-        now - Duration::from_secs(10)
+        schedule.source_last_publish_unix_ms(&file_hash, now, wall_now_s * 1000),
+        100_000
     );
-    assert_eq!(instant_from_persisted_wall_s(100, 100, now), now);
-    assert_eq!(instant_from_persisted_wall_s(101, 100, now), now);
-    assert_eq!(instant_from_persisted_wall_s(i64::MAX, 100, now), now);
+    assert!(!schedule.notes_due(&file_hash, now));
+    assert_eq!(
+        schedule.notes_last_publish_unix_ms(&file_hash, now, wall_now_s * 1000),
+        wall_now_s * 1000
+    );
+    let just_before_keyword_due =
+        now + kad_publish_schedule::KAD_KEYWORD_REPUBLISH_INTERVAL - Duration::from_secs(11);
+    assert!(!schedule.keyword_due(&file_hash, keyword, just_before_keyword_due));
+    assert!(schedule.keyword_due(
+        &file_hash,
+        keyword,
+        just_before_keyword_due + Duration::from_secs(1)
+    ));
 }

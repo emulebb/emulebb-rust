@@ -145,9 +145,9 @@ pub use download_evidence_model::{
 pub use identity_model::MetadataLocalIdentity;
 pub use identity_store::KadNodeId;
 pub use kad_publish_model::{
-    MetadataKadKeywordPublish, MetadataKadNotePublish, MetadataKadOutboundPublish,
-    MetadataKadOutboundPublishKind, MetadataKadOutboundPublishSchedule, MetadataKadPublishCache,
-    MetadataKadSourcePublish,
+    MetadataKadKeywordPublish, MetadataKadNotePublish, MetadataKadOutboundKeyword,
+    MetadataKadOutboundPublish, MetadataKadOutboundPublishKey, MetadataKadOutboundPublishSchedule,
+    MetadataKadPublishCache, MetadataKadSourcePublish,
 };
 pub use kad_routing_store::{
     KAD_ROUTING_MAX_CONTACTS, KadRoutingContact, KadRoutingContactType, KadRoutingSnapshot,

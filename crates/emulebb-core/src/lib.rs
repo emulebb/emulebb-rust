@@ -93,8 +93,8 @@ use emulebb_kad_proto::{
     SearchKeyReq, SearchNotesReq, SearchRes, SearchResultEntry, SearchSourceReq,
 };
 use emulebb_metadata::{
-    MetadataKadOutboundPublish, MetadataKadOutboundPublishKind, MetadataLocalShareEntry,
-    MetadataStore, MetadataTransferPublishEntry,
+    MetadataKadOutboundKeyword, MetadataKadOutboundPublish, MetadataKadOutboundPublishKey,
+    MetadataLocalShareEntry, MetadataStore, MetadataTransferPublishEntry,
 };
 pub use http_client::http_client_builder;
 pub use persistence_owner::PersistenceError;
@@ -3573,51 +3573,27 @@ fn hydrate_kad_outbound_publish_schedule(
         }
     };
     for publish in persisted.publishes {
-        let at = instant_from_persisted_wall_s(publish.published_at_s, wall_now_s, instant_now);
-        match publish.publish_kind {
-            MetadataKadOutboundPublishKind::Keyword => {
-                schedule.hydrate_keyword_published(&publish.file_hash, &publish.keyword, at);
-            }
-            MetadataKadOutboundPublishKind::Source => {
-                schedule.hydrate_source_published(&publish.file_hash, at);
-            }
-            MetadataKadOutboundPublishKind::Notes => {
-                schedule.hydrate_notes_published(&publish.file_hash, at);
-            }
-        }
+        schedule.hydrate_published(publish, wall_now_s, instant_now);
     }
-}
-
-fn instant_from_persisted_wall_s(
-    persisted_s: i64,
-    wall_now_s: i64,
-    instant_now: Instant,
-) -> Instant {
-    let elapsed_s = wall_now_s.saturating_sub(persisted_s).max(0);
-    instant_now
-        .checked_sub(Duration::from_secs(elapsed_s as u64))
-        .unwrap_or(instant_now)
 }
 
 fn persist_kad_outbound_publish(
     metadata_store: &MetadataStore,
     file_hash: &str,
-    publish_kind: MetadataKadOutboundPublishKind,
-    keyword: &str,
+    key: &MetadataKadOutboundPublishKey,
     published_at_ms: i64,
 ) {
     if let Err(error) = metadata_store.upsert_kad_outbound_publish(
         &MetadataKadOutboundPublish {
             file_hash: file_hash.to_string(),
-            publish_kind,
-            keyword: keyword.to_string(),
+            key: key.clone(),
             published_at_s: published_at_ms / 1000,
         },
         Utc::now().timestamp(),
     ) {
         tracing::warn!(
             file_hash,
-            publish_kind = publish_kind.as_str(),
+            publish_kind = key.kind(),
             "failed to persist Kad outbound publish schedule: {error:#}"
         );
     }
@@ -3631,15 +3607,12 @@ fn mark_kad_keyword_publish_started(
     started_at: Instant,
     published_at_ms: i64,
 ) {
+    let key = MetadataKadOutboundPublishKey::Keyword(
+        MetadataKadOutboundKeyword::new(keyword).expect("derived Kad keyword is nonempty"),
+    );
     for file_hash in file_hashes {
         schedule.mark_keyword_published(file_hash, keyword, started_at);
-        persist_kad_outbound_publish(
-            metadata_store,
-            file_hash,
-            MetadataKadOutboundPublishKind::Keyword,
-            keyword,
-            published_at_ms,
-        );
+        persist_kad_outbound_publish(metadata_store, file_hash, &key, published_at_ms);
     }
 }
 
@@ -3650,23 +3623,23 @@ fn mark_kad_file_publish_started(
     metadata_store: &MetadataStore,
     schedule: &mut kad_publish_schedule::KadPublishSchedule,
     file_hash: &str,
-    publish_kind: MetadataKadOutboundPublishKind,
+    key: MetadataKadOutboundPublishKey,
     started_at: Instant,
     published_at_ms: i64,
     buddy_ip: Option<Ipv4Addr>,
 ) {
-    match publish_kind {
-        MetadataKadOutboundPublishKind::Keyword => {
+    match &key {
+        MetadataKadOutboundPublishKey::Keyword(_) => {
             unreachable!("keyword publishes must use mark_kad_keyword_publish_started");
         }
-        MetadataKadOutboundPublishKind::Source => {
+        MetadataKadOutboundPublishKey::Source => {
             schedule.mark_source_published(file_hash, started_at, buddy_ip);
         }
-        MetadataKadOutboundPublishKind::Notes => {
+        MetadataKadOutboundPublishKey::Notes => {
             schedule.mark_notes_published(file_hash, started_at);
         }
     }
-    persist_kad_outbound_publish(metadata_store, file_hash, publish_kind, "", published_at_ms);
+    persist_kad_outbound_publish(metadata_store, file_hash, &key, published_at_ms);
 }
 
 /// Roll back a Kad publish clock that was advanced at admission when the store
@@ -3689,26 +3662,24 @@ fn rollback_kad_publish_admission_on_busy(
     file_hashes: &[String],
     keyword: Option<&str>,
 ) {
-    let persist_kind = match kind {
-        KadSharedPublishKind::Keyword => MetadataKadOutboundPublishKind::Keyword,
-        KadSharedPublishKind::Source => MetadataKadOutboundPublishKind::Source,
-        KadSharedPublishKind::Notes => MetadataKadOutboundPublishKind::Notes,
+    let key = match kind {
+        KadSharedPublishKind::Keyword => MetadataKadOutboundPublishKey::Keyword(
+            keyword
+                .and_then(MetadataKadOutboundKeyword::new)
+                .expect("keyword publication carries its nonempty term"),
+        ),
+        KadSharedPublishKind::Source => MetadataKadOutboundPublishKey::Source,
+        KadSharedPublishKind::Notes => MetadataKadOutboundPublishKey::Notes,
     };
     for file_hash in file_hashes {
-        match kind {
-            KadSharedPublishKind::Keyword => {
-                if let Some(keyword) = keyword {
-                    schedule.reset_keyword(file_hash, keyword);
-                }
+        match &key {
+            MetadataKadOutboundPublishKey::Keyword(keyword) => {
+                schedule.reset_keyword(file_hash, keyword.as_str());
             }
-            KadSharedPublishKind::Source => schedule.reset_source(file_hash),
-            KadSharedPublishKind::Notes => schedule.reset_notes(file_hash),
+            MetadataKadOutboundPublishKey::Source => schedule.reset_source(file_hash),
+            MetadataKadOutboundPublishKey::Notes => schedule.reset_notes(file_hash),
         }
-        // Clear the persisted admission row so a restart before the retry cannot
-        // re-hydrate the advanced clock. For keyword this drops the file's whole
-        // keyword row set (the store lacks a keyword-scoped delete); at worst a
-        // sibling keyword republishes early after a restart, which stays budgeted.
-        if let Err(error) = metadata_store.delete_kad_outbound_publish(file_hash, persist_kind) {
+        if let Err(error) = metadata_store.delete_kad_outbound_publish(file_hash, &key) {
             tracing::warn!(
                 file_hash = %file_hash,
                 kind = kind.label(),
@@ -4036,7 +4007,8 @@ async fn publish_kad_due_shared_files(
             keyword_terms
                 .iter()
                 .find(|keyword| {
-                    schedule.keyword_due(&entry.file_hash, keyword, now)
+                    !keyword.is_empty()
+                        && schedule.keyword_due(&entry.file_hash, keyword, now)
                         && !attempted_keywords_this_cycle.contains(keyword.as_str())
                 })
                 .cloned()
@@ -4114,7 +4086,7 @@ async fn publish_kad_due_shared_files(
                     &runtime.metadata_store,
                     schedule,
                     &file_hash_text,
-                    MetadataKadOutboundPublishKind::Source,
+                    MetadataKadOutboundPublishKey::Source,
                     started_at,
                     Utc::now().timestamp_millis(),
                     source_publish_buddy_ip,
@@ -4292,7 +4264,7 @@ async fn publish_kad_due_shared_files(
                     &runtime.metadata_store,
                     schedule,
                     &file_hash_text,
-                    MetadataKadOutboundPublishKind::Notes,
+                    MetadataKadOutboundPublishKey::Notes,
                     started_at,
                     Utc::now().timestamp_millis(),
                     None,

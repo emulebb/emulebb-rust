@@ -1051,6 +1051,8 @@ CREATE TABLE kad_outbound_publish_schedule (
     keyword TEXT NOT NULL DEFAULT '',
     published_at_s INTEGER NOT NULL CHECK(published_at_s >= 0),
     updated_at_s INTEGER NOT NULL CHECK(updated_at_s >= 0),
+    -- Measure UTF-8 bytes so leading NULs count the same way here and in Rust.
+    CHECK((publish_kind = 'keyword') = (length(CAST(keyword AS BLOB)) > 0)),
     PRIMARY KEY(ed2k_hash, publish_kind, keyword)
 ) STRICT, WITHOUT ROWID;
 

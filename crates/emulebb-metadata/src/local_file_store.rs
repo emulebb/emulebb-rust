@@ -6,7 +6,9 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    MetadataStore, MetadataTransferCatalogEntry, NativeFileFingerprint, NativePath,
+    MetadataKadOutboundPublishKey, MetadataStore, MetadataTransferCatalogEntry,
+    NativeFileFingerprint, NativePath,
+    kad_publish_store::delete_kad_outbound_publish_in,
     native_path::path_from_row,
     store::{decode_fixed_hex, unix_s, upsert_local_path},
 };
@@ -243,10 +245,7 @@ impl MetadataStore {
             ],
         )?;
         if notes_changed {
-            tx.execute(
-                "DELETE FROM kad_outbound_publish_schedule WHERE ed2k_hash=?1 AND publish_kind='notes'",
-                [&hash],
-            )?;
+            delete_kad_outbound_publish_in(&tx, &hash, &MetadataKadOutboundPublishKey::Notes)?;
         }
         tx.commit()?;
         Ok(Some(MetadataContentEdit {

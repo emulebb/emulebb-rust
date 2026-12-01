@@ -18,6 +18,7 @@
 //! over-publishes keywords ~48x and sources ~10x versus the master and risks a
 //! live-network ban. This tracker restores the per-file, per-kind due gating.
 
+use emulebb_metadata::{MetadataKadOutboundPublish, MetadataKadOutboundPublishKey};
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -78,21 +79,20 @@ pub(crate) fn file_has_publishable_note(comment: &str, rating: u8) -> bool {
     !comment.is_empty() || rating > 0
 }
 
-/// Convert a monotonic last-publish `Instant` to wall-clock unix-ms relative to
-/// the current instant/wall time. Only the elapsed interval matters to the
-/// publish-rank age term, so this stays correct across a clock with no fixed
-/// epoch. Saturates rather than panicking if `last` is somehow in the future.
-fn instant_to_wall_ms(last: Instant, now_instant: Instant, now_unix_ms: i64) -> i64 {
-    let elapsed_ms = now_instant.saturating_duration_since(last).as_millis();
-    now_unix_ms.saturating_sub(i64::try_from(elapsed_ms).unwrap_or(i64::MAX))
+fn duration_nanos(duration: Duration) -> i64 {
+    i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
+}
+
+fn elapsed_since_publish(now_nanos: i64, published_nanos: i64) -> Duration {
+    Duration::from_nanos(now_nanos.saturating_sub(published_nanos).max(0) as u64)
 }
 
 #[derive(Debug, Clone, Default)]
 struct FilePublishState {
-    last_source: Option<Instant>,
+    last_source: Option<i64>,
     last_source_buddy_ip: Option<Ipv4Addr>,
-    last_notes: Option<Instant>,
-    keywords: HashMap<String, Instant>,
+    last_notes: Option<i64>,
+    keywords: HashMap<String, i64>,
     keyword_terms: Vec<String>,
 }
 
@@ -107,8 +107,10 @@ const KEYWORD_LOAD_DEFER_FULL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Tracks per-file keyword/source last-publish times so each kind is only
 /// republished once its master interval has elapsed.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct KadPublishSchedule {
+    // A signed offset keeps publish ages from before this process or boot.
+    clock_epoch: Instant,
     files: HashMap<String, FilePublishState>,
     /// Per-keyword load deferrals (oracle `CIndexed::AddLoad` keyed by the
     /// keyword target id — global across files sharing the keyword).
@@ -118,7 +120,25 @@ pub(crate) struct KadPublishSchedule {
 
 impl KadPublishSchedule {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            clock_epoch: Instant::now(),
+            files: HashMap::new(),
+            keyword_load_deferrals: HashMap::new(),
+            next_cursor: 0,
+        }
+    }
+
+    fn monotonic_nanos(&self, at: Instant) -> i64 {
+        if at >= self.clock_epoch {
+            duration_nanos(at.duration_since(self.clock_epoch))
+        } else {
+            -duration_nanos(self.clock_epoch.duration_since(at))
+        }
+    }
+
+    fn publish_wall_ms(&self, last: i64, now: Instant, wall_now_ms: i64) -> i64 {
+        let elapsed = elapsed_since_publish(self.monotonic_nanos(now), last);
+        wall_now_ms.saturating_sub(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
     }
 
     /// Whether the file's keyword publish is due (never published, or the 24h
@@ -138,7 +158,10 @@ impl KadPublishSchedule {
             .copied()
         {
             None => true,
-            Some(last) => now.duration_since(last) >= KAD_KEYWORD_REPUBLISH_INTERVAL,
+            Some(last) => {
+                elapsed_since_publish(self.monotonic_nanos(now), last)
+                    >= KAD_KEYWORD_REPUBLISH_INTERVAL
+            }
         }
     }
 
@@ -173,19 +196,22 @@ impl KadPublishSchedule {
                 true
             }
             Some(state) => {
-                now.duration_since(state.last_source.expect("checked above"))
-                    >= KAD_SOURCE_REPUBLISH_INTERVAL
+                elapsed_since_publish(
+                    self.monotonic_nanos(now),
+                    state.last_source.expect("checked above"),
+                ) >= KAD_SOURCE_REPUBLISH_INTERVAL
             }
         }
     }
 
     /// Record that the file's keyword was (re)published at `now`.
     pub(crate) fn mark_keyword_published(&mut self, file_hash: &str, keyword: &str, now: Instant) {
+        let published_at = self.monotonic_nanos(now);
         self.files
             .entry(file_hash.to_string())
             .or_default()
             .keywords
-            .insert(keyword.to_string(), now);
+            .insert(keyword.to_string(), published_at);
     }
 
     /// Record that the file's source was (re)published at `now`.
@@ -195,8 +221,9 @@ impl KadPublishSchedule {
         now: Instant,
         buddy_ip: Option<Ipv4Addr>,
     ) {
+        let published_at = self.monotonic_nanos(now);
         let state = self.files.entry(file_hash.to_string()).or_default();
-        state.last_source = Some(now);
+        state.last_source = Some(published_at);
         state.last_source_buddy_ip = buddy_ip;
     }
 
@@ -207,7 +234,10 @@ impl KadPublishSchedule {
     pub(crate) fn notes_due(&self, file_hash: &str, now: Instant) -> bool {
         match self.files.get(file_hash).and_then(|s| s.last_notes) {
             None => true,
-            Some(last) => now.duration_since(last) >= KAD_NOTES_REPUBLISH_INTERVAL,
+            Some(last) => {
+                elapsed_since_publish(self.monotonic_nanos(now), last)
+                    >= KAD_NOTES_REPUBLISH_INTERVAL
+            }
         }
     }
 
@@ -251,19 +281,19 @@ impl KadPublishSchedule {
 
     /// Record that the file's notes were (re)published at `now`.
     pub(crate) fn mark_notes_published(&mut self, file_hash: &str, now: Instant) {
+        let published_at = self.monotonic_nanos(now);
         self.files
             .entry(file_hash.to_string())
             .or_default()
-            .last_notes = Some(now);
+            .last_notes = Some(published_at);
     }
 
     /// Wall-clock ms of the file's last **source** publish (0 = never), for the
     /// balanced publish-rank age term. Mirrors the oracle source selection which
     /// ranks due files by `GetLastPublishTimeKadSrc()` (SharedFileList.cpp:3377);
     /// a never-published file returns 0 so `GetPublishAgeScore` treats it as
-    /// most-overdue (max age boost). The stored instant is converted to
-    /// wall-clock ms relative to `now_instant`/`now_unix_ms` so the rank only
-    /// depends on the elapsed interval.
+    /// most-overdue (max age boost). Reconstruct wall-clock ms from the elapsed
+    /// monotonic interval relative to `now_instant` and `now_unix_ms`.
     pub(crate) fn source_last_publish_unix_ms(
         &self,
         file_hash: &str,
@@ -273,7 +303,7 @@ impl KadPublishSchedule {
         self.files
             .get(file_hash)
             .and_then(|state| state.last_source)
-            .map(|last| instant_to_wall_ms(last, now_instant, now_unix_ms))
+            .map(|last| self.publish_wall_ms(last, now_instant, now_unix_ms))
             .unwrap_or(0)
     }
 
@@ -290,25 +320,34 @@ impl KadPublishSchedule {
         self.files
             .get(file_hash)
             .and_then(|state| state.last_notes)
-            .map(|last| instant_to_wall_ms(last, now_instant, now_unix_ms))
+            .map(|last| self.publish_wall_ms(last, now_instant, now_unix_ms))
             .unwrap_or(0)
     }
 
-    pub(crate) fn hydrate_keyword_published(
+    pub(crate) fn hydrate_published(
         &mut self,
-        file_hash: &str,
-        keyword: &str,
-        at: Instant,
+        publish: MetadataKadOutboundPublish,
+        wall_now_s: i64,
+        now: Instant,
     ) {
-        self.mark_keyword_published(file_hash, keyword, at);
-    }
-
-    pub(crate) fn hydrate_source_published(&mut self, file_hash: &str, at: Instant) {
-        self.mark_source_published(file_hash, at, None);
-    }
-
-    pub(crate) fn hydrate_notes_published(&mut self, file_hash: &str, at: Instant) {
-        self.mark_notes_published(file_hash, at);
+        let elapsed_s = wall_now_s.saturating_sub(publish.published_at_s).max(0);
+        let age = Duration::from_secs(elapsed_s as u64);
+        let published_at = self
+            .monotonic_nanos(now)
+            .saturating_sub(duration_nanos(age));
+        let state = self.files.entry(publish.file_hash).or_default();
+        match publish.key {
+            MetadataKadOutboundPublishKey::Keyword(keyword) => {
+                state
+                    .keywords
+                    .insert(keyword.as_str().to_owned(), published_at);
+            }
+            MetadataKadOutboundPublishKey::Source => {
+                state.last_source = Some(published_at);
+                state.last_source_buddy_ip = None;
+            }
+            MetadataKadOutboundPublishKey::Notes => state.last_notes = Some(published_at),
+        }
     }
 
     /// Drop bookkeeping for files no longer shared, so the map cannot grow

@@ -132,24 +132,30 @@ fn local_note_edit_and_durable_notes_clock_reset_are_atomic() {
     let job = completed_pending_download_manifest(&store);
     let publish = crate::MetadataKadOutboundPublish {
         file_hash: job.file_hash.clone(),
-        publish_kind: crate::MetadataKadOutboundPublishKind::Notes,
-        keyword: String::new(),
+        key: crate::MetadataKadOutboundPublishKey::Notes,
         published_at_s: 100,
     };
+    let source = crate::MetadataKadOutboundPublish {
+        key: crate::MetadataKadOutboundPublishKey::Source,
+        ..publish.clone()
+    };
+    store.upsert_kad_outbound_publish(&source, 100).unwrap();
     store.upsert_kad_outbound_publish(&publish, 100).unwrap();
     let edit = store
         .update_shared_content_metadata(&job.file_hash, None, Some(("Local note", 4)))
         .unwrap()
         .unwrap();
     assert!(edit.notes_changed && edit.rating_changed);
-    assert!(
+    assert_eq!(
         store
             .load_kad_outbound_publish_schedule()
             .unwrap()
             .publishes
-            .is_empty()
+            .as_slice(),
+        std::slice::from_ref(&source)
     );
     store.upsert_kad_outbound_publish(&publish, 100).unwrap();
+    let expected = [publish, source];
     for (priority, comment) in [
         (Some(("high", false)), None),
         (None, Some(("Local note", 4))),
@@ -165,7 +171,7 @@ fn local_note_edit_and_durable_notes_clock_reset_are_atomic() {
                 .unwrap()
                 .publishes
                 .as_slice(),
-            std::slice::from_ref(&publish)
+            expected.as_slice()
         );
     }
     store
@@ -202,7 +208,7 @@ fn local_note_edit_and_durable_notes_clock_reset_are_atomic() {
             .load_kad_outbound_publish_schedule()
             .unwrap()
             .publishes,
-        [publish]
+        expected
     );
 }
 

@@ -13,38 +13,55 @@ pub struct MetadataKadOutboundPublishSchedule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataKadOutboundPublish {
     pub file_hash: String,
-    pub publish_kind: MetadataKadOutboundPublishKind,
-    pub keyword: String,
+    pub key: MetadataKadOutboundPublishKey,
     pub published_at_s: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetadataKadOutboundPublishKind {
-    Keyword,
+/// Nonempty keyword text within an outbound publication key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataKadOutboundKeyword(String);
+
+impl MetadataKadOutboundKeyword {
+    pub fn new(value: impl Into<String>) -> Option<Self> {
+        let value = value.into();
+        (!value.is_empty()).then_some(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The publication clock identity within a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataKadOutboundPublishKey {
+    Keyword(MetadataKadOutboundKeyword),
     Source,
     Notes,
 }
 
-impl MetadataKadOutboundPublishKind {
-    pub fn as_str(self) -> &'static str {
+impl MetadataKadOutboundPublishKey {
+    const KEYWORD: &'static str = "keyword";
+    const SOURCE: &'static str = "source";
+    const NOTES: &'static str = "notes";
+
+    pub fn kind(&self) -> &'static str {
+        self.storage_parts().0
+    }
+
+    pub(crate) fn storage_parts(&self) -> (&'static str, &str) {
         match self {
-            Self::Keyword => "keyword",
-            Self::Source => "source",
-            Self::Notes => "notes",
+            Self::Keyword(keyword) => (Self::KEYWORD, keyword.as_str()),
+            Self::Source => (Self::SOURCE, ""),
+            Self::Notes => (Self::NOTES, ""),
         }
     }
 
-    // Inherent token parser returning Option, deliberately not the Result-based
-    // `std::str::FromStr` trait (the trait shape does not fit this enum mapping).
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "domain conversion has custom semantics"
-    )]
-    pub fn from_str(value: &str) -> Option<Self> {
-        match value {
-            "keyword" => Some(Self::Keyword),
-            "source" => Some(Self::Source),
-            "notes" => Some(Self::Notes),
+    pub(crate) fn from_storage_parts(kind: &str, keyword: String) -> Option<Self> {
+        match kind {
+            Self::KEYWORD => MetadataKadOutboundKeyword::new(keyword).map(Self::Keyword),
+            Self::SOURCE if keyword.is_empty() => Some(Self::Source),
+            Self::NOTES if keyword.is_empty() => Some(Self::Notes),
             _ => None,
         }
     }

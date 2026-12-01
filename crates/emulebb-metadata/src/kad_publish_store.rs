@@ -1,11 +1,11 @@
-use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     kad_publish_model::{
         MetadataKadKeywordPublish, MetadataKadNotePublish, MetadataKadOutboundPublish,
-        MetadataKadOutboundPublishKind, MetadataKadOutboundPublishSchedule,
-        MetadataKadPublishCache, MetadataKadSourcePublish,
+        MetadataKadOutboundPublishKey, MetadataKadOutboundPublishSchedule, MetadataKadPublishCache,
+        MetadataKadSourcePublish,
     },
     store::decode_fixed_hex,
 };
@@ -127,6 +127,7 @@ impl super::MetadataStore {
         updated_at_s: i64,
     ) -> Result<()> {
         let file_hash = decode_fixed_hex(&publish.file_hash, 16, "Kad outbound file hash")?;
+        let (kind, keyword) = publish.key.storage_parts();
         self.connection()?.execute(
             r#"
             INSERT INTO kad_outbound_publish_schedule(
@@ -139,8 +140,8 @@ impl super::MetadataStore {
             "#,
             params![
                 file_hash,
-                publish.publish_kind.as_str(),
-                publish.keyword,
+                kind,
+                keyword,
                 publish.published_at_s,
                 updated_at_s,
             ],
@@ -148,24 +149,15 @@ impl super::MetadataStore {
         Ok(())
     }
 
-    /// Clear the persisted outbound-publish rows of one kind for a file, so a
-    /// restart cannot restore a stale (re)publish clock. Used when a user edit
-    /// invalidates a prior publish (e.g. a comment/rating change resets the Kad
-    /// notes clock, oracle `SetLastPublishTimeKadNotes(0)`).
+    /// Clear one persisted publication clock without changing sibling keys.
     pub fn delete_kad_outbound_publish(
         &self,
         file_hash: &str,
-        publish_kind: MetadataKadOutboundPublishKind,
+        key: &MetadataKadOutboundPublishKey,
     ) -> Result<()> {
         let file_hash = decode_fixed_hex(file_hash, 16, "Kad outbound file hash")?;
-        self.connection()?.execute(
-            r#"
-            DELETE FROM kad_outbound_publish_schedule
-            WHERE ed2k_hash = ?1 AND publish_kind = ?2
-            "#,
-            params![file_hash, publish_kind.as_str()],
-        )?;
-        Ok(())
+        let conn = self.connection()?;
+        delete_kad_outbound_publish_in(&conn, &file_hash, key)
     }
 
     pub fn load_kad_outbound_publish_schedule(&self) -> Result<MetadataKadOutboundPublishSchedule> {
@@ -177,27 +169,36 @@ impl super::MetadataStore {
             ORDER BY ed2k_hash, publish_kind, keyword
             "#,
         )?;
-        let rows = stmt.query_map([], |row| {
-            let kind_text: String = row.get(1)?;
-            let publish_kind =
-                MetadataKadOutboundPublishKind::from_str(&kind_text).ok_or_else(|| {
-                    rusqlite::Error::InvalidColumnType(
-                        1,
-                        "publish_kind".to_string(),
-                        rusqlite::types::Type::Text,
-                    )
-                })?;
-            Ok(MetadataKadOutboundPublish {
+        let mut rows = stmt.query([])?;
+        let mut publishes = Vec::new();
+        while let Some(row) = rows.next()? {
+            let key = MetadataKadOutboundPublishKey::from_storage_parts(
+                row.get_ref(1)?.as_str()?,
+                row.get(2)?,
+            )
+            .context("invalid Kad outbound publish key")?;
+            publishes.push(MetadataKadOutboundPublish {
                 file_hash: row.get(0)?,
-                publish_kind,
-                keyword: row.get(2)?,
+                key,
                 published_at_s: row.get(3)?,
-            })
-        })?;
-        Ok(MetadataKadOutboundPublishSchedule {
-            publishes: rows.collect::<std::result::Result<Vec<_>, _>>()?,
-        })
+            });
+        }
+        Ok(MetadataKadOutboundPublishSchedule { publishes })
     }
+}
+
+pub(crate) fn delete_kad_outbound_publish_in(
+    conn: &Connection,
+    file_hash: &[u8],
+    key: &MetadataKadOutboundPublishKey,
+) -> Result<()> {
+    let (kind, keyword) = key.storage_parts();
+    conn.execute(
+        "DELETE FROM kad_outbound_publish_schedule
+         WHERE ed2k_hash = ?1 AND publish_kind = ?2 AND keyword = ?3",
+        params![file_hash, kind, keyword],
+    )?;
+    Ok(())
 }
 
 fn known_file_id_by_hash(tx: &rusqlite::Transaction<'_>, file_hash: &[u8]) -> Result<Option<i64>> {
@@ -301,7 +302,7 @@ fn optional_fixed_hex(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MetadataStore;
+    use crate::{MetadataKadOutboundKeyword, MetadataStore};
 
     #[test]
     fn kad_publish_cache_roundtrips_all_families() {
@@ -378,12 +379,14 @@ mod tests {
     #[test]
     fn kad_outbound_publish_schedule_upserts_and_loads() {
         let store = MetadataStore::in_memory().unwrap();
+        let keyword = MetadataKadOutboundPublishKey::Keyword(
+            MetadataKadOutboundKeyword::new("ubuntu").unwrap(),
+        );
         store
             .upsert_kad_outbound_publish(
                 &MetadataKadOutboundPublish {
                     file_hash: "11112222333344445555666677778888".to_string(),
-                    publish_kind: MetadataKadOutboundPublishKind::Keyword,
-                    keyword: "ubuntu".to_string(),
+                    key: keyword.clone(),
                     published_at_s: 10,
                 },
                 11,
@@ -393,8 +396,7 @@ mod tests {
             .upsert_kad_outbound_publish(
                 &MetadataKadOutboundPublish {
                     file_hash: "11112222333344445555666677778888".to_string(),
-                    publish_kind: MetadataKadOutboundPublishKind::Keyword,
-                    keyword: "ubuntu".to_string(),
+                    key: keyword.clone(),
                     published_at_s: 20,
                 },
                 21,
@@ -404,8 +406,7 @@ mod tests {
             .upsert_kad_outbound_publish(
                 &MetadataKadOutboundPublish {
                     file_hash: "99992222333344445555666677778888".to_string(),
-                    publish_kind: MetadataKadOutboundPublishKind::Source,
-                    keyword: String::new(),
+                    key: MetadataKadOutboundPublishKey::Source,
                     published_at_s: 30,
                 },
                 31,
@@ -418,18 +419,67 @@ mod tests {
                 publishes: vec![
                     MetadataKadOutboundPublish {
                         file_hash: "11112222333344445555666677778888".to_string(),
-                        publish_kind: MetadataKadOutboundPublishKind::Keyword,
-                        keyword: "ubuntu".to_string(),
+                        key: keyword,
                         published_at_s: 20,
                     },
                     MetadataKadOutboundPublish {
                         file_hash: "99992222333344445555666677778888".to_string(),
-                        publish_kind: MetadataKadOutboundPublishKind::Source,
-                        keyword: String::new(),
+                        key: MetadataKadOutboundPublishKey::Source,
                         published_at_s: 30,
                     },
                 ],
             }
         );
+    }
+
+    #[test]
+    fn kad_outbound_publish_schedule_sql_and_rust_agree_on_key_shape() {
+        let store = MetadataStore::in_memory().unwrap();
+        let connection = store.connection().unwrap();
+        let hash = [0x32_u8; 16];
+        for text in ["", " ", "\0", "\0edge", "café"] {
+            let keyword = MetadataKadOutboundKeyword::new(text);
+            assert_eq!(
+                keyword.as_ref().map(MetadataKadOutboundKeyword::as_str),
+                (!text.is_empty()).then_some(text)
+            );
+            for (kind, accepted) in [
+                ("keyword", keyword.is_some()),
+                ("source", text.is_empty()),
+                ("notes", text.is_empty()),
+                ("invalid", false),
+            ] {
+                let result = connection.execute(
+                    "INSERT INTO kad_outbound_publish_schedule
+                     (ed2k_hash, publish_kind, keyword, published_at_s, updated_at_s)
+                     VALUES (?1, ?2, ?3, 10, 10)",
+                    params![&hash[..], kind, text],
+                );
+                if accepted {
+                    assert_eq!(result.unwrap(), 1, "{kind} with {text:?}");
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(rusqlite::Error::SqliteFailure(error, _))
+                                if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+                        ),
+                        "{kind} with {text:?}"
+                    );
+                }
+            }
+        }
+        drop(connection);
+        let persisted = store.load_kad_outbound_publish_schedule().unwrap();
+        let keywords: Vec<_> = persisted
+            .publishes
+            .iter()
+            .filter_map(|publish| match &publish.key {
+                MetadataKadOutboundPublishKey::Keyword(keyword) => Some(keyword.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keywords, ["\0", "\0edge", " ", "café"]);
+        assert_eq!(persisted.publishes.len(), 6);
     }
 }
