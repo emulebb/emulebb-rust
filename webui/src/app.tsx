@@ -195,7 +195,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   }, [mobileMenuExpanded]);
   useEffect(() => {
     const mobile = window.matchMedia("(max-width: 639px)");
-    const reset = () => { if (!mobile.matches) setMobileMenuExpanded(false); };
+    const reset = (event: MediaQueryListEvent) => { if (!event.matches) setMobileMenuExpanded(false); };
     mobile.addEventListener("change", reset);
     return () => mobile.removeEventListener("change", reset);
   }, []);

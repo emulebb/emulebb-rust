@@ -106,6 +106,7 @@ test("mobile menu closes for every link, current view, Escape, history, shortcut
   await menu.click();
   await page.setViewportSize({ width: 768, height: 844 });
   await expect(navigation).toBeVisible();
+  await expect(navigation).not.toHaveClass(/\bmobile-expanded\b/);
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(navigation).toBeHidden();
   await expect(menu).toHaveAttribute("aria-expanded", "false");
