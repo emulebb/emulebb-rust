@@ -601,6 +601,23 @@ pub async fn send_kad_firewall_tcp_ack(
         format!("timed out sending OP_HELLO for Kad TCP firewall ACK to {peer_addr}")
     })??;
 
+    // WHY: The receiver writes its HELLO response before dispatching the ACK.
+    // Closing with that response unread can reset the socket and lose the ACK.
+    tokio::time::timeout(timeout, async {
+        loop {
+            let packet = transport
+                .read_packet_diagnostic("kad_tcp_firewall_ack", peer_addr, "hello_response")
+                .await?
+                .context("peer closed before answering the Kad firewall HELLO")?;
+            if packet.protocol == OP_EDONKEYPROT && packet.opcode == OP_HELLOANSWER {
+                decode_hello_answer_profile(&packet.payload)?;
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("timed out waiting for OP_HELLOANSWER from {peer_addr}"))??;
+
     let ack = encode_packet(OP_EMULEPROT, OP_KAD_FWTCPCHECK_ACK, &[]);
     tokio::time::timeout(
         timeout,

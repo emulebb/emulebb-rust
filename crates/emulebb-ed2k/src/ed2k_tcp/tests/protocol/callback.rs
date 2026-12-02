@@ -1432,6 +1432,19 @@ async fn kad_firewall_tcp_ack_sends_hello_then_modern_ack() {
         let hello = read_packet(&mut stream).await;
         assert_eq!(hello, expected_hello);
 
+        let answer = crate::ed2k_tcp::encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
+            user_hash: [0x10; 16],
+            client_id: 0,
+            tcp_port: peer_addr.port(),
+            udp_port: 0,
+            server_ip: 0,
+            server_port: 0,
+            connect_options: 0,
+            direct_udp_callback: false,
+        });
+        stream.write_all(&answer).await.unwrap();
+
         let ack = read_packet(&mut stream).await;
         assert_eq!(ack[0], OP_EMULEPROT);
         assert_eq!(ack[5], OP_KAD_FWTCPCHECK_ACK);

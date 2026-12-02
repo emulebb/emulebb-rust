@@ -147,10 +147,8 @@ async fn run_kad_tcp_firewall_check_round(
             continue;
         }
 
-        let key = dht.verify_key_for_ip(helper.ip);
-        if key != 0 {
-            dht.register_peer_key(helper_udp, key);
-        }
+        // WHY: The UDP sender proof is derived by the transport. Its receiver
+        // key must remain the one learned from the helper for this binding.
         let request = Firewalled2Req {
             tcp_port,
             user_hash: Ed2kHash::from_bytes(network.user_hash),
@@ -212,3 +210,7 @@ async fn run_kad_tcp_firewall_check_round(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "kad_tcp_firewall_check/tests.rs"]
+mod tests;
