@@ -29,6 +29,8 @@ pub(crate) struct EgressProbeState {
     generation: u64,
     pub(crate) report: EgressProbeReport,
     pub(crate) binding_cancel: CancellationToken,
+    /// Revokes standalone sockets even when there is no shared P2P runtime.
+    pub(crate) standalone_p2p_cancel: CancellationToken,
     pub(crate) p2p: Option<GuardedP2p>,
     pub(crate) binding: crate::network_binding::CurrentP2pBinding,
 }
@@ -79,6 +81,7 @@ impl EgressProbeState {
         self.report = EgressProbeReport::default();
         self.binding_cancel.cancel();
         self.binding_cancel = CancellationToken::new();
+        self.standalone_p2p_cancel.cancel();
     }
 
     pub(crate) fn finish(&mut self, ticket: u64, report: EgressProbeReport) -> bool {

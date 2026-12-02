@@ -228,6 +228,116 @@ async fn network_enable_changes_require_restart_before_runtime_admission() {
 }
 
 #[tokio::test]
+async fn vpn_guard_revokes_standalone_global_search_without_an_installed_runtime() {
+    let root = unique_runtime_dir("emulebb-global-search-guard");
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.vpn_guard = VpnGuardConfig {
+        mode: emulebb_settings::product::VpnMode::Block,
+        allowed_public_ip_cidrs: vec!["8.8.8.0/24".parse().unwrap()],
+    };
+    network.vpn_interface_bound_runtime = Some(Arc::new(AtomicBool::new(true)));
+    let core = EmulebbCore::new_with_network(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        root.join("transfers"),
+        Some(network),
+    )
+    .unwrap();
+    let purpose = "Global eD2k search";
+
+    assert_eq!(
+        core.standalone_p2p_egress(purpose).unwrap_err(),
+        "vpn-guard-blocked"
+    );
+    let report = |ip| {
+        let probe = emulebb_ed2k::public_ip_probe::BoundProbeResult {
+            attempted: true,
+            succeeded: true,
+            public_ip: Some(ip),
+            ..Default::default()
+        };
+        vpn_guard::EgressProbeReport {
+            stun: probe.clone(),
+            http: probe,
+        }
+    };
+    let allowed = Ipv4Addr::new(8, 8, 8, 8);
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(ticket, report(allowed));
+    let (startup, permit) = core.standalone_p2p_egress(purpose).unwrap();
+    assert_eq!(startup.bind_ip, Ipv4Addr::LOCALHOST);
+    assert!(core.ed2k_runtime.lock().await.is_none());
+
+    let owner = Arc::new(());
+    let operation_owner = owner.clone();
+    let mut active = std::pin::pin!(crate::search_queue_runtime::until_vpn_guard_revokes(
+        &permit,
+        async move {
+            let _operation_owner = operation_owner;
+            std::future::pending::<()>().await;
+        },
+    ));
+    assert!(futures_util::poll!(active.as_mut()).is_pending());
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(ticket, report(Ipv4Addr::new(1, 1, 1, 1)));
+    assert!(permit.is_cancelled());
+    assert!(active.await.is_none());
+    assert_eq!(Arc::strong_count(&owner), 1);
+    assert_eq!(
+        core.standalone_p2p_egress(purpose).unwrap_err(),
+        "vpn-guard-blocked"
+    );
+
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(ticket, report(allowed));
+    let (_, new_permit) = core.standalone_p2p_egress(purpose).unwrap();
+    assert!(!new_permit.is_cancelled());
+    assert!(permit.is_cancelled());
+
+    core.publish_selected_p2p_binding(None, None, false);
+    assert!(new_permit.is_cancelled());
+    assert!(!core.p2p_search_dispatch_ready());
+    assert_eq!(
+        core.standalone_p2p_egress(purpose).unwrap_err(),
+        "p2p-route-unavailable"
+    );
+
+    let routing_id = emulebb_ed2k::detect_interfaces()
+        .unwrap()
+        .into_iter()
+        .find(|interface| interface.owns_ipv4(Ipv4Addr::LOCALHOST))
+        .unwrap()
+        .routing_id
+        .unwrap();
+    let selected = emulebb_ed2k::networking::EgressRoute::AdmittedInterface(routing_id);
+    core.publish_selected_p2p_binding(
+        Some(emulebb_ed2k::networking::EgressBinding::new(
+            Ipv4Addr::LOCALHOST,
+            selected.clone(),
+        )),
+        None,
+        true,
+    );
+    assert_eq!(
+        core.standalone_p2p_egress(purpose).unwrap_err(),
+        "vpn-guard-blocked"
+    );
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(ticket, report(allowed));
+    let (recovered, recovered_permit) = core.standalone_p2p_egress(purpose).unwrap();
+    assert_eq!(recovered.egress_route, selected);
+    assert_ne!(recovered.egress_route, startup.egress_route);
+    assert!(core.p2p_search_dispatch_ready());
+    core.update_vpn_guard_binding(false);
+    assert!(recovered_permit.is_cancelled());
+}
+
+#[tokio::test]
 async fn vpn_guard_waits_for_verified_public_egress_and_rejects_stale_probes() {
     let transfer_root = unique_runtime_dir("emulebb-core-vpn-guard-kad-start");
     let mut network = test_network_config_with_store(

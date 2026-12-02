@@ -96,6 +96,51 @@ impl EmulebbCore {
             .cloned()
     }
 
+    fn standalone_p2p_network<'a>(
+        &'a self,
+        state: &'a vpn_guard::EgressProbeState,
+    ) -> Result<&'a Arc<crate::Ed2kNetworkConfig>, &'static str> {
+        let network = self
+            .current_p2p_network(state)
+            .ok_or("p2p-route-unavailable")?;
+        if state.standalone_p2p_cancel.is_cancelled()
+            || state
+                .p2p
+                .as_ref()
+                .is_some_and(|p2p| p2p.cancel.is_cancelled())
+            || vpn_guard::status(network, self.ed2k_reachability.get(), &state.report)
+                .startup_blocked
+        {
+            return Err("vpn-guard-blocked");
+        }
+        Ok(network)
+    }
+
+    pub(crate) fn p2p_search_dispatch_ready(&self) -> bool {
+        self.standalone_p2p_network(&self.vpn_guard_egress.borrow())
+            .is_ok()
+    }
+
+    /// Take the admitted source, route and guard token in one watch generation.
+    pub(crate) fn standalone_p2p_egress(
+        &self,
+        purpose: &str,
+    ) -> Result<(Arc<crate::Ed2kNetworkConfig>, CancellationToken), &'static str> {
+        let (network, cancel) = {
+            let state = self.vpn_guard_egress.borrow();
+            let network = Arc::clone(self.standalone_p2p_network(&state)?);
+            (network, state.standalone_p2p_cancel.clone())
+        };
+        if let Err(error) = network
+            .egress_route
+            .interface_index(network.bind_ip, purpose)
+        {
+            tracing::debug!(%purpose, %error, "standalone P2P route unavailable");
+            return Err("p2p-route-unavailable");
+        }
+        Ok((network, cancel))
+    }
+
     /// Update the selected bind as one generation, including its derived NAT address.
     pub fn publish_selected_p2p_binding(
         &self,
@@ -211,7 +256,17 @@ impl EmulebbCore {
         state: &mut vpn_guard::EgressProbeState,
     ) -> bool {
         let status = vpn_guard::status(network, self.ed2k_reachability.get(), &state.report);
-        let revoked = status.startup_blocked && state.p2p.as_ref().is_some_and(|p2p| p2p.revoke());
+        if !status.startup_blocked {
+            if state.standalone_p2p_cancel.is_cancelled() {
+                state.standalone_p2p_cancel = CancellationToken::new();
+                return true;
+            }
+            return false;
+        }
+        let standalone_revoked = !state.standalone_p2p_cancel.is_cancelled();
+        state.standalone_p2p_cancel.cancel();
+        let runtime_revoked = state.p2p.as_ref().is_some_and(|p2p| p2p.revoke());
+        let revoked = standalone_revoked || runtime_revoked;
         if revoked
             && status.egress_block_reason.is_empty()
             && vpn_guard::interface_confirmed(network)

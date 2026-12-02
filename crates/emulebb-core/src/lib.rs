@@ -966,17 +966,33 @@ impl EmulebbCore {
             &tokio::sync::mpsc::Sender<search_queue_runtime::SearchLiveUpdate>,
         >,
     ) -> Result<Ed2kServerSearchOutcome> {
+        const GLOBAL_SEARCH_PURPOSE: &str = "Global eD2k search";
         if !matches!(
             network_method,
             Some(SearchNetworkMethod::Ed2kServer | SearchNetworkMethod::Ed2kGlobal)
         ) {
             return Ok(Ed2kServerSearchOutcome::Unavailable);
         }
-        let admitted = self.admitted_ed2k_network();
-        let Some(network) = admitted.as_deref() else {
+        if self.ed2k_network.is_none() {
             return Ok(Ed2kServerSearchOutcome::Unavailable);
-        };
-        let config = self.effective_ed2k_config(&network.ed2k).await?;
+        }
+        let (network, global_egress) =
+            if matches!(network_method, Some(SearchNetworkMethod::Ed2kGlobal)) {
+                match self.standalone_p2p_egress(GLOBAL_SEARCH_PURPOSE) {
+                    Ok((network, egress)) => (network, Some(egress)),
+                    Err(reason) => return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(reason)),
+                }
+            } else {
+                let Some(network) = self.admitted_ed2k_network() else {
+                    return Ok(Ed2kServerSearchOutcome::Unavailable);
+                };
+                (network, None)
+            };
+        let mut config = self.effective_ed2k_config(&network.ed2k).await?;
+        if global_egress.is_some() {
+            // Keep the route coupled to its source and verdict as server data loads.
+            config.egress_route = network.egress_route.clone();
+        }
         if config.server_entries.is_empty() && config.server_endpoints.is_empty() {
             return Ok(Ed2kServerSearchOutcome::Unavailable);
         }
@@ -991,6 +1007,14 @@ impl EmulebbCore {
             return Ok(Ed2kServerSearchOutcome::NotConnected);
         };
         let connected_server_endpoint = self.connected_ed2k_server_endpoint().await;
+        if global_egress
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
+                "p2p-egress-interrupted",
+            ));
+        }
         let timeout = connected_server_keyword_search_timeout(&config);
         let criteria = search_criteria_from_request(request);
         let mut status_reason = None;
@@ -1048,7 +1072,7 @@ impl EmulebbCore {
                 SearchProgress::new("connected-server", 1, Some(1), "servers"),
             ));
         }
-        if matches!(network_method, Some(SearchNetworkMethod::Ed2kGlobal)) {
+        if let Some(egress) = global_egress {
             let (global_result_sink, raw_rx) = tokio::sync::mpsc::channel(16);
             let global_progress_sink = |completed: usize, total: usize| {
                 if let Some(incremental_results) = incremental_results {
@@ -1078,21 +1102,40 @@ impl EmulebbCore {
                     .then_some(&global_progress_sink),
                 cancel,
             });
-            match search_observations::forward_ed2k(
-                search_id,
-                request,
-                emulebb_metadata::MetadataObservationOrigin::Global,
-                incremental_results,
-                raw_rx,
-                operation,
+            match search_queue_runtime::until_vpn_guard_revokes(
+                &egress,
+                search_observations::forward_ed2k(
+                    search_id,
+                    request,
+                    emulebb_metadata::MetadataObservationOrigin::Global,
+                    incremental_results,
+                    raw_rx,
+                    operation,
+                ),
             )
             .await
             {
-                Ok(_) => {}
-                Err(error) => tracing::warn!(
-                    "ED2K global UDP keyword search failed query={:?} error={error}",
-                    request.query
-                ),
+                None => {
+                    return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
+                        "p2p-egress-interrupted",
+                    ));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    if network
+                        .egress_route
+                        .interface_index(network.bind_ip, GLOBAL_SEARCH_PURPOSE)
+                        .is_err()
+                    {
+                        return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
+                            "p2p-route-unavailable",
+                        ));
+                    }
+                    tracing::warn!(
+                        "ED2K global UDP keyword search failed query={:?} error={error}",
+                        request.query
+                    );
+                }
             }
         }
         Ok(Ed2kServerSearchOutcome::Completed { status_reason })

@@ -20,6 +20,19 @@ use crate::search_queue::{
 };
 use crate::{EmulebbCore, SearchCreate, SearchProgress, SearchResult, kad_public_search};
 
+/// The standalone UDP sweep owns its socket. Dropping the future cancels
+/// sleeps, lookups and pending I/O and drops that socket as one operation.
+pub(crate) async fn until_vpn_guard_revokes<T>(
+    revoke: &CancellationToken,
+    operation: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = revoke.cancelled() => None,
+        output = operation => Some(output),
+    }
+}
+
 pub(crate) enum SearchLiveUpdate {
     Result {
         result: Box<SearchResult>,
@@ -38,6 +51,8 @@ pub(crate) enum Ed2kServerSearchOutcome {
     /// No connected background session at execution time (the readiness seen
     /// at dispatch evaporated): retry when a session is back.
     NotConnected,
+    /// The global UDP phase lost its guard approval or its bound route.
+    GlobalUdpBlocked(&'static str),
     /// The search ran on a live session. `status_reason` preserves a missing
     /// connected-server reply without changing the MFC-compatible completed status.
     Completed { status_reason: Option<&'static str> },
@@ -58,12 +73,14 @@ impl EmulebbCore {
     /// when the queue is idle (an enqueue then claims a fresh task).
     async fn run_search_queue_drain(self) {
         loop {
+            let p2p_allowed = self.p2p_search_dispatch_ready();
             let readiness = SearchBackendReadiness {
-                server: self.connected_ed2k_search_handle().await.is_some(),
-                kad: self
-                    .ed2k_dht_node()
-                    .await
-                    .is_some_and(|dht| dht.is_bootstrapped()),
+                server: p2p_allowed && self.connected_ed2k_search_handle().await.is_some(),
+                kad: p2p_allowed
+                    && self
+                        .ed2k_dht_node()
+                        .await
+                        .is_some_and(|dht| dht.is_bootstrapped()),
             };
             let tick = self.search_queue.lock().tick(Instant::now(), readiness);
             for entry in tick.expired {
@@ -217,6 +234,10 @@ impl EmulebbCore {
             }
             Ok(Ed2kServerSearchOutcome::NotConnected) => {
                 self.settle_retryable_dispatch(entry, lane, method_token, "reconnect-pending")
+                    .await;
+            }
+            Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(reason)) => {
+                self.settle_retryable_dispatch(entry, lane, method_token, reason)
                     .await;
             }
             Err(error)
