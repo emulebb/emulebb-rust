@@ -23,6 +23,7 @@
 //!   return the learned external port when known, else the given internal port.
 
 use std::net::Ipv4Addr;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +42,28 @@ pub struct StunPublicIpObservation {
     expires_at: Instant,
 }
 
+/// Gateway-confirmed external port and the validity of that confirmation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NatPortGrant {
+    port: NonZeroU16,
+    valid_until: Option<Instant>,
+}
+
+impl NatPortGrant {
+    #[must_use]
+    pub fn new(port: u16, valid_until: Option<Instant>) -> Option<Self> {
+        NonZeroU16::new(port).map(|port| Self { port, valid_until })
+    }
+
+    fn is_current_at(self, now: Instant) -> bool {
+        self.valid_until.is_none_or(|deadline| now < deadline)
+    }
+
+    fn port(self) -> u16 {
+        self.port.get()
+    }
+}
+
 /// Immutable point-in-time view of all external reachability evidence.
 ///
 /// Copy this once when one protocol message depends on more than one field. The
@@ -49,8 +72,8 @@ pub struct StunPublicIpObservation {
 pub struct ReachabilitySnapshot {
     server_public_ip: Option<Ipv4Addr>,
     fallback_public_ip: Option<StunPublicIpObservation>,
-    nat_mapped_tcp_port: Option<u16>,
-    nat_mapped_udp_port: Option<u16>,
+    nat_mapped_tcp_port: Option<NatPortGrant>,
+    nat_mapped_udp_port: Option<NatPortGrant>,
     /// Kept separately so expiring stale peer verification reveals, rather than
     /// destroys, a concurrently refreshed NAT mapping.
     peer_confirmed_udp_port: Option<u16>,
@@ -96,14 +119,15 @@ impl ReachabilitySnapshot {
     /// The eD2k TCP port to advertise: the learned external port when known, else
     /// the given internal socket port (hello `tcp_port` / server login port).
     pub fn advertised_tcp_port(self, internal_port: u16) -> u16 {
-        self.nat_mapped_tcp_port.unwrap_or(internal_port)
+        self.nat_mapped_tcp_port
+            .map_or(internal_port, NatPortGrant::port)
     }
 
     /// The eD2k UDP port to advertise: the learned external port when known, else
     /// the given internal socket port (`CT_EMULE_UDPPORTS` / `ET_UDPPORT`).
     pub fn advertised_udp_port(self, internal_port: u16) -> u16 {
         self.peer_confirmed_udp_port
-            .or(self.nat_mapped_udp_port)
+            .or_else(|| self.nat_mapped_udp_port.map(NatPortGrant::port))
             .unwrap_or(internal_port)
     }
 
@@ -186,12 +210,19 @@ impl ExternalReachability {
     /// Copy one coherent point-in-time view of every reachability fact.
     pub fn snapshot(&self) -> ReachabilitySnapshot {
         let mut snapshot = self.inner.read().snapshot;
+        let now = Instant::now();
         if snapshot
             .fallback_public_ip
-            .is_some_and(|observation| Instant::now() >= observation.expires_at)
+            .is_some_and(|observation| now >= observation.expires_at)
         {
             snapshot.fallback_public_ip = None;
         }
+        snapshot.nat_mapped_tcp_port = snapshot
+            .nat_mapped_tcp_port
+            .filter(|grant| grant.is_current_at(now));
+        snapshot.nat_mapped_udp_port = snapshot
+            .nat_mapped_udp_port
+            .filter(|grant| grant.is_current_at(now));
         snapshot
     }
 
@@ -336,12 +367,12 @@ impl RuntimeReachabilityWriter {
 
     pub fn set_nat_mapped_ports(
         &self,
-        tcp_port: Option<u16>,
-        udp_port: Option<u16>,
+        tcp_port: Option<NatPortGrant>,
+        udp_port: Option<NatPortGrant>,
     ) -> ReachabilityUpdate {
         self.update(|snapshot| {
-            snapshot.nat_mapped_tcp_port = nonzero_port(tcp_port);
-            snapshot.nat_mapped_udp_port = nonzero_port(udp_port);
+            snapshot.nat_mapped_tcp_port = tcp_port;
+            snapshot.nat_mapped_udp_port = udp_port;
         })
     }
 
@@ -592,11 +623,48 @@ mod tests {
         let (_runtime, writer) = runtime_writer(&authority);
         assert_eq!(r.advertised_tcp_port(4662), 4662);
         assert_eq!(r.advertised_udp_port(4672), 4672);
-        writer.set_nat_mapped_ports(Some(45000), Some(51000));
+        writer.set_nat_mapped_ports(
+            NatPortGrant::new(45000, None),
+            NatPortGrant::new(51000, None),
+        );
         assert_eq!(r.advertised_tcp_port(4662), 45000);
         assert_eq!(r.advertised_udp_port(4672), 51000);
-        writer.set_nat_mapped_ports(Some(45000), None);
+        writer.set_nat_mapped_ports(NatPortGrant::new(45000, None), None);
         assert_eq!(r.advertised_udp_port(4672), 4672);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wire_snapshot_discards_nat_grants_at_their_deadlines() {
+        let (authority, reachability) = reachability_fixture();
+        let (_runtime, writer) = runtime_writer(&authority);
+        let start = Instant::now();
+        writer.set_nat_mapped_ports(
+            NatPortGrant::new(45000, Some(start + Duration::from_secs(5))),
+            NatPortGrant::new(46000, Some(start + Duration::from_secs(9))),
+        );
+
+        assert_eq!(
+            reachability.snapshot().advertised_ports(4662, 4672),
+            AdvertisedPorts {
+                tcp: 45000,
+                udp: 46000
+            }
+        );
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(
+            reachability.snapshot().advertised_ports(4662, 4672),
+            AdvertisedPorts {
+                tcp: 4662,
+                udp: 46000
+            }
+        );
+
+        writer.set_peer_confirmed_udp_port(51000);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(reachability.advertised_udp_port(4672), 51000);
+        assert!(reachability.udp_port_is_peer_confirmed());
+        writer.clear_peer_confirmed_udp_port();
+        assert_eq!(reachability.advertised_udp_port(4672), 4672);
     }
 
     #[test]
@@ -604,7 +672,7 @@ mod tests {
         let (authority, r) = reachability_fixture();
         let (_runtime, writer) = runtime_writer(&authority);
         // UPnP-derived value applies while no peer confirmation is in force.
-        writer.set_nat_mapped_ports(None, Some(45000));
+        writer.set_nat_mapped_ports(None, NatPortGrant::new(45000, None));
         assert_eq!(r.advertised_udp_port(4672), 45000);
         assert!(!r.udp_port_is_peer_confirmed());
         // A peer-confirmed port pins the value.
@@ -612,7 +680,7 @@ mod tests {
         assert!(r.udp_port_is_peer_confirmed());
         assert_eq!(r.advertised_udp_port(4672), 51000);
         // Subsequent UPnP syncs are retained but cannot supersede it.
-        writer.set_nat_mapped_ports(None, Some(46000));
+        writer.set_nat_mapped_ports(None, NatPortGrant::new(46000, None));
         assert_eq!(r.advertised_udp_port(4672), 51000);
         // A zero peer confirmation is a no-op.
         writer.set_peer_confirmed_udp_port(0);
@@ -637,7 +705,10 @@ mod tests {
         let (_server, server_writer) = active_server_writer(&runtime_writer);
         server_writer.set_server_public_ip(Ipv4Addr::new(203, 0, 113, 9));
         runtime_writer.set_fallback_public_ip(Ipv4Addr::new(198, 51, 100, 2));
-        runtime_writer.set_nat_mapped_ports(Some(45000), Some(46000));
+        runtime_writer.set_nat_mapped_ports(
+            NatPortGrant::new(45000, None),
+            NatPortGrant::new(46000, None),
+        );
         runtime_writer.set_peer_confirmed_udp_port(51000);
 
         assert_eq!(runtime.retire(), ReachabilityUpdate::Changed);
@@ -655,7 +726,7 @@ mod tests {
         let (_runtime, runtime_writer) = runtime_writer(&authority);
         let (_server, server_writer) = active_server_writer(&runtime_writer);
         server_writer.set_server_public_ip(Ipv4Addr::new(192, 0, 2, 5));
-        runtime_writer.set_nat_mapped_ports(None, Some(40000));
+        runtime_writer.set_nat_mapped_ports(None, NatPortGrant::new(40000, None));
         assert_eq!(b.get(), Some(Ipv4Addr::new(192, 0, 2, 5)));
         assert_eq!(b.advertised_udp_port(4672), 40000);
     }
@@ -665,12 +736,18 @@ mod tests {
         let (authority, reachability) = reachability_fixture();
         let (_runtime, runtime_writer) = runtime_writer(&authority);
         runtime_writer.set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 5));
-        runtime_writer.set_nat_mapped_ports(Some(45000), Some(46000));
+        runtime_writer.set_nat_mapped_ports(
+            NatPortGrant::new(45000, None),
+            NatPortGrant::new(46000, None),
+        );
         let before = reachability.snapshot();
 
         let (_server, server_writer) = active_server_writer(&runtime_writer);
         server_writer.set_server_public_ip(Ipv4Addr::new(198, 51, 100, 9));
-        runtime_writer.set_nat_mapped_ports(Some(55000), Some(56000));
+        runtime_writer.set_nat_mapped_ports(
+            NatPortGrant::new(55000, None),
+            NatPortGrant::new(56000, None),
+        );
 
         assert_eq!(before.public_ip(), Some(Ipv4Addr::new(192, 0, 2, 5)));
         assert_eq!(before.advertised_tcp_port(4662), 45000);
@@ -685,10 +762,13 @@ mod tests {
     fn advertised_port_pairs_come_from_one_snapshot() {
         let (authority, reachability) = reachability_fixture();
         let (_runtime, writer) = runtime_writer(&authority);
-        writer.set_nat_mapped_ports(Some(45000), Some(46000));
+        writer.set_nat_mapped_ports(
+            NatPortGrant::new(45000, None),
+            NatPortGrant::new(46000, None),
+        );
         let before = reachability.snapshot();
 
-        writer.set_nat_mapped_ports(Some(55000), None);
+        writer.set_nat_mapped_ports(NatPortGrant::new(55000, None), None);
 
         assert_eq!(
             before.advertised_ports(4662, 4672),
@@ -719,7 +799,10 @@ mod tests {
         let mut second_lease = authority.begin_runtime();
         let second_writer = second_lease.writer();
         assert_eq!(
-            second_writer.set_nat_mapped_ports(Some(45_000), Some(46_000)),
+            second_writer.set_nat_mapped_ports(
+                NatPortGrant::new(45_000, None),
+                NatPortGrant::new(46_000, None)
+            ),
             ReachabilityUpdate::Changed
         );
         assert_eq!(

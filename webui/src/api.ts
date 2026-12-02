@@ -697,14 +697,15 @@ export type NetworkStatus = {
 export type NatBackend = "pcp-natpmp" | "upnp";
 
 export type NatMapping = {
-  name?: string;
-  protocol?: string;
-  localAddr?: string;
-  externalAddr?: string;
-  leaseExpiresInSecs?: number;
-  backend?: NatBackend;
-  [key: string]: unknown;
-};
+  name: string;
+  protocol: "tcp" | "udp";
+  localAddr: string;
+  externalAddr: string;
+  backend: NatBackend;
+} & (
+  | { leaseKind: "finite"; leaseExpiresInSecs: number }
+  | { leaseKind: "permanent" | "unknown"; leaseExpiresInSecs: null }
+);
 
 export type NatGateway = {
   backend?: NatBackend;

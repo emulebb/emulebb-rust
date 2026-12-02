@@ -10,11 +10,11 @@ use async_trait::async_trait;
 use emulebb_pcpnatpmp::{
     Client, MappingInfo, MappingRequest, ServerSelection, TransportProtocol as PcpTransportProtocol,
 };
-use tokio::{sync::RwLock, task};
+use tokio::{sync::RwLock, task, time::Instant};
 use tracing::{info, warn};
 
 use super::{
-    MappedEndpoint, MappingExposure, MappingSpec, NatBackend, NatConfig, NatStatus,
+    MappedEndpoint, MappingExposure, MappingLease, MappingSpec, NatBackend, NatConfig, NatStatus,
     PortMappingProvider, SelectedGateway, TransportProtocol,
 };
 
@@ -428,7 +428,9 @@ fn outcome_from_infos(
                     external_ip,
                     info.external_addr.port(),
                 )),
-                lease_expires_in_secs: info.lifetime_secs,
+                lease: MappingLease::Finite {
+                    expires_at: Instant::from_std(info.expires_at),
+                },
                 backend: NatBackend::PcpNatpmp,
             })
         })

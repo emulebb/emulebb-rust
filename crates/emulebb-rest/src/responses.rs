@@ -247,6 +247,7 @@ pub(crate) fn nat_response(status: &NatStatusSnapshot) -> Value {
             "protocol": serde_json::to_value(mapping.protocol).expect("transport protocol serializes"),
             "localAddr": mapping.local_addr.to_string(),
             "externalAddr": mapping.external_addr.to_string(),
+            "leaseKind": mapping.lease_kind,
             "leaseExpiresInSecs": mapping.lease_expires_in_secs,
             "backend": mapping.backend
         })).collect::<Vec<_>>(),
@@ -549,7 +550,7 @@ mod tests {
     #[test]
     fn nat_response_uses_product_backend_tokens_at_every_level() {
         use emulebb_ed2k::{
-            MappedEndpoint, NatBackend, NatStatus, SelectedGateway, TransportProtocol,
+            MappedEndpoint, MappingLease, NatBackend, NatStatus, SelectedGateway, TransportProtocol,
         };
 
         for (backend, token) in [
@@ -571,7 +572,7 @@ mod tests {
                     protocol: TransportProtocol::Tcp,
                     local_addr: "192.0.2.10:4662".parse().unwrap(),
                     external_addr: "203.0.113.10:4662".parse().unwrap(),
-                    lease_expires_in_secs: 60,
+                    lease: MappingLease::finite(std::time::Duration::from_secs(60)),
                 }],
                 ..NatStatus::default()
             }
@@ -580,6 +581,12 @@ mod tests {
             assert_eq!(value["backend"], token);
             assert_eq!(value["gateway"]["backend"], token);
             assert_eq!(value["mappings"][0]["backend"], token);
+            assert_eq!(value["mappings"][0]["leaseKind"], "finite");
+            assert!(
+                value["mappings"][0]["leaseExpiresInSecs"]
+                    .as_u64()
+                    .is_some()
+            );
         }
     }
 

@@ -495,7 +495,10 @@ mod tests {
         let reachability_lease = reachability_authority.begin_runtime();
         let reachability_writer = reachability_lease.writer();
         // A prior UPnP guess that must be overridden by the peer-confirmed result.
-        reachability_writer.set_nat_mapped_ports(None, Some(45000));
+        reachability_writer.set_nat_mapped_ports(
+            None,
+            emulebb_ed2k::reachability::NatPortGrant::new(45000, None),
+        );
 
         apply_kad_udp_firewall_check_result(
             &firewall,
@@ -507,7 +510,10 @@ mod tests {
         assert!(reachability.udp_port_is_peer_confirmed());
         assert_eq!(reachability.advertised_udp_port(4672), 53000);
         // The UPnP sync can no longer clobber it.
-        reachability_writer.set_nat_mapped_ports(None, Some(46000));
+        reachability_writer.set_nat_mapped_ports(
+            None,
+            emulebb_ed2k::reachability::NatPortGrant::new(46000, None),
+        );
         assert_eq!(reachability.advertised_udp_port(4672), 53000);
     }
 
@@ -518,7 +524,10 @@ mod tests {
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
         let reachability_writer = reachability_lease.writer();
-        reachability_writer.set_nat_mapped_ports(None, Some(45000));
+        reachability_writer.set_nat_mapped_ports(
+            None,
+            emulebb_ed2k::reachability::NatPortGrant::new(45000, None),
+        );
         reachability_writer.set_peer_confirmed_udp_port(53000);
 
         apply_kad_udp_firewall_check_result(
@@ -539,7 +548,10 @@ mod tests {
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
         let reachability_writer = reachability_lease.writer();
-        reachability_writer.set_nat_mapped_ports(None, Some(45000));
+        reachability_writer.set_nat_mapped_ports(
+            None,
+            emulebb_ed2k::reachability::NatPortGrant::new(45000, None),
+        );
         reachability_writer.set_peer_confirmed_udp_port(53000);
 
         apply_kad_udp_firewall_check_result(
@@ -567,7 +579,10 @@ mod tests {
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
         let reachability_writer = reachability_lease.writer();
-        reachability_writer.set_nat_mapped_ports(None, Some(45000));
+        reachability_writer.set_nat_mapped_ports(
+            None,
+            emulebb_ed2k::reachability::NatPortGrant::new(45000, None),
+        );
         reachability_writer.set_peer_confirmed_udp_port(53000);
 
         apply_kad_udp_firewall_check_result(&firewall, &reachability_writer, None).await;

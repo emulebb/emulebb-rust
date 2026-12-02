@@ -76,7 +76,8 @@ pub struct MappingInfo {
     pub internal_addr: SocketAddrV4,
     pub external_addr: SocketAddrV4,
     pub protocol: TransportProtocol,
-    pub lifetime_secs: u32,
+    /// Local monotonic deadline from this mapping's gateway response.
+    pub expires_at: Instant,
     pub protocol_version: ProtocolVersion,
     pub result_code: u8,
 }
@@ -316,7 +317,7 @@ impl NatPmpFallback {
             internal_addr: request.internal_addr,
             external_addr: SocketAddrV4::new(self.public_ip, response.0),
             protocol: request.protocol,
-            lifetime_secs: response.1,
+            expires_at: Instant::now() + Duration::from_secs(response.1.into()),
             protocol_version: ProtocolVersion::NatPmpV0,
             result_code: 0,
         })
@@ -488,22 +489,21 @@ fn mapping_info(info: &sys::pcp_flow_info_t, protocol: TransportProtocol) -> Res
     let internal_ip = ipv4_from_in6(info.int_ip)
         .context("PCP internal address was not an IPv4-mapped address")?;
     let external_ip = ipv4_from_in6(info.ext_ip).context("PCP external address was not IPv4")?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let lifetime_secs = u32::try_from(
-        info.recv_lifetime_end
-            .saturating_sub(i64::try_from(now).unwrap_or(i64::MAX)),
-    )
-    .unwrap_or_default();
+    let observed_at = Instant::now();
+    let now = SystemTime::now();
+    let remaining = u64::try_from(info.recv_lifetime_end)
+        .ok()
+        .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)))
+        .and_then(|expiry| expiry.duration_since(now).ok())
+        .unwrap_or_default();
+    let expires_at = observed_at.checked_add(remaining).unwrap_or(observed_at);
 
     Ok(MappingInfo {
         server_ip,
         internal_addr: SocketAddrV4::new(internal_ip, u16::from_be(info.int_port)),
         external_addr: SocketAddrV4::new(external_ip, u16::from_be(info.ext_port)),
         protocol,
-        lifetime_secs,
+        expires_at,
         protocol_version,
         result_code: info.pcp_result_code,
     })

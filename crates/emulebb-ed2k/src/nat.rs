@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Mutex, RwLock, mpsc, oneshot},
     task::JoinHandle,
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -25,9 +26,9 @@ pub use miniupnpc::MiniupnpcPortMappingProvider;
 pub use pcpnatpmp::PcpNatPmpPortMappingProvider;
 
 mod types {
-    use std::net::SocketAddr;
+    use std::{net::SocketAddr, time::Duration};
 
-    use super::NatBackend;
+    use super::{Instant, NatBackend};
     use serde::{Deserialize, Serialize};
 
     /// Transport protocol for one NAT port mapping.
@@ -79,14 +80,94 @@ mod types {
         pub external_ip: Option<String>,
     }
 
-    /// Active external endpoint created by a NAT backend.
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    /// Validity of one gateway mapping confirmation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MappingLease {
+        Finite {
+            expires_at: Instant,
+        },
+        Permanent,
+        /// The gateway reported an active entry without a lease duration.
+        Unknown {
+            recheck_by: Instant,
+        },
+    }
+
+    impl MappingLease {
+        #[must_use]
+        pub fn finite(remaining: Duration) -> Self {
+            Self::Finite {
+                expires_at: Instant::now() + remaining,
+            }
+        }
+
+        /// Deadline after which this confirmation is no longer current.
+        #[must_use]
+        pub fn valid_until(self) -> Option<Instant> {
+            match self {
+                Self::Finite { expires_at } => Some(expires_at),
+                Self::Permanent => None,
+                Self::Unknown { recheck_by } => Some(recheck_by),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MappingLeaseKind {
+        Finite,
+        Permanent,
+        Unknown,
+    }
+
+    /// Gateway-confirmed external endpoint with an in-memory validity deadline.
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct MappedEndpoint {
         pub name: String,
         pub protocol: TransportProtocol,
         pub local_addr: SocketAddr,
         pub external_addr: SocketAddr,
-        pub lease_expires_in_secs: u32,
+        pub lease: MappingLease,
+        pub backend: NatBackend,
+    }
+
+    impl MappedEndpoint {
+        fn snapshot(&self, now: Instant) -> MappedEndpointSnapshot {
+            let (lease_kind, lease_expires_in_secs) = match self.lease {
+                MappingLease::Finite { expires_at } => (
+                    MappingLeaseKind::Finite,
+                    Some(expires_at.saturating_duration_since(now).as_secs()),
+                ),
+                MappingLease::Permanent => (MappingLeaseKind::Permanent, None),
+                MappingLease::Unknown { .. } => (MappingLeaseKind::Unknown, None),
+            };
+            MappedEndpointSnapshot {
+                name: self.name.clone(),
+                protocol: self.protocol,
+                local_addr: self.local_addr,
+                external_addr: self.external_addr,
+                lease_kind,
+                lease_expires_in_secs,
+                backend: self.backend,
+            }
+        }
+
+        pub(super) fn is_current_at(&self, now: Instant) -> bool {
+            self.lease
+                .valid_until()
+                .is_none_or(|deadline| now < deadline)
+        }
+    }
+
+    /// Current gateway mapping for diagnostics and REST.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct MappedEndpointSnapshot {
+        pub name: String,
+        pub protocol: TransportProtocol,
+        pub local_addr: SocketAddr,
+        pub external_addr: SocketAddr,
+        pub lease_kind: MappingLeaseKind,
+        pub lease_expires_in_secs: Option<u64>,
         pub backend: NatBackend,
     }
 
@@ -105,7 +186,7 @@ mod types {
         pub external_ip_override: Option<String>,
         pub gateway: Option<SelectedGateway>,
         #[serde(default)]
-        pub mappings: Vec<MappedEndpoint>,
+        pub mappings: Vec<MappedEndpointSnapshot>,
         #[serde(default)]
         pub observed_external_addresses: Vec<String>,
         pub last_refresh_unix_secs: Option<u64>,
@@ -113,7 +194,7 @@ mod types {
     }
 
     /// Mutable NAT status maintained by the runtime manager.
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
     pub struct NatStatus {
         pub enabled: bool,
         pub gateway_discovered: bool,
@@ -136,6 +217,7 @@ mod types {
         /// Returns a detached serializable snapshot of the current NAT state.
         #[must_use]
         pub fn snapshot(&self) -> NatStatusSnapshot {
+            let now = Instant::now();
             NatStatusSnapshot {
                 enabled: self.enabled,
                 gateway_discovered: self.gateway_discovered,
@@ -148,7 +230,12 @@ mod types {
                 ssdp_local_port: self.ssdp_local_port,
                 external_ip_override: self.external_ip_override.clone(),
                 gateway: self.gateway.clone(),
-                mappings: self.mappings.clone(),
+                mappings: self
+                    .mappings
+                    .iter()
+                    .filter(|mapping| mapping.is_current_at(now))
+                    .map(|mapping| mapping.snapshot(now))
+                    .collect(),
                 observed_external_addresses: self.observed_external_addresses.clone(),
                 last_refresh_unix_secs: self.last_refresh_unix_secs,
                 last_error: self.last_error.clone(),
@@ -158,8 +245,8 @@ mod types {
 }
 
 pub use types::{
-    MappedEndpoint, MappingExposure, MappingSpec, NatStatus, NatStatusSnapshot, SelectedGateway,
-    TransportProtocol,
+    MappedEndpoint, MappedEndpointSnapshot, MappingExposure, MappingLease, MappingLeaseKind,
+    MappingSpec, NatStatus, NatStatusSnapshot, SelectedGateway, TransportProtocol,
 };
 
 /// NAT traversal configuration loaded from the daemon config.
@@ -428,9 +515,12 @@ impl NatManager {
         self.status().await
     }
 
-    /// Returns a cloned NAT status.
+    /// Returns a cloned NAT status with expired confirmations omitted.
     pub async fn status(&self) -> NatStatus {
-        self.status.read().await.clone()
+        let mut status = self.status.read().await.clone();
+        let now = Instant::now();
+        status.mappings.retain(|mapping| mapping.is_current_at(now));
+        status
     }
 
     async fn write_config_status(&self) {
@@ -527,10 +617,17 @@ async fn run_manager_loop(
                     observed_external_ip_display(&snapshot.observed_external_addresses),
                     mapped_endpoints_display(&snapshot.mappings)
                 );
-                reachability.on_nat_status_changed(snapshot).await;
+                let now = Instant::now();
+                let delay =
+                    next_mapping_refresh(&config, &mappings, &snapshot, refresh_period, now);
+                let mut current = snapshot;
+                current
+                    .mappings
+                    .retain(|mapping| mapping.is_current_at(now));
+                reachability.on_nat_status_changed(current).await;
                 failure_backoff = BACKOFF_INITIAL;
                 consecutive_failures = 0;
-                refresh_period
+                delay
             }
             Err(error) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
@@ -592,6 +689,47 @@ async fn run_manager_loop(
     cleanup
 }
 
+const PREFERRED_MAPPING_RETRY: Duration = Duration::from_secs(30);
+const MIN_MAPPING_REFRESH_DELAY: Duration = Duration::from_millis(250);
+
+fn next_mapping_refresh(
+    config: &NatConfig,
+    specs: &[MappingSpec],
+    status: &NatStatus,
+    refresh_period: Duration,
+    now: Instant,
+) -> Duration {
+    let renew_margin = Duration::from_secs(config.renew_margin_secs);
+    let mut delay = refresh_period;
+    for mapping in &status.mappings {
+        let Some(deadline) = mapping.lease.valid_until() else {
+            continue;
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        // A short grant can be smaller than the configured margin.
+        let margin = renew_margin.min(remaining / 2);
+        delay = delay.min(remaining.saturating_sub(margin));
+    }
+    if specs
+        .iter()
+        .filter(|spec| spec.exposure == MappingExposure::Preferred)
+        .any(|spec| !has_current_mapping(spec, status, now))
+    {
+        delay = delay.min(PREFERRED_MAPPING_RETRY);
+    }
+    delay.max(MIN_MAPPING_REFRESH_DELAY)
+}
+
+fn has_current_mapping(spec: &MappingSpec, status: &NatStatus, now: Instant) -> bool {
+    status.mappings.iter().any(|mapping| {
+        mapping.name == spec.name
+            && mapping.local_addr == spec.local_addr
+            && mapping.protocol == spec.protocol
+            && mapping.external_addr.port() != 0
+            && mapping.is_current_at(now)
+    })
+}
+
 async fn reconcile_once(
     config: &NatConfig,
     mappings: &[MappingSpec],
@@ -620,7 +758,22 @@ async fn reconcile_once(
             .reconcile(config, mappings, Arc::clone(&status))
             .await
         {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                let snapshot = status.read().await;
+                let now = Instant::now();
+                if let Some(spec) = mappings
+                    .iter()
+                    .filter(|spec| spec.exposure == MappingExposure::Required)
+                    .find(|spec| !has_current_mapping(spec, &snapshot, now))
+                {
+                    backend_errors.push(format!(
+                        "{backend_name}: no current grant for required mapping {}",
+                        spec.name
+                    ));
+                } else {
+                    return Ok(());
+                }
+            }
             Err(error) => backend_errors.push(format!("{backend_name}: {error}")),
         }
     }

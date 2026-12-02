@@ -1184,8 +1184,8 @@ mod ed2k_startup_candidate_tests {
     };
 
     use emulebb_ed2k::{
-        MappedEndpoint, MappingExposure, MappingSpec, NatBackend, NatConfig, NatStatus,
-        PortMappingProvider, TransportProtocol,
+        MappedEndpoint, MappingExposure, MappingLease, MappingSpec, NatBackend, NatConfig,
+        NatStatus, PortMappingProvider, TransportProtocol,
     };
 
     use super::*;
@@ -1230,7 +1230,9 @@ mod ed2k_startup_candidate_tests {
                         protocol: mapping.protocol,
                         local_addr: mapping.local_addr,
                         external_addr: mapping.local_addr,
-                        lease_expires_in_secs: config.lease_duration_secs,
+                        lease: MappingLease::finite(Duration::from_secs(
+                            config.lease_duration_secs.into(),
+                        )),
                         backend: NatBackend::PcpNatpmp,
                     })
                     .collect();
@@ -1282,7 +1284,10 @@ mod ed2k_startup_candidate_tests {
         let reachability_writer = candidate.reachability_writer();
         candidate.nat().start().await.unwrap();
         reachability_writer.set_fallback_public_ip(Ipv4Addr::new(203, 0, 113, 10));
-        reachability_writer.set_nat_mapped_ports(Some(46_620), Some(46_630));
+        reachability_writer.set_nat_mapped_ports(
+            emulebb_ed2k::reachability::NatPortGrant::new(46_620, None),
+            emulebb_ed2k::reachability::NatPortGrant::new(46_630, None),
+        );
         reachability_writer.set_peer_confirmed_udp_port(46_640);
 
         let error = candidate

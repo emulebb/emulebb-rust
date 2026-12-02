@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 
 struct FakeProvider {
+    grant_secs: Option<u32>,
     backend: NatBackend,
     failures_before_success: AtomicUsize,
     reconcile_calls: AtomicUsize,
@@ -42,7 +43,9 @@ impl PortMappingProvider for FakeProvider {
                 protocol: spec.protocol,
                 local_addr: spec.local_addr,
                 external_addr: spec.local_addr,
-                lease_expires_in_secs: config.lease_duration_secs,
+                lease: MappingLease::finite(Duration::from_secs(
+                    self.grant_secs.unwrap_or(config.lease_duration_secs).into(),
+                )),
                 backend: self.backend,
             })
             .collect();
@@ -70,6 +73,86 @@ fn sample_mapping() -> MappingSpec {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn short_grant_renews_before_expiry_and_expires_after_renewal_failure() {
+    let provider = Arc::new(FakeProvider {
+        grant_secs: Some(10),
+        backend: NatBackend::PcpNatpmp,
+        failures_before_success: AtomicUsize::new(0),
+        reconcile_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+    });
+    let manager = NatManagerBuilder::new(NatConfig {
+        enabled: true,
+        backend_order: vec![NatBackend::PcpNatpmp],
+        lease_duration_secs: 3600,
+        renew_margin_secs: 300,
+        ..NatConfig::default()
+    })
+    .with_mappings(vec![sample_mapping()])
+    .with_provider(provider.clone())
+    .build();
+    manager.start().await.unwrap();
+    assert_eq!(
+        manager.status().await.snapshot().mappings[0].lease_expires_in_secs,
+        Some(10)
+    );
+    provider.failures_before_success.store(1, Ordering::SeqCst);
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(provider.reconcile_calls.load(Ordering::SeqCst), 2);
+    let current = manager.status().await.snapshot();
+    assert!(current.last_error.is_some());
+    assert_eq!(current.mappings[0].lease_expires_in_secs, Some(5));
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(manager.status().await.mappings.is_empty());
+    assert!(manager.status().await.snapshot().mappings.is_empty());
+    assert_eq!(provider.release_calls.load(Ordering::SeqCst), 0);
+
+    let recovered = manager.refresh_now().await;
+    assert_eq!(recovered.mappings.len(), 1);
+    assert_eq!(provider.reconcile_calls.load(Ordering::SeqCst), 3);
+    manager.stop().await.unwrap();
+    assert_eq!(provider.release_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn renewal_uses_earliest_grant_and_retries_missing_preferred_mapping() {
+    let config = NatConfig::default();
+    let now = Instant::now();
+    let normal = Duration::from_secs(3300);
+    let mut preferred = sample_mapping();
+    preferred.exposure = MappingExposure::Preferred;
+    let mut status = NatStatus::default();
+    assert_eq!(
+        next_mapping_refresh(
+            &config,
+            std::slice::from_ref(&preferred),
+            &status,
+            normal,
+            now
+        ),
+        PREFERRED_MAPPING_RETRY
+    );
+
+    status.mappings.push(MappedEndpoint {
+        name: preferred.name.clone(),
+        protocol: preferred.protocol,
+        local_addr: preferred.local_addr,
+        external_addr: preferred.local_addr,
+        lease: MappingLease::Finite {
+            expires_at: now + Duration::from_secs(8),
+        },
+        backend: NatBackend::PcpNatpmp,
+    });
+    assert_eq!(
+        next_mapping_refresh(&config, &[preferred], &status, normal, now),
+        Duration::from_secs(4)
+    );
+}
+
 #[test]
 fn default_nat_config_prefers_pcp_natpmp_then_miniupnpc() {
     assert_eq!(
@@ -91,6 +174,7 @@ fn built_in_providers_use_explicit_backend_ids() {
 #[tokio::test]
 async fn disabled_start_records_config_status_without_task() {
     let provider = Arc::new(FakeProvider {
+        grant_secs: None,
         backend: NatBackend::Upnp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
@@ -120,6 +204,7 @@ async fn disabled_start_records_config_status_without_task() {
 #[tokio::test]
 async fn reconcile_once_uses_configured_default_order() {
     let provider = Arc::new(FakeProvider {
+        grant_secs: None,
         backend: NatBackend::PcpNatpmp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
@@ -155,12 +240,14 @@ async fn reconcile_once_uses_configured_default_order() {
 #[tokio::test]
 async fn reconcile_once_falls_back_to_miniupnpc_backend() {
     let pcp_natpmp = Arc::new(FakeProvider {
+        grant_secs: None,
         backend: NatBackend::PcpNatpmp,
         failures_before_success: AtomicUsize::new(1),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
     });
     let miniupnpc = Arc::new(FakeProvider {
+        grant_secs: None,
         backend: NatBackend::Upnp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
@@ -189,6 +276,7 @@ async fn reconcile_once_falls_back_to_miniupnpc_backend() {
 #[tokio::test]
 async fn stop_releases_selected_miniupnpc_backend() {
     let selected_provider = Arc::new(FakeProvider {
+        grant_secs: None,
         backend: NatBackend::Upnp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
@@ -215,6 +303,7 @@ async fn reconcile_now_awaits_mapping_before_returning() {
     // caller can await the forwarded port BEFORE sending the eD2k login (HighID on
     // first connect). On return the mapped external port is already in status.
     let provider = Arc::new(FakeProvider {
+        grant_secs: None,
         backend: NatBackend::Upnp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
@@ -241,6 +330,7 @@ async fn reconcile_now_awaits_mapping_before_returning() {
 #[tokio::test]
 async fn start_waits_for_exactly_one_background_initial_reconcile() {
     let provider = Arc::new(FakeProvider {
+        grant_secs: None,
         backend: NatBackend::PcpNatpmp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
@@ -266,6 +356,7 @@ async fn start_waits_for_exactly_one_background_initial_reconcile() {
 #[tokio::test]
 async fn stop_waits_for_background_task_completion() {
     let provider = Arc::new(FakeProvider {
+        grant_secs: None,
         backend: NatBackend::PcpNatpmp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
@@ -299,6 +390,7 @@ async fn stop_waits_for_background_task_completion() {
 #[tokio::test]
 async fn dropping_manager_finishes_background_cleanup() {
     let provider = Arc::new(FakeProvider {
+        grant_secs: None,
         backend: NatBackend::PcpNatpmp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
@@ -410,6 +502,7 @@ async fn reconcile_now_is_noop_when_disabled() {
     // returns Ok immediately so connect proceeds without waiting and never calls a
     // backend.
     let provider = Arc::new(FakeProvider {
+        grant_secs: None,
         backend: NatBackend::Upnp,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
@@ -433,6 +526,7 @@ async fn reconcile_now_propagates_backend_failure() {
     // Every backend failing surfaces as Err so the caller can log it and connect
     // best-effort with internal ports instead of blocking startup.
     let provider = Arc::new(FakeProvider {
+        grant_secs: None,
         backend: NatBackend::Upnp,
         failures_before_success: AtomicUsize::new(1),
         reconcile_calls: AtomicUsize::new(0),

@@ -47,7 +47,10 @@ describe("NAT status", () => {
 
   it("counts a translated port as granted with unverified reachability", () => {
     mount(settingsFixture(), { enabled: true, gatewayDiscovered: true,
-      mappings: [{ localAddr: "192.168.0.8:4662", externalAddr: "203.0.113.8:14662" }] });
+      mappings: [{
+        name: "ed2k_tcp", protocol: "tcp", localAddr: "192.168.0.8:4662", externalAddr: "203.0.113.8:14662",
+        backend: "upnp", leaseKind: "finite", leaseExpiresInSecs: 60
+      }] });
     expect(screen.getByText("Granted mappings").parentElement).toHaveTextContent("1");
     expect(screen.getByText("Unverified for mapped ports")).toBeInTheDocument();
     expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Unknown");

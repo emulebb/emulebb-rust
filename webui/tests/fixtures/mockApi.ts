@@ -488,16 +488,18 @@ function dataFor(method: string, path: string): unknown {
             protocol: "tcp",
             localAddr: "192.0.2.10:20019",
             externalAddr: "203.0.113.10:20019",
+            leaseKind: "finite",
             leaseExpiresInSecs: 1800,
-            backend: "miniupnpc"
+            backend: "upnp"
           },
           {
             name: "kad_udp",
             protocol: "udp",
             localAddr: "192.0.2.10:20020",
             externalAddr: "203.0.113.10:20020",
-            leaseExpiresInSecs: 1800,
-            backend: "miniupnpc"
+            leaseKind: "permanent",
+            leaseExpiresInSecs: null,
+            backend: "upnp"
           }
         ],
         observedExternalAddresses: ["203.0.113.10"],

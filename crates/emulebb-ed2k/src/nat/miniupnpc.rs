@@ -8,11 +8,11 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use emulebb_miniupnpc::{DiscoveryOptions, Gateway, PortMappingEntry, gateway_from_url};
-use tokio::{sync::RwLock, task};
+use tokio::{sync::RwLock, task, time::Instant};
 use tracing::{debug, info, warn};
 
 use super::{
-    MappedEndpoint, MappingExposure, MappingSpec, NatBackend, NatConfig, NatStatus,
+    MappedEndpoint, MappingExposure, MappingLease, MappingSpec, NatBackend, NatConfig, NatStatus,
     PortMappingProvider, SelectedGateway, TransportProtocol,
 };
 
@@ -263,29 +263,32 @@ fn reconcile_blocking(
                     spec.local_addr.port(),
                 ),
             };
-            if let Err(error) =
-                ensure_mapping(gateway, config, receipt, marker, owned, &mut attempted)
-            {
-                if exposure == MappingExposure::Preferred {
-                    let message = format!("preferred mapping {} failed: {error:#}", spec.name);
-                    warn!("UPnP backend {backend_name} {message}");
-                    preferred_errors.push(message);
-                    continue;
-                }
-                for candidate in attempted.into_iter().rev() {
-                    if release_receipt(gateway, candidate, marker).is_ok() {
-                        owned.retain(|receipt| *receipt != candidate);
+            let lease =
+                match ensure_mapping(gateway, config, receipt, marker, owned, &mut attempted) {
+                    Ok(lease) => lease,
+                    Err(error) if exposure == MappingExposure::Preferred => {
+                        let message = format!("preferred mapping {} failed: {error:#}", spec.name);
+                        warn!("UPnP backend {backend_name} {message}");
+                        preferred_errors.push(message);
+                        continue;
                     }
-                }
-                return Err(error)
-                    .with_context(|| format!("required UPnP mapping {} failed", spec.name));
-            }
+                    Err(error) => {
+                        for candidate in attempted.into_iter().rev() {
+                            if release_receipt(gateway, candidate, marker).is_ok() {
+                                owned.retain(|receipt| *receipt != candidate);
+                            }
+                        }
+                        return Err(error).with_context(|| {
+                            format!("required UPnP mapping {} failed", spec.name)
+                        });
+                    }
+                };
             mapped.push(MappedEndpoint {
                 name: spec.name.clone(),
                 protocol: spec.protocol,
                 local_addr: spec.local_addr,
                 external_addr: SocketAddr::new(external_ip, receipt.external_port),
-                lease_expires_in_secs: config.lease_duration_secs,
+                lease,
                 backend: backend_name,
             });
         }
@@ -320,17 +323,18 @@ fn ensure_mapping(
     marker: &str,
     owned: &mut Vec<MappingReceipt>,
     attempted: &mut Vec<MappingReceipt>,
-) -> Result<()> {
+) -> Result<MappingLease> {
     let protocol = receipt.protocol.as_upnp_token();
     let internal_ip = receipt.internal_addr.ip().to_string();
     let internal_port = receipt.internal_addr.port();
-    if let Some(entry) = gateway.get_specific_port_mapping(receipt.external_port, protocol)? {
+    let lookup = || gateway.get_specific_port_mapping(receipt.external_port, protocol);
+    if let Some(entry) = lookup()? {
         if !existing_mapping_matches(&entry, &internal_ip, internal_port) {
             return Err(anyhow!("UPnP external port is already assigned"));
         }
         if !receipt.matches(&entry, marker) {
             // A matching pre-existing entry can make us reachable but belongs to its creator.
-            return Ok(());
+            return Ok(observed_lease(entry.lease_duration_secs, Instant::now()));
         }
     }
 
@@ -350,26 +354,50 @@ fn ensure_mapping(
             lease,
         )
     };
-    let result = match add(None) {
+    let (result, requested_lease) = match add(None) {
         // Some IGDs reject indefinite leases with generic 501 but accept finite leases.
-        Err(error) if error.code == Some(501) => add(Some(config.lease_duration_secs)),
-        result => result,
-    };
-    if let Err(error) = result {
-        if mapping_matches_existing_entry(
-            gateway,
-            receipt.external_port,
-            protocol,
-            &internal_ip,
-            internal_port,
-        )
-        .unwrap_or(false)
-        {
-            return Ok(());
+        Err(error) if error.code == Some(501) => {
+            let requested = config.lease_duration_secs;
+            let attempted_at = Instant::now();
+            (
+                add(Some(requested)),
+                observed_lease(Some(requested), attempted_at),
+            )
         }
-        return Err(error).context("gateway rejected UPnP mapping");
+        result => (result, MappingLease::Permanent),
+    };
+
+    match lookup() {
+        Ok(Some(entry)) if existing_mapping_matches(&entry, &internal_ip, internal_port) => {
+            match (result, entry.lease_duration_secs) {
+                (Ok(()), None) => Ok(requested_lease),
+                (_, duration) => Ok(observed_lease(duration, Instant::now())),
+            }
+        }
+        Ok(_) => {
+            result.context("gateway rejected UPnP mapping")?;
+            Err(anyhow!("gateway did not report the accepted UPnP mapping"))
+        }
+        Err(query_error) => {
+            result.context("gateway rejected UPnP mapping")?;
+            debug!(%query_error, "UPnP mapping was accepted but lease readback failed");
+            Ok(requested_lease)
+        }
     }
-    Ok(())
+}
+
+const UNKNOWN_LEASE_VALIDITY: Duration = Duration::from_secs(60);
+
+fn observed_lease(lease_secs: Option<u32>, now: Instant) -> MappingLease {
+    match lease_secs {
+        Some(0) => MappingLease::Permanent,
+        Some(seconds) => MappingLease::Finite {
+            expires_at: now + Duration::from_secs(seconds.into()),
+        },
+        None => MappingLease::Unknown {
+            recheck_by: now + UNKNOWN_LEASE_VALIDITY,
+        },
+    }
 }
 
 fn release_receipt(gateway: &Gateway, receipt: MappingReceipt, marker: &str) -> Result<()> {
@@ -487,23 +515,6 @@ fn mapping_internal_ip(
     *gateway_local_ip
 }
 
-fn mapping_matches_existing_entry(
-    gateway: &Gateway,
-    external_port: u16,
-    protocol: &str,
-    expected_internal_ip: &str,
-    expected_internal_port: u16,
-) -> Result<bool> {
-    let Some(entry) = gateway.get_specific_port_mapping(external_port, protocol)? else {
-        return Ok(false);
-    };
-    Ok(existing_mapping_matches(
-        &entry,
-        expected_internal_ip,
-        expected_internal_port,
-    ))
-}
-
 fn existing_mapping_matches(
     entry: &PortMappingEntry,
     expected_internal_ip: &str,
@@ -563,12 +574,32 @@ fn option_display<'a>(value: Option<&'a str>, fallback: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::{net::Ipv4Addr, time::Duration};
+
+    use tokio::time::Instant;
 
     use emulebb_miniupnpc::PortMappingEntry;
 
     use super::super::{MappingExposure, MappingSpec, NatConfig, TransportProtocol};
-    use super::{MappingReceipt, discovery_options, existing_mapping_matches, mapping_internal_ip};
+    use super::{
+        MappingLease, MappingReceipt, discovery_options, existing_mapping_matches,
+        mapping_internal_ip, observed_lease,
+    };
+
+    #[test]
+    fn upnp_observation_distinguishes_finite_permanent_and_unknown_leases() {
+        let now = Instant::now();
+        assert_eq!(
+            observed_lease(Some(12), now),
+            MappingLease::Finite {
+                expires_at: now + Duration::from_secs(12)
+            }
+        );
+        assert_eq!(observed_lease(Some(0), now), MappingLease::Permanent);
+        assert!(
+            matches!(observed_lease(None, now), MappingLease::Unknown { recheck_by } if recheck_by > now)
+        );
+    }
 
     fn vpn_mapping_spec(local_addr: &str) -> MappingSpec {
         MappingSpec {

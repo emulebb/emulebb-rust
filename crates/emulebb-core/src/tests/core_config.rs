@@ -666,7 +666,10 @@ async fn status_reports_live_dht_runtime_kad_contacts() {
     let fallback_ip = Ipv4Addr::new(198, 51, 100, 4);
     reachability_writer.set_fallback_public_ip(fallback_ip);
     server_reachability_writer.set_server_public_ip(Ipv4Addr::new(203, 0, 113, 9));
-    reachability_writer.set_nat_mapped_ports(Some(45000), Some(46000));
+    reachability_writer.set_nat_mapped_ports(
+        emulebb_ed2k::reachability::NatPortGrant::new(45000, None),
+        emulebb_ed2k::reachability::NatPortGrant::new(46000, None),
+    );
     reachability_writer.set_peer_confirmed_udp_port(51000);
     {
         let runtime = core.ed2k_runtime.lock().await;
