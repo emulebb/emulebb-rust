@@ -23,6 +23,7 @@ class TestFreshBuildArtifacts(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_path = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    @mock.patch.object(FRESH_BUILD, "EXE_SUFFIX", ".exe")
     def test_stage_release_outputs_copies_cargo_pdb_under_staged_exe_name(self) -> None:
         tmp_path = self.tmp_path
         release_dir = tmp_path / "target" / "release"
@@ -39,6 +40,7 @@ class TestFreshBuildArtifacts(unittest.TestCase):
         self.assertEqual((stage_dir / "emulebb-rust-diagnostics.pdb").read_bytes(), b"pdb")
         self.assertEqual((stage_dir / "emulebb_rust_diagnostics.pdb").read_bytes(), b"pdb")
 
+    @mock.patch.object(FRESH_BUILD, "EXE_SUFFIX", ".exe")
     def test_remove_profile_outputs_removes_stale_staged_and_cargo_pdb_names(self) -> None:
         tmp_path = self.tmp_path
         for name in (
