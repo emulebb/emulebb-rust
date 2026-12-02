@@ -2,6 +2,7 @@ use super::*;
 
 /// Owned response allowance, including conservative JSON escaping headroom.
 pub const UPLOAD_PAGE_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const EMPTY_UPLOAD_PAGE_BYTES: usize = 4 * 1024;
 
 pub struct UploadPage {
     pub uploads: Vec<Upload>,
@@ -46,7 +47,7 @@ impl EmulebbCore {
         >,
     ) -> Result<emulebb_ed2k::ed2k_transfer::RetainedRead<UploadPage>> {
         if page.entries.is_empty() {
-            return page.try_project(4096, |page| {
+            return page.try_project(EMPTY_UPLOAD_PAGE_BYTES, |page| {
                 Ok(UploadPage {
                     uploads: Vec::new(),
                     next_after: None,
