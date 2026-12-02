@@ -1050,11 +1050,15 @@ async fn rejected_discovery_url_documents_leave_servers_and_nodes_bytes_unchange
     use super::discovery_fixture::{Reply, server};
 
     let temporary = unique_runtime_dir("bounded-discovery-import");
-    let network = test_network_config_with_store(
+    let mut network = test_network_config_with_store(
         &temporary,
         KadLocalStoreConfig::default(),
         SnoopQueueConfig::default(),
     );
+    network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.p2p_bind_ip = None;
     let core = EmulebbCore::new_with_network(
         "test",
         FileIndex::in_memory().unwrap(),
@@ -1081,10 +1085,12 @@ async fn rejected_discovery_url_documents_leave_servers_and_nodes_bytes_unchange
         } else {
             assert!(result.is_err());
         }
-        assert!(!matches!(
-            core.import_kad_nodes_url(&source.url).await,
-            Ok(true)
-        ));
+        let result = core.import_kad_nodes_url(&source.url).await;
+        if oversized {
+            assert!(matches!(result, Ok(false)));
+        } else {
+            assert!(result.is_err());
+        }
         assert_eq!(
             serde_json::to_value(core.servers().await).unwrap(),
             original_servers
