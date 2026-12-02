@@ -1680,11 +1680,12 @@ async fn teardown_sequence_finishes_snapshot_before_timeout_and_cleans_up_after_
 
 #[tokio::test]
 async fn daemon_finalization_drains_owner_and_stops_network_after_snapshot_sql_failure() {
-    let root = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap())
-        .join("tmp/daemon-kad-finalization")
-        .join(uuid::Uuid::new_v4().to_string());
-    fs::create_dir_all(&root).unwrap();
-    let profile = profile_with_ed2k_network(root.clone(), Some(Ipv4Addr::LOCALHOST));
+    let scratch = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap())
+        .join("tmp/daemon-kad-finalization");
+    fs::create_dir_all(&scratch).unwrap();
+    let temporary = tempfile::tempdir_in(scratch).unwrap();
+    let root = temporary.path();
+    let profile = profile_with_ed2k_network(root.to_path_buf(), Some(Ipv4Addr::LOCALHOST));
     let store = MetadataStore::open(profile.metadata_path()).unwrap();
     let mut network = profile
         .ed2k_network_config_from_interfaces(&store, &[iface("loopback", "127.0.0.1")])
@@ -1702,7 +1703,7 @@ async fn daemon_finalization_drains_owner_and_stops_network_after_snapshot_sql_f
         EmulebbCore::new_with_network(
             "test",
             FileIndex::from_metadata_store(store.clone()),
-            &root,
+            root,
             Some(network),
         )
         .unwrap(),
@@ -1749,6 +1750,4 @@ async fn daemon_finalization_drains_owner_and_stops_network_after_snapshot_sql_f
     let persisted = reopened.load_kad_routing_snapshot().unwrap();
     assert_eq!(persisted.contacts.len(), 1);
     assert_eq!(persisted.revision, saved_revision);
-    drop(reopened);
-    fs::remove_dir_all(root).unwrap();
 }
