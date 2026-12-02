@@ -28,6 +28,9 @@ use crate::ed2k_transfer::ED2K_EMBLOCK_SIZE;
 use crate::ed2k_transfer::{
     Ed2kAichHashset, Ed2kResumeManifest, Ed2kSharedEntry, decode_aich_hash_hex,
 };
+use crate::ed2k_wire::{
+    OP_EDONKEYPROT, OP_EMULEPROT, OP_PACKEDPROT, OP_PORTTEST, OP_REASKCALLBACKTCP,
+};
 use crate::kad_firewall::KadFirewallState;
 use emulebb_kad_proto::Ed2kHash;
 
@@ -169,9 +172,6 @@ pub(in crate::ed2k_tcp) use peer_upload::{PeerUploadDispatch, PeerUploadFacet};
 pub use transport::EmuleTcpPacket;
 pub(in crate::ed2k_tcp) use transport::{Ed2kTransport, Ed2kTransportMode};
 
-const OP_EMULEPROT: u8 = 0xC5;
-const OP_EDONKEYPROT: u8 = 0xE3;
-const OP_PACKEDPROT: u8 = 0xD4;
 const OP_HELLO: u8 = 0x01;
 const OP_HELLOANSWER: u8 = 0x4C;
 const OP_COMPRESSEDPART: u8 = 0x40;
@@ -218,7 +218,6 @@ const OP_PEERCACHE_ACK: u8 = 0x96;
 const OP_PUBLICIP_REQ: u8 = 0x97;
 const OP_PUBLICIP_ANSWER: u8 = 0x98;
 const OP_CALLBACK: u8 = 0x99;
-const OP_REASKCALLBACKTCP: u8 = 0x9A;
 const OP_AICHREQUEST: u8 = 0x9B;
 const OP_AICHANSWER: u8 = 0x9C;
 const OP_AICHFILEHASHANS: u8 = 0x9D;
@@ -236,7 +235,6 @@ const OP_MULTIPACKET_EXT2: u8 = 0xA9;
 const OP_MULTIPACKETANSWER_EXT2: u8 = 0xB0;
 const OP_HASHSETREQUEST2: u8 = 0xB1;
 const OP_HASHSETANSWER2: u8 = 0xB2;
-const OP_PORTTEST: u8 = 0xFE;
 const OP_EMULEINFO: u8 = 0x01;
 const OP_EMULEINFOANSWER: u8 = 0x02;
 const OP_PUBLICKEY: u8 = 0x85;

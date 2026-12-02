@@ -33,6 +33,7 @@ pub mod ed2k_tcp;
     reason = "public parity module retains staged and cross-crate test transfer seams"
 )]
 pub mod ed2k_transfer;
+mod ed2k_wire;
 pub mod ipfilter;
 pub mod kad_firewall;
 pub mod long_path;

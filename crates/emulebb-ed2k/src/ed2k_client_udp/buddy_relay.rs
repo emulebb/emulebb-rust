@@ -38,11 +38,7 @@ use super::state::ReaskSource;
 use super::transport::{ClientUdpSendRole, send_client_udp_datagram};
 use crate::buddy_socket::BuddySocketRegistry;
 use crate::ed2k_transfer::Ed2kTransferRuntime;
-
-/// The eD2k protocol marker that prefixes eMule TCP packets (`OP_EMULEPROT`).
-const OP_EMULEPROT: u8 = 0xC5;
-/// `OP_REASKCALLBACKTCP` opcode (the buddy-relayed reask over TCP).
-const OP_REASKCALLBACKTCP: u8 = 0x9A;
+use crate::ed2k_wire::{OP_EMULEPROT, OP_REASKCALLBACKTCP};
 
 /// Build the `OP_REASKCALLBACKTCP` TCP frame a buddy forwards to the firewalled
 /// client it serves, from the decoded inbound `OP_REASKCALLBACKUDP` and the
@@ -234,8 +230,8 @@ mod tests {
         let frame = encode_reask_callback_tcp_relay(&callback(&[0x07, 0x00, 0x05, 0x00]), ip, port);
 
         // Header: [OP_EMULEPROT][len u32 LE][OP_REASKCALLBACKTCP].
-        assert_eq!(frame[0], OP_EMULEPROT);
-        assert_eq!(frame[5], OP_REASKCALLBACKTCP);
+        assert_eq!(frame[0], 0xC5);
+        assert_eq!(frame[5], 0x9A);
         let declared_len = u32::from_le_bytes(frame[1..5].try_into().unwrap()) as usize;
         let body = &frame[6..];
         assert_eq!(declared_len, body.len() + 1, "len counts opcode + body");

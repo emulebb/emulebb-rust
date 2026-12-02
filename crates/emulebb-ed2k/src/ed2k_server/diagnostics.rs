@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use super::{Ed2kServerUdpEvidence, ResolvedServerEntry, ServerSession, types::CallbackRequest};
 #[cfg(any(feature = "packet-diagnostics", test))]
 use super::{
-    OP_CALLBACK_FAIL, OP_CALLBACKREQUEST, OP_CALLBACKREQUESTED, OP_FOUNDSOURCES,
+    OP_CALLBACK_FAIL, OP_CALLBACKREQUEST, OP_CALLBACKREQUESTED, OP_EDONKEYPROT, OP_FOUNDSOURCES,
     OP_FOUNDSOURCES_OBFU, OP_GETSERVERLIST, OP_GETSOURCES, OP_GETSOURCES_OBFU, OP_GLOBCALLBACKREQ,
     OP_GLOBFOUNDSOURCES, OP_GLOBGETSOURCES, OP_GLOBGETSOURCES2, OP_GLOBSEARCHREQ,
     OP_GLOBSEARCHREQ2, OP_GLOBSEARCHREQ3, OP_GLOBSEARCHRES, OP_GLOBSERVSTATREQ, OP_GLOBSERVSTATRES,
@@ -21,10 +21,6 @@ use super::{
     OP_SERVERSTATUS,
 };
 
-/// eD2k server protocol marker (OP_EDONKEYPROT) — server packets ride the eD2k
-/// protocol byte unless the server advertised packed payload support.
-#[cfg(any(feature = "packet-diagnostics", test))]
-const OP_EDONKEYPROT_MARKER: u8 = 0xE3;
 /// One server-flow diagnostic record, normalized into the converged
 /// `diag_event_v2` envelope so client<->server traces diff 1:1 against eMuleBB's
 /// server-packet emitter. Carries server-session extras (role/trace_id) the diff
@@ -385,14 +381,14 @@ fn ed2k_server_callback_applied_parts(
         json!({
             "peer": endpoint,
             "opcode": OP_CALLBACKREQUESTED,
-            "protocolMarker": OP_EDONKEYPROT_MARKER,
+            "protocolMarker": OP_EDONKEYPROT,
             "traceId": trace_id,
         }),
         json!({
             "flow": "server",
             "phase": phase,
             "direction": "recv",
-            "protocolMarker": OP_EDONKEYPROT_MARKER,
+            "protocolMarker": OP_EDONKEYPROT,
             "opcode": OP_CALLBACKREQUESTED,
             "opcodeName": "OP_CALLBACKREQUESTED",
             "traceId": trace_id,
@@ -506,7 +502,7 @@ fn server_tcp_metadata_applied_parts(
     body.extend(Map::from_iter([
         ("direction".to_string(), json!("meta")),
         ("outcome".to_string(), json!("applied")),
-        ("protocolMarker".to_string(), json!(OP_EDONKEYPROT_MARKER)),
+        ("protocolMarker".to_string(), json!(OP_EDONKEYPROT)),
         ("protocolName".to_string(), json!("ed2k")),
         ("opcode".to_string(), json!(opcode)),
         ("opcodeName".to_string(), json!(opcode_name)),
@@ -524,7 +520,7 @@ fn server_tcp_metadata_applied_parts(
         json!({
             "peer": endpoint,
             "traceId": trace_id,
-            "protocolMarker": OP_EDONKEYPROT_MARKER,
+            "protocolMarker": OP_EDONKEYPROT,
             "opcode": opcode,
         }),
         Value::Object(body),
@@ -641,7 +637,7 @@ fn ed2k_server_source_result_applied_parts(
             "peer": peer,
             "fileHash": file_hash.to_string(),
             "opcode": response_opcode,
-            "protocolMarker": OP_EDONKEYPROT_MARKER,
+            "protocolMarker": OP_EDONKEYPROT,
             "requestOpcode": request_opcode,
             "traceId": trace_id,
         }),
@@ -649,7 +645,7 @@ fn ed2k_server_source_result_applied_parts(
             "flow": "server",
             "phase": "source_search",
             "direction": "recv",
-            "protocolMarker": OP_EDONKEYPROT_MARKER,
+            "protocolMarker": OP_EDONKEYPROT,
             "opcode": response_opcode,
             "opcodeName": opcode_name,
             "requestOpcode": request_opcode,
@@ -888,7 +884,7 @@ fn dump_ed2k_server_packet_with_attempt(
 #[cfg(any(feature = "packet-diagnostics", test))]
 fn server_protocol_name(protocol_marker: u8) -> &'static str {
     match protocol_marker {
-        OP_EDONKEYPROT_MARKER => "ed2k",
+        OP_EDONKEYPROT => "ed2k",
         OP_PACKEDPROT => "packed",
         _ => "unknown",
     }
@@ -1136,16 +1132,15 @@ fn server_opcode_name(opcode: u8) -> &'static str {
 mod tests {
     use super::{
         Ed2kServerDumpRecord, Ed2kServerSendContext, Ed2kServerSendOutcome, OP_CALLBACKREQUEST,
-        OP_CALLBACKREQUESTED, OP_EDONKEYPROT_MARKER, OP_FOUNDSOURCES, OP_GETSOURCES,
-        OP_GLOBCALLBACKREQ, OP_GLOBFOUNDSOURCES, OP_GLOBGETSOURCES, OP_GLOBSEARCHREQ,
-        OP_GLOBSEARCHREQ2, OP_GLOBSEARCHREQ3, OP_GLOBSEARCHRES, OP_GLOBSERVSTATREQ,
-        OP_GLOBSERVSTATRES, OP_PACKEDPROT, OP_SERVER_DESC_RES, OP_SERVER_LIST_REQ,
-        OP_SERVER_LIST_REQ2, OP_SERVER_LIST_RES, OP_SERVERIDENT, OP_SERVERSTATUS,
-        ed2k_server_callback_applied_parts, ed2k_server_diag_event_parts,
-        ed2k_server_ident_applied_parts, ed2k_server_send_outcome_parts,
-        ed2k_server_source_result_applied_parts, ed2k_server_status_applied_parts,
-        ed2k_server_transport_fallback_parts, exact_packet_hex, server_opcode_name,
-        server_protocol_name,
+        OP_CALLBACKREQUESTED, OP_EDONKEYPROT, OP_FOUNDSOURCES, OP_GETSOURCES, OP_GLOBCALLBACKREQ,
+        OP_GLOBFOUNDSOURCES, OP_GLOBGETSOURCES, OP_GLOBSEARCHREQ, OP_GLOBSEARCHREQ2,
+        OP_GLOBSEARCHREQ3, OP_GLOBSEARCHRES, OP_GLOBSERVSTATREQ, OP_GLOBSERVSTATRES, OP_PACKEDPROT,
+        OP_SERVER_DESC_RES, OP_SERVER_LIST_REQ, OP_SERVER_LIST_REQ2, OP_SERVER_LIST_RES,
+        OP_SERVERIDENT, OP_SERVERSTATUS, ed2k_server_callback_applied_parts,
+        ed2k_server_diag_event_parts, ed2k_server_ident_applied_parts,
+        ed2k_server_send_outcome_parts, ed2k_server_source_result_applied_parts,
+        ed2k_server_status_applied_parts, ed2k_server_transport_fallback_parts, exact_packet_hex,
+        server_opcode_name, server_protocol_name,
     };
     use crate::ed2k_server::types::CallbackRequest;
     use emulebb_kad_proto::Ed2kHash;
@@ -1322,7 +1317,7 @@ mod tests {
             remote_addr: "198.51.100.1:4661".to_string(),
             transport_mode: "plaintext",
             obfuscated: Some(false),
-            protocol_marker: Some(OP_EDONKEYPROT_MARKER),
+            protocol_marker: Some(OP_EDONKEYPROT),
             opcode: Some(OP_CALLBACKREQUEST),
             attempted_len: 73,
         };
@@ -1364,7 +1359,7 @@ mod tests {
             remote_addr: "198.51.100.2:4665".to_string(),
             transport_mode: "obfuscated",
             obfuscated: Some(true),
-            protocol_marker: Some(OP_EDONKEYPROT_MARKER),
+            protocol_marker: Some(OP_EDONKEYPROT),
             opcode: Some(OP_GLOBSERVSTATREQ),
             attempted_len: 12,
         };
@@ -1407,7 +1402,7 @@ mod tests {
             transport_mode: "plaintext",
             obfuscated: Some(false),
             protocol: Some("ed2k"),
-            protocol_marker: Some(OP_EDONKEYPROT_MARKER),
+            protocol_marker: Some(OP_EDONKEYPROT),
             opcode: Some(OP_GLOBSEARCHRES),
             opcode_name: Some(server_opcode_name(OP_GLOBSEARCHRES)),
             raw_len: Some(raw.len()),
@@ -1464,7 +1459,7 @@ mod tests {
             transport_mode: "obfuscated",
             obfuscated: Some(true),
             protocol: Some("ed2k"),
-            protocol_marker: Some(OP_EDONKEYPROT_MARKER),
+            protocol_marker: Some(OP_EDONKEYPROT),
             opcode: Some(OP_GLOBSERVSTATRES),
             opcode_name: Some(server_opcode_name(OP_GLOBSERVSTATRES)),
             raw_len: Some(4),
@@ -1593,7 +1588,7 @@ mod tests {
 
     #[test]
     fn server_protocol_name_reports_packed_framing() {
-        assert_eq!(server_protocol_name(OP_EDONKEYPROT_MARKER), "ed2k");
+        assert_eq!(server_protocol_name(OP_EDONKEYPROT), "ed2k");
         assert_eq!(server_protocol_name(OP_PACKEDPROT), "packed");
         assert_eq!(server_protocol_name(0x7F), "unknown");
     }

@@ -11,6 +11,25 @@ use std::time::Duration;
 #[cfg(test)]
 use emulebb_kad_proto::Ed2kHash;
 
+use crate::ed2k_wire::{
+    OP_EDONKEYPROT, OP_EMULEPROT, OP_PACKEDPROT,
+    client_login::{
+        SRVCAP_LARGEFILES, SRVCAP_NEWTAGS, SRVCAP_REQUESTCRYPT, SRVCAP_REQUIRECRYPT,
+        SRVCAP_SUPPORTCRYPT, SRVCAP_UNICODE, SRVCAP_ZLIB,
+    },
+    client_udp_search::SRVCAP_UDP_NEWTAGS_LARGEFILES,
+    server_tcp::{
+        SERVER_TCP_FLAG_COMPRESSION, SERVER_TCP_FLAG_LARGEFILES, SERVER_TCP_FLAG_NEWTAGS,
+        SERVER_TCP_FLAG_RELATEDSEARCH, SERVER_TCP_FLAG_TCPOBFUSCATION,
+        SERVER_TCP_FLAG_TYPETAGINTEGER, SERVER_TCP_FLAG_UNICODE,
+    },
+    server_udp::{
+        SERVER_UDP_FLAG_EXT_GETFILES, SERVER_UDP_FLAG_EXT_GETSOURCES,
+        SERVER_UDP_FLAG_EXT_GETSOURCES2, SERVER_UDP_FLAG_LARGEFILES,
+        SERVER_UDP_FLAG_TCPOBFUSCATION, SERVER_UDP_FLAG_UDPOBFUSCATION,
+    },
+};
+
 mod active_callback;
 mod active_keyword;
 mod active_source;
@@ -192,8 +211,6 @@ use udp_runtime::{
     send_udp_keyword_search, send_udp_source_search, send_udp_source_search_batch,
 };
 
-const OP_EDONKEYPROT: u8 = 0xE3;
-const OP_EMULEPROT: u8 = 0xC5;
 const OP_LOGINREQUEST: u8 = 0x01;
 const OP_REJECT: u8 = 0x05;
 const OP_GETSERVERLIST: u8 = 0x14;
@@ -228,7 +245,6 @@ const OP_IDCHANGE: u8 = 0x40;
 const OP_SERVERIDENT: u8 = 0x41;
 const OP_FOUNDSOURCES: u8 = 0x42;
 const OP_FOUNDSOURCES_OBFU: u8 = 0x44;
-const OP_PACKEDPROT: u8 = 0xD4;
 const TCP_PACKET_HEADER_LEN: usize = 6;
 const MAX_SERVER_DECOMPRESSED_PACKET_LEN: usize = 250_000;
 
@@ -333,22 +349,7 @@ const CT_VERSION: u8 = 0x11;
 const CT_SERVER_FLAGS: u8 = 0x20;
 const CT_EMULE_VERSION: u8 = 0xFB;
 
-const SRVCAP_ZLIB: u32 = 0x0001;
-const SRVCAP_NEWTAGS: u32 = 0x0008;
-const SRVCAP_UNICODE: u32 = 0x0010;
-const SRVCAP_LARGEFILES: u32 = 0x0100;
-const SRVCAP_SUPPORTCRYPT: u32 = 0x0200;
-const SRVCAP_REQUESTCRYPT: u32 = 0x0400;
-const SRVCAP_REQUIRECRYPT: u32 = 0x0800;
 const SOURCE_OBFUSCATION_USER_HASH_PRESENT: u8 = 0x80;
-const SRVCAP_UDP_NEWTAGS_LARGEFILES: u32 = 0x0001;
-
-const SERVER_TCP_FLAG_COMPRESSION: u32 = 0x0000_0001;
-const SERVER_TCP_FLAG_NEWTAGS: u32 = 0x0000_0008;
-const SERVER_TCP_FLAG_UNICODE: u32 = 0x0000_0010;
-const SERVER_TCP_FLAG_RELATEDSEARCH: u32 = 0x0000_0040;
-const SERVER_TCP_FLAG_TYPETAGINTEGER: u32 = 0x0000_0080;
-const SERVER_TCP_FLAG_LARGEFILES: u32 = 0x0000_0100;
 
 /// Whether the TCP server session can understand a source request for this size.
 #[must_use]
@@ -356,13 +357,6 @@ pub fn supports_tcp_source_size(server_flags: Option<u32>, file_size: u64) -> bo
     file_size <= crate::ed2k_transfer::ED2K_LEGACY_FILE_SIZE_MAX
         || server_flags.unwrap_or_default() & SERVER_TCP_FLAG_LARGEFILES != 0
 }
-const SERVER_TCP_FLAG_TCPOBFUSCATION: u32 = 0x0000_0400;
-const SERVER_UDP_FLAG_EXT_GETSOURCES: u32 = 0x0000_0001;
-const SERVER_UDP_FLAG_EXT_GETFILES: u32 = 0x0000_0002;
-const SERVER_UDP_FLAG_EXT_GETSOURCES2: u32 = 0x0000_0020;
-const SERVER_UDP_FLAG_LARGEFILES: u32 = 0x0000_0100;
-const SERVER_UDP_FLAG_UDPOBFUSCATION: u32 = 0x0000_0200;
-const SERVER_UDP_FLAG_TCPOBFUSCATION: u32 = 0x0000_0400;
 
 const ST_SERVERNAME: u8 = 0x01;
 const ST_DESCRIPTION: u8 = 0x0B;

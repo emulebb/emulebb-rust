@@ -17,14 +17,13 @@ use std::{
 use serde_json::{Map, Value, json};
 
 use super::codec::{
-    OP_DIRECTCALLBACKREQ, OP_FILENOTFOUND, OP_PORTTEST, OP_QUEUEFULL, OP_REASKACK,
-    OP_REASKCALLBACKUDP, OP_REASKFILEPING,
+    OP_DIRECTCALLBACKREQ, OP_FILENOTFOUND, OP_QUEUEFULL, OP_REASKACK, OP_REASKCALLBACKUDP,
+    OP_REASKFILEPING,
 };
 use super::outbound::ClientUdpDatagram;
 use super::transport::ClientUdpSendRole;
 use crate::ed2k_client_udp_obfuscation::deobfuscate_client_udp;
-
-const OP_EMULEPROT_MARKER: u8 = 0xC5;
+use crate::ed2k_wire::{OP_EMULEPROT, OP_PORTTEST};
 
 #[derive(Debug)]
 struct ClientUdpDiagnosticRecord<'a> {
@@ -149,7 +148,7 @@ pub(super) fn dump_client_udp_recv(
     let decoded = decode_client_udp_for_dump(our_user_hash, remote_addr, datagram);
     let transport_mode = decoded.as_ref().map_or_else(
         || {
-            if datagram.first() == Some(&OP_EMULEPROT_MARKER) {
+            if datagram.first() == Some(&OP_EMULEPROT) {
                 "plaintext"
             } else {
                 "unknown"
@@ -220,7 +219,7 @@ fn decode_client_udp_for_dump(
     remote_addr: SocketAddr,
     datagram: &[u8],
 ) -> Option<DecodedClientUdpDatagram> {
-    if datagram.len() >= 2 && datagram[0] == OP_EMULEPROT_MARKER {
+    if datagram.len() >= 2 && datagram[0] == OP_EMULEPROT {
         return Some(DecodedClientUdpDatagram {
             protocol_marker: datagram[0],
             opcode: datagram[1],
@@ -293,7 +292,7 @@ fn client_udp_diagnostic_state(opcode: Option<u8>) -> ClientUdpDiagnosticState {
 
 fn client_udp_protocol_name(protocol_marker: u8) -> &'static str {
     match protocol_marker {
-        OP_EMULEPROT_MARKER => "emule",
+        OP_EMULEPROT => "emule",
         _ => "unknown",
     }
 }

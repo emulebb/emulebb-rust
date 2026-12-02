@@ -18,9 +18,7 @@ use super::codec::{
 #[cfg(feature = "packet-diagnostics")]
 use super::state::ReaskDiagnosticIdentity;
 use crate::ed2k_client_udp_obfuscation::obfuscate_client_udp;
-
-/// The eD2k protocol marker that prefixes client UDP packets (`OP_EMULEPROT`).
-const OP_EMULEPROT: u8 = 0xC5;
+use crate::ed2k_wire::OP_EMULEPROT;
 
 /// A built client-UDP datagram plus the plaintext frame metadata used by packet
 /// diagnostics. `bytes` is the exact on-wire datagram, which may be obfuscated;

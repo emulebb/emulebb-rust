@@ -390,8 +390,8 @@ fn request_sources2_uses_stock_version_options_hash_order() {
 fn port_test_answer_matches_stock_edonkey_ack_shape() {
     let packet = encode_port_test_answer();
 
-    assert_eq!(packet[0], OP_EDONKEYPROT);
-    assert_eq!(packet[5], OP_PORTTEST);
+    assert_eq!(packet[0], 0xE3);
+    assert_eq!(packet[5], 0xFE);
     assert_eq!(&packet[6..], &[0x12]);
 }
 
@@ -399,8 +399,8 @@ fn port_test_answer_matches_stock_edonkey_ack_shape() {
 fn port_test_udp_result_matches_stock_edonkey_shape() {
     let packet = encode_port_test_result(b'1');
 
-    assert_eq!(packet[0], OP_EDONKEYPROT);
-    assert_eq!(packet[5], OP_PORTTEST);
+    assert_eq!(packet[0], 0xE3);
+    assert_eq!(packet[5], 0xFE);
     assert_eq!(&packet[6..], b"1");
 }
 

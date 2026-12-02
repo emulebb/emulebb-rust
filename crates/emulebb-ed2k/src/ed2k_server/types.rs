@@ -15,7 +15,9 @@ use crate::NatManager;
 use emulebb_kad_proto::Ed2kHash;
 
 use crate::{
-    config::Ed2kRuntimeConfig, ed2k_tcp::Ed2kHelloIdentity, ed2k_transfer::Ed2kSharedCatalog,
+    config::Ed2kRuntimeConfig,
+    ed2k_tcp::{EMULE_CRYPT_REQUIRES, Ed2kHelloIdentity},
+    ed2k_transfer::Ed2kSharedCatalog,
     kad_firewall::KadFirewallState,
 };
 
@@ -645,7 +647,6 @@ impl Ed2kFoundSource {
         obfuscation_options: Option<u8>,
         user_hash: Option<[u8; 16]>,
     ) -> bool {
-        const EMULE_CRYPT_REQUIRES: u8 = 0x04;
         !low_id
             && !obfuscation_options
                 .is_some_and(|options| options & EMULE_CRYPT_REQUIRES != 0 && user_hash.is_none())

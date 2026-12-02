@@ -1125,10 +1125,11 @@ fn source_request_encoding_uses_large_file_sentinel() {
 
 #[test]
 fn source_request_opcode_uses_obfuscated_variant_when_supported() {
-    assert_eq!(
-        source_request_opcode(0x01, Some(SERVER_TCP_FLAG_TCPOBFUSCATION)),
-        OP_GETSOURCES_OBFU
-    );
+    // IDCHANGE 0x0400 advertises server TCP obfuscation. The client-login
+    // support and require bits have no such meaning in the server flag word.
+    assert_eq!(source_request_opcode(0x01, Some(0x0400)), 0x23);
+    assert_eq!(source_request_opcode(0x01, Some(0x0200)), 0x19);
+    assert_eq!(source_request_opcode(0x01, Some(0x0800)), 0x19);
     assert_eq!(
         source_request_opcode(0x00, Some(SERVER_TCP_FLAG_TCPOBFUSCATION)),
         OP_GETSOURCES

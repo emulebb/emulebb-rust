@@ -18,15 +18,13 @@ use std::borrow::Cow;
 use std::fmt;
 
 use super::codec::{
-    DirectCallbackReq, OP_DIRECTCALLBACKREQ, OP_FILENOTFOUND, OP_PORTTEST, OP_QUEUEFULL,
-    OP_REASKACK, OP_REASKCALLBACKUDP, OP_REASKFILEPING, ReaskAck, ReaskAckPartStatus,
-    ReaskCallbackUdp, ReaskFilePing, decode_direct_callback_req, decode_reask_ack,
-    decode_reask_callback_udp, decode_reask_file_ping,
+    DirectCallbackReq, OP_DIRECTCALLBACKREQ, OP_FILENOTFOUND, OP_QUEUEFULL, OP_REASKACK,
+    OP_REASKCALLBACKUDP, OP_REASKFILEPING, ReaskAck, ReaskAckPartStatus, ReaskCallbackUdp,
+    ReaskFilePing, decode_direct_callback_req, decode_reask_ack, decode_reask_callback_udp,
+    decode_reask_file_ping,
 };
 use crate::ed2k_client_udp_obfuscation::deobfuscate_client_udp;
-
-/// The eD2k protocol marker that prefixes client UDP packets (`OP_EMULEPROT`).
-const OP_EMULEPROT: u8 = 0xC5;
+use crate::ed2k_wire::{OP_EMULEPROT, OP_PORTTEST};
 
 /// A decoded inbound reask message, discriminated by opcode + role.
 #[derive(Debug, Clone, PartialEq, Eq)]

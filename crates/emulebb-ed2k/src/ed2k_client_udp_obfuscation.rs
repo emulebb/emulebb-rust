@@ -15,7 +15,10 @@
 //!
 //! The reask transport and its tests exercise the shared codec directly.
 
+use emulebb_kad_proto::constants::{OP_KADEMLIAHEADER, OP_KADEMLIAPACKEDPROT};
 use md5::compute as md5_compute;
+
+use crate::ed2k_wire::{OP_EDONKEYPROT, OP_EMULEPROT, OP_PACKEDPROT};
 
 /// `MAGICVALUE_UDP` — the key-material marker byte
 /// (`EncryptedDatagramSocket.cpp` `#define MAGICVALUE_UDP 91`).
@@ -39,11 +42,6 @@ const CRYPT_HEADER_CLEAR_PREFIX: usize = 3;
 // Protocol marker bytes that must never appear as the semi-random first byte:
 // the receiver treats them as "definitely not an encrypted packet" and passes
 // them through plain (`DecryptReceivedClient` early `switch`).
-const OP_EDONKEYPROT: u8 = 0xE3;
-const OP_PACKEDPROT: u8 = 0xD4;
-const OP_EMULEPROT: u8 = 0xC5;
-const OP_KADEMLIAHEADER: u8 = 0xE4;
-const OP_KADEMLIAPACKEDPROT: u8 = 0xE5;
 const OP_UDPRESERVEDPROT1: u8 = 0xA3;
 const OP_UDPRESERVEDPROT2: u8 = 0xB2;
 
