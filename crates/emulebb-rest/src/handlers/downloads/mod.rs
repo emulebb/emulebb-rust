@@ -8,7 +8,7 @@ pub(crate) use browse::{
 };
 pub(crate) use sources::*;
 
-use super::resource::{invalid, item, page};
+use super::resource::{invalid, invalid_cursor, item, page};
 use crate::handlers::prelude::*;
 use axum::{
     body::Bytes,
@@ -62,11 +62,9 @@ fn decode_cursor(value: &str, scope: &str) -> Result<u64, Box<Response>> {
     if !position.bytes().all(|byte| byte.is_ascii_digit())
         || (position.len() > 1 && position.starts_with('0'))
     {
-        return Err(Box::new(invalid("cursor is invalid for this collection")));
+        return Err(Box::new(invalid_cursor()));
     }
-    position
-        .parse()
-        .map_err(|_| Box::new(invalid("cursor is invalid for this collection")))
+    position.parse().map_err(|_| Box::new(invalid_cursor()))
 }
 
 pub(crate) async fn create_download(State(state): State<RestState>, body: Bytes) -> Response {

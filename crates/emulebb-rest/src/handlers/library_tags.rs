@@ -1,7 +1,9 @@
 //! Immutable tag resources and explicit, bounded hash assignment actions.
 
 use super::prelude::*;
-use super::resource::{HashOutcome, decode_cursor, encode_cursor, invalid, item, page};
+use super::resource::{
+    HashOutcome, decode_cursor, encode_cursor, invalid, invalid_cursor, item, page,
+};
 use crate::ErrorCode;
 use axum::{
     body::Bytes,
@@ -145,7 +147,7 @@ async fn list(state: RestState, hash: Option<String>, raw: Option<String>) -> Re
         .as_deref()
         .is_some_and(|name| !emulebb_core::valid_category_name(name))
     {
-        return invalid("cursor is invalid for this collection");
+        return invalid_cursor();
     }
     match state
         .core

@@ -49,7 +49,7 @@ pub(crate) async fn downloads(State(state): State<RestState>, RawQuery(raw): Raw
             .and_then(|value| JobId::new(value).ok())
         {
             Some(id) => Some(id),
-            None => return invalid("cursor is invalid for this collection"),
+            None => return invalid_cursor(),
         },
         Err(error) => return *error,
     };
@@ -108,7 +108,7 @@ async fn evidence(
     if kind == "parts" {
         let after = match after.map(u32::try_from).transpose() {
             Ok(value) => value,
-            Err(_) => return invalid("cursor is invalid for this collection"),
+            Err(_) => return invalid_cursor(),
         };
         return match state.core.download_parts_page(id, after, limit).await {
             Ok(Some(value)) => page(
@@ -124,7 +124,7 @@ async fn evidence(
     }
     let after = match i64::try_from(after.unwrap_or(0)) {
         Ok(value) => value,
-        Err(_) => return invalid("cursor is invalid for this collection"),
+        Err(_) => return invalid_cursor(),
     };
     if kind == "sources" {
         return match state.core.download_sources_page(id, after, limit).await {

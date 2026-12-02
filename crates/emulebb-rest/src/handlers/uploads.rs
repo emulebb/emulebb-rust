@@ -61,7 +61,7 @@ async fn upload_page(state: RestState, raw: Option<String>, waiting: bool) -> Re
             .filter(|id| id.to_string() == value)
         {
             Some(id) => Some(id),
-            None => return super::resource::invalid("cursor is invalid for this collection"),
+            None => return super::resource::invalid_cursor(),
         },
         Ok(None) => None,
         Err(error) => return *error,
