@@ -6,13 +6,17 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{persistence::persistence_error, prelude::*, resource::invalid};
+use super::{
+    persistence::persistence_error,
+    prelude::*,
+    resource::{decode_cursor, encode_cursor, identity, invalid, invalid_cursor, page},
+};
 use crate::ErrorCode;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Paging {
-    offset: Option<usize>,
+    cursor: Option<String>,
     limit: Option<usize>,
     user_hash: Option<String>,
 }
@@ -51,8 +55,13 @@ fn page_window(
     limit: Option<usize>,
 ) -> Result<(usize, usize), Box<Response>> {
     let offset = offset.unwrap_or_default();
-    if offset > 100_000 {
-        return Err(invalid("offset must be between 0 and 100000").into());
+    if offset > emulebb_core::PEER_BROWSE_MAX_OFFSET {
+        return Err(out_of_range_response(
+            "offset",
+            0,
+            emulebb_core::PEER_BROWSE_MAX_OFFSET as u64,
+        )
+        .into());
     }
     let limit = limit.unwrap_or(100);
     if !(1..=200).contains(&limit) {
@@ -83,10 +92,10 @@ pub(crate) async fn known_peers(
         Ok(value) => value,
         Err(error) => return *error,
     };
-    let (offset, limit) = match page_window(query.offset, query.limit) {
-        Ok(page) => page,
-        Err(error) => return *error,
-    };
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=200).contains(&limit) {
+        return out_of_range_response("limit", 1, 200).into_response();
+    }
     let hash = if let Some(value) = query.user_hash {
         let mut hash = [0; 16];
         if hex::decode_to_slice(value, &mut hash).is_err() {
@@ -96,11 +105,25 @@ pub(crate) async fn known_peers(
     } else {
         None
     };
-    match state.core.known_peers(offset, limit + 1, hash).await {
+    let scope = format!("peers:{}", hash.map(hex::encode).unwrap_or_default());
+    let before_id = match query.cursor {
+        Some(cursor) => match decode_cursor(&cursor, &scope).and_then(|value| identity(&value)) {
+            Ok(id) => Some(id),
+            Err(_) => return invalid_cursor(),
+        },
+        None => None,
+    };
+    match state.core.known_peers(before_id, limit + 1, hash).await {
         Ok(mut items) => {
             let has_more = items.len() > limit;
             items.truncate(limit);
-            api_ok(json!({"items":items,"offset":offset,"hasMore":has_more})).into_response()
+            let next = has_more.then(|| {
+                encode_cursor(
+                    &scope,
+                    &items.last().expect("a continued page contains peers").id,
+                )
+            });
+            page(items, next, has_more)
         }
         Err(error) => persistence_error(error),
     }

@@ -15,11 +15,23 @@ it("reads and filters an offline peer's stored browse before queueing a file", a
     connected: false, browseAvailable: false, lastSeenAt: 100, lastAttemptAt: 150,
     lastAttemptStatus: "timeout", lastSuccessfulAt: 120 };
   const file = { fileHash: hash, displayName: "Canary.bin", sizeBytes: 12, directory: "Samples" };
-  const get = vi.spyOn(client, "get").mockImplementation(async (path) =>
-    path.startsWith("peers?") ? { items: [peer], hasMore: false }
-      : { files: [file], total: 1, offset: 0, savedAt: 120 });
+  const get = vi.spyOn(client, "get").mockResolvedValue({ files: [file], total: 1, offset: 0, savedAt: 120 });
+  const getPage = vi.spyOn(client, "getPage").mockImplementation(async (path) => {
+    const continued = path.includes("cursor=");
+    return {
+      data: [continued ? { ...peer, id: "2", endpoint: "192.0.2.21:4662" } : peer],
+      meta: { apiVersion: "v1", nextCursor: continued ? null : "next-page", hasMore: !continued },
+    };
+  });
   const post = vi.spyOn(client, "post").mockResolvedValue({});
   render(<FriendsView client={client} friends={[]} run={async (operation) => { await operation(); }} />);
+  await screen.findByRole("row", { name: /192\.0\.2\.20:4662/ });
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  await screen.findByRole("row", { name: /192\.0\.2\.21:4662/ });
+  expect(getPage).toHaveBeenLastCalledWith("peers?limit=50&cursor=next-page", expect.any(AbortSignal));
+  fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+  await screen.findByRole("row", { name: /192\.0\.2\.20:4662/ });
+  expect(getPage).toHaveBeenLastCalledWith("peers?limit=50", expect.any(AbortSignal));
   fireEvent.click(await screen.findByRole("button", { name: "View saved files" }));
   expect(await screen.findByText("Canary.bin")).toBeVisible();
   expect(post).not.toHaveBeenCalled();

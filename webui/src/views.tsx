@@ -2767,41 +2767,50 @@ type KnownPeer = {
 };
 
 function WelcomePeers(props: { client: RestClient; hash?: string; onBrowse: (peer: KnownPeer) => void }) {
-  const [offset, setOffset] = useState(0);
-  const [page, setPage] = useState<{ items: KnownPeer[]; hasMore: boolean } | null>(null);
+  const [cursors, setCursors] = useState<(string | null)[]>([null]);
+  const cursor = cursors[cursors.length - 1];
+  const [page, setPage] = useState<CursorPage<KnownPeer> | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
+    const signal = controller.signal;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const query = new URLSearchParams({ offset: String(offset), limit: "50" });
+    const query = new URLSearchParams({ limit: "50" });
+    if (cursor) query.set("cursor", cursor);
     if (props.hash) query.set("userHash", props.hash);
     const read = async () => {
       try {
-        const value = await props.client.get<{ items: KnownPeer[]; hasMore: boolean }>(`peers?${query}`);
-        if (active) {
+        const value = await props.client.getPage<KnownPeer>(`peers?${query}`, signal);
+        if (!signal.aborted) {
           setPage(value);
           setError("");
         }
       } catch (caught) {
-        if (active) setError(errorMessage(caught));
+        if (!signal.aborted) setError(errorMessage(caught));
       } finally {
-        if (active) timer = setTimeout(() => void read(), 5_000);
+        if (!signal.aborted) timer = setTimeout(() => void read(), 5_000);
       }
     };
     void read();
-    return () => { active = false; clearTimeout(timer); };
-  }, [props.client, props.hash, offset]);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [props.client, props.hash, cursor]);
+  const navigate = (history: (string | null)[]) => {
+    setPage(null);
+    setError("");
+    setCursors(history);
+  };
+  const next = page?.meta.nextCursor;
   return <section class="panel card">
     <div class="section-title"><h2>{props.hash ? "Friend connections" : "Known Clients"}</h2>
       <div class="row-actions">
-        <button type="button" class="btn" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous</button>
-        <button type="button" class="btn" disabled={!page?.hasMore} onClick={() => setOffset(offset + 50)}>Next</button>
+        <button type="button" class="btn" disabled={cursors.length <= 1} onClick={() => navigate(cursors.slice(0, -1))}>Previous</button>
+        <button type="button" class="btn" disabled={!next} onClick={() => { if (next) navigate([...cursors, next]); }}>Next</button>
       </div>
     </div>
     {error && <p class="notice" role="alert">{error}</p>}
     <TableScroll label="Known clients"><table class="table table-vcenter card-table">
       <thead><tr><th>Peer</th><th>Connection</th><th>Last seen</th><th>Last attempt</th><th>Last successful browse</th><th>Shared files</th></tr></thead>
-      <tbody>{page?.items.map((peer) => <tr key={peer.id}>
+      <tbody>{page?.data.map((peer) => <tr key={peer.id}>
         <td>{peer.friendName || peer.endpoint}<br />{peer.userHash}</td>
         <td>{peer.connected ? "Connected" : "Offline"}</td>
         <td>{new Date(peer.lastSeenAt * 1000).toLocaleString()}</td>
@@ -2812,7 +2821,7 @@ function WelcomePeers(props: { client: RestClient; hash?: string; onBrowse: (pee
           ? <button type="button" class="btn" onClick={() => props.onBrowse(peer)}>{peer.lastSuccessfulAt === null ? "Browse" : "View saved files"}</button>
           : "No browsable session or direct route"}</td>
       </tr>)}
-      {page?.items.length === 0 && <EmptyRow colSpan={6} text="No remembered connections." />}</tbody>
+      {page?.data.length === 0 && <EmptyRow colSpan={6} text="No remembered connections." />}</tbody>
     </table></TableScroll>
   </section>;
 }

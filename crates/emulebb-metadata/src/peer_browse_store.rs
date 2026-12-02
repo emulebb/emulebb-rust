@@ -152,24 +152,30 @@ impl MetadataStore {
     pub fn list_known_peers(
         &self,
         now: i64,
-        offset: usize,
+        before_id: Option<i64>,
         limit: usize,
         hash: Option<[u8; 16]>,
     ) -> Result<Vec<KnownPeer>> {
         let connection = self.connection()?;
+        let filter = if hash.is_some() {
+            "p.user_hash=?3"
+        } else {
+            "?3 IS NULL"
+        };
+        let upper_id = before_id.map_or(i64::MAX, |id| id.saturating_sub(1));
         let mut query = connection.prepare(&format!(
             "SELECT {PEER_COLUMNS} FROM known_peers p LEFT JOIN peer_browse_snapshots s ON s.peer_id=p.id
-             WHERE (?4 IS NULL OR p.user_hash=?4) AND (p.last_seen_at_s >= ?1 OR EXISTS (
+             WHERE {filter} AND p.id <= ?4 AND (p.last_seen_at_s >= ?1 OR EXISTS (
                  SELECT 1 FROM friends f WHERE f.user_hash=p.user_hash AND f.deleted_at_s IS NULL))
-             ORDER BY p.last_seen_at_s DESC, p.id DESC LIMIT ?2 OFFSET ?3"
+             ORDER BY p.id DESC LIMIT ?2"
         ))?;
         Ok(query
             .query_map(
                 params![
                     now.saturating_sub(KNOWN_PEER_AGE_S),
                     i64::try_from(limit)?,
-                    i64::try_from(offset)?,
-                    hash
+                    hash,
+                    upper_id,
                 ],
                 read_peer,
             )?
@@ -380,6 +386,45 @@ impl MetadataStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_id_boundary_survives_recency_changes_insertions_and_anchor_deletion() {
+        let store = MetadataStore::in_memory().unwrap();
+        let endpoint = |port| SocketAddrV4::new("192.0.2.1".parse().unwrap(), port);
+        let hash = [1; 16];
+        let oldest = store
+            .observe_browse_peer(hash, endpoint(4661), true, 100)
+            .unwrap();
+        let anchor = store
+            .observe_browse_peer(hash, endpoint(4662), true, 101)
+            .unwrap();
+        let other = store
+            .observe_browse_peer([2; 16], endpoint(4663), true, 102)
+            .unwrap();
+        let page = |before, filter| {
+            store
+                .list_known_peers(104, before, 3, filter)
+                .unwrap()
+                .into_iter()
+                .map(|peer| peer.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(page(None, Some(hash)), [anchor, oldest]);
+        store
+            .observe_browse_peer(hash, endpoint(4661), true, 103)
+            .unwrap();
+        let newest = store
+            .observe_browse_peer(hash, endpoint(4664), true, 104)
+            .unwrap();
+        assert_eq!(page(None, None), [newest, other, anchor]);
+        store
+            .connection()
+            .unwrap()
+            .execute("DELETE FROM known_peers WHERE id=?1", [anchor])
+            .unwrap();
+        assert_eq!(page(Some(anchor), Some(hash)), [oldest]);
+        assert_eq!(page(Some(anchor), None), [oldest]);
+    }
 
     #[test]
     fn older_peer_observation_preserves_the_route_of_the_newest_observation() {

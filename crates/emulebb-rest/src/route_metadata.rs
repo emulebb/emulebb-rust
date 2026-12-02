@@ -25,7 +25,7 @@ use crate::{
 
 const PAGE: &[&str] = &["offset", "limit"];
 const BROWSE_PAGE: &[&str] = &["offset", "limit", "filter", "directory"];
-const KNOWN_PEERS: &[&str] = &["offset", "limit", "userHash"];
+const KNOWN_PEERS: &[&str] = &["cursor", "limit", "userHash"];
 
 pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) -> Response {
     let method = request.method().as_str().to_owned();
@@ -81,7 +81,16 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
             return query_scalar_error_response(error).into_response();
         }
         if name == "offset"
-            && let Err(error) = parse_bounded_query_value(value, 0, i32::MAX as u64, "offset")
+            && let Err(error) = parse_bounded_query_value(
+                value,
+                0,
+                if allowed_query_fields == BROWSE_PAGE {
+                    emulebb_core::PEER_BROWSE_MAX_OFFSET as u64
+                } else {
+                    i32::MAX as u64
+                },
+                "offset",
+            )
         {
             return query_scalar_error_response(error).into_response();
         }

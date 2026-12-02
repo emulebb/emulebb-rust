@@ -294,7 +294,7 @@ fn seed_recorded_search(store: &emulebb_metadata::MetadataStore, files: &[Indexe
         MetadataObservationOrigin, MetadataSearchData, MetadataSearchProjection,
         MetadataSearchResultFields, MetadataSearchSpec,
     };
-    let mut header = MetadataSearchData {
+    let header = MetadataSearchData {
         parent_search_id: None,
         normalized_query: "paged result".into(),
         spec: MetadataSearchSpec {
@@ -374,7 +374,17 @@ fn seed_recorded_search(store: &emulebb_metadata::MetadataStore, files: &[Indexe
             )
             .unwrap();
     }
-    header.status = "completed".into();
-    header.completed_at_s = Some(1);
-    store.transition_search(session_id, &header, &[]).unwrap();
+    store
+        .transition_search(
+            session_id,
+            &emulebb_metadata::MetadataSearchTransition {
+                status: emulebb_metadata::MetadataSearchStatus::Completed,
+                status_reason: None,
+                resolved_method: None,
+                updated_at_s: header.updated_at_s,
+                completed_at_s: Some(1),
+            },
+            &[],
+        )
+        .unwrap();
 }

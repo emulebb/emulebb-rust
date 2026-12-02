@@ -331,7 +331,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let peers = store
-                    .list_known_peers(unix_seconds(), 0, 2, Some([2; 16]))
+                    .list_known_peers(unix_seconds(), None, 2, Some([2; 16]))
                     .unwrap();
                 if peers.first().is_some_and(|peer| peer.saved_at_s.is_some()) {
                     break;

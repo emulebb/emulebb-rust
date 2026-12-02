@@ -226,7 +226,9 @@ mod shared_file_api;
 mod shared_file_publication;
 mod source_publish;
 mod transfer_control_api;
-pub use peer_browse_api::{KnownPeerView, SavedBrowseFile, SavedBrowsePage};
+pub use peer_browse_api::{
+    KnownPeerView, PEER_BROWSE_MAX_OFFSET, SavedBrowseFile, SavedBrowsePage,
+};
 mod transfer_create_api;
 mod transfer_state_api;
 mod upload_api;

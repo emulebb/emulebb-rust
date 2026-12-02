@@ -4,6 +4,8 @@ use emulebb_ed2k::ed2k_tcp::PeerBrowseStart;
 use emulebb_metadata::{KnownPeer, SavedPeerFile};
 use serde::Serialize;
 
+pub const PEER_BROWSE_MAX_OFFSET: usize = 100_000;
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KnownPeerView {
@@ -51,14 +53,14 @@ pub struct SavedBrowsePage {
 impl EmulebbCore {
     pub async fn known_peers(
         &self,
-        offset: usize,
+        before_id: Option<i64>,
         limit: usize,
         hash: Option<[u8; 16]>,
     ) -> Result<Vec<KnownPeerView>> {
-        ensure!(limit <= 201 && offset <= 100_000, "invalid known peer page");
+        ensure!((1..=201).contains(&limit), "invalid known peer page size");
         let metadata = self.metadata_store.clone();
         let records = tokio::task::spawn_blocking(move || {
-            metadata.list_known_peers(Utc::now().timestamp(), offset, limit, hash)
+            metadata.list_known_peers(Utc::now().timestamp(), before_id, limit, hash)
         })
         .await??;
         let state = self.state.lock().await;
@@ -146,7 +148,7 @@ impl EmulebbCore {
         } = query;
         ensure!(
             (1..=200).contains(&limit)
-                && offset <= 100_000
+                && offset <= PEER_BROWSE_MAX_OFFSET
                 && filter.len() <= 256
                 && directory.as_ref().is_none_or(|value| value.len() <= 4096),
             "invalid saved browse query"

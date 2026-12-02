@@ -85,6 +85,7 @@ CREATE TABLE known_peers (
 ) STRICT;
 
 CREATE INDEX known_peers_by_recency ON known_peers(last_seen_at_s DESC, id DESC);
+CREATE INDEX known_peers_by_user_id ON known_peers(user_hash, id);
 
 CREATE TABLE peer_browse_snapshots (
     peer_id INTEGER PRIMARY KEY REFERENCES known_peers(id) ON DELETE CASCADE,
