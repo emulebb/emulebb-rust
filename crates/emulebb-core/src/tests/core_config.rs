@@ -1128,9 +1128,36 @@ async fn cancelled_actual_startup_before_install_retires_owner_handoff() {
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
         .await
         .unwrap();
+    let nat = tokio::time::timeout(Duration::from_secs(1), core.nat_status())
+        .await
+        .expect("NAT status must remain available during pending startup");
+    assert!(!nat.enabled);
+    let pending = core.status().await.ed2k;
+    assert!(pending.running);
+    assert_eq!(pending.operation_queued, Some(true));
     starting.abort();
     let _ = starting.await;
     assert!(core.ed2k_runtime.lock().await.is_none());
+    let gate = Arc::new(crate::network_api::KadStartupGate::default());
+    *core.kad_startup_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let starting = {
+        let core = Arc::clone(&core);
+        tokio::spawn(async move { core.connect_ed2k().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(1), core.disconnect_ed2k_server())
+        .await
+        .expect("disconnect must not wait for the pending startup")
+        .unwrap();
+    assert!(!status.running);
+    let error = tokio::time::timeout(Duration::from_secs(1), starting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("P2P startup cancelled"));
     *core.kad_startup_gate.lock().unwrap() = None;
     let owner = core
         .persistence_owner

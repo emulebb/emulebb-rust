@@ -479,6 +479,9 @@ pub struct EmulebbCore {
     kad_local_store: Option<Arc<Mutex<KadLocalStore>>>,
     kad_snoop_queue: Option<Arc<Mutex<SnoopQueue>>>,
     ed2k_runtime: Arc<Mutex<Option<Ed2kRuntime>>>,
+    ed2k_startup_serial: Arc<Mutex<()>>,
+    ed2k_stop_generation: Arc<std::sync::atomic::AtomicU64>,
+    ed2k_startup: Arc<parking_lot::Mutex<Option<network_api::PendingEd2kStartup>>>,
     /// Handle for detaching queued download sources onto the UDP reask loop.
     /// `Some` only while connected with `enable_udp_reask`; read by the direct
     /// download driver to detach queued sources. `std::sync::Mutex` so the
@@ -785,6 +788,9 @@ impl EmulebbCore {
             kad_local_store,
             kad_snoop_queue,
             ed2k_runtime: Arc::new(Mutex::new(None)),
+            ed2k_startup_serial: Arc::new(Mutex::new(())),
+            ed2k_stop_generation: Arc::default(),
+            ed2k_startup: Arc::new(parking_lot::Mutex::new(None)),
             ed2k_reask_handle: Arc::new(std::sync::Mutex::new(None)),
             ed2k_reachability,
             ed2k_reachability_authority,
@@ -908,13 +914,20 @@ impl EmulebbCore {
     }
 
     pub async fn nat_status(&self) -> NatStatusSnapshot {
-        if let Some(runtime) = self.ed2k_runtime.lock().await.as_ref() {
-            return runtime.nat.status().await.snapshot();
+        let nat = self.running_nat_manager().await.or_else(|| {
+            self.ed2k_startup
+                .lock()
+                .as_ref()
+                .and_then(network_api::PendingEd2kStartup::nat)
+        });
+        if let Some(nat) = nat {
+            return nat.status().await.snapshot();
         }
         let mut status = emulebb_ed2k::NatStatus::default();
         if let Some(network) = self.ed2k_network.as_ref() {
             status.enabled = network.nat_config.enabled;
             status.bind_ip = network.nat_config.bind_ip.clone();
+            status.pcp_server_ip = network.nat_config.pcp_server_ip.clone();
             status.igd_ip = network.nat_config.igd_ip.clone();
             status.minissdpd_socket = network.nat_config.minissdpd_socket.clone();
             status.ssdp_local_port = network.nat_config.ssdp_local_port;
@@ -923,10 +936,19 @@ impl EmulebbCore {
         status.snapshot()
     }
 
+    async fn running_nat_manager(&self) -> Option<Arc<NatManager>> {
+        self.ed2k_runtime
+            .lock()
+            .await
+            .as_ref()
+            .map(|runtime| Arc::clone(&runtime.nat))
+    }
+
     pub async fn refresh_nat_status(&self) -> NatStatusSnapshot {
-        if let Some(runtime) = self.ed2k_runtime.lock().await.as_ref() {
-            return runtime.nat.refresh_now().await.snapshot();
-        }
+        let Some(nat) = self.running_nat_manager().await else {
+            return self.nat_status().await;
+        };
+        nat.refresh_now().await;
         self.nat_status().await
     }
 
@@ -3106,13 +3128,24 @@ impl EmulebbCore {
         (connected, connecting, live)
     }
 
+    fn p2p_start_is_pending(&self) -> bool {
+        self.ed2k_startup
+            .lock()
+            .as_ref()
+            .is_some_and(network_api::PendingEd2kStartup::is_active)
+    }
+
     async fn ed2k_status(&self) -> NetworkStatus {
         let server_state = {
             let Ok(runtime_guard) = self.ed2k_runtime.try_lock() else {
                 return ed2k_starting_status();
             };
             let Some(runtime) = runtime_guard.as_ref() else {
-                return ed2k_stopped_status();
+                return if self.p2p_start_is_pending() {
+                    ed2k_starting_status()
+                } else {
+                    ed2k_stopped_status()
+                };
             };
             if !runtime.server_control.is_enabled() {
                 return ed2k_stopped_status();
@@ -3162,7 +3195,11 @@ impl EmulebbCore {
                 .map(|runtime| (runtime.dht.clone(), Arc::clone(&runtime.kad_firewall)))
         };
         let Some((dht, kad_firewall)) = runtime_snapshot else {
-            return kad_status_from_running(manual_running);
+            return if self.p2p_start_is_pending() {
+                kad_starting_status(manual_running)
+            } else {
+                kad_status_from_running(manual_running)
+            };
         };
         let contact_count = dht.routing_table_size() as u32;
         let connected = dht.is_bootstrapped();
