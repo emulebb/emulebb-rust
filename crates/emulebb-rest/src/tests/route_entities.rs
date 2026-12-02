@@ -608,10 +608,19 @@ async fn search_to_download_flow_uses_recorded_network_observation() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
+    let location = response.headers()["location"].to_str().unwrap().to_owned();
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert!(value["data"]["id"].is_string());
     let admitted_id = value["data"]["id"].clone();
+    assert_eq!(
+        location,
+        format!("/api/v1/downloads/{}", admitted_id.as_str().unwrap())
+    );
+    assert_eq!(
+        request(&app, "GET", &location, None).await.0,
+        StatusCode::OK
+    );
     assert_eq!(value["data"]["sizeBytes"], 84);
     assert_eq!(value["data"]["hash"], "00112233445566778899aabbccddeeff");
 
@@ -630,6 +639,7 @@ async fn search_to_download_flow_uses_recorded_network_observation() {
         .await
         .unwrap();
     assert_eq!(duplicate.status(), StatusCode::OK);
+    assert!(!duplicate.headers().contains_key("location"));
     let body = to_bytes(duplicate.into_body(), usize::MAX).await.unwrap();
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["data"]["id"], admitted_id);

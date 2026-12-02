@@ -114,14 +114,7 @@ pub(crate) async fn download_search_result(
         .download_search_result(&search_id, &result_id, request)
         .await
     {
-        Ok(Some((created, download))) => super::resource::item(
-            if created {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            },
-            &*download,
-        ),
+        Ok(Some((created, download))) => super::downloads::creation_response(created, &download),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
             ErrorCode::NotFound,

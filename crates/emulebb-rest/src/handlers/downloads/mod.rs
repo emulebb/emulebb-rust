@@ -16,7 +16,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use emulebb_core::{DownloadCreate, DownloadPatchError, DownloadUpdate, JobId};
+use emulebb_core::{DownloadCreate, DownloadPatchError, DownloadSummary, DownloadUpdate, JobId};
 use serde::{Deserialize, Serialize};
 
 fn missing() -> Response {
@@ -73,16 +73,23 @@ pub(crate) async fn create_download(State(state): State<RestState>, body: Bytes)
         Err(error) => return *error,
     };
     match state.core.create_download(request).await {
-        Ok((created, value)) => item(
-            if created {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            },
-            &*value,
-        ),
+        Ok((created, value)) => creation_response(created, &value),
         Err(error) => download_creation_error(error),
     }
+}
+
+pub(super) fn creation_response(created: bool, download: &DownloadSummary) -> Response {
+    if !created {
+        return item(StatusCode::OK, download);
+    }
+    let mut response = item(StatusCode::CREATED, download);
+    response.headers_mut().insert(
+        axum::http::header::LOCATION,
+        format!("/api/v1/downloads/{}", download.id)
+            .parse()
+            .expect("allocated download identity is a valid path"),
+    );
+    response
 }
 pub(crate) async fn download(State(state): State<RestState>, Path(id): Path<String>) -> Response {
     let id = match job_id(&id) {

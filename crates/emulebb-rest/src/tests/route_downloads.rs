@@ -84,10 +84,21 @@ async fn stream_baseline_precedes_identity_only_create_and_remove_notifications(
 }
 
 async fn create(app: &Router, hash: u8, size: Option<u64>, intent: &str) -> Value {
-    let (status,value)=request(app,"POST","/api/v1/downloads",Some(json!({
+    let response=request_response(app,"POST","/api/v1/downloads",Some(json!({
         "source":{"type":"content","hash":format!("{hash:02x}").repeat(16),"name":"Sample.bin","sizeBytes":size},"intent":intent
     }))).await;
-    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let location = response.headers()["location"].to_str().unwrap().to_owned();
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        location,
+        format!(
+            "/api/v1/downloads/{}",
+            value["data"]["id"].as_str().unwrap()
+        )
+    );
+    assert_eq!(request(app, "GET", &location, None).await.0, StatusCode::OK);
     value["data"].clone()
 }
 
@@ -100,10 +111,13 @@ async fn creation_uses_durable_ids_and_preserves_active_duplicate_fields() {
     assert_eq!(first["progress"], Value::Null);
     assert_eq!(first["intent"], "stopped");
     assert!(first["createdAt"].as_i64().unwrap() < 10_000_000_000);
-    let (status,duplicate)=request(&app,"POST","/api/v1/downloads",Some(json!({
+    let duplicate=request_response(&app,"POST","/api/v1/downloads",Some(json!({
         "source":{"type":"content","hash":"31".repeat(16),"name":"Other.bin","sizeBytes":32},"intent":"started"
     }))).await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(duplicate.status(), StatusCode::OK);
+    assert!(!duplicate.headers().contains_key("location"));
+    let bytes = to_bytes(duplicate.into_body(), 4096).await.unwrap();
+    let duplicate: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(duplicate["data"], first);
 }
 
