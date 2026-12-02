@@ -57,6 +57,24 @@ export function formatBytes(value?: number | null): string {
   return `${scaled >= 10 || unit === 0 ? scaled.toFixed(0) : scaled.toFixed(1)} ${units[unit]}`;
 }
 
+export function formatExactSearchBytes(value: string): string {
+  const bytes = BigInt(value);
+  if (bytes < 1024n) return bytes + " B";
+
+  const units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+  let scale = 1024n;
+  let unit = 0;
+  while (bytes >= scale * 1024n) {
+    scale *= 1024n;
+    unit += 1;
+  }
+  if (bytes >= 10n * scale) {
+    return (bytes + scale / 2n) / scale + " " + units[unit];
+  }
+  const tenths = (bytes * 10n + scale / 2n) / scale;
+  return tenths / 10n + "." + tenths % 10n + " " + units[unit];
+}
+
 export function firewallLabel(value: boolean | null | undefined): string {
   if (value === true) {
     return "firewalled";

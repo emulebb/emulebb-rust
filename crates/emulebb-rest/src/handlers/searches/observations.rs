@@ -72,7 +72,7 @@ fn observation_response(member: &MetadataSearchResultObservation) -> serde_json:
         "id":member.observation.receipt.observation_id.to_string(),
         "origin":event.origin.as_str(),"reporterEndpoint":event.reporter_endpoint,
         "rawName":m.name,"normalizedName":m.name.as_deref().map(emulebb_core::normalize_ed2k_file_name),
-        "sizeBytes":event.claim.size_bytes,"sources":m.source_count,"completeSources":m.complete_source_count,
+        "sizeBytes":event.claim.size_bytes.map(|size| size.to_string()),"sources":m.source_count,"completeSources":m.complete_source_count,
         "sourceClientId":m.source_client_id,"sourceClientPort":m.source_client_port,"fileType":m.file_type,
         "media":{"artist":m.media_artist,"album":m.media_album,"title":m.media_title,
             "lengthSeconds":m.media_length_seconds,"bitrateKbps":m.media_bitrate_kbps,"codec":m.media_codec},

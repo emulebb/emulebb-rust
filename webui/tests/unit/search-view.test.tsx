@@ -23,7 +23,7 @@ describe("SearchView", () => {
     const resultPage: CursorPage<SearchResult> = {
       data: ["First", "Second", "Third", "Unselected"].map((name, index) => ({
         id: String(index + 11), hash: String(index + 1).repeat(32), displayName: name,
-        sizeBytes: 1, reportedSourceCounts: null, local: emptySearchLocalEvidence
+        sizeBytes: "1", reportedSourceCounts: null, local: emptySearchLocalEvidence
       })),
       meta: { apiVersion: "v1", nextCursor: null, hasMore: false }
     };
@@ -70,7 +70,7 @@ describe("SearchView", () => {
       resultCount: 1,
 
     };
-    const resultPage: CursorPage<SearchResult> = { data: [{ id: "11", hash, displayName: "Sample.bin", sizeBytes: 1,
+    const resultPage: CursorPage<SearchResult> = { data: [{ id: "11", hash, displayName: "Sample.bin", sizeBytes: "1",
       reportedSourceCounts: null,
       local: { ...emptySearchLocalEvidence, inLibrary: true, lastCancellation: { downloadId: "3", cancelledAt: 100 } } }],
       meta: { apiVersion: "v1", nextCursor: "next", hasMore: true } };
@@ -130,7 +130,7 @@ describe("SearchView", () => {
     };
     const resultPage: CursorPage<SearchResult> = { data: [
         { id: "11", hash: "00112233445566778899aabbccddeeff", displayName: "Result 101.bin", sizeBytes: null, reportedSourceCounts: null, local: emptySearchLocalEvidence },
-        { id: "12", hash: "ffeeddccbbaa99887766554433221100", displayName: "Result 102.bin", sizeBytes: 0, reportedSourceCounts: null, local: emptySearchLocalEvidence }
+        { id: "12", hash: "ffeeddccbbaa99887766554433221100", displayName: "Result 102.bin", sizeBytes: "0", reportedSourceCounts: null, local: emptySearchLocalEvidence }
       ], meta: { apiVersion: "v1", nextCursor: "next", hasMore: true } };
 
     render(
@@ -206,7 +206,7 @@ describe("SearchView", () => {
         id: "13",
         hash: "00112233445566778899aabbccddeeff",
         displayName: "Primary.flac",
-        sizeBytes: 4096,
+        sizeBytes: "4096",
         local: { ...emptySearchLocalEvidence, inLibrary: true, onDisk: true, shared: true, downloadId: "8",
           lastCompletedAt: 200, lastCancellation: { downloadId: "3", cancelledAt: 100 } },
         sources: 12,
@@ -298,7 +298,7 @@ describe("SearchView collection control", () => {
     const post = vi.spyOn(client, "post").mockResolvedValue(undefined);
     const onDeleted = vi.fn();
     const search: SearchItem = { id:"9007199254740993",query:"sample",status:"running",resultCount:1 };
-    const page: CursorPage<SearchResult> = {data:[{id:"11",hash:"11".repeat(16),displayName:"Sample.bin",sizeBytes:4096,reportedSourceCounts:null,local:emptySearchLocalEvidence}],meta:{apiVersion:"v1",nextCursor:null,hasMore:false}};
+    const page: CursorPage<SearchResult> = {data:[{id:"11",hash:"11".repeat(16),displayName:"Sample.bin",sizeBytes:"4096",reportedSourceCounts:null,local:emptySearchLocalEvidence}],meta:{apiVersion:"v1",nextCursor:null,hasMore:false}};
     const props = {
       searches:[search],selectedSearch:search,selectedSearchId:search.id,
       resultPage:page,resultCursor:null,sessionCursor:null,sessionNextCursor:null,
@@ -324,7 +324,7 @@ describe("SearchView linked creation", () => {
   it("prefills editable criteria and posts an exact parent ID through normal creation", async () => {
     const client=new RestClient();
     const search: SearchItem={id:"9007199254740993",query:"Parent query",requestedMethod:"server",type:"audio",status:"stopped",resultCount:12,
-      criteria:{extension:"flac",minSizeBytes:1024,minBitrateKbps:192,artist:"Sample Artist"}};
+      criteria:{extension:"flac",minSizeBytes:"9007199254740993",maxSizeBytes:"18446744073709551615",minBitrateKbps:192,artist:"Sample Artist"}};
     const created: SearchItem={id:"9007199254740994",parentSearchId:search.id,query:"Edited query",status:"queued",resultCount:0};
     const post=vi.spyOn(client,"post").mockResolvedValue(created);
     const onCreated=vi.fn();
@@ -344,7 +344,7 @@ describe("SearchView linked creation", () => {
     fireEvent.submit(input.closest("form")!);
     await waitFor(()=>expect(post).toHaveBeenCalledWith("searches",expect.objectContaining({
       query:"Edited query",parentSearchId:"9007199254740993",method:"server",type:"audio",
-      extension:"flac",minSizeBytes:1024,minBitrateKbps:192,artist:"Sample Artist"
+      extension:"flac",minSizeBytes:"9007199254740993",maxSizeBytes:"18446744073709551615",minBitrateKbps:192,artist:"Sample Artist"
     })));
     expect(onCreated).toHaveBeenCalledWith(created);
     await waitFor(()=>expect(screen.queryByText(`New search linked to #${search.id}`)).toBeNull());

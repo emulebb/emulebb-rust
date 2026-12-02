@@ -431,7 +431,7 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
         IndexedFile {
             ed2k_hash: "11".repeat(16),
             name: "Alpha.bin".into(),
-            size_bytes: 42,
+            size_bytes: 9_007_199_254_740_993,
             content_type: "pro".into(),
             availability_score: 2,
         },
@@ -445,7 +445,7 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
         IndexedFile {
             ed2k_hash: "33".repeat(16),
             name: "Gamma.bin".into(),
-            size_bytes: 126,
+            size_bytes: u64::MAX,
             content_type: "pro".into(),
             availability_score: 4,
         },
@@ -475,6 +475,19 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(first["data"][0]["displayName"], "Alpha.bin");
+    assert_eq!(first["data"][0]["sizeBytes"], "9007199254740993");
+    let (status, by_size) = request(
+        &app,
+        "GET",
+        &format!("{path}?sort=sizeBytes&order=asc"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_size["data"][0]["sizeBytes"], "84");
+    assert_eq!(by_size["data"][1]["sizeBytes"], "9007199254740993");
+    assert_eq!(by_size["data"][2]["sizeBytes"], "18446744073709551615");
+
     assert_eq!(first["meta"]["hasMore"], true);
     let cursor = first["meta"]["nextCursor"].as_str().unwrap();
     assert!(cursor.len() <= 512);
@@ -589,7 +602,7 @@ async fn search_to_download_flow_uses_recorded_network_observation() {
     let items = value["data"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert_ne!(items[0]["id"], items[1]["id"]);
-    let result_id = items.iter().find(|item| item["sizeBytes"] == 84).unwrap()["id"]
+    let result_id = items.iter().find(|item| item["sizeBytes"] == "84").unwrap()["id"]
         .as_str()
         .unwrap()
         .to_owned();

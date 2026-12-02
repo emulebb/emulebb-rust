@@ -75,6 +75,7 @@ import {
   identityNameError,
   firewallLabel,
   formatBytes,
+  formatExactSearchBytes,
   formatDurationMs,
   formatKiBRate,
   formatPercent,
@@ -802,6 +803,7 @@ export function SearchView(props: SearchViewProps) {
   };
   const resultLoading = Boolean(props.selectedSearchId) && !props.resultPage && !props.readError;
   const searchQueryError = searchQueryValidationError(query);
+  const searchSizeError = searchSizeValidationError(minSizeBytes, maxSizeBytes);
   const displayedStatus = displayedSearch?.status ?? "unknown";
   const searchProgress = displayedSearch?.progress;
   const searchPhaseLabel = searchProgress?.phase
@@ -819,8 +821,8 @@ export function SearchView(props: SearchViewProps) {
   const criteria = displayedSearch?.criteria;
   const criteriaRows = [
     criteria?.extension ? ["Extension", `.${criteria.extension.replace(/^\./, "")}`] : null,
-    criteria?.minSizeBytes != null ? ["Minimum size", formatBytes(criteria.minSizeBytes)] : null,
-    criteria?.maxSizeBytes != null ? ["Maximum size", formatBytes(criteria.maxSizeBytes)] : null,
+    criteria?.minSizeBytes != null ? ["Minimum size", formatExactSearchBytes(criteria.minSizeBytes)] : null,
+    criteria?.maxSizeBytes != null ? ["Maximum size", formatExactSearchBytes(criteria.maxSizeBytes)] : null,
     criteria?.minAvailability != null ? ["Minimum sources", String(criteria.minAvailability)] : null,
     criteria?.minCompleteSources != null ? ["Minimum complete", String(criteria.minCompleteSources)] : null,
     criteria?.minBitrateKbps != null ? ["Minimum bitrate", `${criteria.minBitrateKbps.toLocaleString()} kbps`] : null,
@@ -833,7 +835,7 @@ export function SearchView(props: SearchViewProps) {
 
   const startSearch = async () => {
     const normalizedQuery = normalizeSearchQuery(query);
-    const error = searchQueryValidationError(query);
+    const error = searchQueryError ?? searchSizeError;
     if (error) {
       throw new Error(error);
     }
@@ -843,8 +845,8 @@ export function SearchView(props: SearchViewProps) {
       method,
       type: fileType,
       ...(extension.trim() ? { extension: extension.trim() } : {}),
-      ...(minSizeBytes ? { minSizeBytes: Number(minSizeBytes) } : {}),
-      ...(maxSizeBytes ? { maxSizeBytes: Number(maxSizeBytes) } : {}),
+      ...(minSizeBytes ? { minSizeBytes } : {}),
+      ...(maxSizeBytes ? { maxSizeBytes } : {}),
       ...(minAvailability ? { minAvailability: Number(minAvailability) } : {}),
       ...(minCompleteSources ? { minCompleteSources: Number(minCompleteSources) } : {}),
       ...(minBitrateKbps ? { minBitrateKbps: Number(minBitrateKbps) } : {}),
@@ -868,8 +870,8 @@ export function SearchView(props: SearchViewProps) {
     setMethod(displayedSearch.requestedMethod ?? "automatic");
     setFileType(displayedSearch.type ?? "");
     setExtension(source?.extension ?? "");
-    setMinSizeBytes(numberText(source?.minSizeBytes));
-    setMaxSizeBytes(numberText(source?.maxSizeBytes));
+    setMinSizeBytes(source?.minSizeBytes ?? "");
+    setMaxSizeBytes(source?.maxSizeBytes ?? "");
     setMinAvailability(numberText(source?.minAvailability));
     setMinCompleteSources(numberText(source?.minCompleteSources));
     setMinBitrateKbps(numberText(source?.minBitrateKbps));
@@ -901,7 +903,7 @@ export function SearchView(props: SearchViewProps) {
       </div>
       <form class="workflow-search-form" onSubmit={(event) => {
         event.preventDefault();
-        if (!searchQueryError) {
+        if (!searchQueryError && !searchSizeError) {
           void props.run(startSearch, "Search started", { refresh: false });
         }
       }}>
@@ -924,7 +926,7 @@ export function SearchView(props: SearchViewProps) {
             <option value="pro">Program</option>
             <option value="emulecollection">eMule collection</option>
           </select>
-          <button class="btn" type="submit" disabled={!normalizeSearchQuery(query) || Boolean(searchQueryError)}><Search size={16} />Start</button>
+          <button class="btn" type="submit" disabled={!normalizeSearchQuery(query) || Boolean(searchQueryError || searchSizeError)}><Search size={16} />Start</button>
         </div>
         {parentSearchId && <div class="form-row"><span>New search linked to #{parentSearchId}</span>
           <button class="btn" type="button" onClick={() => setParentSearchId(null)}>Clear link</button></div>}
@@ -933,8 +935,8 @@ export function SearchView(props: SearchViewProps) {
           <legend>Advanced search filters</legend>
           <div class="form-row">
             <input class="form-control" value={extension} maxlength={256} placeholder="Extension" onInput={(event) => setExtension(event.currentTarget.value)} />
-            <input class="form-control" type="number" min="0" step="1" value={minSizeBytes} placeholder="Minimum bytes" onInput={(event) => setMinSizeBytes(event.currentTarget.value)} />
-            <input class="form-control" type="number" min="0" step="1" value={maxSizeBytes} placeholder="Maximum bytes" onInput={(event) => setMaxSizeBytes(event.currentTarget.value)} />
+            <input class="form-control" type="text" inputMode="numeric" value={minSizeBytes} placeholder="Minimum bytes" onInput={(event) => setMinSizeBytes(event.currentTarget.value)} />
+            <input class="form-control" type="text" inputMode="numeric" value={maxSizeBytes} placeholder="Maximum bytes" onInput={(event) => setMaxSizeBytes(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" max="1000000" step="1" value={minAvailability} placeholder="Minimum sources" onInput={(event) => setMinAvailability(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" max="1000000" step="1" value={minCompleteSources} placeholder="Minimum complete sources" onInput={(event) => setMinCompleteSources(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" max="4294967295" step="1" value={minBitrateKbps} placeholder="Minimum bitrate (kbps)" onInput={(event) => setMinBitrateKbps(event.currentTarget.value)} />
@@ -944,6 +946,7 @@ export function SearchView(props: SearchViewProps) {
             <input class="form-control" value={album} maxlength={256} placeholder="Album" onInput={(event) => setAlbum(event.currentTarget.value)} />
             <input class="form-control" value={artist} maxlength={256} placeholder="Artist" onInput={(event) => setArtist(event.currentTarget.value)} />
           </div>
+          {searchSizeError && <p class="field-error">{searchSizeError}</p>}
         </fieldset>
       </form>
       {(orderedSearches.length > 0 || displayedSearch != null) && (
@@ -1129,7 +1132,7 @@ export function SearchView(props: SearchViewProps) {
                   {mediaSummary && <span class="search-result-media">{mediaSummary}</span>}
                   {result.aichHash && <span class="search-result-aich">AICH: {result.aichHash}</span>}
                 </td>
-                <td class="search-result-number">{result.sizeBytes === null ? "Unknown" : formatBytes(result.sizeBytes)}</td>
+                <td class="search-result-number" title={result.sizeBytes === null ? undefined : result.sizeBytes + " bytes"}>{result.sizeBytes === null ? "Unknown" : formatExactSearchBytes(result.sizeBytes)}</td>
                 <td class="search-result-number">
                   <SourceCountPair counts={result.reportedSourceCounts} />
                 </td>
@@ -3001,6 +3004,16 @@ function friendNameError(value: string): string | undefined {
 
 export function normalizeSearchQuery(value: string): string {
   return value.split(/[ \t\n\r\f]+/).filter(Boolean).join(" ");
+}
+
+function searchSizeValidationError(min: string, max: string): string | undefined {
+  const maximum = 18446744073709551615n;
+  for (const value of [min, max]) {
+    if (value && (!/^(0|[1-9][0-9]{0,19})(?![\s\S])/.test(value) || BigInt(value) > maximum)) {
+      return "Enter a byte count from 0 to 18446744073709551615 without leading zeros.";
+    }
+  }
+  return min && max && BigInt(max) < BigInt(min) ? "Maximum bytes must be at least minimum bytes." : undefined;
 }
 
 export function searchQueryValidationError(value: string): string | undefined {

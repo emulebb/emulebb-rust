@@ -4,7 +4,7 @@ import { Download, Ellipsis, Search } from "lucide-preact";
 import type { SearchItem } from "./api";
 import type { Appearance, AppearancePreference } from "./appearance";
 import { UpdateWarning } from "./components";
-import { formatBytes, formatProgress } from "./format";
+import { formatBytes, formatExactSearchBytes, formatProgress } from "./format";
 import { SearchLocalDetails, SearchLocalLabels } from "./searchLocalEvidence";
 import { pathForRoute, type AppRoute, type Tab } from "./routes";
 import {
@@ -269,7 +269,7 @@ export function MobileSearch(props: SearchViewProps) {
         <SearchLocalLabels local={result.local} />
         <PhoneSearchLocalDetails client={props.client} local={result.local} />
         <div class="phone-card-meta">
-          <span>{result.sizeBytes === null ? "Unknown size" : formatBytes(result.sizeBytes)}</span>
+          <span title={result.sizeBytes === null ? undefined : result.sizeBytes + " bytes"}>{result.sizeBytes === null ? "Unknown size" : formatExactSearchBytes(result.sizeBytes)}</span>
           <span title="Reported complete and partial source estimates from one search observation">Seeds / Peers <SourceCountPair counts={result.reportedSourceCounts} /></span>
           {typeof status === "string" ? <span class="phone-queued">Queued</span>
             : <button type="button" class="phone-primary" disabled={typeof status === "symbol" || !props.selectedSearchId}

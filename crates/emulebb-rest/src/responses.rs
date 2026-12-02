@@ -436,8 +436,9 @@ pub(crate) fn search_header_response(
     json!({"id":header.id.to_string(),"parentSearchId":data.parent_search_id.map(|id|id.to_string()),"query":spec.query,"requestedMethod":spec.method,
         "resolvedMethod":data.resolved_method,"type":spec.file_type,"status":data.status,"statusReason":data.status_reason,
         "progress":progress,"resultCount":header.result_count,"createdAt":data.created_at_s,"updatedAt":data.updated_at_s,"completedAt":data.completed_at_s,
-        "criteria":{"extension":spec.extension,"minSizeBytes":spec.min_size_bytes,"maxSizeBytes":spec.max_size_bytes,
-            "minAvailability":spec.min_availability,"minCompleteSources":spec.min_complete_sources,"minBitrateKbps":spec.min_bitrate_kbps,
+        "criteria":{"extension":spec.extension,"minSizeBytes":spec.min_size_bytes.map(|size| size.to_string()),
+            "maxSizeBytes":spec.max_size_bytes.map(|size| size.to_string()),"minAvailability":spec.min_availability,
+            "minCompleteSources":spec.min_complete_sources,"minBitrateKbps":spec.min_bitrate_kbps,
             "minLengthSeconds":spec.min_length_seconds,"codec":spec.codec,"title":spec.title,"album":spec.album,"artist":spec.artist}})
 }
 pub(crate) fn search_summary_response(
@@ -446,7 +447,7 @@ pub(crate) fn search_summary_response(
 ) -> Value {
     let s = &row.summary;
     json!({"id":row.claim_id.to_string(),"searchId":session.to_string(),"hash":row.file_hash,"displayName":s.name,
-        "sizeBytes":row.size_bytes,"sources":s.source_count,"completeSources":s.complete_source_count,
+        "sizeBytes":row.size_bytes.map(|size| size.to_string()),"sources":s.source_count,"completeSources":s.complete_source_count,
         "reportedSourceCounts":row.reported_source_counts.map(|counts|json!({"completeSources":counts.complete_sources,"partialSources":counts.partial_sources})),
         "fileType":s.file_type,"media":{"artist":s.media_artist,"album":s.media_album,"title":s.media_title,
             "lengthSeconds":s.media_length_seconds,"bitrateKbps":s.media_bitrate_kbps,"codec":s.media_codec},
@@ -461,8 +462,8 @@ pub(crate) fn search_summary_response(
 fn search_criteria_response(spec: &SearchSpec) -> Value {
     json!({
         "extension": spec.extension,
-        "minSizeBytes": spec.min_size_bytes,
-        "maxSizeBytes": spec.max_size_bytes,
+        "minSizeBytes": spec.min_size_bytes.map(|size| size.to_string()),
+        "maxSizeBytes": spec.max_size_bytes.map(|size| size.to_string()),
         "minAvailability": spec.min_availability,
         "minCompleteSources": spec.min_complete_sources,
         "minBitrateKbps": spec.min_bitrate_kbps,

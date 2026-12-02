@@ -244,12 +244,14 @@ export type SearchLocalEvidence = {
   lastCancellation: { downloadId: string; cancelledAt: number } | null;
 };
 
+export type SearchSizeBytes = string;
+
 export type SearchResult = {
   id: string;
   searchId?: string;
   hash: string;
   displayName: string;
-  sizeBytes: number | null;
+  sizeBytes: SearchSizeBytes | null;
   sources?: number;
   completeSources?: number;
   reportedSourceCounts: SourceCounts | null;
@@ -271,7 +273,7 @@ export type SearchObservation = {
   comment: string | null;
   rawName: string | null;
   normalizedName: string | null;
-  sizeBytes: number | null;
+  sizeBytes: SearchSizeBytes | null;
   sources: number | null;
   completeSources: number | null;
   sourceClientId: number | null;
@@ -290,8 +292,8 @@ export type SearchObservation = {
 
 export type SearchCriteria = {
   extension?: string;
-  minSizeBytes?: number | null;
-  maxSizeBytes?: number | null;
+  minSizeBytes?: SearchSizeBytes | null;
+  maxSizeBytes?: SearchSizeBytes | null;
   minAvailability?: number | null;
   minCompleteSources?: number | null;
   minBitrateKbps?: number | null;

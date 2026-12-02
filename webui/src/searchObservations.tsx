@@ -139,7 +139,7 @@ export function SearchObservations(props: {
           <td>{row.origin}<br />{row.reporterEndpoint ?? "Unknown reporter"}</td>
           <td>{row.rawName ?? "Unreported"}
             <details><summary>Reported metadata</summary><dl>
-              <dt>Size</dt><dd>{row.sizeBytes === null ? "Unknown" : `${row.sizeBytes.toLocaleString()} bytes`}</dd>
+              <dt>Size</dt><dd>{row.sizeBytes === null ? "Unknown" : `${BigInt(row.sizeBytes).toLocaleString()} bytes`}</dd>
               <dt>Type</dt><dd>{row.fileType ?? "Unreported"}</dd>
               <dt>Artist</dt><dd>{row.media.artist ?? "Unreported"}</dd>
               <dt>Album</dt><dd>{row.media.album ?? "Unreported"}</dd>

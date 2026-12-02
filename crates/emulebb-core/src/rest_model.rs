@@ -239,9 +239,9 @@ pub struct SearchSpec {
     pub r#type: String,
     #[serde(default)]
     pub extension: String,
-    #[serde(default)]
+    #[serde(default, with = "crate::rest_model_serde::optional_search_size")]
     pub min_size_bytes: Option<u64>,
-    #[serde(default)]
+    #[serde(default, with = "crate::rest_model_serde::optional_search_size")]
     pub max_size_bytes: Option<u64>,
     #[serde(default)]
     pub min_availability: Option<u32>,
@@ -259,6 +259,15 @@ pub struct SearchSpec {
     pub album: String,
     #[serde(default)]
     pub artist: String,
+}
+
+pub const SEARCH_SIZE_VALUE_DESCRIPTION: &str =
+    "a canonical unsigned 64-bit decimal string or null";
+
+/// Parse exact native search byte counts without accepting alternate spellings.
+pub fn parse_search_size(value: &str) -> Option<u64> {
+    let size = value.parse::<u64>().ok()?;
+    (size.to_string() == value).then_some(size)
 }
 
 pub fn normalize_search_input(query: &str) -> String {
@@ -293,8 +302,6 @@ impl SearchSpec {
             .trim()
             .trim_start_matches('.')
             .to_ascii_lowercase();
-        self.min_size_bytes = self.min_size_bytes.filter(|value| *value != 0);
-        self.max_size_bytes = self.max_size_bytes.filter(|value| *value != 0);
         self.min_availability = self.min_availability.filter(|value| *value != 0);
         self.min_complete_sources = self.min_complete_sources.filter(|value| *value != 0);
         self.min_bitrate_kbps = self.min_bitrate_kbps.filter(|value| *value != 0);

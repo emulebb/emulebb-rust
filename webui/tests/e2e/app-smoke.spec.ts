@@ -71,8 +71,8 @@ test("Search marks acknowledged downloads across results and clears the label af
     if (path === "searches/1") return route.fulfill({ json: { data: search } });
     if (path === "searches/1/results") return route.fulfill({ json: {
       data: [
-        { id: "11", hash: job.hash, displayName: "Sample result", sizeBytes: job.sizeBytes, reportedSourceCounts: null, local: emptySearchLocalEvidence },
-        { id: "12", hash: job.hash.toUpperCase(), displayName: "Other sample result", sizeBytes: job.sizeBytes, reportedSourceCounts: null, local: emptySearchLocalEvidence }
+        { id: "11", hash: job.hash, displayName: "Sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), reportedSourceCounts: null, local: emptySearchLocalEvidence },
+        { id: "12", hash: job.hash.toUpperCase(), displayName: "Other sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), reportedSourceCounts: null, local: emptySearchLocalEvidence }
       ],
       meta: pageMeta
     } });
@@ -126,8 +126,8 @@ test("Search marks acknowledged downloads across results and clears the label af
 test("Search refresh keeps results visible and reads once per cadence despite event bursts", async ({ page }) => {
   const search = { id: "1", query: "Sample", status: "running", resultCount: 2 };
   const results = [
-    { id: "11", hash: "11".repeat(16), displayName: "First sample", sizeBytes: 1, reportedSourceCounts: null, local: emptySearchLocalEvidence },
-    { id: "12", hash: "22".repeat(16), displayName: "Second sample", sizeBytes: 2, reportedSourceCounts: null, local: emptySearchLocalEvidence }
+    { id: "11", hash: "11".repeat(16), displayName: "First sample", sizeBytes: "1", reportedSourceCounts: null, local: emptySearchLocalEvidence },
+    { id: "12", hash: "22".repeat(16), displayName: "Second sample", sizeBytes: "2", reportedSourceCounts: null, local: emptySearchLocalEvidence }
   ];
   const mock = installMockApi([]);
   let resultReads = 0;
@@ -624,7 +624,7 @@ test("loads a selected search session from a deep link", async ({ page }) => {
       expect(requestUrl.searchParams.get("sort")).toBe("sources");
       expect(requestUrl.searchParams.get("order")).toBe("desc");
       await route.fulfill({ json: { data: [{ id: "13", searchId: "7", hash: "00112233445566778899aabbccddeeff",
-        displayName: "Synthetic Archive.bin", sizeBytes: 4096, sources: 3, fileType: "arc", reportedSourceCounts: null, local: emptySearchLocalEvidence }],
+        displayName: "Synthetic Archive.bin", sizeBytes: "4096", sources: 3, fileType: "arc", reportedSourceCounts: null, local: emptySearchLocalEvidence }],
         meta: { apiVersion: "v1", nextCursor: null, hasMore: false } } });
       return;
     }
@@ -748,7 +748,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
         resolvedMethod: "global",
         status: "completed",
         resultCount: 1,
-        criteria: { extension: "pdf", maxSizeBytes: 5_242_879 }
+        criteria: { extension: "pdf", maxSizeBytes: "5242879" }
       };
       state.searches = [...state.searches, search];
       await route.fulfill({ status: 201, json: { data: { ...search, status: "queued", resultCount: 0 }, meta: { apiVersion: "v1" } } });
@@ -770,7 +770,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
               hash: resultHash,
               displayName: "Linux Guide.pdf",
               local: emptySearchLocalEvidence,
-              sizeBytes: 1_048_576,
+              sizeBytes: "1048576",
               sources: 5,
               completeSources: 2,
               reportedSourceCounts: { completeSources: 2, partialSources: 3 },
@@ -779,7 +779,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
               media: { artist: "Example Author", album: "", title: "Linux Guide", lengthSeconds: 0, bitrateKbps: 0, codec: "PDF" },
 
             }]
-          : [{ id: "14", hash: "00112233445566778899AABBCCDDEEFF", displayName: "Older Result.bin", sizeBytes: 4096, sources: 1, reportedSourceCounts: null, local: emptySearchLocalEvidence }]
+          : [{ id: "14", hash: "00112233445566778899AABBCCDDEEFF", displayName: "Older Result.bin", sizeBytes: "4096", sources: 1, reportedSourceCounts: null, local: emptySearchLocalEvidence }]
       } });
       return;
     }
@@ -791,7 +791,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
           publisherId: null, comment: null,
           rawName: index ? "Linux Manual.pdf" : "Linux Guide.pdf",
           normalizedName: index ? "Linux Manual.pdf" : "Linux Guide.pdf",
-          sizeBytes: 1_048_576, sources: index ? 5 : 3, completeSources: index ? 2 : 1,
+          sizeBytes: "1048576", sources: index ? 5 : 3, completeSources: index ? 2 : 1,
           sourceClientId: null, sourceClientPort: null, fileType: "doc",
           media: { artist: "Example Author", album: null, title: index ? "Linux Manual" : "Linux Guide", lengthSeconds: null, bitrateKbps: null, codec: "PDF" },
           rating: index ? 3 : 4, aichHash: null, complete: null, directory: null,

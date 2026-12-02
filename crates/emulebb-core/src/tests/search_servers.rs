@@ -296,8 +296,8 @@ async fn search_spec_is_canonicalized_before_persistence() {
     assert_eq!(search.spec.method, "automatic");
     assert_eq!(search.spec.r#type, "audio");
     assert_eq!(search.spec.extension, "mp3");
-    assert_eq!(search.spec.min_size_bytes, None);
-    assert_eq!(search.spec.max_size_bytes, None);
+    assert_eq!(search.spec.min_size_bytes, Some(0));
+    assert_eq!(search.spec.max_size_bytes, Some(0));
     assert_eq!(search.spec.min_availability, None);
     assert_eq!(search.spec.min_complete_sources, None);
     assert_eq!(search.spec.min_bitrate_kbps, None);
