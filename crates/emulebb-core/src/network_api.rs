@@ -962,9 +962,8 @@ impl EmulebbCore {
             // Public-IP fallback (H2): the reask obfuscation key is our public IP
             // (eMule EncryptSendClient). It is normally learned from the server
             // (OP_IDCHANGE), but in Kad-only / pre-connect / LowID it is unknown,
-            // which would block obfuscated reasks. STUN-probe the data-plane egress
-            // and fill it only when still unknown (set_if_unset), so the server
-            // path keeps precedence (eMule GetPublicIP order: server, then Kad/STUN).
+            // which would block obfuscated reasks. Refresh the expiring STUN
+            // observation independently so live server evidence keeps precedence.
             if enable_udp_reask || kad_network_enabled {
                 tasks.push(tokio::spawn(run_ed2k_public_ip_probe(
                     emulebb_ed2k::networking::EgressBinding::new(
@@ -976,11 +975,10 @@ impl EmulebbCore {
                     Arc::clone(&shutdown),
                 )));
             }
-            // One-shot NAT-type health signal (STUN mapping-behavior): logs whether
-            // our advertised UDP port will match what peers observe (cone) or is
-            // fragile (symmetric). Informational; reask degrades to TCP either way.
+            // Sample the outbound UDP endpoint seen by two STUN destinations.
+            // The ephemeral socket does not establish reachability for a listener.
             if enable_udp_reask {
-                tasks.push(tokio::spawn(run_ed2k_nat_type_probe(
+                tasks.push(tokio::spawn(run_ed2k_stun_mapping_sample(
                     emulebb_ed2k::networking::EgressBinding::new(
                         network.bind_ip,
                         network.egress_route.clone(),

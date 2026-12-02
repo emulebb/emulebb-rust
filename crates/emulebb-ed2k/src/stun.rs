@@ -71,8 +71,8 @@ pub async fn stun_probe(
 
 /// Race an explicit server set, returning the first reflexive endpoint (ip:port).
 /// See [`stun_probe`] (which discards the port). The port is the source port of
-/// this socket's mapping toward the winning server; use it only for NAT-behavior
-/// classification, never as an advertised port.
+/// this probe socket's mapping toward the winning server and cannot identify
+/// the port of a peer listener.
 pub async fn stun_probe_servers(
     servers: &[(&'static str, u16)],
     bind_ip: Ipv4Addr,
@@ -145,54 +145,49 @@ pub(crate) async fn stun_probe_servers_for_binding(
     }
 }
 
-/// NAT mapping behavior, classified by comparing the external port this socket is
-/// mapped to across two different STUN servers (the RFC 5780 mapping-behavior
-/// test). This is the eD2k-relevant signal for whether a fixed advertised UDP port
-/// will match what peers observe as our reask source port.
+/// Comparison of the reflexive endpoints observed for one ephemeral UDP socket
+/// toward two sampled STUN servers. It measures outbound mappings for those
+/// destinations only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NatMappingBehavior {
-    /// Same external port toward both servers: endpoint-independent (cone) mapping
-    /// — our advertised UDP port is what peers see; reask/HighID reachability is
-    /// solid.
-    EndpointIndependent,
-    /// Different external port per destination: symmetric NAT — each peer sees a
-    /// different source port, so a fixed advertised UDP port cannot match the reask
-    /// `(ip, udp_port)` lookup; inbound reask is fragile (peers fall back to TCP).
-    Symmetric,
-    /// Could not classify (a probe failed / timed out); no conclusion.
+pub enum StunEndpointComparison {
+    SameEndpoint,
+    DifferentEndpoint,
     Inconclusive,
 }
 
-/// Classify the NAT mapping behavior by probing two distinct STUN servers from the
-/// SAME local socket and comparing the reflexive port. Independent of the dormant
-/// Kad firewall check; available immediately. Uses one unconnected socket (so both
-/// servers observe the same mapping) bound + egress-pinned to `bind_ip` like the
-/// data-plane sockets. NOTE: this classifies the gateway's behavior (a property of
-/// the gateway, not the socket), so it generalizes to the eD2k/Kad socket; it does
-/// NOT yield an advertisable port (see the parse note).
-pub async fn stun_probe_mapping_behavior(
+#[derive(Debug, Clone, Copy)]
+struct StunEndpointSample {
+    server: SocketAddr,
+    endpoint: SocketAddrV4,
+}
+
+/// Compare responses from two STUN servers using one ephemeral UDP socket
+/// bound to the P2P egress. An equal result does not establish how the socket
+/// maps toward other destinations. Incoming reachability needs separate
+/// evidence tied to the listener.
+pub async fn stun_compare_reflexive_endpoints(
     binding: crate::networking::EgressBinding,
     timeout: Duration,
-) -> NatMappingBehavior {
+) -> StunEndpointComparison {
     let bind_ip = binding.address;
     let mut hosts = DEFAULT_STUN_SERVERS.iter();
     let Some(&first) = hosts.next() else {
-        return NatMappingBehavior::Inconclusive;
+        return StunEndpointComparison::Inconclusive;
     };
     let Some(&second) = hosts.find(|(host, _)| *host != first.0) else {
-        return NatMappingBehavior::Inconclusive;
+        return StunEndpointComparison::Inconclusive;
     };
 
-    let bind_if_index = match binding.interface_index("STUN NAT mapping probe") {
+    let bind_if_index = match binding.interface_index("STUN endpoint comparison") {
         Ok(index) => index,
         Err(error) => {
-            tracing::debug!("STUN NAT mapping probe blocked by bind policy: {error:#}");
-            return NatMappingBehavior::Inconclusive;
+            tracing::debug!("STUN endpoint comparison blocked by bind policy: {error:#}");
+            return StunEndpointComparison::Inconclusive;
         }
     };
     let socket = match UdpSocket::bind(SocketAddr::new(IpAddr::V4(bind_ip), 0)).await {
         Ok(socket) => socket,
-        Err(_) => return NatMappingBehavior::Inconclusive,
+        Err(_) => return StunEndpointComparison::Inconclusive,
     };
     if emulebb_kad_dht::socket_opts::pin_egress_to_interface(
         socket2::SockRef::from(&socket),
@@ -200,33 +195,41 @@ pub async fn stun_probe_mapping_behavior(
     )
     .is_err()
     {
-        return NatMappingBehavior::Inconclusive;
+        return StunEndpointComparison::Inconclusive;
     }
 
-    let port_first = probe_port_unconnected(&socket, first.0, first.1, timeout).await;
-    let port_second = probe_port_unconnected(&socket, second.0, second.1, timeout).await;
-    classify_mapping_ports(port_first, port_second)
+    let first = probe_endpoint_unconnected(&socket, first.0, first.1, timeout).await;
+    let second = probe_endpoint_unconnected(&socket, second.0, second.1, timeout).await;
+    compare_reflexive_endpoints(first, second)
 }
 
-/// Pure classification of two reflexive ports observed from one socket toward two
-/// servers (factored out for unit testing).
-fn classify_mapping_ports(port_first: Option<u16>, port_second: Option<u16>) -> NatMappingBehavior {
-    match (port_first, port_second) {
-        (Some(a), Some(b)) if a == b => NatMappingBehavior::EndpointIndependent,
-        (Some(_), Some(_)) => NatMappingBehavior::Symmetric,
-        _ => NatMappingBehavior::Inconclusive,
+fn compare_reflexive_endpoints(
+    first: Option<StunEndpointSample>,
+    second: Option<StunEndpointSample>,
+) -> StunEndpointComparison {
+    let (Some(first), Some(second)) = (first, second) else {
+        return StunEndpointComparison::Inconclusive;
+    };
+    // Different DNS names can resolve to the same destination IP.
+    if first.server.ip() == second.server.ip() {
+        return StunEndpointComparison::Inconclusive;
+    }
+    if first.endpoint == second.endpoint {
+        StunEndpointComparison::SameEndpoint
+    } else {
+        StunEndpointComparison::DifferentEndpoint
     }
 }
 
 /// Send one Binding request to `host:port` over an already-bound *unconnected*
-/// socket and return the reflexive port. Match the expected endpoint and
-/// transaction while keeping the socket reusable for the second server.
-async fn probe_port_unconnected(
+/// socket. Match the expected server and transaction while keeping the socket
+/// reusable for the second server.
+async fn probe_endpoint_unconnected(
     socket: &UdpSocket,
     host: &str,
     port: u16,
     timeout: Duration,
-) -> Option<u16> {
+) -> Option<StunEndpointSample> {
     tokio::time::timeout(timeout, async {
         let server = tokio::net::lookup_host((host, port))
             .await
@@ -241,7 +244,7 @@ async fn probe_port_unconnected(
             if from == server
                 && let Ok(endpoint) = parse_response(&buf[..len], &txid)
             {
-                return Some(endpoint.port());
+                return Some(StunEndpointSample { server, endpoint });
             }
         }
     })
@@ -321,10 +324,9 @@ fn build_request(txid: &[u8; 12]) -> [u8; STUN_HEADER_LEN] {
 /// Parse a STUN Binding Success response and extract the reflexive IPv4 endpoint
 /// (address + port) from its `XOR-MAPPED-ADDRESS` (preferred) or legacy
 /// `MAPPED-ADDRESS` attribute. IPv6 mapped addresses are skipped (project is
-/// IPv4-only). NOTE: the port is the *source* port of this socket's outbound
-/// mapping toward the STUN server, NOT a listen port — it is meaningful only for
-/// NAT-mapping-behavior classification ([`stun_probe_mapping_behavior`]), never as
-/// an advertised eD2k port (use the UPnP mapping / Kad-observed port for that).
+/// IPv4-only). The returned endpoint identifies the outbound probe socket's
+/// mapping toward its STUN server. Peer listener endpoints come from their own
+/// binding and reachability evidence.
 fn parse_response(buf: &[u8], txid: &[u8; 12]) -> Result<SocketAddrV4> {
     if buf.len() < STUN_HEADER_LEN {
         bail!("response too short ({} bytes)", buf.len());
@@ -472,10 +474,15 @@ mod tests {
         };
         let timeout = Duration::from_secs(5);
         let (mapped, ()) = tokio::join!(
-            probe_port_unconnected(&client, "127.0.0.1", port, timeout),
+            probe_endpoint_unconnected(&client, "127.0.0.1", port, timeout),
             async { tokio::time::timeout(timeout, respond).await.unwrap() },
         );
-        assert_eq!(mapped, Some(30_000));
+        let mapped = mapped.expect("valid response from the expected server");
+        assert_eq!(mapped.server, server.local_addr().unwrap());
+        assert_eq!(
+            mapped.endpoint,
+            SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 30_000)
+        );
     }
 
     #[tokio::test]
@@ -491,14 +498,14 @@ mod tests {
         };
         let started = tokio::time::Instant::now();
         let (mapped, ()) = tokio::join!(
-            probe_port_unconnected(&client, "127.0.0.1", port, timeout),
+            probe_endpoint_unconnected(&client, "127.0.0.1", port, timeout),
             async {
                 tokio::time::timeout(Duration::from_secs(5), respond)
                     .await
                     .unwrap()
             },
         );
-        assert_eq!(mapped, None);
+        assert!(mapped.is_none());
         assert!(started.elapsed() >= timeout);
     }
 
@@ -513,22 +520,53 @@ mod tests {
     }
 
     #[test]
-    fn classifies_mapping_behavior_from_ports() {
-        // Same external port toward both servers -> endpoint-independent (cone).
+    fn compares_the_full_reflexive_endpoint_for_distinct_destinations() {
+        let first = StunEndpointSample {
+            server: "192.0.2.1:3478".parse().unwrap(),
+            endpoint: "203.0.113.1:50000".parse().unwrap(),
+        };
+        let second = StunEndpointSample {
+            server: "192.0.2.2:3478".parse().unwrap(),
+            ..first
+        };
         assert_eq!(
-            classify_mapping_ports(Some(50000), Some(50000)),
-            NatMappingBehavior::EndpointIndependent
+            compare_reflexive_endpoints(Some(first), Some(second)),
+            StunEndpointComparison::SameEndpoint
         );
-        // Different port per destination -> symmetric NAT.
+
+        for endpoint in ["203.0.113.2:50000", "203.0.113.1:50001"] {
+            let changed = StunEndpointSample {
+                endpoint: endpoint.parse().unwrap(),
+                ..second
+            };
+            assert_eq!(
+                compare_reflexive_endpoints(Some(first), Some(changed)),
+                StunEndpointComparison::DifferentEndpoint
+            );
+        }
+
         assert_eq!(
-            classify_mapping_ports(Some(50000), Some(50001)),
-            NatMappingBehavior::Symmetric
+            compare_reflexive_endpoints(Some(first), None),
+            StunEndpointComparison::Inconclusive
         );
-        // A failed probe -> inconclusive.
-        assert_eq!(
-            classify_mapping_ports(Some(50000), None),
-            NatMappingBehavior::Inconclusive
-        );
+    }
+
+    #[test]
+    fn comparison_requires_distinct_destination_ips() {
+        let first = StunEndpointSample {
+            server: "192.0.2.1:3478".parse().unwrap(),
+            endpoint: "203.0.113.1:50000".parse().unwrap(),
+        };
+        for server in ["192.0.2.1:3478", "192.0.2.1:19302"] {
+            let second = StunEndpointSample {
+                server: server.parse().unwrap(),
+                ..first
+            };
+            assert_eq!(
+                compare_reflexive_endpoints(Some(first), Some(second)),
+                StunEndpointComparison::Inconclusive
+            );
+        }
     }
 
     #[tokio::test]

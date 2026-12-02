@@ -14,8 +14,8 @@
 //! Semantics mirror eMule:
 //! - **Public IP** (`Emule.cpp` `GetPublicIP`/`SetPublicIP`): the obfuscation key
 //!   material for client UDP (`EncryptSendClient`). Server and fallback probes
-//!   own independent evidence slots; the server slot wins while present and can
-//!   be invalidated without erasing a concurrently refreshed STUN/Kad value.
+//!   own independent evidence slots. The server slot wins while present. The
+//!   STUN fallback expires unless an outbound probe refreshes it.
 //! - **Ports**: a NAT/UPnP gateway may grant external ports different from the
 //!   internal sockets; advertise the external port so peers/servers can reach us
 //!   for incoming TCP + HighID callback (TCP) and locate us for UDP source-reask
@@ -24,8 +24,22 @@
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
+use tokio::time::Instant;
+
+// The normal refresh runs every ten minutes. Allow time for transient failures
+// while bounding how long a previous route can supply the fallback address.
+const STUN_PUBLIC_IP_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Latest unexpired outbound STUN address observation for the runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StunPublicIpObservation {
+    pub address: Ipv4Addr,
+    pub observed_at_unix_secs: Option<u64>,
+    expires_at: Instant,
+}
 
 /// Immutable point-in-time view of all external reachability evidence.
 ///
@@ -34,7 +48,7 @@ use parking_lot::RwLock;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReachabilitySnapshot {
     server_public_ip: Option<Ipv4Addr>,
-    fallback_public_ip: Option<Ipv4Addr>,
+    fallback_public_ip: Option<StunPublicIpObservation>,
     nat_mapped_tcp_port: Option<u16>,
     nat_mapped_udp_port: Option<u16>,
     /// Kept separately so expiring stale peer verification reveals, rather than
@@ -52,7 +66,16 @@ pub struct AdvertisedPorts {
 impl ReachabilitySnapshot {
     /// Current public IPv4, preferring live server evidence over fallback probes.
     pub fn public_ip(self) -> Option<Ipv4Addr> {
-        self.server_public_ip.or(self.fallback_public_ip)
+        self.server_public_ip.or_else(|| {
+            self.stun_public_ip_observation()
+                .map(|observation| observation.address)
+        })
+    }
+
+    /// The fresh STUN observation, including its time, even while a server
+    /// supplies the effective public address.
+    pub fn stun_public_ip_observation(self) -> Option<StunPublicIpObservation> {
+        self.fallback_public_ip
     }
 
     /// Octets `a.b.c.d` for obfuscation key material; `[0,0,0,0]` when unknown.
@@ -60,7 +83,7 @@ impl ReachabilitySnapshot {
         self.public_ip().map_or([0, 0, 0, 0], |ip| ip.octets())
     }
 
-    /// Whether a public IP is known (HighID established).
+    /// Whether a current server or STUN observation provides a public IP.
     pub fn is_known(self) -> bool {
         self.public_ip().is_some()
     }
@@ -162,7 +185,14 @@ pub struct ServerReachabilityWriter {
 impl ExternalReachability {
     /// Copy one coherent point-in-time view of every reachability fact.
     pub fn snapshot(&self) -> ReachabilitySnapshot {
-        self.inner.read().snapshot
+        let mut snapshot = self.inner.read().snapshot;
+        if snapshot
+            .fallback_public_ip
+            .is_some_and(|observation| Instant::now() >= observation.expires_at)
+        {
+            snapshot.fallback_public_ip = None;
+        }
+        snapshot
     }
 
     /// Current public IPv4, preferring live server evidence over fallback probes.
@@ -175,7 +205,7 @@ impl ExternalReachability {
         self.snapshot().octets()
     }
 
-    /// Whether a public IP is known (HighID established).
+    /// Whether a current server or STUN observation provides a public IP.
     pub fn is_known(&self) -> bool {
         self.snapshot().is_known()
     }
@@ -281,8 +311,27 @@ impl RuntimeReachabilityWriter {
         })
     }
 
+    /// Records a successful STUN observation in this runtime. Refreshing the
+    /// same still-current address extends its lifetime without changing its
+    /// value for callers that react only to address changes.
     pub fn set_fallback_public_ip(&self, ip: Ipv4Addr) -> ReachabilityUpdate {
-        self.update(|snapshot| snapshot.fallback_public_ip = Some(ip))
+        let mut state = self.inner.write();
+        if state.active_runtime_generation != Some(self.runtime_generation) {
+            return ReachabilityUpdate::RejectedStale;
+        }
+        let now = Instant::now();
+        let previous = state.snapshot.fallback_public_ip;
+        state.snapshot.fallback_public_ip = Some(StunPublicIpObservation {
+            address: ip,
+            observed_at_unix_secs: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|elapsed| elapsed.as_secs()),
+            expires_at: now + STUN_PUBLIC_IP_TTL,
+        });
+        let same_current_address = previous
+            .is_some_and(|observation| observation.address == ip && now < observation.expires_at);
+        update_outcome(!same_current_address)
     }
 
     pub fn set_nat_mapped_ports(
@@ -460,6 +509,81 @@ mod tests {
         assert_eq!(server.retire(), ReachabilityUpdate::Changed);
         assert_eq!(r.get(), Some(Ipv4Addr::new(198, 51, 100, 2)));
         assert_eq!(server.retire(), ReachabilityUpdate::Unchanged);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wire_reads_discard_stun_at_its_deadline() {
+        let (authority, reachability) = reachability_fixture();
+        let (_runtime, runtime_writer) = runtime_writer(&authority);
+        let fallback = Ipv4Addr::new(198, 51, 100, 1);
+        runtime_writer.set_fallback_public_ip(fallback);
+
+        let second = Duration::from_secs(1);
+        tokio::time::advance(STUN_PUBLIC_IP_TTL - second).await;
+        assert_eq!(reachability.get(), Some(fallback));
+        assert_eq!(reachability.octets(), fallback.octets());
+
+        tokio::time::advance(second).await;
+        let snapshot = reachability.snapshot();
+        assert_eq!(snapshot.public_ip(), None);
+        assert!(snapshot.stun_public_ip_observation().is_none());
+        assert!(!reachability.is_known());
+        assert_eq!(reachability.octets(), [0; 4]);
+        assert_eq!(
+            runtime_writer.set_fallback_public_ip(fallback),
+            ReachabilityUpdate::Changed
+        );
+        assert_eq!(reachability.get(), Some(fallback));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_success_extends_stun_lifetime_without_an_address_change() {
+        let (authority, reachability) = reachability_fixture();
+        let (_runtime, runtime_writer) = runtime_writer(&authority);
+        let fallback = Ipv4Addr::new(198, 51, 100, 1);
+        runtime_writer.set_fallback_public_ip(fallback);
+        let original = reachability
+            .snapshot()
+            .stun_public_ip_observation()
+            .unwrap();
+
+        let elapsed = STUN_PUBLIC_IP_TTL / 2;
+        tokio::time::advance(elapsed).await;
+        assert_eq!(
+            runtime_writer.set_fallback_public_ip(fallback),
+            ReachabilityUpdate::Unchanged
+        );
+        let refreshed = reachability
+            .snapshot()
+            .stun_public_ip_observation()
+            .unwrap();
+        assert_eq!(refreshed.expires_at, original.expires_at + elapsed);
+
+        tokio::time::advance(STUN_PUBLIC_IP_TTL - elapsed).await;
+        assert_eq!(reachability.get(), Some(fallback));
+        tokio::time::advance(elapsed).await;
+        assert_eq!(reachability.get(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_server_address_outlives_stun_without_revealing_expired_fallback() {
+        let (authority, reachability) = reachability_fixture();
+        let (_runtime, runtime_writer) = runtime_writer(&authority);
+        let (mut server, server_writer) = active_server_writer(&runtime_writer);
+        let live = Ipv4Addr::new(203, 0, 113, 9);
+        server_writer.set_server_public_ip(live);
+        runtime_writer.set_fallback_public_ip(Ipv4Addr::new(198, 51, 100, 1));
+
+        tokio::time::advance(STUN_PUBLIC_IP_TTL).await;
+        assert_eq!(reachability.get(), Some(live));
+        assert!(
+            reachability
+                .snapshot()
+                .stun_public_ip_observation()
+                .is_none()
+        );
+        assert_eq!(server.retire(), ReachabilityUpdate::Changed);
+        assert_eq!(reachability.get(), None);
     }
 
     #[test]

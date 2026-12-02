@@ -28,7 +28,7 @@ use emulebb_ed2k::ed2k_tcp::{
 };
 use emulebb_ed2k::kad_firewall::KadFirewallState;
 use emulebb_ed2k::stun::{
-    DEFAULT_STUN_TIMEOUT, NatMappingBehavior, stun_probe, stun_probe_mapping_behavior,
+    DEFAULT_STUN_TIMEOUT, StunEndpointComparison, stun_compare_reflexive_endpoints, stun_probe,
 };
 use emulebb_ed2k::{
     MappedEndpoint, MappingExposure, MappingSpec, NatManager, TransportProtocol,
@@ -111,7 +111,7 @@ mod http_client_tests {
     }
 }
 
-/// Re-probe public IP via STUN while still unknown (gentle cadence).
+/// Retry public IP discovery on this cadence after an unsuccessful probe.
 const ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS: u64 = 120;
 /// Re-check cadence once a public IP is known (in case it clears / the tunnel
 /// rotates), so the fallback can refill it.
@@ -127,8 +127,8 @@ const ED2K_RELOGIN_MIN_INTERVAL: Duration = Duration::from_secs(300);
 /// Kad-only / pre-connect / LowID it is unknown, which blocks obfuscated reasks.
 /// The server slot remains authoritative while present; retaining a refreshed
 /// fallback lets session invalidation reveal current probe evidence rather than
-/// a stale server address. Gentle: one STUN race per interval, more often only
-/// while the effective address is unknown.
+/// a stale server address. Retry sooner after a probe fails so transient
+/// provider failures can recover before the last observation expires.
 pub(crate) async fn run_ed2k_public_ip_probe(
     binding: emulebb_ed2k::networking::EgressBinding,
     public_ip: ExternalReachability,
@@ -136,13 +136,13 @@ pub(crate) async fn run_ed2k_public_ip_probe(
     shutdown: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
-        if let Ok(ip) = stun_probe(binding.clone(), DEFAULT_STUN_TIMEOUT).await
-            && public_ip_writer.set_fallback_public_ip(ip) == ReachabilityUpdate::Changed
+        let probe = stun_probe(binding.clone(), DEFAULT_STUN_TIMEOUT).await;
+        if let Ok(ip) = probe.as_ref()
+            && public_ip_writer.set_fallback_public_ip(*ip) == ReachabilityUpdate::Changed
         {
             tracing::info!("ED2K fallback public IP refreshed via STUN: {ip}");
         }
-        let known = public_ip.is_known();
-        let secs = if known {
+        let secs = if probe.is_ok() && public_ip.is_known() {
             ED2K_PUBLIC_IP_PROBE_KNOWN_SECS
         } else {
             ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS
@@ -151,29 +151,24 @@ pub(crate) async fn run_ed2k_public_ip_probe(
     }
 }
 
-/// One-shot NAT mapping-behavior probe (STUN, two servers) logged as a reachability
-/// health signal at startup. Endpoint-independent (cone) → our advertised UDP port
-/// matches what peers observe, so eD2k reask/HighID reachability is solid; symmetric
-/// → each peer sees a different source port, so inbound reask is fragile and peers
-/// fall back to TCP. Informational only (no behavior change): STUN reports the probe
-/// socket's source-port mapping, not a listen port, so it is never used to advertise
-/// a port — the advertised port stays UPnP-mapped / Kad-observed.
-pub(crate) async fn run_ed2k_nat_type_probe(
+/// Log a one-shot comparison of this probe socket's outbound UDP mappings.
+/// Listener reachability is established separately.
+pub(crate) async fn run_ed2k_stun_mapping_sample(
     binding: emulebb_ed2k::networking::EgressBinding,
     shutdown: Arc<AtomicBool>,
 ) {
     if shutdown.load(Ordering::Relaxed) {
         return;
     }
-    match stun_probe_mapping_behavior(binding, DEFAULT_STUN_TIMEOUT).await {
-        NatMappingBehavior::EndpointIndependent => tracing::info!(
-            "NAT mapping behavior: endpoint-independent (cone) — eD2k reask/HighID reachability is solid"
+    match stun_compare_reflexive_endpoints(binding, DEFAULT_STUN_TIMEOUT).await {
+        StunEndpointComparison::SameEndpoint => tracing::info!(
+            "STUN UDP probe: both sampled destinations observed the same reflexive endpoint"
         ),
-        NatMappingBehavior::Symmetric => tracing::warn!(
-            "NAT mapping behavior: symmetric — peers see a varying UDP source port; inbound reask is fragile (TCP fallback) and HighID may be unreliable"
+        StunEndpointComparison::DifferentEndpoint => tracing::info!(
+            "STUN UDP probe: sampled destinations observed different reflexive endpoints"
         ),
-        NatMappingBehavior::Inconclusive => tracing::debug!(
-            "NAT mapping behavior: inconclusive (STUN mapping-behavior probe incomplete)"
+        StunEndpointComparison::Inconclusive => tracing::debug!(
+            "STUN UDP probe: no comparison available from two distinct IPv4 destinations"
         ),
     }
 }
