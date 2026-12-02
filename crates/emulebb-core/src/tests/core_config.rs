@@ -1186,6 +1186,35 @@ async fn shutdown_cancels_unadmitted_slow_kad_url_fetch() {
     core.drain_persistence().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn long_lived_hello_uses_local_ports_after_the_gateway_lease_expires() {
+    let temporary = unique_runtime_dir("hello-lease-expiry");
+    let network = test_network_config_with_store(
+        &temporary,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let lease = core.ed2k_reachability_authority.begin_runtime();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    lease.writer().set_nat_mapped_ports(
+        emulebb_ed2k::reachability::NatPortGrant::new(54_000, Some(deadline)),
+        emulebb_ed2k::reachability::NatPortGrant::new(54_001, Some(deadline)),
+    );
+    let identity = EmulebbCore::ed2k_local_hello_identity(&network);
+    let live = core.ed2k_hello_identity(&network);
+    assert_eq!((live.tcp_port, live.udp_port), (54_000, 54_001));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let expired = core
+        .ed2k_reachability
+        .snapshot()
+        .advertised_ports(identity.tcp_port, identity.udp_port);
+    assert_eq!(
+        (expired.tcp, expired.udp),
+        (network.listen_port, network.kad_bind_addr.port())
+    );
+}
+
 #[tokio::test]
 async fn conflicting_peer_socket_is_detected_before_nat_start() {
     let occupied_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

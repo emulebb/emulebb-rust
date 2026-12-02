@@ -771,7 +771,13 @@ impl EmulebbCore {
         }
         let (nat, reachability) = startup_candidate.install();
         let reachability = Arc::new(parking_lot::Mutex::new(reachability));
-        let hello_identity = self.ed2k_hello_identity(&network);
+        // Long-lived listeners and server sessions resolve grants at send time.
+        // Keep their fallback tied to the ports actually bound by this runtime.
+        let hello_identity = Ed2kHelloIdentity {
+            tcp_port: local_endpoints.ed2k_peer_tcp.port(),
+            udp_port: local_endpoints.kad_udp.port(),
+            ..Self::ed2k_local_hello_identity(&network)
+        };
         let (callback_sessions, callback_session_inbox) = ed2k_callback_session_channel();
         let mut tasks = PendingNetworkTasks(Vec::new());
         {

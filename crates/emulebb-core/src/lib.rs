@@ -2775,16 +2775,19 @@ impl EmulebbCore {
             .snapshot()
             .advertised_ports(network.listen_port, network.kad_bind_addr.port());
         Ed2kHelloIdentity {
+            tcp_port: ports.tcp,
+            udp_port: ports.udp,
+            ..Self::ed2k_local_hello_identity(network)
+        }
+    }
+
+    fn ed2k_local_hello_identity(network: &Ed2kNetworkConfig) -> Ed2kHelloIdentity {
+        Ed2kHelloIdentity {
             advertisement: Arc::clone(&network.ed2k.advertisement),
             user_hash: network.user_hash,
             client_id: 0,
-            // Advertise the externally-reachable ports (UPnP-mapped when known,
-            // else the internal port), like eMule: peers/servers reach us for
-            // incoming connections + HighID callback on tcp_port, and locate us for
-            // UDP source-reask by the (ip, udp_port) we advertise; the gateway can
-            // remap either external port (see advertised_ports).
-            tcp_port: ports.tcp,
-            udp_port: ports.udp,
+            tcp_port: network.listen_port,
+            udp_port: network.kad_bind_addr.port(),
             server_ip: 0,
             server_port: 0,
             connect_options: emule_connect_options(network.ed2k.obfuscation_enabled),
