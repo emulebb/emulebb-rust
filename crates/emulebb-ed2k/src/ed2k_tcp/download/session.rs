@@ -572,7 +572,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             job_token,
                             file_hash,
                             &session_state,
-                            transport.mode.is_obfuscated(),
+                            hello_identity.connect_options,
                         ));
                     }
                     anyhow::bail!("peer {peer_addr} closed ED2K download session");
@@ -594,7 +594,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             job_token,
                             file_hash,
                             &session_state,
-                            transport.mode.is_obfuscated(),
+                            hello_identity.connect_options,
                         ));
                     }
                     return Err(error)
@@ -657,7 +657,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             job_token,
                             file_hash,
                             &session_state,
-                            transport.mode.is_obfuscated(),
+                            hello_identity.connect_options,
                         ));
                     }
                     anyhow::bail!("timed out waiting for ED2K peer packet from {peer_addr}");
@@ -690,7 +690,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             job_token,
                             file_hash,
                             &session_state,
-                            transport.mode.is_obfuscated(),
+                            hello_identity.connect_options,
                         ));
                     }
                     anyhow::bail!("upload abuse closed eD2k peer {peer_addr}");
