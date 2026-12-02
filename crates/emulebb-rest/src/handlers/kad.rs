@@ -14,11 +14,7 @@ use serde_json::json;
 use crate::handlers::prelude::*;
 
 pub(crate) async fn kad(State(state): State<RestState>) -> impl IntoResponse {
-    api_ok(kad_response(
-        &state.core.status().await.kad,
-        state.core.network_binding_status().as_ref(),
-        &state.core.vpn_guard_status(),
-    ))
+    api_ok(kad_document(&state.core, &state.core.status().await.kad).await)
 }
 
 pub(crate) async fn kad_nodes(
@@ -37,24 +33,18 @@ pub(crate) async fn kad_nodes(
 
 pub(crate) async fn kad_start(State(state): State<RestState>) -> impl IntoResponse {
     match state.core.start_kad().await {
-        Ok(_) => api_ok(kad_response(
-            &state.core.status().await.kad,
-            state.core.network_binding_status().as_ref(),
-            &state.core.vpn_guard_status(),
-        ))
-        .into_response(),
+        Ok(_) => {
+            api_ok(kad_document(&state.core, &state.core.status().await.kad).await).into_response()
+        }
         Err(error) => super::persistence::persistence_error(error),
     }
 }
 
 pub(crate) async fn kad_stop(State(state): State<RestState>) -> impl IntoResponse {
     match state.core.stop_kad().await {
-        Ok(_) => api_ok(kad_response(
-            &state.core.status().await.kad,
-            state.core.network_binding_status().as_ref(),
-            &state.core.vpn_guard_status(),
-        ))
-        .into_response(),
+        Ok(_) => {
+            api_ok(kad_document(&state.core, &state.core.status().await.kad).await).into_response()
+        }
         Err(error) => super::persistence::persistence_error(error),
     }
 }
@@ -106,20 +96,13 @@ pub(crate) async fn kad_bootstrap(
         .into_response();
     }
     match state.core.bootstrap_kad(&address, request.port).await {
-        Ok(_) => api_ok(kad_response(
-            &state.core.status().await.kad,
-            state.core.network_binding_status().as_ref(),
-            &state.core.vpn_guard_status(),
-        ))
-        .into_response(),
+        Ok(_) => {
+            api_ok(kad_document(&state.core, &state.core.status().await.kad).await).into_response()
+        }
         Err(error) => super::persistence::persistence_error(error),
     }
 }
 
 pub(crate) async fn kad_recheck_firewall(State(state): State<RestState>) -> impl IntoResponse {
-    api_ok(kad_response(
-        &state.core.recheck_kad_firewall().await,
-        state.core.network_binding_status().as_ref(),
-        &state.core.vpn_guard_status(),
-    ))
+    api_ok(kad_document(&state.core, &state.core.recheck_kad_firewall().await).await)
 }

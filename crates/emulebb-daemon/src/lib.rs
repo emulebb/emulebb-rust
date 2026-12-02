@@ -1046,7 +1046,7 @@ async fn log_regular_diagnostic_summary(core: &EmulebbCore) {
         vpn_guard_stun_attempted = vpn_guard.stun_probe.attempted,
         vpn_guard_stun_succeeded = vpn_guard.stun_probe.succeeded,
         ed2k_connected = status.ed2k.connected,
-        ed2k_high_id = status.ed2k.connected && !status.ed2k.firewalled.unwrap_or(false),
+        ed2k_high_id = ?status.ed2k.connected.then_some(status.ed2k.firewalled).flatten().map(|firewalled| !firewalled),
         kad_connected = status.kad.connected,
         active_uploads = upload_policy.active_sessions,
         waiting_uploads = upload_policy.waiting_sessions,

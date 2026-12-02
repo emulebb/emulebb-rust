@@ -699,6 +699,7 @@ async fn status_reports_live_dht_runtime_kad_contacts() {
 
     let kad_firewall = Arc::new(Mutex::new(KadFirewallState::default()));
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state,
         server_control,
@@ -858,6 +859,7 @@ async fn server_disconnect_waits_for_supervisor_retirement_ack() {
     });
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::clone(&server_state),
         server_control,
@@ -928,6 +930,7 @@ async fn full_disconnect_waits_for_server_supervisor_retirement() {
         allow_exit_rx.await.unwrap();
     });
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
         server_control: test_server_control_handle(),
@@ -1450,6 +1453,7 @@ async fn final_kad_capture_survives_timed_out_network_cleanup() {
     let (server_control, _rx) = ed2k_server_control_channel(true);
     let (search_handle, _search_rx) = new_ed2k_server_search_channel(1);
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
         server_control,
@@ -1541,6 +1545,7 @@ async fn network_kademlia_disabled_reports_kad_stopped_even_with_ed2k_runtime() 
     let dht_task = dht.start();
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
         server_control: test_server_control_handle(),

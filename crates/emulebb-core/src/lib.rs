@@ -201,6 +201,7 @@ mod lifecycle;
 mod local_search_response;
 mod network_api;
 mod network_binding;
+mod network_diagnostics;
 mod persistence_owner;
 pub use emulebb_metadata::{LibraryTagError, valid_category_name};
 pub use persistence_owner::CategoryNameConflict;
@@ -308,6 +309,11 @@ use local_search_response::send_local_search_response;
 #[cfg(test)]
 use local_search_response::split_stock_search_responses;
 pub use network_binding::NetworkBindingStatus;
+pub use network_diagnostics::{
+    Ed2kServerVerdict, EndpointDiagnostics, EndpointRole, GatewayGrantDiagnostics,
+    InboundDiagnostics, NetworkDiagnostics, NetworkEgressDiagnostics, NetworkReadiness,
+    PublicIpObservation, PublicIpObservationSource,
+};
 use network_status_defaults::{ed2k_starting_status, ed2k_stopped_status, kad_starting_status};
 use search_query::{SearchNetworkMethod, search_criteria_from_request};
 use search_queue::{SearchQueue, SearchQueueLane};
@@ -379,6 +385,7 @@ const ED2K_NAT_INITIAL_RECONCILE_TIMEOUT: Duration = Duration::from_secs(20);
 const ED2K_SERVER_RETIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Ed2kRuntime {
+    local_endpoints: Option<network_diagnostics::NetworkLocalEndpoints>,
     search_handle: Ed2kServerSearchHandle,
     server_state: Arc<RwLock<Ed2kServerState>>,
     /// Operator-facing server connection gate. This is deliberately separate

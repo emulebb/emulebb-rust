@@ -687,10 +687,36 @@ export type NetworkBinding = {
   [key: string]: unknown;
 };
 
+export type NetworkReadiness =
+  | "disabled" | "waiting_for_binding" | "blocked_by_vpn_guard"
+  | "starting" | "stopped" | "ready";
+
+export type NetworkEndpointDiagnostics = {
+  role: "ed2k_peer_tcp" | "kad_udp";
+  localAddress: string;
+  advertisedPort: number;
+  gatewayGrant: Pick<NatMapping, "backend" | "leaseKind" | "leaseExpiresInSecs"> & { externalAddress: string } | null;
+  inbound: { status: "unknown" } | { status: "peer_verified"; externalAddress: string; observedAtUnixSecs: number };
+};
+
+type NetworkEgressObservation = {
+  source: "ed2k_server" | "stun";
+  publicIp: string;
+  observedAtUnixSecs: number | null;
+};
+
+export type NetworkDiagnostics = {
+  readiness: NetworkReadiness;
+  egress: { ed2kServer: NetworkEgressObservation | null; stun: NetworkEgressObservation | null };
+  ed2kServerVerdict: "unknown" | "high_id" | "low_id";
+  endpoints: NetworkEndpointDiagnostics[];
+};
+
 export type NetworkStatus = {
   ports?: NetworkPorts;
   binding?: NetworkBinding;
   vpnGuard?: VpnGuardStatus;
+  diagnostics: NetworkDiagnostics;
   [key: string]: unknown;
 };
 

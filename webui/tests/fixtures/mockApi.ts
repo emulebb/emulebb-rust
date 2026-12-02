@@ -435,6 +435,20 @@ function dataFor(method: string, path: string): unknown {
       };
     case "network":
       return {
+        diagnostics: {
+          readiness: "ready",
+          egress: {
+            ed2kServer: { source: "ed2k_server", publicIp: "203.0.113.10", observedAtUnixSecs: 1_800_000_000 },
+            stun: null
+          },
+          ed2kServerVerdict: "high_id",
+          endpoints: [
+            { role: "ed2k_peer_tcp", localAddress: "192.0.2.10:20019", advertisedPort: 20019,
+              gatewayGrant: null, inbound: { status: "unknown" } },
+            { role: "kad_udp", localAddress: "192.0.2.10:20020", advertisedPort: 20020,
+              gatewayGrant: null, inbound: { status: "peer_verified", externalAddress: "203.0.113.10:20020", observedAtUnixSecs: 1_800_000_010 } }
+          ]
+        },
         ports: {
           tcp: 20019,
           udp: 20020,

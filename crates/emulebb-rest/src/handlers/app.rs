@@ -245,10 +245,7 @@ pub(crate) async fn probe_vpn_guard(State(state): State<RestState>) -> impl Into
 }
 
 pub(crate) async fn network(State(state): State<RestState>) -> impl IntoResponse {
-    api_ok(network_response(
-        state.core.network_binding_status().as_ref(),
-        &state.core.vpn_guard_status(),
-    ))
+    api_ok(network_document(&state.core).await)
 }
 
 pub(crate) async fn nat(State(state): State<RestState>) -> impl IntoResponse {
@@ -291,12 +288,8 @@ pub(crate) async fn snapshot(
         Ok(value) => value,
         Err(error) => return super::persistence::persistence_error(error),
     };
-    let network = state.core.network_binding_status();
-    let kad = kad_response(
-        &state.core.status().await.kad,
-        network.as_ref(),
-        &state.core.vpn_guard_status(),
-    );
+    let network = status["network"].clone();
+    let kad = status["kad"].clone();
     let downloads = match state.core.download_counts().await {
         Ok(downloads) => downloads,
         Err(error) => return super::persistence::persistence_error(error),
@@ -308,7 +301,7 @@ pub(crate) async fn snapshot(
             status,
             downloads: &downloads,
             kad,
-            network: network_response(network.as_ref(), &state.core.vpn_guard_status()),
+            network,
             logs: recent_log_values(limit),
         }),
     )

@@ -504,6 +504,7 @@ async fn callback_preparation_dispatches_udp_routes_without_hydration_or_udp_rea
     dht.set_running(true);
     let (search_handle, _search_inbox) = new_ed2k_server_search_channel(1);
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
         server_control: test_server_control_handle(),

@@ -705,6 +705,12 @@ impl EmulebbCore {
                 "P2P startup blocked by VPN Guard"
             );
             let ed2k_listener = Arc::new(socket.listen(1024)?);
+            let local_endpoints = network_diagnostics::NetworkLocalEndpoints {
+                ed2k_peer_tcp: ed2k_listener
+                    .local_addr()
+                    .context("read eD2K TCP bound address")?,
+                kad_udp: dht.bind_addr().context("read Kad UDP bound address")?,
+            };
             let handoff = persistence.attach_kad(&dht).await?;
             #[cfg(test)]
             {
@@ -714,10 +720,10 @@ impl EmulebbCore {
                     gate.release.notified().await;
                 }
             }
-            Ok::<_, anyhow::Error>((dht, ed2k_listener, handoff))
+            Ok::<_, anyhow::Error>((dht, ed2k_listener, local_endpoints, handoff))
         }
         .await;
-        let (dht, ed2k_listener, kad_handoff) = match prerequisites {
+        let (dht, ed2k_listener, local_endpoints, kad_handoff) = match prerequisites {
             Ok(prerequisites) => prerequisites,
             Err(error) => return Err(startup_candidate.rollback(error).await),
         };
@@ -1110,6 +1116,7 @@ impl EmulebbCore {
         }
         pending_dht.0.take();
         *runtime_guard = Some(Ed2kRuntime {
+            local_endpoints: Some(local_endpoints),
             search_handle,
             server_state,
             server_control,

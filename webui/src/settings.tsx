@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { RefreshCw, Save } from "lucide-preact";
-import { RestClient, RestError, type IpFilterStatus, type NatStatus, type NetworkStatus, type VpnGuardStatus } from "./api";
+import { RestClient, RestError, type IpFilterStatus, type NatStatus, type NetworkReadiness, type NetworkStatus, type VpnGuardStatus } from "./api";
 import type { RunFunction } from "./views";
 import { errorMessage } from "./format";
 import { Metric } from "./components";
@@ -44,6 +44,7 @@ export function SettingsView(props: {
   if (!props.settings || !props.surface || !fields) return <section class="panel card"><p class="empty">Settings are not loaded.</p></section>;
   const snapshot = props.settings;
   const mappings = props.natStatus?.mappings?.length;
+  const diagnostics = props.networkStatus?.diagnostics;
   const ready = fields.every((field) => draft[field.key]);
   const dirty = ready && JSON.stringify(draft) !== JSON.stringify(baseline);
   const errors = new Map<string, string>();
@@ -112,8 +113,20 @@ export function SettingsView(props: {
       </div>
     </div>)}
     <div class="settings-control-section" data-settings-section="network" tabIndex={-1}><h3>Network status</h3>
-      <div class="view-grid compact-grid"><Metric label="Bind" value={props.networkStatus?.binding?.resolveResult ?? "Unknown"} />
-        <Metric label="Interface" value={props.networkStatus?.binding?.activeInterfaceName ?? "Default"} /></div>
+      <div class="view-grid compact-grid">
+        <Metric label="P2P readiness" value={diagnostics ? networkReadinessLabel[diagnostics.readiness] : "Unknown"} />
+        <Metric label="Interface" value={props.networkStatus?.binding?.activeInterfaceName || "Default"} />
+        <Metric label="eD2K server ID" value={diagnostics?.ed2kServerVerdict === "high_id" ? "High ID" : diagnostics?.ed2kServerVerdict === "low_id" ? "Low ID" : "Unknown"} />
+        {diagnostics?.egress.ed2kServer && <Metric label="eD2K server-observed IPv4" value={diagnostics.egress.ed2kServer.publicIp} />}
+        {diagnostics?.egress.stun && <Metric label="STUN outbound IPv4" value={diagnostics.egress.stun.publicIp} />}
+      </div>
+      {diagnostics?.endpoints.map((endpoint) => <div class="view-grid compact-grid" key={endpoint.role + ':' + endpoint.localAddress}>
+        <Metric label={endpoint.role === "ed2k_peer_tcp" ? "eD2K peer TCP listener" : "Kad UDP listener"} value={endpoint.localAddress} />
+        <Metric label="Advertised port" value={String(endpoint.advertisedPort)} />
+        <Metric label="Inbound reachability" value={endpoint.inbound.status === "peer_verified"
+          ? `Peer verified ${endpoint.inbound.externalAddress}`
+          : "Unknown"} />
+      </div>)}
     </div>
     <div class="settings-control-section" data-settings-section="nat" tabIndex={-1}><h3>NAT status</h3>
       <div class="view-grid compact-grid">
@@ -121,7 +134,6 @@ export function SettingsView(props: {
         <Metric label="Gateway" value={props.natStatus?.gatewayDiscovered === undefined ? "Unknown"
           : props.natStatus.gatewayDiscovered ? "Discovered" : "Not discovered"} />
         <Metric label="Granted mappings" value={mappings?.toString() ?? "Unknown"} />
-        <Metric label="Inbound reachability" value={mappings ? "Unverified for mapped ports" : "Unknown"} />
         <Metric label="Upstream NAT" value={upstreamNatStatus(props.natStatus)} />
       </div>
         <button class="btn" type="button" onClick={() => void props.run(() => props.client.post("nat/operations/refresh"), "NAT refresh completed")}>Refresh NAT</button>
@@ -147,6 +159,15 @@ export function SettingsView(props: {
     </div></div>
   </section>;
 }
+
+const networkReadinessLabel: Record<NetworkReadiness, string> = {
+  disabled: "Disabled",
+  waiting_for_binding: "Waiting for binding",
+  blocked_by_vpn_guard: "Blocked by VPN Guard",
+  starting: "Starting",
+  stopped: "Stopped",
+  ready: "Ready",
+};
 
 function upstreamNatStatus(status: NatStatus | null): string {
   const wanAddress = status?.gateway?.externalIp;

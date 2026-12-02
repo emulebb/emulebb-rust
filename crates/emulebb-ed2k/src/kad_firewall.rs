@@ -13,7 +13,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddrV4},
 };
 
 use chrono::{DateTime, Utc};
@@ -41,6 +41,22 @@ pub struct UdpFirewallCheckSummary {
     pub external_udp_port: Option<u16>,
     /// Positively verified destination port, including an internal port.
     pub verified_udp_port: Option<u16>,
+}
+
+/// Inbound UDP evidence captured when an armed helper reached one exact
+/// destination during the current public-IP and Kad socket epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpPeerVerification {
+    pub external_address: SocketAddrV4,
+    pub observed_at: DateTime<Utc>,
+    epoch: u64,
+}
+
+impl UdpPeerVerification {
+    #[must_use]
+    pub fn matches_binding(self, binding: (Option<Ipv4Addr>, u64)) -> bool {
+        binding == (Some(*self.external_address.ip()), self.epoch)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +155,7 @@ pub struct KadFirewallState {
     pub tcp_firewalled_verdict: Option<bool>,
     /// Time at which the current UDP verdict was established.
     udp_verified_at: Option<DateTime<Utc>>,
+    udp_peer_verification: Option<UdpPeerVerification>,
     /// Consecutive completed UDP checks which could not establish a verdict.
     udp_inconclusive_rounds: u8,
     active_round: Option<UdpFirewallCheckRound>,
@@ -535,6 +552,7 @@ impl KadFirewallState {
                 let mut open = self.recent_external_open.take().unwrap();
                 open.summary.external_udp_port = None;
                 open.summary.verified_udp_port = Some(incoming_port);
+                self.capture_udp_peer_verification(Some(incoming_port), observed_at);
                 return FirewallUdpPacketOutcome::Open(open.summary);
             }
             return FirewallUdpPacketOutcome::Ignored;
@@ -666,26 +684,52 @@ impl KadFirewallState {
     /// Returns `true` exactly when a verified verdict transitions to unverified,
     /// allowing the runtime to revoke any peer-confirmed advertised UDP port.
     pub fn expire_udp_verification_if_stale(&mut self, now: DateTime<Utc>) -> bool {
-        if !self.udp_verified {
-            return false;
-        }
-
-        let too_many_inconclusive =
-            self.udp_inconclusive_rounds >= UDP_VERIFICATION_INCONCLUSIVE_ROUND_LIMIT;
-        let too_old = self.udp_verified_at.is_none_or(|verified_at| {
-            now.signed_duration_since(verified_at).num_seconds() >= UDP_VERIFICATION_MAX_AGE_SECS
-        });
-        if !too_many_inconclusive && !too_old {
+        if !self.udp_verified || self.udp_verification_is_fresh(now) {
             return false;
         }
 
         self.udp_verified = false;
-        self.last_error = Some(if too_many_inconclusive {
-            "Kad UDP verification expired after repeated inconclusive checks".to_string()
-        } else {
-            "Kad UDP verification exceeded its maximum age".to_string()
-        });
+        self.udp_peer_verification = None;
+        self.last_error = Some(
+            if self.udp_inconclusive_rounds >= UDP_VERIFICATION_INCONCLUSIVE_ROUND_LIMIT {
+                "Kad UDP verification expired after repeated inconclusive checks".to_string()
+            } else {
+                "Kad UDP verification exceeded its maximum age".to_string()
+            },
+        );
         true
+    }
+
+    fn udp_verification_is_fresh(&self, now: DateTime<Utc>) -> bool {
+        self.udp_verified
+            && self.udp_inconclusive_rounds < UDP_VERIFICATION_INCONCLUSIVE_ROUND_LIMIT
+            && self.udp_verified_at.is_some_and(|verified_at| {
+                now.signed_duration_since(verified_at).num_seconds() < UDP_VERIFICATION_MAX_AGE_SECS
+            })
+    }
+
+    /// Proof survives an ordinary recheck only while its address and socket
+    /// epoch still match and the existing verdict has not expired.
+    #[must_use]
+    pub fn current_udp_peer_verification(
+        &self,
+        binding: (Option<Ipv4Addr>, u64),
+        now: DateTime<Utc>,
+    ) -> Option<UdpPeerVerification> {
+        self.udp_peer_verification.filter(|proof| {
+            self.udp_open && self.udp_verification_is_fresh(now) && proof.matches_binding(binding)
+        })
+    }
+
+    fn capture_udp_peer_verification(&mut self, port: Option<u16>, observed_at: DateTime<Utc>) {
+        self.udp_peer_verification = match (self.udp_check_binding, port) {
+            (Some((Some(ip), epoch)), Some(port)) => Some(UdpPeerVerification {
+                external_address: SocketAddrV4::new(ip, port),
+                observed_at,
+                epoch,
+            }),
+            _ => None,
+        };
     }
 
     /// Establish the exact reachable posture required to exercise the inbound
@@ -699,6 +743,7 @@ impl KadFirewallState {
         self.udp_open = true;
         self.udp_verified = true;
         self.udp_verified_at = Some(prepared_at);
+        self.udp_peer_verification = None;
         self.udp_inconclusive_rounds = 0;
         self.last_udp_check_succeeded_at = Some(prepared_at);
         self.last_udp_check_failed_at = None;
@@ -753,6 +798,8 @@ impl KadFirewallState {
             None
         };
 
+        let verified_udp_port = open.then(|| external_udp_port.unwrap_or(round.internal_udp_port));
+        self.capture_udp_peer_verification(verified_udp_port, completed_at);
         Some(UdpFirewallCheckSummary {
             open,
             helpers_selected,
@@ -762,7 +809,7 @@ impl KadFirewallState {
             started_at: round.started_at,
             completed_at,
             external_udp_port,
-            verified_udp_port: open.then(|| external_udp_port.unwrap_or(round.internal_udp_port)),
+            verified_udp_port,
         })
     }
 

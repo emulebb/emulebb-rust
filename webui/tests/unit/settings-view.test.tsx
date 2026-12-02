@@ -1,14 +1,14 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/preact";
 import { useState } from "preact/hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RestClient, RestError, type NatStatus, type SettingsSnapshot, type VpnGuardStatus } from "../../src/api";
+import { RestClient, RestError, type NatStatus, type NetworkStatus, type SettingsSnapshot, type VpnGuardStatus } from "../../src/api";
 import { SettingsView } from "../../src/settings";
 import { savedSetting, setSetting } from "../../src/settingsModel";
 import { applySettingsFixture, settingsFixture, settingsSurfaceFixture } from "../fixtures/settings";
 
 afterEach(() => vi.restoreAllMocks());
 
-function mount(initial = settingsFixture(), natStatus: NatStatus | null = null, vpnGuardStatus: VpnGuardStatus | null = null) {
+function mount(initial = settingsFixture(), natStatus: NatStatus | null = null, vpnGuardStatus: VpnGuardStatus | null = null, networkStatus: NetworkStatus | null = null) {
   const client = new RestClient();
   let current = initial;
   const patch = vi.spyOn(client, "patchSettings").mockImplementation(async (edit) => {
@@ -20,7 +20,7 @@ function mount(initial = settingsFixture(), natStatus: NatStatus | null = null, 
   function Host() {
     const [snapshot, setSnapshot] = useState(initial);
     return <SettingsView settings={snapshot} surface={settingsSurfaceFixture}
-      networkStatus={null} natStatus={natStatus} ipFilterStatus={null} vpnGuardStatus={vpnGuardStatus} focusedSection={null}
+      networkStatus={networkStatus} natStatus={natStatus} ipFilterStatus={null} vpnGuardStatus={vpnGuardStatus} focusedSection={null}
       client={client} run={async (operation) => { try { await operation(); } catch { /* Parent displays the same error. */ } }}
       onSettingsSaved={(next) => { saved(next); setSnapshot(next); }} openSection={() => undefined} />;
   }
@@ -50,9 +50,15 @@ describe("NAT status", () => {
       mappings: [{
         name: "ed2k_tcp", protocol: "tcp", localAddr: "192.168.0.8:4662", externalAddr: "203.0.113.8:14662",
         backend: "upnp", leaseKind: "finite", leaseExpiresInSecs: 60
-      }] });
+      }] }, null, { diagnostics: {
+        readiness: "ready", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "high_id",
+        endpoints: [{ role: "ed2k_peer_tcp", localAddress: "192.168.0.8:4662", advertisedPort: 14662,
+          gatewayGrant: { backend: "upnp", externalAddress: "203.0.113.8:14662", leaseKind: "finite", leaseExpiresInSecs: 60 },
+          inbound: { status: "unknown" } }],
+      } });
     expect(screen.getByText("Granted mappings").parentElement).toHaveTextContent("1");
-    expect(screen.getByText("Unverified for mapped ports")).toBeInTheDocument();
+    expect(screen.getByText("Inbound reachability").parentElement).toHaveTextContent("Unknown");
+    expect(screen.getByText("eD2K server ID").parentElement).toHaveTextContent("High ID");
     expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Unknown");
   });
 

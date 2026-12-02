@@ -34,6 +34,13 @@ use tokio::time::Instant;
 // while bounding how long a previous route can supply the fallback address.
 const STUN_PUBLIC_IP_TTL: Duration = Duration::from_secs(15 * 60);
 
+/// Public IPv4 observed during the current accepted eD2K server session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServerPublicIpObservation {
+    pub address: Ipv4Addr,
+    pub observed_at_unix_secs: Option<u64>,
+}
+
 /// Latest unexpired outbound STUN address observation for the runtime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StunPublicIpObservation {
@@ -70,7 +77,7 @@ impl NatPortGrant {
 /// copy remains stable even if another task publishes a newer state.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReachabilitySnapshot {
-    server_public_ip: Option<Ipv4Addr>,
+    server_public_ip: Option<ServerPublicIpObservation>,
     fallback_public_ip: Option<StunPublicIpObservation>,
     nat_mapped_tcp_port: Option<NatPortGrant>,
     nat_mapped_udp_port: Option<NatPortGrant>,
@@ -89,10 +96,17 @@ pub struct AdvertisedPorts {
 impl ReachabilitySnapshot {
     /// Current public IPv4, preferring live server evidence over fallback probes.
     pub fn public_ip(self) -> Option<Ipv4Addr> {
-        self.server_public_ip.or_else(|| {
-            self.stun_public_ip_observation()
-                .map(|observation| observation.address)
-        })
+        self.server_public_ip
+            .map(|observation| observation.address)
+            .or_else(|| {
+                self.stun_public_ip_observation()
+                    .map(|observation| observation.address)
+            })
+    }
+
+    /// Server observation scoped to the current accepted eD2K server session.
+    pub fn server_public_ip_observation(self) -> Option<ServerPublicIpObservation> {
+        self.server_public_ip
     }
 
     /// The fresh STUN observation, including its time, even while a server
@@ -354,10 +368,7 @@ impl RuntimeReachabilityWriter {
         let previous = state.snapshot.fallback_public_ip;
         state.snapshot.fallback_public_ip = Some(StunPublicIpObservation {
             address: ip,
-            observed_at_unix_secs: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .map(|elapsed| elapsed.as_secs()),
+            observed_at_unix_secs: observed_at_unix_secs(),
             expires_at: now + STUN_PUBLIC_IP_TTL,
         });
         let same_current_address = previous
@@ -452,7 +463,17 @@ impl Drop for ServerReachabilityLease {
 
 impl ServerReachabilityWriter {
     pub fn set_server_public_ip(&self, ip: Ipv4Addr) -> ReachabilityUpdate {
-        self.update(|snapshot| snapshot.server_public_ip = Some(ip))
+        self.update(|snapshot| {
+            if snapshot
+                .server_public_ip
+                .is_none_or(|observation| observation.address != ip)
+            {
+                snapshot.server_public_ip = Some(ServerPublicIpObservation {
+                    address: ip,
+                    observed_at_unix_secs: observed_at_unix_secs(),
+                });
+            }
+        })
     }
 
     pub fn clear_server_public_ip(&self) -> ReachabilityUpdate {
@@ -470,6 +491,13 @@ impl ServerReachabilityWriter {
         apply(&mut state.snapshot);
         update_outcome(state.snapshot != before)
     }
+}
+
+fn observed_at_unix_secs() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
 }
 
 fn update_outcome(changed: bool) -> ReachabilityUpdate {

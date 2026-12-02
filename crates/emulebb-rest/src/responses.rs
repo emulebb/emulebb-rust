@@ -9,9 +9,9 @@ use std::path::Path as FsPath;
 
 use emulebb_core::{
     AppInfo, AppLifecycle, BUILD_ARCHITECTURE, BUILD_CHANNEL, BUILD_FLAVOR, BUILD_SOURCE_REVISION,
-    NatStatusSnapshot, NetworkBindingStatus, NetworkStatus, Search, SearchSpec, ServerInfo, Status,
-    TransferStats, TransferThroughputStats, UploadPolicyMetrics, VpnGuardProbeStatus,
-    VpnGuardStatus,
+    EmulebbCore, NatStatusSnapshot, NetworkBindingStatus, NetworkDiagnostics, NetworkStatus,
+    Search, SearchSpec, ServerInfo, Status, TransferStats, TransferThroughputStats,
+    UploadPolicyMetrics, VpnGuardProbeStatus, VpnGuardStatus,
 };
 use serde_json::{Value, json};
 
@@ -69,7 +69,7 @@ pub(crate) fn stats_response(
 ) -> Value {
     let ed2k_connected = status.ed2k.connected;
     let kad_connected = status.kad.connected;
-    let ed2k_high_id = ed2k_connected && !status.ed2k.firewalled.unwrap_or(false);
+    let ed2k_high_id = ed2k_connected && status.ed2k.firewalled == Some(false);
     let shared_hashing_count = scan.hashing_count;
     let shared_hashing_active = shared_hashing_count > 0;
     let shared_files_complete =
@@ -107,7 +107,7 @@ pub(crate) async fn status_response(state: &RestState) -> Result<Value> {
     let status = state.core.status().await;
     let transfers = state.core.transfer_stats().await?;
     let guard = state.core.vpn_guard_status();
-    let network = state.core.network_binding_status();
+    let network = network_document_for(&state.core, &guard).await;
     let upload_policy = state.core.upload_policy_metrics().await;
     let throughput = state.core.transfer_throughput_stats();
     let scan = state.core.library_scan();
@@ -128,8 +128,8 @@ pub(crate) async fn status_response(state: &RestState) -> Result<Value> {
         "lifecycle": lifecycle_response(&status.lifecycle),
         "stats": stats,
         "servers": server_status_response(state).await?,
-        "kad": kad_response(&status.kad, network.as_ref(), &guard),
-        "network": network_response(network.as_ref(), &guard),
+        "kad": kad_response(&status.kad, &network, guard.startup_blocked),
+        "network": network,
         "runtimeDiagnostics": runtime_diagnostics
     }))
 }
@@ -177,9 +177,20 @@ async fn runtime_diagnostics_response_with(
     })
 }
 
-pub(crate) fn network_response(
+pub(crate) async fn network_document(core: &EmulebbCore) -> Value {
+    network_document_for(core, &core.vpn_guard_status()).await
+}
+
+async fn network_document_for(core: &EmulebbCore, guard: &VpnGuardStatus) -> Value {
+    let binding = core.network_binding_status();
+    let diagnostics = core.network_diagnostics().await;
+    network_response(binding.as_ref(), guard, &diagnostics)
+}
+
+fn network_response(
     network: Option<&NetworkBindingStatus>,
     guard: &VpnGuardStatus,
+    diagnostics: &NetworkDiagnostics,
 ) -> Value {
     let network = network.cloned().unwrap_or_else(|| NetworkBindingStatus {
         resolve_result: "default".to_string(),
@@ -201,7 +212,8 @@ pub(crate) fn network_response(
             "activeInterfaceIndex": network.active_interface_index,
             "resolveResult": network.resolve_result
         },
-        "vpnGuard": vpn_guard_response(guard)
+        "vpnGuard": vpn_guard_response(guard),
+        "diagnostics": diagnostics
     })
 }
 
@@ -267,11 +279,13 @@ fn probe_json(probe: &VpnGuardProbeStatus) -> Value {
     })
 }
 
-pub(crate) fn kad_response(
-    kad: &NetworkStatus,
-    network: Option<&NetworkBindingStatus>,
-    guard: &VpnGuardStatus,
-) -> Value {
+pub(crate) async fn kad_document(core: &EmulebbCore, kad: &NetworkStatus) -> Value {
+    let guard = core.vpn_guard_status();
+    let network = network_document_for(core, &guard).await;
+    kad_response(kad, &network, guard.startup_blocked)
+}
+
+fn kad_response(kad: &NetworkStatus, network: &Value, blocked: bool) -> Value {
     let contact_count = kad.contact_count.unwrap_or(kad.peer_count);
     json!({
         "running": kad.running,
@@ -288,8 +302,8 @@ pub(crate) fn kad_response(
         "indexedKeywords": kad.indexed_keywords.unwrap_or(0),
         "operationQueued": kad.operation_queued.unwrap_or(false),
         "alreadyRunning": kad.already_running.unwrap_or(false),
-        "blockedByVpnGuard": guard.startup_blocked,
-        "network": network_response(network, guard)
+        "blockedByVpnGuard": blocked,
+        "network": network
     })
 }
 
@@ -465,10 +479,11 @@ mod tests {
     use std::sync::Arc;
 
     use emulebb_core::{
-        EmulebbCore, NetworkBindingStatus, NetworkStatus, ServerInfo, TransferThroughputStats,
-        VpnGuardStatus,
+        EmulebbCore, NetworkBindingStatus, NetworkDiagnostics, NetworkStatus, ServerInfo,
+        TransferThroughputStats, VpnGuardStatus,
     };
     use emulebb_index::FileIndex;
+    use serde_json::{Value, json};
 
     use super::{
         kad_response, nat_response, network_response, server_connect_acknowledgement_value,
@@ -502,7 +517,7 @@ mod tests {
             operation_queued: None,
             already_running: None,
         };
-        let value = kad_response(&kad, None, &guard);
+        let value = kad_response(&kad, &Value::Null, guard.startup_blocked);
         assert_eq!(value["indexedSources"], 42);
         assert_eq!(value["indexedKeywords"], 13);
         assert_eq!(value["firewallState"], "open");
@@ -511,17 +526,22 @@ mod tests {
         kad.connected = false;
         kad.bootstrapping = Some(true);
         kad.bootstrap_progress = None;
-        assert!(kad_response(&kad, None, &guard)["bootstrapProgress"].is_null());
+        assert!(
+            kad_response(&kad, &Value::Null, guard.startup_blocked)["bootstrapProgress"].is_null()
+        );
         kad.running = false;
         kad.bootstrapping = Some(false);
         kad.bootstrap_progress = Some(0.0);
-        assert_eq!(kad_response(&kad, None, &guard)["bootstrapProgress"], 0.0);
+        assert_eq!(
+            kad_response(&kad, &Value::Null, guard.startup_blocked)["bootstrapProgress"],
+            0.0
+        );
 
         // When Kad is not running the counts are unknown -> reported as 0.
         kad.firewalled = None;
         kad.indexed_sources = None;
         kad.indexed_keywords = None;
-        let value = kad_response(&kad, None, &guard);
+        let value = kad_response(&kad, &Value::Null, guard.startup_blocked);
         assert_eq!(value["indexedSources"], 0);
         assert_eq!(value["indexedKeywords"], 0);
         assert_eq!(value["firewallState"], "unknown");
@@ -592,11 +612,13 @@ mod tests {
 
     #[test]
     fn network_response_defaults_without_configured_ed2k_network() {
-        let value = network_response(None, &VpnGuardStatus::off());
+        let value = network_response(None, &VpnGuardStatus::off(), &NetworkDiagnostics::default());
 
         assert_eq!(value["ports"]["tcp"], 0);
         assert_eq!(value["ports"]["udp"], 0);
         assert_eq!(value["binding"]["resolveResult"], "default");
+        assert_eq!(value["diagnostics"]["readiness"], "disabled");
+        assert_eq!(value["diagnostics"]["endpoints"], json!([]));
     }
 
     #[test]
@@ -615,7 +637,11 @@ mod tests {
             resolve_result: "resolved".to_string(),
         };
 
-        let value = network_response(Some(&network), &VpnGuardStatus::off());
+        let value = network_response(
+            Some(&network),
+            &VpnGuardStatus::off(),
+            &NetworkDiagnostics::default(),
+        );
 
         assert_eq!(value["ports"]["tcp"], 4662);
         assert_eq!(value["ports"]["udp"], 4672);
