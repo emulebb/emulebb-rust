@@ -860,6 +860,7 @@ impl EmulebbCore {
             tasks.push(tokio::spawn(run_kad_shared_file_publish_loop(
                 KadPublishLoopRuntime {
                     dht: dht.clone(),
+                    reachability: self.ed2k_reachability.clone(),
                     transfer_runtime: Arc::clone(&self.ed2k_transfers),
                     metadata_store: self.metadata_store.clone(),
                     diagnostics: Arc::clone(&self.kad_publish_diagnostics),
@@ -884,6 +885,7 @@ impl EmulebbCore {
                     Arc::clone(&ed2k_listener),
                     Arc::clone(&server_state),
                     Arc::clone(&kad_firewall),
+                    self.ed2k_reachability.clone(),
                     Arc::clone(&shutdown),
                 ),
             ));
@@ -944,6 +946,7 @@ impl EmulebbCore {
             tasks.push(tokio::spawn(run_kad_buddy_loop(
                 KadBuddyRuntime {
                     dht: dht.clone(),
+                    reachability: self.ed2k_reachability.clone(),
                     ed2k_listener: Arc::clone(&ed2k_listener),
                     server_state: Arc::clone(&server_state),
                     kad_firewall: Arc::clone(&kad_firewall),

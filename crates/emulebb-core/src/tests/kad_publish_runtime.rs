@@ -6,6 +6,7 @@ async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let runtime = KadPublishLoopRuntime {
+        reachability: core.ed2k_reachability.clone(),
         dht: DhtNode::new(DhtConfig {
             bind_addr: Some(bind),
             ..Default::default()

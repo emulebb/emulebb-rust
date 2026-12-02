@@ -25,7 +25,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use emulebb_ed2k::{ed2k_server::Ed2kServerState, kad_firewall::KadFirewallState};
+use emulebb_ed2k::{
+    ed2k_server::Ed2kServerState, kad_firewall::KadFirewallState,
+    reachability::ExternalReachability,
+};
 use emulebb_kad_dht::{DhtNode, RpcWorkClass};
 use emulebb_kad_proto::{KadPacket, NodeId};
 use tokio::net::TcpListener;
@@ -226,6 +229,7 @@ pub(crate) async fn run_kad_routing_maintenance_loop(
     ed2k_listener: Arc<TcpListener>,
     server_state: Arc<RwLock<Ed2kServerState>>,
     kad_firewall: Arc<Mutex<KadFirewallState>>,
+    reachability: ExternalReachability,
     shutdown: Arc<AtomicBool>,
 ) {
     let big_timer = Duration::from_secs(BIG_TIMER_SECS);
@@ -264,6 +268,7 @@ pub(crate) async fn run_kad_routing_maintenance_loop(
                 &ed2k_listener,
                 &server_state,
                 &kad_firewall,
+                &reachability,
                 &mut probe_scheduler,
             )
             .await;
@@ -344,6 +349,7 @@ async fn run_small_timer_sweep(
     ed2k_listener: &TcpListener,
     server_state: &Arc<RwLock<Ed2kServerState>>,
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
+    reachability: &ExternalReachability,
     probe_scheduler: &mut ProbeScheduler,
 ) {
     // Sweep the inbound flood tracker on the same minute cadence: its per-(IP,
@@ -391,6 +397,7 @@ async fn run_small_timer_sweep(
             ed2k_listener,
             server_state,
             kad_firewall,
+            reachability,
             // Request an ACK so a successful re-probe can re-verify the contact.
             true,
             // The contact's version gates the KADMISCOPTIONS tag (v8+ only).

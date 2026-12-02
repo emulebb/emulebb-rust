@@ -541,7 +541,7 @@ async fn network_config_hydrates_kad_publish_cache() {
                 source_tcp_port: 41001,
                 source_udp_port: 41000,
                 tags: build_source_publish_tags(
-                    41000,
+                    Some(41000),
                     SourcePublishSettings {
                         tcp_port: 41001,
                         obfuscation_enabled: false,

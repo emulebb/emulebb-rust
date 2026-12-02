@@ -28,7 +28,7 @@ async fn receive_kad_response(peer: &UdpSocket, from: SocketAddr) -> KadPacket {
 }
 
 #[tokio::test]
-async fn kad_bootstrap_advertises_the_reachable_peer_tcp_port() {
+async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
     let root = unique_runtime_dir("kad-bootstrap-peer-tcp");
     let config = KadLocalStoreConfig::default();
     let network = test_network_config_with_store(&root, config, SnoopQueueConfig::default());
@@ -103,6 +103,110 @@ async fn kad_bootstrap_advertises_the_reachable_peer_tcp_port() {
         let (_, accepted_from) = listener.accept().await.unwrap();
         assert_eq!(accepted_from, connection.local_addr().unwrap());
     }
+
+    let peer = UdpSocket::bind(bind_addr).await.unwrap();
+    let external_udp = peer.local_addr().unwrap().port();
+    let public_ip = Ipv4Addr::new(198, 51, 100, 27);
+    let helper = "203.0.113.8".parse().unwrap();
+    runtime
+        .dht
+        .set_public_ip_for_udp_keys(Some(public_ip))
+        .await;
+    runtime
+        .reachability_writer
+        .set_fallback_public_ip(public_ip);
+    let internal_udp = dht_addr.port();
+    for (port, age, expected_tag) in [
+        (external_udp, chrono::Duration::hours(3), Some(internal_udp)),
+        (internal_udp, chrono::Duration::zero(), Some(internal_udp)),
+        (external_udp, chrono::Duration::zero(), None),
+    ] {
+        let checked_at = Utc::now() - age;
+        let mut firewall = KadFirewallState::default();
+        assert!(firewall.begin_udp_check_for_binding(
+            [helper],
+            [internal_udp, external_udp],
+            checked_at,
+            runtime.dht.udp_probe_binding(),
+        ));
+        assert!(matches!(
+            firewall.record_firewall_udp_packet(helper, 0, port, checked_at),
+            FirewallUdpPacketOutcome::Open(_)
+        ));
+        *runtime.kad_firewall.lock().await = firewall;
+        let mut hello = kad_hello::build_kad_hello_request(
+            &runtime.dht,
+            &runtime.ed2k_listener,
+            &runtime.server_state,
+            &runtime.kad_firewall,
+            &runtime.reachability,
+            false,
+            KAD_VERSION,
+        )
+        .await
+        .unwrap();
+        let assert_udp_tag = |tags: &[Tag]| {
+            assert_eq!(
+                tags.iter()
+                    .find(|tag| tag.name == TagName::Short(tag_name::SOURCEUPORT))
+                    .map(|tag| tag.value.clone()),
+                expected_tag.map(TagValue::U16)
+            );
+        };
+        assert_eq!(hello.tcp_port, mapped_addr.port());
+        assert_udp_tag(&hello.tags);
+
+        // A translated peer replies on the actual UDP sender port when the
+        // request carries no SOURCEUPORT override.
+        hello.node_id = NodeId::from_bytes([0x76; 16]);
+        hello.tags.clear();
+        peer.send_to(&KadPacket::HelloReq(hello).encode().unwrap(), dht_addr)
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        handle_kad_local_store_packet(&runtime, received, &mut JoinSet::new())
+            .await
+            .unwrap();
+        let KadPacket::HelloRes(hello) = receive_kad_response(&peer, dht_addr).await else {
+            panic!("expected HELLO response on the observed UDP sender port");
+        };
+        assert_eq!(hello.tcp_port, mapped_addr.port());
+        assert_udp_tag(&hello.tags);
+    }
+
+    let mut request = build_kad_find_buddy_request(
+        runtime.dht.own_id(),
+        runtime.network.user_hash,
+        &runtime.ed2k_listener,
+        &runtime.reachability,
+    )
+    .unwrap();
+    assert_eq!(request.tcp_port, mapped_addr.port());
+    request.client_hash = Ed2kHash::from_bytes([0x62; 16]);
+    peer.send_to(
+        &KadPacket::FindBuddyReq(request).encode().unwrap(),
+        dht_addr,
+    )
+    .await
+    .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    handle_kad_local_store_packet(&runtime, received, &mut JoinSet::new())
+        .await
+        .unwrap();
+    let KadPacket::FindBuddyRes(buddy) = receive_kad_response(&peer, dht_addr).await else {
+        panic!("expected FINDBUDDY response");
+    };
+    let endpoint = SocketAddr::new(dht_addr.ip(), buddy.tcp_port);
+    assert_eq!(endpoint, mapped_addr);
+    let connection = tokio::net::TcpStream::connect(endpoint).await.unwrap();
+    let (_, accepted_from) = mapped_listener.accept().await.unwrap();
+    assert_eq!(accepted_from, connection.local_addr().unwrap());
     dht_task.abort();
 }
 
@@ -222,11 +326,11 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
     let shutdown = Arc::new(AtomicBool::new(false));
     let peer = UdpSocket::bind(bind_addr).await.unwrap();
     let observed_addr = peer.local_addr().unwrap();
-    let advertised_port = if observed_addr.port() == 41000 {
-        41001
-    } else {
-        41000
-    };
+    let translated_peer = UdpSocket::bind(bind_addr).await.unwrap();
+    let translated_addr = translated_peer.local_addr().unwrap();
+    let advertised_port = (41000..=41002)
+        .find(|port| *port != observed_addr.port() && *port != translated_addr.port())
+        .unwrap();
     let file_size = 2_097_152;
     let file_hash = Ed2kHash::from_bytes(target.to_be_bytes());
     // Poll the production store loop first so it has subscribed before the
@@ -240,10 +344,11 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                 (2, allowed_relay, None, true),
                 (3, filtered_relay, Some(41002), false),
                 (4, banned_relay, Some(41003), false),
+                (5, allowed_relay, None, true),
             ] {
                 let publisher_id = NodeId::from_bytes([id; 16]);
                 let mut tags = build_source_publish_tags(
-                    udp_port.unwrap_or(0),
+                    udp_port,
                     SourcePublishSettings {
                         tcp_port: 42000 + u16::from(id),
                         obfuscation_enabled: false,
@@ -272,18 +377,19 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                     tags.push(source_type);
                 }
                 let publish = KadPacket::PublishSourceReq(PublishSourceReq { target, publisher_id, tags });
-                peer.send_to(&publish.encode().unwrap(), dht_addr).await.unwrap();
+                let publisher = if id == 5 { &translated_peer } else { &peer };
+                publisher.send_to(&publish.encode().unwrap(), dht_addr).await.unwrap();
                 let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
                     .await
                     .expect("expected the publication to reach Kad dispatch")
                     .unwrap();
-                assert_eq!(received.from, observed_addr);
+                assert_eq!(received.from, publisher.local_addr().unwrap());
                 assert!(matches!(
                     received.packet,
                     KadPacket::PublishSourceReq(request) if request.publisher_id == publisher_id
                 ));
                 if allowed {
-                    let response = receive_kad_response(&peer, dht_addr).await;
+                    let response = receive_kad_response(publisher, dht_addr).await;
                     assert!(matches!(response, KadPacket::PublishRes(reply) if reply.target == target));
                 }
             }
@@ -301,10 +407,14 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                 panic!("refused relay publications must be silent before the search response");
             };
             assert_eq!(reply.target, target);
-            assert_eq!(reply.results.len(), 2);
+            assert_eq!(reply.results.len(), 3);
             let cache = core.metadata_store.load_kad_publish_cache().unwrap();
-            assert_eq!(cache.source_publishes.len(), 2);
-            for (id, expected_port) in [(1, advertised_port), (2, observed_addr.port())] {
+            assert_eq!(cache.source_publishes.len(), 3);
+            for (id, expected_port) in [
+                (1, advertised_port),
+                (2, observed_addr.port()),
+                (5, translated_addr.port()),
+            ] {
                 let publisher_id = NodeId::from_bytes([id; 16]);
                 let source_id = Ed2kHash::from_bytes(publisher_id.to_be_bytes());
                 let entry = reply.results.iter().find(|entry| entry.entry_id == source_id).unwrap();
@@ -345,7 +455,7 @@ fn source_publish_tags_match_oracle_open_shape() {
     // SOURCETYPE, SOURCEPORT, SOURCEUPORT, FILESIZE, ENCRYPTION — and no
     // SOURCEIP tag (indexers take the IP from the datagram sender).
     let tags = build_source_publish_tags(
-        41000,
+        Some(41000),
         SourcePublishSettings {
             tcp_port: 41001,
             obfuscation_enabled: false,
@@ -370,7 +480,7 @@ fn source_publish_tags_match_oracle_open_shape() {
 #[test]
 fn source_publish_tags_set_obfuscated_encryption_bits() {
     let tags = build_source_publish_tags(
-        41000,
+        Some(41000),
         SourcePublishSettings {
             tcp_port: 41001,
             obfuscation_enabled: true,
@@ -394,7 +504,7 @@ fn source_publish_tags_match_oracle_buddy_relay_shape() {
     // order, then the common tail.
     let own_id = NodeId::from_bytes([0xF0; 16]);
     let tags = build_source_publish_tags(
-        41000,
+        Some(41000),
         SourcePublishSettings {
             tcp_port: 41001,
             obfuscation_enabled: false,
@@ -428,7 +538,7 @@ fn source_publish_tags_match_oracle_buddy_relay_shape() {
 #[test]
 fn source_publish_tags_buddy_relay_uses_large_file_type_5() {
     let tags = build_source_publish_tags(
-        41000,
+        Some(41000),
         SourcePublishSettings {
             tcp_port: 41001,
             obfuscation_enabled: false,
@@ -452,7 +562,7 @@ fn source_publish_tags_direct_callback_sets_type_6_and_callback_bit() {
     // Oracle direct-callback STOREFILE branch (Search.cpp:708-715) +
     // GetMyConnectOptions(true, true): type 6 with connect options bit 3.
     let tags = build_source_publish_tags(
-        41000,
+        Some(41000),
         SourcePublishSettings {
             tcp_port: 41001,
             obfuscation_enabled: true,
@@ -474,7 +584,7 @@ fn source_publish_tags_direct_callback_sets_type_6_and_callback_bit() {
 
 #[test]
 fn kad_hello_request_tags_advertise_source_udp_port_when_verified_open() {
-    let tags = build_kad_hello_request_tags(41000, true, false, false, false, KAD_VERSION);
+    let tags = build_kad_hello_request_tags(Some(41000), false, false, false, KAD_VERSION);
 
     assert_eq!(
         tags,
@@ -486,7 +596,7 @@ fn kad_hello_request_tags_advertise_source_udp_port_when_verified_open() {
 fn kad_hello_request_tags_emit_source_port_and_misc_bits_additively() {
     // Oracle SendMyDetails writes SOURCEUPORT (intern port) AND KADMISCOPTIONS
     // (firewalled/ack) together, not one or the other.
-    let tags = build_kad_hello_request_tags(41000, true, true, false, true, KAD_VERSION);
+    let tags = build_kad_hello_request_tags(Some(41000), true, false, true, KAD_VERSION);
 
     assert_eq!(
         tags,
@@ -504,17 +614,17 @@ fn kad_hello_tags_omit_misc_options_toward_pre_v8_contacts() {
     // would otherwise get the ACK/firewall bits receives SOURCEUPORT only;
     // it is IP-verified via a PING / legacy challenge instead.
     for build in [
-        build_kad_hello_request_tags as fn(u16, bool, bool, bool, bool, u8) -> Vec<Tag>,
+        build_kad_hello_request_tags as fn(Option<u16>, bool, bool, bool, u8) -> Vec<Tag>,
         build_kad_hello_response_tags,
     ] {
         assert_eq!(
-            build(41000, true, true, true, true, 7),
+            build(Some(41000), true, true, true, 7),
             vec![Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(41000))],
             "pre-v8 contact must not receive KADMISCOPTIONS"
         );
         // v8 exactly is the first version that receives it.
         assert!(
-            build(41000, true, true, true, true, 8)
+            build(Some(41000), true, true, true, 8)
                 .iter()
                 .any(|tag| tag.name == emulebb_kad_proto::TagName::Short(tag_name::KADMISCOPTIONS))
         );
@@ -598,7 +708,7 @@ fn hello_res_ack_requested_only_for_typed_mutations_and_unverified_key() {
 fn kad_hello_request_tags_emit_only_misc_bits_when_on_extern_port() {
     // When we advertise our extern Kad port (GetUseExternKadPort), the oracle
     // omits SOURCEUPORT but still emits KADMISCOPTIONS while firewalled.
-    let tags = build_kad_hello_request_tags(41000, false, true, false, true, KAD_VERSION);
+    let tags = build_kad_hello_request_tags(None, true, false, true, KAD_VERSION);
 
     assert_eq!(
         tags,
@@ -608,7 +718,7 @@ fn kad_hello_request_tags_emit_only_misc_bits_when_on_extern_port() {
 
 #[test]
 fn kad_hello_response_tags_include_source_udp_port_and_misc_bits() {
-    let tags = build_kad_hello_response_tags(41000, true, true, true, true, KAD_VERSION);
+    let tags = build_kad_hello_response_tags(Some(41000), true, true, true, KAD_VERSION);
 
     assert_eq!(
         tags,
@@ -623,15 +733,13 @@ fn kad_hello_response_tags_include_source_udp_port_and_misc_bits() {
 fn kad_hello_response_tags_gate_both_tags_like_request_and_oracle() {
     // Oracle SendMyDetails gates HELLO_RES tags as HELLO_REQ: SOURCEUPORT
     // only when advertising the intern port; KADMISCOPTIONS only on ACK/fw.
-    assert!(
-        build_kad_hello_response_tags(41000, false, false, false, false, KAD_VERSION).is_empty()
-    );
+    assert!(build_kad_hello_response_tags(None, false, false, false, KAD_VERSION).is_empty());
     assert_eq!(
-        build_kad_hello_response_tags(41000, true, false, false, false, KAD_VERSION),
+        build_kad_hello_response_tags(Some(41000), false, false, false, KAD_VERSION),
         vec![Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(41000))]
     );
     assert_eq!(
-        build_kad_hello_response_tags(41000, false, true, false, true, KAD_VERSION),
+        build_kad_hello_response_tags(None, true, false, true, KAD_VERSION),
         vec![Tag::new_short(tag_name::KADMISCOPTIONS, TagValue::U8(0x05))]
     );
 }

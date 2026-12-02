@@ -3400,6 +3400,7 @@ async fn run_configured_kad_bootstrap(dht: DhtNode, shutdown: Arc<AtomicBool>) {
 /// `CSharedFileList::Publish` gate (see [`kad_publish_schedule::kad_publish_allowed`]).
 struct KadPublishLoopRuntime {
     dht: DhtNode,
+    reachability: ExternalReachability,
     transfer_runtime: Arc<Ed2kTransferRuntime>,
     metadata_store: MetadataStore,
     diagnostics: kad_publish_diagnostics::SharedKadPublishDiagnostics,
@@ -3995,10 +3996,15 @@ async fn publish_kad_due_shared_files(
     }
 
     let network = &runtime.network;
-    let bind_addr = network.kad_bind_addr;
+    let explicit_udp_port = {
+        let firewall = runtime.kad_firewall.lock().await;
+        kad_hello::kad_explicit_udp_port(&runtime.dht, &firewall, runtime.dht.bind_addr()?.port())
+    };
     let source_publish_identity = source_publish_client_hash(network.user_hash);
     let source_publish_settings = SourcePublishSettings {
-        tcp_port: network.listen_port,
+        tcp_port: runtime
+            .reachability
+            .advertised_tcp_port(runtime.ed2k_listener.local_addr()?.port()),
         obfuscation_enabled: network.ed2k.obfuscation_enabled,
     };
     // Select the oracle STOREFILE publish branch from the live firewall/buddy
@@ -4230,7 +4236,7 @@ async fn publish_kad_due_shared_files(
                 source_attempted += 1;
                 attempted_this_file = true;
                 let source_tags = build_source_publish_tags(
-                    bind_addr.port(),
+                    explicit_udp_port,
                     source_publish_settings,
                     entry.file_size,
                     source_publish_reachability
@@ -5554,6 +5560,7 @@ impl Drop for CancelBuddyLinkOnDrop {
 #[derive(Clone)]
 struct KadBuddyRuntime {
     dht: DhtNode,
+    reachability: ExternalReachability,
     ed2k_listener: Arc<TcpListener>,
     server_state: Arc<RwLock<Ed2kServerState>>,
     kad_firewall: Arc<Mutex<KadFirewallState>>,
@@ -5712,26 +5719,38 @@ async fn read_buddy_need(
 /// (Search.cpp:864-896,1653-1657). Each `FINDBUDDY_RES` reply is recorded by
 /// the unsolicited inbound dispatch into [`KadBuddyState`].
 async fn run_kad_buddy_search(runtime: &KadBuddyRuntime) -> Result<()> {
-    let own_id = runtime.dht.own_id();
-    let target = buddy_search_target(own_id);
-    let our_tcp_port = runtime
-        .ed2k_listener
-        .local_addr()
-        .context("failed to read eD2K listener address for Kad buddy request")?
-        .port();
-    let request = FindBuddyReq {
-        buddy_id: target,
-        client_hash: Ed2kHash::from_bytes(runtime.network.user_hash),
-        tcp_port: our_tcp_port,
-    };
+    let request = build_kad_find_buddy_request(
+        runtime.dht.own_id(),
+        runtime.network.user_hash,
+        &runtime.ed2k_listener,
+        &runtime.reachability,
+    )?;
     tracing::debug!(
-        "starting Kad FINDBUDDY walk near {target} (we are firewalled, seeking a buddy)"
+        "starting Kad FINDBUDDY walk near {} (we are firewalled, seeking a buddy)",
+        request.buddy_id
     );
     runtime
         .dht
         .find_buddy_search(request, RpcWorkClass::Interactive)
         .await;
     Ok(())
+}
+
+fn build_kad_find_buddy_request(
+    own_id: NodeId,
+    user_hash: [u8; 16],
+    listener: &TcpListener,
+    reachability: &ExternalReachability,
+) -> Result<FindBuddyReq> {
+    let internal_tcp_port = listener
+        .local_addr()
+        .context("failed to read eD2K listener address for Kad buddy request")?
+        .port();
+    Ok(FindBuddyReq {
+        buddy_id: buddy_search_target(own_id),
+        client_hash: Ed2kHash::from_bytes(user_hash),
+        tcp_port: reachability.advertised_tcp_port(internal_tcp_port),
+    })
 }
 
 /// Resolves TCP reachability for an eD2K operation, where the connected
@@ -5952,6 +5971,7 @@ async fn handle_kad_local_store_packet(
                 ed2k_listener,
                 server_state,
                 kad_firewall,
+                &runtime.reachability,
                 request_ack,
                 // The requester's version gates the KADMISCOPTIONS tag (v8+ only),
                 // matching SendMyDetails(..., byContactVersion, ...).
@@ -6534,10 +6554,12 @@ async fn handle_kad_find_buddy_req(
         (firewall.udp_verified, firewall.udp_open)
     };
     let self_firewalled = tcp_firewalled || !udp_verified || !udp_open;
-    let tcp_port = ed2k_listener
-        .local_addr()
-        .context("failed to read eD2K listener address while handling Kad FINDBUDDY_REQ")?
-        .port();
+    let tcp_port = reachability.advertised_tcp_port(
+        ed2k_listener
+            .local_addr()
+            .context("failed to read eD2K listener address while handling Kad FINDBUDDY_REQ")?
+            .port(),
+    );
     let diagnostic_state = diag_kad_event::KadBuddyRequestState {
         buddy_id: req.buddy_id,
         client_hash: req.client_hash.0,
