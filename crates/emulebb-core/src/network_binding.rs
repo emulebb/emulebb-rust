@@ -1,12 +1,17 @@
 //! REST-facing P2P bind status derivation.
 
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    net::SocketAddrV4,
+    sync::{Arc, atomic::Ordering},
+};
 
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use emulebb_ed2k::{
-    InterfaceAddressFamily, NetworkInterface, detect_interfaces,
+    InterfaceAddressFamily, NetworkInterface,
+    bound_dns::{BoundDnsHandle, BoundDnsResolver, selected_interface_nameservers},
+    detect_interfaces,
     networking::{EgressBinding, EgressRoute},
 };
 
@@ -35,6 +40,67 @@ pub(crate) enum CurrentP2pBinding {
     Startup,
     Waiting,
     Admitted(Arc<crate::Ed2kNetworkConfig>),
+}
+
+impl CurrentP2pBinding {
+    pub(crate) fn dns_for(&self, binding: &EgressBinding) -> Option<BoundDnsHandle> {
+        match self {
+            Self::Admitted(network)
+                if network.bind_ip == binding.address && network.egress_route == binding.route =>
+            {
+                network.ed2k.dns.clone()
+            }
+            _ => None,
+        }
+    }
+}
+
+impl vpn_guard::EgressProbeState {
+    pub(crate) fn with_forward_dns(
+        network: Option<&crate::Ed2kNetworkConfig>,
+        dns_servers: Vec<SocketAddrV4>,
+    ) -> Self {
+        let mut state = Self::default();
+        state.dns_servers = dns_servers;
+        if let Some(network) = network.filter(|network| {
+            !matches!(
+                network.egress_route,
+                EgressRoute::DirectSystemRoute | EgressRoute::UnavailableInterface
+            )
+        }) {
+            let mut network = network.clone();
+            state.assign_forward_dns(&mut network);
+            state.binding = CurrentP2pBinding::Admitted(Arc::new(network));
+        }
+        state
+    }
+
+    fn assign_forward_dns(&self, network: &mut crate::Ed2kNetworkConfig) {
+        network.ed2k.dns = None;
+        if matches!(
+            network.egress_route,
+            EgressRoute::DirectSystemRoute | EgressRoute::UnavailableInterface
+        ) {
+            return;
+        }
+        let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
+        let discovered;
+        let servers = if self.dns_servers.is_empty() {
+            discovered = selected_interface_nameservers(&binding);
+            &discovered
+        } else {
+            &self.dns_servers
+        };
+        if servers.is_empty() {
+            tracing::info!(
+                "selected-interface DNS unavailable; set network.hostnameLookup.dnsServers for hostname lookups"
+            );
+        }
+        match BoundDnsResolver::new(binding, servers, &self.binding_cancel) {
+            Ok(resolver) => network.ed2k.dns = Some(BoundDnsHandle::from(resolver)),
+            Err(error) => tracing::warn!(%error, "selected-interface DNS unavailable"),
+        }
+    }
 }
 
 /// Removes its startup/runtime registration only after that generation retires.
@@ -141,6 +207,31 @@ impl EmulebbCore {
         Ok((network, cancel))
     }
 
+    fn invalidate_binding_probe(&self, state: &mut vpn_guard::EgressProbeState) {
+        state.invalidate();
+        if let Some(network) = self.current_p2p_network(state) {
+            let mut network = network.as_ref().clone();
+            state.assign_forward_dns(&mut network);
+            state.binding = CurrentP2pBinding::Admitted(Arc::new(network));
+        }
+    }
+
+    pub(crate) fn apply_forward_dns_settings(&self, servers: &[SocketAddrV4]) -> bool {
+        self.vpn_guard_egress.send_if_modified(|state| {
+            if state.dns_servers == servers {
+                return false;
+            }
+            state.dns_servers = servers.to_vec();
+            if let Some(network) = self.current_p2p_network(state).cloned()
+                && network.egress_route != EgressRoute::DirectSystemRoute
+            {
+                self.invalidate_binding_probe(state);
+                self.revoke_guarded_p2p_if_blocked(&network, state);
+            }
+            true
+        })
+    }
+
     /// Update the local bind as one generation, including its derived NAT address.
     pub fn publish_p2p_binding(
         &self,
@@ -203,7 +294,7 @@ impl EmulebbCore {
                 }
             }
             if changed || bound_changed {
-                state.invalidate();
+                self.invalidate_binding_probe(state);
             }
             self.revoke_guarded_p2p_if_blocked(configured, state) || changed || bound_changed
         });
@@ -222,6 +313,7 @@ impl EmulebbCore {
                 || !self.current_p2p_network(state).is_some_and(|current| {
                     current.bind_ip == network.bind_ip
                         && current.egress_route == network.egress_route
+                        && current.ed2k.dns == network.ed2k.dns
                 })
                 || vpn_guard::status(network, self.ed2k_reachability.get(), &state.report)
                     .startup_blocked
@@ -285,7 +377,7 @@ impl EmulebbCore {
             // A live exit mismatch invalidates earlier probe approval even
             // after retiring the runtime clears its learned public address.
             tracing::warn!(reason = %status.startup_block_reason, "VPN Guard revoked P2P");
-            state.invalidate();
+            self.invalidate_binding_probe(state);
         }
         revoked
     }
@@ -367,7 +459,7 @@ impl EmulebbCore {
         self.vpn_guard_egress.send_if_modified(|state| {
             let changed = binding.swap(confirmed, Ordering::SeqCst) != confirmed;
             if changed {
-                state.invalidate();
+                self.invalidate_binding_probe(state);
             }
             self.revoke_guarded_p2p_if_blocked(network, state) || changed
         });
@@ -376,10 +468,17 @@ impl EmulebbCore {
     #[cfg(test)]
     pub(crate) fn begin_vpn_guard_probe(&self) -> Option<u64> {
         self.begin_bound_vpn_guard_probe()
-            .map(|(ticket, _, _)| ticket)
+            .map(|(ticket, _, _, _)| ticket)
     }
 
-    fn begin_bound_vpn_guard_probe(&self) -> Option<(u64, CancellationToken, EgressBinding)> {
+    fn begin_bound_vpn_guard_probe(
+        &self,
+    ) -> Option<(
+        u64,
+        CancellationToken,
+        EgressBinding,
+        Option<BoundDnsHandle>,
+    )> {
         let mut ticket = None;
         self.vpn_guard_egress.send_if_modified(|state| {
             let Some(network) = self.current_p2p_network(state) else {
@@ -390,7 +489,8 @@ impl EmulebbCore {
                 && vpn_guard::interface_confirmed(network)
             {
                 let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
-                ticket = Some((state.begin(), state.binding_cancel.clone(), binding));
+                let dns = network.ed2k.dns.clone();
+                ticket = Some((state.begin(), state.binding_cancel.clone(), binding, dns));
             }
             false
         });
@@ -416,7 +516,7 @@ impl EmulebbCore {
     /// real P2P egress. Called by the VPN Guard monitor (startup + runtime). No-op
     /// (records nothing) when there is no resolved bind IP to probe from.
     pub async fn run_vpn_guard_egress_probe(&self) {
-        let Some((ticket, cancel, binding)) = self.begin_bound_vpn_guard_probe() else {
+        let Some((ticket, cancel, binding, dns)) = self.begin_bound_vpn_guard_probe() else {
             return;
         };
         let bind_ip = binding.address;
@@ -433,8 +533,8 @@ impl EmulebbCore {
             () = cancel.cancelled() => return,
             probes = async {
                 tokio::join!(
-                    emulebb_ed2k::public_ip_probe::stun_probe_bound(binding.clone(), timeout),
-                    emulebb_ed2k::public_ip_probe::http_probe(&binding, timeout),
+                    emulebb_ed2k::public_ip_probe::stun_probe_bound(binding.clone(), dns.as_ref(), timeout),
+                    emulebb_ed2k::public_ip_probe::http_probe(&binding, dns.as_ref(), timeout),
                 )
             } => probes,
         };
@@ -601,6 +701,37 @@ mod tests {
         assert_eq!(name, "hide.me");
         assert_eq!(index, 0);
         assert_eq!(result, "addressnotfoundoninterface");
+    }
+
+    #[tokio::test]
+    async fn retiring_the_binding_revokes_a_retained_dns_handle() {
+        let root = crate::unique_runtime_dir("retired-dns-binding");
+        let mut network = crate::tests::test_network_config_with_store(
+            &root,
+            Default::default(),
+            Default::default(),
+        );
+        network.egress_route = EgressRoute::StrictInterface;
+        let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
+        let mut state = vpn_guard::EgressProbeState::with_forward_dns(Some(&network), vec![]);
+        let retired = state.binding.dns_for(&binding).unwrap();
+
+        state.invalidate();
+        state.assign_forward_dns(&mut network);
+        let replacement = network.ed2k.dns.as_ref().unwrap();
+        assert_ne!(&retired, replacement);
+        assert_eq!(
+            emulebb_ed2k::bound_dns::resolve_ipv4_endpoint(
+                &binding,
+                Some(&retired),
+                "unused.invalid.",
+                4661,
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::Interrupted,
+        );
     }
 
     #[test]

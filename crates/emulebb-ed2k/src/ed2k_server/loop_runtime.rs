@@ -253,7 +253,7 @@ pub async fn run_ed2k_server_loop(options: Ed2kServerLoopOptions) {
             let mut retry_delay = failed_attempt_reconnect_delay;
             let mut retry_reason = "connect_or_session_end";
             let resolve_result = tokio::select! {
-                result = resolve_server_entry(&configured_server) => Some(result),
+                result = resolve_server_entry(&configured_server, bind_ip, plan.config()) => Some(result),
                 changed = server_connect_plan.changed() => {
                     if changed.is_err() {
                         break 'server_loop;
@@ -657,6 +657,7 @@ async fn run_parallel_server_cycle(
         state.connected = false;
         state.endpoint = None;
     }
+    let plan = server_connect_plan.borrow().clone();
     let mut pending = VecDeque::from(configured_servers);
     let mut active = Vec::<ParallelServerAttempt>::new();
 
@@ -685,7 +686,7 @@ async fn run_parallel_server_cycle(
                 break;
             };
             let resolve_result = tokio::select! {
-                result = resolve_server_entry(&configured) => Some(result),
+                result = resolve_server_entry(&configured, context.bind_ip, plan.config()) => Some(result),
                 changed = server_connect_plan.changed() => {
                     let outcome = if changed.is_ok() {
                         ParallelServerCycleOutcome::PlanChanged

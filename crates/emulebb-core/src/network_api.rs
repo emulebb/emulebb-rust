@@ -1035,6 +1035,7 @@ impl EmulebbCore {
                         network.bind_ip,
                         network.egress_route.clone(),
                     ),
+                    self.vpn_guard_egress.subscribe(),
                     ed2k_public_ip.clone(),
                     reachability_writer.clone(),
                     Arc::clone(&shutdown),
@@ -1048,6 +1049,7 @@ impl EmulebbCore {
                         network.bind_ip,
                         network.egress_route.clone(),
                     ),
+                    network.ed2k.dns.clone(),
                     Arc::clone(&shutdown),
                 )));
             }

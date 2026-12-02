@@ -777,6 +777,16 @@ impl EmulebbCore {
             .unwrap_or_else(|| transfer_root.clone());
         let ed2k_reachability_authority = Arc::new(ReachabilityRuntimeAuthority::new());
         let ed2k_reachability = ed2k_reachability_authority.reader();
+        let egress_state = vpn_guard::EgressProbeState::with_forward_dns(
+            ed2k_network.as_ref(),
+            core_state
+                .settings
+                .values()
+                .network
+                .hostname_lookup
+                .dns_servers
+                .clone(),
+        );
         Ok(Self {
             started_at: Instant::now(),
             instance_id: uuid::Uuid::new_v4().simple().to_string().into(),
@@ -803,9 +813,7 @@ impl EmulebbCore {
             ed2k_reask_handle: Arc::new(std::sync::Mutex::new(None)),
             ed2k_reachability,
             ed2k_reachability_authority,
-            vpn_guard_egress: tokio::sync::watch::Sender::new(
-                vpn_guard::EgressProbeState::default(),
-            ),
+            vpn_guard_egress: tokio::sync::watch::Sender::new(egress_state),
             ed2k_download_tasks: Arc::new(DownloadTaskSupervisor::new()),
             shared_dir_monitor: Arc::new(Mutex::new(None)),
             shared_source_reconcile_worker: Arc::new(Mutex::new(None)),

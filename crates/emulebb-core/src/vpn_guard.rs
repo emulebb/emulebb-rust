@@ -29,6 +29,7 @@ pub(crate) struct EgressProbeState {
     generation: u64,
     pub(crate) report: EgressProbeReport,
     pub(crate) binding_cancel: CancellationToken,
+    pub(crate) dns_servers: Vec<std::net::SocketAddrV4>,
     /// Revokes standalone sockets even when there is no shared P2P runtime.
     pub(crate) standalone_p2p_cancel: CancellationToken,
     pub(crate) p2p: Option<GuardedP2p>,

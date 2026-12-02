@@ -54,6 +54,7 @@ futures-util = "0.3"
 globset = "0.4"
 http-body-util = "0.1"
 hex = "0.4"
+hickory-resolver = { version = "0.26.4", default-features = false }
 if-addrs = "0.15"
 ipnet = "2"
 ipconfig = "0.3"

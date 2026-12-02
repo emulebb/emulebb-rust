@@ -230,7 +230,8 @@ pub async fn search_keyword_udp_servers(
         if cancel.is_cancelled() {
             return Ok(Vec::new());
         }
-        let resolved_server = match resolve_server_entry(&configured_server).await {
+        let resolved_server = match resolve_server_entry(&configured_server, bind_ip, config).await
+        {
             Ok(server) => server,
             Err(error) => {
                 warn!(
@@ -376,7 +377,8 @@ pub async fn search_keyword_servers(
             return Ok(Vec::new());
         }
 
-        let resolved_server = match resolve_server_entry(&configured_server).await {
+        let resolved_server = match resolve_server_entry(&configured_server, bind_ip, config).await
+        {
             Ok(server) => server,
             Err(error) => {
                 warn!(

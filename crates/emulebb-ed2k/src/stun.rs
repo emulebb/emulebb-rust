@@ -13,7 +13,7 @@
 //! * single send, no retransmit;
 //! * IPv4 gate only (matching emulebb-rust's IPv4-only policy).
 //!
-//! DNS resolution of the server hostnames is acceptable and done per probe.
+//! Hostname lookups follow the same route policy as the probe socket.
 //!
 //! [`pin_egress_to_interface`]: emulebb_kad_dht::socket_opts::pin_egress_to_interface
 
@@ -23,6 +23,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use rand::Rng;
 use tokio::net::UdpSocket;
+
+use crate::{
+    bound_dns::{BoundDnsHandle, resolve_ipv4_endpoint},
+    networking::EgressBinding,
+};
 
 const STUN_BINDING_REQUEST: u16 = 0x0001;
 const STUN_BINDING_SUCCESS: u16 = 0x0101;
@@ -61,10 +66,11 @@ pub struct StunProbeOutcome {
 /// so the probe is egress-pinned exactly like the eD2k/Kad sockets; pass an
 /// unspecified address (`0.0.0.0`) for a default-route baseline probe.
 pub async fn stun_probe(
-    binding: crate::networking::EgressBinding,
+    binding: EgressBinding,
+    dns: Option<&BoundDnsHandle>,
     timeout: Duration,
 ) -> Result<Ipv4Addr> {
-    stun_probe_servers_for_binding(DEFAULT_STUN_SERVERS, binding, timeout)
+    stun_probe_servers_for_binding(DEFAULT_STUN_SERVERS, binding, dns, timeout)
         .await
         .map(|outcome| *outcome.endpoint.ip())
 }
@@ -76,9 +82,10 @@ pub async fn stun_probe(
 pub async fn stun_probe_servers(
     servers: &[(&'static str, u16)],
     bind_ip: Ipv4Addr,
+    dns: Option<&BoundDnsHandle>,
     timeout: Duration,
 ) -> Result<SocketAddrV4> {
-    stun_probe_servers_detailed(servers, bind_ip, timeout)
+    stun_probe_servers_detailed(servers, bind_ip, dns, timeout)
         .await
         .map(|outcome| outcome.endpoint)
 }
@@ -89,6 +96,7 @@ pub async fn stun_probe_servers(
 pub async fn stun_probe_servers_detailed(
     servers: &[(&'static str, u16)],
     bind_ip: Ipv4Addr,
+    dns: Option<&BoundDnsHandle>,
     timeout: Duration,
 ) -> Result<StunProbeOutcome> {
     stun_probe_servers_for_binding(
@@ -97,6 +105,7 @@ pub async fn stun_probe_servers_detailed(
             bind_ip,
             crate::networking::EgressRoute::StrictInterface,
         ),
+        dns,
         timeout,
     )
     .await
@@ -104,20 +113,25 @@ pub async fn stun_probe_servers_detailed(
 
 pub(crate) async fn stun_probe_servers_for_binding(
     servers: &[(&'static str, u16)],
-    binding: crate::networking::EgressBinding,
+    binding: EgressBinding,
+    dns: Option<&BoundDnsHandle>,
     timeout: Duration,
 ) -> Result<StunProbeOutcome> {
     let mut set = tokio::task::JoinSet::new();
     for &(host, port) in servers {
         let binding = binding.clone();
+        let dns = dns.cloned();
         set.spawn(async move {
             // Bound the whole per-server probe (DNS + connect + send + recv) with
             // one deadline, consistent with the libtorrent/eMuleBB probes.
             let label = format!("{host}:{port}");
-            let result = match tokio::time::timeout(timeout, probe_one(host, port, binding)).await {
-                Ok(result) => result,
-                Err(_) => Err(anyhow!("timed out")),
-            };
+            let result =
+                match tokio::time::timeout(timeout, probe_one(host, port, binding, dns.as_ref()))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow!("timed out")),
+                };
             (label, result)
         });
     }
@@ -166,7 +180,8 @@ struct StunEndpointSample {
 /// maps toward other destinations. Incoming reachability needs separate
 /// evidence tied to the listener.
 pub async fn stun_compare_reflexive_endpoints(
-    binding: crate::networking::EgressBinding,
+    binding: EgressBinding,
+    dns: Option<&BoundDnsHandle>,
     timeout: Duration,
 ) -> StunEndpointComparison {
     let bind_ip = binding.address;
@@ -198,8 +213,9 @@ pub async fn stun_compare_reflexive_endpoints(
         return StunEndpointComparison::Inconclusive;
     }
 
-    let first = probe_endpoint_unconnected(&socket, first.0, first.1, timeout).await;
-    let second = probe_endpoint_unconnected(&socket, second.0, second.1, timeout).await;
+    let first = probe_endpoint_unconnected(&socket, &binding, dns, first.0, first.1, timeout).await;
+    let second =
+        probe_endpoint_unconnected(&socket, &binding, dns, second.0, second.1, timeout).await;
     compare_reflexive_endpoints(first, second)
 }
 
@@ -226,15 +242,14 @@ fn compare_reflexive_endpoints(
 /// reusable for the second server.
 async fn probe_endpoint_unconnected(
     socket: &UdpSocket,
+    binding: &EgressBinding,
+    dns: Option<&BoundDnsHandle>,
     host: &str,
     port: u16,
     timeout: Duration,
 ) -> Option<StunEndpointSample> {
     tokio::time::timeout(timeout, async {
-        let server = tokio::net::lookup_host((host, port))
-            .await
-            .ok()?
-            .find(SocketAddr::is_ipv4)?;
+        let server = SocketAddr::V4(resolve_ipv4_endpoint(binding, dns, host, port).await.ok()?);
         let mut txid = [0u8; 12];
         rand::rng().fill_bytes(&mut txid);
         socket.send_to(&build_request(&txid), server).await.ok()?;
@@ -258,18 +273,14 @@ async fn probe_endpoint_unconnected(
 async fn probe_one(
     host: &'static str,
     port: u16,
-    binding: crate::networking::EgressBinding,
+    binding: EgressBinding,
+    dns: Option<&BoundDnsHandle>,
 ) -> Result<SocketAddrV4> {
     let bind_ip = binding.address;
     let bind_if_index = binding.interface_index("STUN public IP probe")?;
-    let server = tokio::net::lookup_host((host, port))
+    let server = resolve_ipv4_endpoint(&binding, dns, host, port)
         .await
-        .with_context(|| format!("STUN DNS lookup failed for {host}:{port}"))?
-        .find_map(|addr| match addr {
-            SocketAddr::V4(v4) => Some(v4),
-            SocketAddr::V6(_) => None,
-        })
-        .with_context(|| format!("no IPv4 address for STUN server {host}:{port}"))?;
+        .with_context(|| format!("STUN endpoint resolution failed for {host}:{port}"))?;
 
     let mut txid = [0u8; 12];
     rand::rng().fill_bytes(&mut txid);
@@ -473,8 +484,12 @@ mod tests {
                 .unwrap();
         };
         let timeout = Duration::from_secs(5);
+        let binding = EgressBinding::new(
+            Ipv4Addr::LOCALHOST,
+            crate::networking::EgressRoute::StrictInterface,
+        );
         let (mapped, ()) = tokio::join!(
-            probe_endpoint_unconnected(&client, "127.0.0.1", port, timeout),
+            probe_endpoint_unconnected(&client, &binding, None, "127.0.0.1", port, timeout),
             async { tokio::time::timeout(timeout, respond).await.unwrap() },
         );
         let mapped = mapped.expect("valid response from the expected server");
@@ -497,8 +512,12 @@ mod tests {
             server.send_to(&[0; 3], requester).await.unwrap();
         };
         let started = tokio::time::Instant::now();
+        let binding = EgressBinding::new(
+            Ipv4Addr::LOCALHOST,
+            crate::networking::EgressRoute::StrictInterface,
+        );
         let (mapped, ()) = tokio::join!(
-            probe_endpoint_unconnected(&client, "127.0.0.1", port, timeout),
+            probe_endpoint_unconnected(&client, &binding, None, "127.0.0.1", port, timeout),
             async {
                 tokio::time::timeout(Duration::from_secs(5), respond)
                     .await
@@ -574,6 +593,7 @@ mod tests {
         let err = stun_probe_servers_detailed(
             &[("invalid.invalid", 3478), ("also.invalid", 3478)],
             Ipv4Addr::new(203, 0, 113, 234),
+            None,
             Duration::from_millis(1),
         )
         .await
@@ -592,6 +612,7 @@ mod tests {
                 Ipv4Addr::new(203, 0, 113, 234),
                 crate::networking::EgressRoute::StrictInterface,
             ),
+            None,
         )
         .await
         .expect_err("unassigned bind IP must fail closed before STUN DNS lookup");

@@ -29,6 +29,9 @@ pub struct Ed2kRuntimeConfig {
     /// Internal route intent, derived from the active profile rather than persisted settings.
     #[serde(skip)]
     pub egress_route: crate::networking::EgressRoute,
+    /// Forward resolver for the admitted P2P binding; owned by the live runtime.
+    #[serde(skip)]
+    pub dns: Option<crate::bound_dns::BoundDnsHandle>,
     /// Startup-resolved transient admission policy.
     #[serde(skip)]
     pub persistence_limits: crate::ed2k_transfer::TransferPersistenceLimits,
@@ -261,6 +264,7 @@ impl Default for Ed2kRuntimeConfig {
     fn default() -> Self {
         Self {
             egress_route: crate::networking::EgressRoute::StrictInterface,
+            dns: None,
             persistence_limits: Default::default(),
             listen_port: None,
             server_entries: Vec::new(),

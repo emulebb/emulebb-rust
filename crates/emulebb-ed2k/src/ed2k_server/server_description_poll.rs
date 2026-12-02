@@ -131,7 +131,7 @@ pub(super) async fn poll_server_descriptions(
                 PlanObservation::Closed => return,
             }
             let mut server = tokio::select! {
-                result = resolve_server_entry(&configured) => match result {
+                result = resolve_server_entry(&configured, bind_ip, plan.config()) => match result {
                     Ok(server) => server,
                     Err(error) => {
                         debug!(

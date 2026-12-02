@@ -109,6 +109,7 @@ pub(crate) struct ServerPlanPublisher {
     state: std::sync::Arc<tokio::sync::Mutex<crate::core_state::CoreState>>,
     runtime: std::sync::Arc<tokio::sync::Mutex<Option<crate::Ed2kRuntime>>>,
     reachability: crate::ExternalReachability,
+    bindings: tokio::sync::watch::Receiver<crate::vpn_guard::EgressProbeState>,
     transfers: std::sync::Arc<Ed2kTransferRuntime>,
 }
 
@@ -120,6 +121,7 @@ impl ServerPlanPublisher {
             state: core.state.clone(),
             runtime: core.ed2k_runtime.clone(),
             reachability: core.ed2k_reachability.clone(),
+            bindings: core.vpn_guard_egress.subscribe(),
             transfers: core.ed2k_transfers.clone(),
         }
     }
@@ -147,6 +149,14 @@ impl ServerPlanPublisher {
         let mode = {
             let active = runtime.server_connect_plan.borrow();
             config.egress_route = active.config().egress_route.clone();
+            config.dns = match &self.bindings.borrow().binding {
+                crate::network_binding::CurrentP2pBinding::Admitted(network)
+                    if network.egress_route == config.egress_route =>
+                {
+                    network.ed2k.dns.clone()
+                }
+                _ => active.config().dns.clone(),
+            };
             active.mode().clone()
         };
         let next = Ed2kServerConnectPlan::new(config, mode);
@@ -171,6 +181,7 @@ async fn effective_config(
         emulebb_ed2k::networking::EgressRoute::StrictInterface,
         |network| network.egress_route.clone(),
     );
+    config.dns = network.and_then(|network| network.ed2k.dns.clone());
     let state = state.lock().await;
     if let Some(transfers) = peer_routes {
         publish_known_server_endpoints(transfers, base, &state);

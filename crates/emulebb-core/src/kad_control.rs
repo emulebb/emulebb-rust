@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
+use emulebb_ed2k::bound_dns::resolve_ipv4_endpoint;
 
 use crate::{EmulebbCore, KadNode, NetworkStatus};
 
@@ -70,14 +71,23 @@ impl EmulebbCore {
             .ed2k_dht_node()
             .await
             .context("Kad network runtime is not running")?;
-        let endpoint = tokio::net::lookup_host((address.trim(), port))
-            .await?
-            .find_map(|endpoint| match endpoint {
-                std::net::SocketAddr::V4(endpoint) => Some(endpoint),
-                std::net::SocketAddr::V6(_) => None,
-            })
-            .context("Kad bootstrap address has no IPv4 endpoint")?;
-        dht.bootstrap_from_endpoint(endpoint).await?;
+        let (network, cancel) = self
+            .standalone_p2p_egress("Kad bootstrap")
+            .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+        let binding = emulebb_ed2k::networking::EgressBinding::new(
+            network.bind_ip,
+            network.egress_route.clone(),
+        );
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => anyhow::bail!("Kad bootstrap binding was revoked"),
+            result = async {
+                let endpoint = resolve_ipv4_endpoint(&binding, network.ed2k.dns.as_ref(), address.trim(), port)
+                    .await.context("could not resolve Kad bootstrap endpoint")?;
+                dht.bootstrap_from_endpoint(endpoint).await?;
+                Ok::<_, anyhow::Error>(())
+            } => result?,
+        }
         Ok(self.kad_status(true).await)
     }
 

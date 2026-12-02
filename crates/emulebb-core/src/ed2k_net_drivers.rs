@@ -133,12 +133,14 @@ const ED2K_RELOGIN_MIN_INTERVAL: Duration = Duration::from_secs(300);
 /// provider failures can recover before the last observation expires.
 pub(crate) async fn run_ed2k_public_ip_probe(
     binding: emulebb_ed2k::networking::EgressBinding,
+    bindings: tokio::sync::watch::Receiver<crate::vpn_guard::EgressProbeState>,
     public_ip: ExternalReachability,
     public_ip_writer: RuntimeReachabilityWriter,
     shutdown: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
-        let probe = stun_probe(binding.clone(), DEFAULT_STUN_TIMEOUT).await;
+        let dns = bindings.borrow().binding.dns_for(&binding);
+        let probe = stun_probe(binding.clone(), dns.as_ref(), DEFAULT_STUN_TIMEOUT).await;
         if let Ok(ip) = probe.as_ref()
             && public_ip_writer.set_fallback_public_ip(*ip) == ReachabilityUpdate::Changed
         {
@@ -157,12 +159,13 @@ pub(crate) async fn run_ed2k_public_ip_probe(
 /// Listener reachability is established separately.
 pub(crate) async fn run_ed2k_stun_mapping_sample(
     binding: emulebb_ed2k::networking::EgressBinding,
+    dns: Option<emulebb_ed2k::bound_dns::BoundDnsHandle>,
     shutdown: Arc<AtomicBool>,
 ) {
     if shutdown.load(Ordering::Relaxed) {
         return;
     }
-    match stun_compare_reflexive_endpoints(binding, DEFAULT_STUN_TIMEOUT).await {
+    match stun_compare_reflexive_endpoints(binding, dns.as_ref(), DEFAULT_STUN_TIMEOUT).await {
         StunEndpointComparison::SameEndpoint => tracing::info!(
             "STUN UDP probe: both sampled destinations observed the same reflexive endpoint"
         ),

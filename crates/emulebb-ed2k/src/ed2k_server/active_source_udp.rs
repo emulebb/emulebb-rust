@@ -163,7 +163,8 @@ pub async fn search_source_udp_servers(
         if cancel.is_cancelled() {
             return Ok(Vec::new());
         }
-        let resolved_server = match resolve_server_entry(&configured_server).await {
+        let resolved_server = match resolve_server_entry(&configured_server, bind_ip, config).await
+        {
             Ok(server) => server,
             Err(error) => {
                 warn!(
@@ -470,7 +471,8 @@ pub async fn search_source_udp_server_batches(
         if cancel.is_cancelled() {
             return Ok(HashMap::new());
         }
-        let resolved_server = match resolve_server_entry(&configured_server).await {
+        let resolved_server = match resolve_server_entry(&configured_server, bind_ip, config).await
+        {
             Ok(server) => server,
             Err(error) => {
                 warn!(
@@ -674,9 +676,13 @@ mod tests {
                 ],
                 ..Ed2kRuntimeConfig::default()
             };
-            let mut server = resolve_server_entry(&configured_server_entries(&config).unwrap()[0])
-                .await
-                .unwrap();
+            let mut server = resolve_server_entry(
+                &configured_server_entries(&config).unwrap()[0],
+                Ipv4Addr::LOCALHOST,
+                &config,
+            )
+            .await
+            .unwrap();
             server.entry.udp_flags = flags;
             let request = send_udp_source_search_batch(&client, &server, &targets)
                 .await

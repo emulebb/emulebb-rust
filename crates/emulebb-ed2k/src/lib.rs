@@ -18,6 +18,7 @@ pub use ed2k_client_udp::{
     ReaskCommandReceiver, ReaskDetachArgs, ReaskEvent, ReaskEventReceiver, ReaskEventSender,
     ReaskSourceHandle, reask_command_channel, reask_event_channel, run_ed2k_udp_reask_loop,
 };
+pub mod bound_dns;
 #[expect(
     dead_code,
     reason = "public parity module retains staged and test-only server protocol seams"

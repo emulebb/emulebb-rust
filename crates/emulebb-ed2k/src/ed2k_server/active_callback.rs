@@ -53,7 +53,7 @@ pub async fn request_callback_on_server(options: Ed2kCallbackRequestOptions<'_>)
         timeout,
         cancel,
     } = options;
-    let resolved_server = resolve_callback_server_entry(config, server_endpoint).await?;
+    let resolved_server = resolve_callback_server_entry(config, bind_ip, server_endpoint).await?;
     let use_server_obfuscation =
         should_use_server_obfuscation(hello_identity.connect_options, &resolved_server);
     let login_identity =

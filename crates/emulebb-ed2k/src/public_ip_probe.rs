@@ -24,7 +24,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpSocket;
 use tracing::{debug, warn};
 
-use crate::networking::EgressBinding;
+use crate::{
+    bound_dns::{BoundDnsHandle, resolve_ipv4_endpoint},
+    networking::EgressBinding,
+};
 
 /// HTTP IPv4-echo providers (host, path), tried in order. Mirrors
 /// `PublicIpProbeSeams::GetPublicIpv4ProbeProviders`. Plain HTTP (port 80),
@@ -79,7 +82,11 @@ impl BoundProbeResult {
 /// TCP/HTTP egress leg: GET a bare-IPv4 echo from a socket bound + egress-pinned to
 /// `bind_ip`'s tunnel interface. Tries each provider until one resolves an IPv4;
 /// returns the last failure otherwise. Never `Err` (the outcome is the result).
-pub async fn http_probe(binding: &EgressBinding, timeout: Duration) -> BoundProbeResult {
+pub async fn http_probe(
+    binding: &EgressBinding,
+    dns: Option<&BoundDnsHandle>,
+    timeout: Duration,
+) -> BoundProbeResult {
     let bind_ip = binding.address;
     let bind_if_index = match binding.interface_index("public IP HTTP probe") {
         Ok(index) => index,
@@ -89,7 +96,7 @@ pub async fn http_probe(binding: &EgressBinding, timeout: Duration) -> BoundProb
     for &(host, path) in HTTP_PROVIDERS {
         let provider = format!("http://{host}{path}");
         debug!(provider = %provider, bind_ip = %bind_ip, ?bind_if_index, "VPN Guard HTTP public IPv4 probe attempt");
-        match tokio::time::timeout(timeout, http_probe_one(binding, host, path)).await {
+        match tokio::time::timeout(timeout, http_probe_one(binding, dns, host, path)).await {
             Ok(Ok(ip)) => {
                 debug!(provider = %provider, bind_ip = %bind_ip, ?bind_if_index, public_ip = %ip, "VPN Guard HTTP public IPv4 probe succeeded");
                 return BoundProbeResult::success(ip, provider);
@@ -117,15 +124,15 @@ pub async fn http_probe(binding: &EgressBinding, timeout: Duration) -> BoundProb
 
 /// One provider: resolve, bind + egress-pin the TCP socket, connect(:80), send a
 /// minimal GET, read the response, parse the first IPv4 from the body.
-async fn http_probe_one(binding: &EgressBinding, host: &str, path: &str) -> Result<Ipv4Addr> {
-    let server = tokio::net::lookup_host((host, 80))
+async fn http_probe_one(
+    binding: &EgressBinding,
+    dns: Option<&BoundDnsHandle>,
+    host: &str,
+    path: &str,
+) -> Result<Ipv4Addr> {
+    let server = resolve_ipv4_endpoint(binding, dns, host, 80)
         .await
-        .with_context(|| format!("HTTP probe DNS lookup failed for {host}"))?
-        .find_map(|addr| match addr {
-            SocketAddr::V4(v4) => Some(v4),
-            SocketAddr::V6(_) => None,
-        })
-        .with_context(|| format!("no IPv4 address for HTTP probe host {host}"))?;
+        .with_context(|| format!("HTTP probe endpoint resolution failed for {host}"))?;
 
     let bind_ip = binding.address;
     let bind_if_index = binding.interface_index("public IP HTTP probe")?;
@@ -170,12 +177,17 @@ async fn http_probe_one(binding: &EgressBinding, host: &str, path: &str) -> Resu
 }
 
 /// UDP/STUN egress leg: delegate to the bound + egress-pinned STUN probe.
-pub async fn stun_probe_bound(binding: EgressBinding, timeout: Duration) -> BoundProbeResult {
+pub async fn stun_probe_bound(
+    binding: EgressBinding,
+    dns: Option<&BoundDnsHandle>,
+    timeout: Duration,
+) -> BoundProbeResult {
     let bind_ip = binding.address;
     debug!(bind_ip = %bind_ip, server_count = crate::stun::DEFAULT_STUN_SERVERS.len(), "VPN Guard STUN public IPv4 probe starting");
     match crate::stun::stun_probe_servers_for_binding(
         crate::stun::DEFAULT_STUN_SERVERS,
         binding,
+        dns,
         timeout,
     )
     .await

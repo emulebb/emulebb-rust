@@ -43,6 +43,7 @@ file-id.workspace = true
 flate2.workspace = true
 fs4.workspace = true
 hex.workspace = true
+hickory-resolver = { workspace = true, features = ["tokio"] }
 if-addrs.workspace = true
 md4.workspace = true
 md5.workspace = true
