@@ -30,7 +30,7 @@ use emulebb_ed2k::{
     NatManagerBuilder, PortTestRegistry, ReaskSourceHandle,
     buddy_socket::{BuddySocketRegistry, ExpectedInboundBuddy},
     built_in_port_mapping_providers,
-    config::Ed2kRuntimeConfig,
+    config::{Ed2kRuntimeConfig, parse_server_endpoint},
     configure_local_client_udp_version,
     ed2k_server::{
         Ed2kBackgroundCallbackDispatchOutcome, Ed2kBackgroundKeywordSearchOutcome,
@@ -246,7 +246,7 @@ pub use diagnostic_protocol_fixture::{
     QueuedLowIdSourceFixtureErrorKind, QueuedSourceReaskControl, QueuedSourceReaskControlError,
     QueuedSourceReaskControlErrorKind,
 };
-use direct_download_runtime::{parse_server_endpoint, run_ed2k_direct_downloads};
+use direct_download_runtime::run_ed2k_direct_downloads;
 
 use download_source_registry::DownloadSourceCandidate;
 use ed2k_buddy_reask::detach_kad_buddy_sources_for_reask;

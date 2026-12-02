@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::{
     bound_dns::resolve_ipv4_endpoint,
-    config::{Ed2kRuntimeConfig, Ed2kServerEntry},
+    config::{Ed2kRuntimeConfig, Ed2kServerEntry, parse_server_endpoint},
     networking::EgressBinding,
 };
 use anyhow::{Context, Result};
@@ -64,12 +64,11 @@ impl ConfiguredServerEntry {
     }
 
     pub(super) fn from_endpoint_text(endpoint_text: &str) -> Result<Self> {
-        let endpoint = endpoint_text
-            .parse::<SocketAddr>()
+        let (host, port) = parse_server_endpoint(endpoint_text)
             .with_context(|| format!("invalid ED2K server endpoint {endpoint_text}"))?;
         Ok(Self {
-            host: endpoint.ip().to_string(),
-            port: endpoint.port(),
+            host,
+            port,
             name: None,
             description: None,
             dynamic_host: None,

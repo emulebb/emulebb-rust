@@ -1,9 +1,26 @@
 use std::sync::Arc;
 
+use anyhow::{Context, Result, ensure};
 use emulebb_settings::product::DEFAULT_NICKNAME;
 use serde::{Deserialize, Serialize};
 
 use crate::ed2k_tcp::PeerAdvertisement;
+
+/// Parse an eD2K server identity without resolving its host.
+pub fn parse_server_endpoint(endpoint: &str) -> Result<(String, u16)> {
+    let Some((address, port)) = endpoint.rsplit_once(':') else {
+        anyhow::bail!("server id must use address:port");
+    };
+    ensure!(
+        !address.trim().is_empty(),
+        "server id must use address:port"
+    );
+    let port = port
+        .parse::<u16>()
+        .with_context(|| format!("invalid server endpoint port in {endpoint}"))?;
+    ensure!(port != 0, "port must be in the range 1..65535");
+    Ok((address.to_string(), port))
+}
 
 /// eMule `MAX_PURGEQUEUETIME` (`Opcodes.h`) for stale waiting upload clients.
 const DEFAULT_UPLOAD_QUEUE_WAITING_TIMEOUT_SECS: u64 = 60 * 60;
