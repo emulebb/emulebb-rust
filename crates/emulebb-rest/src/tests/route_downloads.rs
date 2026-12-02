@@ -169,6 +169,23 @@ async fn blank_size_ed2k_link_queues_then_accepts_one_supported_size() {
 }
 
 #[tokio::test]
+async fn maximum_download_size_appears_in_both_native_read_models() {
+    let app = test_router();
+    let size = emulebb_metadata::ED2K_MAX_FILE_SIZE;
+    let created = create(&app, 0x34, Some(size), "stopped").await;
+    let id = created["id"].as_str().unwrap();
+
+    let (status, detail) = request(&app, "GET", &format!("/api/v1/downloads/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["data"]["sizeBytes"], size);
+
+    let (status, page) = request(&app, "GET", "/api/v1/downloads?view=all", None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["data"][0]["id"], id);
+    assert_eq!(page["data"][0]["sizeBytes"], size);
+}
+
+#[tokio::test]
 async fn link_contract_preserves_literal_names_and_rejects_empty_patch() {
     let app = test_router();
     let source = |scheme: &str, name: &str| {
