@@ -28,6 +28,85 @@ async fn receive_kad_response(peer: &UdpSocket, from: SocketAddr) -> KadPacket {
 }
 
 #[tokio::test]
+async fn kad_bootstrap_advertises_the_reachable_peer_tcp_port() {
+    let root = unique_runtime_dir("kad-bootstrap-peer-tcp");
+    let config = KadLocalStoreConfig::default();
+    let network = test_network_config_with_store(&root, config, SnoopQueueConfig::default());
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let listener = TcpListener::bind(bind_addr).await.unwrap();
+    let mapped_listener = TcpListener::bind(bind_addr).await.unwrap();
+    let tcp_addr = listener.local_addr().unwrap();
+    let mapped_addr = mapped_listener.local_addr().unwrap();
+    let dht = loop {
+        let candidate = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind_addr),
+            obfuscation_enabled: false,
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let udp_port = candidate.bind_addr().unwrap().port();
+        if udp_port != tcp_addr.port() && udp_port != mapped_addr.port() {
+            break candidate;
+        }
+    };
+    let dht_addr = dht.bind_addr().unwrap();
+    let mut inbound = dht.subscribe_packets();
+    let dht_task = dht.start();
+    let reachability = core.ed2k_reachability_authority.begin_runtime();
+    let runtime = KadLocalStoreRuntime {
+        dht,
+        local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
+        metadata_store: core.metadata_store.clone(),
+        snoop_queue: None,
+        ed2k_listener: Arc::new(listener),
+        server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
+        kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
+        reachability: core.ed2k_reachability.clone(),
+        reachability_writer: reachability.writer(),
+        kad_buddy: Arc::new(Mutex::new(KadBuddyState::new())),
+        buddy_registry: BuddySocketRegistry::new(),
+        buddy_link_cancel: Arc::new(std::sync::Mutex::new(None)),
+        buddy_manager_wake: Arc::new(tokio::sync::Notify::new()),
+        transfer_runtime: Arc::clone(&core.ed2k_transfers),
+        callback_sessions: ed2k_callback_session_channel().0,
+        reask_handle: Arc::clone(&core.ed2k_reask_handle),
+        network,
+    };
+    let request = KadPacket::BootstrapReq.encode().unwrap();
+    for (expected, listener) in [
+        (tcp_addr, runtime.ed2k_listener.as_ref()),
+        (mapped_addr, &mapped_listener),
+    ] {
+        if expected == mapped_addr {
+            runtime.reachability_writer.set_nat_mapped_ports(
+                emulebb_ed2k::reachability::NatPortGrant::new(mapped_addr.port(), None),
+                None,
+            );
+        }
+        let peer = UdpSocket::bind(bind_addr).await.unwrap();
+        peer.send_to(&request, dht_addr).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        handle_kad_local_store_packet(&runtime, received, &mut tokio::task::JoinSet::new())
+            .await
+            .unwrap();
+        let KadPacket::BootstrapRes(response) = receive_kad_response(&peer, dht_addr).await else {
+            panic!("expected bootstrap response");
+        };
+        let learned = SocketAddr::new(dht_addr.ip(), response.sender_tcp_port);
+        assert_eq!(learned, expected);
+        let connection = tokio::net::TcpStream::connect(learned).await.unwrap();
+        let (_, accepted_from) = listener.accept().await.unwrap();
+        assert_eq!(accepted_from, connection.local_addr().unwrap());
+    }
+    dht_task.abort();
+}
+
+#[tokio::test]
 async fn legacy_kad_udp_ack_cannot_consume_a_reserved_tcp_callback() {
     let root = unique_runtime_dir("kad-tcp-proof-transport");
     let config = KadLocalStoreConfig::default();

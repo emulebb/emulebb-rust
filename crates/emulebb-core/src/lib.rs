@@ -6138,7 +6138,10 @@ async fn handle_kad_local_store_packet(
             }
         }
         KadPacket::BootstrapReq => {
-            let bind_addr = dht.bind_addr()?;
+            let tcp_port = runtime
+                .reachability
+                .snapshot()
+                .advertised_tcp_port(ed2k_listener.local_addr()?.port());
             // Oracle GetBootstrapContacts(20): a keyspace-spread sample capped at
             // 20, NOT the K contacts nearest our own id, so a bootstrapping node
             // receives a spread of the keyspace to seed its buckets.
@@ -6158,7 +6161,7 @@ async fn handle_kad_local_store_packet(
                 from,
                 &KadPacket::BootstrapRes(emulebb_kad_proto::BootstrapRes {
                     sender_id: dht.own_id(),
-                    sender_tcp_port: bind_addr.port(),
+                    sender_tcp_port: tcp_port,
                     sender_version: KAD_VERSION,
                     contacts,
                 }),
