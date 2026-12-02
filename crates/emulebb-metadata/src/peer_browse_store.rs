@@ -124,7 +124,9 @@ impl MetadataStore {
             "INSERT INTO known_peers(user_hash, endpoint, direct_route, last_seen_at_s)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(user_hash, endpoint) DO UPDATE SET
-                 direct_route = excluded.direct_route,
+                 direct_route = CASE
+                     WHEN excluded.last_seen_at_s >= known_peers.last_seen_at_s
+                     THEN excluded.direct_route ELSE known_peers.direct_route END,
                  last_seen_at_s = max(known_peers.last_seen_at_s, excluded.last_seen_at_s)
              RETURNING id",
             params![hash, endpoint.to_string(), direct_route, now],
@@ -378,6 +380,35 @@ impl MetadataStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_peer_observation_preserves_the_route_of_the_newest_observation() {
+        let store = MetadataStore::in_memory().unwrap();
+        let hash = [1; 16];
+        let endpoint = "192.0.2.1:4662".parse().unwrap();
+        let id = store
+            .observe_browse_peer(hash, endpoint, true, 100)
+            .unwrap();
+        assert_eq!(
+            store
+                .observe_browse_peer(hash, endpoint, false, 99)
+                .unwrap(),
+            id
+        );
+        let peer = store.known_peer(id, 100).unwrap().unwrap();
+        assert!(peer.direct_route);
+        assert_eq!(peer.last_seen_at_s, 100);
+
+        assert_eq!(
+            store
+                .observe_browse_peer(hash, endpoint, false, 101)
+                .unwrap(),
+            id
+        );
+        let peer = store.known_peer(id, 101).unwrap().unwrap();
+        assert!(!peer.direct_route);
+        assert_eq!(peer.last_seen_at_s, 101);
+    }
 
     #[test]
     fn browse_attempt_and_snapshot_generations_progress_independently() {

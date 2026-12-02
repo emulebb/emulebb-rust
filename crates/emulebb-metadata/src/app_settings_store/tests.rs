@@ -44,6 +44,49 @@ fn fresh_document_is_complete_and_reads_do_not_advance_revision() {
 }
 
 #[test]
+fn sqlite_and_typed_settings_share_the_document_byte_limit() {
+    use emulebb_settings::product::MAX_SAVED_BYTES;
+
+    let store = MetadataStore::in_memory().unwrap();
+    let expected = store.edit_app_settings(&nickname("界")).unwrap();
+    let (revision, mut document) = raw(&store);
+    // JSON whitespace exercises the document bound without changing settings.
+    document.push_str(&" ".repeat(MAX_SAVED_BYTES - document.len()));
+    assert_eq!(
+        SavedSettings::decode(document.as_bytes()).unwrap(),
+        expected.saved
+    );
+    let connection = store.connection().unwrap();
+    connection
+        .execute("UPDATE app_settings SET document_json=?1", [&document])
+        .unwrap();
+
+    document.push(' ');
+    assert!(matches!(
+        SavedSettings::decode(document.as_bytes()),
+        Err(SettingsError::DocumentTooLarge)
+    ));
+    let error = connection
+        .execute("UPDATE app_settings SET document_json=?1", [&document])
+        .unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation)
+    );
+    let retained: (i64, i64) = connection
+        .query_row(
+            "SELECT revision,length(CAST(document_json AS BLOB)) FROM app_settings",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        retained,
+        (revision, i64::try_from(MAX_SAVED_BYTES).unwrap())
+    );
+}
+
+#[test]
 fn explicit_reset_can_restore_validity_after_default_resolution() {
     let store = MetadataStore::in_memory().unwrap();
     let mut saved = SavedSettings::default();
