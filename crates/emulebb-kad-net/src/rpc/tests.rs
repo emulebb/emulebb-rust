@@ -6,6 +6,7 @@ use std::sync::Arc;
 mod admission;
 mod flood_observability;
 mod foreign_datagram;
+mod lookup_pacing;
 mod obfuscation;
 mod request_response;
 mod search_response_correlation;
