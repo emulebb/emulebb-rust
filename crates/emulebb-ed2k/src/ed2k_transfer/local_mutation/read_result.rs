@@ -90,6 +90,21 @@ impl<T> RetainedRead<T> {
     }
 }
 
+impl RetainedRead<()> {
+    /// Project with capacity reserved before an operation took effect. The
+    /// reservation must cover the resulting backing and conversion scratch.
+    pub fn project<T, U>(
+        self,
+        source: RetainedRead<T>,
+        convert: impl FnOnce(T) -> U,
+    ) -> RetainedRead<U> {
+        let RetainedRead { value, lease } = source;
+        let output = convert(value);
+        drop(lease);
+        RetainedRead::new(output, self.lease)
+    }
+}
+
 impl AsRef<[u8]> for RetainedRead<Box<[u8]>> {
     fn as_ref(&self) -> &[u8] {
         &self.value

@@ -10,6 +10,34 @@ const INPUT_CHARGE: usize = TEXT_BYTES + 4096;
 const ENCODED_BYTES: usize = 6 * TEXT_BYTES + 2;
 
 #[test]
+fn reserved_projection_can_publish_with_no_free_capacity() {
+    let capacity = Arc::new(CapacityControl::default());
+    let response = RetainedRead::new((), capacity.reserve(INPUT_CHARGE, false, false).unwrap());
+    let admitted = RetainedRead::new(
+        "file".to_owned(),
+        capacity.reserve(INPUT_CHARGE, false, false).unwrap(),
+    );
+    let pressure = capacity
+        .reserve(FALLBACK_TRANSIENT_BYTES - 2 * INPUT_CHARGE, false, false)
+        .unwrap();
+    assert!(capacity.reserve(1, false, false).is_err());
+
+    let result = response.project(admitted, |name| {
+        assert_eq!(capacity.usage().bytes, FALLBACK_TRANSIENT_BYTES);
+        (name, 4096)
+    });
+    assert_eq!(*result, ("file".to_owned(), 4096));
+    assert_eq!(
+        capacity.usage().bytes,
+        FALLBACK_TRANSIENT_BYTES - INPUT_CHARGE
+    );
+    drop(pressure);
+    assert_eq!(capacity.usage().bytes, INPUT_CHARGE);
+    drop(result);
+    assert_eq!(capacity.usage().bytes, 0);
+}
+
+#[test]
 fn borrowed_framing_charges_exact_wire_bytes_without_another_full_input_allowance() {
     #[derive(serde::Serialize)]
     struct Envelope<'a> {

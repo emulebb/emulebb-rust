@@ -12,6 +12,7 @@ use std::{
 };
 
 const CONTROL_WORKSPACE: usize = PUBLICATION_WORKSPACE + 1024 * 1024;
+const MAX_DOWNLOAD_NAME_BYTES: usize = 65_536;
 
 enum Control<'a> {
     Admit(
@@ -71,7 +72,7 @@ impl LocalMutationRegistry {
                 initial_peers.payload_bytes()?;
                 ensure!(
                     request.file_hash.len() == 32
-                        && request.display_name.len() <= 65_536
+                        && request.display_name.len() <= MAX_DOWNLOAD_NAME_BYTES
                         && aich.is_none_or(|root| root.len() == 40),
                     LocalMutationError::TooLarge
                 );
@@ -339,6 +340,15 @@ impl LocalMutationRegistry {
     }
 }
 impl transfer::Ed2kTransferRuntime {
+    /// Reserve backing for the compact create response before durable admission.
+    pub async fn reserve_download_admission_response(&self) -> Result<RetainedRead<()>> {
+        // The summary takes ownership of the admitted name. Cover it plus the
+        // bounded hash, category, and fixed fields until the caller consumes it.
+        self.local_mutations
+            .retain_read(MAX_DOWNLOAD_NAME_BYTES + 4096, || async { Ok(()) })
+            .await
+    }
+
     /// Native admission preserves active duplicates unchanged. Busy occurs
     /// before effects; after admission the existing owner completes publication.
     pub async fn admit_download_job(
