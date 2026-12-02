@@ -42,7 +42,11 @@ impl PortMappingProvider for FakeProvider {
                 name: spec.name.clone(),
                 protocol: spec.protocol,
                 local_addr: spec.local_addr,
-                external_addr: spec.local_addr,
+                external_addr: std::net::SocketAddr::new(
+                    spec.local_addr.ip(),
+                    spec.preferred_external_port
+                        .unwrap_or(spec.local_addr.port()),
+                ),
                 lease: MappingLease::finite(Duration::from_secs(
                     self.grant_secs.unwrap_or(config.lease_duration_secs).into(),
                 )),
@@ -71,6 +75,50 @@ fn sample_mapping() -> MappingSpec {
         exposure: MappingExposure::Required,
         preferred_external_port: None,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nat_port_publisher_keeps_renewed_short_grant_past_original_deadline() {
+    let provider = Arc::new(FakeProvider {
+        grant_secs: Some(6),
+        backend: NatBackend::PcpNatpmp,
+        failures_before_success: AtomicUsize::new(0),
+        reconcile_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+    });
+    let authority = crate::reachability::ReachabilityRuntimeAuthority::new();
+    let reader = authority.reader();
+    let lease = authority.begin_runtime();
+    let mut mapping = sample_mapping();
+    let internal = mapping.local_addr.port();
+    let translated = 42_000;
+    mapping.preferred_external_port = Some(translated);
+    let manager = NatManagerBuilder::new(NatConfig {
+        enabled: true,
+        backend_order: vec![NatBackend::PcpNatpmp],
+        ..NatConfig::default()
+    })
+    .with_mappings(vec![mapping])
+    .with_provider(provider.clone())
+    .with_reachability(Arc::new(NatPortPublisher::new(
+        lease.writer(),
+        4662,
+        internal,
+    )))
+    .build();
+    manager.start().await.unwrap();
+    assert_eq!(reader.advertised_udp_port(internal), translated);
+
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(provider.reconcile_calls.load(Ordering::SeqCst), 2);
+    provider.failures_before_success.store(1, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(reader.advertised_udp_port(internal), translated);
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(reader.advertised_udp_port(internal), internal);
+    manager.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

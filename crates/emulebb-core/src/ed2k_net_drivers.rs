@@ -30,10 +30,8 @@ use emulebb_ed2k::stun::{
     DEFAULT_STUN_TIMEOUT, StunEndpointComparison, stun_compare_reflexive_endpoints, stun_probe,
 };
 use emulebb_ed2k::{
-    MappedEndpoint, MappingExposure, MappingSpec, NatManager, TransportProtocol,
-    reachability::{
-        ExternalReachability, NatPortGrant, ReachabilityUpdate, RuntimeReachabilityWriter,
-    },
+    MappingExposure, MappingSpec, TransportProtocol,
+    reachability::{ExternalReachability, ReachabilityUpdate, RuntimeReachabilityWriter},
 };
 use emulebb_ed2k::{ReaskEvent, ReaskEventReceiver};
 use emulebb_kad_dht::DhtNode;
@@ -152,52 +150,11 @@ pub(crate) async fn run_ed2k_stun_mapping_sample(
     }
 }
 
-/// Keep the advertised external eD2k TCP + UDP ports (`advertised_ports`) in sync
-/// with the live NAT mappings. eMule advertises the externally reachable ports,
-/// not the internal ones: a UPnP gateway may grant different external ports, and
-/// (a) a peer answers a UDP source-reask only when it can locate us by the
-/// `(ip, udp_port)` we advertised (matching the reask datagram's source port, which
-/// the gateway rewrites to the external port), and (b) peers/servers reach us for
-/// incoming TCP connections + HighID callback on the advertised tcp_port. Polling
-/// the NAT status reflects a mapping that appears after startup — or is remapped on
-/// lease renewal — into subsequent hellos.
-/// Finds the gateway grant for one internal listener and preserves its validity
-/// deadline when publishing it into reachability between manager polls.
-fn external_port_grant(
-    mappings: &[MappedEndpoint],
-    proto: TransportProtocol,
-    internal: u16,
-) -> Option<NatPortGrant> {
-    mappings
-        .iter()
-        .filter(|mapping| mapping.protocol == proto && mapping.local_addr.port() == internal)
-        .find_map(|mapping| {
-            NatPortGrant::new(mapping.external_addr.port(), mapping.lease.valid_until())
-        })
-}
-
-/// Pushes the gateway-granted external eD2k TCP + UDP ports from a NAT status
-/// snapshot into reachability. Returned by [`run_advertised_ports_sync`]'s poll
-/// and called once at connect time (after the awaited initial reconcile) so the
-/// very first server login already announces the forwarded HighID callback port.
-pub(crate) fn sync_advertised_ports_from_nat(
-    status: &emulebb_ed2k::NatStatus,
-    reachability_writer: &RuntimeReachabilityWriter,
-    internal_tcp_port: u16,
-    internal_udp_port: u16,
-) {
-    let tcp_port = external_port_grant(&status.mappings, TransportProtocol::Tcp, internal_tcp_port);
-    let udp_port = external_port_grant(&status.mappings, TransportProtocol::Udp, internal_udp_port);
-    reachability_writer.set_nat_mapped_ports(tcp_port, udp_port);
-}
-
-pub(crate) async fn run_advertised_ports_sync(
-    nat: Arc<NatManager>,
+/// Request a rate-limited server re-login when the advertised callback port changes.
+pub(crate) async fn run_ed2k_nat_relogin(
     reachability: ExternalReachability,
-    reachability_writer: RuntimeReachabilityWriter,
     server_control: Ed2kServerControlHandle,
     internal_tcp_port: u16,
-    internal_udp_port: u16,
     shutdown: Arc<AtomicBool>,
 ) {
     // Baseline = the external port already mapped by the awaited initial reconcile
@@ -206,13 +163,6 @@ pub(crate) async fn run_advertised_ports_sync(
     let mut last_advertised_tcp = reachability.advertised_tcp_port(internal_tcp_port);
     let mut last_relogin: Option<std::time::Instant> = None;
     while !shutdown.load(Ordering::Relaxed) {
-        let status = nat.status().await;
-        sync_advertised_ports_from_nat(
-            &status,
-            &reachability_writer,
-            internal_tcp_port,
-            internal_udp_port,
-        );
         // Reactive re-login: if the advertised TCP port (the HighID callback port)
         // changed and the rate limit allows, signal the server loop to reconnect.
         let advertised_tcp = reachability.advertised_tcp_port(internal_tcp_port);
@@ -541,6 +491,11 @@ pub(crate) fn ed2k_nat_mappings(network: &Ed2kNetworkConfig) -> Vec<MappingSpec>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emulebb_ed2k::{
+        MappedEndpoint,
+        nat::{NatPortPublisher, ReachabilityStrategy},
+        reachability::NatPortGrant,
+    };
 
     fn mapped(
         name: &str,
@@ -560,8 +515,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn sync_advertised_ports_copies_gateway_granted_ports_and_deadlines() {
-        // The connect-time await-once sync must announce the gateway-granted external
-        // ports (the HighID callback port), not the internal listener ports.
+        // Publish the translated ports for the lifetime of each grant.
         let mut tcp = mapped("ed2k_tcp", TransportProtocol::Tcp, 4662, 49662);
         tcp.lease = emulebb_ed2k::MappingLease::finite(Duration::from_secs(2));
         let status = emulebb_ed2k::NatStatus {
@@ -571,7 +525,9 @@ mod tests {
         let reachability_authority = emulebb_ed2k::ReachabilityRuntimeAuthority::new();
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
-        sync_advertised_ports_from_nat(&status, &reachability_lease.writer(), 4662, 4672);
+        NatPortPublisher::new(reachability_lease.writer(), 4662, 4672)
+            .on_nat_status_changed(status)
+            .await;
         assert_eq!(reachability.advertised_tcp_port(4662), 49662);
         assert_eq!(reachability.advertised_udp_port(4672), 49672);
 
@@ -580,8 +536,8 @@ mod tests {
         assert_eq!(reachability.advertised_udp_port(4672), 49672);
     }
 
-    #[test]
-    fn sync_advertised_ports_clears_disappeared_or_invalid_mappings() {
+    #[tokio::test]
+    async fn sync_advertised_ports_clears_disappeared_or_invalid_mappings() {
         // A later snapshot without either exact mapping must revoke both stale
         // advertised ports while preserving independent peer-confirmed evidence.
         let status = emulebb_ed2k::NatStatus {
@@ -599,7 +555,9 @@ mod tests {
             NatPortGrant::new(41000, None),
             NatPortGrant::new(42000, None),
         );
-        sync_advertised_ports_from_nat(&status, &reachability_writer, 4662, 4672);
+        NatPortPublisher::new(reachability_writer, 4662, 4672)
+            .on_nat_status_changed(status)
+            .await;
         assert_eq!(reachability.advertised_tcp_port(4662), 4662);
         assert_eq!(reachability.advertised_udp_port(4672), 4672);
     }

@@ -17,6 +17,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::reachability::{NatPortGrant, RuntimeReachabilityWriter};
+
 #[path = "nat/miniupnpc.rs"]
 mod miniupnpc;
 #[path = "nat/pcpnatpmp.rs"]
@@ -342,6 +344,45 @@ pub struct NoopReachabilityStrategy;
 
 #[async_trait]
 impl ReachabilityStrategy for NoopReachabilityStrategy {}
+
+/// Publishes completed gateway grants into the owning P2P runtime generation.
+pub struct NatPortPublisher {
+    writer: RuntimeReachabilityWriter,
+    tcp_port: u16,
+    udp_port: u16,
+}
+
+impl NatPortPublisher {
+    #[must_use]
+    pub fn new(writer: RuntimeReachabilityWriter, tcp_port: u16, udp_port: u16) -> Self {
+        Self {
+            writer,
+            tcp_port,
+            udp_port,
+        }
+    }
+}
+
+#[async_trait]
+impl ReachabilityStrategy for NatPortPublisher {
+    async fn on_nat_status_changed(&self, status: NatStatus) {
+        let grant = |protocol, internal| {
+            status
+                .mappings
+                .iter()
+                .filter(|mapping| {
+                    mapping.protocol == protocol && mapping.local_addr.port() == internal
+                })
+                .find_map(|mapping| {
+                    NatPortGrant::new(mapping.external_addr.port(), mapping.lease.valid_until())
+                })
+        };
+        self.writer.set_nat_mapped_ports(
+            grant(TransportProtocol::Tcp, self.tcp_port),
+            grant(TransportProtocol::Udp, self.udp_port),
+        );
+    }
+}
 
 /// Returns the preferred NAT providers, trying PCP/NAT-PMP before UPnP IGD.
 #[must_use]

@@ -99,10 +99,10 @@ impl Drop for PendingNetworkTasks {
 }
 
 impl Ed2kStartupCandidate {
-    fn new(nat: Arc<NatManager>, reachability: &ReachabilityRuntimeAuthority) -> Self {
+    fn new(nat: Arc<NatManager>, reachability: ReachabilityRuntimeLease) -> Self {
         Self {
             nat: Some(nat),
-            reachability: Some(reachability.begin_runtime()),
+            reachability: Some(reachability),
         }
     }
 
@@ -592,14 +592,20 @@ impl EmulebbCore {
             Arc::new(std::sync::Mutex::new(None));
         let buddy_manager_wake = Arc::new(tokio::sync::Notify::new());
         let shutdown = Arc::new(AtomicBool::new(false));
+        let reachability_lease = self.ed2k_reachability_authority.begin_runtime();
         let startup_candidate = Ed2kStartupCandidate::new(
             Arc::new(
                 NatManagerBuilder::new(network.nat_config.clone())
                     .with_mappings(ed2k_nat_mappings(&network))
                     .with_providers(built_in_port_mapping_providers())
+                    .with_reachability(Arc::new(emulebb_ed2k::nat::NatPortPublisher::new(
+                        reachability_lease.writer(),
+                        network.listen_port,
+                        network.kad_bind_addr.port(),
+                    )))
                     .build(),
             ),
-            &self.ed2k_reachability_authority,
+            reachability_lease,
         );
         let reachability_writer = startup_candidate.reachability_writer();
         // WHY: reserve both local endpoints before asking the router to expose them.
@@ -687,13 +693,6 @@ impl EmulebbCore {
                 .await;
             match initial_reconcile {
                 Ok(Ok(())) => {
-                    let status = startup_candidate.nat().status().await;
-                    crate::ed2k_net_drivers::sync_advertised_ports_from_nat(
-                        &status,
-                        &reachability_writer,
-                        network.listen_port,
-                        network.kad_bind_addr.port(),
-                    );
                     let ports = self
                         .ed2k_reachability
                         .snapshot()
@@ -820,23 +819,18 @@ impl EmulebbCore {
             Arc::clone(&shutdown),
             ED2K_CLIENT_STATE_PRUNE_INTERVAL,
         )));
-        // "Reconnect now" signal: the advertised-ports sync fires it when the
+        // "Reconnect now" signal: the NAT watcher fires it when the
         // external port changes (UPnP ready / remapped) so the server loop re-logs
         // in with the new HighID callback port instead of waiting for a reconnect.
         let (server_control, server_control_rx) = ed2k_server_control_channel(true);
         let (server_connect_plan, server_connect_plan_rx) =
             tokio::sync::watch::channel(next_connect_plan);
-        // Keep the advertised external eD2k TCP + UDP ports in sync with the NAT
-        // mappings so peers/servers can reach us (incoming TCP + HighID callback)
-        // and locate us for UDP source-reask by (ip, udp_port) even when the
-        // gateway remaps the external ports.
-        tasks.push(tokio::spawn(run_advertised_ports_sync(
-            Arc::clone(&nat),
+        // NAT publishes directly after each grant. Only server re-login remains
+        // on its separate, rate-limited schedule.
+        tasks.push(tokio::spawn(run_ed2k_nat_relogin(
             self.ed2k_reachability.clone(),
-            reachability_writer.clone(),
             server_control.clone(),
             network.listen_port,
-            network.kad_bind_addr.port(),
             Arc::clone(&shutdown),
         )));
         // Always drive the bootstrap self-lookup, not only when explicit bootstrap
@@ -1477,7 +1471,7 @@ mod ed2k_startup_candidate_tests {
         );
         let reachability_authority = ReachabilityRuntimeAuthority::new();
         let reachability = reachability_authority.reader();
-        let candidate = Ed2kStartupCandidate::new(nat, &reachability_authority);
+        let candidate = Ed2kStartupCandidate::new(nat, reachability_authority.begin_runtime());
         let reachability_writer = candidate.reachability_writer();
         candidate.nat().start().await.unwrap();
         reachability_writer.set_fallback_public_ip(Ipv4Addr::new(203, 0, 113, 10));
@@ -1508,8 +1502,10 @@ mod ed2k_startup_candidate_tests {
         let reachability_authority = ReachabilityRuntimeAuthority::new();
         let reachability = reachability_authority.reader();
 
-        let first =
-            Ed2kStartupCandidate::new(Arc::new(NatManager::default()), &reachability_authority);
+        let first = Ed2kStartupCandidate::new(
+            Arc::new(NatManager::default()),
+            reachability_authority.begin_runtime(),
+        );
         let first_writer = first.reachability_writer();
         first_writer.set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 10));
         let (_first_nat, first_lease) = first.install();
@@ -1520,8 +1516,10 @@ mod ed2k_startup_candidate_tests {
             first_writer.set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 11))
         });
 
-        let second =
-            Ed2kStartupCandidate::new(Arc::new(NatManager::default()), &reachability_authority);
+        let second = Ed2kStartupCandidate::new(
+            Arc::new(NatManager::default()),
+            reachability_authority.begin_runtime(),
+        );
         let second_writer = second.reachability_writer();
         second_writer.set_fallback_public_ip(Ipv4Addr::new(198, 51, 100, 20));
         let (_second_nat, _second_lease) = second.install();
