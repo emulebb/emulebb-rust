@@ -1,8 +1,21 @@
 use super::*;
 use crate::{
     MetadataContentClaim, MetadataContentMetadata, MetadataContentObservationEvent,
-    MetadataObservationOrigin, MetadataStore,
+    MetadataObservationOrigin, MetadataResolvedSearchMethod, MetadataSearchStatus, MetadataStore,
 };
+
+pub(super) fn lifecycle(header: &MetadataSearchData) -> MetadataSearchTransition {
+    MetadataSearchTransition {
+        status: MetadataSearchStatus::parse(&header.status).unwrap(),
+        status_reason: header.status_reason.clone(),
+        resolved_method: header
+            .resolved_method
+            .as_deref()
+            .map(|method| MetadataResolvedSearchMethod::parse(method).unwrap()),
+        updated_at_s: header.updated_at_s,
+        completed_at_s: header.completed_at_s,
+    }
+}
 
 pub(super) fn sample_search() -> MetadataSearchData {
     MetadataSearchData {
@@ -109,7 +122,7 @@ fn header_transition_resolves_only_session_vote_hashes_and_rolls_back_on_error()
     let mut completed = sample_search();
     completed.status = "completed".into();
     let receipt = store
-        .transition_search(session, &completed, &incoming)
+        .transition_search(session, &lifecycle(&completed), &incoming)
         .unwrap();
     assert_eq!(receipt.result_count, 3);
     assert_eq!(
@@ -117,7 +130,7 @@ fn header_transition_resolves_only_session_vote_hashes_and_rolls_back_on_error()
         std::slice::from_ref(&hash)
     );
     let receipt = store
-        .transition_search(empty_session, &completed, &incoming)
+        .transition_search(empty_session, &lifecycle(&completed), &incoming)
         .unwrap();
     assert_eq!(receipt.result_count, 0);
     assert!(receipt.accepted_hashes.is_empty());
@@ -125,7 +138,7 @@ fn header_transition_resolves_only_session_vote_hashes_and_rolls_back_on_error()
     failed.status = "error".into();
     assert!(
         store
-            .transition_search(session, &failed, &[hash, "invalid".into()])
+            .transition_search(session, &lifecycle(&failed), &[hash, "invalid".into()])
             .is_err()
     );
     assert_eq!(
@@ -178,7 +191,7 @@ fn header_writes_never_replay_results_and_membership_counts_are_session_local() 
     let second = store.create_search(&sample_search()).unwrap();
     let claim = project(&store, first, Some(12), "Sample.bin");
     store
-        .transition_search(first, &sample_search(), &[])
+        .transition_search(first, &lifecycle(&sample_search()), &[])
         .unwrap();
     assert_eq!(
         store.content_observations_page(claim, 0, 10).unwrap().items[0]
@@ -223,7 +236,9 @@ fn terminal_or_missing_sessions_freeze_membership_but_keep_valid_corpus_events()
     header.status = "completed".into();
     header.completed_at_s = Some(200);
     header.updated_at_s = 200;
-    store.transition_search(id, &header, &[]).unwrap();
+    store
+        .transition_search(id, &lifecycle(&header), &[])
+        .unwrap();
     let projection = MetadataSearchProjection {
         session_id: id,
         fields: vec![fields()],
@@ -360,7 +375,7 @@ fn unicode_and_binary_roots_roundtrip_and_filter_sizes_keep_unsigned_order() {
             .unwrap()
     );
     header.spec.min_size_bytes = Some(257);
-    assert!(store.transition_search(id, &header, &[]).is_err());
+    assert!(store.create_search(&header).is_err());
     assert_eq!(
         store
             .search_header(id)
@@ -385,7 +400,7 @@ fn deleted_and_cleared_session_ids_are_not_reused_after_reopen() {
     assert!(store.delete_search(first).unwrap());
     assert!(
         store
-            .transition_search(first, &sample_search(), &[])
+            .transition_search(first, &lifecycle(&sample_search()), &[])
             .is_err()
     );
     drop(store);
@@ -399,7 +414,7 @@ fn deleted_and_cleared_session_ids_are_not_reused_after_reopen() {
     assert!(third > second);
     assert!(
         store
-            .transition_search(second, &sample_search(), &[])
+            .transition_search(second, &lifecycle(&sample_search()), &[])
             .is_err()
     );
     assert_eq!(store.search_header(third).unwrap().unwrap().id, third);
@@ -422,7 +437,9 @@ fn session_ids_use_full_positive_i64_space_and_fail_at_exhaustion() {
         let id = store.create_search(&sample_search()).unwrap();
         assert_eq!(id, previous + 1);
         assert_eq!(store.search_header(id).unwrap().unwrap().id, id);
-        store.transition_search(id, &sample_search(), &[]).unwrap();
+        store
+            .transition_search(id, &lifecycle(&sample_search()), &[])
+            .unwrap();
         if id == i64::MAX {
             assert!(store.create_search(&sample_search()).is_err());
             assert_eq!(store.search_headers_page(None, 10).unwrap().items.len(), 1);
@@ -670,7 +687,15 @@ fn linked_sessions_keep_independent_criteria_results_and_survive_parent_deletion
     child_data.status = "completed".into();
     child_data.updated_at_s = after.data.updated_at_s + 1;
     child_data.completed_at_s = Some(child_data.updated_at_s);
-    store.transition_search(child, &child_data, &[]).unwrap();
+    store
+        .transition_search(child, &lifecycle(&child_data), &[])
+        .unwrap();
+    drop(store);
+    let store = MetadataStore::open(&path).unwrap();
+    let completed = store.search_header(child).unwrap().unwrap();
+    assert_eq!(completed.data.spec, before.data.spec);
+    assert_eq!(completed.data.status, "completed");
+    assert_eq!(completed.result_count, 1);
     assert_eq!(
         store
             .search_header(child)

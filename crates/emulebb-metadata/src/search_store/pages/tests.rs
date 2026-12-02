@@ -1,5 +1,5 @@
 use super::*;
-use crate::search_store::tests::{event, fields, name_vote, project, sample_search};
+use crate::search_store::tests::{event, fields, lifecycle, name_vote, project, sample_search};
 use crate::{MetadataSearchProjection, MetadataStore};
 
 #[test]
@@ -194,7 +194,7 @@ fn stored_counts_track_claim_membership_without_counting_packets_or_overwriting_
     project(&store, first, Some(0), "sample.bin");
     project(&store, first, Some(u64::MAX), "sample.bin");
     store
-        .transition_search(first, &sample_search(), &[])
+        .transition_search(first, &lifecycle(&sample_search()), &[])
         .unwrap();
     assert_eq!(store.search_header(first).unwrap().unwrap().result_count, 3);
     store

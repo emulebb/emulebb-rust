@@ -1,4 +1,4 @@
-use crate::search_store::tests::{event, fields, name_vote, sample_search};
+use crate::search_store::tests::{event, fields, lifecycle, name_vote, sample_search};
 use crate::{
     MetadataContentObservationEvent, MetadataObservationOrigin as Origin, MetadataSearchProjection,
     MetadataSearchPublication, MetadataStore,
@@ -225,7 +225,9 @@ fn claims_sessions_terminal_state_and_deletion_keep_availability_scoped() {
     let mut header = sample_search();
     header.status = "completed".into();
     header.completed_at_s = Some(101);
-    store.transition_search(id, &header, &[]).unwrap();
+    store
+        .transition_search(id, &lifecycle(&header), &[])
+        .unwrap();
     assert!(
         store
             .ingest_search_observations(

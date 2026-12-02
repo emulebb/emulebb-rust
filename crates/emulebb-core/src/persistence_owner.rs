@@ -348,7 +348,7 @@ enum DbCommand {
     RootLoss(i64),
     SearchRead(search_read::Query),
     SearchCreate(emulebb_metadata::MetadataSearchData),
-    SearchUpdate(i64, emulebb_metadata::MetadataSearchData, Vec<String>),
+    SearchUpdate(i64, emulebb_metadata::MetadataSearchTransition, Vec<String>),
     SearchRemove(Option<i64>),
     SearchStop(i64),
     Add(Friend, Option<[u8; 32]>),

@@ -1,5 +1,4 @@
-/// Search attributes accepted by both creation and updates; identity is allocated
-/// separately by SQLite and cannot be supplied by a creator.
+/// Search attributes at creation and in saved headers. SQLite allocates identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataSearchData {
     pub parent_search_id: Option<i64>,
@@ -9,6 +8,72 @@ pub struct MetadataSearchData {
     pub status: String,
     pub status_reason: Option<String>,
     pub created_at_s: i64,
+    pub updated_at_s: i64,
+    pub completed_at_s: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataSearchStatus {
+    Queued,
+    Running,
+    Completed,
+    Error,
+    Stopped,
+}
+
+impl MetadataSearchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Error => "error",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [
+            Self::Queued,
+            Self::Running,
+            Self::Completed,
+            Self::Error,
+            Self::Stopped,
+        ]
+        .into_iter()
+        .find(|status| status.as_str() == value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataResolvedSearchMethod {
+    Server,
+    Global,
+    Kad,
+}
+
+impl MetadataResolvedSearchMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Server => "server",
+            Self::Global => "global",
+            Self::Kad => "kad",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Server, Self::Global, Self::Kad]
+            .into_iter()
+            .find(|method| method.as_str() == value)
+    }
+}
+
+/// Mutable session fields. Criteria and result membership have separate writers.
+#[derive(Debug)]
+pub struct MetadataSearchTransition {
+    pub status: MetadataSearchStatus,
+    pub status_reason: Option<String>,
+    pub resolved_method: Option<MetadataResolvedSearchMethod>,
     pub updated_at_s: i64,
     pub completed_at_s: Option<i64>,
 }

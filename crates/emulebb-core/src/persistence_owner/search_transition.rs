@@ -1,6 +1,9 @@
 //! Header-only search transitions owned through SQL and derived publication.
 use super::*;
 use crate::{KadAichSearchVotes, SearchProgress};
+use emulebb_metadata::{
+    MetadataResolvedSearchMethod, MetadataSearchStatus, MetadataSearchTransition,
+};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
@@ -11,12 +14,12 @@ pub(crate) enum Phase {
     Error,
 }
 impl Phase {
-    fn status(&self) -> &'static str {
+    fn status(self) -> MetadataSearchStatus {
         match self {
-            Self::Queued => "queued",
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Error => "error",
+            Self::Queued => MetadataSearchStatus::Queued,
+            Self::Running => MetadataSearchStatus::Running,
+            Self::Completed => MetadataSearchStatus::Completed,
+            Self::Error => MetadataSearchStatus::Error,
         }
     }
 }
@@ -114,22 +117,27 @@ pub(super) async fn process(
     if !matches!(current.status.as_str(), "queued" | "running") {
         return Ok(Response::SearchTransitioned);
     }
-    let mut header = crate::search_state::search_to_metadata(current);
-    header.status = command.phase.status().into();
-    header.status_reason.clone_from(&command.reason);
-    if let Some(method) = &command.method {
-        header.resolved_method = Some(method.clone());
-    }
     let updated_at = chrono::Utc::now();
-    header.updated_at_s = updated_at.timestamp();
-    header.completed_at_s =
-        matches!(command.phase, Phase::Completed).then_some(header.updated_at_s);
+    let status = command.phase.status();
+    let transition = MetadataSearchTransition {
+        status,
+        status_reason: command.reason.clone(),
+        resolved_method: command
+            .method
+            .as_deref()
+            .map(|method| {
+                MetadataResolvedSearchMethod::parse(method).ok_or(PersistenceError::Worker)
+            })
+            .transpose()?,
+        updated_at_s: updated_at.timestamp(),
+        completed_at_s: (status == MetadataSearchStatus::Completed).then(|| updated_at.timestamp()),
+    };
     let id = command.id.parse().map_err(|_| PersistenceError::Worker)?;
     let (response, receive) = oneshot::channel();
     db.send(DbRequest {
         command: DbCommand::SearchUpdate(
             id,
-            header,
+            transition,
             command
                 .votes
                 .as_ref()
@@ -156,7 +164,7 @@ pub(super) async fn process(
         .searches
         .get_mut(&command.id)
         .ok_or(PersistenceError::CommittedPublicationFailed)?;
-    current.status = command.phase.status().into();
+    current.status = status.as_str().into();
     current.status_reason = command.reason;
     if let Some(method) = command.method {
         current.resolved_method = Some(method);
