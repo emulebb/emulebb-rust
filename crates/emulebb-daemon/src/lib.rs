@@ -310,10 +310,13 @@ impl DaemonProfile {
                 if error
                     .downcast_ref::<NetworkStartupError>()
                     .is_some_and(|reason| {
-                        *reason != NetworkStartupError::DefaultRouteUnavailable
+                        // Android hosts keep their network-availability retry
+                        // contract before announcing the embedded daemon ready.
+                        !cfg!(target_os = "android")
+                            || *reason != NetworkStartupError::DefaultRouteUnavailable
                     }) =>
             {
-                info!(%error, "P2P waiting for the selected local binding");
+                info!(%error, "P2P waiting for a usable local binding");
                 let waiting = emulebb_ed2k::networking::EgressBinding::new(
                     Ipv4Addr::UNSPECIFIED,
                     emulebb_ed2k::networking::EgressRoute::UnavailableInterface,
@@ -705,22 +708,18 @@ async fn run_inner(
     let initial_interfaces = inventory().context("failed to enumerate local interfaces")?;
     let ed2k_network =
         profile.ed2k_network_config_for_startup(&metadata_store, &initial_interfaces)?;
-    // WHY: the automatic bootstrap client uses the system route. A selected
-    // interface profile must wait for a bootstrap transport pinned to its route.
-    let system_discovery_allowed = ed2k_network.as_ref().is_some_and(|network| {
-        network.egress_route == emulebb_ed2k::networking::EgressRoute::DirectSystemRoute
-    });
-    if system_discovery_allowed {
-        discovery_bootstrap::seed_empty_discovery(&metadata_store).await?;
-    }
     let ed2k_network_configured = ed2k_network.is_some();
-    let vpn_guard_monitor = match ed2k_network.as_ref() {
-        Some(network) => vpn_guard_monitor::monitor_config(
-            network,
-            profile.p2p_bind_selection()?,
-            profile.nat.bind_ip.clone(),
-        ),
-        None => None,
+    let selection = ed2k_network_configured
+        .then(|| profile.p2p_bind_selection())
+        .transpose()?;
+    // The system-route HTTP client is permitted only for the automatic binding.
+    let system_discovery_allowed =
+        matches!(selection, Some(bind_config::P2pBindSelection::Automatic));
+    let vpn_guard_monitor = match (ed2k_network.as_ref(), selection) {
+        (Some(network), Some(selection)) => {
+            vpn_guard_monitor::monitor_config(network, selection, profile.nat.bind_ip.clone())
+        }
+        _ => None,
     };
     let incoming_dir = profile.incoming_dir();
     fs::create_dir_all(&incoming_dir)
@@ -738,11 +737,6 @@ async fn run_inner(
     let initial_generation = core.initial_p2p_generation();
     let shutdown_error = Arc::new(std::sync::Mutex::new(None));
     let run_result: Result<()> = async {
-    if system_discovery_allowed
-        && let Err(error) = discovery_bootstrap::seed_pending_kad(&core).await
-    {
-        warn!(%error, "Kad discovery initialization unavailable; retrying next launch");
-    }
     // Download storage is reconciled only when selected. Durable cleanup runs
     // in bounded pages after listener startup; history is never hydrated here.
     let initial_shared_catalog_entries = core.hydrate_initial_shared_catalog().await?;
@@ -837,6 +831,29 @@ async fn run_inner(
         let connect_core = Arc::clone(&core);
         let mut connect_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
+                () = connect_core.wait_for_p2p_stop(initial_generation) => return,
+                () = connect_core.wait_for_vpn_guard_startup() => {}
+            }
+            if system_discovery_allowed {
+                // WHY: direct bootstrap may wait on remote mirrors. Keep it
+                // behind REST readiness and behind recovery of the default route.
+                tokio::select! {
+                    biased;
+                    _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
+                    () = connect_core.wait_for_p2p_stop(initial_generation) => return,
+                    () = async {
+                        if let Err(error) = discovery_bootstrap::seed_empty_discovery(&metadata_store).await {
+                            warn!(%error, "server discovery initialization unavailable");
+                        }
+                        if let Err(error) = discovery_bootstrap::seed_pending_kad(&connect_core).await {
+                            warn!(%error, "Kad discovery initialization unavailable; retrying next launch");
+                        }
+                    } => {}
+                }
+            }
             let settings = match connect_core.effective_settings().await {
                 Ok(settings) => settings,
                 Err(error) => {
@@ -845,12 +862,6 @@ async fn run_inner(
                 }
             };
             if !settings.network.auto_connect { return; }
-            tokio::select! {
-                biased;
-                _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
-                () = connect_core.wait_for_p2p_stop(initial_generation) => return,
-                () = connect_core.wait_for_vpn_guard_startup() => {}
-            }
             match connect_core.auto_connect_ed2k(initial_generation).await {
                 Ok(status) => {
                     info!(

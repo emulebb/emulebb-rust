@@ -299,7 +299,7 @@ async fn vpn_guard_revokes_standalone_global_search_without_an_installed_runtime
     assert!(!new_permit.is_cancelled());
     assert!(permit.is_cancelled());
 
-    core.publish_selected_p2p_binding(None, None, false);
+    core.publish_p2p_binding(None, None, false);
     assert!(new_permit.is_cancelled());
     assert!(!core.p2p_search_dispatch_ready());
     assert_eq!(
@@ -315,7 +315,7 @@ async fn vpn_guard_revokes_standalone_global_search_without_an_installed_runtime
         .routing_id
         .unwrap();
     let selected = emulebb_ed2k::networking::EgressRoute::AdmittedInterface(routing_id);
-    core.publish_selected_p2p_binding(
+    core.publish_p2p_binding(
         Some(emulebb_ed2k::networking::EgressBinding::new(
             Ipv4Addr::LOCALHOST,
             selected.clone(),

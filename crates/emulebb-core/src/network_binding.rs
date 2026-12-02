@@ -141,8 +141,8 @@ impl EmulebbCore {
         Ok((network, cancel))
     }
 
-    /// Update the selected bind as one generation, including its derived NAT address.
-    pub fn publish_selected_p2p_binding(
+    /// Update the local bind as one generation, including its derived NAT address.
+    pub fn publish_p2p_binding(
         &self,
         binding: Option<EgressBinding>,
         configured_nat_bind_ip: Option<&str>,
@@ -151,10 +151,20 @@ impl EmulebbCore {
         let Some(configured) = self.ed2k_network.as_ref() else {
             return;
         };
+        let strict = configured.vpn_guard.mode.is_blocking()
+            || configured.p2p_bind_ip.is_some()
+            || configured
+                .p2p_bind_interface
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty());
         self.vpn_guard_egress.send_if_modified(|state| {
             let binding = binding.as_ref().filter(|binding| {
                 !binding.address.is_unspecified()
-                    && matches!(binding.route, EgressRoute::AdmittedInterface(_))
+                    && match binding.route {
+                        EgressRoute::AdmittedInterface(_) => strict,
+                        EgressRoute::DirectSystemRoute => !strict,
+                        _ => false,
+                    }
             });
             let current = self.current_p2p_network(state);
             let changed = match (current, binding) {

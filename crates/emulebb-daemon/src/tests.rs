@@ -900,37 +900,37 @@ fn ed2k_network_config_is_absent_without_listener_settings() {
     );
 }
 
+async fn hosted_health_instance(address: SocketAddr) -> String {
+    use std::{io::Read, time::Duration};
+
+    tokio::task::spawn_blocking(move || {
+        let mut stream =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 204"));
+        response
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("x-emulebb-instance")
+                    .then(|| value.trim().to_owned())
+            })
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn hosted_rest_survives_selected_adapter_wait_and_recovery_after_manual_disconnect() {
-    use std::io::Read;
-    use std::sync::Mutex;
-    use std::time::Duration;
-
-    async fn health(address: SocketAddr) -> String {
-        tokio::task::spawn_blocking(move || {
-            let mut stream =
-                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            stream
-                .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).unwrap();
-            assert!(response.starts_with("HTTP/1.1 204"));
-            response
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("x-emulebb-instance")
-                        .then(|| value.trim().to_owned())
-                })
-                .unwrap()
-        })
-        .await
-        .unwrap()
-    }
+    use std::{sync::Mutex, time::Duration};
 
     let root = tempfile::tempdir().unwrap();
     let ip = Ipv4Addr::LOCALHOST;
@@ -969,11 +969,23 @@ async fn hosted_rest_survives_selected_adapter_wait_and_recovery_after_manual_di
         .unwrap();
     let core = ready.core.upgrade().unwrap();
     let generation = core.initial_p2p_generation();
-    let before = health(ready.address).await;
+    let before = hosted_health_instance(ready.address).await;
     let binding = core.network_binding_status().unwrap();
     assert_eq!(binding.resolve_result, "waiting");
     assert!(binding.active_configured_address.is_empty());
     assert!(core.connect_ed2k().await.is_err());
+    core.publish_p2p_binding(
+        Some(emulebb_ed2k::networking::EgressBinding::new(
+            ip,
+            emulebb_ed2k::networking::EgressRoute::DirectSystemRoute,
+        )),
+        None,
+        false,
+    );
+    assert_eq!(
+        core.network_binding_status().unwrap().resolve_result,
+        "waiting"
+    );
 
     core.disconnect_ed2k_server().await.unwrap();
     *routes.lock().unwrap() = vec![selected];
@@ -983,7 +995,7 @@ async fn hosted_rest_survives_selected_adapter_wait_and_recovery_after_manual_di
     let binding = core.network_binding_status().unwrap();
     assert_eq!(binding.active_interface_id, key);
     assert_eq!(binding.active_configured_address, ip.to_string());
-    assert_eq!(health(ready.address).await, before);
+    assert_eq!(hosted_health_instance(ready.address).await, before);
     assert!(
         core.auto_connect_ed2k(generation)
             .await
@@ -991,6 +1003,71 @@ async fn hosted_rest_survives_selected_adapter_wait_and_recovery_after_manual_di
             .to_string()
             .contains("P2P startup cancelled")
     );
+    assert!(!core.status().await.ed2k.running);
+
+    stop.request();
+    tokio::time::timeout(Duration::from_secs(5), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn hosted_default_route_recovers_without_restarting_rest_or_overriding_disconnect() {
+    use std::{sync::Mutex, time::Duration};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = profile_with_ed2k_network(root.path().to_path_buf(), None);
+    profile.nat.enabled = false;
+    profile.rest.bind_addr = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    profile.rest.api_key = "fixture-hosted-api-key-long-enough".into();
+
+    let routes = Arc::new(Mutex::new(Vec::new()));
+    let inventory = {
+        let routes = Arc::clone(&routes);
+        move || Ok(routes.lock().unwrap().clone())
+    };
+    let stop = ShutdownRequest::default();
+    let (ready, received) = oneshot::channel();
+    let daemon = tokio::spawn(run_inner(
+        profile,
+        Some(HostedLifecycle {
+            shutdown: stop.subscribe(),
+            ready,
+        }),
+        inventory,
+        Duration::from_millis(10),
+    ));
+    let ready = tokio::time::timeout(Duration::from_secs(5), received)
+        .await
+        .unwrap()
+        .unwrap();
+    let core = ready.core.upgrade().unwrap();
+    let generation = core.initial_p2p_generation();
+    let instance = hosted_health_instance(ready.address).await;
+    let binding = core.network_binding_status().unwrap();
+    assert_eq!(binding.resolve_result, "waiting");
+    assert!(binding.active_configured_address.is_empty());
+    let error = core.connect_ed2k().await.unwrap_err();
+    assert!(error.to_string().contains("no admitted local route"));
+
+    core.disconnect_ed2k_server().await.unwrap();
+    let mut default_route = iface("fixture-default", "192.0.2.10");
+    default_route.has_default_route = true;
+    *routes.lock().unwrap() = vec![default_route];
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_vpn_guard_startup())
+        .await
+        .unwrap();
+
+    let binding = core.network_binding_status().unwrap();
+    assert_eq!(binding.resolve_result, "default");
+    assert_eq!(binding.active_configured_address, "192.0.2.10");
+    assert!(binding.configured_address.is_empty());
+    assert_eq!(hosted_health_instance(ready.address).await, instance);
+    let error = core.auto_connect_ed2k(generation).await.unwrap_err();
+    assert!(error.to_string().contains("P2P startup cancelled"));
     assert!(!core.status().await.ed2k.running);
 
     stop.request();

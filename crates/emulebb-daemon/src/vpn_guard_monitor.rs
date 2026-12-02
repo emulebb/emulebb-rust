@@ -105,17 +105,13 @@ async fn check_binding(
         match result {
             Ok((binding, confirmed)) => {
                 monitor.retain_native_selection(&binding);
-                core.publish_selected_p2p_binding(
-                    Some(binding),
-                    monitor.nat_bind_ip.as_deref(),
-                    confirmed,
-                );
+                core.publish_p2p_binding(Some(binding), monitor.nat_bind_ip.as_deref(), confirmed);
                 if !monitor.blocking {
                     return;
                 }
             }
             Err(_) => {
-                core.publish_selected_p2p_binding(None, monitor.nat_bind_ip.as_deref(), false);
+                core.publish_p2p_binding(None, monitor.nat_bind_ip.as_deref(), false);
             }
         }
     }
