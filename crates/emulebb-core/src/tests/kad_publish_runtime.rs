@@ -1,5 +1,98 @@
 use super::*;
 
+#[tokio::test]
+async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_all() {
+    let root = unique_runtime_dir("kad-keyword-batch-settlement");
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let runtime = KadPublishLoopRuntime {
+        dht: DhtNode::new(DhtConfig {
+            bind_addr: Some(bind),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+        transfer_runtime: Arc::clone(&core.ed2k_transfers),
+        metadata_store: core.metadata_store.clone(),
+        diagnostics: Arc::clone(&core.kad_publish_diagnostics),
+        ed2k_listener: Arc::new(TcpListener::bind(bind).await.unwrap()),
+        server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
+        kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
+        kad_buddy: Arc::new(Mutex::new(KadBuddyState::new())),
+        network: test_network_config_with_store(
+            &root,
+            KadLocalStoreConfig::default(),
+            SnoopQueueConfig::default(),
+        ),
+        kad_notes_dirty: Arc::clone(&core.kad_notes_dirty),
+        file_publication: core.kad_file_publication.clone(),
+    };
+    let files = [[0x21; 16], [0x42; 16]].map(|hash| Ed2kHash::from_bytes(hash).to_string());
+    let keyword = "sample";
+    runtime
+        .file_publication
+        .keyword_finished(&files, keyword, Some(42));
+    let target = NodeId::from_bytes([0x33; 16]);
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let mut tasks = JoinSet::new();
+    let mut active = KadSharedPublishActiveCounts::default();
+    let mut totals = PublishAttemptStats::default();
+    let mut published_count = 0;
+
+    for fully_acked in [0, 1] {
+        active.started(KadSharedPublishKind::Keyword);
+        runtime.file_publication.keyword_started(&files, keyword);
+        let outcome_files = files.to_vec();
+        tasks.spawn(async move {
+            KadSharedPublishOutcome {
+                kind: KadSharedPublishKind::Keyword,
+                file_hashes: outcome_files,
+                keyword: Some((keyword.to_string(), target)),
+                started_at: Instant::now(),
+                result: Ok(PublishAttemptStats {
+                    attempted_contacts: 3,
+                    acked_contacts: 1,
+                    fully_acked_keyword_contacts: fully_acked,
+                    ..Default::default()
+                }),
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !tasks.is_empty() {
+                drain_completed_kad_publish_tasks(
+                    &runtime,
+                    &mut schedule,
+                    &mut tasks,
+                    &mut totals,
+                    &mut PublishAttemptStats::default(),
+                    &mut PublishAttemptStats::default(),
+                    &mut published_count,
+                    &mut 0,
+                    &mut 0,
+                    &mut active,
+                )
+                .await;
+            }
+        })
+        .await
+        .unwrap();
+
+        for file in &files {
+            let state = runtime.file_publication.snapshot(file);
+            let success = state.keywords[keyword].last_success_at_s;
+            if fully_acked == 0 {
+                assert_eq!(success, Some(42));
+            } else {
+                assert!(success.is_some_and(|time| time > 42));
+            }
+        }
+        assert_eq!(published_count, fully_acked as usize * files.len());
+        let diagnostics = kad_publish_diagnostics::snapshot(&runtime.diagnostics);
+        assert_eq!(diagnostics.keyword_published_total, published_count);
+    }
+    assert_eq!(totals.acked_contacts, 2);
+}
+
 #[test]
 fn keyword_publish_entries_batch_matching_files_up_to_stock_limit() {
     let mut shared_files = (0..160)

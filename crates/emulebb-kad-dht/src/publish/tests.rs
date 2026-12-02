@@ -546,11 +546,38 @@ fn record_keyword_publish_results_normalizes_acks_by_chunk_count() {
 
     // 6 raw RES / 3 chunks per contact = 2 effective contact answers.
     assert_eq!(stats.acked_contacts, 2);
+    assert_eq!(stats.fully_acked_keyword_contacts, 2);
     // Load stays per-RES (oracle UpdateNodeLoad runs once per RES).
     assert_eq!(stats.load_responses, 6);
     assert_eq!(stats.total_load, 210);
     assert_eq!(stats.node_load(), 35);
     assert_eq!(stats.timed_out_contacts, 0);
+}
+
+#[test]
+fn record_keyword_publish_results_does_not_combine_partial_contacts_for_completion() {
+    let mut stats = PublishAttemptStats {
+        attempted_contacts: 3,
+        ..PublishAttemptStats::default()
+    };
+    let results = (1..=3)
+        .map(|rank| {
+            (
+                chunk_attempt(rank, 3),
+                vec![
+                    Ok(publish_res(10)),
+                    Err(timeout_error(5)),
+                    Err(timeout_error(5)),
+                ],
+            )
+        })
+        .collect();
+    record_keyword_publish_results(&mut stats, 3, results);
+
+    assert_eq!(stats.acked_contacts, 1);
+    assert_eq!(stats.fully_acked_keyword_contacts, 0);
+    assert_eq!(stats.load_responses, 3);
+    assert_eq!(stats.node_load(), 10);
 }
 
 #[test]

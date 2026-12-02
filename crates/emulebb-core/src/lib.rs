@@ -4602,19 +4602,20 @@ async fn drain_completed_kad_publish_tasks(
         match outcome.result {
             Ok(stats) => match outcome.kind {
                 KadSharedPublishKind::Keyword => {
+                    let batch_acknowledged = stats.fully_acked_keyword_contacts > 0;
+                    let published_count = if batch_acknowledged {
+                        outcome.file_hashes.len()
+                    } else {
+                        0
+                    };
                     if let Some(keyword) = keyword {
                         runtime.file_publication.keyword_finished(
                             &outcome.file_hashes,
                             keyword,
-                            (stats.acked_contacts > 0).then(|| Utc::now().timestamp()),
+                            batch_acknowledged.then(|| Utc::now().timestamp()),
                         );
                     }
-                    record_kad_publish_completion(
-                        runtime,
-                        outcome.kind,
-                        outcome.file_hashes.len(),
-                        stats,
-                    );
+                    record_kad_publish_completion(runtime, outcome.kind, published_count, stats);
                     // Oracle load feedback (Search.cpp:166-167): a hot keyword
                     // (average answering-node load > 20) is deferred up to 7
                     // days instead of republishing on the base interval.
@@ -4645,7 +4646,7 @@ async fn drain_completed_kad_publish_tasks(
                         outcome.file_hashes.len(),
                         stats,
                     );
-                    *keyword_published += outcome.file_hashes.len();
+                    *keyword_published += published_count;
                 }
                 KadSharedPublishKind::Source => {
                     runtime.file_publication.source_finished(
@@ -5461,6 +5462,7 @@ fn accumulate_publish_stats(total: &mut PublishAttemptStats, stats: PublishAttem
     total.closest_contacts_considered += stats.closest_contacts_considered;
     total.attempted_contacts += stats.attempted_contacts;
     total.acked_contacts += stats.acked_contacts;
+    total.fully_acked_keyword_contacts += stats.fully_acked_keyword_contacts;
     total.timed_out_contacts += stats.timed_out_contacts;
     total.total_load += stats.total_load;
     total.load_responses += stats.load_responses;
