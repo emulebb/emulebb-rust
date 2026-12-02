@@ -38,10 +38,21 @@ pub(crate) async fn downloads(State(state): State<RestState>, RawQuery(raw): Raw
     {
         return invalid("category must be a valid category name");
     }
-    let scope = format!(
-        "downloads:{view_name}:{}",
-        query.category.as_deref().unwrap_or("").to_ascii_lowercase()
-    );
+    let category_id = match query.category {
+        None => None,
+        Some(name) => match state.core.category_by_name(&name).await {
+            Ok(Some(category)) => Some(category.id),
+            Ok(None) if paging.cursor.is_some() => return invalid_cursor(),
+            Ok(None) => return page(Vec::<emulebb_core::DownloadSummary>::new(), None, false),
+            Err(error) => return super::super::persistence::persistence_error(error),
+        },
+    };
+    // Category names can be reused after deletion. Bind a continuation to
+    // the ID of the saved category it was issued for.
+    let scope = match category_id {
+        Some(id) => format!("downloads:{view_name}:category:{id}"),
+        None => format!("downloads:{view_name}:"),
+    };
     let before = match paging.boundary(&scope) {
         Ok(None) => None,
         Ok(Some(value)) => match i64::try_from(value)
@@ -52,14 +63,6 @@ pub(crate) async fn downloads(State(state): State<RestState>, RawQuery(raw): Raw
             None => return invalid_cursor(),
         },
         Err(error) => return *error,
-    };
-    let category_id = match query.category {
-        None => None,
-        Some(name) => match state.core.category_by_name(&name).await {
-            Ok(Some(category)) => Some(category.id),
-            Ok(None) => return page(Vec::<emulebb_core::DownloadSummary>::new(), None, false),
-            Err(error) => return super::super::persistence::persistence_error(error),
-        },
     };
     match state
         .core
