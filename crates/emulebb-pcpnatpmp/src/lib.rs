@@ -335,7 +335,9 @@ impl NatPmpFallback {
         for request in flows {
             let _ = self.map(
                 MappingRequest {
-                    internal_addr: SocketAddrV4::new(*request.internal_addr.ip(), 0),
+                    // NAT-PMP reserves a zero internal port for deleting all mappings
+                    // of this protocol. Delete only the retained internal port.
+                    preferred_external_port: 0,
                     lifetime_secs: 0,
                     ..request
                 },
@@ -566,7 +568,7 @@ fn winsock_startup() -> Result<()> {
 mod tests {
     use super::{
         Client, MappingRequest, ProtocolVersion, ServerSelection, TransportProtocol, ipv4_from_in6,
-        nat_pmp_mapping_packet, sockaddr,
+        sockaddr,
     };
     use emulebb_pcpnatpmp_sys::in6_addr;
     use std::{
@@ -605,7 +607,7 @@ mod tests {
 
     #[test]
     fn deterministic_server_proves_pcp_v2_mapping() {
-        with_mock_server(MockProtocol::PcpV2, |endpoint| {
+        let _ = with_mock_server(MockProtocol::PcpV2, |endpoint| {
             let mut client =
                 Client::new(Ipv4Addr::LOCALHOST, ServerSelection::Explicit(endpoint)).unwrap();
             let info = client
@@ -622,7 +624,7 @@ mod tests {
 
     #[test]
     fn deterministic_server_proves_nat_pmp_v0_fallback() {
-        with_mock_server(MockProtocol::NatPmpV0, |endpoint| {
+        let _ = with_mock_server(MockProtocol::NatPmpV0, |endpoint| {
             let mut client =
                 Client::new(Ipv4Addr::LOCALHOST, ServerSelection::Explicit(endpoint)).unwrap();
             let info = client
@@ -637,8 +639,8 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_server_proves_direct_nat_pmp_fallback_after_pcp_timeout() {
-        with_mock_server(MockProtocol::NatPmpV0DirectOnly, |endpoint| {
+    fn direct_nat_pmp_fallback_releases_only_its_retained_mapping() {
+        let delete_requests = with_mock_server(MockProtocol::NatPmpV0DirectOnly, |endpoint| {
             let mut client =
                 Client::new(Ipv4Addr::LOCALHOST, ServerSelection::Explicit(endpoint)).unwrap();
             let info = client
@@ -651,24 +653,17 @@ mod tests {
             assert_eq!(info.external_addr.port(), 41_000);
             client.release_all(Duration::from_millis(250));
         });
-    }
 
-    #[test]
-    fn direct_nat_pmp_delete_matches_proven_helper_wire_shape() {
-        let original = mapping_request();
-        let delete = MappingRequest {
-            internal_addr: SocketAddrV4::new(*original.internal_addr.ip(), 0),
-            lifetime_secs: 0,
-            ..original
-        };
-        let packet = nat_pmp_mapping_packet(delete);
-
-        assert_eq!(u16::from_be_bytes([packet[4], packet[5]]), 0);
-        assert_eq!(
-            u16::from_be_bytes([packet[6], packet[7]]),
-            original.preferred_external_port
-        );
-        assert_eq!(u32::from_be_bytes(packet[8..12].try_into().unwrap()), 0);
+        assert!(!delete_requests.is_empty());
+        for packet in delete_requests {
+            assert_eq!(packet[1], 1); // UDP
+            assert_eq!(
+                u16::from_be_bytes([packet[4], packet[5]]),
+                mapping_request().internal_addr.port()
+            );
+            assert_eq!(u16::from_be_bytes([packet[6], packet[7]]), 0);
+            assert_eq!(u32::from_be_bytes(packet[8..12].try_into().unwrap()), 0);
+        }
     }
 
     fn mapping_request() -> MappingRequest {
@@ -687,7 +682,10 @@ mod tests {
         NatPmpV0DirectOnly,
     }
 
-    fn with_mock_server(test_protocol: MockProtocol, test: impl FnOnce(SocketAddrV4)) {
+    fn with_mock_server(
+        test_protocol: MockProtocol,
+        test: impl FnOnce(SocketAddrV4),
+    ) -> Vec<[u8; 12]> {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))
@@ -700,10 +698,19 @@ mod tests {
         let thread_stop = Arc::clone(&stop);
         let worker = thread::spawn(move || {
             let mut buffer = [0_u8; 1100];
+            let mut delete_requests = Vec::new();
             while !thread_stop.load(Ordering::Relaxed) {
                 match socket.recv_from(&mut buffer) {
                     Ok((size, peer)) => {
-                        let response = mock_response(test_protocol, &buffer[..size]);
+                        let request = &buffer[..size];
+                        if let Ok(packet) = <[u8; 12]>::try_from(request)
+                            && packet[0] == 0
+                            && matches!(packet[1], 1 | 2)
+                            && packet[8..12] == [0; 4]
+                        {
+                            delete_requests.push(packet);
+                        }
+                        let response = mock_response(test_protocol, request);
                         if !response.is_empty() {
                             socket.send_to(&response, peer).unwrap();
                         }
@@ -718,6 +725,7 @@ mod tests {
                     Err(error) => panic!("mock PCP server receive failed: {error}"),
                 }
             }
+            delete_requests
         });
 
         test(endpoint);
@@ -726,7 +734,7 @@ mod tests {
             .unwrap()
             .send_to(&[0], endpoint)
             .unwrap();
-        worker.join().unwrap();
+        worker.join().unwrap()
     }
 
     fn mock_response(test_protocol: MockProtocol, request: &[u8]) -> Vec<u8> {
