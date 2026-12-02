@@ -27,7 +27,8 @@ use emulebb_ed2k::ed2k_tcp::{
 };
 use emulebb_ed2k::kad_firewall::KadFirewallState;
 use emulebb_ed2k::stun::{
-    DEFAULT_STUN_TIMEOUT, StunEndpointComparison, stun_compare_reflexive_endpoints, stun_probe,
+    DEFAULT_STUN_TIMEOUT, StunEndpointComparison, StunPublicIpProbe,
+    stun_compare_reflexive_endpoints,
 };
 use emulebb_ed2k::{
     MappingExposure, MappingSpec, TransportProtocol,
@@ -89,7 +90,16 @@ mod http_client_tests {
 const ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS: u64 = 120;
 /// Re-check cadence once a public IP is known (in case it clears / the tunnel
 /// rotates), so the fallback can refill it.
-const ED2K_PUBLIC_IP_PROBE_KNOWN_SECS: u64 = 600;
+const ED2K_PUBLIC_IP_PROBE_KNOWN_SECS: u64 = 20 * 60;
+
+async fn wait_for_stun_refresh(success: bool) {
+    let secs = if success {
+        ED2K_PUBLIC_IP_PROBE_KNOWN_SECS
+    } else {
+        ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS
+    };
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+}
 /// Minimum spacing between reactive server re-logins triggered by an advertised
 /// external-port change, so a flapping UPnP mapping cannot spam server reconnects
 /// (server-ban-safe, in the spirit of the live-wire ≤1-connect/5min guard).
@@ -110,20 +120,16 @@ pub(crate) async fn run_ed2k_public_ip_probe(
     public_ip_writer: RuntimeReachabilityWriter,
     shutdown: Arc<AtomicBool>,
 ) {
+    let mut stun = StunPublicIpProbe::default();
     while !shutdown.load(Ordering::Relaxed) {
         let dns = bindings.borrow().binding.dns_for(&binding);
-        let probe = stun_probe(binding.clone(), dns.as_ref(), DEFAULT_STUN_TIMEOUT).await;
+        let probe = stun.probe(binding.clone(), dns.as_ref()).await;
         if let Ok(ip) = probe.as_ref()
             && public_ip_writer.set_fallback_public_ip(*ip) == ReachabilityUpdate::Changed
         {
             tracing::info!("ED2K fallback public IP refreshed via STUN: {ip}");
         }
-        let secs = if probe.is_ok() && public_ip.is_known() {
-            ED2K_PUBLIC_IP_PROBE_KNOWN_SECS
-        } else {
-            ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS
-        };
-        tokio::time::sleep(Duration::from_secs(secs)).await;
+        wait_for_stun_refresh(probe.is_ok() && public_ip.is_known()).await;
     }
 }
 
@@ -496,6 +502,15 @@ mod tests {
         nat::{NatPortPublisher, ReachabilityStrategy},
         reachability::NatPortGrant,
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn stun_refresh_waits_twenty_minutes_on_success_and_two_on_failure() {
+        for (success, seconds) in [(true, 20 * 60), (false, 2 * 60)] {
+            let start = tokio::time::Instant::now();
+            wait_for_stun_refresh(success).await;
+            assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+        }
+    }
 
     fn mapped(
         name: &str,

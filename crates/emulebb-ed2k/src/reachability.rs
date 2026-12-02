@@ -32,7 +32,7 @@ use tokio::time::Instant;
 
 // The normal refresh runs every ten minutes. Allow time for transient failures
 // while bounding how long a previous route can supply the fallback address.
-const STUN_PUBLIC_IP_TTL: Duration = Duration::from_secs(15 * 60);
+const STUN_PUBLIC_IP_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Public IPv4 observed during the current accepted eD2K server session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -578,7 +578,7 @@ mod tests {
         runtime_writer.set_fallback_public_ip(fallback);
 
         let second = Duration::from_secs(1);
-        tokio::time::advance(STUN_PUBLIC_IP_TTL - second).await;
+        tokio::time::advance(Duration::from_secs(30 * 60) - second).await;
         assert_eq!(reachability.get(), Some(fallback));
         assert_eq!(reachability.octets(), fallback.octets());
 

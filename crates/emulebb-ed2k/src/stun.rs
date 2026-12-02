@@ -1,10 +1,10 @@
 //! RFC 5389 STUN Binding probe for active UDP egress verification.
 //!
 //! Counterpart to the eMuleBB (`StunProbeSeams.h` / `PublicIpProbe.cpp`) and
-//! libtorrent (`aux::stun_probe`) implementations; the three share one design:
+//! libtorrent (`aux::stun_probe`) implementations:
 //!
-//! * race a fixed set of public STUN servers concurrently and accept the first
-//!   valid reflexive address (resilience comes from the fan-out, not retransmits);
+//! * accept the first valid reflexive address from a parallel probe round.
+//!   Regular public IP refreshes first try their last successful server;
 //! * each per-server probe binds and egress-pins the socket to the data-plane
 //!   interface (`IP_UNICAST_IF` via [`pin_egress_to_interface`]) so the reflexive
 //!   address reflects the real UDP egress (e.g. a VPN tunnel);
@@ -40,15 +40,16 @@ const STUN_HEADER_LEN: usize = 20;
 /// Default per-server probe timeout, matching the eMuleBB/libtorrent probes (5s).
 pub const DEFAULT_STUN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Public STUN servers raced by [`stun_probe`]. Kept in sync (same set, same
-/// order) with `StunProbeSeams::GetStunIpv4ProbeServers` (eMuleBB) and the
-/// libtorrent default list. Google is UDP-only on 19302; the rest answer on the
-/// IANA STUN port 3478.
-pub const DEFAULT_STUN_SERVERS: &[(&str, u16)] = &[
+type StunServer = (&'static str, u16);
+
+/// Public IPv4 STUN pool for address discovery and VPN Guard. The four servers
+/// from eMuleBB are supplemented by Twilio.
+pub const DEFAULT_STUN_SERVERS: &[StunServer] = &[
     ("stun.l.google.com", 19302),
     ("stun1.l.google.com", 19302),
     ("stun.cloudflare.com", 3478),
     ("stun.nextcloud.com", 3478),
+    ("global.stun.twilio.com", 3478),
 ];
 
 /// Detailed result for VPN Guard/reporting callers that need to name the winning
@@ -59,24 +60,39 @@ pub struct StunProbeOutcome {
     pub server: String,
 }
 
-/// Race [`DEFAULT_STUN_SERVERS`] from a socket bound to `bind_ip` and return the
-/// first reflexive public IPv4 observed. Fails only if every server fails.
-///
-/// `bind_ip` should be the resolved data-plane bind address (the VPN tunnel IP)
-/// so the probe is egress-pinned exactly like the eD2k/Kad sockets; pass an
-/// unspecified address (`0.0.0.0`) for a default-route baseline probe.
-pub async fn stun_probe(
-    binding: EgressBinding,
-    dns: Option<&BoundDnsHandle>,
-    timeout: Duration,
-) -> Result<Ipv4Addr> {
-    stun_probe_servers_for_binding(DEFAULT_STUN_SERVERS, binding, dns, timeout)
-        .await
-        .map(|outcome| *outcome.endpoint.ip())
+/// Public IPv4 probe for one network runtime, with an in-memory server preference.
+#[derive(Default)]
+pub struct StunPublicIpProbe {
+    preferred: Option<StunServer>,
+}
+
+impl StunPublicIpProbe {
+    /// Probe through the data-plane binding and remember the winning server.
+    pub async fn probe(
+        &mut self,
+        binding: EgressBinding,
+        dns: Option<&BoundDnsHandle>,
+    ) -> Result<Ipv4Addr> {
+        self.probe_servers(DEFAULT_STUN_SERVERS, binding, dns, DEFAULT_STUN_TIMEOUT)
+            .await
+    }
+
+    async fn probe_servers(
+        &mut self,
+        servers: &[StunServer],
+        binding: EgressBinding,
+        dns: Option<&BoundDnsHandle>,
+        timeout: Duration,
+    ) -> Result<Ipv4Addr> {
+        let (server, endpoint) =
+            probe_server_round(servers, self.preferred.take(), binding, dns, timeout).await?;
+        self.preferred = Some(server);
+        Ok(*endpoint.ip())
+    }
 }
 
 /// Race an explicit server set, returning the first reflexive endpoint (ip:port).
-/// See [`stun_probe`] (which discards the port). The port is the source port of
+/// See [`StunPublicIpProbe`] (which discards the port). The port is the source port of
 /// this probe socket's mapping toward the winning server and cannot identify
 /// the port of a peer listener.
 pub async fn stun_probe_servers(
@@ -112,42 +128,57 @@ pub async fn stun_probe_servers_detailed(
 }
 
 pub(crate) async fn stun_probe_servers_for_binding(
-    servers: &[(&'static str, u16)],
+    servers: &[StunServer],
     binding: EgressBinding,
     dns: Option<&BoundDnsHandle>,
     timeout: Duration,
 ) -> Result<StunProbeOutcome> {
+    let ((host, port), endpoint) = probe_server_round(servers, None, binding, dns, timeout).await?;
+    Ok(StunProbeOutcome {
+        endpoint,
+        server: format!("{host}:{port}"),
+    })
+}
+
+async fn probe_server_round(
+    servers: &[StunServer],
+    preferred: Option<StunServer>,
+    binding: EgressBinding,
+    dns: Option<&BoundDnsHandle>,
+    timeout: Duration,
+) -> Result<(StunServer, SocketAddrV4)> {
+    let mut errors = Vec::new();
+    if let Some(server @ (host, port)) = preferred {
+        match probe_with_deadline(server, binding.clone(), dns, timeout).await {
+            Ok(endpoint) => return Ok((server, endpoint)),
+            Err(error) => errors.push(format!("{host}:{port}: {error:#}")),
+        }
+    }
+
     let mut set = tokio::task::JoinSet::new();
-    for &(host, port) in servers {
+    for server in servers
+        .iter()
+        .copied()
+        .filter(|server| Some(*server) != preferred)
+    {
         let binding = binding.clone();
         let dns = dns.cloned();
         set.spawn(async move {
-            // Bound the whole per-server probe (DNS + connect + send + recv) with
-            // one deadline, consistent with the libtorrent/eMuleBB probes.
-            let label = format!("{host}:{port}");
-            let result =
-                match tokio::time::timeout(timeout, probe_one(host, port, binding, dns.as_ref()))
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(anyhow!("timed out")),
-                };
-            (label, result)
+            (
+                server,
+                probe_with_deadline(server, binding, dns.as_ref(), timeout).await,
+            )
         });
     }
 
-    let mut errors = Vec::new();
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((label, Ok(endpoint))) => {
+            Ok((server, Ok(endpoint))) => {
                 set.abort_all();
-                return Ok(StunProbeOutcome {
-                    endpoint,
-                    server: label,
-                });
+                return Ok((server, endpoint));
             }
-            Ok((label, Err(err))) => {
-                errors.push(format!("{label}: {err:#}"));
+            Ok(((host, port), Err(err))) => {
+                errors.push(format!("{host}:{port}: {err:#}"));
             }
             Err(err) => errors.push(format!("task: {err}")),
         }
@@ -157,6 +188,18 @@ pub(crate) async fn stun_probe_servers_for_binding(
     } else {
         Err(anyhow!("{}", errors.join("; ")))
     }
+}
+
+async fn probe_with_deadline(
+    (host, port): StunServer,
+    binding: EgressBinding,
+    dns: Option<&BoundDnsHandle>,
+    timeout: Duration,
+) -> Result<SocketAddrV4> {
+    // DNS, socket setup and I/O share one per-server deadline.
+    tokio::time::timeout(timeout, probe_one(host, port, binding, dns))
+        .await
+        .map_err(|_| anyhow!("timed out"))?
 }
 
 /// Comparison of the reflexive endpoints observed for one ephemeral UDP socket
@@ -441,6 +484,113 @@ mod tests {
         msg.extend_from_slice(&(attr.len() as u16).to_be_bytes());
         msg.extend_from_slice(&attr);
         msg
+    }
+
+    async fn receive_probe(socket: &UdpSocket) -> ([u8; 12], SocketAddr) {
+        let mut request = [0; STUN_HEADER_LEN];
+        let (length, requester) =
+            tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut request))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(length, STUN_HEADER_LEN);
+        (request[8..20].try_into().unwrap(), requester)
+    }
+
+    #[tokio::test]
+    async fn stun_public_ip_probe_reuses_winner_and_resets_after_failure() {
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let servers = [
+            ("127.0.0.1", first.local_addr().unwrap().port()),
+            ("127.0.0.1", second.local_addr().unwrap().port()),
+        ];
+        let binding = EgressBinding::new(
+            Ipv4Addr::LOCALHOST,
+            crate::networking::EgressRoute::StrictInterface,
+        );
+        let ip = Ipv4Addr::new(203, 0, 113, 7);
+        let timeout = Duration::from_secs(2);
+        let mut probe = StunPublicIpProbe::default();
+
+        let startup_round = || async {
+            let ((txid, requester), _) =
+                tokio::join!(receive_probe(&first), receive_probe(&second));
+            first
+                .send_to(&success_response(ip, 10_000, true, &txid), requester)
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            probe.probe_servers(&servers, binding.clone(), None, timeout),
+            startup_round(),
+        );
+        assert_eq!(result.unwrap(), ip);
+        assert_eq!(probe.preferred, Some(servers[0]));
+
+        let (result, ()) = tokio::join!(
+            probe.probe_servers(&servers, binding.clone(), None, timeout),
+            async {
+                let (txid, requester) = receive_probe(&first).await;
+                first
+                    .send_to(&success_response(ip, 10_000, true, &txid), requester)
+                    .await
+                    .unwrap();
+            },
+        );
+        assert_eq!(result.unwrap(), ip);
+        assert_eq!(
+            second
+                .try_recv_from(&mut [0; STUN_HEADER_LEN])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let next_ip = Ipv4Addr::new(203, 0, 113, 8);
+        let (result, ()) = tokio::join!(
+            probe.probe_servers(&servers, binding.clone(), None, timeout),
+            async {
+                let (_, requester) = receive_probe(&first).await;
+                first.send_to(&[0; 3], requester).await.unwrap();
+                let (txid, requester) = receive_probe(&second).await;
+                second
+                    .send_to(&success_response(next_ip, 10_000, true, &txid), requester)
+                    .await
+                    .unwrap();
+            },
+        );
+        assert_eq!(result.unwrap(), next_ip);
+        assert_eq!(probe.preferred, Some(servers[1]));
+        assert_eq!(
+            first
+                .try_recv_from(&mut [0; STUN_HEADER_LEN])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let (result, ()) = tokio::join!(
+            probe.probe_servers(&servers, binding.clone(), None, timeout),
+            async {
+                for server in [&second, &first] {
+                    let (_, requester) = receive_probe(server).await;
+                    server.send_to(&[0; 3], requester).await.unwrap();
+                }
+            },
+        );
+        let failure = result.unwrap_err().to_string();
+        for (host, port) in servers {
+            assert!(failure.contains(&format!("{host}:{port}:")), "{failure}");
+        }
+        assert!(probe.preferred.is_none());
+
+        let (result, ()) = tokio::join!(
+            probe.probe_servers(&servers, binding, None, timeout),
+            startup_round(),
+        );
+        assert_eq!(result.unwrap(), ip);
+        assert_eq!(probe.preferred, Some(servers[0]));
     }
 
     #[test]
