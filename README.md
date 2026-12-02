@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The universal eMule daemon</strong><br />
-  Search eD2K and Kad, manage downloads in your browser, keep large libraries seeding, and automate through the authenticated REST API. Run the eD2K/Kad client on a small ARM machine, a desktop, a server or Android.
+  Search eD2K and Kad, manage transfers in your browser, keep your library seeding, and automate through the authenticated REST API. Run the headless eD2K/Kad client on small ARM systems, desktops, servers, and Android.
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <a href="https://github.com/emulebb/emulebb-rust/releases">Nightly downloads</a> &middot;
   <a href="#downloads-and-platforms">Platforms</a> &middot;
   <a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/">REST API</a> &middot;
-  <a href="https://github.com/orgs/emulebb/projects/3">Roadmap</a> &middot;
+  <a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/#roadmap">Roadmap</a> &middot;
   <a href="#help-and-security">Help</a>
 </p>
 <p align="center">
@@ -136,7 +136,7 @@ this trust set. Updated roots arrive with new client builds.
 <td width="50%" valign="top">
 <h3>Find the next change</h3>
 <p>Review current work and coordinate an actionable issue before implementation.</p>
-<a href="https://github.com/orgs/emulebb/projects/3">Roadmap</a> &middot; <a href="https://github.com/emulebb/emulebb-rust/issues">Issues</a>
+<a href="https://github.com/orgs/emulebb/projects/3">Project #3</a> &middot; <a href="https://github.com/emulebb/emulebb-rust/issues">Issues</a>
 </td>
 </tr>
 </table>
