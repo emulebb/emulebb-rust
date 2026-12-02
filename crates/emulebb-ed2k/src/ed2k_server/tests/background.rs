@@ -1771,6 +1771,85 @@ async fn valid_id_after_zero_accepts_the_still_pending_login() {
 }
 
 #[tokio::test]
+async fn zero_id_after_login_preserves_the_session_and_correlated_search() {
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let public_ip = [192, 0, 2, 10];
+    let high_id = u32::from_le_bytes(public_ip);
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_login_request(&mut stream).await;
+        let mut frames = encode_packet(OP_IDCHANGE, &high_id.to_le_bytes(), false).unwrap();
+        let mut zero_with_flags = 0u32.to_le_bytes().to_vec();
+        zero_with_flags.extend_from_slice(&SERVER_TCP_FLAG_LARGEFILES.to_le_bytes());
+        frames.extend(encode_packet(OP_IDCHANGE, &zero_with_flags, false).unwrap());
+        frames.extend(encode_packet(OP_IDCHANGE, &0u32.to_le_bytes(), false).unwrap());
+        let mut status = 42u32.to_le_bytes().to_vec();
+        status.extend_from_slice(&100u32.to_le_bytes());
+        frames.extend(encode_packet(OP_SERVERSTATUS, &status, false).unwrap());
+        stream.write_all(&frames).await.unwrap();
+        while read_client_frame(&mut stream).await.0 != OP_SEARCHREQUEST {}
+        stream
+            .write_all(&encode_packet(OP_SEARCHRESULT, &0u32.to_le_bytes(), false).unwrap())
+            .await
+            .unwrap();
+        std::future::pending::<()>().await;
+    });
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let context = background_test_context(Arc::clone(&state), Duration::from_secs(1));
+    let (handle, inbox) = new_ed2k_server_search_channel(1);
+    let inbox = Arc::new(Mutex::new(inbox));
+    let server = background_test_server(endpoint);
+    let cancel = CancellationToken::new();
+
+    let search = async {
+        let snapshot = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snapshot = state.read().await.clone();
+                if snapshot.server_users == Some(42) {
+                    break snapshot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(snapshot.connected);
+        assert!(!snapshot.connecting);
+        assert_eq!(snapshot.client_id, Some(high_id));
+        assert_eq!(snapshot.server_flags, Some(SERVER_TCP_FLAG_LARGEFILES));
+        assert_eq!(
+            context.public_ip.get(),
+            Some(std::net::Ipv4Addr::from(public_ip))
+        );
+        let result = search_keyword_via_background_session(
+            &handle,
+            "sample query",
+            Default::default(),
+            Duration::from_secs(1),
+            &cancel,
+            None,
+        )
+        .await;
+        context
+            .shutdown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        result
+    };
+    let (session_result, search_result) =
+        tokio::join!(run_test_server_session(&server, &context, &inbox), search);
+    assert_eq!(
+        session_result.unwrap(),
+        ServerSessionExit::IntentionalShutdown
+    );
+    assert_eq!(
+        search_result.unwrap(),
+        Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())
+    );
+    server_task.abort();
+}
+
+#[tokio::test]
 async fn shutdown_preempts_a_silent_pending_login() {
     let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
     let endpoint = listener.local_addr().unwrap();

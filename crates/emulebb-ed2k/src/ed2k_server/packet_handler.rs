@@ -90,6 +90,17 @@ pub(super) async fn handle_server_packet(
         OP_IDCHANGE => {
             let id_change = decode_id_change_payload(&packet.payload)?;
             if id_change.client_id == 0 {
+                // WHY: Stock leaves an established assignment intact. Its login
+                // deadline is already retired, so returning to pending would
+                // strand the active socket.
+                if session.login_accepted {
+                    if id_change.server_flags.is_some() {
+                        let flags = session.accepted_server_flags(id_change.server_flags);
+                        session.server_flags = flags;
+                        session.state.write().await.server_flags = flags;
+                    }
+                    return Ok(());
+                }
                 if context.activation.is_active() {
                     // `last_client_id` is successful-login history. A zero ID
                     // rejects this login attempt but cannot erase that history.
