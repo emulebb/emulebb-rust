@@ -1,22 +1,14 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, vpn_guard::binding_confirmed};
 use emulebb_ed2k::detect_interfaces;
 use emulebb_ed2k::networking::EgressBinding;
-use tokio::time::MissedTickBehavior;
+use tokio::{sync::watch, time::MissedTickBehavior};
 
 const VPN_GUARD_RUNTIME_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
 
-/// How many monitor ticks between active egress re-probes (STUN + HTTP). The fast
-/// tick handles local interface-binding loss; the bound egress probe is gentler
-/// (external providers) so it runs on a slower cadence (~5 min) after a startup gate.
-const EGRESS_PROBE_EVERY_TICKS: u32 = 30;
+const VPN_GUARD_STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const VPN_GUARD_VERIFIED_REPROBE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Process exit code used when the runtime VPN Guard trips (binding lost). A distinct
 /// non-zero code lets a supervisor/soak distinguish a fail-closed VPN stop from a crash.
@@ -26,38 +18,51 @@ const VPN_GUARD_BINDING_LOSS_EXIT_CODE: i32 = 3;
 pub(crate) struct VpnGuardRuntimeMonitor {
     binding: EgressBinding,
     bind_interface: Option<String>,
-    binding_confirmed: Arc<AtomicBool>,
 }
 
 pub(crate) fn monitor_config(network: &Ed2kNetworkConfig) -> Option<VpnGuardRuntimeMonitor> {
     if !network.vpn_guard.mode.is_blocking() {
         return None;
     }
-    network
-        .vpn_interface_bound_runtime
-        .as_ref()
-        .map(|binding_confirmed| VpnGuardRuntimeMonitor {
-            binding: EgressBinding::new(network.bind_ip, network.egress_route.clone()),
-            bind_interface: network.p2p_bind_interface.clone(),
-            binding_confirmed: Arc::clone(binding_confirmed),
-        })
+    network.vpn_interface_bound_runtime.as_ref()?;
+    Some(VpnGuardRuntimeMonitor {
+        binding: EgressBinding::new(network.bind_ip, network.egress_route.clone()),
+        bind_interface: network.p2p_bind_interface.clone(),
+    })
 }
 
-pub(crate) async fn run(core: Arc<EmulebbCore>, monitor: VpnGuardRuntimeMonitor) {
-    // Startup egress gate (eMuleBB PublicIpProbe): actively verify the public egress
-    // via the bound STUN + HTTP probes before trusting the P2P data plane. A no-op
-    // when there is no CIDR gate or no resolved bind IP.
-    core.run_vpn_guard_egress_probe().await;
+pub(crate) async fn run(
+    core: Arc<EmulebbCore>,
+    monitor: VpnGuardRuntimeMonitor,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let verify_egress = !core.vpn_guard_status().allowed_public_ip_cidrs.is_empty();
+    // WHY: a slow external probe must not delay detection of local binding loss.
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopping| *stopping) => {}
+        () = check_binding(&core, &monitor) => {}
+        () = refresh_egress(&core), if verify_egress => {}
+    }
+}
+
+async fn refresh_egress(core: &EmulebbCore) {
+    loop {
+        core.run_vpn_guard_egress_probe().await;
+        let interval = if core.vpn_guard_status().startup_blocked {
+            VPN_GUARD_STARTUP_RETRY_INTERVAL
+        } else {
+            VPN_GUARD_VERIFIED_REPROBE_INTERVAL
+        };
+        tokio::time::sleep(interval).await;
+    }
+}
+
+async fn check_binding(core: &EmulebbCore, monitor: &VpnGuardRuntimeMonitor) {
     let mut interval = tokio::time::interval(VPN_GUARD_RUNTIME_MONITOR_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut ticks_since_probe: u32 = 0;
     loop {
         interval.tick().await;
-        ticks_since_probe += 1;
-        if ticks_since_probe >= EGRESS_PROBE_EVERY_TICKS {
-            ticks_since_probe = 0;
-            core.run_vpn_guard_egress_probe().await;
-        }
         let confirmed = detect_interfaces()
             .map(|interfaces| {
                 binding_confirmed(
@@ -67,7 +72,7 @@ pub(crate) async fn run(core: Arc<EmulebbCore>, monitor: VpnGuardRuntimeMonitor)
                 )
             })
             .unwrap_or(false);
-        monitor.binding_confirmed.store(confirmed, Ordering::SeqCst);
+        core.update_vpn_guard_binding(confirmed);
 
         let guard = core.vpn_guard_status();
         if !guard.startup_blocked {

@@ -754,10 +754,15 @@ async fn run_inner(mut profile: DaemonProfile, host: Option<HostedLifecycle>) ->
         }
     });
     if let Some(monitor) = vpn_guard_monitor {
-        tokio::spawn(vpn_guard_monitor::run(Arc::clone(&core), monitor));
+        tokio::spawn(vpn_guard_monitor::run(
+            Arc::clone(&core),
+            monitor,
+            shutdown_rx.clone(),
+        ));
     }
     if ed2k_network_configured {
         let connect_core = Arc::clone(&core);
+        let mut connect_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             let settings = match connect_core.effective_settings().await {
                 Ok(settings) => settings,
@@ -767,6 +772,11 @@ async fn run_inner(mut profile: DaemonProfile, host: Option<HostedLifecycle>) ->
                 }
             };
             if !settings.network.auto_connect { return; }
+            tokio::select! {
+                biased;
+                _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
+                () = connect_core.wait_for_vpn_guard_startup() => {}
+            }
             // Record Kad as desired before constructing the shared eD2K/Kad
             // runtime. The connect path applies this flag to the new DHT, so a
             // fresh profile starts both networks without a WebUI Start click.

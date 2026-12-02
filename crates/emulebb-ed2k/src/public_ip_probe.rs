@@ -10,9 +10,10 @@
 //! * [`stun_probe_bound`] — the **UDP** leg: a STUN Binding Request (parity with
 //!   `PublicIpProbe::StartBoundStunIpv4Probe`), delegating to [`crate::stun`].
 //!
-//! The VPN Guard runs both and requires each to resolve an allowlisted public IP
-//! (see `emulebb-core` `vpn_guard`); a probe that fails or returns an out-of-range
-//! address fails the guard cycle closed. Provider/server lists mirror
+//! The VPN Guard requires independently observed allowlisted addresses from both
+//! bound legs. The TCP probe is plain HTTP and cannot authorize P2P by itself.
+//! A provider outage or an out-of-range observation keeps the guard closed.
+//! See `emulebb-core` `vpn_guard`. Provider/server lists mirror
 //! `PublicIpProbeSeams.h` / `StunProbeSeams.h`.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

@@ -491,10 +491,8 @@ pub struct EmulebbCore {
     /// Sole capability for replacing the active runtime reachability generation.
     /// Kept private to core lifecycle code; consumers receive readers or writers.
     ed2k_reachability_authority: Arc<ReachabilityRuntimeAuthority>,
-    /// Latest bound dual-plane egress-probe report (STUN UDP + HTTP TCP) that the
-    /// VPN Guard monitor runs to verify the public egress (eMuleBB PublicIpProbe).
-    /// Read by `vpn_guard_status`; refreshed by `run_vpn_guard_egress_probe`.
-    vpn_guard_egress: Arc<std::sync::Mutex<vpn_guard::EgressProbeReport>>,
+    /// Latest route-bound probe evidence and the generation that may publish it.
+    vpn_guard_egress: tokio::sync::watch::Sender<vpn_guard::EgressProbeState>,
     /// Tracks the detached per-transfer background download tasks for the current
     /// connected session, so `disconnect_ed2k` can abort them (they are otherwise
     /// untracked detached tasks that survive disconnect and orphan on shutdown).
@@ -790,9 +788,9 @@ impl EmulebbCore {
             ed2k_reask_handle: Arc::new(std::sync::Mutex::new(None)),
             ed2k_reachability,
             ed2k_reachability_authority,
-            vpn_guard_egress: Arc::new(std::sync::Mutex::new(
-                vpn_guard::EgressProbeReport::default(),
-            )),
+            vpn_guard_egress: tokio::sync::watch::Sender::new(
+                vpn_guard::EgressProbeState::default(),
+            ),
             ed2k_download_tasks: Arc::new(DownloadTaskSupervisor::new()),
             shared_dir_monitor: Arc::new(Mutex::new(None)),
             shared_source_reconcile_worker: Arc::new(Mutex::new(None)),

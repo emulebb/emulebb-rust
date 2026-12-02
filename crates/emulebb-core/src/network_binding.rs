@@ -1,5 +1,7 @@
 //! REST-facing P2P bind status derivation.
 
+use std::sync::atomic::Ordering;
+
 use emulebb_ed2k::{
     InterfaceAddressFamily, NetworkInterface, detect_interfaces,
     networking::{EgressBinding, EgressRoute},
@@ -29,12 +31,56 @@ impl EmulebbCore {
         let Some(network) = self.ed2k_network.as_ref() else {
             return VpnGuardStatus::off();
         };
-        let report = self
-            .vpn_guard_egress
-            .lock()
-            .map(|report| report.clone())
-            .unwrap_or_default();
-        vpn_guard::status(network, self.ed2k_reachability.get(), &report)
+        let state = self.vpn_guard_egress.borrow();
+        vpn_guard::status(network, self.ed2k_reachability.get(), &state.report)
+    }
+
+    /// Wait for the guard to open before an automatic startup attempt.
+    pub async fn wait_for_vpn_guard_startup(&self) {
+        let mut changes = self.vpn_guard_egress.subscribe();
+        while self.vpn_guard_status().startup_blocked {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Publish a binding confirmation change and invalidate all prior evidence.
+    pub fn update_vpn_guard_binding(&self, confirmed: bool) {
+        let Some(binding) = self
+            .ed2k_network
+            .as_ref()
+            .and_then(|network| network.vpn_interface_bound_runtime.as_ref())
+        else {
+            return;
+        };
+        self.vpn_guard_egress.send_if_modified(|state| {
+            if binding.swap(confirmed, Ordering::SeqCst) == confirmed {
+                return false;
+            }
+            state.invalidate();
+            true
+        });
+    }
+
+    pub(crate) fn begin_vpn_guard_probe(&self) -> Option<u64> {
+        let network = self.ed2k_network.as_ref()?;
+        let mut ticket = None;
+        self.vpn_guard_egress.send_if_modified(|state| {
+            if network.vpn_guard.mode.is_blocking()
+                && !network.vpn_guard.allowed_public_ip_cidrs.is_empty()
+                && vpn_guard::interface_confirmed(network)
+            {
+                ticket = Some(state.begin());
+            }
+            false
+        });
+        ticket
+    }
+
+    pub(crate) fn finish_vpn_guard_probe(&self, ticket: u64, report: vpn_guard::EgressProbeReport) {
+        self.vpn_guard_egress
+            .send_if_modified(|state| state.finish(ticket, report));
     }
 
     /// Run the bound dual-plane egress probe (STUN UDP + HTTP TCP) and store the
@@ -46,15 +92,13 @@ impl EmulebbCore {
         let Some(network) = self.ed2k_network.as_ref() else {
             return;
         };
-        // Only probe when there is a public-IP CIDR gate to verify; without one
-        // there is nothing to check and no reason to emit external probe traffic.
-        if network.vpn_guard.allowed_public_ip_cidrs.is_empty() {
-            return;
-        }
         let bind_ip = network.bind_ip;
         if bind_ip.is_unspecified() || bind_ip.is_loopback() {
             return;
         }
+        let Some(ticket) = self.begin_vpn_guard_probe() else {
+            return;
+        };
         let timeout = std::time::Duration::from_secs(6);
         let binding = EgressBinding::new(bind_ip, network.egress_route.clone());
         tracing::info!(
@@ -74,9 +118,7 @@ impl EmulebbCore {
             http_public_ip = ?http.public_ip,
             "VPN Guard egress probe finished"
         );
-        if let Ok(mut report) = self.vpn_guard_egress.lock() {
-            *report = vpn_guard::EgressProbeReport { stun, http };
-        }
+        self.finish_vpn_guard_probe(ticket, vpn_guard::EgressProbeReport { stun, http });
     }
 
     /// Current configured/resolved P2P binding snapshot for REST status surfaces.

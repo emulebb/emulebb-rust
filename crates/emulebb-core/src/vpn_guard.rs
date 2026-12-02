@@ -15,6 +15,41 @@ pub struct EgressProbeReport {
     pub http: BoundProbeResult,
 }
 
+/// A binding transition or newer probe invalidates outstanding probe tickets.
+#[derive(Debug, Default)]
+pub(crate) struct EgressProbeState {
+    generation: u64,
+    pub(crate) report: EgressProbeReport,
+}
+
+impl EgressProbeState {
+    pub(crate) fn begin(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.begin();
+        self.report = EgressProbeReport::default();
+    }
+
+    pub(crate) fn finish(&mut self, ticket: u64, report: EgressProbeReport) -> bool {
+        if ticket != self.generation {
+            return false;
+        }
+        self.report = report;
+        true
+    }
+}
+
+pub(crate) fn interface_confirmed(network: &Ed2kNetworkConfig) -> bool {
+    network
+        .vpn_interface_bound_runtime
+        .as_ref()
+        .map(|runtime| runtime.load(Ordering::SeqCst))
+        .unwrap_or(network.vpn_interface_bound)
+}
+
 fn probe_status(probe: &BoundProbeResult) -> VpnGuardProbeStatus {
     VpnGuardProbeStatus {
         attempted: probe.attempted,
@@ -32,34 +67,26 @@ pub(crate) fn status(
 ) -> VpnGuardStatus {
     let guard = &network.vpn_guard;
     let blocking = guard.mode.is_blocking();
-    let vpn_interface_bound = network
-        .vpn_interface_bound_runtime
-        .as_ref()
-        .map(|runtime| runtime.load(Ordering::SeqCst))
-        .unwrap_or(network.vpn_interface_bound);
-    let interface_block_reason = if blocking && !vpn_interface_bound {
+    let interface_block_reason = if blocking && !interface_confirmed(network) {
         Some("public P2P bind is not VPN-confirmed".to_string())
     } else {
         None
     };
-    // Active egress verdict: when blocking with a CIDR gate, at least one bound
-    // public IPv4 probe (STUN UDP or HTTP TCP) must resolve an allowlisted public
-    // IP. Any successful probe that resolves an out-of-range IP still fails closed.
+    // The two pinned probe legs independently check the UDP and TCP exits.
+    // Plain HTTP alone is not adequate evidence to authorize P2P.
     let egress_block = blocking
         .then(|| egress_probe_block_reason(guard, report))
         .flatten();
-    // The learned reachability IP (server OP_IDCHANGE / STUN fallback) still gates
-    // even before the active probes have run, so the guard is never open at startup.
+    // Reachability learned by the live runtime may disprove earlier probe evidence.
     let learned_block = blocking
         .then(|| public_ip_block_reason(guard, public_ip))
         .flatten();
-    let cidr_gate = !guard.allowed_public_ip_cidrs.is_empty();
-    let egress_verified =
-        blocking && cidr_gate && egress_block.is_none() && egress_probe_verified(guard, report);
     let startup_block_reason = interface_block_reason
         .or(egress_block.clone())
         .or(learned_block)
         .unwrap_or_default();
+    let egress_verified =
+        blocking && !guard.allowed_public_ip_cidrs.is_empty() && startup_block_reason.is_empty();
     let probed_ip = report
         .http
         .public_ip
@@ -80,9 +107,8 @@ pub(crate) fn status(
 }
 
 /// Bound egress verdict. With no CIDR gate there is nothing to verify (`None`).
-/// Unattempted probes are skipped. A successful out-of-range probe fails closed;
-/// otherwise one successful allowlisted probe is enough, so a transient STUN-only
-/// or HTTP-only provider outage does not sink the whole P2P startup.
+/// CIDR enforcement requires both pinned legs to report an allowlisted exit.
+/// The addresses may differ because TCP and UDP can use different allowed exits.
 pub(crate) fn egress_probe_block_reason(
     guard: &VpnGuardConfig,
     report: &EgressProbeReport,
@@ -90,43 +116,35 @@ pub(crate) fn egress_probe_block_reason(
     if guard.allowed_public_ip_cidrs.is_empty() {
         return None;
     }
-    let mut attempted_failures = Vec::new();
-    let mut allowlisted_success = false;
+    if !report.stun.attempted && !report.http.attempted {
+        return Some("VPN Guard is waiting for bound public IPv4 verification".to_string());
+    }
+
+    let mut unavailable = Vec::new();
     for (label, probe) in [("STUN", &report.stun), ("HTTP", &report.http)] {
-        if !probe.attempted {
+        let Some(ip) = probe
+            .public_ip
+            .filter(|_| probe.attempted && probe.succeeded)
+        else {
+            let detail = if probe.attempted {
+                probe.error.as_deref().unwrap_or("no public IP resolved")
+            } else {
+                "not attempted"
+            };
+            unavailable.push(format!("{label}: {detail}"));
             continue;
-        }
-        if !probe.succeeded {
-            let detail = probe.error.as_deref().unwrap_or("no public IP resolved");
-            attempted_failures.push(format!("{label}: {detail}"));
-            continue;
-        }
-        if let Some(reason) = public_ip_block_reason(guard, probe.public_ip) {
+        };
+        if let Some(reason) = public_ip_block_reason(guard, Some(ip)) {
             return Some(format!("{label} egress {reason}"));
         }
-        allowlisted_success = true;
     }
-    if allowlisted_success {
-        return None;
-    }
-    if attempted_failures.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "VPN Guard bound public IPv4 probes failed: {}",
-            attempted_failures.join("; ")
-        ))
-    }
-}
 
-pub(crate) fn egress_probe_verified(guard: &VpnGuardConfig, report: &EgressProbeReport) -> bool {
-    if guard.allowed_public_ip_cidrs.is_empty() {
-        return false;
-    }
-    [report.stun.public_ip, report.http.public_ip]
-        .into_iter()
-        .flatten()
-        .any(|ip| public_ip_block_reason(guard, Some(ip)).is_none())
+    (!unavailable.is_empty()).then(|| {
+        format!(
+            "VPN Guard requires bound STUN and HTTP verification: {}",
+            unavailable.join("; ")
+        )
+    })
 }
 
 pub fn binding_confirmed(
@@ -203,13 +221,12 @@ mod tests {
         let guard = guard("176.10.104.0/22");
         let allowed = Ipv4Addr::new(176, 10, 104, 9);
         let leaked = Ipv4Addr::new(8, 8, 8, 8);
-        // Both probes resolve an allowlisted IP -> verified.
+        // TCP and UDP may use different allowlisted exits.
         let ok = EgressProbeReport {
             stun: probe(true, Some(allowed), true),
-            http: probe(true, Some(allowed), true),
+            http: probe(true, Some(Ipv4Addr::new(176, 10, 104, 10)), true),
         };
         assert!(egress_probe_block_reason(&guard, &ok).is_none());
-        assert!(egress_probe_verified(&guard, &ok));
         // HTTP probe resolves an out-of-allowlist IP → a leak is reported.
         let leak = EgressProbeReport {
             stun: probe(true, Some(allowed), true),
@@ -220,35 +237,50 @@ mod tests {
                 .unwrap()
                 .contains("HTTP egress")
         );
-        assert!(egress_probe_verified(&guard, &leak));
+        let leak = EgressProbeReport {
+            stun: probe(true, Some(leaked), true),
+            http: probe(true, Some(allowed), true),
+        };
+        assert!(
+            egress_probe_block_reason(&guard, &leak)
+                .unwrap()
+                .contains("STUN egress")
+        );
     }
 
     #[test]
-    fn egress_verdict_accepts_one_successful_probe_but_fails_when_all_attempts_fail() {
+    fn egress_verdict_requires_both_legs_even_during_an_outage() {
         let guard = guard("176.10.104.0/22");
         let allowed = Ipv4Addr::new(176, 10, 104, 9);
-        // STUN can be down while HTTP verifies the same bound IPv4 egress.
         let http_only = EgressProbeReport {
             stun: probe(false, None, true),
             http: probe(true, Some(allowed), true),
         };
-        assert!(egress_probe_block_reason(&guard, &http_only).is_none());
-        assert!(egress_probe_verified(&guard, &http_only));
-        // All attempted probes failing still fails closed.
-        let failed = EgressProbeReport {
-            stun: probe(false, None, true),
-            http: probe(false, None, true),
+        assert!(
+            egress_probe_block_reason(&guard, &http_only)
+                .unwrap()
+                .contains("STUN: unreachable")
+        );
+        let stun_only = EgressProbeReport {
+            stun: probe(true, Some(allowed), true),
+            http: probe(false, None, false),
         };
         assert!(
-            egress_probe_block_reason(&guard, &failed)
+            egress_probe_block_reason(&guard, &stun_only)
                 .unwrap()
-                .contains("bound public IPv4 probes failed")
+                .contains("HTTP: not attempted")
         );
-        assert!(!egress_probe_verified(&guard, &failed));
-        // A not-yet-attempted probe is skipped and is not verified.
-        let unattempted = EgressProbeReport::default();
-        assert!(egress_probe_block_reason(&guard, &unattempted).is_none());
-        assert!(!egress_probe_verified(&guard, &unattempted));
+    }
+
+    #[test]
+    fn egress_verdict_blocks_while_pending() {
+        let guard = guard("176.10.104.0/22");
+        let pending = EgressProbeReport::default();
+        assert!(
+            egress_probe_block_reason(&guard, &pending)
+                .unwrap()
+                .contains("waiting for bound public IPv4 verification")
+        );
     }
 
     #[test]

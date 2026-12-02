@@ -228,7 +228,7 @@ async fn network_enable_changes_require_restart_before_runtime_admission() {
 }
 
 #[tokio::test]
-async fn vpn_guard_allows_kad_start_until_public_ip_disproves_allowed_cidr() {
+async fn vpn_guard_waits_for_verified_public_egress_and_rejects_stale_probes() {
     let transfer_root = unique_runtime_dir("emulebb-core-vpn-guard-kad-start");
     let mut network = test_network_config_with_store(
         &transfer_root,
@@ -243,6 +243,7 @@ async fn vpn_guard_allows_kad_start_until_public_ip_disproves_allowed_cidr() {
         allowed_public_ip_cidrs: vec!["8.8.8.0/24".parse().unwrap()],
     };
     network.vpn_interface_bound = true;
+    network.vpn_interface_bound_runtime = Some(Arc::new(AtomicBool::new(true)));
     let core = EmulebbCore::new_with_network(
         "test",
         FileIndex::open(transfer_root.join("metadata.sqlite")).unwrap(),
@@ -251,10 +252,53 @@ async fn vpn_guard_allows_kad_start_until_public_ip_disproves_allowed_cidr() {
     )
     .unwrap();
 
-    assert!(
-        core.start_kad().await.is_ok(),
-        "valid VPN-bound public-CIDR mode should not block before any public IP is observed"
+    let mut startup = std::pin::pin!(core.wait_for_vpn_guard_startup());
+    assert!(futures_util::poll!(startup.as_mut()).is_pending());
+    assert!(core.start_kad().await.is_err());
+    assert!(core.connect_ed2k().await.is_err());
+
+    let failed = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(
+        failed,
+        vpn_guard::EgressProbeReport {
+            stun: emulebb_ed2k::public_ip_probe::BoundProbeResult {
+                attempted: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
     );
+    assert!(futures_util::poll!(startup.as_mut()).is_pending());
+
+    let allowed = || vpn_guard::EgressProbeReport {
+        stun: emulebb_ed2k::public_ip_probe::BoundProbeResult {
+            attempted: true,
+            succeeded: true,
+            public_ip: Some(Ipv4Addr::new(8, 8, 8, 8)),
+            ..Default::default()
+        },
+        http: emulebb_ed2k::public_ip_probe::BoundProbeResult {
+            attempted: true,
+            succeeded: true,
+            public_ip: Some(Ipv4Addr::new(8, 8, 8, 9)),
+            ..Default::default()
+        },
+    };
+    let previous_binding = core.begin_vpn_guard_probe().unwrap();
+    core.update_vpn_guard_binding(false);
+    assert!(core.begin_vpn_guard_probe().is_none());
+    core.update_vpn_guard_binding(true);
+    core.finish_vpn_guard_probe(previous_binding, allowed());
+    assert!(futures_util::poll!(startup.as_mut()).is_pending());
+
+    let earlier_probe = core.begin_vpn_guard_probe().unwrap();
+    let recovery = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(earlier_probe, allowed());
+    assert!(futures_util::poll!(startup.as_mut()).is_pending());
+    core.finish_vpn_guard_probe(recovery, allowed());
+    assert!(futures_util::poll!(startup.as_mut()).is_ready());
+    assert!(core.vpn_guard_status().egress_verified);
+    assert!(core.start_kad().await.is_ok());
     core.set_kad_running(false).await;
 
     let reachability = core.ed2k_reachability_authority.begin_runtime();
