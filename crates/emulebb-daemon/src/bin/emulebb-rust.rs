@@ -25,6 +25,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
+    #[command(hide = true)]
+    BuildInfo,
     #[command(about = "Read or prepare one saved application setting while the daemon is stopped")]
     Settings {
         #[command(subcommand)]
@@ -61,6 +63,14 @@ enum SettingsCommand {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(&cli.command, Some(CliCommand::BuildInfo)) {
+        // rusqlite queries the linked library, independent of the build headers.
+        println!(
+            "{}",
+            serde_json::json!({ "sqliteRuntimeVersion": rusqlite::version() })
+        );
+        return Ok(());
+    }
     if let Some(CliCommand::Settings { operation }) = &cli.command {
         use emulebb_daemon::{OfflineSettingsOperation, run_offline_settings};
         let path = cli
