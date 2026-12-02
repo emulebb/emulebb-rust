@@ -700,3 +700,7 @@ mod tests {
         assert!(!existing_mapping_matches(&entry, "10.54.220.34", 41001));
     }
 }
+
+#[cfg(test)]
+#[path = "miniupnpc_release_tests.rs"]
+mod release_tests;
