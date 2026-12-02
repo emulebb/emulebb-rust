@@ -95,15 +95,25 @@ fn built_in_providers_use_explicit_backend_ids() {
 
 #[tokio::test]
 async fn disabled_start_records_config_status_without_task() {
+    let provider = Arc::new(FakeProvider {
+        backend: NatBackend::Upnp,
+        failures_before_success: AtomicUsize::new(0),
+        reconcile_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+    });
     let manager = NatManagerBuilder::new(NatConfig {
         bind_ip: Some("192.0.2.10".to_string()),
         external_ip_override: Some("203.0.113.10".to_string()),
         ..NatConfig::default()
     })
     .with_mappings(vec![sample_mapping()])
+    .with_provider(provider.clone())
     .build();
 
     manager.start().await.unwrap();
+    manager.stop().await.unwrap();
+    assert_eq!(provider.reconcile_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.release_calls.load(Ordering::SeqCst), 0);
     let status = manager.status().await;
 
     assert!(!status.enabled);

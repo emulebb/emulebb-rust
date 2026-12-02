@@ -1013,6 +1013,44 @@ async fn shutdown_cancels_unadmitted_slow_kad_url_fetch() {
 }
 
 #[tokio::test]
+async fn conflicting_peer_socket_is_detected_before_nat_start() {
+    let occupied_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = unique_runtime_dir("nat-startup-bind-conflict");
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
+    network.listen_port = occupied_listener.local_addr().unwrap().port();
+    network.p2p_bind_ip = None;
+    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    network.nat_config.enabled = true;
+    network.nat_config.require_initial_mapping = true;
+    // Invalid backend selection marks an attempted NAT start without router I/O.
+    network.nat_config.backend_order.clear();
+    let core = EmulebbCore::new_with_network(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        &root,
+        Some(network),
+    )
+    .unwrap();
+
+    let error = core.connect_ed2k().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("failed to bind eD2k TCP listener")
+    );
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn cancelled_actual_startup_before_install_retires_owner_handoff() {
     let root = unique_runtime_dir("kad-startup-cancel");
     let mut network = test_network_config_with_store(

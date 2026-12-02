@@ -453,6 +453,9 @@ impl NatManager {
 
     /// Stops NAT reconciliation and asks providers to release active mappings.
     pub async fn stop(&self) -> Result<()> {
+        if !self.config.enabled || self.mappings.is_empty() {
+            return Ok(());
+        }
         self.shutdown.store(true, Ordering::SeqCst);
         let task = self.task.lock().take();
         let task_result = match task {

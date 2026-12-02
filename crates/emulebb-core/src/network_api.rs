@@ -458,15 +458,70 @@ impl EmulebbCore {
             &self.ed2k_reachability_authority,
         );
         let reachability_writer = startup_candidate.reachability_writer();
-        // Connection ordering (VPN guard -> NAT await -> P2P sockets -> connect):
-        // the eD2k server login must announce an already-forwarded listen port to
-        // win HighID on the FIRST connect, and when UPnP is active the public P2P
-        // sockets should not exist before the mapping gate completes. NAT mapping
-        // only needs the intended ports, so await the background task's initial
-        // reconcile (bounded) and
-        // copy the gateway-granted external ports into reachability before binding
-        // Kad UDP or the eD2K TCP listener. Profiles that intentionally run
-        // best-effort can set nat.requireInitialMapping=false.
+        // WHY: reserve both local endpoints before asking the router to expose them.
+        // A failed bind must not forward traffic to a different process. Incoming
+        // TCP and the Kad receive loop start only after the initial mapping gate.
+        let bound_sockets = async {
+            let persistence = self
+                .persistence_owner
+                .owner(&self.metadata_store, &self.state)?;
+            let kad_node_id = persistence.load_or_create_kad_node_id().await?;
+            let configured_bootstrap_endpoints_text =
+                configured_kad_bootstrap_endpoints_text(&network.kad_bootstrap_endpoints);
+            let kad_bind_if_index = network
+                .egress_route
+                .interface_index(network.bind_ip, "Kad UDP")?;
+            let dht = DhtNode::new(DhtConfig {
+                bind_addr: Some(network.kad_bind_addr),
+                node_id: emulebb_kad_proto::NodeId::from_bytes(*kad_node_id.as_bytes()),
+                obfuscation_enabled: network.ed2k.obfuscation_enabled,
+                bootstrap_min_routing_contacts: network.kad_bootstrap_min_routing_contacts.max(1),
+                max_concurrent_searches: KAD_SHARED_FILE_PUBLISH_DHT_SEARCH_CAP,
+                nodes_text: configured_bootstrap_endpoints_text,
+                class_budgets: kad_rpc_class_budgets(),
+                // Pin Kad UDP egress to the VPN bind interface (IP_UNICAST_IF).
+                bind_if_index: kad_bind_if_index,
+                ..DhtConfig::default()
+            })
+            .await
+            .context("failed to initialize Kad runtime for ED2K listener")?;
+            // Bridge the live ed2k IpFilter into the Kad traversal layer so per-RES
+            // contacts from filtered/banned IPs are dropped (oracle
+            // KademliaUDPListener.cpp:830-857). The IpFilter lives in emulebb-ed2k
+            // which depends on emulebb-kad-dht, so core (depending on both) bridges it
+            // via a closure hook rather than moving the filter across the boundary.
+            {
+                let kad_ip_filter = network.ip_filter.clone();
+                dht.set_ip_filter(std::sync::Arc::new(move |ip| kad_ip_filter.is_filtered(ip)));
+            }
+            // Seed `CKadUDPKey` binding state before any bootstrap packet can use a
+            // restored key. This may be unknown at startup; the sync task below
+            // applies server/STUN changes as reachability learns or clears it.
+            dht.set_public_ip_for_udp_keys(self.ed2k_reachability.get())
+                .await;
+            let ed2k_bind_addr = SocketAddr::new(IpAddr::V4(network.bind_ip), network.listen_port);
+            let listener_index = network
+                .egress_route
+                .interface_index(network.bind_ip, "eD2K TCP listener")?;
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            #[cfg(not(windows))]
+            socket.set_reuseaddr(true)?;
+            socket
+                .bind(ed2k_bind_addr)
+                .with_context(|| format!("failed to bind eD2k TCP listener on {ed2k_bind_addr}"))?;
+            // The listening socket also sends traffic before accept returns.
+            emulebb_kad_dht::socket_opts::pin_egress_to_interface(
+                socket2::SockRef::from(&socket),
+                listener_index,
+            )?;
+            Ok::<_, anyhow::Error>((dht, socket, persistence))
+        }
+        .await;
+        let (dht, socket, persistence) = match bound_sockets {
+            Ok(bound_sockets) => bound_sockets,
+            Err(error) => return Err(startup_candidate.rollback(error).await),
+        };
+        // Publish gateway-granted ports before the first login can advertise them.
         if network.nat_config.enabled {
             let initial_reconcile = tokio::time::timeout(
                 ED2K_NAT_INITIAL_RECONCILE_TIMEOUT,
@@ -523,58 +578,6 @@ impl EmulebbCore {
             }
         }
         let prerequisites = async {
-            let persistence = self
-                .persistence_owner
-                .owner(&self.metadata_store, &self.state)?;
-            let kad_node_id = persistence.load_or_create_kad_node_id().await?;
-            let configured_bootstrap_endpoints_text =
-                configured_kad_bootstrap_endpoints_text(&network.kad_bootstrap_endpoints);
-            let kad_bind_if_index = network
-                .egress_route
-                .interface_index(network.bind_ip, "Kad UDP")?;
-            let dht = DhtNode::new(DhtConfig {
-                bind_addr: Some(network.kad_bind_addr),
-                node_id: emulebb_kad_proto::NodeId::from_bytes(*kad_node_id.as_bytes()),
-                obfuscation_enabled: network.ed2k.obfuscation_enabled,
-                bootstrap_min_routing_contacts: network.kad_bootstrap_min_routing_contacts.max(1),
-                max_concurrent_searches: KAD_SHARED_FILE_PUBLISH_DHT_SEARCH_CAP,
-                nodes_text: configured_bootstrap_endpoints_text,
-                class_budgets: kad_rpc_class_budgets(),
-                // Pin Kad UDP egress to the VPN bind interface (IP_UNICAST_IF).
-                bind_if_index: kad_bind_if_index,
-                ..DhtConfig::default()
-            })
-            .await
-            .context("failed to initialize Kad runtime for ED2K listener")?;
-            // Bridge the live ed2k IpFilter into the Kad traversal layer so per-RES
-            // contacts from filtered/banned IPs are dropped (oracle
-            // KademliaUDPListener.cpp:830-857). The IpFilter lives in emulebb-ed2k
-            // which depends on emulebb-kad-dht, so core (depending on both) bridges it
-            // via a closure hook rather than moving the filter across the boundary.
-            {
-                let kad_ip_filter = network.ip_filter.clone();
-                dht.set_ip_filter(std::sync::Arc::new(move |ip| kad_ip_filter.is_filtered(ip)));
-            }
-            // Seed `CKadUDPKey` binding state before any bootstrap packet can use a
-            // restored key. This may be unknown at startup; the sync task below
-            // applies server/STUN changes as reachability learns or clears it.
-            dht.set_public_ip_for_udp_keys(self.ed2k_reachability.get())
-                .await;
-            let ed2k_bind_addr = SocketAddr::new(IpAddr::V4(network.bind_ip), network.listen_port);
-            let listener_index = network
-                .egress_route
-                .interface_index(network.bind_ip, "eD2K TCP listener")?;
-            let socket = tokio::net::TcpSocket::new_v4()?;
-            #[cfg(not(windows))]
-            socket.set_reuseaddr(true)?;
-            socket
-                .bind(ed2k_bind_addr)
-                .with_context(|| format!("failed to bind eD2k TCP listener on {ed2k_bind_addr}"))?;
-            // The listening socket also sends traffic before accept returns.
-            emulebb_kad_dht::socket_opts::pin_egress_to_interface(
-                socket2::SockRef::from(&socket),
-                listener_index,
-            )?;
             let ed2k_listener = Arc::new(socket.listen(1024)?);
             let handoff = persistence.attach_kad(&dht).await?;
             #[cfg(test)]
