@@ -382,7 +382,6 @@ fn seed_recorded_search(store: &emulebb_metadata::MetadataStore, files: &[Indexe
                 status_reason: None,
                 resolved_method: None,
                 updated_at_s: header.updated_at_s,
-                completed_at_s: Some(1),
             },
             &[],
         )

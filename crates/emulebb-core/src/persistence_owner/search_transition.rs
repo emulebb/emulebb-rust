@@ -130,7 +130,6 @@ pub(super) async fn process(
             })
             .transpose()?,
         updated_at_s: updated_at.timestamp(),
-        completed_at_s: (status == MetadataSearchStatus::Completed).then(|| updated_at.timestamp()),
     };
     let id = command.id.parse().map_err(|_| PersistenceError::Worker)?;
     let (response, receive) = oneshot::channel();

@@ -75,7 +75,6 @@ pub struct MetadataSearchTransition {
     pub status_reason: Option<String>,
     pub resolved_method: Option<MetadataResolvedSearchMethod>,
     pub updated_at_s: i64,
-    pub completed_at_s: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

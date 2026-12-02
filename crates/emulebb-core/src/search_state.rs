@@ -30,7 +30,6 @@ pub(crate) fn persist_search(metadata: &MetadataStore, search: &Search) -> Resul
                     })
                     .transpose()?,
                 updated_at_s,
-                completed_at_s: (status == MetadataSearchStatus::Completed).then_some(updated_at_s),
             },
             &[],
         )

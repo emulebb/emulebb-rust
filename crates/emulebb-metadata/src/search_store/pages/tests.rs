@@ -429,8 +429,8 @@ fn count_trigger_failure_rolls_back_corpus_and_membership_atomically() {
 fn late_pages_seek_indexes_with_one_hundred_thousand_sessions_results_and_variants() {
     let store = MetadataStore::in_memory().unwrap();
     store.connection().unwrap().execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
-        INSERT INTO search_sessions(id,query,normalized_query,requested_method,status,created_at_s,updated_at_s)
-        SELECT i,'sample','sample','server','completed',1,1 FROM n;
+        INSERT INTO search_sessions(id,query,normalized_query,requested_method,status,created_at_s,updated_at_s,completed_at_s)
+        SELECT i,'sample','sample','server','completed',1,1,1 FROM n;
         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
         INSERT INTO content_claims(id,ed2k_hash,size_bytes,first_seen_at_s,last_seen_at_s)
         SELECT i,zeroblob(16),CAST(printf('%08d',i) AS BLOB),1,1 FROM n;

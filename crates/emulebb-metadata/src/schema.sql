@@ -1137,6 +1137,7 @@ CREATE TABLE search_sessions (
     updated_at_s INTEGER NOT NULL CHECK(updated_at_s >= 0),
     result_count INTEGER NOT NULL DEFAULT 0 CHECK(result_count >= 0),
     completed_at_s INTEGER CHECK(completed_at_s IS NULL OR completed_at_s >= 0),
+    CHECK((status = 'completed') = (completed_at_s IS NOT NULL)),
     CHECK(min_size_bytes IS NULL OR max_size_bytes IS NULL OR min_size_bytes <= max_size_bytes),
     CHECK(parent_search_id IS NULL OR parent_search_id < id)
 ) STRICT;

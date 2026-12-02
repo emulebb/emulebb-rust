@@ -13,7 +13,6 @@ pub(super) fn lifecycle(header: &MetadataSearchData) -> MetadataSearchTransition
             .as_deref()
             .map(|method| MetadataResolvedSearchMethod::parse(method).unwrap()),
         updated_at_s: header.updated_at_s,
-        completed_at_s: header.completed_at_s,
     }
 }
 
@@ -234,7 +233,6 @@ fn terminal_or_missing_sessions_freeze_membership_but_keep_valid_corpus_events()
     let id = store.create_search(&header).unwrap();
     let claim = project(&store, id, Some(12), "First.bin");
     header.status = "completed".into();
-    header.completed_at_s = Some(200);
     header.updated_at_s = 200;
     store
         .transition_search(id, &lifecycle(&header), &[])
@@ -686,7 +684,6 @@ fn linked_sessions_keep_independent_criteria_results_and_survive_parent_deletion
     // parent. A later status transition must preserve the committed unlink.
     child_data.status = "completed".into();
     child_data.updated_at_s = after.data.updated_at_s + 1;
-    child_data.completed_at_s = Some(child_data.updated_at_s);
     store
         .transition_search(child, &lifecycle(&child_data), &[])
         .unwrap();
@@ -715,6 +712,39 @@ fn linked_sessions_keep_independent_criteria_results_and_survive_parent_deletion
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn completion_timestamp_is_required_only_for_completed_sessions_and_survives_unlink() {
+    let store = MetadataStore::in_memory().unwrap();
+    let parent = store.create_search(&sample_search()).unwrap();
+    let mut data = sample_search();
+    data.parent_search_id = Some(parent);
+    let child = store.create_search(&data).unwrap();
+    {
+        let conn = store.connection().unwrap();
+        for update in [
+            "UPDATE search_sessions SET status='completed' WHERE id=?1",
+            "UPDATE search_sessions SET completed_at_s=200 WHERE id=?1",
+        ] {
+            let error = conn.execute(update, [child]).unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation)
+            );
+        }
+    }
+    data.status = "completed".into();
+    data.updated_at_s = 200;
+    store
+        .transition_search(child, &lifecycle(&data), &[])
+        .unwrap();
+    assert!(store.delete_search(parent).unwrap());
+    let completed = store.search_header(child).unwrap().unwrap().data;
+    assert_eq!(completed.status, "completed");
+    assert_eq!(completed.parent_search_id, None);
+    assert_eq!(completed.completed_at_s, Some(200));
+    assert!(completed.updated_at_s >= 200);
 }
 
 #[test]

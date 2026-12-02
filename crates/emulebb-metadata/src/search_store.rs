@@ -6,7 +6,8 @@ use crate::{
     MetadataContentObservationReceipt,
     search_model::{
         MetadataSearchData, MetadataSearchProjection, MetadataSearchResultObservation,
-        MetadataSearchResultSummary, MetadataSearchSpec, MetadataSearchTransition,
+        MetadataSearchResultSummary, MetadataSearchSpec, MetadataSearchStatus,
+        MetadataSearchTransition,
     },
     text::normalize_search_text,
 };
@@ -104,7 +105,8 @@ impl super::MetadataStore {
                     change.status_reason,
                     change.resolved_method.map(|method| method.as_str()),
                     change.updated_at_s,
-                    change.completed_at_s,
+                    (change.status == MetadataSearchStatus::Completed)
+                        .then_some(change.updated_at_s),
                 ],
                 |row| row.get(0),
             )

@@ -2568,8 +2568,8 @@ async fn startup_keeps_one_hundred_thousand_retained_sessions_out_of_runtime_sta
     {
         let sql = rusqlite::Connection::open(&path).unwrap();
         sql.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
-            INSERT INTO search_sessions(id,query,normalized_query,requested_method,status,created_at_s,updated_at_s)
-            SELECT i,'sample','sample','server',CASE WHEN i<3 THEN 'running' ELSE 'completed' END,1,1 FROM n;").unwrap();
+            INSERT INTO search_sessions(id,query,normalized_query,requested_method,status,created_at_s,updated_at_s,completed_at_s)
+            SELECT i,'sample','sample','server',CASE WHEN i<3 THEN 'running' ELSE 'completed' END,1,1,CASE WHEN i<3 THEN NULL ELSE 1 END FROM n;").unwrap();
     }
     let core = EmulebbCore::new_with_network(
         "test",
