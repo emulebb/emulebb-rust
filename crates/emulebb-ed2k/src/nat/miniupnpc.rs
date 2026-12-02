@@ -1,7 +1,7 @@
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -13,11 +13,63 @@ use tracing::{debug, info, warn};
 
 use super::{
     MappedEndpoint, MappingExposure, MappingSpec, NatBackend, NatConfig, NatStatus,
-    PortMappingProvider, SelectedGateway,
+    PortMappingProvider, SelectedGateway, TransportProtocol,
 };
 
-#[derive(Debug, Default)]
-pub struct MiniupnpcPortMappingProvider;
+/// Owns the UPnP grants of one NAT runtime.
+pub struct MiniupnpcPortMappingProvider {
+    marker: String,
+    owned: Arc<Mutex<Vec<OwnedGateway>>>,
+}
+
+impl Default for MiniupnpcPortMappingProvider {
+    fn default() -> Self {
+        Self {
+            marker: format!("emulebb-{:016x}", rand::random::<u64>()),
+            owned: Arc::default(),
+        }
+    }
+}
+
+struct OwnedGateway {
+    identity: GatewayIdentity,
+    receipts: Vec<MappingReceipt>,
+}
+
+#[derive(PartialEq, Eq)]
+struct GatewayIdentity {
+    root_description_url: String,
+    control_url: String,
+    service_type: String,
+}
+
+impl From<&Gateway> for GatewayIdentity {
+    fn from(gateway: &Gateway) -> Self {
+        Self {
+            root_description_url: gateway.root_description_url().to_owned(),
+            control_url: gateway.control_url().to_owned(),
+            service_type: gateway.service_type().to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MappingReceipt {
+    protocol: TransportProtocol,
+    external_port: u16,
+    internal_addr: SocketAddrV4,
+}
+
+impl MappingReceipt {
+    fn matches(self, entry: &PortMappingEntry, marker: &str) -> bool {
+        entry.description.as_deref() == Some(marker)
+            && existing_mapping_matches(
+                entry,
+                &self.internal_addr.ip().to_string(),
+                self.internal_addr.port(),
+            )
+    }
+}
 
 #[derive(Debug)]
 struct ReconcileOutcome {
@@ -55,12 +107,36 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
         let config = config.clone();
         let status_config = config.clone();
         let mappings = mappings.to_vec();
-        // Snapshot the previously-recorded mappings so the blocking reconcile can
-        // delete a stale external port if the gateway granted a different one last
-        // cycle (defensive; most IGDs honor the requested port).
-        let previous_mappings = status.read().await.mappings.clone();
+        let owned = Arc::clone(&self.owned);
+        let marker = self.marker.clone();
         let outcome = task::spawn_blocking(move || {
-            reconcile_blocking(backend_name, &config, &mappings, &previous_mappings)
+            let mut ledger = owned
+                .lock()
+                .map_err(|_| anyhow!("UPnP ownership ledger poisoned"))?;
+            let gateway = discover_gateway(&config).context("gateway discovery failed")?;
+            let identity = GatewayIdentity::from(&gateway);
+            let owner =
+                if let Some(index) = ledger.iter().position(|owner| owner.identity == identity) {
+                    &mut ledger[index]
+                } else {
+                    ledger.push(OwnedGateway {
+                        identity,
+                        receipts: Vec::new(),
+                    });
+                    ledger
+                        .last_mut()
+                        .expect("just recorded the selected gateway")
+                };
+            let result = reconcile_blocking(
+                backend_name,
+                &config,
+                &mappings,
+                &gateway,
+                &mut owner.receipts,
+                &marker,
+            );
+            ledger.retain(|owner| !owner.receipts.is_empty());
+            result
         })
         .await
         .context("miniupnpc reconcile task failed")??;
@@ -101,48 +177,54 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
         Ok(())
     }
 
-    async fn release(
-        &self,
-        config: &NatConfig,
-        mappings: &[MappedEndpoint],
-        status: Arc<RwLock<NatStatus>>,
-    ) -> Result<()> {
-        if mappings.is_empty() {
-            return Ok(());
-        }
-
-        info!(
-            "UPnP backend {} releasing mappings: {}",
-            self.backend(),
-            mapped_endpoints_display(mappings)
-        );
-
-        let config = config.clone();
-        let mappings = mappings.to_vec();
-        task::spawn_blocking(move || release_blocking(&config, &mappings))
-            .await
-            .context("miniupnpc release task failed")??;
-
-        info!("UPnP backend {} release complete", self.backend());
-
-        let mut guard = status.write().await;
-        guard.mappings.clear();
-        Ok(())
+    async fn release(&self, _config: &NatConfig) -> Result<()> {
+        let ledger = Arc::clone(&self.owned);
+        let marker = self.marker.clone();
+        task::spawn_blocking(move || {
+            let mut ledger = ledger
+                .lock()
+                .map_err(|_| anyhow!("UPnP ownership ledger poisoned"))?;
+            let mut result = Ok(());
+            for owner in ledger.drain(..) {
+                if let Err(error) = release_gateway(owner, &marker) {
+                    warn!(%error, "could not release owned UPnP grants");
+                    result = Err(error);
+                }
+            }
+            result
+        })
+        .await
+        .context("miniupnpc release task failed")?
     }
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "linear protocol orchestration flow"
-)]
+fn release_gateway(owner: OwnedGateway, marker: &str) -> Result<()> {
+    // WHY: the native gateway handle stays on its blocking thread. Reopen the
+    // exact recorded service and confirm identity before inspecting any entry.
+    let gateway = gateway_from_url(&owner.identity.root_description_url)?
+        .context("recorded UPnP gateway is unavailable")?;
+    if GatewayIdentity::from(&gateway) != owner.identity {
+        return Err(anyhow!("recorded UPnP service has changed"));
+    }
+    let mut result = Ok(());
+    for receipt in owner.receipts {
+        if let Err(error) = release_receipt(&gateway, receipt, marker) {
+            warn!(external_port = receipt.external_port, %error, "could not release UPnP mapping");
+            result = Err(error);
+        }
+    }
+    result
+}
+
 fn reconcile_blocking(
     backend_name: NatBackend,
     config: &NatConfig,
     mappings: &[MappingSpec],
-    previous_mappings: &[MappedEndpoint],
+    gateway: &Gateway,
+    owned: &mut Vec<MappingReceipt>,
+    marker: &str,
 ) -> Result<ReconcileOutcome> {
-    let gateway = discover_gateway(config).context("gateway discovery failed")?;
-    let local_ip = gateway_local_ip(config, &gateway).with_context(|| {
+    let local_ip = gateway_local_ip(config, gateway).with_context(|| {
         format!(
             "gateway {} did not provide a usable LAN IPv4",
             gateway.control_url()
@@ -162,168 +244,51 @@ fn reconcile_blocking(
         local_ip
     );
 
-    let mut applied = Vec::new();
+    let external_ip = external_ip_text
+        .as_deref()
+        .map_or(Ok(IpAddr::V4(local_ip)), str::parse)
+        .context("invalid UPnP external IP")?;
     let mut mapped = Vec::with_capacity(mappings.len());
+    let mut attempted = Vec::new();
     let mut preferred_errors = Vec::new();
-    for spec in mappings
-        .iter()
-        .filter(|spec| spec.exposure == MappingExposure::Required)
-        .chain(
-            mappings
-                .iter()
-                .filter(|spec| spec.exposure == MappingExposure::Preferred),
-        )
-    {
-        let external_port = spec
-            .preferred_external_port
-            .unwrap_or_else(|| spec.local_addr.port());
-        let internal_ip = mapping_internal_ip(config, spec, &local_ip).to_string();
-        // Defensive remap cleanup: if a prior cycle recorded this mapping on a
-        // different external port, delete the stale one before recording the new
-        // port so a gateway-driven port change does not leak the old mapping.
-        if let Some(previous_port) = previous_mappings
-            .iter()
-            .find(|previous| previous.name == spec.name && previous.protocol == spec.protocol)
-            .map(|previous| previous.external_addr.port())
-            .filter(|previous_port| *previous_port != external_port)
-        {
-            if let Err(error) =
-                gateway.delete_port_mapping(previous_port, spec.protocol.as_upnp_token())
-            {
-                warn!(
-                    "UPnP backend {} failed to delete stale {} mapping external_port={}: {}",
-                    backend_name, spec.name, previous_port, error
-                );
-            } else {
-                debug!(
-                    "UPnP backend {} deleted stale {} mapping external_port={} (remapped to {})",
-                    backend_name, spec.name, previous_port, external_port
-                );
-            }
-        }
-        // Match eMuleBB MFC's OpenPort call shape exactly: indefinite lease
-        // (NULL leaseDuration) and NULL remoteHost. Restrictive IGDs such as the
-        // hide.me VPN gateway reject finite leases with 725
-        // OnlyPermanentLeasesSupported, leaving eD2K stuck at LowID; an indefinite
-        // lease is the proven shape that succeeds.
-        let add_result = gateway.add_port_mapping(
-            external_port,
-            spec.local_addr.port(),
-            &internal_ip,
-            &spec.name,
-            spec.protocol.as_upnp_token(),
-            None,
-        );
-        // The hide.me IGD used by the operator has two deployed call shapes:
-        // some gateways require an indefinite lease (725 for a finite lease),
-        // while others answer the indefinite form with generic 501 but accept
-        // the finite shape used by hide-port-forward. Preserve MFC parity first,
-        // then retry only that ambiguous 501 with the configured lease duration.
-        let add_result = match add_result {
-            Err(error) if error.code == Some(501) => {
-                warn!(
-                    "UPnP backend {} gateway {} rejected permanent {} mapping with 501; retrying finite lease={}s",
-                    backend_name,
-                    gateway.control_url(),
-                    spec.name,
-                    config.lease_duration_secs
-                );
-                gateway.add_port_mapping(
-                    external_port,
+    for exposure in [MappingExposure::Required, MappingExposure::Preferred] {
+        for spec in mappings.iter().filter(|spec| spec.exposure == exposure) {
+            let receipt = MappingReceipt {
+                protocol: spec.protocol,
+                external_port: spec
+                    .preferred_external_port
+                    .unwrap_or_else(|| spec.local_addr.port()),
+                internal_addr: SocketAddrV4::new(
+                    mapping_internal_ip(config, spec, &local_ip),
                     spec.local_addr.port(),
-                    &internal_ip,
-                    &spec.name,
-                    spec.protocol.as_upnp_token(),
-                    Some(config.lease_duration_secs),
-                )
-            }
-            result => result,
-        };
-        if let Err(add_error) = add_result {
-            // Log the real IGD result code (e.g. 718/725/606), not a generic
-            // "failed to add" message, so the rejection reason is diagnosable.
-            warn!(
-                "UPnP backend {} add {} mapping {} external_port={} internal={}:{} rejected by gateway {}: {}",
-                backend_name,
-                spec.name,
-                spec.protocol.as_upnp_token(),
-                external_port,
-                internal_ip,
-                spec.local_addr.port(),
-                gateway.control_url(),
-                add_error
-            );
-            let error = anyhow!(
-                "gateway {} failed to add {} mapping: {}",
-                gateway.control_url(),
-                spec.name,
-                add_error
-            );
-            let existing_matches = mapping_matches_existing_entry(
-                &gateway,
-                external_port,
-                spec.protocol.as_upnp_token(),
-                &internal_ip,
-                spec.local_addr.port(),
-            );
-            if !matches!(existing_matches, Ok(true)) {
-                let error = match existing_matches {
-                    Ok(false) => error,
-                    Ok(true) => unreachable!(),
-                    Err(inspect_error) => error.context(format!(
-                        "gateway {} also failed to inspect existing {} mapping: {inspect_error}",
-                        gateway.control_url(),
-                        spec.name
-                    )),
-                };
-                if spec.exposure == MappingExposure::Preferred {
+                ),
+            };
+            if let Err(error) =
+                ensure_mapping(gateway, config, receipt, marker, owned, &mut attempted)
+            {
+                if exposure == MappingExposure::Preferred {
                     let message = format!("preferred mapping {} failed: {error:#}", spec.name);
-                    warn!("UPnP backend {} {message}", backend_name);
+                    warn!("UPnP backend {backend_name} {message}");
                     preferred_errors.push(message);
                     continue;
                 }
-                for (protocol, port) in applied.into_iter().rev() {
-                    let _ = gateway.delete_port_mapping(port, protocol);
+                for candidate in attempted.into_iter().rev() {
+                    if release_receipt(gateway, candidate, marker).is_ok() {
+                        owned.retain(|receipt| *receipt != candidate);
+                    }
                 }
-                return Err(error);
+                return Err(error)
+                    .with_context(|| format!("required UPnP mapping {} failed", spec.name));
             }
-            debug!(
-                "UPnP backend {} reused existing {} mapping {} external_port={} internal={}{}{}",
-                backend_name,
-                spec.name,
-                spec.protocol.as_upnp_token(),
-                external_port,
-                internal_ip,
-                ":",
-                spec.local_addr.port()
-            );
-        } else {
-            applied.push((spec.protocol.as_upnp_token(), external_port));
-            debug!(
-                "UPnP backend {} added {} mapping {} external_port={} internal={}{}{}",
-                backend_name,
-                spec.name,
-                spec.protocol.as_upnp_token(),
-                external_port,
-                internal_ip,
-                ":",
-                spec.local_addr.port()
-            );
+            mapped.push(MappedEndpoint {
+                name: spec.name.clone(),
+                protocol: spec.protocol,
+                local_addr: spec.local_addr,
+                external_addr: SocketAddr::new(external_ip, receipt.external_port),
+                lease_expires_in_secs: config.lease_duration_secs,
+                backend: backend_name,
+            });
         }
-
-        let external_ip = external_ip_text
-            .clone()
-            .unwrap_or_else(|| local_ip.to_string())
-            .parse::<IpAddr>()
-            .with_context(|| format!("invalid external ip for {}", spec.name))?;
-        mapped.push(MappedEndpoint {
-            name: spec.name.clone(),
-            protocol: spec.protocol,
-            local_addr: spec.local_addr,
-            external_addr: SocketAddr::new(external_ip, external_port),
-            lease_expires_in_secs: config.lease_duration_secs,
-            backend: backend_name,
-        });
     }
 
     debug!(
@@ -348,34 +313,71 @@ fn reconcile_blocking(
     })
 }
 
-fn release_blocking(config: &NatConfig, mappings: &[MappedEndpoint]) -> Result<()> {
-    let gateway = discover_gateway(config).context("gateway discovery failed during release")?;
-    debug!(
-        "UPnP backend {} releasing mappings via gateway {}",
-        NatBackend::Upnp,
-        gateway.control_url()
-    );
-    for mapping in mappings {
-        debug!(
-            "UPnP backend {} releasing {} mapping {} external_port={}",
-            NatBackend::Upnp,
-            mapping.name,
-            mapping.protocol.as_upnp_token(),
-            mapping.external_addr.port()
-        );
-        if let Err(error) = gateway.delete_port_mapping(
-            mapping.external_addr.port(),
-            mapping.protocol.as_upnp_token(),
-        ) {
-            warn!(
-                "UPnP backend {} failed to release {} mapping {} external_port={}: {}",
-                NatBackend::Upnp,
-                mapping.name,
-                mapping.protocol.as_upnp_token(),
-                mapping.external_addr.port(),
-                error
-            );
+fn ensure_mapping(
+    gateway: &Gateway,
+    config: &NatConfig,
+    receipt: MappingReceipt,
+    marker: &str,
+    owned: &mut Vec<MappingReceipt>,
+    attempted: &mut Vec<MappingReceipt>,
+) -> Result<()> {
+    let protocol = receipt.protocol.as_upnp_token();
+    let internal_ip = receipt.internal_addr.ip().to_string();
+    let internal_port = receipt.internal_addr.port();
+    if let Some(entry) = gateway.get_specific_port_mapping(receipt.external_port, protocol)? {
+        if !existing_mapping_matches(&entry, &internal_ip, internal_port) {
+            return Err(anyhow!("UPnP external port is already assigned"));
         }
+        if !receipt.matches(&entry, marker) {
+            // A matching pre-existing entry can make us reachable but belongs to its creator.
+            return Ok(());
+        }
+    }
+
+    // WHY: a lost SOAP response can leave a completed add. Remember the candidate
+    // before sending it, then verify the description and target before deleting.
+    if !owned.contains(&receipt) {
+        owned.push(receipt);
+        attempted.push(receipt);
+    }
+    let add = |lease| {
+        gateway.add_port_mapping(
+            receipt.external_port,
+            internal_port,
+            &internal_ip,
+            marker,
+            protocol,
+            lease,
+        )
+    };
+    let result = match add(None) {
+        // Some IGDs reject indefinite leases with generic 501 but accept finite leases.
+        Err(error) if error.code == Some(501) => add(Some(config.lease_duration_secs)),
+        result => result,
+    };
+    if let Err(error) = result {
+        if mapping_matches_existing_entry(
+            gateway,
+            receipt.external_port,
+            protocol,
+            &internal_ip,
+            internal_port,
+        )
+        .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        return Err(error).context("gateway rejected UPnP mapping");
+    }
+    Ok(())
+}
+
+fn release_receipt(gateway: &Gateway, receipt: MappingReceipt, marker: &str) -> Result<()> {
+    let protocol = receipt.protocol.as_upnp_token();
+    if let Some(entry) = gateway.get_specific_port_mapping(receipt.external_port, protocol)?
+        && receipt.matches(&entry, marker)
+    {
+        gateway.delete_port_mapping(receipt.external_port, protocol)?;
     }
     Ok(())
 }
@@ -507,7 +509,9 @@ fn existing_mapping_matches(
     expected_internal_ip: &str,
     expected_internal_port: u16,
 ) -> bool {
-    entry.internal_client == expected_internal_ip && entry.internal_port == expected_internal_port
+    entry.internal_client == expected_internal_ip
+        && entry.internal_port == expected_internal_port
+        && entry.enabled != Some(false)
 }
 
 fn mapping_specs_display(mappings: &[MappingSpec]) -> String {
@@ -564,7 +568,7 @@ mod tests {
     use emulebb_miniupnpc::PortMappingEntry;
 
     use super::super::{MappingExposure, MappingSpec, NatConfig, TransportProtocol};
-    use super::{discovery_options, existing_mapping_matches, mapping_internal_ip};
+    use super::{MappingReceipt, discovery_options, existing_mapping_matches, mapping_internal_ip};
 
     fn vpn_mapping_spec(local_addr: &str) -> MappingSpec {
         MappingSpec {
@@ -627,6 +631,27 @@ mod tests {
             &Ipv4Addr::new(198, 51, 100, 50),
         );
         assert_eq!(internal, Ipv4Addr::new(192, 0, 2, 99));
+    }
+
+    #[test]
+    fn ownership_requires_our_marker_and_the_exact_internal_endpoint() {
+        let receipt = MappingReceipt {
+            protocol: TransportProtocol::Tcp,
+            external_port: 41000,
+            internal_addr: "192.0.2.10:4662".parse().unwrap(),
+        };
+        let mut entry = PortMappingEntry {
+            internal_client: "192.0.2.10".into(),
+            internal_port: 4662,
+            description: Some("other-mapper".into()),
+            enabled: Some(true),
+            lease_duration_secs: None,
+        };
+        assert!(!receipt.matches(&entry, "emulebb-test"));
+        entry.description = Some("emulebb-test".into());
+        assert!(receipt.matches(&entry, "emulebb-test"));
+        entry.internal_port = 4663;
+        assert!(!receipt.matches(&entry, "emulebb-test"));
     }
 
     #[test]

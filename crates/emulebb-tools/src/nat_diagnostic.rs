@@ -9,9 +9,8 @@ use std::{
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use emulebb_ed2k::{
-    MappedEndpoint, MappingExposure, MappingSpec, MiniupnpcPortMappingProvider, NatBackend,
-    NatConfig, NatStatus, NatStatusSnapshot, PcpNatPmpPortMappingProvider, PortMappingProvider,
-    TransportProtocol,
+    MappingExposure, MappingSpec, MiniupnpcPortMappingProvider, NatBackend, NatConfig, NatStatus,
+    NatStatusSnapshot, PcpNatPmpPortMappingProvider, PortMappingProvider, TransportProtocol,
 };
 use tokio::{sync::RwLock, time::sleep};
 use tracing::info;
@@ -29,13 +28,12 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Map(MapArgs),
-    Cleanup(CleanupArgs),
 }
 
 fn provider(backend: NatBackend) -> Arc<dyn PortMappingProvider> {
     match backend {
         NatBackend::PcpNatpmp => Arc::new(PcpNatPmpPortMappingProvider::default()),
-        NatBackend::Upnp => Arc::new(MiniupnpcPortMappingProvider),
+        NatBackend::Upnp => Arc::new(MiniupnpcPortMappingProvider::default()),
     }
 }
 
@@ -74,15 +72,7 @@ struct MapArgs {
     #[arg(long, default_value_t = 0)]
     hold_secs: u64,
     #[arg(long)]
-    skip_pre_cleanup: bool,
-    #[arg(long)]
     leave_mapped: bool,
-}
-
-#[derive(Debug, Args)]
-struct CleanupArgs {
-    #[command(flatten)]
-    shared: SharedArgs,
 }
 
 /// Runs the NAT diagnostic CLI.
@@ -92,7 +82,6 @@ pub async fn run() -> Result<()> {
 
     match cli.command {
         Command::Map(args) => run_map(args).await,
-        Command::Cleanup(args) => run_cleanup(args).await,
     }
 }
 
@@ -105,27 +94,11 @@ fn init_tracing() {
         .try_init();
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "linear protocol orchestration flow"
-)]
 async fn run_map(args: MapArgs) -> Result<()> {
     let provider = provider(args.shared.backend);
     let config = build_config(&args.shared);
     let mappings = build_mappings(args.shared.udp_port, args.shared.tcp_port);
     let status = Arc::new(RwLock::new(NatStatus::default()));
-
-    if !args.skip_pre_cleanup {
-        cleanup_standard_ports(
-            provider.as_ref(),
-            &config,
-            args.shared.udp_port,
-            args.shared.tcp_port,
-            &status,
-        )
-        .await?;
-        print_status("after_pre_cleanup", &status).await?;
-    }
 
     info!(
         "reconciling backend={} bind_ip={:?} igd_ip={:?}",
@@ -146,31 +119,14 @@ async fn run_map(args: MapArgs) -> Result<()> {
     }
 
     if !args.leave_mapped {
-        let mapped = status.read().await.mappings.clone();
         provider
-            .release(&config, &mapped, Arc::clone(&status))
+            .release(&config)
             .await
             .with_context(|| format!("backend {} release failed", provider.backend()))?;
+        status.write().await.mappings.clear();
         print_status("after_release", &status).await?;
     }
 
-    Ok(())
-}
-
-async fn run_cleanup(args: CleanupArgs) -> Result<()> {
-    let provider = provider(args.shared.backend);
-    let config = build_config(&args.shared);
-    let status = Arc::new(RwLock::new(NatStatus::default()));
-
-    cleanup_standard_ports(
-        provider.as_ref(),
-        &config,
-        args.shared.udp_port,
-        args.shared.tcp_port,
-        &status,
-    )
-    .await?;
-    print_status("after_cleanup", &status).await?;
     Ok(())
 }
 
@@ -210,38 +166,6 @@ fn build_mappings(udp_port: u16, tcp_port: u16) -> Vec<MappingSpec> {
     ]
 }
 
-async fn cleanup_standard_ports(
-    provider: &dyn PortMappingProvider,
-    config: &NatConfig,
-    udp_port: u16,
-    tcp_port: u16,
-    status: &Arc<RwLock<NatStatus>>,
-) -> Result<()> {
-    let dummy = vec![
-        dummy_mapping(provider.backend(), "kad", TransportProtocol::Udp, udp_port),
-        dummy_mapping(provider.backend(), "ed2k", TransportProtocol::Tcp, tcp_port),
-    ];
-    let _ = provider.release(config, &dummy, Arc::clone(status)).await;
-    Ok(())
-}
-
-fn dummy_mapping(
-    backend: NatBackend,
-    name: &str,
-    protocol: TransportProtocol,
-    port: u16,
-) -> MappedEndpoint {
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    MappedEndpoint {
-        name: name.to_string(),
-        protocol,
-        local_addr: addr,
-        external_addr: addr,
-        lease_expires_in_secs: 0,
-        backend,
-    }
-}
-
 async fn print_status(label: &str, status: &Arc<RwLock<NatStatus>>) -> Result<()> {
     let snapshot = status.read().await.snapshot();
     print_snapshot(label, &snapshot)
@@ -255,7 +179,7 @@ fn print_snapshot(label: &str, snapshot: &NatStatusSnapshot) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NatBackend, SharedArgs, build_config, build_mappings, dummy_mapping};
+    use super::{NatBackend, SharedArgs, build_config, build_mappings};
     use emulebb_ed2k::TransportProtocol;
 
     #[test]
@@ -299,15 +223,5 @@ mod tests {
         assert_eq!(mappings[1].name, "ed2k");
         assert_eq!(mappings[1].protocol, TransportProtocol::Tcp);
         assert_eq!(mappings[1].preferred_external_port, Some(41001));
-    }
-
-    #[test]
-    fn dummy_mapping_targets_requested_external_port() {
-        let mapping = dummy_mapping(NatBackend::PcpNatpmp, "kad", TransportProtocol::Udp, 41000);
-
-        assert_eq!(mapping.name, "kad");
-        assert_eq!(mapping.protocol, TransportProtocol::Udp);
-        assert_eq!(mapping.local_addr.port(), 41000);
-        assert_eq!(mapping.external_addr.port(), 41000);
     }
 }

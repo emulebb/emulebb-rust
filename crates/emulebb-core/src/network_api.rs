@@ -1150,16 +1150,13 @@ mod ed2k_startup_candidate_tests {
             })
         }
 
-        fn release<'life0, 'life1, 'life2, 'async_trait>(
+        fn release<'life0, 'life1, 'async_trait>(
             &'life0 self,
             _config: &'life1 NatConfig,
-            _mappings: &'life2 [MappedEndpoint],
-            _status: Arc<RwLock<NatStatus>>,
         ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'async_trait>>
         where
             'life0: 'async_trait,
             'life1: 'async_trait,
-            'life2: 'async_trait,
             Self: 'async_trait,
         {
             Box::pin(async move {

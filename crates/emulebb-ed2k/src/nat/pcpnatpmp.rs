@@ -146,12 +146,7 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
         Ok(())
     }
 
-    async fn release(
-        &self,
-        config: &NatConfig,
-        _mappings: &[MappedEndpoint],
-        status: std::sync::Arc<RwLock<NatStatus>>,
-    ) -> Result<()> {
+    async fn release(&self, config: &NatConfig) -> Result<()> {
         let sender = self.sender.clone();
         let timeout = Duration::from_secs(config.discovery_timeout_secs.max(1));
         task::spawn_blocking(move || {
@@ -168,7 +163,6 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
         })
         .await
         .context("libpcpnatpmp release task failed")??;
-        status.write().await.mappings.clear();
         Ok(())
     }
 }
@@ -281,7 +275,13 @@ fn reconcile_blocking(
     }
 
     let preferred_error = (!preferred_errors.is_empty()).then(|| preferred_errors.join("; "));
-    let outcome = outcome_from_infos(config, &successful_specs, infos, preferred_error)?;
+    let outcome = match outcome_from_infos(config, &successful_specs, infos, preferred_error) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            client.release_all(Duration::from_millis(250));
+            return Err(error);
+        }
+    };
     state.client = Some(client);
     state.fingerprint = Some(fingerprint);
     state.active_mappings = successful_specs;

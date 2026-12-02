@@ -54,12 +54,7 @@ impl PortMappingProvider for FakeProvider {
         Ok(())
     }
 
-    async fn release(
-        &self,
-        _config: &NatConfig,
-        _mappings: &[MappedEndpoint],
-        _status: Arc<RwLock<NatStatus>>,
-    ) -> Result<()> {
+    async fn release(&self, _config: &NatConfig) -> Result<()> {
         self.release_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -144,6 +139,7 @@ async fn reconcile_once_uses_configured_default_order() {
         &[sample_mapping()],
         &[provider],
         Arc::clone(&status),
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -180,6 +176,7 @@ async fn reconcile_once_falls_back_to_miniupnpc_backend() {
         &[sample_mapping()],
         &[pcp_natpmp.clone(), miniupnpc.clone()],
         Arc::clone(&status),
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -206,19 +203,7 @@ async fn stop_releases_selected_miniupnpc_backend() {
     .with_provider(selected_provider.clone())
     .build();
 
-    {
-        let mut status = manager.status.write().await;
-        status.backend = Some(NatBackend::Upnp);
-        status.mappings = vec![MappedEndpoint {
-            name: "kad".to_string(),
-            protocol: TransportProtocol::Udp,
-            local_addr: "192.0.2.10:41000".parse().unwrap(),
-            external_addr: "203.0.113.10:41000".parse().unwrap(),
-            lease_expires_in_secs: 300,
-            backend: NatBackend::Upnp,
-        }];
-    }
-
+    manager.start().await.unwrap();
     manager.stop().await.unwrap();
 
     assert_eq!(selected_provider.release_calls.load(Ordering::SeqCst), 1);
@@ -297,7 +282,14 @@ async fn stop_waits_for_background_task_completion() {
     .build();
 
     manager.start().await.unwrap();
-    let task = manager.task.lock().as_ref().unwrap().abort_handle();
+    let task = manager
+        .task
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .handle
+        .abort_handle();
 
     manager.stop().await.unwrap();
 
@@ -305,7 +297,7 @@ async fn stop_waits_for_background_task_completion() {
 }
 
 #[tokio::test]
-async fn dropping_manager_aborts_background_task() {
+async fn dropping_manager_finishes_background_cleanup() {
     let provider = Arc::new(FakeProvider {
         backend: NatBackend::PcpNatpmp,
         failures_before_success: AtomicUsize::new(0),
@@ -319,11 +311,18 @@ async fn dropping_manager_aborts_background_task() {
         ..NatConfig::default()
     })
     .with_mappings(vec![sample_mapping()])
-    .with_provider(provider)
+    .with_provider(provider.clone())
     .build();
 
     manager.start().await.unwrap();
-    let task = manager.task.lock().as_ref().unwrap().abort_handle();
+    let task = manager
+        .task
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .handle
+        .abort_handle();
 
     drop(manager);
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -333,6 +332,76 @@ async fn dropping_manager_aborts_background_task() {
     })
     .await
     .unwrap();
+    assert_eq!(provider.release_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cancelled_start_wait_does_not_orphan_an_in_flight_grant() {
+    struct HeldProvider {
+        entered: tokio::sync::Notify,
+        finish: tokio::sync::Notify,
+        added: std::sync::atomic::AtomicBool,
+        releases: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PortMappingProvider for HeldProvider {
+        fn backend(&self) -> NatBackend {
+            NatBackend::Upnp
+        }
+
+        async fn reconcile(
+            &self,
+            _config: &NatConfig,
+            _mappings: &[MappingSpec],
+            _status: Arc<RwLock<NatStatus>>,
+        ) -> Result<()> {
+            self.entered.notify_one();
+            self.finish.notified().await;
+            self.added.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn release(&self, _config: &NatConfig) -> Result<()> {
+            assert!(self.added.load(Ordering::SeqCst));
+            self.releases.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let provider = Arc::new(HeldProvider {
+        entered: tokio::sync::Notify::new(),
+        finish: tokio::sync::Notify::new(),
+        added: std::sync::atomic::AtomicBool::new(false),
+        releases: AtomicUsize::new(0),
+    });
+    let manager = Arc::new(
+        NatManagerBuilder::new(NatConfig {
+            enabled: true,
+            backend_order: vec![NatBackend::Upnp],
+            ..NatConfig::default()
+        })
+        .with_mappings(vec![sample_mapping()])
+        .with_provider(provider.clone())
+        .build(),
+    );
+    let starting = {
+        let manager = Arc::clone(&manager);
+        tokio::spawn(async move { manager.start().await })
+    };
+    provider.entered.notified().await;
+    starting.abort();
+    assert!(starting.await.unwrap_err().is_cancelled());
+
+    let stopping = {
+        let manager = Arc::clone(&manager);
+        tokio::spawn(async move { manager.stop().await })
+    };
+    manager.shutdown.cancelled().await;
+    assert_eq!(provider.releases.load(Ordering::SeqCst), 0);
+    provider.finish.notify_one();
+    stopping.await.unwrap().unwrap();
+    assert_eq!(provider.releases.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
