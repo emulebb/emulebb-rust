@@ -900,6 +900,107 @@ fn ed2k_network_config_is_absent_without_listener_settings() {
     );
 }
 
+#[tokio::test]
+async fn hosted_rest_survives_selected_adapter_wait_and_recovery_after_manual_disconnect() {
+    use std::io::Read;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    async fn health(address: SocketAddr) -> String {
+        tokio::task::spawn_blocking(move || {
+            let mut stream =
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 204"));
+            response
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("x-emulebb-instance")
+                        .then(|| value.trim().to_owned())
+                })
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let ip = Ipv4Addr::LOCALHOST;
+    let selected = detect_interfaces()
+        .unwrap()
+        .into_iter()
+        .find(|interface| interface.owns_ipv4(ip) && interface.routing_id.is_some())
+        .expect("native loopback adapter");
+    let key = selected.routing_id.as_ref().unwrap().key().to_owned();
+    let mut profile = profile_with_ed2k_network(root.path().to_path_buf(), Some(ip));
+    profile.p2p_bind_interface = Some(key.clone());
+    profile.vpn_guard.mode = emulebb_settings::product::VpnMode::Block;
+    profile.nat.enabled = false;
+    profile.rest.bind_addr = Some(SocketAddr::from((ip, 0)));
+    profile.rest.api_key = "fixture-hosted-api-key-long-enough".into();
+
+    let routes = Arc::new(Mutex::new(vec![iface("other-adapter", "127.0.0.1")]));
+    let inventory = {
+        let routes = Arc::clone(&routes);
+        move || Ok(routes.lock().unwrap().clone())
+    };
+    let stop = ShutdownRequest::default();
+    let (ready, received) = oneshot::channel();
+    let daemon = tokio::spawn(run_inner(
+        profile,
+        Some(HostedLifecycle {
+            shutdown: stop.subscribe(),
+            ready,
+        }),
+        inventory,
+        Duration::from_millis(10),
+    ));
+    let ready = tokio::time::timeout(Duration::from_secs(5), received)
+        .await
+        .unwrap()
+        .unwrap();
+    let core = ready.core.upgrade().unwrap();
+    let generation = core.initial_p2p_generation();
+    let before = health(ready.address).await;
+    let binding = core.network_binding_status().unwrap();
+    assert_eq!(binding.resolve_result, "waiting");
+    assert!(binding.active_configured_address.is_empty());
+    assert!(core.connect_ed2k().await.is_err());
+
+    core.disconnect_ed2k_server().await.unwrap();
+    *routes.lock().unwrap() = vec![selected];
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_vpn_guard_startup())
+        .await
+        .unwrap();
+    let binding = core.network_binding_status().unwrap();
+    assert_eq!(binding.active_interface_id, key);
+    assert_eq!(binding.active_configured_address, ip.to_string());
+    assert_eq!(health(ready.address).await, before);
+    assert!(
+        core.auto_connect_ed2k(generation)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("P2P startup cancelled")
+    );
+    assert!(!core.status().await.ed2k.running);
+
+    stop.request();
+    tokio::time::timeout(Duration::from_secs(5), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[test]
 fn ed2k_network_config_requires_a_direct_default_route_or_explicit_bind() {
     let temp = tempfile::tempdir().unwrap();
@@ -914,27 +1015,12 @@ fn ed2k_network_config_requires_a_direct_default_route_or_explicit_bind() {
     assert!(
         error
             .to_string()
-            .contains("no default-route IPv4 interface was detected")
+            .contains("did not select a usable default-route IPv4 source")
     );
     assert_eq!(
         error.downcast_ref::<NetworkStartupError>(),
         Some(&NetworkStartupError::DefaultRouteUnavailable)
     );
-
-    let mut first = iface("First", "192.0.2.10");
-    first.has_default_route = true;
-    let mut second = iface("Second", "198.51.100.10");
-    second.has_default_route = true;
-    let ambiguous = profile
-        .ed2k_network_config_from_interfaces(&metadata_store(&profile), &[first, second])
-        .unwrap_err();
-    assert!(ambiguous.to_string().contains("multiple default-route"));
-    assert!(
-        ambiguous.to_string().contains(
-            "emulebb-rust --profile <PATH> settings set network.p2p.bindInterface <NAME>"
-        )
-    );
-    assert!(ambiguous.downcast_ref::<NetworkStartupError>().is_none());
 }
 
 #[test]
@@ -1146,8 +1232,9 @@ fn direct_profile_uses_the_single_default_route_ipv4() {
     assert_eq!(bind_ip, "192.0.2.10".parse::<Ipv4Addr>().unwrap());
 }
 
+#[cfg(windows)]
 #[test]
-fn p2p_bind_interface_matches_name_case_insensitively() {
+fn p2p_bind_interface_matches_windows_name_case_insensitively() {
     let temp = tempfile::tempdir().unwrap();
     let mut profile = profile_with_server(temp.path().to_path_buf(), None);
     profile.p2p_bind_interface = Some("HIDE.ME".to_string());
@@ -1160,24 +1247,37 @@ fn p2p_bind_interface_matches_name_case_insensitively() {
 }
 
 #[test]
-fn p2p_bind_interface_matches_name_or_description_token() {
+fn p2p_bind_interface_matches_native_id_and_ignores_description() {
     let temp = tempfile::tempdir().unwrap();
     let mut profile = profile_with_server(temp.path().to_path_buf(), None);
+    let mut interface = iface_with_description("Ethernet 7", "hide.me VPN Adapter", "10.44.55.66");
+    interface.routing_id = Some(Arc::new(emulebb_ed2k::networking::InterfaceRoutingId::new(
+        "native-adapter-id".into(),
+        1,
+    )));
+
     profile.p2p_bind_interface = Some("hide.me".to_string());
+    let error = profile
+        .resolve_p2p_bind_ip_from_interfaces(std::slice::from_ref(&interface))
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<NetworkStartupError>(),
+        Some(&NetworkStartupError::SelectedInterfaceUnavailable {
+            selector: "hide.me".to_string(),
+        })
+    );
 
-    let bind_ip = profile
-        .resolve_p2p_bind_ip_from_interfaces(&[iface_with_description(
-            "Ethernet 7",
-            "hide.me VPN Adapter",
-            "10.44.55.66",
-        )])
-        .unwrap();
-
-    assert_eq!(bind_ip, "10.44.55.66".parse::<Ipv4Addr>().unwrap());
+    profile.p2p_bind_interface = Some("native-adapter-id".to_string());
+    assert_eq!(
+        profile
+            .resolve_p2p_bind_ip_from_interfaces(&[interface])
+            .unwrap(),
+        "10.44.55.66".parse::<Ipv4Addr>().unwrap()
+    );
 }
 
 #[test]
-fn p2p_bind_interface_rejects_ambiguous_case_insensitive_names() {
+fn p2p_bind_interface_rejects_ambiguous_exact_names() {
     let temp = tempfile::tempdir().unwrap();
     let mut profile = profile_with_server(temp.path().to_path_buf(), None);
     profile.p2p_bind_interface = Some("hide.me".to_string());
@@ -1185,16 +1285,16 @@ fn p2p_bind_interface_rejects_ambiguous_case_insensitive_names() {
     let error = profile
         .resolve_p2p_bind_ip_from_interfaces(&[
             iface("hide.me", "10.44.55.66"),
-            iface("HIDE.ME", "10.44.55.67"),
+            iface("hide.me", "10.44.55.67"),
         ])
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
 
-    assert!(error.contains("ambiguous"));
+    assert!(error.to_string().contains("ambiguous"));
+    assert!(!error.is::<NetworkStartupError>());
 }
 
 #[test]
-fn p2p_bind_ip_and_interface_accept_matching_pair() {
+fn p2p_bind_ip_and_interface_select_the_explicit_address_from_multiple_sources() {
     let temp = tempfile::tempdir().unwrap();
     let mut profile = profile_with_server(
         temp.path().to_path_buf(),
@@ -1202,15 +1302,28 @@ fn p2p_bind_ip_and_interface_accept_matching_pair() {
     );
     profile.p2p_bind_interface = Some("hide.me".to_string());
 
-    let bind_ip = profile
-        .resolve_p2p_bind_ip_from_interfaces(&[iface("hide.me", "10.44.55.66")])
-        .unwrap();
+    let mut interface = iface("hide.me", "10.44.55.67");
+    interface.addresses.push(NetworkInterfaceAddress {
+        family: InterfaceAddressFamily::Ipv4,
+        address: "10.44.55.66".to_string(),
+    });
+    assert_eq!(
+        profile
+            .resolve_p2p_bind_ip_from_interfaces(std::slice::from_ref(&interface))
+            .unwrap(),
+        "10.44.55.66".parse::<Ipv4Addr>().unwrap()
+    );
 
-    assert_eq!(bind_ip, "10.44.55.66".parse::<Ipv4Addr>().unwrap());
+    profile.p2p_bind_ip = None;
+    let error = profile
+        .resolve_p2p_bind_ip_from_interfaces(&[interface])
+        .unwrap_err();
+    assert!(error.to_string().contains("multiple usable IPv4 sources"));
+    assert!(!error.is::<NetworkStartupError>());
 }
 
 #[test]
-fn p2p_bind_ip_and_interface_prefers_current_interface_ip() {
+fn p2p_bind_ip_and_interface_do_not_substitute_a_different_source() {
     let temp = tempfile::tempdir().unwrap();
     let mut profile = profile_with_server(
         temp.path().to_path_buf(),
@@ -1218,14 +1331,19 @@ fn p2p_bind_ip_and_interface_prefers_current_interface_ip() {
     );
     profile.p2p_bind_interface = Some("hide.me".to_string());
 
-    let bind_ip = profile
+    let error = profile
         .resolve_p2p_bind_ip_from_interfaces(&[
             iface("Ethernet", "192.0.2.10"),
             iface("hide.me", "10.44.55.66"),
         ])
-        .unwrap();
-
-    assert_eq!(bind_ip, "10.44.55.66".parse::<Ipv4Addr>().unwrap());
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<NetworkStartupError>(),
+        Some(&NetworkStartupError::SelectedSourceUnavailable {
+            interface: Some("hide.me".into()),
+            address: Ipv4Addr::new(192, 0, 2, 10),
+        }),
+    );
 }
 
 #[test]
@@ -1233,7 +1351,7 @@ fn ed2k_network_config_stores_resolved_interface_bind_ip() {
     let temp = tempfile::tempdir().unwrap();
     let mut profile = profile_with_server(
         temp.path().to_path_buf(),
-        Some("192.0.2.10".parse().unwrap()),
+        Some("10.44.55.66".parse().unwrap()),
     );
     profile.p2p_bind_interface = Some("hide.me".to_string());
     profile.nat.enabled = false;
@@ -1258,7 +1376,7 @@ fn ed2k_network_config_stores_resolved_interface_bind_ip() {
 }
 
 #[test]
-fn p2p_bind_ip_and_interface_mismatch_starts_when_vpn_guard_blocks_p2p() {
+fn vpn_guard_missing_interface_is_transient_even_when_another_adapter_owns_the_ip() {
     let temp = tempfile::tempdir().unwrap();
     let mut profile = profile_with_server(
         temp.path().to_path_buf(),
@@ -1267,12 +1385,15 @@ fn p2p_bind_ip_and_interface_mismatch_starts_when_vpn_guard_blocks_p2p() {
     profile.p2p_bind_interface = Some("hide.me".to_string());
     profile.vpn_guard.mode = emulebb_settings::product::VpnMode::Block;
 
-    let bind_ip = profile
+    let error = profile
         .resolve_p2p_bind_ip_from_interfaces(&[iface("Ethernet", "192.0.2.10")])
-        .unwrap();
-
-    assert_eq!(bind_ip, "192.0.2.10".parse::<Ipv4Addr>().unwrap());
-    assert!(!profile.vpn_binding_confirmed(bind_ip, &[iface("Ethernet", "192.0.2.10")]));
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<NetworkStartupError>(),
+        Some(&NetworkStartupError::SelectedInterfaceUnavailable {
+            selector: "hide.me".into(),
+        }),
+    );
 }
 
 #[test]
@@ -1281,20 +1402,24 @@ fn p2p_bind_interface_requires_matching_ipv4_interface() {
     let mut profile = profile_with_server(temp.path().to_path_buf(), None);
     profile.p2p_bind_interface = Some("hide.me".to_string());
 
+    let mut selected = iface("hide.me", "10.44.55.66");
+    selected.addresses.clear();
     let error = profile
-        .resolve_p2p_bind_ip_from_interfaces(&[iface("Ethernet", "192.0.2.10")])
-        .unwrap_err()
-        .to_string();
-
-    assert!(error.contains("network.p2p.bindInterface"));
-    assert!(error.contains("did not resolve"));
+        .resolve_p2p_bind_ip_from_interfaces(&[selected])
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<NetworkStartupError>(),
+        Some(&NetworkStartupError::SelectedInterfaceWithoutIpv4 {
+            selector: "hide.me".into(),
+        }),
+    );
 }
 
 #[test]
 fn vpn_binding_is_confirmed_by_named_interface_or_vpn_ip() {
     let temp = tempfile::tempdir().unwrap();
     let mut profile = profile_with_server(temp.path().to_path_buf(), None);
-    profile.p2p_bind_interface = Some("HIDE.ME".to_string());
+    profile.p2p_bind_interface = Some("hide.me".to_string());
 
     assert!(profile.vpn_binding_confirmed(
         "10.44.55.66".parse().unwrap(),

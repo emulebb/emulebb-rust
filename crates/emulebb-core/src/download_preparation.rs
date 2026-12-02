@@ -140,7 +140,8 @@ impl EmulebbCore {
         shutdown: &CancellationToken,
     ) -> Result<DownloadPreparation> {
         let cancel = guard.cancellation();
-        let Some(network) = self.ed2k_network.as_ref() else {
+        let admitted = self.admitted_ed2k_network();
+        let Some(network) = admitted.as_deref() else {
             return Ok(DownloadPreparation::Waiting);
         };
         let Some(parts) = self

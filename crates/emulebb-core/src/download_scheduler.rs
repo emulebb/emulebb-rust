@@ -433,7 +433,8 @@ impl EmulebbCore {
         memory: &mut crate::download_admission::MemorySampler,
     ) {
         use crate::download_admission::{AdmissionWindow, next_window};
-        let Some(network) = self.ed2k_network.as_ref() else {
+        let admitted = self.admitted_ed2k_network();
+        let Some(network) = admitted.as_deref() else {
             self.download_attempts
                 .apply_admission_window(AdmissionWindow {
                     active: 0,
@@ -464,7 +465,8 @@ impl EmulebbCore {
         mut guard: DownloadAttemptGuard,
         shutdown: CancellationToken,
     ) -> Result<()> {
-        let Some(network) = self.ed2k_network.as_ref() else {
+        let admitted = self.admitted_ed2k_network();
+        let Some(network) = admitted.as_deref() else {
             return Ok(());
         };
         let selected = self

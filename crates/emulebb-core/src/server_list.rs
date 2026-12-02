@@ -85,9 +85,10 @@ impl EmulebbCore {
         &self,
         base: &Ed2kRuntimeConfig,
     ) -> Result<Ed2kRuntimeConfig> {
+        let admitted = self.admitted_ed2k_network();
         effective_config(
             base,
-            self.ed2k_network.as_deref(),
+            admitted.as_deref().or(self.ed2k_network.as_deref()),
             &self.state,
             &self.ed2k_reachability,
             None,
@@ -131,7 +132,7 @@ impl ServerPlanPublisher {
         let Some(network) = self.network.as_ref() else {
             return Ok(());
         };
-        let config = effective_config(
+        let mut config = effective_config(
             &network.ed2k,
             Some(network),
             &self.state,
@@ -143,7 +144,11 @@ impl ServerPlanPublisher {
         let Some(runtime) = runtime_guard.as_ref() else {
             return Ok(());
         };
-        let mode = runtime.server_connect_plan.borrow().mode().clone();
+        let mode = {
+            let active = runtime.server_connect_plan.borrow();
+            config.egress_route = active.config().egress_route.clone();
+            active.mode().clone()
+        };
         let next = Ed2kServerConnectPlan::new(config, mode);
         let unchanged = *runtime.server_connect_plan.borrow() == next;
         if !unchanged {

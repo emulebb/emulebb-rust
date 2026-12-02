@@ -30,6 +30,7 @@ pub(crate) struct EgressProbeState {
     pub(crate) report: EgressProbeReport,
     pub(crate) binding_cancel: CancellationToken,
     pub(crate) p2p: Option<GuardedP2p>,
+    pub(crate) binding: crate::network_binding::CurrentP2pBinding,
 }
 
 pub(crate) struct GuardedP2p {

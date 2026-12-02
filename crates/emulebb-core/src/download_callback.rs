@@ -103,7 +103,8 @@ impl EmulebbCore {
         verified_parts: &[bool],
         shutdown: &CancellationToken,
     ) -> anyhow::Result<Option<PreparedCallbackSource>> {
-        let Some(network) = self.ed2k_network.as_ref() else {
+        let admitted = self.admitted_ed2k_network();
+        let Some(network) = admitted.as_deref() else {
             return Ok(None);
         };
         let Some(job) = self

@@ -41,7 +41,8 @@ impl EmulebbCore {
                 .is_client_banned(Some(*endpoint.ip()), user_hash.as_ref()),
             "peer is banned"
         );
-        let network = self.ed2k_network.as_ref().filter(|network| {
+        let admitted = self.admitted_ed2k_network();
+        let network = admitted.as_deref().filter(|network| {
             let reachability = self.ed2k_reachability.snapshot();
             !self.vpn_guard_status().startup_blocked
                 && !network.ip_filter.is_filtered(*endpoint.ip())

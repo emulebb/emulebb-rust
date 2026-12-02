@@ -296,6 +296,41 @@ impl DaemonProfile {
             return Ok(None);
         }
         let binding = self.admit_egress_binding(detected_interfaces)?;
+        self.build_ed2k_network_config(metadata, detected_interfaces, binding)
+            .map(Some)
+    }
+
+    fn ed2k_network_config_for_startup(
+        &self,
+        metadata: &MetadataStore,
+        interfaces: &[emulebb_ed2k::NetworkInterface],
+    ) -> Result<Option<Ed2kNetworkConfig>> {
+        match self.ed2k_network_config_from_interfaces(metadata, interfaces) {
+            Err(error)
+                if error
+                    .downcast_ref::<NetworkStartupError>()
+                    .is_some_and(|reason| {
+                        *reason != NetworkStartupError::DefaultRouteUnavailable
+                    }) =>
+            {
+                info!(%error, "P2P waiting for the selected local binding");
+                let waiting = emulebb_ed2k::networking::EgressBinding::new(
+                    Ipv4Addr::UNSPECIFIED,
+                    emulebb_ed2k::networking::EgressRoute::UnavailableInterface,
+                );
+                self.build_ed2k_network_config(metadata, interfaces, waiting)
+                    .map(Some)
+            }
+            other => other,
+        }
+    }
+
+    fn build_ed2k_network_config(
+        &self,
+        metadata: &MetadataStore,
+        detected_interfaces: &[emulebb_ed2k::NetworkInterface],
+        binding: emulebb_ed2k::networking::EgressBinding,
+    ) -> Result<Ed2kNetworkConfig> {
         let bind_ip = binding.address;
         let listen_port = self.resolve_ed2k_listen_port()?;
         let user_hash = load_or_create_user_hash(metadata)?;
@@ -306,7 +341,7 @@ impl DaemonProfile {
             self.p2p_bind_interface.as_deref(),
             detected_interfaces,
         );
-        Ok(Some(Ed2kNetworkConfig {
+        Ok(Ed2kNetworkConfig {
             egress_route: binding.route,
             bind_ip,
             kad_bind_addr: self.kad_bind_addr(bind_ip)?,
@@ -329,7 +364,7 @@ impl DaemonProfile {
             kad_routing_maintenance_enabled: self.kad.routing_maintenance_enabled,
             nat_config: self.nat_config(bind_ip),
             ed2k: self.ed2k.clone(),
-            p2p_bind_ip: Some(bind_ip),
+            p2p_bind_ip: self.p2p_bind_ip,
             p2p_bind_interface: self.p2p_bind_interface.clone(),
             vpn_guard: self.vpn_guard.clone(),
             vpn_interface_bound,
@@ -346,7 +381,7 @@ impl DaemonProfile {
                 })
                 .flatten(),
             ip_filter_level: self.ip_filter.level,
-        }))
+        })
     }
 
     /// Loads the configured `ipfilter.dat` into an `IpFilter`. Returns an empty
@@ -386,7 +421,9 @@ impl DaemonProfile {
 
     fn nat_config(&self, bind_ip: Ipv4Addr) -> NatConfig {
         let mut nat = self.nat.clone();
-        nat.bind_ip.get_or_insert_with(|| bind_ip.to_string());
+        if !bind_ip.is_unspecified() {
+            nat.bind_ip.get_or_insert_with(|| bind_ip.to_string());
+        }
         nat
     }
 
@@ -590,7 +627,13 @@ async fn finalize_daemon(core: &Arc<EmulebbCore>) -> Result<()> {
 }
 
 pub async fn run(profile: DaemonProfile) -> Result<()> {
-    run_inner(profile, None).await
+    run_inner(
+        profile,
+        None,
+        detect_interfaces,
+        vpn_guard_monitor::BINDING_INTERVAL,
+    )
+    .await
 }
 
 /// Run inside an application-owned runtime without installing process signal handlers.
@@ -603,7 +646,13 @@ pub async fn run_hosted(
     shutdown: ShutdownSignal,
     ready: oneshot::Sender<HostedReady>,
 ) -> Result<()> {
-    run_inner(profile, Some(HostedLifecycle { shutdown, ready })).await
+    run_inner(
+        profile,
+        Some(HostedLifecycle { shutdown, ready }),
+        detect_interfaces,
+        vpn_guard_monitor::BINDING_INTERVAL,
+    )
+    .await
 }
 
 /// Read-only status for one hosted daemon lifetime.
@@ -623,7 +672,12 @@ struct HostedLifecycle {
     ready: oneshot::Sender<HostedReady>,
 }
 
-async fn run_inner(mut profile: DaemonProfile, host: Option<HostedLifecycle>) -> Result<()> {
+async fn run_inner(
+    mut profile: DaemonProfile,
+    host: Option<HostedLifecycle>,
+    inventory: impl Fn() -> Result<Vec<emulebb_ed2k::NetworkInterface>> + Send + Sync + 'static,
+    binding_interval: std::time::Duration,
+) -> Result<()> {
     if let Some(host) = &host {
         if host.shutdown.is_requested() {
             return Ok(());
@@ -648,12 +702,26 @@ async fn run_inner(mut profile: DaemonProfile, host: Option<HostedLifecycle>) ->
     }
     let index = FileIndex::from_metadata_store(profile.open_metadata_store()?);
     let metadata_store = index.metadata_store();
-    let ed2k_network = profile.ed2k_network_config(&metadata_store)?;
-    discovery_bootstrap::seed_empty_discovery(&metadata_store).await?;
+    let initial_interfaces = inventory().context("failed to enumerate local interfaces")?;
+    let ed2k_network =
+        profile.ed2k_network_config_for_startup(&metadata_store, &initial_interfaces)?;
+    // WHY: the automatic bootstrap client uses the system route. A selected
+    // interface profile must wait for a bootstrap transport pinned to its route.
+    let system_discovery_allowed = ed2k_network.as_ref().is_some_and(|network| {
+        network.egress_route == emulebb_ed2k::networking::EgressRoute::DirectSystemRoute
+    });
+    if system_discovery_allowed {
+        discovery_bootstrap::seed_empty_discovery(&metadata_store).await?;
+    }
     let ed2k_network_configured = ed2k_network.is_some();
-    let vpn_guard_monitor = ed2k_network
-        .as_ref()
-        .and_then(vpn_guard_monitor::monitor_config);
+    let vpn_guard_monitor = match ed2k_network.as_ref() {
+        Some(network) => vpn_guard_monitor::monitor_config(
+            network,
+            profile.p2p_bind_selection()?,
+            profile.nat.bind_ip.clone(),
+        ),
+        None => None,
+    };
     let incoming_dir = profile.incoming_dir();
     fs::create_dir_all(&incoming_dir)
         .with_context(|| format!("failed to create incoming dir {}", incoming_dir.display()))?;
@@ -667,9 +735,12 @@ async fn run_inner(mut profile: DaemonProfile, host: Option<HostedLifecycle>) ->
         .with_profile_dir(profile.profile_io_dir().to_path_buf())
         .with_incoming_dir(incoming_dir),
     );
+    let initial_generation = core.initial_p2p_generation();
     let shutdown_error = Arc::new(std::sync::Mutex::new(None));
     let run_result: Result<()> = async {
-    if let Err(error) = discovery_bootstrap::seed_pending_kad(&core).await {
+    if system_discovery_allowed
+        && let Err(error) = discovery_bootstrap::seed_pending_kad(&core).await
+    {
         warn!(%error, "Kad discovery initialization unavailable; retrying next launch");
     }
     // Download storage is reconciled only when selected. Durable cleanup runs
@@ -757,6 +828,8 @@ async fn run_inner(mut profile: DaemonProfile, host: Option<HostedLifecycle>) ->
         tokio::spawn(vpn_guard_monitor::run(
             Arc::clone(&core),
             monitor,
+            inventory,
+            binding_interval,
             shutdown_rx.clone(),
         ));
     }
@@ -775,22 +848,22 @@ async fn run_inner(mut profile: DaemonProfile, host: Option<HostedLifecycle>) ->
             tokio::select! {
                 biased;
                 _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
+                () = connect_core.wait_for_p2p_stop(initial_generation) => return,
                 () = connect_core.wait_for_vpn_guard_startup() => {}
             }
-            // Record Kad as desired before constructing the shared eD2K/Kad
-            // runtime. The connect path applies this flag to the new DHT, so a
-            // fresh profile starts both networks without a WebUI Start click.
-            if let Err(error) = connect_core.start_kad().await {
-                tracing::warn!(%error, "automatic Kad startup failed; REST start remains available");
-            }
-            match connect_core.auto_connect_ed2k().await {
+            match connect_core.auto_connect_ed2k(initial_generation).await {
                 Ok(status) => {
                     info!(
                         connected = status.connected,
                         firewalled = status.firewalled.unwrap_or(false),
                         "automatic ED2K/Kad startup complete"
                     );
-                    connect_to_most_popular_server(&connect_core).await;
+                    tokio::select! {
+                        biased;
+                        _ = connect_shutdown.wait_for(|stopping| *stopping) => {}
+                        () = connect_core.wait_for_p2p_stop(initial_generation) => {}
+                        () = connect_to_most_popular_server(&connect_core) => {}
+                    }
                 }
                 Err(error) => tracing::warn!(
                     %error,

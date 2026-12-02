@@ -928,7 +928,9 @@ impl EmulebbCore {
         let mut status = emulebb_ed2k::NatStatus::default();
         if let Some(network) = self.ed2k_network.as_ref() {
             status.enabled = network.nat_config.enabled;
-            status.bind_ip = network.nat_config.bind_ip.clone();
+            status.bind_ip = self
+                .admitted_ed2k_network()
+                .and_then(|network| network.nat_config.bind_ip.clone());
             status.pcp_server_ip = network.nat_config.pcp_server_ip.clone();
             status.igd_ip = network.nat_config.igd_ip.clone();
             status.minissdpd_socket = network.nat_config.minissdpd_socket.clone();
@@ -970,7 +972,8 @@ impl EmulebbCore {
         ) {
             return Ok(Ed2kServerSearchOutcome::Unavailable);
         }
-        let Some(network) = self.ed2k_network.as_ref() else {
+        let admitted = self.admitted_ed2k_network();
+        let Some(network) = admitted.as_deref() else {
             return Ok(Ed2kServerSearchOutcome::Unavailable);
         };
         let config = self.effective_ed2k_config(&network.ed2k).await?;
@@ -1153,7 +1156,8 @@ impl EmulebbCore {
                 "downloading"
             }));
         }
-        let Some(network) = self.ed2k_network.as_ref() else {
+        let admitted = self.admitted_ed2k_network();
+        let Some(network) = admitted.as_deref() else {
             return Ok(Some("queued"));
         };
         let config = self.effective_ed2k_config(&network.ed2k).await?;

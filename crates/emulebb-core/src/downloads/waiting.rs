@@ -44,7 +44,8 @@ impl WaitingObservation {
 impl EmulebbCore {
     /// Server disconnection alone does not disable direct peer networking.
     pub(crate) fn download_transport_available(&self) -> bool {
-        let Some(network) = self.ed2k_network.as_ref() else {
+        let admitted = self.admitted_ed2k_network();
+        let Some(network) = admitted.as_deref() else {
             return false;
         };
         if self.vpn_guard_status().startup_blocked {

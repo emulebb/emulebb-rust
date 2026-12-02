@@ -370,14 +370,15 @@ impl EmulebbCore {
     }
 
     pub async fn connect_ed2k(&self) -> Result<NetworkStatus> {
-        self.connect_ed2k_to_server(None, false).await
+        self.connect_ed2k_to_server(None, false, None).await
     }
 
     /// Start the application auto-connect lane. This is distinct from the
     /// operator-facing generic connect action because stock applies its
     /// static-server-only preference only to automatic connection attempts.
-    pub async fn auto_connect_ed2k(&self) -> Result<NetworkStatus> {
-        self.connect_ed2k_to_server(None, true).await
+    pub async fn auto_connect_ed2k(&self, stop_generation: u64) -> Result<NetworkStatus> {
+        self.connect_ed2k_to_server(None, true, Some(stop_generation))
+            .await
     }
 
     pub async fn connect_ed2k_server(&self, endpoint: &str) -> Result<Option<NetworkStatus>> {
@@ -387,7 +388,7 @@ impl EmulebbCore {
         if !server.enabled {
             return Ok(None);
         }
-        self.connect_ed2k_to_server(Some(endpoint), false)
+        self.connect_ed2k_to_server(Some(endpoint), false, None)
             .await
             .map(Some)
     }
@@ -396,8 +397,13 @@ impl EmulebbCore {
         &self,
         endpoint: Option<&str>,
         automatic_connection: bool,
+        initial_generation: Option<u64>,
     ) -> Result<NetworkStatus> {
-        let stop_generation = self.ed2k_stop_generation.load(Ordering::Acquire);
+        let stop_generation = initial_generation.unwrap_or_else(|| self.initial_p2p_generation());
+        ensure!(
+            self.initial_p2p_generation() == stop_generation,
+            "P2P startup cancelled"
+        );
         tracing::info!(
             endpoint = endpoint.unwrap_or("auto"),
             "ED2K connect requested"
@@ -418,16 +424,22 @@ impl EmulebbCore {
             );
             anyhow::bail!("blocked by VPN guard: {}", guard.startup_block_reason);
         }
-        let Some(network) = self.ed2k_network.as_deref().cloned() else {
-            anyhow::bail!("ED2K network is not configured");
+        ensure!(
+            self.ed2k_network.is_some(),
+            "ED2K network is not configured"
+        );
+        let Some(network) = self.admitted_ed2k_network() else {
+            anyhow::bail!("P2P has no admitted local route");
         };
+        let network = network.as_ref().clone();
         network
             .egress_route
             .interface_index(network.bind_ip, "P2P startup")?;
         if let Some(endpoint) = endpoint {
             let _ = parse_server_endpoint(endpoint)?;
         }
-        let config = self.effective_ed2k_config(&network.ed2k).await?;
+        let mut config = self.effective_ed2k_config(&network.ed2k).await?;
+        config.egress_route = network.egress_route.clone();
         if config.server_entries.is_empty() && config.server_endpoints.is_empty() {
             anyhow::bail!("ED2K connect requires at least one configured server");
         }
@@ -488,6 +500,9 @@ impl EmulebbCore {
             return Ok(status);
         }
 
+        if initial_generation.is_some() && kad_network_enabled {
+            self.state.lock().await.kad_running = true;
+        }
         let cancel = Arc::new(CancellationToken::new());
         let vpn_registration = self.register_guarded_p2p(&network, &cancel)?;
         *self.ed2k_startup.lock() = Some(PendingEd2kStartup {
@@ -1147,6 +1162,7 @@ impl EmulebbCore {
 
     fn cancel_p2p_startup(&self) {
         self.ed2k_stop_generation.fetch_add(1, Ordering::Release);
+        self.vpn_guard_egress.send_modify(|_| {});
         if let Some(startup) = self.ed2k_startup.lock().as_ref() {
             startup.cancel.cancel();
         }

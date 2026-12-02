@@ -1,35 +1,63 @@
 use std::{sync::Arc, time::Duration};
 
+use crate::bind_config::P2pBindSelection;
 use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, vpn_guard::binding_confirmed};
-use emulebb_ed2k::detect_interfaces;
-use emulebb_ed2k::networking::EgressBinding;
+use emulebb_ed2k::{
+    NetworkInterface,
+    networking::{EgressBinding, EgressRoute},
+};
 use tokio::{sync::watch, time::MissedTickBehavior};
 
-const VPN_GUARD_RUNTIME_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
+pub(crate) const BINDING_INTERVAL: Duration = Duration::from_secs(10);
 
 const VPN_GUARD_STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const VPN_GUARD_VERIFIED_REPROBE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
-#[derive(Debug, Clone)]
 pub(crate) struct VpnGuardRuntimeMonitor {
-    binding: EgressBinding,
+    selection: P2pBindSelection,
     bind_interface: Option<String>,
+    nat_bind_ip: Option<String>,
+    blocking: bool,
 }
 
-pub(crate) fn monitor_config(network: &Ed2kNetworkConfig) -> Option<VpnGuardRuntimeMonitor> {
-    if !network.vpn_guard.mode.is_blocking() {
+pub(crate) fn monitor_config(
+    network: &Ed2kNetworkConfig,
+    selection: P2pBindSelection,
+    nat_bind_ip: Option<String>,
+) -> Option<VpnGuardRuntimeMonitor> {
+    let blocking = network.vpn_guard.mode.is_blocking();
+    if !blocking && network.egress_route != EgressRoute::UnavailableInterface {
         return None;
     }
-    network.vpn_interface_bound_runtime.as_ref()?;
-    Some(VpnGuardRuntimeMonitor {
-        binding: EgressBinding::new(network.bind_ip, network.egress_route.clone()),
+    let mut monitor = VpnGuardRuntimeMonitor {
+        selection,
         bind_interface: network.p2p_bind_interface.clone(),
-    })
+        nat_bind_ip,
+        blocking,
+    };
+    monitor.retain_native_selection(&EgressBinding::new(
+        network.bind_ip,
+        network.egress_route.clone(),
+    ));
+    Some(monitor)
+}
+
+impl VpnGuardRuntimeMonitor {
+    fn retain_native_selection(&mut self, binding: &EgressBinding) {
+        if let EgressRoute::AdmittedInterface(id) = &binding.route {
+            self.selection = P2pBindSelection::AdmittedInterface {
+                key: id.key().to_owned(),
+                address: binding.address,
+            };
+        }
+    }
 }
 
 pub(crate) async fn run(
     core: Arc<EmulebbCore>,
     monitor: VpnGuardRuntimeMonitor,
+    inventory: impl Fn() -> anyhow::Result<Vec<NetworkInterface>> + Send + Sync,
+    interval: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let verify_egress = !core.vpn_guard_status().allowed_public_ip_cidrs.is_empty();
@@ -37,38 +65,58 @@ pub(crate) async fn run(
     tokio::select! {
         biased;
         _ = shutdown.wait_for(|stopping| *stopping) => {}
-        () = check_binding(&core, &monitor) => {}
+        () = check_binding(&core, monitor, &inventory, interval) => {}
         () = core.run_vpn_guard_p2p_revocations() => {}
         () = refresh_egress(&core), if verify_egress => {}
     }
 }
 
 async fn refresh_egress(core: &EmulebbCore) {
-    loop {
+    while let Some(binding) = core.wait_for_vpn_probe_binding().await {
         core.run_vpn_guard_egress_probe().await;
         let interval = if core.vpn_guard_status().startup_blocked {
             VPN_GUARD_STARTUP_RETRY_INTERVAL
         } else {
             VPN_GUARD_VERIFIED_REPROBE_INTERVAL
         };
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            () = binding.cancelled() => {}
+            () = tokio::time::sleep(interval) => {}
+        }
     }
 }
 
-async fn check_binding(core: &EmulebbCore, monitor: &VpnGuardRuntimeMonitor) {
-    let mut interval = tokio::time::interval(VPN_GUARD_RUNTIME_MONITOR_INTERVAL);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+async fn check_binding(
+    core: &EmulebbCore,
+    mut monitor: VpnGuardRuntimeMonitor,
+    inventory: &(impl Fn() -> anyhow::Result<Vec<NetworkInterface>> + Sync),
+    interval: Duration,
+) {
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        interval.tick().await;
-        let confirmed = detect_interfaces()
-            .map(|interfaces| {
-                binding_confirmed(
-                    &monitor.binding,
-                    monitor.bind_interface.as_deref(),
-                    &interfaces,
-                )
-            })
-            .unwrap_or(false);
-        core.update_vpn_guard_binding(confirmed);
+        ticks.tick().await;
+        let result = inventory().and_then(|interfaces| {
+            let binding = monitor.selection.admit(&interfaces)?;
+            let confirmed =
+                binding_confirmed(&binding, monitor.bind_interface.as_deref(), &interfaces);
+            Ok((binding, confirmed))
+        });
+        match result {
+            Ok((binding, confirmed)) => {
+                monitor.retain_native_selection(&binding);
+                core.publish_selected_p2p_binding(
+                    Some(binding),
+                    monitor.nat_bind_ip.as_deref(),
+                    confirmed,
+                );
+                if !monitor.blocking {
+                    return;
+                }
+            }
+            Err(_) => {
+                core.publish_selected_p2p_binding(None, monitor.nat_bind_ip.as_deref(), false);
+            }
+        }
     }
 }
