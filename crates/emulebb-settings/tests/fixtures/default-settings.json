@@ -58,8 +58,8 @@
       "backendOrder": {
         "mode": "default",
         "value": [
-          "pcp-natpmp",
-          "upnp"
+          "upnp",
+          "pcp-natpmp"
         ]
       },
       "enabled": {
