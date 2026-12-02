@@ -16,8 +16,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::config::Ed2kRuntimeConfig;
+use crate::ed2k_tcp::EMULE_CRYPT_REQUIRES;
 use crate::reachability::{ReachabilityUpdate, RuntimeReachabilityWriter, ServerReachabilityLease};
 
+use super::obfuscation::{ServerTransportMode, eligible_for_obfuscated_pass};
 use super::server_description_poll::poll_server_descriptions;
 use super::server_entry::{ConfiguredServerEntry, ResolvedServerEntry};
 use super::server_events::Ed2kServerListEvent;
@@ -182,8 +184,12 @@ pub async fn run_ed2k_server_loop(options: Ed2kServerLoopOptions) {
             target_endpoint,
             plan.mode().is_automatic() && plan.config().auto_connect_static_only,
         );
-        if max_simultaneous_server_attempts(plan.config().safe_server_connect, target_endpoint) == 2
-            && selected_servers.len() > 1
+        let max_attempts =
+            max_simultaneous_server_attempts(plan.config().safe_server_connect, target_endpoint);
+        if target_endpoint.is_none()
+            && !selected_servers.is_empty()
+            && (session_context.hello_identity.connect_options != 0
+                || (max_attempts > 1 && selected_servers.len() > 1))
         {
             let config = plan.config();
             let outcome = run_parallel_server_cycle(
@@ -581,8 +587,13 @@ async fn run_controlled_server_session(
     let mut session_context = context.clone();
     let session_cancel = CancellationToken::new();
     session_context.session_cancel = session_cancel.clone();
-    let session =
-        run_one_server_session(server, &session_context, search_inbox, &reachability_writer);
+    let session = run_one_server_session(
+        server,
+        &session_context,
+        search_inbox,
+        &reachability_writer,
+        None,
+    );
     tokio::pin!(session);
     let mut plan_changed = false;
     loop {
@@ -643,7 +654,7 @@ struct ParallelServerAttempt {
     task: AbortOnDropTask<Result<ServerSessionExit, Error>>,
 }
 
-/// MFC keeps two automatic server attempts in flight when Safe Connect is off.
+/// An unpinned sweep keeps one attempt with Safe Connect and up to two otherwise.
 /// Each attempt gets private state so a losing socket cannot overwrite the
 /// selected session; only the first logged-in attempt is mirrored publicly.
 async fn run_parallel_server_cycle<Fut>(
@@ -665,7 +676,23 @@ where
         state.connected = false;
         state.endpoint = None;
     }
-    let mut pending = VecDeque::from(configured_servers);
+    let max_attempts = max_simultaneous_server_attempts(
+        server_connect_plan.borrow().config().safe_server_connect,
+        None,
+    );
+    let connect_options = context.hello_identity.connect_options;
+    let mut transport = if connect_options == 0 {
+        ServerTransportMode::Plaintext
+    } else {
+        ServerTransportMode::Obfuscated
+    };
+    let mut pending: VecDeque<_> = configured_servers
+        .iter()
+        .filter(|server| {
+            !transport.is_obfuscated() || eligible_for_obfuscated_pass(connect_options, server)
+        })
+        .cloned()
+        .collect();
     let mut active = Vec::<ParallelServerAttempt>::new();
     let mut resolving = std::pin::pin!(None);
 
@@ -725,6 +752,8 @@ where
             .await;
         }
 
+        let can_fall_back =
+            transport.is_obfuscated() && connect_options & EMULE_CRYPT_REQUIRES == 0;
         let mut index = 0;
         while index < active.len() {
             if !active[index].task.is_finished() {
@@ -739,6 +768,9 @@ where
                     return ParallelServerCycleOutcome::Shutdown;
                 }
                 Ok(Ok(ServerSessionExit::ContinueOrder)) => {}
+                // A failed probe is not a failed server while its clear
+                // endpoint is still eligible in the next pass.
+                Ok(Err(_)) if can_fall_back => {}
                 Ok(Err(error)) => report_parallel_attempt_failure(
                     context,
                     &attempt.configured,
@@ -751,7 +783,7 @@ where
         }
 
         if resolving.is_none()
-            && active.len() < 2
+            && active.len() < max_attempts
             && let Some(configured) = pending.pop_front()
         {
             // DNS consumes one attempt slot, but does not block observation
@@ -759,6 +791,18 @@ where
             resolving.set(Some(resolve(configured)));
         }
         if active.is_empty() && pending.is_empty() && resolving.is_none() {
+            // WHY: Stock finishes the entire encrypted pass, including pending
+            // logins and DNS, before opening any plaintext connection.
+            if can_fall_back {
+                transport = ServerTransportMode::Plaintext;
+                pending.extend(configured_servers.iter().cloned());
+                dump_ed2k_server_loop_meta(
+                    "none",
+                    "automatic_transport_fallback",
+                    "encrypted server pass exhausted; trying plaintext endpoints",
+                );
+                continue;
+            }
             clear_server_connection_state(public_state).await;
             return ParallelServerCycleOutcome::Exhausted;
         }
@@ -823,6 +867,7 @@ where
                         &attempt_context,
                         &attempt_inbox,
                         &reachability_writer,
+                        Some(transport),
                     )
                     .await
                 }));
@@ -836,6 +881,7 @@ where
                     task,
                 });
             }
+            Err(_) if can_fall_back => {}
             Err(error) => report_parallel_attempt_failure(
                 context,
                 &configured,
@@ -1082,7 +1128,7 @@ mod tests {
             ed2k_server_control_channel, ed2k_server_list_event_channel, encode_packet,
             new_ed2k_server_search_channel, search_keyword_via_background_session,
         },
-        ed2k_tcp::{Ed2kHelloIdentity, ed2k_callback_session_channel},
+        ed2k_tcp::{Ed2kHelloIdentity, ed2k_callback_session_channel, emule_connect_options},
         ed2k_transfer::IndexedSharedCatalog,
         kad_firewall::KadFirewallState,
         reachability::{
@@ -1115,6 +1161,14 @@ mod tests {
     }
 
     fn spawn_test_server_loop(initial_plan: Ed2kServerConnectPlan) -> TestServerLoop {
+        let connect_options = emule_connect_options(initial_plan.config().obfuscation_enabled);
+        spawn_test_server_loop_with_connect_options(initial_plan, connect_options)
+    }
+
+    fn spawn_test_server_loop_with_connect_options(
+        initial_plan: Ed2kServerConnectPlan,
+        connect_options: u8,
+    ) -> TestServerLoop {
         let (plan, plan_rx) = watch::channel(initial_plan);
         let state = Arc::new(RwLock::new(Ed2kServerState::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -1137,7 +1191,7 @@ mod tests {
                 udp_port: 4672,
                 server_ip: 0,
                 server_port: 0,
-                connect_options: 0,
+                connect_options,
                 direct_udp_callback: false,
             },
             shared_catalog: Arc::new(RwLock::new(IndexedSharedCatalog::default())),
@@ -1284,6 +1338,21 @@ mod tests {
         let mut payload = vec![0; payload_len];
         stream.read_exact(&mut payload).await.unwrap();
         stream
+    }
+
+    async fn reject_encrypted_probe(listener: &TcpListener) {
+        let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let marker = timeout(Duration::from_secs(5), stream.read_u8())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(
+            marker,
+            super::super::OP_EDONKEYPROT | super::super::OP_EMULEPROT | super::super::OP_PACKEDPROT
+        ));
     }
 
     async fn establish_login(stream: &mut TcpStream) {
@@ -1437,6 +1506,157 @@ mod tests {
             max_simultaneous_server_attempts(false, Some("192.0.2.2:4661")),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn encrypted_server_wins_before_plaintext_fallback_with_both_safe_connect_modes() {
+        for safe_connect in [true, false] {
+            let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let second_crypt = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let first_endpoint = first.local_addr().unwrap();
+            let second_endpoint = second.local_addr().unwrap();
+            let mut config = test_config(
+                vec![first_endpoint.to_string(), second_endpoint.to_string()],
+                safe_connect,
+            );
+            config.obfuscation_enabled = true;
+            config.server_entries.push(crate::config::Ed2kServerEntry {
+                host: second_endpoint.ip().to_string(),
+                port: second_endpoint.port(),
+                obfuscation_port_tcp: second_crypt.local_addr().unwrap().port(),
+                ..Default::default()
+            });
+            let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+                config,
+                Ed2kServerConnectMode::Automatic,
+            ));
+            reject_encrypted_probe(&first).await;
+            let (mut stream, mut send_cipher, _, _) = timeout(
+                Duration::from_secs(5),
+                crate::ed2k_server::tests::accept_obfuscated_login(second_crypt),
+            )
+            .await
+            .expect("the eligible server must receive an encrypted login");
+            let mut assignment =
+                encode_packet(OP_IDCHANGE, &[0x10, 0x20, 0x30, 0x40], false).unwrap();
+            send_cipher.apply(&mut assignment);
+            stream.write_all(&assignment).await.unwrap();
+            wait_for_connected_endpoint(&runtime.state, second_endpoint).await;
+            assert!(
+                timeout(Duration::from_millis(150), first.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                timeout(Duration::from_millis(150), second.accept())
+                    .await
+                    .is_err()
+            );
+            stop_test_server_loop(runtime).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn plaintext_pass_waits_for_pending_encrypted_login() {
+        let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let first_endpoint = first.local_addr().unwrap();
+        let mut config = test_config(
+            vec![
+                first_endpoint.to_string(),
+                second.local_addr().unwrap().to_string(),
+            ],
+            false,
+        );
+        config.obfuscation_enabled = true;
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Automatic,
+        ));
+        reject_encrypted_probe(&first).await;
+        let (pending_login, _, _, _) = timeout(
+            Duration::from_secs(5),
+            crate::ed2k_server::tests::accept_obfuscated_login(second),
+        )
+        .await
+        .unwrap();
+        assert!(
+            timeout(Duration::from_millis(150), first.accept())
+                .await
+                .is_err()
+        );
+        drop(pending_login);
+        let mut stream = accept_login(first).await;
+        establish_login(&mut stream).await;
+        wait_for_connected_endpoint(&runtime.state, first_endpoint).await;
+        stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
+    async fn directed_connection_retains_same_server_plaintext_fallback() {
+        let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let first_endpoint = first.local_addr().unwrap();
+        let mut config = test_config(
+            vec![
+                first_endpoint.to_string(),
+                second.local_addr().unwrap().to_string(),
+            ],
+            false,
+        );
+        config.obfuscation_enabled = true;
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Directed(first_endpoint.to_string()),
+        ));
+        reject_encrypted_probe(&first).await;
+        let mut stream = accept_login(first).await;
+        establish_login(&mut stream).await;
+        wait_for_connected_endpoint(&runtime.state, first_endpoint).await;
+        assert!(
+            timeout(Duration::from_millis(150), second.accept())
+                .await
+                .is_err()
+        );
+        stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
+    async fn required_encryption_sweep_has_no_plaintext_pass() {
+        let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let config = test_config(
+            vec![
+                first.local_addr().unwrap().to_string(),
+                second.local_addr().unwrap().to_string(),
+            ],
+            true,
+        );
+        let runtime = spawn_test_server_loop_with_connect_options(
+            Ed2kServerConnectPlan::new(config, Ed2kServerConnectMode::Automatic),
+            emule_connect_options(true) | EMULE_CRYPT_REQUIRES,
+        );
+        reject_encrypted_probe(&first).await;
+        reject_encrypted_probe(&second).await;
+        timeout(Duration::from_secs(5), async {
+            while runtime.state.read().await.connecting {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            timeout(Duration::from_millis(150), first.accept())
+                .await
+                .is_err()
+        );
+        assert!(
+            timeout(Duration::from_millis(150), second.accept())
+                .await
+                .is_err()
+        );
+        stop_test_server_loop(runtime).await;
     }
 
     #[tokio::test]

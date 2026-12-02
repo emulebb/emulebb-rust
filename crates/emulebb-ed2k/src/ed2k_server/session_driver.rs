@@ -65,7 +65,19 @@ async fn connect_server_transport(
     context: &ServerSessionContext,
     observed_external_ip: Option<&str>,
     offer_files_mode: &OfferFilesHandshakeMode,
+    fixed_mode: Option<ServerTransportMode>,
 ) -> Result<ServerSession> {
+    if let Some(mode) = fixed_mode {
+        return connect_server_transport_attempt(
+            server,
+            context,
+            observed_external_ip,
+            mode,
+            offer_files_mode,
+        )
+        .await
+        .map_err(|failure| failure.error);
+    }
     let attempts = server_transport_attempts(context.hello_identity.connect_options, server);
     let base_endpoint = server.base_endpoint().to_string();
     let (session, _) = run_server_transport_attempts(
@@ -226,6 +238,7 @@ pub(super) async fn run_one_server_session(
     context: &ServerSessionContext,
     search_inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
     reachability_writer: &crate::reachability::ServerReachabilityWriter,
+    fixed_mode: Option<ServerTransportMode>,
 ) -> Result<ServerSessionExit> {
     let nat_status = context.nat.status().await;
     let observed_external_ip = nat_status.observed_external_addresses.first().cloned();
@@ -242,6 +255,7 @@ pub(super) async fn run_one_server_session(
             context,
             observed_external_ip.as_deref(),
             &offer_files_mode,
+            fixed_mode,
         ) => result?,
         () = context.session_cancel.cancelled() => {
             clear_server_connection_state(&context.state).await;

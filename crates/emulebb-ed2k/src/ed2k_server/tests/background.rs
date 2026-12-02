@@ -958,66 +958,9 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
     let expected_login_for_server = expected_login.clone();
 
     let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut handshake_prefix = [0u8; 1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN + 1];
-        stream.read_exact(&mut handshake_prefix).await.unwrap();
-        assert!(!matches!(
-            handshake_prefix[0],
-            OP_EDONKEYPROT | super::OP_EMULEPROT | super::OP_PACKEDPROT
-        ));
-        let client_padding_len =
-            usize::from(handshake_prefix[1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN]);
-        let mut client_padding = vec![0u8; client_padding_len];
-        stream.read_exact(&mut client_padding).await.unwrap();
-
-        let client_public =
-            BigUint::from_bytes_be(&handshake_prefix[1..1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN]);
-        let prime = BigUint::from_bytes_be(&SERVER_OBFUSCATION_PRIME_BYTES);
-        let generator = BigUint::from(2u8);
-        let server_secret = BigUint::from_bytes_be(&[0x42; 16]);
-        let server_public = biguint_to_fixed_be(
-            &generator.modpow(&server_secret, &prime),
-            SERVER_OBFUSCATION_PUBLIC_KEY_LEN,
-        )
-        .unwrap();
-        let shared_secret = biguint_to_fixed_be(
-            &client_public.modpow(&server_secret, &prime),
-            SERVER_OBFUSCATION_PUBLIC_KEY_LEN,
-        )
-        .unwrap();
-        let mut send_cipher = derive_server_cipher(&shared_secret, EMULE_TCP_CRYPT_MAGIC_SERVER);
-        let mut receive_cipher =
-            derive_server_cipher(&shared_secret, EMULE_TCP_CRYPT_MAGIC_REQUESTER);
-
-        let mut server_reply = Vec::with_capacity(SERVER_OBFUSCATION_PUBLIC_KEY_LEN + 10);
-        server_reply.extend_from_slice(&server_public);
-        let mut encrypted_reply = Vec::with_capacity(10);
-        encrypted_reply.extend_from_slice(&EMULE_TCP_CRYPT_MAGIC_SYNC.to_le_bytes());
-        encrypted_reply.push(EMULE_ENCRYPTION_METHOD_OBFUSCATION);
-        encrypted_reply.push(EMULE_ENCRYPTION_METHOD_OBFUSCATION);
-        encrypted_reply.push(3);
-        encrypted_reply.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
-        send_cipher.apply(&mut encrypted_reply);
-        server_reply.extend_from_slice(&encrypted_reply);
-        stream.write_all(&server_reply).await.unwrap();
-
-        let mut response_header = [0u8; 6];
-        stream.read_exact(&mut response_header).await.unwrap();
-        receive_cipher.apply(&mut response_header);
-        assert_eq!(
-            u32::from_le_bytes(response_header[..4].try_into().unwrap()),
-            EMULE_TCP_CRYPT_MAGIC_SYNC
-        );
-        assert_eq!(response_header[4], EMULE_ENCRYPTION_METHOD_OBFUSCATION);
-        let response_padding_len = usize::from(response_header[5]);
-
-        let mut encrypted_tail = vec![0u8; response_padding_len + expected_login_for_server.len()];
-        stream.read_exact(&mut encrypted_tail).await.unwrap();
-        receive_cipher.apply(&mut encrypted_tail);
-        assert_eq!(
-            &encrypted_tail[response_padding_len..],
-            expected_login_for_server.as_slice()
-        );
+        let (mut stream, mut send_cipher, mut receive_cipher, login) =
+            super::accept_obfuscated_login(listener).await;
+        assert_eq!(login, expected_login_for_server);
 
         let mut id_change = encode_packet(OP_IDCHANGE, &[0x10, 0x20, 0x30, 0x40], false).unwrap();
         send_cipher.apply(&mut id_change);
@@ -1157,7 +1100,7 @@ async fn run_test_server_session(
     inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
 ) -> anyhow::Result<ServerSessionExit> {
     let reachability = active_server_reachability(&context.reachability_authority);
-    run_one_server_session(server, context, inbox, &reachability.writer).await
+    run_one_server_session(server, context, inbox, &reachability.writer, None).await
 }
 
 async fn handle_test_server_packet(

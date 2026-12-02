@@ -98,6 +98,76 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub(super) async fn accept_obfuscated_login(
+    listener: TcpListener,
+) -> (
+    TcpStream,
+    super::obfuscation::Rc4KeyStream,
+    super::obfuscation::Rc4KeyStream,
+    Vec<u8>,
+) {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut prefix = [0u8; 1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN + 1];
+    stream.read_exact(&mut prefix).await.unwrap();
+    assert!(!matches!(
+        prefix[0],
+        OP_EDONKEYPROT | OP_EMULEPROT | OP_PACKEDPROT
+    ));
+    let mut client_padding = vec![0; usize::from(prefix[1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN])];
+    stream.read_exact(&mut client_padding).await.unwrap();
+
+    let client_public = BigUint::from_bytes_be(&prefix[1..1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN]);
+    let prime = BigUint::from_bytes_be(&SERVER_OBFUSCATION_PRIME_BYTES);
+    let secret = BigUint::from_bytes_be(&[0x42; 16]);
+    let server_public = biguint_to_fixed_be(
+        &BigUint::from(2u8).modpow(&secret, &prime),
+        SERVER_OBFUSCATION_PUBLIC_KEY_LEN,
+    )
+    .unwrap();
+    let shared_secret = biguint_to_fixed_be(
+        &client_public.modpow(&secret, &prime),
+        SERVER_OBFUSCATION_PUBLIC_KEY_LEN,
+    )
+    .unwrap();
+    let mut send_cipher = derive_server_cipher(&shared_secret, EMULE_TCP_CRYPT_MAGIC_SERVER);
+    let mut receive_cipher = derive_server_cipher(&shared_secret, EMULE_TCP_CRYPT_MAGIC_REQUESTER);
+    let mut reply = server_public;
+    let mut encrypted_reply = EMULE_TCP_CRYPT_MAGIC_SYNC.to_le_bytes().to_vec();
+    encrypted_reply.extend_from_slice(&[
+        EMULE_ENCRYPTION_METHOD_OBFUSCATION,
+        EMULE_ENCRYPTION_METHOD_OBFUSCATION,
+        3,
+        0xAA,
+        0xBB,
+        0xCC,
+    ]);
+    send_cipher.apply(&mut encrypted_reply);
+    reply.extend_from_slice(&encrypted_reply);
+    stream.write_all(&reply).await.unwrap();
+
+    let mut response_header = [0u8; 6];
+    stream.read_exact(&mut response_header).await.unwrap();
+    receive_cipher.apply(&mut response_header);
+    assert_eq!(
+        u32::from_le_bytes(response_header[..4].try_into().unwrap()),
+        EMULE_TCP_CRYPT_MAGIC_SYNC
+    );
+    assert_eq!(response_header[4], EMULE_ENCRYPTION_METHOD_OBFUSCATION);
+    let mut padding = vec![0; usize::from(response_header[5])];
+    stream.read_exact(&mut padding).await.unwrap();
+    receive_cipher.apply(&mut padding);
+    let mut header = [0; TCP_PACKET_HEADER_LEN];
+    stream.read_exact(&mut header).await.unwrap();
+    receive_cipher.apply(&mut header);
+    assert_eq!(header[5], OP_LOGINREQUEST);
+    let mut login = header.to_vec();
+    let payload_len = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize - 1;
+    login.resize(header.len() + payload_len, 0);
+    stream.read_exact(&mut login[header.len()..]).await.unwrap();
+    receive_cipher.apply(&mut login[header.len()..]);
+    (stream, send_cipher, receive_cipher, login)
+}
+
 pub(super) fn search_result_page_fixture(hash_byte: u8, more: bool) -> Vec<u8> {
     let mut payload = 1u32.to_le_bytes().to_vec();
     payload.extend_from_slice(&[hash_byte; 16]);
