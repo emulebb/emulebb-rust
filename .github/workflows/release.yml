@@ -54,7 +54,7 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: eb0d7fe3688fa4a8c64e87f5e7fd2a81bb2a0369
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:9b647deb477f26a2bf7ccfc61615328f4cc1d53291d6081e92db7dfc793d83f6
-  EMULEBB_BUILD_TESTS_REF: 60eeed77f00bb75084f7606ee714aac4d1803d71
+  EMULEBB_BUILD_TESTS_REF: 31f4e393084b242ab37ee2a9ccdf8f184761d993
   EMULEBB_TOOLING_REF: 2e96e6c605006ae0c8b3eb2df8ab1281210e7c4b
   # The release assembler uses the signed APK producer to bind its runtime proofs.
   EMULEBB_RELEASE_VALIDATOR_REF: 55e972b473eeeb91214c03d4c22a055f60aa8ea8
