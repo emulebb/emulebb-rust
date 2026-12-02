@@ -691,6 +691,74 @@ async fn listener_distinguishes_unknown_filename_and_empty_partial_status() {
 }
 
 #[tokio::test]
+async fn listener_serves_standalone_aich_only_for_shareable_files() {
+    let mut runtime = ListenerTestRuntime::new(
+        "standalone-aich-share-gate",
+        listener_hello_identity(),
+        [0x3c; 16],
+        0x1122_3344,
+    )
+    .await;
+    let complete = runtime
+        .seed_verified_upload_file("complete.bin", vec![0x31; 512])
+        .await;
+    let transfer = Arc::clone(&runtime.transfer_runtime);
+    let first_part = vec![0x32; ED2K_PART_SIZE as usize];
+    let first_hash: [u8; 16] = Md4::digest(&first_part).into();
+    let last_hash: [u8; 16] = Md4::digest([0x33]).into();
+    let mut hashset_hasher = Md4::new();
+    hashset_hasher.update(first_hash);
+    hashset_hasher.update(last_hash);
+    let partial_hash = Ed2kHash::from_bytes(hashset_hasher.finalize().into());
+    let job = crate::ed2k_transfer::test_support::admit_download_job(
+        &transfer,
+        partial_hash,
+        "partial.bin".to_string(),
+        ED2K_PART_SIZE + 1,
+    );
+    transfer.ensure_job(&job).await.unwrap();
+    let link_root = [0x34; 20];
+    transfer
+        .reconcile_aich_root(job.token, Some(link_root))
+        .await
+        .unwrap();
+    transfer
+        .store_md4_hashset(job.token, vec![first_hash, last_hash])
+        .await
+        .unwrap();
+
+    let server = runtime.spawn_listener_connections(1);
+    let mut stream =
+        connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
+    // The completed file's reply fences the silent request on the same stream.
+    for hash in [partial_hash, complete.file_hash] {
+        stream
+            .write_all(&super::encode_aich_file_hash_request(&hash))
+            .await
+            .unwrap();
+    }
+    let packet = read_until_opcode(&mut stream, OP_EMULEPROT, super::OP_AICHFILEHASHANS).await;
+    let (hash, _) = super::decode_aich_file_hash_answer(&packet[6..]).unwrap();
+    assert_eq!(hash, complete.file_hash);
+
+    transfer
+        .store_piece_data(job.token, 0, &first_part)
+        .await
+        .unwrap();
+    stream
+        .write_all(&super::encode_aich_file_hash_request(&partial_hash))
+        .await
+        .unwrap();
+    let packet = read_until_opcode(&mut stream, OP_EMULEPROT, super::OP_AICHFILEHASHANS).await;
+    let (hash, root) = super::decode_aich_file_hash_answer(&packet[6..]).unwrap();
+    assert_eq!(hash, partial_hash);
+    assert_eq!(root, link_root);
+
+    drop(stream);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn listener_admits_scattered_part_progress_for_metadata_only() {
     let root = unique_test_dir("ed2k-scattered-file-metadata");
     let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());

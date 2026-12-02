@@ -974,10 +974,12 @@ pub(in crate::ed2k_tcp) async fn handle_aich_file_hash_request(
     peer_addr: SocketAddr,
     payload: &[u8],
     peer_supports_aich: bool,
-) -> Result<Option<Ed2kHash>> {
+) -> Result<()> {
     let requested = decode_file_hash_payload(payload)?;
+    // WHY: Stock checks the shared list for standalone AICH requests. A root
+    // on a pending download is not shareable until it has verified data.
     if peer_supports_aich
-        && let Some(shared) = transfer_runtime.local_entry(&requested).await?
+        && let Some(shared) = transfer_runtime.local_servable_entry(&requested).await?
         && let Some(aich_root) = shared_aich_root(&shared)
     {
         let reply = encode_aich_file_hash_answer(&requested, aich_root);
@@ -986,7 +988,7 @@ pub(in crate::ed2k_tcp) async fn handle_aich_file_hash_request(
             .await
             .with_context(|| format!("failed to send OP_AICHFILEHASHANS to {peer_addr}"))?;
     }
-    Ok(Some(requested))
+    Ok(())
 }
 
 fn shared_aich_root(shared: &Ed2kSharedEntry) -> Option<[u8; 20]> {

@@ -399,7 +399,7 @@ impl PeerUploadFacet {
                 .await?;
             }
             (OP_EMULEPROT, OP_AICHFILEHASHREQ) => {
-                self.requested_file_hash = handle_aich_file_hash_request(
+                handle_aich_file_hash_request(
                     transfer_runtime,
                     transport,
                     peer_addr,

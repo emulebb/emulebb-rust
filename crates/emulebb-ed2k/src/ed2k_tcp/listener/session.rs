@@ -1145,7 +1145,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 .await?;
             }
             (OP_EMULEPROT, OP_AICHFILEHASHREQ) => {
-                requested_file_hash = handle_aich_file_hash_request(
+                handle_aich_file_hash_request(
                     transfer_runtime,
                     &mut transport,
                     peer_addr,
