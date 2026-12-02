@@ -219,8 +219,9 @@ impl Client {
         }
     }
 
-    /// Renews all retained mappings and returns their latest confirmed state.
-    pub fn renew_all(&mut self, lifetime_secs: u32, timeout: Duration) -> Result<Vec<MappingInfo>> {
+    /// Attempts every retained renewal and returns one result per mapping,
+    /// in the order in which the mappings were retained.
+    pub fn renew_all(&mut self, lifetime_secs: u32, timeout: Duration) -> Vec<Result<MappingInfo>> {
         if let Some(fallback) = self.nat_pmp_fallback.as_mut() {
             return fallback.renew_all(lifetime_secs, timeout);
         }
@@ -229,9 +230,9 @@ impl Client {
             flow.request.lifetime_secs = lifetime_secs;
             // SAFETY: every flow remains owned by this live context.
             unsafe { sys::pcp_flow_set_lifetime(flow.raw, lifetime_secs) };
-            renewed.push(wait_for_mapping(flow.raw, flow.request.protocol, timeout)?);
+            renewed.push(wait_for_mapping(flow.raw, flow.request.protocol, timeout));
         }
-        Ok(renewed)
+        renewed
     }
 
     /// Deletes every retained mapping and releases its native flow.
@@ -321,13 +322,13 @@ impl NatPmpFallback {
         })
     }
 
-    fn renew_all(&mut self, lifetime_secs: u32, timeout: Duration) -> Result<Vec<MappingInfo>> {
+    fn renew_all(&mut self, lifetime_secs: u32, timeout: Duration) -> Vec<Result<MappingInfo>> {
         let mut renewed = Vec::with_capacity(self.flows.len());
         for index in 0..self.flows.len() {
             self.flows[index].lifetime_secs = lifetime_secs;
-            renewed.push(self.map(self.flows[index], timeout)?);
+            renewed.push(self.map(self.flows[index], timeout));
         }
-        Ok(renewed)
+        renewed
     }
 
     fn release_all(&mut self, timeout: Duration) {

@@ -214,44 +214,48 @@ fn reconcile_blocking(
         selection,
         mappings: mappings.to_vec(),
     };
+    reconcile_selected(state, config, fingerprint)
+}
+
+fn reconcile_selected(
+    state: &mut WorkerState,
+    config: &NatConfig,
+    fingerprint: MappingFingerprint,
+) -> Result<ReconcileOutcome> {
     let timeout = Duration::from_secs(config.discovery_timeout_secs.max(1));
+    let mappings = &fingerprint.mappings;
+    let source_ip = fingerprint.source_ip;
 
     if state.fingerprint.as_ref() == Some(&fingerprint)
         && let Some(client) = state.client.as_mut()
     {
-        let renewed = client
-            .renew_all(config.lease_duration_secs, timeout)
-            .context("failed to renew PCP/NAT-PMP mappings")?;
-        return outcome_from_infos(config, &state.active_mappings, renewed, None);
+        return refresh_mappings(
+            config,
+            mappings,
+            source_ip,
+            timeout,
+            client,
+            &mut state.active_mappings,
+        );
     }
 
     if let Some(client) = state.client.as_mut() {
         client.release_all(timeout);
     }
-    let mut client = Client::new(source_ip, selection)?;
+    let mut client = Client::new(source_ip, fingerprint.selection)?;
     let mut infos = Vec::with_capacity(mappings.len());
     let mut successful_specs = Vec::with_capacity(mappings.len());
     let mut preferred_errors = Vec::new();
 
     for exposure in [MappingExposure::Required, MappingExposure::Preferred] {
         for spec in mappings.iter().filter(|spec| spec.exposure == exposure) {
-            let internal_ip = match spec.local_addr.ip() {
-                IpAddr::V4(ip) if !ip.is_unspecified() => ip,
-                IpAddr::V4(_) => source_ip,
-                IpAddr::V6(_) => bail!("PCP/NAT-PMP supports only IPv4 mapping addresses"),
-            };
-            let request = MappingRequest {
-                internal_addr: SocketAddrV4::new(internal_ip, spec.local_addr.port()),
-                protocol: match spec.protocol {
-                    TransportProtocol::Tcp => PcpTransportProtocol::Tcp,
-                    TransportProtocol::Udp => PcpTransportProtocol::Udp,
-                },
-                preferred_external_port: spec
-                    .preferred_external_port
-                    .unwrap_or_else(|| spec.local_addr.port()),
-                lifetime_secs: config.lease_duration_secs,
-            };
-            match client.map(request, timeout) {
+            match map_spec(
+                &mut client,
+                config.lease_duration_secs,
+                source_ip,
+                timeout,
+                spec,
+            ) {
                 Ok(info) => {
                     infos.push(info);
                     successful_specs.push(spec.clone());
@@ -286,6 +290,95 @@ fn reconcile_blocking(
     state.fingerprint = Some(fingerprint);
     state.active_mappings = successful_specs;
     Ok(outcome)
+}
+
+fn refresh_mappings(
+    config: &NatConfig,
+    requested: &[MappingSpec],
+    source_ip: Ipv4Addr,
+    timeout: Duration,
+    client: &mut Client,
+    active_mappings: &mut Vec<MappingSpec>,
+) -> Result<ReconcileOutcome> {
+    let renewed = client.renew_all(config.lease_duration_secs, timeout);
+    if renewed.len() != active_mappings.len() {
+        bail!(
+            "libpcpnatpmp returned {} renewal results for {} retained mappings",
+            renewed.len(),
+            active_mappings.len()
+        );
+    }
+
+    let mut confirmed_specs = Vec::with_capacity(requested.len());
+    let mut infos = Vec::with_capacity(requested.len());
+    let mut preferred_errors = Vec::new();
+    for (spec, result) in active_mappings.iter().zip(renewed) {
+        match result {
+            Ok(info) => {
+                confirmed_specs.push(spec.clone());
+                infos.push(info);
+            }
+            Err(error) if spec.exposure == MappingExposure::Preferred => {
+                preferred_errors.push(format!(
+                    "preferred mapping {} renewal failed: {error:#}",
+                    spec.name
+                ));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("required PCP/NAT-PMP mapping {} renewal failed", spec.name)
+                });
+            }
+        }
+    }
+
+    for spec in requested
+        .iter()
+        .filter(|spec| spec.exposure == MappingExposure::Preferred)
+    {
+        if active_mappings.contains(spec) {
+            continue;
+        }
+        match map_spec(client, config.lease_duration_secs, source_ip, timeout, spec) {
+            Ok(info) => {
+                active_mappings.push(spec.clone());
+                confirmed_specs.push(spec.clone());
+                infos.push(info);
+            }
+            Err(error) => {
+                preferred_errors.push(format!("preferred mapping {} failed: {error:#}", spec.name))
+            }
+        }
+    }
+
+    let preferred_error = (!preferred_errors.is_empty()).then(|| preferred_errors.join("; "));
+    outcome_from_infos(config, &confirmed_specs, infos, preferred_error)
+}
+
+fn map_spec(
+    client: &mut Client,
+    lifetime_secs: u32,
+    source_ip: Ipv4Addr,
+    timeout: Duration,
+    spec: &MappingSpec,
+) -> Result<MappingInfo> {
+    let internal_ip = match spec.local_addr.ip() {
+        IpAddr::V4(ip) if !ip.is_unspecified() => ip,
+        IpAddr::V4(_) => source_ip,
+        IpAddr::V6(_) => bail!("PCP/NAT-PMP supports only IPv4 mapping addresses"),
+    };
+    let request = MappingRequest {
+        internal_addr: SocketAddrV4::new(internal_ip, spec.local_addr.port()),
+        protocol: match spec.protocol {
+            TransportProtocol::Tcp => PcpTransportProtocol::Tcp,
+            TransportProtocol::Udp => PcpTransportProtocol::Udp,
+        },
+        preferred_external_port: spec
+            .preferred_external_port
+            .unwrap_or(spec.local_addr.port()),
+        lifetime_secs,
+    };
+    client.map(request, timeout)
 }
 
 fn outcome_from_infos(
@@ -375,4 +468,107 @@ fn source_ip(config: &NatConfig, mappings: &[MappingSpec]) -> Result<Ipv4Addr> {
         .ok_or_else(|| {
             anyhow!("PCP/NAT-PMP requires nat.bindIp or an explicit IPv4 mapping address")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::ErrorKind, net::UdpSocket};
+
+    use super::*;
+
+    #[test]
+    fn preferred_mapping_recovers_without_releasing_required_mapping() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let SocketAddr::V4(endpoint) = socket.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let (stop, stopped) = mpsc::channel();
+        let router = thread::spawn(move || {
+            let mut buffer = [0; 128];
+            let mut udp_attempts = 0;
+            let mut deletes = Vec::new();
+            loop {
+                if !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    return (udp_attempts, deletes);
+                }
+                let (length, sender) = match socket.recv_from(&mut buffer) {
+                    Ok(received) => received,
+                    Err(error)
+                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => panic!("fake NAT-PMP router receive failed: {error}"),
+                };
+                let request = &buffer[..length];
+                if request == [0, 0] {
+                    socket
+                        .send_to(&[0, 128, 0, 0, 0, 0, 0, 1, 203, 0, 113, 9], sender)
+                        .unwrap();
+                    continue;
+                }
+                if length != 12 || request[0] != 0 || !matches!(request[1], 1 | 2) {
+                    continue;
+                }
+                let opcode = request[1];
+                let mut response = [0; 16];
+                response[1] = opcode | 0x80;
+                response[7] = 1;
+                response[8..12].copy_from_slice(&request[4..8]);
+                response[12..16].copy_from_slice(&request[8..12]);
+                if request[8..12] == [0; 4] {
+                    deletes.push((opcode, u16::from_be_bytes([request[4], request[5]])));
+                } else if opcode == 1 {
+                    udp_attempts += 1;
+                    if matches!(udp_attempts, 1 | 3) {
+                        response[3] = 4; // Out of Resources.
+                    }
+                }
+                socket.send_to(&response, sender).unwrap();
+            }
+        });
+
+        let config = NatConfig {
+            discovery_timeout_secs: 1,
+            ..NatConfig::default()
+        };
+        let fingerprint = MappingFingerprint {
+            source_ip: Ipv4Addr::LOCALHOST,
+            selection: ServerSelection::Explicit(endpoint),
+            mappings: vec![
+                MappingSpec {
+                    name: "ed2k_tcp".into(),
+                    protocol: TransportProtocol::Tcp,
+                    local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 41000)),
+                    exposure: MappingExposure::Required,
+                    preferred_external_port: None,
+                },
+                MappingSpec {
+                    name: "kad_udp".into(),
+                    protocol: TransportProtocol::Udp,
+                    local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 41001)),
+                    exposure: MappingExposure::Preferred,
+                    preferred_external_port: None,
+                },
+            ],
+        };
+        let mut state = WorkerState::default();
+        for expected_udp in [false, true, false, true] {
+            let outcome = reconcile_selected(&mut state, &config, fingerprint.clone()).unwrap();
+            assert_eq!(outcome.mappings[0].protocol, TransportProtocol::Tcp);
+            assert_eq!(outcome.mappings.len(), if expected_udp { 2 } else { 1 });
+            assert_eq!(outcome.preferred_error.is_none(), expected_udp);
+            if expected_udp {
+                assert_eq!(outcome.mappings[1].protocol, TransportProtocol::Udp);
+            }
+        }
+
+        let _ = stop.send(());
+        let (udp_attempts, deletes) = router.join().unwrap();
+        assert_eq!(udp_attempts, 4);
+        assert!(deletes.is_empty(), "{deletes:?}");
+    }
 }
