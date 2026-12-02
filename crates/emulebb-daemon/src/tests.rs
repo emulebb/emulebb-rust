@@ -930,6 +930,15 @@ async fn hosted_health_instance(address: SocketAddr) -> String {
 
 #[tokio::test]
 async fn hosted_rest_survives_selected_adapter_wait_and_recovery_after_manual_disconnect() {
+    check_hosted_selected_binding_recovery(emulebb_settings::product::VpnMode::Block).await;
+}
+
+#[tokio::test]
+async fn hosted_selected_adapter_stays_monitored_with_vpn_guard_off() {
+    check_hosted_selected_binding_recovery(emulebb_settings::product::VpnMode::Off).await;
+}
+
+async fn check_hosted_selected_binding_recovery(mode: emulebb_settings::product::VpnMode) {
     use std::{sync::Mutex, time::Duration};
 
     let root = tempfile::tempdir().unwrap();
@@ -942,7 +951,7 @@ async fn hosted_rest_survives_selected_adapter_wait_and_recovery_after_manual_di
     let key = selected.routing_id.as_ref().unwrap().key().to_owned();
     let mut profile = profile_with_ed2k_network(root.path().to_path_buf(), Some(ip));
     profile.p2p_bind_interface = Some(key.clone());
-    profile.vpn_guard.mode = emulebb_settings::product::VpnMode::Block;
+    profile.vpn_guard.mode = mode;
     profile.nat.enabled = false;
     profile.rest.bind_addr = Some(SocketAddr::from((ip, 0)));
     profile.rest.api_key = "fixture-hosted-api-key-long-enough".into();
@@ -1004,6 +1013,17 @@ async fn hosted_rest_survives_selected_adapter_wait_and_recovery_after_manual_di
             .contains("P2P startup cancelled")
     );
     assert!(!core.status().await.ed2k.running);
+
+    *routes.lock().unwrap() = vec![iface("other-adapter", "127.0.0.1")];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while core.network_binding_status().unwrap().resolve_result != "waiting" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(hosted_health_instance(ready.address).await, before);
+    assert!(core.connect_ed2k().await.is_err());
 
     stop.request();
     tokio::time::timeout(Duration::from_secs(5), daemon)

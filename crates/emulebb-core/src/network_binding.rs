@@ -305,7 +305,9 @@ impl EmulebbCore {
         network: &crate::Ed2kNetworkConfig,
         cancel: &Arc<CancellationToken>,
     ) -> anyhow::Result<Option<VpnP2pRegistration>> {
-        if !network.vpn_guard.mode.is_blocking() {
+        if network.egress_route == EgressRoute::DirectSystemRoute
+            && !network.vpn_guard.mode.is_blocking()
+        {
             return Ok(None);
         }
         let registered = self.vpn_guard_egress.send_if_modified(|state| {
@@ -326,7 +328,10 @@ impl EmulebbCore {
             });
             true
         });
-        anyhow::ensure!(registered, "P2P startup blocked by VPN Guard");
+        anyhow::ensure!(
+            registered,
+            "P2P startup route is unavailable or blocked by VPN Guard"
+        );
         Ok(Some(VpnP2pRegistration {
             cancel: Arc::clone(cancel),
             changes: self.vpn_guard_egress.clone(),
@@ -397,8 +402,7 @@ impl EmulebbCore {
             status.startup_blocked = true;
             status.egress_verified = false;
             if status.startup_block_reason.is_empty() {
-                status.startup_block_reason =
-                    "VPN Guard is retiring the previous P2P runtime".into();
+                status.startup_block_reason = "The previous P2P runtime is retiring".into();
             }
         }
         status

@@ -17,7 +17,7 @@ pub(crate) struct VpnGuardRuntimeMonitor {
     selection: P2pBindSelection,
     bind_interface: Option<String>,
     nat_bind_ip: Option<String>,
-    blocking: bool,
+    watch_after_admission: bool,
 }
 
 pub(crate) fn monitor_config(
@@ -25,15 +25,16 @@ pub(crate) fn monitor_config(
     selection: P2pBindSelection,
     nat_bind_ip: Option<String>,
 ) -> Option<VpnGuardRuntimeMonitor> {
-    let blocking = network.vpn_guard.mode.is_blocking();
-    if !blocking && network.egress_route != EgressRoute::UnavailableInterface {
+    let watch_after_admission =
+        network.vpn_guard.mode.is_blocking() || !matches!(selection, P2pBindSelection::Automatic);
+    if !watch_after_admission && network.egress_route != EgressRoute::UnavailableInterface {
         return None;
     }
     let mut monitor = VpnGuardRuntimeMonitor {
         selection,
         bind_interface: network.p2p_bind_interface.clone(),
         nat_bind_ip,
-        blocking,
+        watch_after_admission,
     };
     monitor.retain_native_selection(&EgressBinding::new(
         network.bind_ip,
@@ -60,7 +61,8 @@ pub(crate) async fn run(
     interval: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let verify_egress = !core.vpn_guard_status().allowed_public_ip_cidrs.is_empty();
+    let guard = core.vpn_guard_status();
+    let verify_egress = guard.mode.is_blocking() && !guard.allowed_public_ip_cidrs.is_empty();
     // WHY: a slow external probe must not delay detection of local binding loss.
     tokio::select! {
         biased;
@@ -106,7 +108,7 @@ async fn check_binding(
             Ok((binding, confirmed)) => {
                 monitor.retain_native_selection(&binding);
                 core.publish_p2p_binding(Some(binding), monitor.nat_bind_ip.as_deref(), confirmed);
-                if !monitor.blocking {
+                if !monitor.watch_after_admission {
                     return;
                 }
             }

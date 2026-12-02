@@ -243,9 +243,10 @@ impl EmulebbCore {
     }
 
     fn inactive_network_readiness(&self) -> NetworkReadiness {
+        let guard = self.vpn_guard_status();
         if self.admitted_ed2k_network().is_none() {
             NetworkReadiness::WaitingForBinding
-        } else if self.vpn_guard_status().startup_blocked {
+        } else if guard.mode.is_blocking() && guard.startup_blocked {
             NetworkReadiness::BlockedByVpnGuard
         } else if self.p2p_start_is_pending() {
             NetworkReadiness::Starting
