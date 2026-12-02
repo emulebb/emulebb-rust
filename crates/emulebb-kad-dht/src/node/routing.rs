@@ -247,9 +247,9 @@ impl DhtNode {
         table.bootstrap_contacts(limit, &mut next_bit)
     }
 
-    /// Return the closest known contacts to the target, restricted to contacts
-    /// whose oracle freshness type is at most `max_type` (oracle
-    /// `GetClosestTo(uMaxType, ...)`). Used by the KADEMLIA2_REQ responder.
+    /// Return the closest IP-verified contacts whose maintained probe grade is
+    /// at most `max_type` (oracle `GetClosestTo(uMaxType, ...)`). Used by the
+    /// `KADEMLIA2_REQ` responder.
     pub async fn closest_contacts_max_type(
         &self,
         target: &NodeId,
@@ -369,6 +369,7 @@ impl DhtNode {
         contact.udp_firewalled = metadata.udp_firewalled;
         contact.tcp_firewalled = metadata.tcp_firewalled;
         contact.requests_hello_res_ack = metadata.requests_hello_res_ack;
+        contact.received_hello_packet = true;
         if let Some(known_udp_key) = self.known_peer_key(from) {
             contact.udp_key = known_udp_key;
             contact.udp_key_ip = self.public_ip_for_udp_keys();
@@ -528,6 +529,7 @@ mod tests {
         assert_eq!(contact.udp_port, 42002);
         assert_eq!(contact.tcp_port, 41001);
         assert_eq!(contact.hello_source_udp_port, Some(42002));
+        assert!(contact.received_hello_packet);
         assert!(!contact.udp_firewalled);
         assert!(contact.tcp_firewalled);
         assert!(contact.requests_hello_res_ack);
@@ -584,6 +586,7 @@ mod tests {
             .add_contact_from_hello(from, node_id, 42032, 8, &[])
             .await;
         assert!(matches!(inserted.mutation, HelloRoutingMutation::Inserted));
+        assert_eq!(dht.routing_advance_checking_type(&node_id).await, Some(3));
 
         let updated = dht
             .add_contact_from_hello(from, node_id, 43032, 9, &[])
@@ -593,6 +596,8 @@ mod tests {
         let contact = dht.routing_contacts().await.pop().unwrap();
         assert_eq!(contact.tcp_port, 43032);
         assert_eq!(contact.kad_version, 9);
+        assert_eq!(contact.probe_type, 2);
+        assert!(!contact.verified);
     }
 
     #[tokio::test]

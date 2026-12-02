@@ -55,10 +55,8 @@ pub struct Contact {
     pub contact_type: ContactType,
     /// Oracle `CContact::m_byType` (0..=4): the staleness counter advanced by the
     /// small-timer probe path (`CheckingType`). 0 is the freshest/most trusted,
-    /// 4 marks the contact dead and removable. This is distinct from the
-    /// age-derived [`Contact::oracle_type`] freshness gate used for lookup
-    /// answers; the rust upkeep loop drives this counter the way the master's
-    /// per-bin small timer does.
+    /// 4 marks the contact dead and removable. Lookup replies use this maintained
+    /// grade. An accepted refresh resets it to [`Contact::oracle_type`].
     pub probe_type: u8,
     /// Oracle `CContact::m_tExpires`: the instant at which this contact's current
     /// liveness window lapses. `None` mirrors the oracle `m_tExpires == 0`
@@ -157,11 +155,11 @@ impl Contact {
         is_lan(self.ip)
     }
 
-    /// The oracle age-based contact "type" used as a freshness gate.
+    /// The age-based grade assigned by the oracle on a successful refresh.
     ///
     /// Mirrors `CContact::UpdateType` (Contact.cpp:215-230): bucketed by how
     /// many whole hours the contact has existed. Lower numbers are older and
-    /// more trusted; `GetClosestTo(uMaxType, ...)` keeps only `type <= uMaxType`.
+    /// more trusted.
     ///   - < 1 hour old  -> 2
     ///   - 1..2 hours    -> 1
     ///   - >= 2 hours    -> 0

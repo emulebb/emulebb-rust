@@ -103,6 +103,11 @@ impl RoutingBin {
             }
 
             let existing = &mut self.contacts[pos];
+            if existing.ip != contact.ip {
+                // WHY: Verification belongs to the old IP. An accepted move
+                // and liveness refresh still require verification at the new IP.
+                existing.verified = false;
+            }
             existing.ip = contact.ip;
             existing.udp_port = contact.udp_port;
             existing.tcp_port = contact.tcp_port;
@@ -112,6 +117,12 @@ impl RoutingBin {
                 existing.udp_key_ip = contact.udp_key_ip;
             }
             existing.last_seen = contact.last_seen;
+            if contact.received_hello_packet {
+                // WHY: A direct HELLO that passes the sender-key check restores
+                // liveness. Referrals cannot keep an unresponsive contact eligible.
+                existing.received_hello_packet = true;
+                existing.mark_alive();
+            }
             // Move to back (most recently seen)
             let c = self.contacts.remove(pos).expect("position valid");
             self.contacts.push_back(c);
@@ -288,6 +299,7 @@ mod tests {
         let mut seeded = make_contact(1, "1.2.3.4".parse().unwrap());
         seeded.kad_version = 10;
         seeded.udp_key = KadUdpKey::new(0xAABB_CCDD);
+        seeded.verified = true;
         assert!(bin.try_add(seeded).unwrap());
 
         // A legitimate re-HELLO from the same peer carries the SAME sender key,
@@ -295,11 +307,13 @@ mod tests {
         let mut refreshed = make_contact(1, "1.2.3.6".parse().unwrap());
         refreshed.kad_version = 11;
         refreshed.udp_key = KadUdpKey::new(0xAABB_CCDD);
+        refreshed.received_hello_packet = true;
         assert!(!bin.try_add(refreshed).unwrap());
 
         assert_eq!(bin.contacts[0].ip, "1.2.3.6".parse::<Ipv4Addr>().unwrap());
         assert_eq!(bin.contacts[0].kad_version, 11);
         assert_eq!(bin.contacts[0].udp_key, KadUdpKey::new(0xAABB_CCDD));
+        assert!(!bin.contacts[0].verified);
     }
 
     #[test]

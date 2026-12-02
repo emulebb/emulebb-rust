@@ -233,10 +233,10 @@ impl RoutingZone {
         }
     }
 
-    /// Collect contacts closest to `target` whose oracle freshness type is at
-    /// most `max_type` AND that are IP-verified — mirroring `CRoutingBin::
+    /// Collect IP-verified contacts closest to `target` whose maintained probe
+    /// grade is at most `max_type`, mirroring `CRoutingBin::
     /// GetClosestTo`'s `GetType() <= uMaxType && IsIpVerified()` gate
-    /// (`RoutingBin.cpp:242`). This is the `KADEMLIA2_REQ` responder path; an
+    /// (`RoutingBin.cpp:225`). This is the `KADEMLIA2_REQ` responder path; an
     /// unverified (potentially source-spoofed) contact is never handed out in
     /// `KADEMLIA2_RES`, an anti-poisoning defense. Bootstrap uses the
     /// keyspace-spread [`top_depth_contacts`](Self::top_depth_contacts) (oracle
@@ -253,7 +253,7 @@ impl RoutingZone {
         match &self.content {
             ZoneContent::Leaf(bin) => {
                 for c in bin.iter() {
-                    if c.oracle_type() <= max_type && c.verified {
+                    if c.probe_type <= max_type && c.verified {
                         result.push(c.clone());
                     }
                 }
