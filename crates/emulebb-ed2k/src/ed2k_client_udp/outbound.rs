@@ -114,6 +114,7 @@ pub(crate) fn build_reask_file_ping_datagram(
     target: &OutboundReaskTarget,
 ) -> Vec<u8> {
     build_reask_file_ping_packet(
+        None,
         file_hash,
         part_status,
         complete_source_count,
@@ -125,6 +126,7 @@ pub(crate) fn build_reask_file_ping_datagram(
 
 /// Build an `OP_REASKFILEPING` datagram with packet-diagnostic metadata.
 pub(crate) fn build_reask_file_ping_packet(
+    file_size: Option<u64>,
     file_hash: &Ed2kHash,
     part_status: Option<&[bool]>,
     complete_source_count: u16,
@@ -132,6 +134,7 @@ pub(crate) fn build_reask_file_ping_packet(
     target: &OutboundReaskTarget,
 ) -> ClientUdpDatagram {
     let body = encode_reask_file_ping(
+        file_size,
         file_hash,
         part_status,
         complete_source_count,
@@ -150,17 +153,18 @@ pub(crate) fn build_reask_ack_datagram(
     peer_udp_version: u8,
     target: &OutboundReaskTarget,
 ) -> Vec<u8> {
-    build_reask_ack_packet(part_status, queue_position, peer_udp_version, target).bytes
+    build_reask_ack_packet(None, part_status, queue_position, peer_udp_version, target).bytes
 }
 
 /// Build an `OP_REASKACK` datagram with packet-diagnostic metadata.
 pub(crate) fn build_reask_ack_packet(
+    file_size: Option<u64>,
     part_status: Option<&[bool]>,
     queue_position: u16,
     peer_udp_version: u8,
     target: &OutboundReaskTarget,
 ) -> ClientUdpDatagram {
-    let body = encode_reask_ack(part_status, queue_position, peer_udp_version);
+    let body = encode_reask_ack(file_size, part_status, queue_position, peer_udp_version);
     frame_packet(OP_REASKACK, &body, target)
 }
 
@@ -195,6 +199,7 @@ pub(crate) fn build_reask_callback_udp_datagram(
     our_udp_version: u8,
 ) -> Vec<u8> {
     build_reask_callback_udp_packet(
+        None,
         buddy_id,
         file_hash,
         part_status,
@@ -206,6 +211,7 @@ pub(crate) fn build_reask_callback_udp_datagram(
 
 /// Build a plaintext `OP_REASKCALLBACKUDP` datagram with packet-diagnostic metadata.
 pub(crate) fn build_reask_callback_udp_packet(
+    file_size: Option<u64>,
     buddy_id: &Ed2kHash,
     file_hash: &Ed2kHash,
     part_status: Option<&[bool]>,
@@ -213,6 +219,7 @@ pub(crate) fn build_reask_callback_udp_packet(
     our_udp_version: u8,
 ) -> ClientUdpDatagram {
     let body = encode_reask_callback_udp(
+        file_size,
         buddy_id,
         file_hash,
         part_status,
@@ -274,7 +281,8 @@ mod tests {
     fn file_ping_round_trips_plaintext_and_obfuscated() {
         let parts = [true, false, true, true];
         for target in [plaintext_target(), obfuscated_target()] {
-            let packet = build_reask_file_ping_packet(&file_hash(), Some(&parts), 5, 4, &target);
+            let packet =
+                build_reask_file_ping_packet(None, &file_hash(), Some(&parts), 5, 4, &target);
             assert_eq!(packet.file_hash, Some(file_hash()));
             let msg = parse_inbound_reask_datagram(&packet.bytes, OUR_IP, &DEST_HASH, 4).unwrap();
             match msg {
@@ -310,14 +318,14 @@ mod tests {
                 ..obfuscated_target()
             },
         ] {
-            let ping = build_reask_file_ping_packet(&file_hash(), None, 0, 4, &target);
+            let ping = build_reask_file_ping_packet(None, &file_hash(), None, 0, 4, &target);
             assert!(!ping.obfuscated);
             assert_eq!(ping.bytes[0], OP_EMULEPROT);
             assert!(matches!(
                 parse_inbound_reask_datagram(&ping.bytes, OUR_IP, &DEST_HASH, 4),
                 Some(InboundReaskMessage::FilePing(_))
             ));
-            let reply = build_reask_ack_packet(None, 13, 4, &target);
+            let reply = build_reask_ack_packet(None, None, 13, 4, &target);
             assert!(!reply.obfuscated);
             assert!(matches!(
                 parse_inbound_reask_datagram(&reply.bytes, OUR_IP, &DEST_HASH, 4),
@@ -343,7 +351,7 @@ mod tests {
     #[test]
     fn callback_udp_is_always_plaintext() {
         let buddy = Ed2kHash::from_bytes([0x55; 16]);
-        let packet = build_reask_callback_udp_packet(&buddy, &file_hash(), None, 2, 4);
+        let packet = build_reask_callback_udp_packet(None, &buddy, &file_hash(), None, 2, 4);
         assert_eq!(packet.file_hash, Some(file_hash()));
         // Always plaintext: starts with the OP_EMULEPROT marker (never obfuscated).
         assert_eq!(packet.bytes[0], OP_EMULEPROT);

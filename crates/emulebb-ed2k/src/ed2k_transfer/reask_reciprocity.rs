@@ -242,6 +242,7 @@ impl Ed2kTransferRuntime {
                 .filter(Ed2kSharedEntry::is_servable)
         };
         let file_shared = serving_entry.is_some();
+        let file_size = serving_entry.as_ref().map(|entry| entry.file_size);
         let our_part_status = serving_entry.and_then(|e| {
             // A complete file advertises full availability (`None` = complete, no
             // partstatus bitmap); a partfile advertises its per-part bitmap.
@@ -324,6 +325,7 @@ impl Ed2kTransferRuntime {
             dest_user_hash: located.and_then(|e| e.user_hash).unwrap_or_default(),
             should_crypt: located.is_some_and(|e| e.should_crypt && e.user_hash.is_some()),
             our_part_status,
+            file_size,
         };
 
         build_reciprocity_reply_packet(&req, &framing, our_public_ip)
@@ -337,6 +339,7 @@ impl Ed2kTransferRuntime {
         let hex = file_hash.to_string();
         let Ok(Some(token)) = self.resolve_protocol_job(&hex).await else {
             return TransferReaskInfo {
+                file_size: None,
                 part_status: None,
                 complete_source_count: 0,
             };
@@ -354,12 +357,14 @@ impl Ed2kTransferRuntime {
                 // (eMule `m_nCompleteSourcesCount`). Optional, gated on udp_version > 2.
                 let complete_source_count = self.known_complete_source_count(token, total_parts);
                 TransferReaskInfo {
+                    file_size: Some(manifest.file_size),
                     part_status: Some(part_status),
                     complete_source_count,
                 }
             }
             // Complete / unknown file: no partfile bitmap.
             _ => TransferReaskInfo {
+                file_size: None,
                 part_status: None,
                 complete_source_count: 0,
             },

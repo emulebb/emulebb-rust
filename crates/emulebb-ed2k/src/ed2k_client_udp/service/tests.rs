@@ -95,6 +95,7 @@ fn tick_originates_buddy_callback_udp_for_a_low_id_buddy_source() {
     svc.register_source(file_hash(), src);
 
     let out = svc.tick(now, Duration::from_secs(20), |_| TransferReaskInfo {
+        file_size: None,
         part_status: Some(vec![true, false]),
         complete_source_count: 4,
     });
@@ -115,6 +116,7 @@ fn tick_originates_buddy_callback_udp_for_a_low_id_buddy_source() {
     assert_eq!(decoded.file_hash, file_hash());
     assert!(svc.mark_reask_sent(send.source_endpoint, send.request_part_status.clone(), now));
     let next = svc.tick(now, Duration::from_secs(20), |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });
@@ -128,6 +130,7 @@ fn tick_routes_the_ack_only_after_the_send_is_confirmed() {
     let (_job_store, _job_token) = register(&mut svc, now);
 
     let out = svc.tick(now, Duration::from_secs(20), |_| TransferReaskInfo {
+        file_size: None,
         part_status: Some(vec![true, false]),
         complete_source_count: 1,
     });
@@ -190,6 +193,7 @@ fn v4_ack_rejects_a_nonzero_part_count_mismatch_without_consuming_pending() {
     let (mut svc, _reachability) = service();
     let (_job_store, _job_token) = register(&mut svc, now);
     let out = svc.tick(now, Duration::from_secs(20), |_| TransferReaskInfo {
+        file_size: None,
         part_status: Some(vec![false, false]),
         complete_source_count: 0,
     });
@@ -248,6 +252,7 @@ fn tick_paced_suppresses_sends_when_the_udp_cap_denies_a_file() {
         now,
         Duration::from_secs(20),
         |_| TransferReaskInfo {
+            file_size: None,
             part_status: Some(vec![true, false]),
             complete_source_count: 1,
         },
@@ -263,6 +268,7 @@ fn tick_paced_suppresses_sends_when_the_udp_cap_denies_a_file() {
         now,
         Duration::from_secs(20),
         |_| TransferReaskInfo {
+            file_size: None,
             part_status: Some(vec![true, false]),
             complete_source_count: 1,
         },
@@ -326,6 +332,7 @@ fn file_not_found_drops_source_and_clears_routing() {
     let (mut svc, _reachability) = service();
     let (_job_store, _job_token) = register(&mut svc, now);
     let out = svc.tick(now, Duration::from_secs(20), |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });
@@ -439,6 +446,7 @@ fn mark_no_needed_parts_routes_by_endpoint_and_doubles_the_cadence() {
     // Not due at the single interval: no ping goes out.
     let out = svc.tick(now + FILE_REASK_TIME, Duration::from_secs(20), |_| {
         TransferReaskInfo {
+            file_size: None,
             part_status: None,
             complete_source_count: 0,
         }
@@ -447,6 +455,7 @@ fn mark_no_needed_parts_routes_by_endpoint_and_doubles_the_cadence() {
     // Due after the doubled interval (oracle FILEREASKTIME * 2).
     let out = svc.tick(now + FILE_REASK_TIME * 2, Duration::from_secs(20), |_| {
         TransferReaskInfo {
+            file_size: None,
             part_status: None,
             complete_source_count: 0,
         }
@@ -463,6 +472,7 @@ fn timed_out_reask_surfaces_in_tick_output() {
     let (mut svc, _reachability) = service();
     let (_job_store, _job_token) = register(&mut svc, now);
     let sent = svc.tick(now, timeout, |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });
@@ -473,6 +483,7 @@ fn timed_out_reask_surfaces_in_tick_output() {
     ));
     let later = now + timeout + Duration::from_secs(1);
     let out = svc.tick(later, timeout, |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });
@@ -488,6 +499,7 @@ fn abandoned_staged_send_stays_due_without_remote_timeout_accounting() {
     let (_job_store, _job_token) = register(&mut svc, now);
 
     let abandoned = svc.tick(now, timeout, |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });
@@ -495,6 +507,7 @@ fn abandoned_staged_send_stays_due_without_remote_timeout_accounting() {
 
     let retry = svc.tick(now + timeout + Duration::from_secs(1), timeout, |_| {
         TransferReaskInfo {
+            file_size: None,
             part_status: None,
             complete_source_count: 0,
         }

@@ -273,6 +273,7 @@ async fn local_firewall_gate_blocks_buddy_reask_until_reachability_opens() {
     );
 
     let mut scheduled = svc.tick(now, Duration::from_secs(20), |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });
@@ -294,6 +295,7 @@ async fn local_firewall_gate_blocks_buddy_reask_until_reachability_opens() {
     );
 
     let mut rescheduled = svc.tick(now, Duration::from_secs(20), |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });
@@ -322,6 +324,7 @@ async fn local_firewall_gate_blocks_buddy_reask_until_reachability_opens() {
     assert!(received > 2);
 
     let pending = svc.tick(now, Duration::from_secs(20), |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });
@@ -350,8 +353,13 @@ async fn replaced_buddy_answer_command_sends_no_udp_response() {
     let registry = BuddySocketRegistry::new();
     let stale = registry.register_outbound(bind_ip, [0x44; 16]);
     let replacement = registry.register_outbound(bind_ip, [0x44; 16]);
-    let forwarded_reask =
-        super::super::codec::encode_reask_file_ping(&Ed2kHash::from_bytes([0xAB; 16]), None, 0, 4);
+    let forwarded_reask = super::super::codec::encode_reask_file_ping(
+        None,
+        &Ed2kHash::from_bytes([0xAB; 16]),
+        None,
+        0,
+        4,
+    );
 
     process_answer_callback_tcp(
         &dht,
@@ -460,6 +468,7 @@ fn register_command_respects_initial_reask_delay() {
 
     let not_due = Instant::now() + Duration::from_secs(1);
     let out = svc.tick(not_due, Duration::from_secs(20), |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });
@@ -467,6 +476,7 @@ fn register_command_respects_initial_reask_delay() {
 
     let due = Instant::now() + crate::ed2k_client_udp::FILE_REASK_TIME + Duration::from_secs(1);
     let out = svc.tick(due, Duration::from_secs(20), |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });
@@ -495,6 +505,7 @@ fn reask_send_settlement_opens_pending_only_on_success() {
     );
 
     let failed = svc.tick(now, timeout, |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });
@@ -512,6 +523,7 @@ fn reask_send_settlement_opens_pending_only_on_success() {
 
     let retry_at = now + timeout + Duration::from_secs(1);
     let retry = svc.tick(retry_at, timeout, |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });
@@ -529,6 +541,7 @@ fn reask_send_settlement_opens_pending_only_on_success() {
     );
 
     let gated = svc.tick(retry_at, timeout, |_| TransferReaskInfo {
+        file_size: None,
         part_status: None,
         complete_source_count: 0,
     });

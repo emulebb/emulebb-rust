@@ -687,7 +687,15 @@ fn resolved_reask_ack_bitmap(
     match part_status {
         ReaskAckPartStatus::NotIncluded => None,
         ReaskAckPartStatus::CompleteSource => expected_part_count.map(|count| vec![true; count]),
-        ReaskAckPartStatus::Bitmap(parts) => Some(parts.clone()),
+        ReaskAckPartStatus::CompactBitmap(parts) => {
+            (expected_part_count == Some(parts.len())).then(|| parts.clone())
+        }
+        ReaskAckPartStatus::Bitmap(parts) => {
+            let data_parts = expected_part_count
+                .filter(|count| count.checked_add(1) == Some(parts.len()))
+                .unwrap_or(parts.len());
+            Some(parts[..data_parts].to_vec())
+        }
     }
 }
 
@@ -1280,6 +1288,7 @@ async fn drive_reask_tick(
             .get(file_hash)
             .cloned()
             .unwrap_or(TransferReaskInfo {
+                file_size: None,
                 part_status: None,
                 complete_source_count: 0,
             })

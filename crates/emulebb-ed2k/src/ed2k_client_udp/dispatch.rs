@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn parses_plaintext_file_ping() {
-        let body = encode_reask_file_ping(&file_hash(), Some(&[true, false, true]), 4, 4);
+        let body = encode_reask_file_ping(None, &file_hash(), Some(&[true, false, true]), 4, 4);
         let datagram = frame(OP_REASKFILEPING, &body);
         let msg = parse_inbound_reask_datagram(&datagram, SENDER_IP, &OUR_HASH, 4).unwrap();
         match msg {
@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn parses_obfuscated_ack() {
         // A source (keying on our hash + its own IP == SENDER_IP) answers our reask.
-        let body = encode_reask_ack(None, 9, 4);
+        let body = encode_reask_ack(None, None, 9, 4);
         let plain = frame(OP_REASKACK, &body);
         let datagram = obfuscate_client_udp_with(&OUR_HASH, SENDER_IP, &plain, 0x2468, 0x40);
         let msg = parse_inbound_reask_datagram(&datagram, SENDER_IP, &OUR_HASH, 4).unwrap();
@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn obfuscated_packet_under_wrong_hash_is_ignored() {
-        let plain = frame(OP_REASKACK, &encode_reask_ack(None, 1, 4));
+        let plain = frame(OP_REASKACK, &encode_reask_ack(None, None, 1, 4));
         let datagram = obfuscate_client_udp_with(&OUR_HASH, SENDER_IP, &plain, 0x1111, 0x40);
         let mut other_hash = OUR_HASH;
         other_hash[0] ^= 0xFF;

@@ -459,7 +459,7 @@ mod tests {
         let udp_version = 4;
 
         // Downloader builds the OP_EMULEPROT client-UDP frame: [0xC5][opcode][body].
-        let body = encode_reask_file_ping(&file_hash, Some(&parts), 3, udp_version);
+        let body = encode_reask_file_ping(None, &file_hash, Some(&parts), 3, udp_version);
         let mut frame = vec![OP_EMULEPROT, OP_REASKFILEPING];
         frame.extend_from_slice(&body);
 

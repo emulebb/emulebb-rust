@@ -56,6 +56,8 @@ pub(crate) enum ReaskAckPartStatus {
     CompleteSource,
     /// Per-part source availability from a version-4 ACK.
     Bitmap(Vec<bool>),
+    /// A version-4 bitmap whose virtual EOF byte was omitted.
+    CompactBitmap(Vec<bool>),
 }
 
 impl ReaskAckPartStatus {
@@ -64,6 +66,7 @@ impl ReaskAckPartStatus {
             Self::NotIncluded => None,
             Self::CompleteSource => Some(0),
             Self::Bitmap(parts) => Some(parts.len()),
+            Self::CompactBitmap(parts) => Some(parts.len() + 1),
         }
     }
 }
@@ -130,15 +133,25 @@ pub(crate) fn decode_direct_callback_req(body: &[u8]) -> Result<DirectCallbackRe
 
 /// Encodes a `partstatus` field: `u16 count` + LSB-first bitfield. `None` (no
 /// partfile / complete file) encodes as `u16 0`.
-fn encode_part_status(part_status: Option<&[bool]>) -> Vec<u8> {
+fn encode_part_status(part_status: Option<&[bool]>, file_size: Option<u64>) -> Vec<u8> {
     let Some(parts) = part_status else {
         return 0u16.to_le_bytes().to_vec();
     };
-    let count = u16::try_from(parts.len()).unwrap_or(u16::MAX);
+    let count = file_size.map_or_else(
+        || u16::try_from(parts.len()).unwrap_or(u16::MAX),
+        crate::ed2k_transfer::ed2k_part_count,
+    );
+    let data_parts = file_size
+        .map(|size| size.div_ceil(crate::ed2k_transfer::ED2K_PART_SIZE))
+        .unwrap_or(u64::from(count))
+        .min(u64::from(count)) as usize;
+    // Stock reads only enough bytes for physical parts before reading the
+    // suffix. Set the virtual EOF bit if it fits in that same bitmap.
+    let bitmap_bits = usize::from(count).min(data_parts.div_ceil(8) * 8);
     let mut out = count.to_le_bytes().to_vec();
     let mut current = 0u8;
-    for (index, &present) in parts.iter().enumerate() {
-        if present {
+    for index in 0..bitmap_bits {
+        if index >= data_parts || parts.get(index).copied().unwrap_or(false) {
             current |= 1 << (index % 8);
         }
         if index % 8 == 7 {
@@ -146,7 +159,7 @@ fn encode_part_status(part_status: Option<&[bool]>) -> Vec<u8> {
             current = 0;
         }
     }
-    if parts.len() % 8 != 0 {
+    if !bitmap_bits.is_multiple_of(8) {
         out.push(current);
     }
     out
@@ -154,24 +167,30 @@ fn encode_part_status(part_status: Option<&[bool]>) -> Vec<u8> {
 
 /// Decodes a `partstatus` field, returning the bitmap (`None` when count is 0)
 /// and the remaining bytes.
-fn decode_part_status(buf: &[u8]) -> Result<(Option<Vec<bool>>, &[u8])> {
+fn decode_part_status(buf: &[u8], suffix_len: usize) -> Result<(Option<Vec<bool>>, &[u8], bool)> {
     if buf.len() < 2 {
         bail!("short reask partstatus header");
     }
     let count = usize::from(u16::from_le_bytes([buf[0], buf[1]]));
     if count == 0 {
-        return Ok((None, &buf[2..]));
+        return Ok((None, &buf[2..], false));
     }
-    let bitfield_len = count.div_ceil(8);
+    let mut bitfield_len = count.div_ceil(8);
+    // A virtual EOF bit may require a separate byte in the wide stock
+    // writer layout. Some peers omit that byte and retain the declared count.
+    let compact = count > 1 && count % 8 == 1 && buf.len() == 1 + bitfield_len + suffix_len;
+    if compact {
+        bitfield_len -= 1;
+    }
     let end = 2 + bitfield_len;
     if buf.len() < end {
         bail!("short reask partstatus bitfield ({count} parts)");
     }
     let bitfield = &buf[2..end];
-    let bitmap = (0..count)
+    let bitmap = (0..count.min(bitfield_len * 8))
         .map(|index| (bitfield[index / 8] >> (index % 8)) & 1 == 1)
         .collect();
-    Ok((Some(bitmap), &buf[end..]))
+    Ok((Some(bitmap), &buf[end..], compact))
 }
 
 /// Encodes the `OP_DIRECTCALLBACKREQ` body
@@ -197,6 +216,7 @@ pub(crate) fn encode_direct_callback_req(
 /// `>2` complete-source count) so an old peer never receives bytes it cannot
 /// parse.
 pub(crate) fn encode_reask_file_ping(
+    file_size: Option<u64>,
     file_hash: &Ed2kHash,
     part_status: Option<&[bool]>,
     complete_source_count: u16,
@@ -205,7 +225,7 @@ pub(crate) fn encode_reask_file_ping(
     let mut body = Vec::with_capacity(16 + 4);
     body.extend_from_slice(&file_hash.0);
     if sender_udp_version > 3 {
-        body.extend_from_slice(&encode_part_status(part_status));
+        body.extend_from_slice(&encode_part_status(part_status, file_size));
     }
     if sender_udp_version > 2 {
         body.extend_from_slice(&complete_source_count.to_le_bytes());
@@ -223,7 +243,7 @@ pub(crate) fn decode_reask_file_ping(body: &[u8], sender_udp_version: u8) -> Res
     let mut rest = &body[16..];
     let mut part_status = None;
     if sender_udp_version > 3 {
-        let (bitmap, tail) = decode_part_status(rest)?;
+        let (bitmap, tail, _) = decode_part_status(rest, size_of::<u16>())?;
         part_status = bitmap;
         rest = tail;
     }
@@ -244,13 +264,14 @@ pub(crate) fn decode_reask_file_ping(body: &[u8], sender_udp_version: u8) -> Res
 /// Encodes the `OP_REASKACK` body. `peer_udp_version` is the *downloader's*
 /// version (we are the uploader answering): it gates the leading partstatus.
 pub(crate) fn encode_reask_ack(
+    file_size: Option<u64>,
     part_status: Option<&[bool]>,
     queue_position: u16,
     peer_udp_version: u8,
 ) -> Vec<u8> {
     let mut body = Vec::new();
     if peer_udp_version > 3 {
-        body.extend_from_slice(&encode_part_status(part_status));
+        body.extend_from_slice(&encode_part_status(part_status, file_size));
     }
     body.extend_from_slice(&queue_position.to_le_bytes());
     body
@@ -261,12 +282,13 @@ pub(crate) fn encode_reask_ack(
 pub(crate) fn decode_reask_ack(body: &[u8], our_udp_version: u8) -> Result<ReaskAck> {
     let mut rest = body;
     let part_status = if our_udp_version > 3 {
-        let (bitmap, tail) = decode_part_status(rest)?;
+        let (bitmap, tail, compact) = decode_part_status(rest, size_of::<u16>())?;
         rest = tail;
-        bitmap.map_or(
-            ReaskAckPartStatus::CompleteSource,
-            ReaskAckPartStatus::Bitmap,
-        )
+        match bitmap {
+            None => ReaskAckPartStatus::CompleteSource,
+            Some(parts) if compact => ReaskAckPartStatus::CompactBitmap(parts),
+            Some(parts) => ReaskAckPartStatus::Bitmap(parts),
+        }
     } else {
         ReaskAckPartStatus::NotIncluded
     };
@@ -283,6 +305,7 @@ pub(crate) fn decode_reask_ack(body: &[u8], our_udp_version: u8) -> Result<Reask
 /// Encodes the `OP_REASKCALLBACKUDP` body: `buddy_id16` + `file_hash16` + the same
 /// `sender_udp_version`-gated partstatus/complete-count tail as `OP_REASKFILEPING`.
 pub(crate) fn encode_reask_callback_udp(
+    file_size: Option<u64>,
     buddy_id: &Ed2kHash,
     file_hash: &Ed2kHash,
     part_status: Option<&[bool]>,
@@ -293,7 +316,7 @@ pub(crate) fn encode_reask_callback_udp(
     body.extend_from_slice(&buddy_id.0);
     body.extend_from_slice(&file_hash.0);
     if sender_udp_version > 3 {
-        body.extend_from_slice(&encode_part_status(part_status));
+        body.extend_from_slice(&encode_part_status(part_status, file_size));
     }
     if sender_udp_version > 2 {
         body.extend_from_slice(&complete_source_count.to_le_bytes());
@@ -371,19 +394,21 @@ mod tests {
         let parts = [
             true, true, false, true, false, false, false, false, false, true,
         ];
-        let encoded = encode_part_status(Some(&parts));
+        let encoded = encode_part_status(Some(&parts), None);
         assert_eq!(encoded[0..2], 10u16.to_le_bytes());
         assert_eq!(encoded[2], 0b0000_1011);
         assert_eq!(encoded[3], 0b0000_0010);
-        let (decoded, rest) = decode_part_status(&encoded).unwrap();
+        let (decoded, rest, compact) = decode_part_status(&encoded, 0).unwrap();
+        assert!(!compact);
         assert_eq!(decoded.unwrap(), parts);
         assert!(rest.is_empty());
     }
 
     #[test]
     fn part_status_none_is_u16_zero() {
-        assert_eq!(encode_part_status(None), vec![0, 0]);
-        let (decoded, rest) = decode_part_status(&[0, 0, 0xAB]).unwrap();
+        assert_eq!(encode_part_status(None, None), vec![0, 0]);
+        let (decoded, rest, compact) = decode_part_status(&[0, 0, 0xAB], 0).unwrap();
+        assert!(!compact);
         assert!(decoded.is_none());
         assert_eq!(rest, &[0xAB]);
     }
@@ -391,7 +416,7 @@ mod tests {
     #[test]
     fn reask_file_ping_v4_round_trip_with_partstatus_and_count() {
         let parts = [true, false, true];
-        let body = encode_reask_file_ping(&hash(), Some(&parts), 7, 4);
+        let body = encode_reask_file_ping(None, &hash(), Some(&parts), 7, 4);
         let decoded = decode_reask_file_ping(&body, 4).unwrap();
         assert_eq!(decoded.file_hash, hash());
         assert_eq!(decoded.part_status.unwrap(), parts);
@@ -399,8 +424,59 @@ mod tests {
     }
 
     #[test]
+    fn version_four_exact_part_geometry_keeps_reask_and_ack_suffixes_aligned() {
+        use crate::ed2k_transfer::ED2K_PART_SIZE;
+
+        for (data_parts, wire_bits) in [(2, 0b101), (8, 0b001)] {
+            let file_size = Some(data_parts as u64 * ED2K_PART_SIZE);
+            let mut parts = vec![false; data_parts];
+            parts[0] = true;
+            let expected_tail = [data_parts as u8 + 1, 0, wire_bits, 0x34, 0x12];
+            let ping = encode_reask_file_ping(file_size, &hash(), Some(&parts), 0x1234, 4);
+            let relay =
+                encode_reask_callback_udp(file_size, &buddy(), &hash(), Some(&parts), 0x1234, 4);
+            let ack = encode_reask_ack(file_size, Some(&parts), 0x1234, 4);
+            assert_eq!(&ping[16..], &expected_tail);
+            assert_eq!(
+                decode_reask_callback_udp(&relay).unwrap().forwarded_tail,
+                ping
+            );
+            assert_eq!(ack, expected_tail);
+
+            let mut formats = vec![(ping.clone(), ack.clone(), data_parts == 8)];
+            if data_parts == 8 {
+                let mut wide_ping = ping;
+                wide_ping.insert(19, 1);
+                let mut wide_ack = ack;
+                wide_ack.insert(3, 1);
+                formats.push((wide_ping, wide_ack, false));
+            }
+            parts.push(true);
+            for (ping, ack, compact) in formats {
+                let expected_parts = if compact {
+                    &parts[..data_parts]
+                } else {
+                    &parts
+                };
+                let ping = decode_reask_file_ping(&ping, 4).unwrap();
+                assert_eq!(ping.complete_source_count, Some(0x1234));
+                assert_eq!(ping.part_status.as_deref(), Some(expected_parts));
+                let ack = decode_reask_ack(&ack, 4).unwrap();
+                assert_eq!(ack.queue_position, 0x1234);
+                assert_eq!(ack.part_status.wire_part_count(), Some(data_parts + 1));
+                let expected = if compact {
+                    ReaskAckPartStatus::CompactBitmap(expected_parts.to_vec())
+                } else {
+                    ReaskAckPartStatus::Bitmap(expected_parts.to_vec())
+                };
+                assert_eq!(ack.part_status, expected);
+            }
+        }
+    }
+
+    #[test]
     fn reask_file_ping_v3_has_count_but_no_partstatus() {
-        let body = encode_reask_file_ping(&hash(), Some(&[true]), 2, 3);
+        let body = encode_reask_file_ping(None, &hash(), Some(&[true]), 2, 3);
         assert_eq!(body.len(), 16 + 2); // hash + u16 count only
         let decoded = decode_reask_file_ping(&body, 3).unwrap();
         assert!(decoded.part_status.is_none());
@@ -409,7 +485,7 @@ mod tests {
 
     #[test]
     fn reask_file_ping_v2_is_hash_only() {
-        let body = encode_reask_file_ping(&hash(), Some(&[true]), 9, 2);
+        let body = encode_reask_file_ping(None, &hash(), Some(&[true]), 9, 2);
         assert_eq!(body, hash().0);
         let decoded = decode_reask_file_ping(&body, 2).unwrap();
         assert_eq!(decoded.file_hash, hash());
@@ -419,7 +495,7 @@ mod tests {
 
     #[test]
     fn reask_file_ping_v1_is_hash_only() {
-        let body = encode_reask_file_ping(&hash(), Some(&[true]), 9, 1);
+        let body = encode_reask_file_ping(None, &hash(), Some(&[true]), 9, 1);
         assert_eq!(body, hash().0);
         let decoded = decode_reask_file_ping(&body, 1).unwrap();
         assert_eq!(decoded.file_hash, hash());
@@ -430,7 +506,7 @@ mod tests {
     #[test]
     fn reask_ack_v4_round_trip() {
         let parts = [false, true, true, false, true];
-        let body = encode_reask_ack(Some(&parts), 42, 4);
+        let body = encode_reask_ack(None, Some(&parts), 42, 4);
         let decoded = decode_reask_ack(&body, 4).unwrap();
         assert_eq!(
             decoded.part_status,
@@ -441,7 +517,7 @@ mod tests {
 
     #[test]
     fn reask_ack_v2_is_position_only() {
-        let body = encode_reask_ack(Some(&[true]), 5, 2);
+        let body = encode_reask_ack(None, Some(&[true]), 5, 2);
         assert_eq!(body, 5u16.to_le_bytes());
         let decoded = decode_reask_ack(&body, 2).unwrap();
         assert_eq!(decoded.part_status, ReaskAckPartStatus::NotIncluded);
@@ -450,7 +526,7 @@ mod tests {
 
     #[test]
     fn reask_ack_v1_is_position_only() {
-        let body = encode_reask_ack(Some(&[true]), 5, 1);
+        let body = encode_reask_ack(None, Some(&[true]), 5, 1);
         assert_eq!(body, 5u16.to_le_bytes());
         let decoded = decode_reask_ack(&body, 1).unwrap();
         assert_eq!(decoded.part_status, ReaskAckPartStatus::NotIncluded);
@@ -459,7 +535,7 @@ mod tests {
 
     #[test]
     fn reask_ack_v4_zero_part_count_is_complete_source() {
-        let body = encode_reask_ack(None, 7, 4);
+        let body = encode_reask_ack(None, None, 7, 4);
         let decoded = decode_reask_ack(&body, 4).unwrap();
         assert_eq!(decoded.part_status, ReaskAckPartStatus::CompleteSource);
         assert_eq!(decoded.part_status.wire_part_count(), Some(0));
@@ -470,7 +546,7 @@ mod tests {
     fn short_bodies_are_rejected() {
         assert!(decode_reask_file_ping(&[0u8; 4], 4).is_err());
         assert!(decode_reask_ack(&[], 2).is_err());
-        assert!(decode_part_status(&[1]).is_err());
+        assert!(decode_part_status(&[1], 0).is_err());
         assert!(decode_reask_callback_udp(&[0u8; 20]).is_err()); // < 32 (two hashes)
     }
 
@@ -484,7 +560,7 @@ mod tests {
     #[test]
     fn reask_callback_udp_v4_round_trip_prepends_buddy_id() {
         let parts = [true, false, false, true];
-        let body = encode_reask_callback_udp(&buddy(), &hash(), Some(&parts), 5, 4);
+        let body = encode_reask_callback_udp(None, &buddy(), &hash(), Some(&parts), 5, 4);
         // buddy(16) + file(16) + partstatus(u16 count + 1 byte) + count(u16).
         assert_eq!(&body[..16], &buddy().0);
         assert_eq!(&body[16..32], &hash().0);
@@ -497,7 +573,7 @@ mod tests {
 
     #[test]
     fn reask_callback_udp_low_version_is_two_hashes_only() {
-        let body = encode_reask_callback_udp(&buddy(), &hash(), Some(&[true]), 9, 2);
+        let body = encode_reask_callback_udp(None, &buddy(), &hash(), Some(&[true]), 9, 2);
         assert_eq!(body.len(), 32); // udp_version 2: no tail
         let decoded = decode_reask_callback_udp(&body).unwrap();
         assert_eq!(decoded.buddy_id, buddy());

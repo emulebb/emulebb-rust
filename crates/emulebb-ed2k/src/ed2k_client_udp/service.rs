@@ -177,6 +177,8 @@ impl ReaskTickPacing<'_> {
 /// Transfer-level inputs the tick needs for one file's reask pings.
 #[derive(Debug, Clone)]
 pub(crate) struct TransferReaskInfo {
+    /// Known file geometry for the version-4 part count.
+    pub file_size: Option<u64>,
     /// Our part availability for the file (`None` = no partfile / complete).
     pub part_status: Option<Vec<bool>>,
     /// Our reported complete-source count for the file.
@@ -566,6 +568,7 @@ impl ReaskService {
             }
             let info = info_for(&file_hash);
             for send in set.due_datagrams(
+                info.file_size,
                 now,
                 info.part_status.as_deref(),
                 info.complete_source_count,

@@ -100,6 +100,7 @@ pub(crate) fn encode_reask_callback_tcp_relay(
 /// [`build_reask_callback_udp_datagram`] enforces this.
 #[must_use]
 pub(super) fn build_downloader_callback_origination(
+    file_size: Option<u64>,
     source: &ReaskSource,
     our_part_status: Option<&[bool]>,
     complete_source_count: u16,
@@ -112,6 +113,7 @@ pub(super) fn build_downloader_callback_origination(
     // (oracle UDPReaskForDownload buddy branch: `GetUDPVersion()` of the
     // source client, not ours).
     let datagram = build_reask_callback_udp_packet(
+        file_size,
         &wire_buddy_id,
         &source.file_hash,
         our_part_status,
@@ -243,7 +245,7 @@ mod tests {
             published.buddy_id,
         );
         let (destination, datagram) =
-            build_downloader_callback_origination(&source, None, 0).unwrap();
+            build_downloader_callback_origination(None, &source, None, 0).unwrap();
 
         assert_eq!(
             destination,

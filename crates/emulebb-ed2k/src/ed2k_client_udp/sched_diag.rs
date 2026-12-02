@@ -314,6 +314,7 @@ mod tests {
             source_endpoint: identity().source_udp_endpoint,
             destination: "198.51.100.30:5000".parse().unwrap(),
             datagram: build_reask_callback_udp_packet(
+                None,
                 &Ed2kHash::from_bytes([0x22; 16]),
                 &file_hash(),
                 None,
