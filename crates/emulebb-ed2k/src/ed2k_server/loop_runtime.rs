@@ -1096,9 +1096,9 @@ mod tests {
         ed2k_server::{
             Ed2kBackgroundSearchInterrupted, Ed2kServerConnectMode, Ed2kServerControlHandle,
             Ed2kServerListEventReceiver, Ed2kServerSearchHandle, OP_IDCHANGE, OP_LOGINREQUEST,
-            OP_SEARCHREQUEST, OP_SERVERLIST, ed2k_server_control_channel,
-            ed2k_server_list_event_channel, encode_packet, new_ed2k_server_search_channel,
-            search_keyword_via_background_session,
+            OP_SEARCHREQUEST, OP_SERVERIDENT, OP_SERVERLIST, OP_SERVERMESSAGE,
+            ed2k_server_control_channel, ed2k_server_list_event_channel, encode_packet,
+            new_ed2k_server_search_channel, search_keyword_via_background_session,
         },
         ed2k_tcp::{Ed2kHelloIdentity, ed2k_callback_session_channel},
         ed2k_transfer::IndexedSharedCatalog,
@@ -1547,6 +1547,7 @@ mod tests {
         let losing_endpoint = losing_listener.local_addr().unwrap();
         let winning_listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
         let winning_endpoint = winning_listener.local_addr().unwrap();
+        let (loser_sent, loser_sent_rx) = oneshot::channel();
         let losing_server = tokio::spawn(async move {
             let mut stream = accept_login(losing_listener).await;
             let mut server_list = vec![1, 192, 0, 2, 44];
@@ -1555,11 +1556,15 @@ mod tests {
                 .write_all(&encode_packet(OP_SERVERLIST, &server_list, false).unwrap())
                 .await
                 .unwrap();
+            send_pre_login_metadata(&mut stream, "Losing server", "0.0", "loser.example").await;
+            let _ = loser_sent.send(());
             drain_until_closed(stream).await;
         });
         let winning_id = u32::from_le_bytes([0x44, 0x33, 0x22, 0x11]);
         let winning_server = tokio::spawn(async move {
             let mut stream = accept_login(winning_listener).await;
+            loser_sent_rx.await.unwrap();
+            send_pre_login_metadata(&mut stream, "Winning server", "1.0", "winner.example").await;
             establish_login_with_id(&mut stream, winning_id).await;
             drain_until_closed(stream).await;
         });
@@ -1583,6 +1588,34 @@ mod tests {
                 endpoint: winning_endpoint.to_string(),
             })
         );
+        assert_eq!(
+            timeout(Duration::from_secs(2), runtime.events.recv())
+                .await
+                .expect("winning pre-login banner should publish metadata"),
+            Some(Ed2kServerListEvent::MetadataUpdated {
+                endpoint: winning_endpoint.to_string(),
+                udp_evidence: None,
+                name: None,
+                description: None,
+                dynamic_host: Some("winner.example".to_string()),
+                version: Some("1.0".to_string()),
+                auxiliary_ports: Vec::new(),
+            })
+        );
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let state = runtime.state.read().await;
+                if state.server_name.as_deref() == Some("Winning server") {
+                    assert_eq!(state.server_version.as_deref(), Some("1.0"));
+                    assert_eq!(state.server_dynamic_host.as_deref(), Some("winner.example"));
+                    break;
+                }
+                drop(state);
+                tokio::time::sleep(PARALLEL_ATTEMPT_POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("winning pre-login identity should reach the public state");
         assert!(
             timeout(Duration::from_millis(250), runtime.events.recv())
                 .await
@@ -1603,6 +1636,33 @@ mod tests {
                 .expect("parallel test server should observe connection closure")
                 .unwrap();
         }
+    }
+
+    async fn send_pre_login_metadata(
+        stream: &mut TcpStream,
+        name: &str,
+        version: &str,
+        host: &str,
+    ) {
+        let mut ident = vec![0; 22];
+        ident.extend_from_slice(&1u32.to_le_bytes());
+        super::super::tag_codec::push_short_string_tag(
+            &mut ident,
+            super::super::ST_SERVERNAME,
+            name,
+            crate::ed2k_string::Ed2kStringEncoding::from_unicode_support(true),
+        );
+        stream
+            .write_all(&encode_packet(OP_SERVERIDENT, &ident, false).unwrap())
+            .await
+            .unwrap();
+        let message = format!("server version {version}\n[emDynIP: {host}]");
+        let mut payload = u16::try_from(message.len()).unwrap().to_le_bytes().to_vec();
+        payload.extend_from_slice(message.as_bytes());
+        stream
+            .write_all(&encode_packet(OP_SERVERMESSAGE, &payload, false).unwrap())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

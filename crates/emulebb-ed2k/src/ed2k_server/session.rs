@@ -31,6 +31,7 @@ use super::offer_policy::{
     OFFER_FILES_LEGACY_MIN_INTERVAL, OFFER_FILES_NEGOTIATION_WAIT,
     OfferFilesCapabilityAdvertisement, OfferFilesPolicy,
 };
+use super::packet_handler::PendingServerMetadata;
 use super::startup::OfferedFileEntry;
 use super::{
     EMULE_ENCRYPTION_METHOD_OBFUSCATION, EMULE_TCP_CRYPT_MAGIC_REQUESTER,
@@ -173,6 +174,7 @@ pub(super) struct ServerSession {
     /// non-zero `OP_IDCHANGE` accepts the login.
     pub(super) pending_login_deadline: Option<Instant>,
     pub(super) login_accepted: bool,
+    pub(super) pending_metadata: PendingServerMetadata,
     pub(super) probe_search_state: ProbeSearchState,
     pub(super) callback_requests: BackgroundCallbackRequests,
     pub(super) offer_files_sent: bool,
@@ -426,6 +428,7 @@ impl ServerSession {
             send_cipher: None,
             pending_login_deadline: Some(pending_login_deadline),
             login_accepted: false,
+            pending_metadata: PendingServerMetadata::default(),
             probe_search_state: ProbeSearchState::NotStarted,
             callback_requests: BackgroundCallbackRequests::default(),
             offer_files_sent: false,
@@ -470,6 +473,7 @@ impl ServerSession {
             send_cipher: None,
             pending_login_deadline: None,
             login_accepted: false,
+            pending_metadata: PendingServerMetadata::default(),
             probe_search_state: ProbeSearchState::NotStarted,
             callback_requests: BackgroundCallbackRequests::default(),
             offer_files_sent: false,
