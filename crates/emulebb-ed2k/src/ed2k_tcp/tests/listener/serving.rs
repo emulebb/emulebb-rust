@@ -475,6 +475,121 @@ async fn listener_file_status_respects_stock_large_file_capability() {
 }
 
 #[tokio::test]
+async fn listener_refuses_filename_part_count_mismatches_and_keeps_connection() {
+    let root = unique_test_dir("ed2k-filename-part-count-refusal");
+    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let file_size = 2 * ED2K_PART_SIZE + 1;
+    let part = vec![0x41; ED2K_PART_SIZE as usize];
+    let part_hash: [u8; 16] = Md4::digest(&part).into();
+    let part_hashes = vec![part_hash, part_hash, Md4::digest([0]).into()];
+    let mut file_hasher = Md4::new();
+    for part_hash in &part_hashes {
+        file_hasher.update(part_hash);
+    }
+    let hash = Ed2kHash::from_bytes(file_hasher.finalize().into());
+    let job = crate::ed2k_transfer::test_support::admit_download_job(
+        &runtime,
+        hash,
+        "partial.bin".to_string(),
+        file_size,
+    );
+    runtime.ensure_job(&job).await.unwrap();
+    runtime
+        .store_md4_hashset(job.token, part_hashes)
+        .await
+        .unwrap();
+    runtime.store_piece_data(job.token, 0, &part).await.unwrap();
+    assert!(
+        runtime
+            .local_file_request_entry(&hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    for version in [1, 2] {
+        let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let server = spawn_single_listener_connection(
+            listener,
+            test_dht().await,
+            Arc::new(RwLock::new(Ed2kServerState::default())),
+            Arc::new(Mutex::new(KadFirewallState::default())),
+            listener_secure_ident(),
+            Arc::clone(&runtime),
+            listener_hello_identity(),
+        );
+        let mut hello = encode_hello_request(&peer_hello_identity());
+        let misc_header = [TAGTYPE_UINT32, 1, 0, CT_EMULE_MISCOPTIONS1];
+        let version_byte = hello
+            .windows(4)
+            .position(|part| part == misc_header)
+            .unwrap()
+            + 5;
+        hello[version_byte] = (hello[version_byte] & 0xf0) | version;
+        let mut stream = TcpStream::connect(peer_addr).await.unwrap();
+        stream.write_all(&hello).await.unwrap();
+        read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+        read_until_opcode(&mut stream, OP_EMULEPROT, OP_SECIDENTSTATE).await;
+
+        for (protocol, opcode, expected_reply) in [
+            (OP_EDONKEYPROT, OP_REQUESTFILENAME, OP_REQFILENAMEANSWER),
+            (OP_EMULEPROT, OP_MULTIPACKET, OP_MULTIPACKETANSWER),
+            (OP_EMULEPROT, OP_MULTIPACKET_EXT, OP_MULTIPACKETANSWER),
+            (OP_EMULEPROT, OP_MULTIPACKET_EXT2, OP_MULTIPACKETANSWER_EXT2),
+        ] {
+            let request = |part_count: u16| {
+                let mut payload = Vec::new();
+                if opcode == OP_MULTIPACKET_EXT2 {
+                    Ed2kFileIdentifier {
+                        file_hash: hash,
+                        file_size: Some(file_size),
+                        aich_root: None,
+                    }
+                    .encode_into(&mut payload);
+                } else {
+                    payload.extend_from_slice(&hash.0);
+                    if opcode == OP_MULTIPACKET_EXT {
+                        payload.extend_from_slice(&file_size.to_le_bytes());
+                    }
+                }
+                if protocol == OP_EMULEPROT {
+                    payload.extend_from_slice(&[OP_SETREQFILEID, OP_REQUESTFILENAME]);
+                }
+                payload.extend_from_slice(&part_count.to_le_bytes());
+                payload.push(0);
+                if version == 2 {
+                    payload.extend_from_slice(&0u16.to_le_bytes());
+                }
+                encode_packet(protocol, opcode, &payload)
+            };
+            stream.write_all(&request(2)).await.unwrap();
+            let refused = tokio::time::timeout(Duration::from_secs(5), read_packet(&mut stream))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("missing refusal for version {version}, opcode {opcode:#04x}")
+                });
+            assert_eq!(refused, encode_file_req_ans_nofil(&hash));
+
+            stream.write_all(&request(3)).await.unwrap();
+            let accepted = tokio::time::timeout(Duration::from_secs(5), read_packet(&mut stream))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("missing answer for version {version}, opcode {opcode:#04x}")
+                });
+            assert_eq!((accepted[0], accepted[5]), (protocol, expected_reply));
+            assert!(
+                accepted
+                    .windows(b"partial.bin".len())
+                    .any(|part| part == b"partial.bin")
+            );
+        }
+        drop(stream);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn listener_distinguishes_unknown_filename_and_empty_partial_status() {
     let root = unique_test_dir("ed2k-standalone-file-status");
     let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());

@@ -338,8 +338,13 @@ fn request_filename_ext_info_accepts_stock_no_status_sentinel() {
 
 #[test]
 fn request_filename_ext_info_rejects_wrong_count_and_truncation() {
+    use crate::ed2k_tcp::codec::FilenamePartCountMismatch;
+
     let file_size = ED2K_PART_SIZE * 2;
-    assert!(decode_request_filename_ext_info(&[2, 0, 0, 0, 0], file_size, 2).is_err());
+    let mismatch = decode_request_filename_ext_info(&[2, 0, 0, 0, 0], file_size, 2).unwrap_err();
+    assert!(mismatch.is::<FilenamePartCountMismatch>());
+    let truncated = decode_request_filename_ext_info(&[2, 0, 0, 0], file_size, 2).unwrap_err();
+    assert!(!truncated.is::<FilenamePartCountMismatch>());
     assert!(decode_request_filename_ext_info(&[3, 0, 0, 0], file_size, 2).is_err());
     assert!(decode_request_filename_ext_info(&[0, 0, 0], file_size, 2).is_err());
 }

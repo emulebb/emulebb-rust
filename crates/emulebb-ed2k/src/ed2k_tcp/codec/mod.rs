@@ -467,6 +467,24 @@ struct FilenameRequestExtLayout {
     header_len: usize,
 }
 
+#[derive(Debug)]
+pub(super) struct FilenamePartCountMismatch {
+    declared: usize,
+    expected: usize,
+}
+
+impl std::fmt::Display for FilenamePartCountMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "OP_REQUESTFILENAME part count mismatch {} expected {}",
+            self.declared, self.expected
+        )
+    }
+}
+
+impl std::error::Error for FilenamePartCountMismatch {}
+
 impl FilenameRequestExtLayout {
     fn compact_end(&self) -> usize {
         self.header_len + self.bitmap_len + self.count_len
@@ -532,14 +550,14 @@ fn filename_request_ext_layout(
     // ext-info partstatus carries m_iED2KPartCount (size/PARTSIZE+1), not the
     // data-part count.
     let expected_parts = usize::from(ed2k_part_count(file_size));
-    if part_count != 0 && part_count != expected_parts {
-        anyhow::bail!(
-            "OP_REQUESTFILENAME part count mismatch {} expected {}",
-            part_count,
-            expected_parts
-        );
-    }
-    let data_parts = file_size.div_ceil(ED2K_PART_SIZE).min(part_count as u64) as usize;
+    let mismatched = part_count != 0 && part_count != expected_parts;
+    // WHY: check the minimum bitmap width of the declared geometry before
+    // refusing it. One declared slot may be the virtual EOF part.
+    let data_parts = if mismatched {
+        part_count.saturating_sub(1).max(1)
+    } else {
+        file_size.div_ceil(ED2K_PART_SIZE).min(part_count as u64) as usize
+    };
     let layout = FilenameRequestExtLayout {
         part_count,
         bitmap_len: data_parts.div_ceil(8),
@@ -553,6 +571,13 @@ fn filename_request_ext_layout(
             payload.len(),
             expected_len
         );
+    }
+    if mismatched {
+        return Err(FilenamePartCountMismatch {
+            declared: part_count,
+            expected: expected_parts,
+        }
+        .into());
     }
     Ok(layout)
 }

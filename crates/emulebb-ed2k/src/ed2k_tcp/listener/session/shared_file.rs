@@ -23,8 +23,9 @@ use crate::{
 };
 
 use super::super::super::codec::{
-    MAX_SOURCE_EXCHANGE_ENTRIES, SourceExchangePeer, decode_exact_file_hash_payload,
-    decode_file_hash_payload, decode_hashset_request2, decode_multipacket_filename_ext_info,
+    FilenamePartCountMismatch, MAX_SOURCE_EXCHANGE_ENTRIES, RequestFilenameExtInfo,
+    SourceExchangePeer, decode_exact_file_hash_payload, decode_file_hash_payload,
+    decode_hashset_request2, decode_multipacket_filename_ext_info,
     decode_request_filename_ext_info, decode_request_sources_payload, encode_aich_file_hash_answer,
     encode_answer_sources2, encode_file_desc, encode_file_req_ans_nofil, encode_file_status,
     encode_hashset_answer, encode_hashset_answer2, encode_multipacket_answer,
@@ -175,11 +176,22 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_ext2_request(
         remaining = rest;
         match sub_opcode {
             OP_REQUESTFILENAME => {
-                let (ext_info, rest) = decode_multipacket_filename_ext_info(
+                let decoded = decode_multipacket_filename_ext_info(
                     remaining,
                     shared.file_size,
                     peer.extended_requests_version,
-                )?;
+                );
+                let Some((ext_info, rest)) = resolve_filename_ext_info(
+                    decoded,
+                    transport,
+                    peer_addr,
+                    &requested,
+                    requester_file_state,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
                 remaining = rest;
                 *requester_file_state = Some(RequesterFileState {
                     file_hash: requested,
@@ -317,11 +329,22 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_request(
         remaining = rest;
         match sub_opcode {
             OP_REQUESTFILENAME => {
-                let (ext_info, rest) = decode_multipacket_filename_ext_info(
+                let decoded = decode_multipacket_filename_ext_info(
                     remaining,
                     shared.file_size,
                     peer.extended_requests_version,
-                )?;
+                );
+                let Some((ext_info, rest)) = resolve_filename_ext_info(
+                    decoded,
+                    transport,
+                    peer_addr,
+                    &requested,
+                    requester_file_state,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
                 remaining = rest;
                 *requester_file_state = Some(RequesterFileState {
                     file_hash: requested,
@@ -411,11 +434,22 @@ pub(in crate::ed2k_tcp) async fn handle_request_filename(
         // subsequent status request owns the file-not-found response.
         return Ok(None);
     };
-    let (ext_info, remaining) = decode_request_filename_ext_info(
+    let decoded = decode_request_filename_ext_info(
         &payload[16..],
         shared.file_size,
         peer.extended_requests_version,
-    )?;
+    );
+    let Some((ext_info, remaining)) = resolve_filename_ext_info(
+        decoded,
+        transport,
+        peer_addr,
+        &requested,
+        requester_file_state,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
     if !remaining.is_empty() {
         anyhow::bail!(
             "unexpected trailing OP_REQUESTFILENAME bytes {}",
@@ -961,6 +995,37 @@ fn shared_aich_root(shared: &Ed2kSharedEntry) -> Option<[u8; 20]> {
         .as_deref()
         .and_then(|root| hex::decode(root).ok())
         .and_then(|bytes| bytes.try_into().ok())
+}
+
+async fn resolve_filename_ext_info<'a>(
+    decoded: Result<(RequestFilenameExtInfo, &'a [u8])>,
+    transport: &mut Ed2kTransport,
+    peer_addr: SocketAddr,
+    requested: &Ed2kHash,
+    requester_file_state: &mut Option<RequesterFileState>,
+) -> Result<Option<(RequestFilenameExtInfo, &'a [u8])>> {
+    match decoded {
+        Ok(decoded) => Ok(Some(decoded)),
+        Err(error) if error.is::<FilenamePartCountMismatch>() => {
+            // WHY: stock refuses the file and discards its part status while
+            // keeping the connection available for the next request.
+            if requester_file_state
+                .as_ref()
+                .is_some_and(|state| state.file_hash == *requested)
+            {
+                *requester_file_state = None;
+            }
+            send_nofile(
+                transport,
+                peer_addr,
+                requested,
+                "filename_part_count_mismatch",
+            )
+            .await?;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn send_nofile(
