@@ -292,9 +292,19 @@ pub(crate) fn select_kad_download_size(
 /// mark, colon, semicolon, backslash, slash and double-quote. Every other
 /// character (letters, digits and symbols such as `'`, `&`, `#`, `@`, `+`, `=`,
 /// `~`) is kept inside a keyword, exactly as `CSearchManager::GetWords`.
-const INV_KAD_KEYWORD_CHARS: &str = " ()[]{}<>,._-!?:;\\/\"";
+pub(crate) const INV_KAD_KEYWORD_CHARS: &str = " ()[]{}<>,._-!?:;\\/\"";
 
 pub(crate) fn significant_keyword_words(query: &str) -> Vec<String> {
+    let words = kad_keyword_words(query);
+    if words.is_empty() {
+        vec![kad_keyword_lowercase(query)]
+    } else {
+        words
+    }
+}
+
+/// Return the stock Kad keyword list, without a fallback for empty input.
+pub(crate) fn kad_keyword_words(query: &str) -> Vec<String> {
     // Mirror `CSearchManager::GetWords` (SearchManager.cpp:260-287): split on the
     // `INV_KAD_KEYWORD_CHARS` separators only, keep tokens whose UTF-8 byte
     // length is >= 3 (the oracle's `KadGetKeywordBytes(sWord).GetLength() >= 3`
@@ -333,11 +343,7 @@ pub(crate) fn significant_keyword_words(query: &str) -> Vec<String> {
     {
         words.pop();
     }
-    if words.is_empty() {
-        vec![kad_keyword_lowercase(query)]
-    } else {
-        words
-    }
+    words
 }
 
 pub(crate) fn significant_keyword_words_unique(query: &str) -> Vec<String> {

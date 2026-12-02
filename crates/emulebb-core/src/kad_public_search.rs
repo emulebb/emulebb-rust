@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
 use emulebb_ed2k::ed2k_server::{encode_kad_search_expression, flat_and_search_terms};
-use emulebb_kad_dht::{DhtNode, RpcWorkClass};
+use emulebb_kad_dht::{DhtNode, RpcWorkClass, SearchResult as KadSearchResult};
 use emulebb_kad_proto::{NodeId, SearchKeyReq, matches_restrictive_keyword_payload};
 use md4::{Digest, Md4};
 use tokio_stream::StreamExt;
@@ -12,10 +12,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     KadAichSearchVotes, SearchCreate,
+    ed2k_sources::{INV_KAD_KEYWORD_CHARS, kad_keyword_lowercase, kad_keyword_words},
     search_query::{search_criteria_from_request, search_result_from_kad},
 };
 
-const INVALID_KAD_KEYWORD_CHARS: &str = " ()[]{}<>,._-!?:;\\/\"";
 pub(crate) struct KadKeywordSearchOutcome {
     pub(crate) aich_votes: HashMap<String, KadAichSearchVotes>,
 }
@@ -50,7 +50,7 @@ pub(crate) async fn search_kad_keywords(
         });
     }
 
-    let search_request = kad_public_search_request(request)?;
+    let (search_request, primary_keyword) = kad_public_search_request(request)?;
     let target_hex = search_request.target.to_string();
     let restrictive_payload = search_request.restrictive_payload.clone();
     let mut stream = match dht
@@ -82,9 +82,7 @@ pub(crate) async fn search_kad_keywords(
 
     while let Some(result) = stream.next().await {
         let mut result = result;
-        result.names.retain(|name| {
-            matches_restrictive_keyword_payload(name, &result.tags, &restrictive_payload)
-        });
+        retain_matching_keyword_names(&mut result, &primary_keyword, &restrictive_payload);
         if result.names.is_empty() {
             continue;
         }
@@ -125,18 +123,36 @@ pub(crate) async fn search_kad_keywords(
     ))
 }
 
-fn kad_public_search_request(request: &SearchCreate) -> Result<SearchKeyReq> {
+fn retain_matching_keyword_names(
+    result: &mut KadSearchResult,
+    primary_keyword: &str,
+    restrictive_payload: &[u8],
+) {
+    result.names.retain(|name| {
+        // Stock checks the lookup keyword as a whole filename token before
+        // applying the independent restrictive expression.
+        kad_keyword_words(name)
+            .iter()
+            .any(|word| word == primary_keyword)
+            && (restrictive_payload.is_empty()
+                || matches_restrictive_keyword_payload(name, &result.tags, restrictive_payload))
+    });
+}
+
+fn kad_public_search_request(request: &SearchCreate) -> Result<(SearchKeyReq, String)> {
     let restrictive_payload =
         encode_kad_search_expression(&request.query, &search_criteria_from_request(request))?;
-    Ok(SearchKeyReq {
-        target: kad_public_search_keyword_target(&request.query)?,
+    let primary_keyword = kad_public_search_keyword(&request.query)?;
+    let request = SearchKeyReq {
+        target: keyword_hash_target(&primary_keyword),
         start_position: if restrictive_payload.is_empty() {
             0
         } else {
             0x8000
         },
         restrictive_payload,
-    })
+    };
+    Ok((request, primary_keyword))
 }
 
 pub(crate) fn kad_public_search_keyword(query: &str) -> Result<String> {
@@ -170,7 +186,7 @@ pub(crate) fn kad_public_search_keyword(query: &str) -> Result<String> {
                 && candidate.len() > keyword.len()
                 && !candidate
                     .chars()
-                    .any(|character| INVALID_KAD_KEYWORD_CHARS.contains(character))
+                    .any(|character| INV_KAD_KEYWORD_CHARS.contains(character))
             {
                 keyword = candidate;
             }
@@ -180,19 +196,15 @@ pub(crate) fn kad_public_search_keyword(query: &str) -> Result<String> {
     // not Rust's `str::to_lowercase()`, so the interactive search hashes the
     // primary keyword to the same md4 target eMule publishes it under — see
     // `ed2k_sources::kad_keyword_lowercase`.
-    let keyword = crate::ed2k_sources::kad_keyword_lowercase(keyword.trim());
+    let keyword = kad_keyword_lowercase(keyword.trim());
     ensure!(
         !keyword.is_empty()
             && !keyword
                 .chars()
-                .any(|char| INVALID_KAD_KEYWORD_CHARS.contains(char)),
+                .any(|char| INV_KAD_KEYWORD_CHARS.contains(char)),
         "invalid Kad search keyword"
     );
     Ok(keyword)
-}
-
-fn kad_public_search_keyword_target(query: &str) -> Result<NodeId> {
-    Ok(keyword_hash_target(&kad_public_search_keyword(query)?))
 }
 
 fn keyword_hash_target(first_word: &str) -> NodeId {
@@ -205,6 +217,7 @@ fn keyword_hash_target(first_word: &str) -> NodeId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emulebb_kad_proto::{Ed2kHash, Tag};
 
     fn request(query: &str) -> SearchCreate {
         SearchCreate {
@@ -275,8 +288,10 @@ mod tests {
         request.extension = "mp3".to_string();
         request.min_size_bytes = Some(u64::from(u32::MAX) + 1);
 
-        let encoded = kad_public_search_request(&request).unwrap();
+        let (encoded, primary_keyword) = kad_public_search_request(&request).unwrap();
 
+        assert_eq!(primary_keyword, "alpha");
+        assert_eq!(encoded.target, keyword_hash_target(&primary_keyword));
         assert_eq!(encoded.start_position, 0x8000);
         assert!(!encoded.restrictive_payload.is_empty());
         assert!(matches_restrictive_keyword_payload(
@@ -298,24 +313,53 @@ mod tests {
 
     #[test]
     fn restrictive_payload_selects_only_matching_alternate_names() {
-        let mut request = request("Alpha Beta");
+        let mut request = request("Rain Thunderstorm");
         request.extension = "mp3".to_string();
-        let payload = kad_public_search_request(&request)
-            .unwrap()
-            .restrictive_payload;
-        let tags = vec![emulebb_kad_proto::Tag::filesize(1_024)];
-        let mut names = vec![
-            "alpha beta.mp3".to_string(),
-            "alpha beta.exe".to_string(),
-            "unrelated.mp3".to_string(),
-            "ALPHA BETA.MP3".to_string(),
-        ];
+        let (wire_request, primary_keyword) = kad_public_search_request(&request).unwrap();
+        assert_eq!(primary_keyword, "thunderstorm");
+        assert_eq!(wire_request.target, keyword_hash_target(&primary_keyword));
+        let mut result = KadSearchResult::from_tags(
+            Ed2kHash::from_bytes([1; 16]),
+            vec![
+                Tag::filename("Rain Thunderstorm.mp3"),
+                Tag::filename("Rain MegaThunderstorm.mp3"),
+                Tag::filename("Rain Thunderstorm.exe"),
+                Tag::filename("Train_THUNDERSTORM.MP3"),
+                Tag::filesize(1_024),
+            ],
+        );
+        assert!(matches_restrictive_keyword_payload(
+            "Rain MegaThunderstorm.mp3",
+            &result.tags,
+            &wire_request.restrictive_payload
+        ));
 
-        names.retain(|name| matches_restrictive_keyword_payload(name, &tags, &payload));
+        retain_matching_keyword_names(
+            &mut result,
+            &primary_keyword,
+            &wire_request.restrictive_payload,
+        );
 
         assert_eq!(
-            names,
-            vec!["alpha beta.mp3".to_string(), "ALPHA BETA.MP3".to_string()]
+            result.names,
+            ["Rain Thunderstorm.mp3", "Train_THUNDERSTORM.MP3"]
         );
+    }
+
+    #[test]
+    fn plain_keyword_results_require_a_whole_stock_filename_token() {
+        let mut result = KadSearchResult::from_tags(
+            Ed2kHash::from_bytes([2; 16]),
+            vec![
+                Tag::filename("Rain.bin"),
+                Tag::filename("(rAIN)-live.bin"),
+                Tag::filename("Train.bin"),
+                Tag::filename("Rain+wind.bin"),
+            ],
+        );
+
+        retain_matching_keyword_names(&mut result, "rain", &[]);
+
+        assert_eq!(result.names, ["Rain.bin", "(rAIN)-live.bin"]);
     }
 }
