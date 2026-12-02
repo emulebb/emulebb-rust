@@ -43,6 +43,7 @@ export function SettingsView(props: {
 
   if (!props.settings || !props.surface || !fields) return <section class="panel card"><p class="empty">Settings are not loaded.</p></section>;
   const snapshot = props.settings;
+  const mappings = props.natStatus?.mappings?.length;
   const ready = fields.every((field) => draft[field.key]);
   const dirty = ready && JSON.stringify(draft) !== JSON.stringify(baseline);
   const errors = new Map<string, string>();
@@ -115,9 +116,14 @@ export function SettingsView(props: {
         <Metric label="Interface" value={props.networkStatus?.binding?.activeInterfaceName ?? "Default"} /></div>
     </div>
     <div class="settings-control-section" data-settings-section="nat" tabIndex={-1}><h3>NAT status</h3>
-      <div class="view-grid compact-grid"><Metric label="NAT" value={props.natStatus?.enabled ? "Enabled" : "Off"} />
-        <Metric label="Gateway" value={props.natStatus?.gatewayDiscovered ? "Discovered" : "Not discovered"} />
-        <Metric label="Mappings" value={String(props.natStatus?.mappings?.length ?? 0)} /></div>
+      <div class="view-grid compact-grid">
+        <Metric label="NAT" value={props.natStatus?.enabled === undefined ? "Unknown" : props.natStatus.enabled ? "Enabled" : "Off"} />
+        <Metric label="Gateway" value={props.natStatus?.gatewayDiscovered === undefined ? "Unknown"
+          : props.natStatus.gatewayDiscovered ? "Discovered" : "Not discovered"} />
+        <Metric label="Granted mappings" value={mappings?.toString() ?? "Unknown"} />
+        <Metric label="Inbound reachability" value={mappings ? "Unverified for mapped ports" : "Unknown"} />
+        <Metric label="Upstream NAT" value={upstreamNatStatus(props.natStatus)} />
+      </div>
         <button class="btn" type="button" onClick={() => void props.run(() => props.client.post("nat/operations/refresh"), "NAT refresh completed")}>Refresh NAT</button>
     </div>
     <div class="settings-control-section" data-settings-section="vpnGuard" tabIndex={-1}><h3>VPN Guard</h3>
@@ -140,6 +146,24 @@ export function SettingsView(props: {
         <button class="btn" type="button" aria-label={`Open ${item.uiSection}`} onClick={() => props.openSection(item.name)}>Open</button></div>)}
     </div></div>
   </section>;
+}
+
+function upstreamNatStatus(status: NatStatus | null): string {
+  const wanAddress = status?.gateway?.externalIp;
+  if (!status?.enabled || !status.gatewayDiscovered || !wanAddress || status.externalIpOverride) return "Unknown";
+
+  // Gateway observations and VPN egress probes do not prove the same inbound path.
+  if (status.observedExternalAddresses?.some((address) => address !== wanAddress)) return "Unknown";
+  if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(wanAddress)) return "Unknown";
+  const octets = wanAddress.split(".").map(Number);
+  if (octets.some((octet) => octet > 255)) return "Unknown";
+
+  const [first, second] = octets;
+  if (first === 100 && second >= 64 && second <= 127) return "Likely carrier NAT";
+  if (first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168)) {
+    return "Possible upstream NAT";
+  }
+  return "Unknown";
 }
 
 function fieldSchema(surface: SettingsSurface, key: string): Record<string, unknown> {

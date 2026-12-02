@@ -1,14 +1,14 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/preact";
 import { useState } from "preact/hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RestClient, RestError, type SettingsSnapshot } from "../../src/api";
+import { RestClient, RestError, type NatStatus, type SettingsSnapshot, type VpnGuardStatus } from "../../src/api";
 import { SettingsView } from "../../src/settings";
 import { savedSetting, setSetting } from "../../src/settingsModel";
 import { applySettingsFixture, settingsFixture, settingsSurfaceFixture } from "../fixtures/settings";
 
 afterEach(() => vi.restoreAllMocks());
 
-function mount(initial = settingsFixture()) {
+function mount(initial = settingsFixture(), natStatus: NatStatus | null = null, vpnGuardStatus: VpnGuardStatus | null = null) {
   const client = new RestClient();
   let current = initial;
   const patch = vi.spyOn(client, "patchSettings").mockImplementation(async (edit) => {
@@ -20,7 +20,7 @@ function mount(initial = settingsFixture()) {
   function Host() {
     const [snapshot, setSnapshot] = useState(initial);
     return <SettingsView settings={snapshot} surface={settingsSurfaceFixture}
-      networkStatus={null} natStatus={null} ipFilterStatus={null} vpnGuardStatus={null} focusedSection={null}
+      networkStatus={null} natStatus={natStatus} ipFilterStatus={null} vpnGuardStatus={vpnGuardStatus} focusedSection={null}
       client={client} run={async (operation) => { try { await operation(); } catch { /* Parent displays the same error. */ } }}
       onSettingsSaved={(next) => { saved(next); setSnapshot(next); }} openSection={() => undefined} />;
   }
@@ -30,6 +30,45 @@ function mount(initial = settingsFixture()) {
 const useCustom = (label: string) => fireEvent.click(screen.getByLabelText(`Use default for ${label}`));
 const fill = (label: string, value: string) => fireEvent.input(screen.getByLabelText(label, { exact: true }), { target: { value } });
 const save = () => fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
+
+describe("NAT status", () => {
+  it.each([
+    ["100.64.0.1", "Likely carrier NAT"],
+    ["100.127.255.254", "Likely carrier NAT"],
+    ["100.128.0.1", "Unknown"],
+    ["10.12.0.1", "Possible upstream NAT"],
+    ["172.16.0.1", "Possible upstream NAT"],
+    ["192.168.0.1", "Possible upstream NAT"],
+    ["100.64.1.256", "Unknown"],
+  ])("uses gateway WAN evidence for %s", (externalIp, expected) => {
+    mount(settingsFixture(), { enabled: true, gatewayDiscovered: true, gateway: { externalIp } });
+    expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent(expected);
+  });
+
+  it("counts a translated port as granted with unverified reachability", () => {
+    mount(settingsFixture(), { enabled: true, gatewayDiscovered: true,
+      mappings: [{ localAddr: "192.168.0.8:4662", externalAddr: "203.0.113.8:14662" }] });
+    expect(screen.getByText("Granted mappings").parentElement).toHaveTextContent("1");
+    expect(screen.getByText("Unverified for mapped ports")).toBeInTheDocument();
+    expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Unknown");
+  });
+
+  it.each<NatStatus>([
+    { observedExternalAddresses: ["100.64.0.1", "203.0.113.9"] },
+    { externalIpOverride: "100.64.0.1" },
+  ])("keeps upstream NAT unknown for ambiguous gateway evidence (%o)", (observations) => {
+    const gateway = { enabled: true, gatewayDiscovered: true, gateway: { externalIp: "100.64.0.1" } };
+    mount(settingsFixture(), { ...gateway, ...observations });
+    expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Unknown");
+  });
+
+  it("keeps a separate VPN egress address out of the gateway verdict", () => {
+    mount(settingsFixture(), { enabled: true, gatewayDiscovered: true, gateway: { externalIp: "203.0.113.8" } },
+      { enabled: true, egressVerified: true, publicIp: "198.51.100.9" });
+    expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Unknown");
+    expect(screen.getByText("Verified 198.51.100.9")).toBeInTheDocument();
+  });
+});
 
 describe("canonical settings", () => {
   it("selects the stock client identity and shows it is pending restart", async () => {
