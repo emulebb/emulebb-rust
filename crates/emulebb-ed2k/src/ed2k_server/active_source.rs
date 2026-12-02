@@ -256,7 +256,7 @@ async fn search_sources_on_server(
             OP_IDCHANGE => {
                 let id_change = decode_id_change_payload(&packet.payload)
                     .with_context(|| format!("invalid OP_IDCHANGE from {transport_endpoint}"))?;
-                session.server_flags = id_change.server_flags;
+                session.server_flags = session.accepted_server_flags(id_change.server_flags);
                 if id_change.client_id == 0 {
                     anyhow::bail!(
                         "ED2K server {transport_endpoint} returned zero client_id in OP_IDCHANGE"

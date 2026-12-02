@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 
-use super::{SERVER_UDP_FLAG_TCPOBFUSCATION, SERVER_UDP_FLAG_UDPOBFUSCATION};
+use super::SERVER_UDP_FLAG_UDPOBFUSCATION;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ConfiguredServerEntry {
@@ -118,8 +118,6 @@ impl ConfiguredServerEntry {
 
     pub(super) fn supports_obfuscation_tcp(&self) -> bool {
         self.obfuscation_port_tcp != 0
-            && (self.udp_flags & (SERVER_UDP_FLAG_UDPOBFUSCATION | SERVER_UDP_FLAG_TCPOBFUSCATION))
-                != 0
     }
 
     pub(super) fn has_obfuscation_metadata(&self) -> bool {

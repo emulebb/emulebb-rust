@@ -592,6 +592,29 @@ fn metadata_with_tcp_obfuscation_flag_uses_obfuscated_transport() {
 }
 
 #[test]
+fn learned_tcp_obfuscation_port_selects_encrypted_reconnect_without_udp_flags() {
+    let learned = test_server(4665, 0);
+    let attempts = server_transport_attempts(emule_connect_options(true), &learned);
+    assert_eq!(
+        attempts,
+        vec![
+            ServerTransportMode::Obfuscated,
+            ServerTransportMode::Plaintext
+        ]
+    );
+    assert_eq!(
+        learned
+            .transport_endpoint(attempts[0].is_obfuscated())
+            .port(),
+        4665
+    );
+    assert_eq!(
+        learned.transport_endpoint(attempts[1].is_obfuscated()),
+        learned.base_endpoint()
+    );
+}
+
+#[test]
 fn server_transport_plan_falls_back_to_the_ordinary_endpoint_once() {
     let metadata_poor = test_server(0, 0);
     let attempts = server_transport_attempts(0x03, &metadata_poor);

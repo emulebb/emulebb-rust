@@ -360,7 +360,9 @@ async fn poll_one_server_with_timeouts(
     server.entry.udp_flags = status.udp_flags;
     server.entry.udp_key = status.udp_key;
     server.entry.udp_key_ip = udp_key_ip;
-    server.entry.obfuscation_port_tcp = status.obfuscation_port_tcp;
+    if let Some(port) = status.obfuscation_port_tcp {
+        server.entry.obfuscation_port_tcp = port;
+    }
     server.entry.obfuscation_port_udp = status.obfuscation_port_udp;
     let _ = events.send(Ed2kServerListEvent::StatusUpdated {
         endpoint: server.entry.base_endpoint_text(),

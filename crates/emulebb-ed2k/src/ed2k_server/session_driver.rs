@@ -9,7 +9,7 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use super::server_status::status_ping_due_at;
-use super::session::OfferFilesWaitReason;
+use super::session::{OfferFilesWaitReason, ServerSessionTarget};
 use super::types::{ServerSessionContext, ServerUdpPacket};
 use super::udp_runtime::{
     bind_server_udp_socket, read_server_udp_packet_with_key, send_server_udp_crypt_status_request,
@@ -133,7 +133,11 @@ async fn connect_server_transport_attempt(
     let transport_endpoint = server.transport_endpoint(use_server_obfuscation);
     let mut session = ServerSession::connect_until_with_trace_id(
         crate::networking::EgressBinding::new(context.bind_ip, context.egress_route.clone()),
-        transport_endpoint,
+        ServerSessionTarget {
+            transport: transport_endpoint,
+            base: server.base_endpoint(),
+            directory_key: server.entry.base_endpoint_text(),
+        },
         Arc::clone(&context.state),
         "background",
         mode.label(),
@@ -640,7 +644,7 @@ pub(super) async fn run_one_server_session(
                             };
                             log_search_result_page(session.endpoint, &page.files);
                             super::background::emit_keyword_observations(
-                                result_sink.as_ref(), session.endpoint, &page.files,
+                                result_sink.as_ref(), server.base_endpoint(), &page.files,
                             ).await;
                             page_count += 1;
                             let request_more = page.should_request_more(page_count);
@@ -740,7 +744,7 @@ pub(super) async fn run_one_server_session(
                             }
                             let results = annotate_found_sources_server(
                                 decoded.sources,
-                                session.endpoint,
+                                server.base_endpoint(),
                             );
                             if let Err(error) = validate_found_sources(&results, file_hash) {
                                 warn!(
@@ -844,7 +848,7 @@ pub(super) async fn run_one_server_session(
                             }
                             let results = annotate_found_sources_server(
                                 decoded.sources,
-                                session.endpoint,
+                                server.base_endpoint(),
                             );
                             if let Err(error) = validate_found_sources(&results, response_hash) {
                                 warn!(
@@ -864,7 +868,7 @@ pub(super) async fn run_one_server_session(
                             results_by_hash.insert(
                                 response_hash,
                                 Ed2kServerSourceSearchResult {
-                                    server_endpoint: session.endpoint,
+                                    server_endpoint: server.base_endpoint(),
                                     trace_id: session.trace_id,
                                     transport_mode: session.transport_mode,
                                     response_opcode: packet.opcode,

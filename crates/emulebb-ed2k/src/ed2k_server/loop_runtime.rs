@@ -1586,6 +1586,21 @@ mod tests {
                 .expect("winning login should publish a server event"),
             Some(Ed2kServerListEvent::ConnectSucceeded {
                 endpoint: winning_endpoint.to_string(),
+                obfuscation_tcp_port: None,
+            })
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(2), runtime.events.recv())
+                .await
+                .expect("winning pre-login identity should publish metadata"),
+            Some(Ed2kServerListEvent::MetadataUpdated {
+                endpoint: winning_endpoint.to_string(),
+                udp_evidence: None,
+                name: Some("Winning server".to_string()),
+                description: None,
+                dynamic_host: None,
+                version: None,
+                auxiliary_ports: Vec::new(),
             })
         );
         assert_eq!(

@@ -1151,9 +1151,23 @@ async fn udp_server_metadata_reports_failure_for_an_unknown_endpoint() {
         .is_none()
     );
     assert!(
-        core.note_ed2k_server_status("192.0.2.99:4661", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,)
-            .await
-            .is_none()
+        core.note_ed2k_server_status(
+            "192.0.2.99:4661",
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            Some(11),
+            12,
+        )
+        .await
+        .is_none()
     );
 }
 
@@ -1198,7 +1212,7 @@ async fn server_udp_status_persists_and_stale_keys_are_not_reused() {
             0x30,
             0x1122_3344,
             key_ip_client_id,
-            4711,
+            Some(4711),
             4723,
         )
         .await
@@ -1564,7 +1578,19 @@ async fn server_status_metadata_refreshes_the_live_plan_in_place() {
 
     assert_eq!(
         core.note_ed2k_server_status(
-            endpoint, 12_345, 67_890, 20_000, 500, 42, 100_000, 120_000, 0x30, 0, 0, 4711, 4723,
+            endpoint,
+            12_345,
+            67_890,
+            20_000,
+            500,
+            42,
+            100_000,
+            120_000,
+            0x30,
+            0,
+            0,
+            Some(4711),
+            4723,
         )
         .await
         .as_deref(),
@@ -2023,6 +2049,48 @@ async fn connect_failed_never_drops_static_server() {
 }
 
 #[tokio::test]
+async fn server_obfuscated_login_updates_one_configured_row_and_survives_short_status() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let endpoint = "server.example:4661";
+    core.create_server_resource(&emulebb_metadata::MetadataServerCreate {
+        address: "server.example".to_string(),
+        port: 4661,
+        priority: "normal".into(),
+        static_server: false,
+        enabled: true,
+    })
+    .await
+    .unwrap();
+    core.note_ed2k_server_connect_failed(endpoint, 3).await;
+    core.note_ed2k_server_connect_succeeded(endpoint, Some(4665))
+        .await;
+    core.note_ed2k_server_connect_succeeded(endpoint, None)
+        .await;
+    core.note_ed2k_server_status(endpoint, 1, 2, 0, 0, 1, 0, 0, 0, 0, 0, None, 0)
+        .await
+        .unwrap();
+
+    let rows = core.metadata_store.load_servers().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].endpoint(), endpoint);
+    assert_eq!(rows[0].obfuscation_tcp_port, Some(4665));
+    assert_eq!(rows[0].failed_count, 0);
+    assert_eq!(rows[0].udp_flags, None);
+    let config = core
+        .effective_ed2k_config(&Ed2kRuntimeConfig::default())
+        .await
+        .unwrap();
+    let entry = config
+        .server_entries
+        .iter()
+        .find(|entry| entry.host == "server.example")
+        .unwrap();
+    assert_eq!(entry.port, 4661);
+    assert_eq!(entry.obfuscation_port_tcp, 4665);
+    assert_eq!(entry.udp_flags, 0);
+}
+
+#[tokio::test]
 async fn connect_succeeded_clears_fail_count() {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
     core.create_server_resource(&emulebb_metadata::MetadataServerCreate {
@@ -2040,7 +2108,8 @@ async fn connect_succeeded_clears_fail_count() {
     core.note_ed2k_server_connect_failed(endpoint, 3).await;
     core.note_ed2k_server_connect_failed(endpoint, 3).await;
     assert_eq!(core.server(endpoint).await.unwrap().failed_count, 2);
-    core.note_ed2k_server_connect_succeeded(endpoint).await;
+    core.note_ed2k_server_connect_succeeded(endpoint, None)
+        .await;
     assert_eq!(core.server(endpoint).await.unwrap().failed_count, 0);
     // The cleared count means it now takes the full threshold again to drop.
     core.note_ed2k_server_connect_failed(endpoint, 3).await;

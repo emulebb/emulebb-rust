@@ -9,7 +9,7 @@ use crate::reachability::ServerReachabilityWriter;
 
 use super::offer_policy::{OfferFilesCapabilityAdvertisement, OfferFilesPolicy};
 use super::server_description::valid_dynamic_host;
-use super::server_events::Ed2kServerListEvent;
+use super::server_events::{Ed2kServerListEvent, Ed2kServerListEventSender};
 use super::tag_codec::{DecodedTag, DecodedTagName, DecodedTagValue, decode_tag_details};
 use super::types::{CallbackRequest, ServerSessionContext};
 use super::{
@@ -113,6 +113,11 @@ pub(super) async fn handle_server_packet(
                 );
                 return Ok(());
             }
+            let server_flags = session.accepted_server_flags(id_change.server_flags);
+            let crypt_port = session
+                .receive_cipher
+                .is_some()
+                .then_some(session.endpoint.port());
             {
                 let mut guard = session.state.write().await;
                 guard.connecting = false;
@@ -126,7 +131,10 @@ pub(super) async fn handle_server_packet(
                     guard.offer_files_publication.reset();
                 }
                 guard.client_id = Some(id_change.client_id);
-                guard.server_flags = id_change.server_flags;
+                guard.server_flags = server_flags;
+                if crypt_port.is_some() {
+                    guard.server_obfuscation_port_tcp = crypt_port;
+                }
             }
             // Stock eMule runs the connected-server startup exactly once per
             // assigned client ID (ServerSocket.cpp OP_IDCHANGE). A server that
@@ -140,14 +148,14 @@ pub(super) async fn handle_server_packet(
                 "ED2K server assigned client_id={} high_id={} server_flags={} reported_client_ip={}",
                 id_change.client_id,
                 !is_low_id(id_change.client_id),
-                format_server_flags(id_change.server_flags.unwrap_or_default()),
+                format_server_flags(server_flags.unwrap_or_default()),
                 id_change
                     .reported_client_ip
                     .map(|ip| ip.to_string())
                     .unwrap_or_else(|| "unknown".to_string())
             );
             session.assigned_client_id = Some(id_change.client_id);
-            session.server_flags = id_change.server_flags;
+            session.server_flags = server_flags;
             session.login_accepted = true;
             session.pending_login_deadline = None;
             if !context.activation.wait_until_active().await {
@@ -160,7 +168,8 @@ pub(super) async fn handle_server_packet(
             // server's fail-count. Report the login so the core clears it.
             if connected_transition && let Some(sender) = context.server_list_events.as_ref() {
                 let _ = sender.send(Ed2kServerListEvent::ConnectSucceeded {
-                    endpoint: session.endpoint.to_string(),
+                    endpoint: session.directory_key.clone(),
+                    obfuscation_tcp_port: crypt_port,
                 });
             }
             // Learn our public IP exactly as eMule does (theApp.SetPublicIP).
@@ -186,7 +195,13 @@ pub(super) async fn handle_server_packet(
             if connected_transition {
                 for saved in std::mem::take(&mut session.pending_metadata).0 {
                     if saved.opcode == OP_SERVERIDENT {
-                        apply_server_ident(session, &saved.payload, false).await;
+                        apply_server_ident(
+                            session,
+                            &saved.payload,
+                            false,
+                            context.server_list_events.as_ref(),
+                        )
+                        .await;
                     } else if let Err(error) =
                         apply_server_message(session, context, &saved.payload).await
                     {
@@ -258,7 +273,13 @@ pub(super) async fn handle_server_packet(
             }
         }
         OP_SERVERIDENT => {
-            apply_server_ident(session, &packet.payload, true).await;
+            apply_server_ident(
+                session,
+                &packet.payload,
+                true,
+                context.server_list_events.as_ref(),
+            )
+            .await;
             if allow_probe_search {
                 maybe_send_probe_search(session, context).await?;
             }
@@ -410,7 +431,7 @@ async fn apply_server_message(
             }
             if let Some(sender) = context.server_list_events.as_ref() {
                 let _ = sender.send(Ed2kServerListEvent::MetadataUpdated {
-                    endpoint: session.endpoint.to_string(),
+                    endpoint: session.directory_key.clone(),
                     udp_evidence: None,
                     name: None,
                     description: None,
@@ -424,7 +445,12 @@ async fn apply_server_message(
     Ok(())
 }
 
-async fn apply_server_ident(session: &mut ServerSession, payload: &[u8], post_login: bool) {
+async fn apply_server_ident(
+    session: &mut ServerSession,
+    payload: &[u8],
+    post_login: bool,
+    events: Option<&Ed2kServerListEventSender>,
+) {
     if post_login && session.has_server_ident_snapshot() {
         debug!(
             "ignoring repeated ED2K server ident from {} after the connection snapshot was fixed",
@@ -461,6 +487,19 @@ async fn apply_server_ident(session: &mut ServerSession, payload: &[u8], post_lo
         ident.description.as_deref().unwrap_or("-"),
         ident.offer_files_capability,
     );
+    if (ident.name.is_some() || ident.description.is_some())
+        && let Some(sender) = events
+    {
+        let _ = sender.send(Ed2kServerListEvent::MetadataUpdated {
+            endpoint: session.directory_key.clone(),
+            udp_evidence: None,
+            name: ident.name,
+            description: ident.description,
+            dynamic_host: None,
+            version: None,
+            auxiliary_ports: Vec::new(),
+        });
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

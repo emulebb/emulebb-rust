@@ -157,10 +157,18 @@ impl ServerSessionPhase {
 }
 
 #[derive(Debug)]
+pub(super) struct ServerSessionTarget {
+    pub(super) transport: SocketAddr,
+    pub(super) base: SocketAddr,
+    pub(super) directory_key: String,
+}
+
+#[derive(Debug)]
 pub(super) struct ServerSession {
     stream: TcpStream,
     receive_frame: ServerFrameRead,
     pub(super) endpoint: SocketAddr,
+    pub(super) directory_key: String,
     pub(super) state: Arc<RwLock<Ed2kServerState>>,
     pub(super) trace_id: u64,
     pub(super) trace_role: &'static str,
@@ -298,7 +306,11 @@ impl ServerSession {
         let trace_id = Self::next_trace_id();
         Self::connect_until_with_trace_id(
             binding,
-            endpoint,
+            ServerSessionTarget {
+                transport: endpoint,
+                base: endpoint,
+                directory_key: endpoint.to_string(),
+            },
             state,
             trace_role,
             transport_mode,
@@ -312,15 +324,30 @@ impl ServerSession {
         NEXT_SERVER_SESSION_TRACE_ID.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub(super) fn accepted_server_flags(&self, advertised: Option<u32>) -> Option<u32> {
+        // WHY: an accepted obfuscated login proves stock's TCP crypt bit
+        // even when OP_IDCHANGE omits it.
+        if self.receive_cipher.is_some() {
+            Some(advertised.unwrap_or_default() | super::SERVER_TCP_FLAG_TCPOBFUSCATION)
+        } else {
+            advertised
+        }
+    }
+
     pub(super) async fn connect_until_with_trace_id(
         binding: crate::networking::EgressBinding,
-        endpoint: SocketAddr,
+        target: ServerSessionTarget,
         state: Arc<RwLock<Ed2kServerState>>,
         trace_role: &'static str,
         transport_mode: &'static str,
         pending_login_deadline: Instant,
         trace_id: u64,
     ) -> Result<Self> {
+        let ServerSessionTarget {
+            transport: endpoint,
+            base,
+            directory_key,
+        } = target;
         let bind_ip = binding.address;
         emit_server_connection_state(
             endpoint,
@@ -335,7 +362,7 @@ impl ServerSession {
             let mut guard = state.write().await;
             guard.connecting = true;
             guard.connected = false;
-            guard.endpoint = Some(endpoint);
+            guard.endpoint = Some(base);
         }
         let stream = match async {
             let socket = TcpSocket::new_v4().map_err(|error| {
@@ -407,7 +434,7 @@ impl ServerSession {
                     Some(&error.to_string()),
                 );
                 let mut guard = state.write().await;
-                if guard.connecting && guard.endpoint == Some(endpoint) {
+                if guard.connecting && guard.endpoint == Some(base) {
                     guard.connecting = false;
                     guard.endpoint = None;
                 }
@@ -417,6 +444,7 @@ impl ServerSession {
         Ok(Self {
             stream,
             endpoint,
+            directory_key,
             state,
             trace_id,
             trace_role,
@@ -462,6 +490,7 @@ impl ServerSession {
         Self {
             stream,
             endpoint,
+            directory_key: endpoint.to_string(),
             state: Arc::new(RwLock::new(Ed2kServerState::default())),
             trace_id,
             trace_role: "test",

@@ -921,7 +921,7 @@ async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
             udp_flags,
             udp_key,
             udp_key_ip: public_client_id,
-            obfuscation_port_tcp: 4665,
+            obfuscation_port_tcp: Some(4665),
             obfuscation_port_udp: 4675,
         }
     );
@@ -929,8 +929,15 @@ async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
 
 #[tokio::test]
 async fn server_obfuscation_handshake_encrypts_login_request() {
+    use crate::ed2k_server::session::ServerSessionTarget;
+
     let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
     let endpoint = listener.local_addr().unwrap();
+    let base_endpoint = SocketAddr::new(
+        endpoint.ip(),
+        if endpoint.port() == 4661 { 4662 } else { 4661 },
+    );
+    let directory_key = format!("server.example:{}", base_endpoint.port());
     let hello_identity = Ed2kHelloIdentity {
         advertisement: Default::default(),
         user_hash: [0x11; 16],
@@ -1015,19 +1022,44 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
         let mut id_change = encode_packet(OP_IDCHANGE, &[0x10, 0x20, 0x30, 0x40], false).unwrap();
         send_cipher.apply(&mut id_change);
         stream.write_all(&id_change).await.unwrap();
+
+        let mut ident = vec![0; 22];
+        ident.extend_from_slice(&1u32.to_le_bytes());
+        super::super::tag_codec::push_short_string_tag(
+            &mut ident,
+            ST_SERVERNAME,
+            "Named server",
+            crate::ed2k_string::Ed2kStringEncoding::Utf8,
+        );
+        let mut frame = encode_packet(OP_SERVERIDENT, &ident, false).unwrap();
+        send_cipher.apply(&mut frame);
+        stream.write_all(&frame).await.unwrap();
+
+        let expected_request =
+            encode_packet(super::OP_GETSOURCES_OBFU, &[0x55; 16], false).unwrap();
+        let mut request = vec![0; expected_request.len()];
+        stream.read_exact(&mut request).await.unwrap();
+        receive_cipher.apply(&mut request);
+        assert_eq!(request, expected_request);
     });
 
     let state = Arc::new(RwLock::new(Ed2kServerState::default()));
     // Bind the client socket to the same loopback address as the listener.
-    let mut session = ServerSession::connect(
+    let mut session = ServerSession::connect_until_with_trace_id(
         crate::networking::EgressBinding::new(
             crate::test_bind_ip(),
             crate::networking::EgressRoute::StrictInterface,
         ),
-        endpoint,
-        state,
-        "test",
-        Duration::from_secs(5),
+        ServerSessionTarget {
+            transport: endpoint,
+            base: base_endpoint,
+            directory_key: directory_key.clone(),
+        },
+        Arc::clone(&state),
+        "background",
+        "obfuscated",
+        std::time::Instant::now() + Duration::from_secs(5),
+        ServerSession::next_trace_id(),
     )
     .await
     .unwrap();
@@ -1039,6 +1071,36 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
     let packet = session.read_packet().await.unwrap().unwrap();
     assert_eq!(packet.opcode, OP_IDCHANGE);
     assert_eq!(packet.payload, [0x10, 0x20, 0x30, 0x40]);
+    let mut context = background_test_context(Arc::clone(&state), Duration::from_secs(5));
+    let (sender, mut events) = ed2k_server_list_event_channel();
+    context.session.server_list_events = Some(sender);
+    handle_test_server_packet(&mut session, packet, &context, false)
+        .await
+        .unwrap();
+    assert_eq!(state.read().await.endpoint, Some(base_endpoint));
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Ed2kServerListEvent::ConnectSucceeded {
+            endpoint: directory_key.clone(),
+            obfuscation_tcp_port: Some(endpoint.port()),
+        }
+    );
+    let ident = session.read_packet().await.unwrap().unwrap();
+    handle_test_server_packet(&mut session, ident, &context, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Ed2kServerListEvent::MetadataUpdated { endpoint, name: Some(name), .. }
+            if endpoint == directory_key && name == "Named server"
+    ));
+    session
+        .send_packet(
+            source_request_opcode(hello_identity.connect_options, session.server_flags),
+            &[0x55; 16],
+        )
+        .await
+        .unwrap();
 
     server.await.unwrap();
 }

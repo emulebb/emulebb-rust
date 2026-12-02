@@ -776,7 +776,9 @@ pub(super) async fn handle_background_udp_packet(
             server.entry.udp_flags = status.udp_flags;
             server.entry.udp_key = status.udp_key;
             server.entry.udp_key_ip = udp_key_ip;
-            server.entry.obfuscation_port_tcp = status.obfuscation_port_tcp;
+            if let Some(port) = status.obfuscation_port_tcp {
+                server.entry.obfuscation_port_tcp = port;
+            }
             server.entry.obfuscation_port_udp = status.obfuscation_port_udp;
             if let Ok(mut guard) = state.try_write() {
                 guard.server_users = Some(status.users);
@@ -787,8 +789,9 @@ pub(super) async fn handle_background_udp_packet(
                 guard.server_soft_files = Some(status.soft_files);
                 guard.server_hard_files = Some(status.hard_files);
                 guard.server_udp_flags = Some(status.udp_flags);
-                guard.server_obfuscation_port_tcp =
-                    (status.obfuscation_port_tcp != 0).then_some(status.obfuscation_port_tcp);
+                if let Some(port) = status.obfuscation_port_tcp {
+                    guard.server_obfuscation_port_tcp = (port != 0).then_some(port);
+                }
                 guard.server_obfuscation_port_udp =
                     (status.obfuscation_port_udp != 0).then_some(status.obfuscation_port_udp);
                 guard.server_udp_key = (status.udp_key != 0).then_some(status.udp_key);
@@ -823,7 +826,7 @@ pub(super) async fn handle_background_udp_packet(
                 status.udp_flags,
                 status.udp_key != 0,
                 udp_key_ip,
-                status.obfuscation_port_tcp,
+                status.obfuscation_port_tcp.unwrap_or_default(),
                 status.obfuscation_port_udp,
             );
         }

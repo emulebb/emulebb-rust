@@ -64,7 +64,8 @@ pub(super) struct ServerStatusResponse {
     pub(super) udp_flags: u32,
     pub(super) low_id_users: u32,
     pub(super) obfuscation_port_udp: u16,
-    pub(super) obfuscation_port_tcp: u16,
+    /// Absent when the status carried no TCP port evidence.
+    pub(super) obfuscation_port_tcp: Option<u16>,
     pub(super) udp_key: u32,
 }
 
@@ -143,7 +144,8 @@ pub(super) fn decode_server_status_response(
         udp_flags,
         low_id_users,
         obfuscation_port_udp,
-        obfuscation_port_tcp,
+        obfuscation_port_tcp: (obfuscation_port_tcp != 0 || payload.len() >= 40)
+            .then_some(obfuscation_port_tcp),
         udp_key,
     })
 }
@@ -184,7 +186,7 @@ mod tests {
         assert_eq!(decoded.udp_flags, 0);
         assert_eq!(decoded.low_id_users, 0);
         assert_eq!(decoded.obfuscation_port_udp, 0);
-        assert_eq!(decoded.obfuscation_port_tcp, 0);
+        assert_eq!(decoded.obfuscation_port_tcp, None);
         assert_eq!(decoded.udp_key, 0);
     }
 
@@ -244,7 +246,7 @@ mod tests {
                 .expect("matching challenge");
 
         assert_eq!(decoded.low_id_users, 25);
-        assert_eq!(decoded.obfuscation_port_tcp, 4661);
+        assert_eq!(decoded.obfuscation_port_tcp, Some(4661));
         assert_eq!(decoded.obfuscation_port_udp, 4673);
         assert_eq!(decoded.udp_key, 0xAABB_CCDD);
     }

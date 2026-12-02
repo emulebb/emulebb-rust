@@ -385,8 +385,12 @@ pub(crate) async fn run_ed2k_server_list_events(
                 core.note_ed2k_server_connection_failed(&endpoint, &failure, dead_server_retries)
                     .await;
             }
-            Ed2kServerListEvent::ConnectSucceeded { endpoint } => {
-                core.note_ed2k_server_connect_succeeded(&endpoint).await;
+            Ed2kServerListEvent::ConnectSucceeded {
+                endpoint,
+                obfuscation_tcp_port,
+            } => {
+                core.note_ed2k_server_connect_succeeded(&endpoint, obfuscation_tcp_port)
+                    .await;
             }
             Ed2kServerListEvent::MetadataUpdated {
                 endpoint,
@@ -466,7 +470,7 @@ pub(crate) async fn run_ed2k_server_list_events(
                         udp_flags,
                         udp_key,
                         udp_key_ip,
-                        obfuscation_port_tcp,
+                        obfuscation_port_tcp.unwrap_or_default(),
                         obfuscation_port_udp,
                     );
                 }
