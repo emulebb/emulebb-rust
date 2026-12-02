@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn deterministic_server_proves_pcp_v2_mapping() {
-        let _ = with_mock_server(MockProtocol::PcpV2, |endpoint| {
+        let _ = with_mock_server(MockProtocol::PcpV2, |endpoint, _| {
             let mut client =
                 Client::new(Ipv4Addr::LOCALHOST, ServerSelection::Explicit(endpoint)).unwrap();
             let info = client
@@ -625,7 +625,7 @@ mod tests {
 
     #[test]
     fn deterministic_server_proves_nat_pmp_v0_fallback() {
-        let _ = with_mock_server(MockProtocol::NatPmpV0, |endpoint| {
+        let _ = with_mock_server(MockProtocol::NatPmpV0, |endpoint, _| {
             let mut client =
                 Client::new(Ipv4Addr::LOCALHOST, ServerSelection::Explicit(endpoint)).unwrap();
             let info = client
@@ -640,8 +640,37 @@ mod tests {
     }
 
     #[test]
+    fn native_nat_pmp_renewal_recovers_after_transient_resource_refusal() {
+        let deletes = with_mock_server(MockProtocol::NatPmpV0, |endpoint, refuse| {
+            let mut client =
+                Client::new(Ipv4Addr::LOCALHOST, ServerSelection::Explicit(endpoint)).unwrap();
+            let initial = client
+                .map(mapping_request(), Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(initial.protocol_version, ProtocolVersion::NatPmpV0);
+            assert!(client.nat_pmp_fallback.is_none());
+            refuse.store(true, Ordering::SeqCst);
+            assert!(client.renew_all(120, Duration::from_millis(200))[0].is_err());
+            refuse.store(false, Ordering::SeqCst);
+            let renewed = client
+                .renew_all(120, Duration::from_secs(2))
+                .pop()
+                .unwrap()
+                .unwrap();
+            assert_eq!(renewed.external_addr, initial.external_addr);
+            assert_eq!(renewed.protocol_version, ProtocolVersion::NatPmpV0);
+            client.release_all(Duration::from_millis(250));
+        });
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(
+            &deletes[0][4..6],
+            &mapping_request().internal_addr.port().to_be_bytes()
+        );
+    }
+
+    #[test]
     fn direct_nat_pmp_fallback_releases_only_its_retained_mapping() {
-        let delete_requests = with_mock_server(MockProtocol::NatPmpV0DirectOnly, |endpoint| {
+        let delete_requests = with_mock_server(MockProtocol::NatPmpV0DirectOnly, |endpoint, _| {
             let mut client =
                 Client::new(Ipv4Addr::LOCALHOST, ServerSelection::Explicit(endpoint)).unwrap();
             let info = client
@@ -685,7 +714,7 @@ mod tests {
 
     fn with_mock_server(
         test_protocol: MockProtocol,
-        test: impl FnOnce(SocketAddrV4),
+        test: impl FnOnce(SocketAddrV4, &AtomicBool),
     ) -> Vec<[u8; 12]> {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket
@@ -697,6 +726,8 @@ mod tests {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let refuse = Arc::new(AtomicBool::new(false));
+        let thread_refuse = Arc::clone(&refuse);
         let worker = thread::spawn(move || {
             let mut buffer = [0_u8; 1100];
             let mut delete_requests = Vec::new();
@@ -711,7 +742,15 @@ mod tests {
                         {
                             delete_requests.push(packet);
                         }
-                        let response = mock_response(test_protocol, request);
+                        let mut response = mock_response(test_protocol, request);
+                        if response.len() == 16
+                            && response[0] == 0
+                            && request[8..12] != [0; 4]
+                            && thread_refuse.load(Ordering::SeqCst)
+                        {
+                            response[2..4].copy_from_slice(&4_u16.to_be_bytes());
+                            response[10..].fill(0);
+                        }
                         if !response.is_empty() {
                             socket.send_to(&response, peer).unwrap();
                         }
@@ -729,7 +768,7 @@ mod tests {
             delete_requests
         });
 
-        test(endpoint);
+        test(endpoint, &refuse);
         stop.store(true, Ordering::Relaxed);
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()
