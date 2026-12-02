@@ -1,4 +1,4 @@
-//! One complete typed settings document and checked saved-revision CAS.
+//! Typed custom overrides and checked saved-revision CAS.
 use anyhow::{Context, Result};
 use emulebb_settings::product::{SavedSettings, SettingsEdit, SettingsRevision};
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -33,9 +33,9 @@ impl std::error::Error for MetadataSettingsWriteError {
 }
 
 pub(crate) fn seed(conn: &Connection, saved: &SavedSettings) -> Result<()> {
-    let document = String::from_utf8(saved.resolved()?.to_json_bytes()?)?;
+    let document = String::from_utf8(saved.resolved()?.to_overrides_json_bytes()?)?;
     conn.execute(
-        "INSERT INTO app_settings(id,revision,document_json) VALUES(1,?1,?2)",
+        "INSERT INTO app_settings(id,revision,overrides_json) VALUES(1,?1,?2)",
         params![SettingsRevision::INITIAL.get(), document],
     )?;
     Ok(())
@@ -52,14 +52,14 @@ fn read(conn: &Connection) -> Result<MetadataAppSettings> {
 
 fn read_document(conn: &Connection) -> Result<MetadataAppSettings> {
     let (revision, document) = conn.query_row(
-        "SELECT revision,document_json FROM app_settings WHERE id=1",
+        "SELECT revision,overrides_json FROM app_settings WHERE id=1",
         [],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
     )?;
     Ok(MetadataAppSettings {
         revision: SettingsRevision::from_i64(revision)?,
-        saved: SavedSettings::decode(document.as_bytes())
-            .context("invalid saved settings document")?,
+        saved: SavedSettings::decode_overrides(document.as_bytes())
+            .context("invalid saved settings overrides")?,
     })
 }
 
@@ -94,7 +94,7 @@ impl crate::MetadataStore {
         edit: &SettingsEdit,
     ) -> Result<MetadataAppSettings> {
         let mut conn = self.connection()?;
-        // The stored shape must be complete and typed, but its current resolved
+        // The overrides must be typed, but the current resolved
         // values need not already validate: an explicit edit can restore them.
         let current = read_document(&conn)?;
         if expected.is_some_and(|expected| expected != current.revision) {
@@ -107,11 +107,11 @@ impl crate::MetadataStore {
         // write transaction. A second connection can advance meanwhile, so the
         // UPDATE must still CAS the captured revision inside that transaction.
         let saved = current.saved.edited(edit)?;
-        let document = String::from_utf8(saved.to_json_bytes()?)?;
+        let document = String::from_utf8(saved.to_overrides_json_bytes()?)?;
         let revision = current.revision.checked_next()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE app_settings SET revision=?2,document_json=?3 WHERE id=1 AND revision=?1",
+            "UPDATE app_settings SET revision=?2,overrides_json=?3 WHERE id=1 AND revision=?1",
             params![current.revision.get(), revision.get(), document],
         )?;
         if changed == 0 {

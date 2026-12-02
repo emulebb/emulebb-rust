@@ -1,8 +1,6 @@
 use super::*;
 use crate::MetadataStore;
-use emulebb_settings::product::{
-    PartialValue, SavedValue, SettingsError, SettingsRevisionError, ValueMode,
-};
+use emulebb_settings::product::{PartialValue, SettingsError, SettingsRevisionError, ValueMode};
 
 fn nickname(value: &str) -> SettingsEdit {
     let mut edit = SettingsEdit::default();
@@ -14,7 +12,7 @@ fn raw(store: &MetadataStore) -> (i64, String) {
         .connection()
         .unwrap()
         .query_row(
-            "SELECT revision,document_json FROM app_settings WHERE id=1",
+            "SELECT revision,overrides_json FROM app_settings WHERE id=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -33,9 +31,10 @@ fn file_fixture() -> (std::path::PathBuf, MetadataStore) {
 }
 
 #[test]
-fn fresh_document_is_complete_and_reads_do_not_advance_revision() {
+fn fresh_overrides_are_empty_and_reads_do_not_advance_revision() {
     let store = MetadataStore::in_memory().unwrap();
     let before = raw(&store);
+    assert_eq!(before, (1, "{}".into()));
     let snapshot = store.load_app_settings().unwrap();
     assert_eq!(snapshot.revision, SettingsRevision::INITIAL);
     assert_eq!(snapshot.saved, SavedSettings::default());
@@ -53,21 +52,21 @@ fn sqlite_and_typed_settings_share_the_document_byte_limit() {
     // JSON whitespace exercises the document bound without changing settings.
     document.push_str(&" ".repeat(MAX_SAVED_BYTES - document.len()));
     assert_eq!(
-        SavedSettings::decode(document.as_bytes()).unwrap(),
+        SavedSettings::decode_overrides(document.as_bytes()).unwrap(),
         expected.saved
     );
     let connection = store.connection().unwrap();
     connection
-        .execute("UPDATE app_settings SET document_json=?1", [&document])
+        .execute("UPDATE app_settings SET overrides_json=?1", [&document])
         .unwrap();
 
     document.push(' ');
     assert!(matches!(
-        SavedSettings::decode(document.as_bytes()),
+        SavedSettings::decode_overrides(document.as_bytes()),
         Err(SettingsError::DocumentTooLarge)
     ));
     let error = connection
-        .execute("UPDATE app_settings SET document_json=?1", [&document])
+        .execute("UPDATE app_settings SET overrides_json=?1", [&document])
         .unwrap_err();
     assert_eq!(
         error.sqlite_error_code(),
@@ -75,7 +74,7 @@ fn sqlite_and_typed_settings_share_the_document_byte_limit() {
     );
     let retained: (i64, i64) = connection
         .query_row(
-            "SELECT revision,length(CAST(document_json AS BLOB)) FROM app_settings",
+            "SELECT revision,length(CAST(overrides_json AS BLOB)) FROM app_settings",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -89,20 +88,11 @@ fn sqlite_and_typed_settings_share_the_document_byte_limit() {
 #[test]
 fn explicit_reset_can_restore_validity_after_default_resolution() {
     let store = MetadataStore::in_memory().unwrap();
-    let mut saved = SavedSettings::default();
-    saved.network.hostname_lookup.enabled = SavedValue {
-        mode: ValueMode::Custom,
-        value: true,
-    };
-    saved.network.hostname_lookup.dns_servers.value = vec!["192.0.2.1:53".parse().unwrap()];
-    assert!(saved.values().validate().is_empty());
+    let document = r#"{"network":{"hostnameLookup":{"enabled":true}}}"#;
     store
         .connection()
         .unwrap()
-        .execute(
-            "UPDATE app_settings SET document_json=?1",
-            [String::from_utf8(saved.to_json_bytes().unwrap()).unwrap()],
-        )
+        .execute("UPDATE app_settings SET overrides_json=?1", [document])
         .unwrap();
     let before = raw(&store);
     let error = store.load_app_settings().unwrap_err();
@@ -245,32 +235,70 @@ fn commit_failure_is_typed_uncertainty_without_a_successful_receipt() {
 }
 
 #[test]
-fn startup_resolution_keeps_stored_document_and_custom_modes_untouched() {
-    let (path, store) = file_fixture();
-    let mut saved = SavedSettings::default();
-    saved.network.p2p.tcp_port.value = 0;
-    saved.network.nickname = SavedValue {
-        mode: ValueMode::Custom,
-        value: "eMule".into(),
+fn overrides_and_library_survive_reopen_and_preserve_custom_values_matching_defaults() {
+    let (path, mut store) = file_fixture();
+    let file = crate::MetadataIndexedFile {
+        ed2k_hash: "11".repeat(16),
+        name: "Sample.bin".into(),
+        size_bytes: 4096,
+        content_type: String::new(),
+        availability_score: 0,
     };
-    let document = String::from_utf8(saved.to_json_bytes().unwrap()).unwrap();
+    store
+        .upsert_indexed_file(&file, crate::MetadataIndexedFileOrigin::LocalShare)
+        .unwrap();
+    // Model custom values saved before the compiled defaults matched them.
+    let default_nickname = emulebb_settings::product::DEFAULT_NICKNAME;
+    let document = serde_json::json!({
+        "network":{"nickname":default_nickname},
+        "transfers":{"maxConcurrentDownloads":null}
+    });
     store
         .connection()
         .unwrap()
         .execute(
-            "UPDATE app_settings SET revision=42,document_json=?1",
-            [&document],
+            "UPDATE app_settings SET revision=42,overrides_json=?1",
+            [document.to_string()],
         )
         .unwrap();
     let resolved = store.load_app_settings().unwrap();
     assert_eq!(resolved.revision.get(), 42);
     assert_eq!(resolved.saved.network.p2p.tcp_port.value, 20019);
     assert_eq!(resolved.saved.network.nickname.mode, ValueMode::Custom);
-    assert_eq!(raw(&store), (42, document.clone()));
+    assert_eq!(resolved.saved.network.nickname.value, default_nickname);
+    let downloads = &resolved.saved.transfers.max_concurrent_downloads;
+    assert_eq!((downloads.mode, downloads.value), (ValueMode::Custom, None));
+    assert_eq!(raw(&store), (42, document.to_string()));
+
+    let mut edit = SettingsEdit::default();
+    edit.set.storage.temp_directory = PartialValue::Set("sample-temp".into());
+    let committed = store.edit_app_settings(&edit).unwrap();
+    let stored = raw(&store);
+    let persisted: serde_json::Value = serde_json::from_str(&stored.1).unwrap();
+    assert_eq!(
+        persisted,
+        serde_json::json!({
+            "network":{"nickname":default_nickname},
+            "storage":{"tempDirectory":"sample-temp"},
+            "transfers":{"maxConcurrentDownloads":null}
+        })
+    );
     drop(store);
+
     let reopened = MetadataStore::open(path).unwrap();
-    assert_eq!(reopened.load_app_settings().unwrap(), resolved);
-    assert_eq!(raw(&reopened), (42, document));
+    assert_eq!(reopened.load_app_settings().unwrap(), committed);
+    assert_eq!(raw(&reopened), stored);
+    assert_eq!(reopened.table_count("library_files").unwrap(), 1);
+    let edited = reopened
+        .edit_app_settings(&nickname(default_nickname))
+        .unwrap();
+    assert_eq!(edited.saved.network.nickname.mode, ValueMode::Default);
+    let persisted: serde_json::Value = serde_json::from_str(&raw(&reopened).1).unwrap();
+    assert!(persisted.get("network").is_none());
+    assert_eq!(
+        persisted["transfers"]["maxConcurrentDownloads"],
+        serde_json::Value::Null
+    );
 }
 
 #[test]
@@ -338,8 +366,8 @@ fn singleton_constraints_and_canonical_reader_never_repair_missing_or_malformed_
     for sql in [
         "INSERT INTO app_settings VALUES(2,1,'{}')",
         "UPDATE app_settings SET revision=0",
-        "UPDATE app_settings SET document_json='[]'",
-        "UPDATE app_settings SET document_json='broken'",
+        "UPDATE app_settings SET overrides_json='[]'",
+        "UPDATE app_settings SET overrides_json='broken'",
     ] {
         assert!(store.connection().unwrap().execute(sql, []).is_err());
     }
@@ -348,16 +376,17 @@ fn singleton_constraints_and_canonical_reader_never_repair_missing_or_malformed_
         store
             .connection()
             .unwrap()
-            .execute("UPDATE app_settings SET document_json=?1", [oversized])
+            .execute("UPDATE app_settings SET overrides_json=?1", [oversized])
             .is_err()
     );
+    let wrong_type = r#"{"network":{"ed2kEnabled":null}}"#;
     store
         .connection()
         .unwrap()
-        .execute("UPDATE app_settings SET document_json='{}'", [])
+        .execute("UPDATE app_settings SET overrides_json=?1", [wrong_type])
         .unwrap();
     assert!(store.load_app_settings().is_err());
-    assert_eq!(raw(&store).1, "{}");
+    assert_eq!(raw(&store).1, wrong_type);
     store
         .connection()
         .unwrap()

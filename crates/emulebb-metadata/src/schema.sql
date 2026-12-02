@@ -38,10 +38,10 @@ CREATE TABLE local_identities (
 CREATE TABLE app_settings (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     revision INTEGER NOT NULL CHECK(revision >= 1),
-    document_json TEXT NOT NULL CHECK(
-        json_valid(document_json)
-        AND json_type(document_json) = 'object'
-        AND length(CAST(document_json AS BLOB)) <= 131072
+    overrides_json TEXT NOT NULL CHECK(
+        json_valid(overrides_json)
+        AND json_type(overrides_json) = 'object'
+        AND length(CAST(overrides_json AS BLOB)) <= 131072
     )
 ) STRICT;
 

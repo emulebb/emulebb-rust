@@ -54,7 +54,7 @@ async fn atomic_settings_response(app: &Router, method: &str, body: Value) -> (S
 fn saved_settings_row(connection: &rusqlite::Connection) -> (i64, String) {
     connection
         .query_row(
-            "SELECT revision,document_json FROM app_settings WHERE id=1",
+            "SELECT revision,overrides_json FROM app_settings WHERE id=1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

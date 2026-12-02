@@ -45,10 +45,8 @@ fn complete_defaults_and_metadata_have_exactly_the_same_typed_leaves() {
             Some(&spec.default_value)
         );
     }
-    assert_eq!(
-        SavedSettings::from_json_bytes(&saved.to_json_bytes().unwrap()).unwrap(),
-        saved
-    );
+    assert_eq!(saved.to_overrides_json_bytes().unwrap(), b"{}");
+    assert_eq!(SavedSettings::decode_overrides(b"{}").unwrap(), saved);
 }
 
 #[test]

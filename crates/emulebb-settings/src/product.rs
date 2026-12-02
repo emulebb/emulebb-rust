@@ -60,6 +60,12 @@ impl<T: Clone + Eq> SavedValue<T> {
         };
         self.value = value;
     }
+    fn custom_override(&self) -> PartialValue<T> {
+        match self.mode {
+            ValueMode::Default => PartialValue::Unchanged,
+            ValueMode::Custom => PartialValue::Set(self.value.clone()),
+        }
+    }
     fn resolve(&mut self, default: &T) {
         if self.mode == ValueMode::Default {
             self.value.clone_from(default);
@@ -660,32 +666,43 @@ impl SavedSettings {
         candidate.check()?;
         Ok(candidate)
     }
-    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, SettingsError> {
-        Self::decode(bytes)?.resolved()
-    }
-    /// Decode only the current complete typed shape. Explicit edit callers must
-    /// validate their resulting candidate, so they can fix a combination made
-    /// invalid by default resolution. Runtime readers use from_json_bytes.
-    pub fn decode(bytes: &[u8]) -> Result<Self, SettingsError> {
+    /// Read typed custom overrides and derive the complete saved view.
+    /// Explicit edits validate the resulting candidate so they can restore a
+    /// combination that became invalid when a compiled default changed.
+    pub fn decode_overrides(bytes: &[u8]) -> Result<Self, SettingsError> {
         if bytes.len() > MAX_SAVED_BYTES {
             return Err(SettingsError::DocumentTooLarge);
         }
-        serde_json::from_slice(bytes).map_err(|_| SettingsError::InvalidDocument)
+        let overrides: SettingsPartial =
+            serde_json::from_slice(bytes).map_err(|_| SettingsError::InvalidDocument)?;
+        let mut saved = Self::default();
+        saved.apply_overrides(overrides);
+        Ok(saved)
     }
+
+    /// Encode the durable document, omitting default leaves and empty groups.
+    pub fn to_overrides_json_bytes(&self) -> Result<Vec<u8>, SettingsError> {
+        encode_settings_document(&self.custom_overrides())
+    }
+
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, SettingsError> {
-        let mut writer = LimitedJson {
-            bytes: Vec::new(),
-            exceeded: false,
-        };
-        if serde_json::to_writer(&mut writer, self).is_err() {
-            return Err(if writer.exceeded {
-                SettingsError::DocumentTooLarge
-            } else {
-                SettingsError::InvalidDocument
-            });
-        }
-        Ok(writer.bytes)
+        encode_settings_document(self)
     }
+}
+
+fn encode_settings_document(document: &impl Serialize) -> Result<Vec<u8>, SettingsError> {
+    let mut writer = LimitedJson {
+        bytes: Vec::new(),
+        exceeded: false,
+    };
+    if serde_json::to_writer(&mut writer, document).is_err() {
+        return Err(if writer.exceeded {
+            SettingsError::DocumentTooLarge
+        } else {
+            SettingsError::InvalidDocument
+        });
+    }
+    Ok(writer.bytes)
 }
 struct LimitedJson {
     bytes: Vec<u8>,
