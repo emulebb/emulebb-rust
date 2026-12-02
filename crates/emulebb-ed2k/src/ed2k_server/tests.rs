@@ -177,6 +177,19 @@ pub(super) fn search_result_page_fixture(hash_byte: u8, more: bool) -> Vec<u8> {
     payload
 }
 
+pub(super) async fn write_zero_then_valid_id(stream: &mut TcpStream) {
+    let zero = encode_packet(OP_IDCHANGE, &[0; 4], false).unwrap();
+    stream.write_all(&zero).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), stream.read_u8())
+            .await
+            .is_err(),
+        "a zero ID must neither dispatch work nor close the connection"
+    );
+    let valid = encode_packet(OP_IDCHANGE, &[0x10, 0x20, 0x30, 0x40], false).unwrap();
+    stream.write_all(&valid).await.unwrap();
+}
+
 fn test_server(obfuscation_port_tcp: u16, udp_flags: u32) -> ResolvedServerEntry {
     ResolvedServerEntry {
         udp_obfuscation_enabled: true,

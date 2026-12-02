@@ -16,15 +16,16 @@ use crate::{
 };
 use emulebb_kad_proto::Ed2kHash;
 
-use super::packet_handler::{decode_id_change_payload, log_uncorrelated_server_reject};
+use super::packet_handler::log_uncorrelated_server_reject;
+use super::session::OneShotLoginOutcome;
 use super::{
-    Ed2kFoundSource, Ed2kServerState, OP_FOUNDSOURCES, OP_FOUNDSOURCES_OBFU, OP_IDCHANGE,
-    OP_LOGINREQUEST, OP_REJECT, ResolvedServerEntry, ServerSession, ServerSessionPhase,
-    ServerSessionRole, annotate_found_sources_server, configured_server_entries,
-    decode_found_sources, encode_login_request, encode_source_request,
-    login_identity_for_server_transport, merge_found_sources, resolve_server_entry,
-    send_connected_server_startup, should_use_server_obfuscation, source_request_opcode,
-    supports_tcp_source_size, validate_found_sources,
+    Ed2kFoundSource, Ed2kServerState, OP_FOUNDSOURCES, OP_FOUNDSOURCES_OBFU, OP_REJECT,
+    ResolvedServerEntry, ServerSession, ServerSessionPhase, ServerSessionRole,
+    annotate_found_sources_server, configured_server_entries, decode_found_sources,
+    encode_login_request, encode_source_request, login_identity_for_server_transport,
+    merge_found_sources, resolve_server_entry, send_connected_server_startup,
+    should_use_server_obfuscation, source_request_opcode, supports_tcp_source_size,
+    validate_found_sources,
 };
 
 /// Inputs for a one-shot ED2K source search across configured servers.
@@ -212,37 +213,41 @@ async fn search_sources_on_server(
     .await?;
     let login_payload =
         encode_login_request(&login_identity, nickname, ServerSessionRole::SourceSearch);
-    if use_server_obfuscation {
+    if !matches!(
         session
-            .negotiate_obfuscation_and_send(OP_LOGINREQUEST, &login_payload)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to negotiate ED2K server obfuscation with {}",
-                    transport_endpoint
-                )
-            })?;
-    } else {
-        session.send_packet(OP_LOGINREQUEST, &login_payload).await?;
+            .finish_one_shot_login(&login_payload, use_server_obfuscation, cancel)
+            .await?,
+        OneShotLoginOutcome::Accepted
+    ) || !supports_tcp_source_size(session.server_flags, file_size)
+    {
+        return Ok(Vec::new());
     }
-    session.last_tcp_activity = TokioInstant::now();
-    let mut response_deadline = None;
-    session.set_phase(
-        ServerSessionPhase::AwaitingIdChange,
-        "login request sent; awaiting OP_IDCHANGE for source search",
-    );
     let active_catalog = Arc::new(RwLock::new(IndexedSharedCatalog::from_entries(
         shared_catalog.to_vec(),
     )));
+    // Stock solicits the server list only through its persistent session.
+    send_connected_server_startup(
+        &mut session,
+        &active_catalog,
+        bind_ip,
+        hello_identity.tcp_port,
+        false,
+    )
+    .await?;
+    session.set_phase(
+        ServerSessionPhase::SearchActive,
+        format!("dispatching source search file_hash={file_hash}"),
+    );
+    let source_request = encode_source_request(file_hash, file_size);
+    let opcode = source_request_opcode(login_identity.connect_options, session.server_flags);
+    session.send_packet(opcode, &source_request).await?;
+    let response_deadline = TokioInstant::now() + idle_timeout;
 
     loop {
-        if cancel.is_cancelled() {
-            return Ok(Vec::new());
-        }
-        let packet = if let Some(deadline) = response_deadline {
-            tokio::time::timeout_at(deadline, session.read_packet()).await
-        } else {
-            tokio::time::timeout(idle_timeout, session.read_packet()).await
+        let packet = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(Vec::new()),
+            received = tokio::time::timeout_at(response_deadline, session.read_packet()) => received,
         }
         .with_context(|| {
             format!(
@@ -253,40 +258,6 @@ async fn search_sources_on_server(
             break;
         };
         match packet.opcode {
-            OP_IDCHANGE => {
-                let id_change = decode_id_change_payload(&packet.payload)
-                    .with_context(|| format!("invalid OP_IDCHANGE from {transport_endpoint}"))?;
-                session.server_flags = session.accepted_server_flags(id_change.server_flags);
-                if id_change.client_id == 0 {
-                    anyhow::bail!(
-                        "ED2K server {transport_endpoint} returned zero client_id in OP_IDCHANGE"
-                    );
-                }
-                session.assigned_client_id = Some(id_change.client_id);
-                if !supports_tcp_source_size(session.server_flags, file_size) {
-                    return Ok(Vec::new());
-                }
-                // Ephemeral source-query session: never solicit the server list
-                // (stock only issues OP_GETSERVERLIST from its single persistent
-                // ServerConnect, and only when AddServersFromServer is set).
-                send_connected_server_startup(
-                    &mut session,
-                    &active_catalog,
-                    bind_ip,
-                    hello_identity.tcp_port,
-                    false,
-                )
-                .await?;
-                session.set_phase(
-                    ServerSessionPhase::SearchActive,
-                    format!("dispatching source search file_hash={file_hash}"),
-                );
-                let source_request = encode_source_request(file_hash, file_size);
-                let opcode =
-                    source_request_opcode(login_identity.connect_options, session.server_flags);
-                session.send_packet(opcode, &source_request).await?;
-                response_deadline = Some(TokioInstant::now() + idle_timeout);
-            }
             OP_FOUNDSOURCES | OP_FOUNDSOURCES_OBFU => {
                 let Some(response_hash) = packet
                     .payload
@@ -417,18 +388,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (opcode, _) = read_active_source_frame(&mut stream).await;
             assert_eq!(opcode, super::super::OP_LOGINREQUEST);
-            let high_id = u32::from_le_bytes([0x10, 0x20, 0x30, 0x40]);
-            stream
-                .write_all(
-                    &super::super::encode_packet(
-                        super::super::OP_IDCHANGE,
-                        &high_id.to_le_bytes(),
-                        false,
-                    )
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
+            super::super::tests::write_zero_then_valid_id(&mut stream).await;
             loop {
                 let (opcode, _) = read_active_source_frame(&mut stream).await;
                 if matches!(
@@ -442,8 +402,15 @@ mod tests {
             let mut found_sources = file_hash.0.to_vec();
             found_sources.push(0);
             found_sources.extend_from_slice(&[0xAA, 0xBB]);
-            let mut replies =
-                super::super::encode_packet(super::super::OP_REJECT, &[0x01], false).unwrap();
+            let mut replies = super::super::encode_packet(
+                super::super::OP_IDCHANGE,
+                &[0x10, 0x20, 0x30, 0x40],
+                false,
+            )
+            .unwrap();
+            replies.extend_from_slice(
+                &super::super::encode_packet(super::super::OP_REJECT, &[0x01], false).unwrap(),
+            );
             replies.extend_from_slice(
                 &super::super::encode_packet(super::super::OP_FOUNDSOURCES, &[0x01; 8], false)
                     .unwrap(),
@@ -461,6 +428,10 @@ mod tests {
                     .unwrap(),
             );
             stream.write_all(&replies).await.unwrap();
+            assert!(
+                stream.read_u8().await.is_err(),
+                "source search dispatched twice"
+            );
         });
         let cancel = CancellationToken::new();
         let server = active_source_server(endpoint);

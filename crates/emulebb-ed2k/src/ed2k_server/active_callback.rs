@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tokio::{sync::RwLock, time::Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -16,12 +16,12 @@ use crate::{
 };
 
 use super::packet_handler::{
-    CallbackRefusal, decode_callback_refusal, decode_id_change_payload,
-    log_uncorrelated_server_reject,
+    CallbackRefusal, decode_callback_refusal, log_uncorrelated_server_reject,
 };
+use super::session::OneShotLoginOutcome;
 use super::{
-    Ed2kServerState, OP_CALLBACK_FAIL, OP_CALLBACKREQUEST, OP_IDCHANGE, OP_LOGINREQUEST, OP_REJECT,
-    ServerSession, ServerSessionPhase, ServerSessionRole, encode_login_request,
+    Ed2kServerState, OP_CALLBACK_FAIL, OP_CALLBACKREQUEST, OP_REJECT, ServerSession,
+    ServerSessionPhase, ServerSessionRole, encode_login_request,
     login_identity_for_server_transport, resolve_callback_server_entry,
     send_connected_server_startup, should_use_server_obfuscation, wait_for_offer_files_settle,
 };
@@ -70,134 +70,80 @@ pub async fn request_callback_on_server(options: Ed2kCallbackRequestOptions<'_>)
     let nickname = config.server_nickname();
     let login_payload =
         encode_login_request(&login_identity, &nickname, ServerSessionRole::Callback);
-    if use_server_obfuscation {
-        session
-            .negotiate_obfuscation_and_send(OP_LOGINREQUEST, &login_payload)
-            .await?;
-    } else {
-        session.send_packet(OP_LOGINREQUEST, &login_payload).await?;
-    }
-    session.set_phase(
-        ServerSessionPhase::AwaitingIdChange,
-        "login request sent; awaiting OP_IDCHANGE for callback request",
-    );
-    loop {
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        let packet = tokio::time::timeout(timeout, session.read_packet())
-            .await
-            .with_context(|| {
-                format!("timed out waiting for ED2K callback-ready login on {transport_endpoint}")
-            })??;
-        let Some(packet) = packet else {
+    match session
+        .finish_one_shot_login(&login_payload, use_server_obfuscation, cancel)
+        .await?
+    {
+        OneShotLoginOutcome::Accepted => {}
+        OneShotLoginOutcome::Cancelled => return Ok(()),
+        OneShotLoginOutcome::Closed => {
             anyhow::bail!("ED2K server {transport_endpoint} closed before callback dispatch");
+        }
+    }
+    // Stock solicits the server list only through its persistent session.
+    send_connected_server_startup(
+        &mut session,
+        &Arc::new(RwLock::new(IndexedSharedCatalog::from_entries(
+            shared_catalog.to_vec(),
+        ))),
+        bind_ip,
+        hello_identity.tcp_port,
+        false,
+    )
+    .await?;
+    wait_for_offer_files_settle(&session).await;
+    session.set_phase(
+        ServerSessionPhase::SearchActive,
+        format!("dispatching callback request client_id={client_id}"),
+    );
+    session
+        .send_packet(OP_CALLBACKREQUEST, &client_id.to_le_bytes())
+        .await?;
+    debug!(
+        "sent ED2K targeted callback request client_id={} endpoint={} trace_id={} transport={}",
+        client_id,
+        session.endpoint,
+        session.trace_id,
+        if use_server_obfuscation {
+            "obfuscated"
+        } else {
+            "plaintext"
+        }
+    );
+
+    let response_deadline = TokioInstant::now() + timeout.min(Duration::from_secs(5));
+    loop {
+        let received = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            received = tokio::time::timeout_at(response_deadline, session.read_packet()) => received,
+        };
+        let Ok(packet) = received else {
+            session.set_phase(
+                ServerSessionPhase::Completed,
+                format!(
+                    "completed callback request client_id={client_id} without explicit failure"
+                ),
+            );
+            return Ok(());
+        };
+        let Some(packet) = packet? else {
+            anyhow::bail!("ED2K server {transport_endpoint} closed after callback dispatch");
         };
         match packet.opcode {
-            OP_IDCHANGE => {
-                let id_change = decode_id_change_payload(&packet.payload)
-                    .with_context(|| format!("invalid OP_IDCHANGE from {transport_endpoint}"))?;
-                session.server_flags = id_change.server_flags;
-                if id_change.client_id == 0 {
+            OP_CALLBACK_FAIL => {
+                let matching = match decode_callback_refusal(&packet.payload) {
+                    Some(CallbackRefusal::Untagged) => true,
+                    Some(CallbackRefusal::Target(target)) => target == client_id,
+                    None => false,
+                };
+                if matching {
                     anyhow::bail!(
-                        "ED2K server {transport_endpoint} returned zero client_id in OP_IDCHANGE"
+                        "ED2K server {transport_endpoint} reported callback failure for client_id={client_id}"
                     );
                 }
-                session.assigned_client_id = Some(id_change.client_id);
-                // Ephemeral callback-request session: never solicit the server
-                // list (stock only issues OP_GETSERVERLIST from its persistent
-                // ServerConnect, gated on AddServersFromServer).
-                send_connected_server_startup(
-                    &mut session,
-                    &Arc::new(RwLock::new(IndexedSharedCatalog::from_entries(
-                        shared_catalog.to_vec(),
-                    ))),
-                    bind_ip,
-                    hello_identity.tcp_port,
-                    false,
-                )
-                .await?;
-                wait_for_offer_files_settle(&session).await;
-                session.set_phase(
-                    ServerSessionPhase::SearchActive,
-                    format!("dispatching callback request client_id={client_id}"),
-                );
-                session
-                    .send_packet(OP_CALLBACKREQUEST, &client_id.to_le_bytes())
-                    .await?;
-                debug!(
-                    "sent ED2K targeted callback request client_id={} endpoint={} trace_id={} transport={}",
-                    client_id,
-                    session.endpoint,
-                    session.trace_id,
-                    if use_server_obfuscation {
-                        "obfuscated"
-                    } else {
-                        "plaintext"
-                    }
-                );
-                let callback_response_deadline =
-                    TokioInstant::now() + timeout.min(Duration::from_secs(5));
-                loop {
-                    if cancel.is_cancelled() {
-                        return Ok(());
-                    }
-                    let remaining = callback_response_deadline
-                        .checked_duration_since(TokioInstant::now())
-                        .unwrap_or_default();
-                    if remaining.is_zero() {
-                        session.set_phase(
-                            ServerSessionPhase::Completed,
-                            format!(
-                                "completed callback request client_id={client_id} without explicit failure"
-                            ),
-                        );
-                        return Ok(());
-                    }
-                    let packet = match tokio::time::timeout(remaining, session.read_packet()).await
-                    {
-                        Ok(result) => result?,
-                        Err(_) => {
-                            session.set_phase(
-                                ServerSessionPhase::Completed,
-                                format!(
-                                    "completed callback request client_id={client_id} without explicit failure"
-                                ),
-                            );
-                            return Ok(());
-                        }
-                    };
-                    let Some(packet) = packet else {
-                        anyhow::bail!(
-                            "ED2K server {transport_endpoint} closed after callback dispatch"
-                        );
-                    };
-                    match packet.opcode {
-                        OP_CALLBACK_FAIL => {
-                            let matching = match decode_callback_refusal(&packet.payload) {
-                                Some(CallbackRefusal::Untagged) => true,
-                                Some(CallbackRefusal::Target(target)) => target == client_id,
-                                None => false,
-                            };
-                            if matching {
-                                anyhow::bail!(
-                                    "ED2K server {transport_endpoint} reported callback failure for client_id={client_id}"
-                                );
-                            }
-                        }
-                        OP_REJECT => {
-                            log_uncorrelated_server_reject(
-                                transport_endpoint,
-                                packet.payload.len(),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
             }
-            OP_REJECT => {
-                log_uncorrelated_server_reject(transport_endpoint, packet.payload.len());
-            }
+            OP_REJECT => log_uncorrelated_server_reject(transport_endpoint, packet.payload.len()),
             _ => {}
         }
     }
@@ -256,33 +202,27 @@ mod tests {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let (opcode, _) = read_active_callback_frame(&mut stream).await;
                 assert_eq!(opcode, super::super::OP_LOGINREQUEST);
-                let high_id = u32::from_le_bytes([0x10, 0x20, 0x30, 0x40]);
-                stream
-                    .write_all(
-                        &super::super::encode_packet(
-                            super::super::OP_IDCHANGE,
-                            &high_id.to_le_bytes(),
-                            false,
-                        )
-                        .unwrap(),
-                    )
-                    .await
-                    .unwrap();
+                super::super::tests::write_zero_then_valid_id(&mut stream).await;
                 loop {
                     let (opcode, _) = read_active_callback_frame(&mut stream).await;
                     if opcode == super::super::OP_CALLBACKREQUEST {
                         break;
                     }
                 }
+                let repeat = super::super::encode_packet(
+                    super::super::OP_IDCHANGE,
+                    &[0x10, 0x20, 0x30, 0x40],
+                    false,
+                )
+                .unwrap();
+                stream.write_all(&repeat).await.unwrap();
                 stream
                     .write_all(
                         &super::super::encode_packet(response_opcode, payload, false).unwrap(),
                     )
                     .await
                     .unwrap();
-                if expect_success {
-                    std::future::pending::<()>().await;
-                }
+                assert!(stream.read_u8().await.is_err(), "callback dispatched twice");
             });
             let cancel = CancellationToken::new();
             let config = crate::config::Ed2kRuntimeConfig::default();
@@ -304,7 +244,7 @@ mod tests {
                 expect_success,
                 "{response_opcode:#x} {payload:?}: {result:?}"
             );
-            server_task.abort();
+            server_task.await.unwrap();
         }
     }
 }

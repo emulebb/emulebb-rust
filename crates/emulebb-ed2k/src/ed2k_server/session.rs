@@ -19,6 +19,7 @@ use tokio::{
     sync::RwLock,
     time::Instant as TokioInstant,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::ed2k_tcp::MAX_ED2K_PACKET_LEN;
@@ -31,17 +32,19 @@ use super::offer_policy::{
     OFFER_FILES_LEGACY_MIN_INTERVAL, OFFER_FILES_NEGOTIATION_WAIT,
     OfferFilesCapabilityAdvertisement, OfferFilesPolicy,
 };
-use super::packet_handler::PendingServerMetadata;
+use super::packet_handler::{
+    PendingServerMetadata, decode_id_change_payload, log_uncorrelated_server_reject,
+};
 use super::startup::OfferedFileEntry;
 use super::{
     EMULE_ENCRYPTION_METHOD_OBFUSCATION, EMULE_TCP_CRYPT_MAGIC_REQUESTER,
     EMULE_TCP_CRYPT_MAGIC_SERVER, EMULE_TCP_CRYPT_MAGIC_SYNC, Ed2kServerState, OP_EDONKEYPROT,
-    OP_PACKEDPROT, Rc4KeyStream, SERVER_OBFUSCATION_MAX_PADDING_LEN,
-    SERVER_OBFUSCATION_PRIME_BYTES, SERVER_OBFUSCATION_PUBLIC_KEY_LEN,
-    SERVER_OBFUSCATION_RANDOM_EXPONENT_LEN, SERVER_TCP_FLAG_COMPRESSION, TCP_PACKET_HEADER_LEN,
-    biguint_to_fixed_be, decode_server_payload, derive_server_cipher, dump_ed2k_server_meta,
-    dump_ed2k_server_packet, encode_packet, random_non_protocol_marker, random_nonzero_biguint,
-    server_opcode_allows_compression,
+    OP_IDCHANGE, OP_LOGINREQUEST, OP_PACKEDPROT, OP_REJECT, Rc4KeyStream,
+    SERVER_OBFUSCATION_MAX_PADDING_LEN, SERVER_OBFUSCATION_PRIME_BYTES,
+    SERVER_OBFUSCATION_PUBLIC_KEY_LEN, SERVER_OBFUSCATION_RANDOM_EXPONENT_LEN,
+    SERVER_TCP_FLAG_COMPRESSION, TCP_PACKET_HEADER_LEN, biguint_to_fixed_be, decode_server_payload,
+    derive_server_cipher, dump_ed2k_server_meta, dump_ed2k_server_packet, encode_packet,
+    random_non_protocol_marker, random_nonzero_biguint, server_opcode_allows_compression,
 };
 
 static NEXT_SERVER_SESSION_TRACE_ID: AtomicU64 = AtomicU64::new(1);
@@ -61,6 +64,12 @@ fn server_dh_public_value(bytes: &[u8], prime: &BigUint) -> Result<BigUint> {
 pub(super) struct Ed2kPacket {
     pub(super) opcode: u8,
     pub(super) payload: Vec<u8>,
+}
+
+pub(super) enum OneShotLoginOutcome {
+    Accepted,
+    Closed,
+    Cancelled,
 }
 
 enum ServerPacketRead {
@@ -332,6 +341,70 @@ impl ServerSession {
         } else {
             advertised
         }
+    }
+
+    /// Finish a one-shot login under the same deadline as its TCP connect.
+    pub(super) async fn finish_one_shot_login(
+        &mut self,
+        payload: &[u8],
+        obfuscated: bool,
+        cancel: &CancellationToken,
+    ) -> Result<OneShotLoginOutcome> {
+        let deadline = self
+            .pending_login_deadline
+            .context("missing pending eD2K login deadline")?;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(OneShotLoginOutcome::Cancelled),
+            () = tokio::time::sleep_until(TokioInstant::from_std(deadline)) => {
+                self.set_phase(ServerSessionPhase::TimedOut, "awaiting one-shot OP_IDCHANGE");
+                anyhow::bail!("timed out waiting for OP_IDCHANGE from ED2K server {}", self.endpoint)
+            }
+            result = self.exchange_one_shot_login(payload, obfuscated) => result,
+        }
+    }
+
+    async fn exchange_one_shot_login(
+        &mut self,
+        payload: &[u8],
+        obfuscated: bool,
+    ) -> Result<OneShotLoginOutcome> {
+        if obfuscated {
+            self.negotiate_obfuscation_and_send(OP_LOGINREQUEST, payload)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to negotiate ED2K server obfuscation with {}",
+                        self.endpoint
+                    )
+                })?;
+        } else {
+            self.send_packet(OP_LOGINREQUEST, payload).await?;
+        }
+        self.set_phase(
+            ServerSessionPhase::AwaitingIdChange,
+            "login request sent; awaiting OP_IDCHANGE",
+        );
+        while let Some(packet) = self.read_packet().await? {
+            match packet.opcode {
+                OP_IDCHANGE => {
+                    let assignment = decode_id_change_payload(&packet.payload)
+                        .with_context(|| format!("invalid OP_IDCHANGE from {}", self.endpoint))?;
+                    // WHY: Stock stays in CS_WAITFORLOGIN after a zero ID.
+                    if assignment.client_id == 0 {
+                        continue;
+                    }
+                    self.assigned_client_id = Some(assignment.client_id);
+                    self.server_flags = self.accepted_server_flags(assignment.server_flags);
+                    // One-shot requests never activate the background publication pump.
+                    self.pending_login_deadline = None;
+                    return Ok(OneShotLoginOutcome::Accepted);
+                }
+                OP_REJECT => log_uncorrelated_server_reject(self.endpoint, packet.payload.len()),
+                _ => {}
+            }
+        }
+        Ok(OneShotLoginOutcome::Closed)
     }
 
     pub(super) async fn connect_until_with_trace_id(
@@ -1799,6 +1872,65 @@ mod tests {
         let peer = TcpStream::connect(addr).await.unwrap();
         let (stream, peer_addr) = listener.accept().await.unwrap();
         (ServerSession::from_stream_for_test(stream, peer_addr), peer)
+    }
+
+    #[tokio::test]
+    async fn one_shot_login_times_out_despite_repeated_zero_assignments() {
+        let (mut session, mut peer) = connected_test_session_with_peer().await;
+        let login_timeout = Duration::from_millis(300);
+        session.pending_login_deadline = Some(Instant::now() + login_timeout);
+        let cancel = CancellationToken::new();
+        let zero = encode_packet(OP_IDCHANGE, &[0; 4], false).unwrap();
+        let send_assignments = async {
+            loop {
+                peer.write_all(&zero).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        };
+        let error = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = session.finish_one_shot_login(&[], false, &cancel) => result.err().unwrap(),
+                () = send_assignments => unreachable!(),
+            }
+        })
+        .await
+        .expect("zero IDs must not extend the login deadline");
+        assert!(
+            error
+                .to_string()
+                .contains("timed out waiting for OP_IDCHANGE")
+        );
+        assert!(session.assigned_client_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn one_shot_login_can_be_cancelled_while_awaiting_assignment() {
+        let (mut session, mut peer) = connected_test_session_with_peer().await;
+        session.pending_login_deadline = Some(Instant::now() + Duration::from_secs(30));
+        let cancel = CancellationToken::new();
+        let stop_after_zero = async {
+            let mut login = [0; TCP_PACKET_HEADER_LEN];
+            peer.read_exact(&mut login).await.unwrap();
+            assert_eq!(login[5], OP_LOGINREQUEST);
+            let zero = encode_packet(OP_IDCHANGE, &[0; 4], false).unwrap();
+            peer.write_all(&zero).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), peer.read_u8())
+                    .await
+                    .is_err()
+            );
+            cancel.cancel();
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                session.finish_one_shot_login(&[], false, &cancel),
+                stop_after_zero
+            )
+        })
+        .await
+        .expect("cancellation must interrupt the pending socket read");
+        assert!(matches!(outcome.unwrap(), OneShotLoginOutcome::Cancelled));
+        assert!(session.assigned_client_id.is_none());
     }
 
     fn distinct_offer_hash(index: usize) -> [u8; 16] {
