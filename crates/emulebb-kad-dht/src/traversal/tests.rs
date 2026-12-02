@@ -837,6 +837,9 @@ async fn test_run_search_phase_cancellation_unregisters_search_response() {
 
 #[tokio::test]
 async fn test_run_search_phase_collects_multiple_search_res_packets() {
+    use emulebb_kad_proto::{TagValue, tag_name};
+
+    let exact_size = (1u64 << 32) + 0x01_02_03;
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
     let injector = transport.injector();
     let rpc = RpcManager::new(
@@ -862,7 +865,13 @@ async fn test_run_search_phase_collects_multiple_search_res_packets() {
             target,
             results: vec![emulebb_kad_proto::packet::SearchResultEntry {
                 entry_id: Ed2kHash::from_bytes([1; 16]),
-                tags: vec![],
+                tags: vec![
+                    Tag::filename("sample.bin"),
+                    Tag::new_short(
+                        tag_name::FILESIZE,
+                        TagValue::SmallBlob(exact_size.to_le_bytes().to_vec()),
+                    ),
+                ],
             }],
         });
         injector
@@ -874,10 +883,19 @@ async fn test_run_search_phase_collects_multiple_search_res_packets() {
         let second = KadPacket::SearchRes(SearchRes {
             sender_id: contact.id,
             target,
-            results: vec![emulebb_kad_proto::packet::SearchResultEntry {
-                entry_id: Ed2kHash::from_bytes([2; 16]),
-                tags: vec![],
-            }],
+            results: [7, 9]
+                .into_iter()
+                .enumerate()
+                .map(
+                    |(index, len)| emulebb_kad_proto::packet::SearchResultEntry {
+                        entry_id: Ed2kHash::from_bytes([index as u8 + 2; 16]),
+                        tags: vec![
+                            Tag::filename("sample.bin"),
+                            Tag::new_short(tag_name::FILESIZE, TagValue::SmallBlob(vec![1; len])),
+                        ],
+                    },
+                )
+                .collect(),
         });
         injector
             .send((second.encode().unwrap(), contact.addr))
@@ -927,11 +945,30 @@ async fn test_run_search_phase_collects_multiple_search_res_packets() {
         KadSearchTerminalReason::Completed
     );
     let streamed_first = result_rx.recv().await.expect("first streamed result");
-    let streamed_second = result_rx.recv().await.expect("second streamed result");
     assert_eq!(streamed_first.entry_id, Ed2kHash::from_bytes([1; 16]));
-    assert_eq!(streamed_second.entry_id, Ed2kHash::from_bytes([2; 16]));
     assert_eq!(streamed_first.responder_addr, contact.addr);
     assert_eq!(streamed_first.responder_version, contact.version);
+    let SocketAddr::V4(reporter) = streamed_first.responder_addr else {
+        panic!("expected an IPv4 reporter");
+    };
+    let parsed = crate::SearchResult::from_observation(
+        streamed_first.entry_id,
+        streamed_first.tags,
+        reporter,
+        streamed_first.responder_version,
+    );
+    assert_eq!(parsed.size, Some(exact_size));
+    for id in [2, 3] {
+        let observation = result_rx.recv().await.expect("streamed malformed size");
+        assert_eq!(observation.entry_id, Ed2kHash::from_bytes([id; 16]));
+        let parsed = crate::SearchResult::from_observation(
+            observation.entry_id,
+            observation.tags,
+            reporter,
+            observation.responder_version,
+        );
+        assert_eq!(parsed.size, None);
+    }
 }
 
 #[tokio::test]

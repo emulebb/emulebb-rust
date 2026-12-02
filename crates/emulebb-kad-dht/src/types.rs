@@ -233,6 +233,12 @@ impl SearchResult {
                 TagName::Short(n) if *n == tag_name::FILESIZE => match &tag.value {
                     TagValue::U64(v) => size = Some(*v),
                     TagValue::UInt(v) if *v > u64::from(u32::MAX) => size = Some(*v),
+                    TagValue::SmallBlob(bytes) => {
+                        // Stock accepts an exact 64-bit little-endian BSOB size.
+                        if let Ok(bytes) = bytes.as_slice().try_into() {
+                            size = Some(u64::from_le_bytes(bytes));
+                        }
+                    }
                     value => {
                         if let Some(low) = unsigned_u32(value) {
                             size_low = Some(low);
