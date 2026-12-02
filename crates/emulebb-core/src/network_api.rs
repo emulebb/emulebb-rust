@@ -216,7 +216,7 @@ impl EmulebbCore {
         let fetched = tokio::select! {
             biased;
             _ = reservation.cancelled() => return Err(crate::PersistenceError::Closing.into()),
-            result = fetch_url_bytes(&url, crate::NODES_DAT_MAX_BYTES) => result,
+            result = self.fetch_p2p_discovery_bytes(&url, crate::NODES_DAT_MAX_BYTES, Duration::from_secs(30), crate::DiscoveryUrlPolicy::OperatorImport) => result,
         };
         match fetched {
             Ok(bytes) => {
@@ -267,14 +267,10 @@ impl EmulebbCore {
             return Ok(0);
         }
         let mut reservation = self.reserve_kad_import()?;
-        let client = crate::discovery_client_builder(crate::DiscoveryUrlPolicy::TrustedBootstrap)?
-            .user_agent(concat!("eMuleBB-Rust/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(10))
-            .build()?;
         let fetched = tokio::select! {
             biased;
             _ = reservation.cancelled() => return Err(crate::PersistenceError::Closing.into()),
-            result = crate::fetch_discovery_bytes(&client, url, crate::NODES_DAT_MAX_BYTES, Duration::from_secs(10), crate::DiscoveryUrlPolicy::TrustedBootstrap) => result,
+            result = self.fetch_p2p_discovery_bytes(url, crate::NODES_DAT_MAX_BYTES, Duration::from_secs(10), crate::DiscoveryUrlPolicy::TrustedBootstrap) => result,
         }?;
         reservation.finish_preparation()?;
         self.import_kad_nodes_owned(fetched, true, reservation)
@@ -294,6 +290,43 @@ impl EmulebbCore {
             .map_err(anyhow::Error::msg)
     }
 
+    /// Whether the server list has yet to be initialized for this profile.
+    pub fn server_discovery_pending(&self) -> Result<bool> {
+        use emulebb_metadata::{DiscoveryDomain, DiscoveryInitializationStatus};
+
+        Ok(self
+            .metadata_store
+            .discovery_initialization_status(DiscoveryDomain::Servers)?
+            == DiscoveryInitializationStatus::Pending)
+    }
+
+    /// Import one trusted first-run document through the live server-list owner.
+    /// Commit only while the domain is pending, including after a slow fetch.
+    pub async fn initialize_server_discovery(
+        &self,
+        fetch: impl std::future::Future<Output = Result<Vec<u8>>>,
+    ) -> Result<usize> {
+        let owner = self
+            .persistence_owner
+            .owner(&self.metadata_store, &self.state)?;
+        let mut reservation = owner.reserve_discovery_ingress(crate::SERVER_MET_MAX_BYTES)?;
+        let bytes = tokio::select! {
+            biased;
+            _ = reservation.cancelled() => return Err(crate::PersistenceError::Closing.into()),
+            result = fetch => result,
+        }?;
+        reservation.finish_preparation()?;
+        owner
+            .import_server_met_owned(
+                bytes,
+                true,
+                reservation,
+                crate::server_list::ServerPlanPublisher::new(self),
+            )
+            .await?
+            .map_err(anyhow::Error::msg)
+    }
+
     pub async fn import_server_met_url(&self, url: &str) -> Result<bool> {
         let url = validate_url_import(url)?;
         let owner = self
@@ -303,7 +336,7 @@ impl EmulebbCore {
         let fetched = tokio::select! {
             biased;
             _ = reservation.cancelled() => return Err(crate::PersistenceError::Closing.into()),
-            result = fetch_url_bytes(&url, crate::SERVER_MET_MAX_BYTES) => result,
+            result = self.fetch_p2p_discovery_bytes(&url, crate::SERVER_MET_MAX_BYTES, Duration::from_secs(30), crate::DiscoveryUrlPolicy::OperatorImport) => result,
         };
         match fetched {
             Ok(bytes) => {
@@ -311,6 +344,7 @@ impl EmulebbCore {
                 owner
                     .import_server_met_owned(
                         bytes,
+                        false,
                         reservation,
                         crate::server_list::ServerPlanPublisher::new(self),
                     )
@@ -340,6 +374,7 @@ impl EmulebbCore {
         owner
             .import_server_met_owned(
                 bytes,
+                false,
                 reservation,
                 crate::server_list::ServerPlanPublisher::new(self),
             )

@@ -712,9 +712,6 @@ async fn run_inner(
     let selection = ed2k_network_configured
         .then(|| profile.p2p_bind_selection())
         .transpose()?;
-    // The system-route HTTP client is permitted only for the automatic binding.
-    let system_discovery_allowed =
-        matches!(selection, Some(bind_config::P2pBindSelection::Automatic));
     let vpn_guard_monitor = match (ed2k_network.as_ref(), selection) {
         (Some(network), Some(selection)) => {
             vpn_guard_monitor::monitor_config(network, selection, profile.nat.bind_ip.clone())
@@ -837,22 +834,19 @@ async fn run_inner(
                 () = connect_core.wait_for_p2p_stop(initial_generation) => return,
                 () = connect_core.wait_for_vpn_guard_startup() => {}
             }
-            if system_discovery_allowed {
-                // WHY: direct bootstrap may wait on remote mirrors. Keep it
-                // behind REST readiness and behind recovery of the default route.
-                tokio::select! {
-                    biased;
-                    _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
-                    () = connect_core.wait_for_p2p_stop(initial_generation) => return,
-                    () = async {
-                        if let Err(error) = discovery_bootstrap::seed_empty_discovery(&metadata_store).await {
-                            warn!(%error, "server discovery initialization unavailable");
-                        }
-                        if let Err(error) = discovery_bootstrap::seed_pending_kad(&connect_core).await {
-                            warn!(%error, "Kad discovery initialization unavailable; retrying next launch");
-                        }
-                    } => {}
-                }
+            // Bootstrap waits for REST readiness and an admitted P2P route.
+            tokio::select! {
+                biased;
+                _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
+                () = connect_core.wait_for_p2p_stop(initial_generation) => return,
+                () = async {
+                    if let Err(error) = discovery_bootstrap::seed_empty_discovery(&connect_core).await {
+                        warn!(%error, "server discovery initialization unavailable");
+                    }
+                    if let Err(error) = discovery_bootstrap::seed_pending_kad(&connect_core).await {
+                        warn!(%error, "Kad discovery initialization unavailable; retrying next launch");
+                    }
+                } => {}
             }
             let settings = match connect_core.effective_settings().await {
                 Ok(settings) => settings,

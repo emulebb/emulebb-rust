@@ -122,6 +122,7 @@ mod diag_sched;
 mod diagnostic_protocol_fixture;
 mod direct_download_runtime;
 mod discovery_fetch;
+mod discovery_fetch_bound;
 mod disk_guard;
 mod download_admission;
 mod download_attempts;
@@ -255,7 +256,7 @@ use ed2k_direct_download_types::{
 };
 use ed2k_file_type::ed2k_file_type_search_term;
 use ed2k_net_drivers::{
-    ed2k_nat_mappings, fetch_url_bytes, run_advertised_ports_sync, run_ed2k_public_ip_probe,
+    ed2k_nat_mappings, run_advertised_ports_sync, run_ed2k_public_ip_probe,
     run_ed2k_reask_reengage, run_ed2k_server_list_events, run_ed2k_stun_mapping_sample,
 };
 pub use ed2k_publish_diagnostics::Ed2kPublishDiagnostics;

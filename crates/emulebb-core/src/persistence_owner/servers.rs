@@ -9,7 +9,7 @@ use emulebb_metadata::{
 pub(super) enum SqlCommand {
     Create(MetadataServerCreate),
     Import(MetadataServerImport),
-    ImportMet(Vec<u8>),
+    ImportMet { bytes: Vec<u8>, pending_only: bool },
     ReadImported(i64),
     Update(i64, MetadataServerUpdate),
     Delete(i64),
@@ -216,6 +216,7 @@ impl PersistenceOwner {
     pub(crate) async fn import_server_met_owned(
         &self,
         bytes: Vec<u8>,
+        pending_only: bool,
         reservation: DiscoveryImportReservation,
         publisher: ServerPlanPublisher,
     ) -> Result<Result<usize, String>, PersistenceError> {
@@ -244,7 +245,10 @@ impl PersistenceOwner {
         match self
             .submit_reserved(charge, || {
                 Ok(Command::Servers(ServerCommand {
-                    operation: SqlCommand::ImportMet(bytes),
+                    operation: SqlCommand::ImportMet {
+                        bytes,
+                        pending_only,
+                    },
                     publisher,
                     _ingress: Some(reservation.lease),
                 }))
@@ -271,7 +275,10 @@ pub(super) fn execute(
             let record = store.import_server_resource(&input)?;
             Ok(Ok(ServerWrite::Imported(record.id, record.server)))
         }
-        SqlCommand::ImportMet(bytes) => {
+        SqlCommand::ImportMet {
+            bytes,
+            pending_only,
+        } => {
             let entries = match emulebb_ed2k::ed2k_server::parse_server_met(&bytes) {
                 Ok(entries) if !entries.is_empty() => entries,
                 Ok(_) => {
@@ -281,13 +288,12 @@ pub(super) fn execute(
                 }
                 Err(error) => return Ok(Ok(ServerWrite::ImportRejected(error.to_string()))),
             };
-            let ids = store.import_server_resources(entries.into_iter().map(|entry| {
-                MetadataServerImport {
-                    address: entry.ip.to_string(),
-                    port: entry.port,
-                    name: entry.name,
-                }
-            }))?;
+            let entries = entries.into_iter().map(|entry| MetadataServerImport {
+                address: entry.ip.to_string(),
+                port: entry.port,
+                name: entry.name,
+            });
+            let ids = store.import_server_resources(entries, pending_only)?;
             tracing::info!(accepted = ids.len(), "server.met import committed");
             Ok(Ok(ServerWrite::ImportedMet(ids)))
         }

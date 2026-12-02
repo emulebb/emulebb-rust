@@ -1,7 +1,7 @@
 //! Durable initialization state for independently owned discovery sources.
 
 use anyhow::{Result, bail, ensure};
-use rusqlite::Transaction;
+use rusqlite::{Connection, Transaction};
 
 use crate::MetadataStore;
 
@@ -35,6 +35,13 @@ impl MetadataStore {
         domain: DiscoveryDomain,
     ) -> Result<DiscoveryInitializationStatus> {
         let conn = self.connection()?;
+        Self::discovery_status_on(&conn, domain)
+    }
+
+    pub(crate) fn discovery_status_on(
+        conn: &Connection,
+        domain: DiscoveryDomain,
+    ) -> Result<DiscoveryInitializationStatus> {
         let status: String = conn.query_row(
             "SELECT status FROM discovery_initialization WHERE domain = ?1",
             [domain.as_str()],

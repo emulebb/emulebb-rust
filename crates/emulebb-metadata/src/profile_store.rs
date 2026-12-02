@@ -401,15 +401,10 @@ impl super::MetadataStore {
         );
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let status: String = tx.query_row(
-            "SELECT status FROM discovery_initialization WHERE domain = 'servers'",
-            [],
-            |row| row.get(0),
-        )?;
-        match status.as_str() {
-            "initialized" => return Ok(false),
-            "pending" => {}
-            _ => anyhow::bail!("invalid server initialization status"),
+        if Self::discovery_status_on(&tx, crate::DiscoveryDomain::Servers)?
+            == crate::DiscoveryInitializationStatus::Initialized
+        {
+            return Ok(false);
         }
         for server in servers {
             upsert_server_in_transaction(&tx, server)?;

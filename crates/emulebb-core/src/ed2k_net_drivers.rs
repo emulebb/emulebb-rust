@@ -19,7 +19,6 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
 use emulebb_ed2k::ed2k_server::{
     Ed2kServerControlHandle, Ed2kServerListEvent, Ed2kServerListEventReceiver,
 };
@@ -60,31 +59,6 @@ pub(crate) struct ReaskReengageContext {
     pub direct_callback_limiter: Arc<crate::callback_tracker::DirectCallbackRateLimiter>,
 }
 
-/// Fetches a URL body for server.met / nodes.dat import. A browser User-Agent
-/// is required: public eMule list mirrors reject or redirect the default agent.
-pub(crate) async fn fetch_url_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
-    let client = url_import_client_builder()?.build()?;
-    crate::fetch_discovery_bytes(
-        &client,
-        url,
-        max_bytes,
-        Duration::from_secs(30),
-        crate::DiscoveryUrlPolicy::OperatorImport,
-    )
-    .await
-}
-
-fn url_import_client_builder() -> Result<reqwest::ClientBuilder> {
-    Ok(
-        crate::discovery_client_builder(crate::DiscoveryUrlPolicy::OperatorImport)?
-            .user_agent(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-            )
-            .timeout(std::time::Duration::from_secs(30)),
-    )
-}
-
 #[cfg(test)]
 mod http_client_tests {
     mod fixture {
@@ -97,7 +71,7 @@ mod http_client_tests {
     #[tokio::test]
     async fn url_import_builder_rejects_private_fixture_ca() {
         let (address, server) = fixture::serve(fixture::VALID).await;
-        let client = super::url_import_client_builder()
+        let client = crate::discovery_client_builder(crate::DiscoveryUrlPolicy::OperatorImport)
             .unwrap()
             .no_proxy()
             .timeout(fixture::TIMEOUT)

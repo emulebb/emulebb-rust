@@ -620,6 +620,7 @@ name = "emulebb-core"
 version = "0.1.0-beta.2"
 dependencies = [
  "anyhow",
+ "bytes",
  "chrono",
  "data-encoding",
  "emulebb-diagnostics",
@@ -633,6 +634,9 @@ dependencies = [
  "futures-util",
  "globset",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "libc",
  "md4",
@@ -652,6 +656,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "walkdir",
  "webpki-root-certs",
