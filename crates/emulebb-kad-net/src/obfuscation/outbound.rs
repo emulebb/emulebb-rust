@@ -1,16 +1,11 @@
 use crate::obfuscation::crypto::{derive_kad_receiver_key, derive_kad_request_key, rc4};
-use crate::obfuscation::peer_state::ResolvedPeerCryptoState;
 use crate::obfuscation::{
     KAD_MARKER_RECEIVER_KEY, KadKeyMode, MAGICVALUE_UDP_SYNC_CLIENT, ObfuscationLayer,
     OutboundKadEncryptionInfo, OutboundKadEncryptionMode, UDP_PADDING_LEN,
 };
-use emulebb_kad_proto::constants::opcode;
+use emulebb_kad_proto::constants::{KADEMLIA_VERSION5_48A, opcode};
 use rand::RngExt;
 use std::net::{IpAddr, SocketAddr};
-
-fn can_use_node_id_mode(peer: &ResolvedPeerCryptoState) -> bool {
-    peer.node_id.is_some() && peer.kad_version.is_none_or(|version| version >= 6)
-}
 
 fn should_prefer_receiver_verify_key(opcode_value: u8) -> bool {
     // Firewalled recheck requests are an oracle exception to the usual
@@ -56,13 +51,19 @@ impl ObfuscationLayer {
         opcode_value: u8,
     ) -> OutboundKadEncryptionInfo {
         let peer = self.peer_state_for_addr(addr);
-        let mode = if !self.enabled {
+        // Receiver keys are cached by IP and may have come from a different
+        // endpoint. A known pre-obfuscation peer cannot use either envelope.
+        let mode = if !self.enabled
+            || peer
+                .kad_version
+                .is_some_and(|version| version <= KADEMLIA_VERSION5_48A)
+        {
             OutboundKadEncryptionMode::Plaintext
         } else if should_prefer_receiver_verify_key(opcode_value)
             && peer.receiver_verify_key.is_some()
         {
             OutboundKadEncryptionMode::ReceiverVerifyKey
-        } else if can_use_node_id_mode(&peer) {
+        } else if peer.node_id.is_some() {
             OutboundKadEncryptionMode::NodeId
         } else if peer.receiver_verify_key.is_some() {
             OutboundKadEncryptionMode::ReceiverVerifyKey
