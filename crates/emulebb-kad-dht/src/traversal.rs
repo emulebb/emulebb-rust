@@ -1448,9 +1448,9 @@ fn search_phase_receiver_closed(error: tokio::sync::broadcast::error::RecvError)
 /// routing table, so the traversal itself must seed the RPC obfuscation cache with their Kad IDs.
 fn register_traversal_identity(rpc: &RpcManager, contact: &TraversalContact) {
     if contact.id != NodeId::ZERO {
-        rpc.register_peer_identity(contact.addr, contact.id);
+        rpc.register_peer_identity_if_absent(contact.addr, contact.id);
     }
-    rpc.register_peer_version(contact.addr, contact.version);
+    rpc.register_peer_version_if_higher(contact.addr, contact.version);
 }
 
 fn select_phase2_contacts(
@@ -1510,32 +1510,13 @@ fn sanitize_res_contacts(
 
     let mut sanitized = Vec::with_capacity(contacts.len());
     for entry in contacts {
-        if entry.ip == 0 || entry.udp_port == 0 {
-            continue;
-        }
-
-        // Oracle Process_KADEMLIA2_RES per-contact filtering
-        // (KademliaUDPListener.cpp:830-857): Kad1 nodes (version < 2) are no
-        // longer accepted, and a contact on UDP port 53 is rejected unless it
-        // is a modern (version > 5) crypto-capable node ("No DNS Port without
-        // encryption").
-        if entry.version < KADEMLIA_VERSION2_47A {
-            continue;
-        }
-        if entry.udp_port == 53 && entry.version <= KADEMLIA_VERSION5_48A {
+        if entry.node_id == NodeId::ZERO
+            || !contact_endpoint_allowed(entry.ip_addr(), entry.udp_port, entry.version, ip_filter)
+        {
             continue;
         }
 
         let ip = entry.ip_addr();
-        // Per-contact ip-filter drop (oracle KademliaUDPListener.cpp:830-857
-        // `theApp.ipfilter->IsFiltered(...)`). The IpFilter lives in emulebb-ed2k
-        // (which depends on this crate), so core bridges it via this hook; when no
-        // hook is wired (tests / filter disabled) no contact is dropped here.
-        if let Some(filter) = ip_filter
-            && filter(ip)
-        {
-            continue;
-        }
         if !seen_ips.insert(ip) {
             continue;
         }
@@ -1553,6 +1534,21 @@ fn sanitize_res_contacts(
     }
 
     Some(sanitized)
+}
+
+/// Endpoint admission shared by lookup and bootstrap. Stock excludes Kad1
+/// contacts and reserves UDP port 53 for peers that support obfuscation.
+pub(crate) fn contact_endpoint_allowed(
+    ip: Ipv4Addr,
+    udp_port: u16,
+    version: u8,
+    ip_filter: Option<&KadIpFilter>,
+) -> bool {
+    !ip.is_unspecified()
+        && udp_port != 0
+        && version >= KADEMLIA_VERSION2_47A
+        && (udp_port != 53 || version > KADEMLIA_VERSION5_48A)
+        && ip_filter.is_none_or(|filter| !filter(ip))
 }
 
 fn passes_search_tolerance(target: NodeId, contact: &TraversalContact) -> bool {

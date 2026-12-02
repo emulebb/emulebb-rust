@@ -12,12 +12,10 @@ pub(super) struct InboundKadPacketInfo {
 }
 
 pub(super) fn inspect_inbound_packet(packet: &KadPacket) -> InboundKadPacketInfo {
+    // WHY: Bootstrap replies have to match the selected seed identity and
+    // routing state before their identity, version or key can be installed.
+    // The DHT performs those checks using the correlated packet metadata.
     match packet {
-        KadPacket::BootstrapRes(res) => InboundKadPacketInfo {
-            tracker_bucket: None,
-            peer_id: Some(res.sender_id),
-            kad_version: Some(res.sender_version),
-        },
         KadPacket::HelloReq(req) => InboundKadPacketInfo {
             tracker_bucket: Some(PacketTrackerBucket::HelloReq),
             peer_id: Some(req.node_id),
@@ -105,7 +103,6 @@ pub(super) fn should_learn_sender_verify_key(opcode_value: u8) -> bool {
     matches!(
         opcode_value,
         opcode::BOOTSTRAP_REQ
-            | opcode::BOOTSTRAP_RES
             | opcode::HELLO_REQ
             | opcode::HELLO_RES
             | opcode::HELLO_RES_ACK

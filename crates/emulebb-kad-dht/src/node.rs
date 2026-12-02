@@ -50,7 +50,7 @@ struct DhtInner {
     /// Our current public IPv4 as a network-order numeric value (`0` =
     /// unknown). Peer UDP keys loaded from disk are exposed to the RPC layer
     /// only when their saved binding matches this value.
-    current_public_ip: Arc<AtomicU32>,
+    current_public_ip: AtomicU32,
     /// Serializes public-address/key-map transitions with durable snapshots.
     key_binding_gate: Mutex<()>,
     persistence_sealed: std::sync::atomic::AtomicBool,
@@ -198,19 +198,14 @@ impl DhtNode {
         );
 
         let search_concurrency = SearchConcurrency::new(config.max_concurrent_searches);
-        let current_public_ip = Arc::new(AtomicU32::new(0));
 
         // RES-contact ingestion channel (oracle AddUnfiltered): a dedicated drain
         // task owns the routing-table add-path so traversal can fire-and-forget
         // every good RES contact without blocking the lookup loop on the lock.
         let (res_contact_tx, res_contact_rx) = mpsc::unbounded_channel::<LearnedResContact>();
-        let res_contact_drain = spawn_res_contact_drain(
-            Arc::clone(&routing_table),
-            rpc.clone(),
-            Arc::clone(&current_public_ip),
-            res_contact_rx,
-        )
-        .abort_handle();
+        let res_contact_drain =
+            spawn_res_contact_drain(Arc::clone(&routing_table), rpc.clone(), res_contact_rx)
+                .abort_handle();
 
         let node = Self {
             inner: Arc::new(DhtInner {
@@ -218,7 +213,7 @@ impl DhtNode {
                 routing_table,
                 rpc,
                 transport,
-                current_public_ip,
+                current_public_ip: AtomicU32::new(0),
                 key_binding_gate: Mutex::new(()),
                 persistence_sealed: std::sync::atomic::AtomicBool::new(false),
                 config,
@@ -536,40 +531,23 @@ impl DhtNode {
 ///
 /// Runs until the transport closes or every sender is dropped. Each
 /// contact passes through the same routing-table guards as any other add (IP /
-/// `/24` limits, anti-hijack UDP-key update rule in `RoutingBin::try_add`, and
-/// the full+unsplittable weak-replacement path), so the only difference from the
-/// final-closest-set add is that *every* answered contact is offered, not just
-/// the ones that survive into the lookup result.
+/// `/24` limits and capacity). Referrals do not update known routes.
 fn spawn_res_contact_drain(
     routing_table: Arc<Mutex<RoutingTable>>,
     rpc: RpcManager,
-    current_public_ip: Arc<AtomicU32>,
     mut rx: mpsc::UnboundedReceiver<LearnedResContact>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(learned) = rx.recv().await {
-            let addr = SocketAddr::new(IpAddr::V4(learned.ip), learned.udp_port);
-            // Register the peer identity/version so subsequent sends carry the
-            // right id/version, mirroring DhtNode::add_contact.
-            rpc.register_peer_identity(addr, learned.id);
-            rpc.register_peer_version(addr, learned.version);
-            let mut contact = Contact::new(
+            let contact = Contact::new(
                 learned.id,
                 learned.ip,
                 learned.udp_port,
                 learned.tcp_port,
                 learned.version,
             );
-            // Carry the latest known anti-spoof key for this IP, if any, so the
-            // anti-hijack update guard is satisfied on a refresh.
-            if let Some(key) = rpc.known_peer_key(addr)
-                && let Some(public_ip) =
-                    public_ip_from_bits(current_public_ip.load(Ordering::Relaxed))
-            {
-                contact.udp_key = KadUdpKey::new(key);
-                contact.udp_key_ip = Some(public_ip);
-            }
-            let _ = routing_table.lock().await.add_contact(contact);
+            let mut table = routing_table.lock().await;
+            contact_helpers::add_referred_contact(&mut table, &rpc, contact);
         }
     })
 }
