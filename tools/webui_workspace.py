@@ -12,6 +12,7 @@ from typing import Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 WEBUI_ROOT = ROOT / "webui"
+SETTINGS_FIXTURE = Path("crates/emulebb-settings/tests/fixtures/default-settings.json")
 GENERATED_DIRECTORY_NAMES = (
     "coverage",
     "dist",
@@ -49,9 +50,11 @@ def prepare_webui_workspace(name: str, env: Mapping[str, str] | None = None) -> 
     assert_outside_workspace(output_root, workspace_root, "EMULEBB_WORKSPACE_OUTPUT_ROOT")
 
     parent = output_root / "builds" / "rust"
-    source = parent / f"{name}-source"
+    source_root = parent / f"{name}-source"
+    source = source_root / "webui"
     dist = webui_dist_path(name, process_env)
-    remove_directory(source)
+    require_output_path(source_root, output_root, "WebUI source")
+    remove_directory(source_root)
     remove_directory(dist)
     parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(
@@ -59,6 +62,9 @@ def prepare_webui_workspace(name: str, env: Mapping[str, str] | None = None) -> 
         source,
         ignore=shutil.ignore_patterns(*GENERATED_DIRECTORY_NAMES),
     )
+    fixture = source_root / SETTINGS_FIXTURE
+    fixture.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / SETTINGS_FIXTURE, fixture)
 
     npm_cache = output_root / "cache" / "npm"
     playwright_browsers = output_root / "cache" / "ms-playwright"
