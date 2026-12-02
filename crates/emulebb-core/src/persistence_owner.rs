@@ -341,6 +341,10 @@ impl Drop for Permit {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The SQLite worker has a one-slot channel and search creation reserves fixed overhead and payload bytes before submission."
+)]
 enum DbCommand {
     Settings(settings::SqlCommand),
     Servers(servers::SqlCommand),
