@@ -78,8 +78,8 @@ use emulebb_index::{
 #[cfg(test)]
 use emulebb_index::{KadLocalStoreConfig, SnoopQueueConfig, SnoopQueueFamilyCounts};
 use emulebb_kad_dht::{
-    DhtConfig, DhtError, DhtNode, HelloRoutingMutation, KeywordPublishEntry, PublishAttemptStats,
-    ReceivedKadPacket, RpcClassBudgetConfig, RpcWorkClass,
+    DhtConfig, DhtError, DhtNode, HelloRoutingMutation, KadReplyTarget, KeywordPublishEntry,
+    PublishAttemptStats, ReceivedKadPacket, RpcClassBudgetConfig, RpcWorkClass,
 };
 #[cfg(test)]
 use emulebb_kad_dht::{SearchResult as KadSearchResult, SourceResult};
@@ -5909,6 +5909,7 @@ async fn handle_kad_local_store_packet(
     let kad_buddy = &runtime.kad_buddy;
     let buddy_registry = &runtime.buddy_registry;
     let network = &runtime.network;
+    let reply = received.reply_target();
     let ReceivedKadPacket {
         packet,
         from,
@@ -5929,14 +5930,21 @@ async fn handle_kad_local_store_packet(
             // added/updated and the peer did not already prove a valid receiver
             // key. Mirrors SendMyDetails(..., bAddedOrUpdated && !bValidReceiverKey).
             let routing_outcome = dht
-                .add_contact_from_hello(from, req.node_id, req.tcp_port, req.version, &req.tags)
+                .add_contact_from_hello(
+                    from,
+                    req.node_id,
+                    req.tcp_port,
+                    req.version,
+                    &req.tags,
+                    receiver_verify_key_valid,
+                )
                 .await;
             if let HelloRoutingMutation::Rejected(error) = &routing_outcome.mutation {
                 tracing::debug!("failed to record Kad HELLO_REQ contact from {from}: {error:#}");
             }
             let added_or_updated = routing_outcome.added_or_updated();
             let request_ack =
-                should_request_hello_res_ack(added_or_updated, receiver_verify_key_valid);
+                should_request_hello_res_ack(added_or_updated, routing_outcome.contact_verified);
             let response = build_kad_hello_response(
                 dht,
                 ed2k_listener,
@@ -5948,18 +5956,22 @@ async fn handle_kad_local_store_packet(
                 req.version,
             )
             .await?;
-            dht.send_packet(from, &KadPacket::HelloRes(response))
-                .await?;
+            let target = reply.with_port(routing_outcome.metadata.hello_source_udp_port);
+            dht.send_reply(
+                target.for_hello_response(req.node_id, req.version),
+                &KadPacket::HelloRes(response),
+            )
+            .await?;
             // Oracle Process_KADEMLIA2_HELLO_REQ: a pre-v8 contact that was
             // added/updated without a valid receiver key supports no three-way
             // handshake, so verify its source IP with a legacy challenge
             // (v7 -> PING, <v7 -> REQ). send_legacy_challenge enforces the
             // one-challenge-per-IP guard and picks the opcode by version.
             if added_or_updated
-                && !receiver_verify_key_valid
+                && !routing_outcome.contact_verified
                 && req.version < LEGACY_VERIFY_VERSION_THRESHOLD
                 && let Err(error) = dht
-                    .send_legacy_challenge(req.node_id, req.version, from)
+                    .send_legacy_challenge(req.node_id, req.version, target)
                     .await
             {
                 tracing::debug!("failed to send legacy Kad challenge to {from}: {error:#}");
@@ -5967,14 +5979,24 @@ async fn handle_kad_local_store_packet(
         }
         KadPacket::HelloRes(res) => {
             let routing_outcome = dht
-                .add_contact_from_hello(from, res.node_id, res.tcp_port, res.version, &res.tags)
+                .add_contact_from_hello(
+                    from,
+                    res.node_id,
+                    res.tcp_port,
+                    res.version,
+                    &res.tags,
+                    receiver_verify_key_valid,
+                )
                 .await;
             if let HelloRoutingMutation::Rejected(error) = &routing_outcome.mutation {
                 tracing::debug!("failed to record Kad HELLO_RES contact from {from}: {error:#}");
             }
-            if routing_outcome.metadata.requests_hello_res_ack {
-                dht.send_packet(
-                    from,
+            let target = reply.with_port(routing_outcome.metadata.hello_source_udp_port);
+            if routing_outcome.metadata.requests_hello_res_ack
+                && sender_verify_key.is_some_and(|key| key != 0)
+            {
+                dht.send_reply(
+                    target,
                     &KadPacket::HelloResAck(HelloResAck {
                         node_id: dht.own_id(),
                         tags: Vec::new(),
@@ -5989,10 +6011,10 @@ async fn handle_kad_local_store_packet(
             // challenge. (Version 7 relies on receiver keys here and is not
             // challenged on the HELLO_RES leg.)
             if added_or_updated
-                && !receiver_verify_key_valid
+                && !routing_outcome.contact_verified
                 && res.version < KAD_VERSION_7
                 && let Err(error) = dht
-                    .send_legacy_challenge(res.node_id, res.version, from)
+                    .send_legacy_challenge(res.node_id, res.version, target)
                     .await
             {
                 tracing::debug!("failed to send legacy Kad challenge to {from}: {error:#}");
@@ -6017,8 +6039,8 @@ async fn handle_kad_local_store_packet(
             }
         }
         KadPacket::Ping => {
-            dht.send_packet(
-                from,
+            dht.send_reply(
+                reply,
                 &KadPacket::Pong(emulebb_kad_proto::Pong {
                     udp_port: from.port(),
                 }),
@@ -6039,7 +6061,7 @@ async fn handle_kad_local_store_packet(
                 runtime.reachability.clone(),
                 Arc::clone(kad_firewall),
                 our_tcp_port,
-                from,
+                reply,
                 req.tcp_port,
             );
         }
@@ -6053,7 +6075,7 @@ async fn handle_kad_local_store_packet(
                 Arc::clone(kad_firewall),
                 runtime.reachability.clone(),
                 network.clone(),
-                from,
+                reply,
                 req,
             );
         }
@@ -6157,8 +6179,8 @@ async fn handle_kad_local_store_packet(
                     version: contact.kad_version,
                 })
                 .collect();
-            dht.send_packet(
-                from,
+            dht.send_reply(
+                reply,
                 &KadPacket::BootstrapRes(emulebb_kad_proto::BootstrapRes {
                     sender_id: dht.own_id(),
                     sender_tcp_port: tcp_port,
@@ -6196,8 +6218,8 @@ async fn handle_kad_local_store_packet(
                         version: contact.kad_version,
                     })
                     .collect();
-                dht.send_packet(
-                    from,
+                dht.send_reply(
+                    reply,
                     &KadPacket::Res(emulebb_kad_proto::Res {
                         target: req.target,
                         contacts,
@@ -6220,7 +6242,7 @@ async fn handle_kad_local_store_packet(
                     now,
                 )
             };
-            send_local_search_response(dht, from, response).await;
+            send_local_search_response(dht, reply, response).await;
         }
         KadPacket::SearchSourceReq(req) => {
             let now = Utc::now();
@@ -6236,7 +6258,7 @@ async fn handle_kad_local_store_packet(
                     now,
                 )
             };
-            send_local_search_response(dht, from, response).await;
+            send_local_search_response(dht, reply, response).await;
         }
         KadPacket::SearchNotesReq(req) => {
             let now = Utc::now();
@@ -6252,7 +6274,7 @@ async fn handle_kad_local_store_packet(
                     now,
                 )
             };
-            send_local_search_response(dht, from, response).await;
+            send_local_search_response(dht, reply, response).await;
         }
         KadPacket::PublishKeyReq(req) => {
             // Oracle Process_KADEMLIA2_PUBLISH_KEY_REQ: do not index (and do not
@@ -6288,8 +6310,8 @@ async fn handle_kad_local_store_packet(
                 persist_kad_publish_cache(&runtime.metadata_store, local_store).await;
             }
             let _ = dht
-                .send_packet(
-                    from,
+                .send_reply(
+                    reply,
                     &KadPacket::PublishRes(PublishRes {
                         target: req.target,
                         load,
@@ -6336,8 +6358,8 @@ async fn handle_kad_local_store_packet(
             if let Some(load) = load {
                 persist_kad_publish_cache(&runtime.metadata_store, local_store).await;
                 let _ = dht
-                    .send_packet(
-                        from,
+                    .send_reply(
+                        reply,
                         &KadPacket::PublishRes(PublishRes {
                             target: req.target,
                             load,
@@ -6375,8 +6397,8 @@ async fn handle_kad_local_store_packet(
             if let Some(load) = load {
                 persist_kad_publish_cache(&runtime.metadata_store, local_store).await;
                 let _ = dht
-                    .send_packet(
-                        from,
+                    .send_reply(
+                        reply,
                         &KadPacket::PublishRes(PublishRes {
                             target: req.target,
                             load,
@@ -6396,12 +6418,12 @@ async fn handle_kad_local_store_packet(
                 buddy_registry,
                 &runtime.reachability,
                 network,
-                from,
+                reply,
                 req,
                 // LOWID-G11: the oracle appends the connect-options byte only when
                 // the requester carried a UDP key (senderUDPKey non-empty); the
                 // recovered sender verify key is that signal.
-                sender_verify_key.is_some(),
+                sender_verify_key.is_some_and(|key| key != 0),
             )
             .await?;
         }
@@ -6495,10 +6517,11 @@ async fn handle_kad_find_buddy_req(
     buddy_registry: &BuddySocketRegistry,
     reachability: &ExternalReachability,
     network: &Ed2kNetworkConfig,
-    from: SocketAddr,
+    reply: KadReplyTarget,
     req: FindBuddyReq,
     requester_has_udp_key: bool,
 ) -> Result<()> {
+    let from = reply.addr();
     // We cannot relay for others while firewalled ourselves (oracle refuses with
     // GetFirewalled() || IsFirewalledUDP(true) || !IsVerified()). IsFirewalledUDP
     // is "verified AND not open"; an unverified UDP status is also a refusal.
@@ -6609,7 +6632,7 @@ async fn handle_kad_find_buddy_req(
     // the registry expectation) so the buddy is not held forever (later requests
     // would hit `AlreadyHaveBuddy` with no callback path to ever satisfy it).
     if let Err(error) = dht
-        .send_packet(from, &KadPacket::FindBuddyRes(response))
+        .send_reply(reply, &KadPacket::FindBuddyRes(response))
         .await
     {
         kad_buddy.lock().await.release_incoming_buddy(&buddy);

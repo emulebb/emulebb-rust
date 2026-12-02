@@ -77,6 +77,65 @@ pub struct ReceivedKadPacket {
     pub(crate) key_epoch: u64,
 }
 
+/// Destination and crypt evidence for a reply to one admitted Kad packet.
+#[derive(Debug, Clone, Copy)]
+pub struct KadReplyTarget {
+    addr: SocketAddr,
+    receiver_key: Option<u32>,
+    node_id: Option<NodeId>,
+    key_epoch: Option<u64>,
+}
+
+impl KadReplyTarget {
+    /// Use the observed destination without a crypt target.
+    #[must_use]
+    pub fn plaintext(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            receiver_key: None,
+            node_id: None,
+            key_epoch: None,
+        }
+    }
+
+    #[must_use]
+    pub fn addr(self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Use a nonzero return port from the HELLO payload.
+    #[must_use]
+    pub fn with_port(mut self, port: Option<u16>) -> Self {
+        if let Some(port) = port.filter(|&port| port != 0) {
+            self.addr.set_port(port);
+        }
+        self
+    }
+
+    /// HELLO_RES may address a v6+ requester using its packet's node ID.
+    #[must_use]
+    pub fn for_hello_response(mut self, node_id: NodeId, version: u8) -> Self {
+        if version < 6 {
+            return Self::plaintext(self.addr);
+        }
+        self.node_id = (node_id != NodeId::ZERO).then_some(node_id);
+        self
+    }
+}
+
+impl ReceivedKadPacket {
+    /// Use this datagram's sender key without inheriting cached peer state.
+    #[must_use]
+    pub fn reply_target(&self) -> KadReplyTarget {
+        KadReplyTarget {
+            addr: self.from,
+            receiver_key: self.sender_verify_key.filter(|&key| key != 0),
+            node_id: None,
+            key_epoch: Some(self.key_epoch),
+        }
+    }
+}
+
 /// Handler for inbound datagrams that fail Kad decode — e.g. eD2k client UDP
 /// reask packets that share the Kad UDP port. Returns `true` if it consumed the
 /// datagram (the recv loop then skips the Kad decode-failure path). Registered

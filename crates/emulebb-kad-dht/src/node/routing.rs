@@ -43,6 +43,7 @@ pub enum HelloRoutingUnchangedReason {
 pub struct HelloRoutingOutcome {
     pub metadata: HelloPeerMetadata,
     pub mutation: HelloRoutingMutation,
+    pub contact_verified: bool,
 }
 
 impl HelloRoutingOutcome {
@@ -122,7 +123,7 @@ impl DhtNode {
     async fn add_contact_with_mutation(
         &self,
         contact: Contact,
-    ) -> Result<HelloRoutingMutation, RoutingError> {
+    ) -> Result<(HelloRoutingMutation, bool), RoutingError> {
         let mut contact = contact;
         let addr = addr_from_contact(&contact);
         if contact.udp_key == KadUdpKey::ZERO
@@ -147,8 +148,17 @@ impl DhtNode {
         let mut routing_table = self.inner.routing_table.lock().await;
         let contact_existed = routing_table.get(&contact_id).is_some();
         match routing_table.add_contact(contact) {
-            Ok(()) if contact_existed => Ok(HelloRoutingMutation::Updated),
-            Ok(()) => Ok(HelloRoutingMutation::Inserted),
+            Ok(()) => {
+                let mutation = if contact_existed {
+                    HelloRoutingMutation::Updated
+                } else {
+                    HelloRoutingMutation::Inserted
+                };
+                let verified = routing_table
+                    .get(&contact_id)
+                    .is_some_and(|contact| contact.verified);
+                Ok((mutation, verified))
+            }
             Err(error) => {
                 log_routing_rejection(&error, contact_id, contact_ip, contact_udp_port);
                 Err(error)
@@ -325,6 +335,7 @@ impl DhtNode {
         tcp_port: u16,
         version: u8,
         tags: &[Tag],
+        receiver_verify_key_valid: bool,
     ) -> HelloRoutingOutcome {
         let mut metadata = parse_hello_peer_metadata(tags);
         if version < 8 {
@@ -334,6 +345,7 @@ impl DhtNode {
         let IpAddr::V4(ip) = from.ip() else {
             return HelloRoutingOutcome {
                 metadata,
+                contact_verified: false,
                 mutation: HelloRoutingMutation::Unchanged(
                     HelloRoutingUnchangedReason::NonIpv4Source,
                 ),
@@ -353,6 +365,7 @@ impl DhtNode {
             );
             return HelloRoutingOutcome {
                 metadata,
+                contact_verified: false,
                 mutation: HelloRoutingMutation::Unchanged(
                     HelloRoutingUnchangedReason::UdpFirewalled,
                 ),
@@ -370,16 +383,21 @@ impl DhtNode {
         contact.tcp_firewalled = metadata.tcp_firewalled;
         contact.requests_hello_res_ack = metadata.requests_hello_res_ack;
         contact.received_hello_packet = true;
+        contact.verified = receiver_verify_key_valid;
         if let Some(known_udp_key) = self.known_peer_key(from) {
             contact.udp_key = known_udp_key;
             contact.udp_key_ip = self.public_ip_for_udp_keys();
         }
 
-        let mutation = match self.add_contact_with_mutation(contact).await {
-            Ok(mutation) => mutation,
-            Err(error) => HelloRoutingMutation::Rejected(error),
+        let (mutation, contact_verified) = match self.add_contact_with_mutation(contact).await {
+            Ok(outcome) => outcome,
+            Err(error) => (HelloRoutingMutation::Rejected(error), false),
         };
-        HelloRoutingOutcome { metadata, mutation }
+        HelloRoutingOutcome {
+            metadata,
+            mutation,
+            contact_verified,
+        }
     }
 }
 
@@ -515,11 +533,13 @@ mod tests {
                     Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(42002)),
                     Tag::new_short(tag_name::KADMISCOPTIONS, TagValue::U8(0x06)),
                 ],
+                true,
             )
             .await;
 
         assert!(matches!(outcome.mutation, HelloRoutingMutation::Inserted));
         assert!(outcome.added_or_updated());
+        assert!(outcome.contact_verified);
         assert_eq!(outcome.metadata.hello_source_udp_port, Some(42002));
         assert!(!outcome.metadata.udp_firewalled);
         assert!(outcome.metadata.tcp_firewalled);
@@ -533,6 +553,7 @@ mod tests {
         assert!(!contact.udp_firewalled);
         assert!(contact.tcp_firewalled);
         assert!(contact.requests_hello_res_ack);
+        assert!(contact.verified);
     }
 
     #[tokio::test]
@@ -555,6 +576,7 @@ mod tests {
                 42031,
                 8,
                 &[Tag::new_short(tag_name::KADMISCOPTIONS, TagValue::U8(0x01))],
+                true,
             )
             .await;
 
@@ -583,21 +605,22 @@ mod tests {
         let from = "198.51.100.31:42031".parse().unwrap();
 
         let inserted = dht
-            .add_contact_from_hello(from, node_id, 42032, 8, &[])
+            .add_contact_from_hello(from, node_id, 42032, 8, &[], true)
             .await;
         assert!(matches!(inserted.mutation, HelloRoutingMutation::Inserted));
         assert_eq!(dht.routing_advance_checking_type(&node_id).await, Some(3));
 
         let updated = dht
-            .add_contact_from_hello(from, node_id, 43032, 9, &[])
+            .add_contact_from_hello(from, node_id, 43032, 9, &[], false)
             .await;
         assert!(matches!(updated.mutation, HelloRoutingMutation::Updated));
         assert!(updated.added_or_updated());
+        assert!(updated.contact_verified);
         let contact = dht.routing_contacts().await.pop().unwrap();
         assert_eq!(contact.tcp_port, 43032);
         assert_eq!(contact.kad_version, 9);
         assert_eq!(contact.probe_type, 2);
-        assert!(!contact.verified);
+        assert!(contact.verified);
     }
 
     #[tokio::test]
@@ -612,17 +635,18 @@ mod tests {
         .await
         .unwrap();
         let from = "198.51.100.32:42032".parse().unwrap();
-        dht.add_contact_from_hello(from, NodeId::from_bytes([0x57; 16]), 42033, 8, &[])
+        dht.add_contact_from_hello(from, NodeId::from_bytes([0x57; 16]), 42033, 8, &[], false)
             .await;
 
         let rejected = dht
-            .add_contact_from_hello(from, NodeId::from_bytes([0x58; 16]), 42034, 8, &[])
+            .add_contact_from_hello(from, NodeId::from_bytes([0x58; 16]), 42034, 8, &[], true)
             .await;
         assert!(matches!(
             rejected.mutation,
             HelloRoutingMutation::Rejected(RoutingError::IpLimitExceeded { .. })
         ));
         assert!(!rejected.added_or_updated());
+        assert!(!rejected.contact_verified);
     }
 
     #[tokio::test]
@@ -644,6 +668,7 @@ mod tests {
                 42036,
                 8,
                 &[],
+                false,
             )
             .await;
         assert!(matches!(

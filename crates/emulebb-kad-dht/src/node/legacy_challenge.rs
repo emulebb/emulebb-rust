@@ -115,9 +115,9 @@ impl DhtNode {
         &self,
         contact_id: NodeId,
         version: u8,
-        addr: SocketAddr,
+        reply: emulebb_kad_net::KadReplyTarget,
     ) -> Result<(), DhtError> {
-        let SocketAddr::V4(v4) = addr else {
+        let SocketAddr::V4(v4) = reply.addr() else {
             return Ok(());
         };
         let ip = *v4.ip();
@@ -139,7 +139,7 @@ impl DhtNode {
                 opcode::PONG,
                 now,
             );
-            self.send_packet(addr, &KadPacket::Ping).await?;
+            self.send_reply(reply, &KadPacket::Ping).await?;
         } else {
             // Older versions: REQ (FIND_VALUE) with a random challenge target.
             let challenge_id = random_nonzero_node_id();
@@ -150,8 +150,8 @@ impl DhtNode {
                 opcode::RES,
                 now,
             );
-            self.send_packet(
-                addr,
+            self.send_reply(
+                emulebb_kad_net::KadReplyTarget::plaintext(reply.addr()),
                 &KadPacket::Req(Req {
                     count: KADEMLIA_FIND_VALUE,
                     target: challenge_id,
@@ -292,7 +292,9 @@ mod tests {
 
         // Send a legacy REQ challenge (version < 7).
         let addr = SocketAddr::from((contact_ip, 42007));
-        dht.send_legacy_challenge(node_id, 6, addr).await.unwrap();
+        dht.send_legacy_challenge(node_id, 6, emulebb_kad_net::KadReplyTarget::plaintext(addr))
+            .await
+            .unwrap();
 
         // The tracked challenge target is what we must echo back. Read it out of
         // the tracker so the test can simulate the matching KADEMLIA2_RES.
@@ -345,8 +347,9 @@ mod tests {
             .await
             .unwrap();
         let addr = SocketAddr::from((contact_ip, 5000));
-        dht.send_legacy_challenge(node_id, 6, addr).await.unwrap();
-        dht.send_legacy_challenge(node_id, 6, addr).await.unwrap();
+        let reply = emulebb_kad_net::KadReplyTarget::plaintext(addr);
+        dht.send_legacy_challenge(node_id, 6, reply).await.unwrap();
+        dht.send_legacy_challenge(node_id, 6, reply).await.unwrap();
         // The second send is suppressed (oracle HasActiveLegacyChallenge): only
         // one entry exists for this IP.
         let count = dht

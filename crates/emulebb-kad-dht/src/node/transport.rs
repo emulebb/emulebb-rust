@@ -1,11 +1,24 @@
 use super::DhtNode;
 use crate::error::DhtError;
-use emulebb_kad_net::RpcWorkClass;
+use emulebb_kad_net::{KadReplyTarget, RpcWorkClass};
 use emulebb_kad_proto::KadPacket;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 impl DhtNode {
+    /// Reply using the current packet's transport evidence.
+    pub async fn send_reply(
+        &self,
+        target: KadReplyTarget,
+        packet: &KadPacket,
+    ) -> Result<(), DhtError> {
+        self.inner
+            .rpc
+            .send_reply(target, packet, RpcWorkClass::Interactive)
+            .await?;
+        Ok(())
+    }
+
     /// Send a packet without waiting for a response.
     pub async fn send_packet(&self, addr: SocketAddr, packet: &KadPacket) -> Result<(), DhtError> {
         self.send_packet_with_class(addr, packet, RpcWorkClass::Interactive)

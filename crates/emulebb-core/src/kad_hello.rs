@@ -25,7 +25,7 @@ use emulebb_ed2k::{
     kad_firewall::KadFirewallState,
     reachability::ExternalReachability,
 };
-use emulebb_kad_dht::DhtNode;
+use emulebb_kad_dht::{DhtNode, KadReplyTarget};
 use emulebb_kad_proto::{
     Firewalled2Req, FirewalledRes, HelloReq, HelloRes, KAD_VERSION, KadPacket, NodeId, Tag,
     TagValue, constants::KADEMLIA_VERSION8_49B, tag_name,
@@ -45,11 +45,8 @@ const KAD_FIREWALLED_TCP_PROBE_TIMEOUT_SECS: u64 = 20;
 /// Mirrors the oracle `bAddedOrUpdated && !bValidReceiverKey` predicate in
 /// `Process_KADEMLIA2_HELLO_REQ`: only request the ACK when the contact was
 /// added or updated and the peer has not already proven a valid receiver key.
-pub(crate) fn should_request_hello_res_ack(
-    added_or_updated: bool,
-    receiver_verify_key_valid: bool,
-) -> bool {
-    added_or_updated && !receiver_verify_key_valid
+pub(crate) fn should_request_hello_res_ack(added_or_updated: bool, contact_verified: bool) -> bool {
+    added_or_updated && !contact_verified
 }
 
 /// Mask a KADEMLIA2_REQ type byte to its low 5 bits and reject the malformed
@@ -262,13 +259,14 @@ pub(crate) fn firewalled_response_ip_for_sender(from: SocketAddr) -> Option<u32>
     }
 }
 
-async fn send_kad_firewalled_response(dht: &DhtNode, from: SocketAddr) -> Result<()> {
+async fn send_kad_firewalled_response(dht: &DhtNode, reply: KadReplyTarget) -> Result<()> {
+    let from = reply.addr();
     let Some(ip) = firewalled_response_ip_for_sender(from) else {
         tracing::debug!("ignoring Kad FIREWALLED request from non-IPv4 peer {from}");
         return Ok(());
     };
 
-    dht.send_packet(from, &KadPacket::FirewalledRes(FirewalledRes { ip }))
+    dht.send_reply(reply, &KadPacket::FirewalledRes(FirewalledRes { ip }))
         .await
         .with_context(|| format!("failed to send Kad FIREWALLED_RES to {from}"))?;
     Ok(())
@@ -358,10 +356,11 @@ pub(crate) fn spawn_kad_firewalled_response(
     reachability: ExternalReachability,
     kad_firewall: Arc<Mutex<KadFirewallState>>,
     our_tcp_port: u16,
-    from: SocketAddr,
+    reply: KadReplyTarget,
     tcp_port: u16,
 ) {
     tokio::spawn(async move {
+        let from = reply.addr();
         // Oracle RequestTCP gate (ClientList.cpp:836-866): silent when refused.
         if !kad_firewalled_request_allowed(
             &reachability,
@@ -374,7 +373,7 @@ pub(crate) fn spawn_kad_firewalled_response(
         {
             return;
         }
-        if let Err(error) = send_kad_firewalled_response(&dht, from).await {
+        if let Err(error) = send_kad_firewalled_response(&dht, reply).await {
             tracing::debug!("Kad FIREWALLED_RES failed for {from}: {error:#}");
             return;
         }
@@ -386,7 +385,13 @@ pub(crate) fn spawn_kad_firewalled_response(
         let timeout = Duration::from_secs(KAD_FIREWALLED_TCP_PROBE_TIMEOUT_SECS);
         match probe_kad_firewalled_tcp(binding, peer_addr, timeout).await {
             Ok(()) => {
-                if let Err(error) = dht.send_packet(from, &KadPacket::FirewalledAckRes).await {
+                if let Err(error) = dht
+                    .send_reply(
+                        KadReplyTarget::plaintext(from),
+                        &KadPacket::FirewalledAckRes,
+                    )
+                    .await
+                {
                     tracing::debug!("Kad FIREWALLED_ACK_RES failed for {from}: {error:#}");
                 }
             }
@@ -442,10 +447,11 @@ pub(crate) fn spawn_modern_kad_firewalled_response(
     kad_firewall: Arc<Mutex<KadFirewallState>>,
     reachability: ExternalReachability,
     network: Ed2kNetworkConfig,
-    from: SocketAddr,
+    reply: KadReplyTarget,
     req: Firewalled2Req,
 ) {
     tokio::spawn(async move {
+        let from = reply.addr();
         // Oracle RequestTCP gate (ClientList.cpp:836-866): silent when refused.
         if !kad_firewalled_request_allowed(
             &reachability,
@@ -458,7 +464,7 @@ pub(crate) fn spawn_modern_kad_firewalled_response(
         {
             return;
         }
-        if let Err(error) = send_kad_firewalled_response(&dht, from).await {
+        if let Err(error) = send_kad_firewalled_response(&dht, reply).await {
             tracing::debug!("Kad FIREWALLED_RES failed for modern request from {from}: {error:#}");
             return;
         }
