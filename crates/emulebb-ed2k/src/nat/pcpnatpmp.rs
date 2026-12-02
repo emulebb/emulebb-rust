@@ -474,12 +474,12 @@ fn source_ip(config: &NatConfig, mappings: &[MappingSpec]) -> Result<Ipv4Addr> {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::ErrorKind, net::UdpSocket};
+    use std::{collections::BTreeSet, io::ErrorKind, net::UdpSocket};
 
     use super::*;
 
     #[test]
-    fn preferred_mapping_recovers_without_releasing_required_mapping() {
+    fn translated_nat_pmp_grants_recover_and_cleanup_preserves_unrelated_mappings() {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))
@@ -490,11 +490,14 @@ mod tests {
         let (stop, stopped) = mpsc::channel();
         let router = thread::spawn(move || {
             let mut buffer = [0; 128];
+            let mut tcp_attempts = 0;
             let mut udp_attempts = 0;
             let mut deletes = Vec::new();
+            let unrelated = [(1, 42001), (2, 42000)];
+            let mut active = BTreeSet::from(unrelated);
             loop {
                 if !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                    return (udp_attempts, deletes);
+                    return (tcp_attempts, udp_attempts, deletes, active, unrelated);
                 }
                 let (length, sender) = match socket.recv_from(&mut buffer) {
                     Ok(received) => received,
@@ -516,17 +519,32 @@ mod tests {
                     continue;
                 }
                 let opcode = request[1];
+                let internal_port = u16::from_be_bytes([request[4], request[5]]);
                 let mut response = [0; 16];
                 response[1] = opcode | 0x80;
                 response[7] = 1;
-                response[8..12].copy_from_slice(&request[4..8]);
-                response[12..16].copy_from_slice(&request[8..12]);
+                response[8..10].copy_from_slice(&internal_port.to_be_bytes());
                 if request[8..12] == [0; 4] {
-                    deletes.push((opcode, u16::from_be_bytes([request[4], request[5]])));
-                } else if opcode == 1 {
-                    udp_attempts += 1;
-                    if matches!(udp_attempts, 1 | 3) {
-                        response[3] = 4; // Out of Resources.
+                    deletes.push((opcode, internal_port, tcp_attempts, udp_attempts));
+                    // NAT-PMP port zero removes every mapping of this transport.
+                    active.retain(|(transport, port)| {
+                        *transport != opcode || (internal_port != 0 && *port != internal_port)
+                    });
+                } else {
+                    let lease_seconds: u32 = if opcode == 1 {
+                        udp_attempts += 1;
+                        if matches!(udp_attempts, 1 | 3) {
+                            response[3] = 4; // Out of Resources.
+                        }
+                        5
+                    } else {
+                        tcp_attempts += 1;
+                        7 + tcp_attempts
+                    };
+                    if response[3] == 0 {
+                        active.insert((opcode, internal_port));
+                        response[10..12].copy_from_slice(&(internal_port + 1000).to_be_bytes());
+                        response[12..16].copy_from_slice(&lease_seconds.to_be_bytes());
                     }
                 }
                 socket.send_to(&response, sender).unwrap();
@@ -558,7 +576,8 @@ mod tests {
             ],
         };
         let mut state = WorkerState::default();
-        for expected_udp in [false, true, false, true] {
+        for (expected_tcp_lease, expected_udp) in [(8, false), (9, true), (10, false), (11, true)] {
+            let started = Instant::now();
             let outcome = reconcile_selected(&mut state, &config, fingerprint.clone()).unwrap();
             assert_eq!(outcome.mappings[0].protocol, TransportProtocol::Tcp);
             assert_eq!(outcome.mappings.len(), if expected_udp { 2 } else { 1 });
@@ -566,11 +585,32 @@ mod tests {
             if expected_udp {
                 assert_eq!(outcome.mappings[1].protocol, TransportProtocol::Udp);
             }
+            for mapping in outcome.mappings {
+                let local_port = mapping.local_addr.port();
+                assert_eq!(mapping.external_addr.port(), local_port + 1000);
+                let seconds = if mapping.protocol == TransportProtocol::Tcp {
+                    expected_tcp_lease
+                } else {
+                    5
+                };
+                let MappingLease::Finite { expires_at } = mapping.lease else {
+                    panic!("expected a finite NAT-PMP grant");
+                };
+                let granted = Duration::from_secs(seconds);
+                assert!((started + granted..=Instant::now() + granted).contains(&expires_at));
+            }
         }
 
-        let _ = stop.send(());
-        let (udp_attempts, deletes) = router.join().unwrap();
-        assert_eq!(udp_attempts, 4);
-        assert!(deletes.is_empty(), "{deletes:?}");
+        state
+            .client
+            .as_mut()
+            .unwrap()
+            .release_all(Duration::from_secs(1));
+        stop.send(()).unwrap();
+        let (tcp_attempts, udp_attempts, mut deletes, active, unrelated) = router.join().unwrap();
+        assert_eq!((tcp_attempts, udp_attempts), (4, 4));
+        deletes.sort_unstable();
+        assert_eq!(deletes, [(1, 41001, 4, 4), (2, 41000, 4, 4)]);
+        assert_eq!(active, BTreeSet::from(unrelated));
     }
 }
