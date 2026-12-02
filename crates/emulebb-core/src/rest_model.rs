@@ -261,15 +261,28 @@ pub struct SearchSpec {
     pub artist: String,
 }
 
+pub fn normalize_search_input(query: &str) -> String {
+    query.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn validate_normalized_search_query(query: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!query.is_empty(), "query must not be empty");
+    anyhow::ensure!(
+        !query.chars().any(char::is_control),
+        "query must be valid UTF-8 without control characters"
+    );
+    anyhow::ensure!(
+        query.encode_utf16().count() <= 160,
+        "query must be at most 160 UTF-16 code units after whitespace normalization"
+    );
+    Ok(())
+}
+
 impl SearchSpec {
     /// Canonicalize equivalent public search inputs before they are queued,
     /// persisted, compared, or encoded for the wire.
     pub fn canonicalize(&mut self) {
-        self.query = self
-            .query
-            .split_ascii_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        self.query = normalize_search_input(&self.query);
         self.method = self.method.trim().to_ascii_lowercase();
         if self.method.is_empty() {
             self.method = default_search_method();
@@ -298,15 +311,7 @@ impl SearchSpec {
             self.parent_search_id.is_none_or(|id| id > 0),
             "parentSearchId must be positive"
         );
-        anyhow::ensure!(!self.query.is_empty(), "query must not be empty");
-        anyhow::ensure!(
-            !self.query.chars().any(char::is_control),
-            "query must be valid UTF-8 without control characters"
-        );
-        anyhow::ensure!(
-            self.query.encode_utf16().count() <= 160,
-            "query must be at most 160 characters"
-        );
+        validate_normalized_search_query(&self.query)?;
         anyhow::ensure!(
             matches!(
                 self.method.as_str(),

@@ -3000,7 +3000,7 @@ function friendNameError(value: string): string | undefined {
 
 
 export function normalizeSearchQuery(value: string): string {
-  return value.trim().split(/[ \t\n\r\f\v]+/).filter(Boolean).join(" ");
+  return value.split(/[ \t\n\r\f]+/).filter(Boolean).join(" ");
 }
 
 export function searchQueryValidationError(value: string): string | undefined {
@@ -3011,7 +3011,7 @@ export function searchQueryValidationError(value: string): string | undefined {
   if (/[\u0000-\u001f\u007f-\u009f]/.test(normalized)) {
     return "Search query must not contain control characters.";
   }
-  return normalized.length <= 160 ? undefined : "Search query must be at most 160 characters.";
+  return normalized.length <= 160 ? undefined : "Search query must be at most 160 UTF-16 code units after whitespace normalization.";
 }
 
 function sharedRootPathError(value: string): string | undefined {

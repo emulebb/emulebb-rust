@@ -348,7 +348,7 @@ async fn invalid_search_spec_is_rejected_before_creating_a_search() {
                 query: "x".repeat(161),
                 ..SearchCreate::default()
             },
-            "query must be at most 160 characters",
+            "query must be at most 160 UTF-16 code units after whitespace normalization",
         ),
         (
             SearchCreate {

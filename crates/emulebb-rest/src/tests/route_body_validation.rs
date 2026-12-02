@@ -129,7 +129,7 @@ async fn search_create_body_uses_canonical_validation() {
         ),
         (
             format!(r#"{{"query":"{long_query}"}}"#),
-            "query must be at most 160 characters",
+            "query must be at most 160 UTF-16 code units after whitespace normalization",
         ),
         (
             r#"{"query":"sample","method":1}"#.to_string(),
@@ -203,6 +203,33 @@ async fn search_create_body_uses_canonical_validation() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn search_query_limit_applies_after_normalization_in_utf16_units() {
+    let app = test_search_router();
+    let boundary = "😀".repeat(80);
+    let (status, created) = request(
+        &app,
+        "POST",
+        "/api/v1/searches",
+        Some(json!({"query": format!("{}{}\t", " ".repeat(160), boundary), "method": "server"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["data"]["query"], boundary);
+    let (status, rejected) = request(
+        &app,
+        "POST",
+        "/api/v1/searches",
+        Some(json!({"query": "😀".repeat(81), "method": "server"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        rejected["error"]["message"],
+        "query must be at most 160 UTF-16 code units after whitespace normalization"
+    );
 }
 
 #[tokio::test]

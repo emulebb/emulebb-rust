@@ -537,7 +537,7 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
 
   await expect(startSearch).toBeDisabled();
   await searchPanel.getByPlaceholder("Search query").fill("a".repeat(161));
-  await expect(searchPanel.getByText("Search query must be at most 160 characters.")).toBeVisible();
+  await expect(searchPanel.getByText("Search query must be at most 160 UTF-16 code units after whitespace normalization.")).toBeVisible();
   await expect(startSearch).toBeDisabled();
   expect(requests.filter((request) => request.method === "POST" && request.path === "searches").length).toBe(initialSearchPosts);
 
@@ -558,7 +558,7 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
   await searchPanel.getByPlaceholder("Title").fill(" Synthetic Title ");
   await searchPanel.getByPlaceholder("Album").fill(" Sample Album ");
   await searchPanel.getByPlaceholder("Artist").fill(" Example Artist ");
-  await expect(searchPanel.getByText("Search query must be at most 160 characters.")).toHaveCount(0);
+  await expect(searchPanel.getByText("Search query must be at most 160 UTF-16 code units after whitespace normalization.")).toHaveCount(0);
   await expect(searchPanel.getByText("Search query must not contain control characters.")).toHaveCount(0);
   await startSearch.click();
   await expect(page.getByText("Search started")).toBeVisible();

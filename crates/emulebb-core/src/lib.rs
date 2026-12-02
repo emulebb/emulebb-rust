@@ -361,7 +361,7 @@ pub use rest_model::{
     SharedFileKadKeywordPublish, SharedFilePublicationStatus, SharedFilePublishLane,
     SharedFilePublishState, Status, Transfer, TransferComment, TransferStats,
     TransferThroughputStats, Upload, UploadPolicyMetrics, UploadScoreBreakdown, VpnGuardConfig,
-    VpnGuardProbeStatus, VpnGuardStatus,
+    VpnGuardProbeStatus, VpnGuardStatus, normalize_search_input, validate_normalized_search_query,
 };
 use views::{
     ServerLiveDetails, apply_download_source_stats, download_source_from_record,
