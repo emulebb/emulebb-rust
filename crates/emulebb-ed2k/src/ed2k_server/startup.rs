@@ -23,8 +23,8 @@ use crate::{
 
 use super::offer_policy::OFFER_FILES_CAPABILITY_VERSION;
 use super::tag_codec::{
-    push_named_int_tag, push_named_string_tag, push_named_u32_tag, push_short_int_tag,
-    push_short_string_tag, push_short_u8_tag, push_string_tag, push_u32_tag,
+    push_named_string_tag, push_named_u32_tag, push_short_int_tag, push_short_string_tag,
+    push_short_u8_tag, push_string_tag, push_u32_tag,
 };
 use super::{
     CT_EMULE_VERSION, CT_NAME, CT_SERVER_FLAGS, CT_SERVER_UDPSEARCH_FLAGS, CT_VERSION,
@@ -38,11 +38,10 @@ use super::{
     OP_GLOBGETSOURCES, OP_GLOBGETSOURCES2, OP_GLOBSEARCHREQ, OP_GLOBSEARCHREQ2, OP_GLOBSEARCHREQ3,
     OP_OFFERFILES, ResolvedServerEntry, SERVER_TCP_FLAG_COMPRESSION, SERVER_TCP_FLAG_LARGEFILES,
     SERVER_TCP_FLAG_NEWTAGS, SERVER_TCP_FLAG_TCPOBFUSCATION, SERVER_TCP_FLAG_TYPETAGINTEGER,
-    SERVER_TCP_FLAG_UNICODE, SERVER_UDP_FLAG_EXT_GETFILES, SERVER_UDP_FLAG_EXT_GETSOURCES,
-    SERVER_UDP_FLAG_EXT_GETSOURCES2, SERVER_UDP_FLAG_LARGEFILES, SRVCAP_LARGEFILES, SRVCAP_NEWTAGS,
-    SRVCAP_REQUESTCRYPT, SRVCAP_REQUIRECRYPT, SRVCAP_SUPPORTCRYPT, SRVCAP_UDP_NEWTAGS_LARGEFILES,
-    SRVCAP_UNICODE, SRVCAP_ZLIB, ServerSession, ServerSessionPhase, dump_ed2k_server_meta,
-    is_low_id,
+    SERVER_UDP_FLAG_EXT_GETFILES, SERVER_UDP_FLAG_EXT_GETSOURCES, SERVER_UDP_FLAG_EXT_GETSOURCES2,
+    SERVER_UDP_FLAG_LARGEFILES, SRVCAP_LARGEFILES, SRVCAP_NEWTAGS, SRVCAP_REQUESTCRYPT,
+    SRVCAP_REQUIRECRYPT, SRVCAP_SUPPORTCRYPT, SRVCAP_UDP_NEWTAGS_LARGEFILES, SRVCAP_UNICODE,
+    SRVCAP_ZLIB, ServerSession, ServerSessionPhase, dump_ed2k_server_meta, is_low_id,
 };
 
 const MAX_UDP_SOURCE_REQUEST_PAYLOAD_BYTES: usize = 510;
@@ -165,9 +164,20 @@ fn encode_offered_files_catalog(
     let use_new_tags = server_flags.unwrap_or_default() & SERVER_TCP_FLAG_NEWTAGS != 0;
     let use_integer_media_length =
         server_flags.unwrap_or_default() & SERVER_TCP_FLAG_COMPRESSION != 0;
-    let string_encoding = Ed2kStringEncoding::from_unicode_support(
-        server_flags.unwrap_or_default() & SERVER_TCP_FLAG_UNICODE != 0,
-    );
+    // WHY: stock uses raw UTF-8 on server offers even without SRV_TCPFLG_UNICODE.
+    let string_encoding = Ed2kStringEncoding::Utf8;
+    let push_offer_string = if use_new_tags {
+        push_short_string_tag
+    } else {
+        push_string_tag
+    };
+    let push_offer_int = |payload: &mut Vec<u8>, name, value| {
+        if use_new_tags {
+            push_short_int_tag(payload, name, u64::from(value));
+        } else {
+            push_u32_tag(payload, name, value);
+        }
+    };
     for (file_hash, file_name, file_size, file_type, verified_complete, rating, media) in
         &offered_files.entries
     {
@@ -208,24 +218,22 @@ fn encode_offered_files_catalog(
         payload.extend_from_slice(&advertised_client_id.to_le_bytes());
         payload.extend_from_slice(&advertised_client_port.to_le_bytes());
         payload.extend_from_slice(&tag_count.to_le_bytes());
-        push_short_string_tag(&mut payload, FT_FILENAME, file_name, string_encoding);
-        // Stock down-sizes integer tags via WriteNewEd2kTag, so a small file's size
-        // is a u8/u16, not always u32.
-        push_short_int_tag(&mut payload, FT_FILESIZE, u64::from(lower_file_size));
+        push_offer_string(&mut payload, FT_FILENAME, file_name, string_encoding);
+        push_offer_int(&mut payload, FT_FILESIZE, lower_file_size);
         if has_high_size_tag {
-            push_short_int_tag(&mut payload, FT_FILESIZE_HI, u64::from(upper_file_size));
+            push_offer_int(&mut payload, FT_FILESIZE_HI, upper_file_size);
+        }
+        // eServer 17.6+ accepts the local 1..5 rating without a capability
+        // bit. Stock writes the rating ahead of the file type.
+        if *rating != 0 {
+            push_offer_int(&mut payload, FT_FILERATING, u32::from((*rating).min(5)));
         }
         if has_type_tag {
             if use_integer_type {
-                push_short_u8_tag(&mut payload, FT_FILETYPE, *file_type);
+                push_offer_int(&mut payload, FT_FILETYPE, u32::from(*file_type));
             } else if let Some(term) = ed2k_file_type_search_term(*file_type) {
-                push_short_string_tag(&mut payload, FT_FILETYPE, term, string_encoding);
+                push_offer_string(&mut payload, FT_FILETYPE, term, string_encoding);
             }
-        }
-        // eServer 17.6+ accepts the local 1..5 rating without a capability
-        // bit. Stock always publishes a non-zero rating to servers.
-        if *rating != 0 {
-            push_short_int_tag(&mut payload, FT_FILERATING, u64::from((*rating).min(5)));
         }
         // Stock server offers expose only the numeric duration/bitrate and codec
         // subset of the file's media metadata. Artist/album/title remain Kad-only.
@@ -238,7 +246,7 @@ fn encode_offered_files_catalog(
                         u64::from(media.length_seconds),
                     );
                 } else {
-                    push_named_int_tag(&mut payload, "length", u64::from(media.length_seconds));
+                    push_named_u32_tag(&mut payload, "length", media.length_seconds);
                 }
             } else {
                 push_named_string_tag(
@@ -246,6 +254,7 @@ fn encode_offered_files_catalog(
                     "length",
                     &format_media_length(media.length_seconds),
                     string_encoding,
+                    use_new_tags,
                 );
             }
         }
@@ -257,14 +266,14 @@ fn encode_offered_files_catalog(
                     u64::from(media.bitrate_kbps),
                 );
             } else {
-                push_named_int_tag(&mut payload, "bitrate", u64::from(media.bitrate_kbps));
+                push_named_u32_tag(&mut payload, "bitrate", media.bitrate_kbps);
             }
         }
         if !media.codec.is_empty() {
             if use_new_tags {
                 push_short_string_tag(&mut payload, FT_MEDIA_CODEC, &media.codec, string_encoding);
             } else {
-                push_named_string_tag(&mut payload, "codec", &media.codec, string_encoding);
+                push_named_string_tag(&mut payload, "codec", &media.codec, string_encoding, false);
             }
         }
     }

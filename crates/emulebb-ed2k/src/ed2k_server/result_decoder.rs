@@ -769,22 +769,31 @@ mod tests {
             "artist",
             "Example Artist",
             Ed2kStringEncoding::Utf8,
+            true,
         );
         push_named_string_tag(
             &mut payload,
             "album",
             "Example Album",
             Ed2kStringEncoding::Utf8,
+            true,
         );
         push_named_string_tag(
             &mut payload,
             "title",
             "Example Title",
             Ed2kStringEncoding::Utf8,
+            true,
         );
-        push_named_string_tag(&mut payload, "length", "05:21", Ed2kStringEncoding::Utf8);
+        push_named_string_tag(
+            &mut payload,
+            "length",
+            "05:21",
+            Ed2kStringEncoding::Utf8,
+            true,
+        );
         push_named_int_tag(&mut payload, "bitrate", 192);
-        push_named_string_tag(&mut payload, "codec", "MP3", Ed2kStringEncoding::Utf8);
+        push_named_string_tag(&mut payload, "codec", "MP3", Ed2kStringEncoding::Utf8, true);
         payload.push(0x00);
 
         let page = decode_search_result_page(&payload).expect("legacy media result decodes");

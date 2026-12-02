@@ -871,7 +871,7 @@ fn plaintext_server_sessions_preserve_crypt_capability_bits() {
 }
 
 #[test]
-fn offer_files_payload_matches_oracle_search_session_sample() {
+fn offer_files_payload_matches_stock_legacy_offer_on_compression_only_server() {
     let shared_catalog = vec![Ed2kSharedEntry {
         file_hash: hex::encode(OFFER_FILE_SAMPLE_HASH),
         display_name: OFFER_FILE_SAMPLE_NAME.to_string(),
@@ -906,7 +906,7 @@ fn offer_files_payload_matches_oracle_search_session_sample() {
     // Server has no SRV_TCPFLG_TYPETAGINTEGER, so FT_FILETYPE is the STRING term
     // for a .iso (CD-image folds to PROGRAM = "Pro"), not an integer.
     let expected = decode(
-            "e34c00000015010000009f3c23db7651efbac9a837a8a0ae3ed9fcfcfcfcfcfc0300000082011e007562756e74752d6c696e75782d6f7261636c652d73616d706c652e69736f830200002000930350726f",
+            "e35400000015010000009f3c23db7651efbac9a837a8a0ae3ed9fcfcfcfcfcfc03000000020100011e007562756e74752d6c696e75782d6f7261636c652d73616d706c652e69736f030100020000200002010003030050726f",
         )
         .unwrap();
 
@@ -941,11 +941,19 @@ fn offer_files_payload_uses_integer_file_type_for_typetaginteger_servers() {
         Some(SERVER_TCP_FLAG_TYPETAGINTEGER),
     );
     // FT_FILETYPE is an integer search-ID (PROGRAM=4 for a CD-image) on a
-    // TYPETAGINTEGER server: short u8 tag `89 03 04`.
+    // TYPETAGINTEGER server without NEWTAGS: legacy UINT32 tag.
     assert!(
-        packet
-            .windows(3)
-            .any(|window| window == [0x80 | 0x09, FT_FILETYPE, ED2K_FILETYPE_PROGRAM]),
+        packet.windows(8).any(|window| window
+            == [
+                0x03,
+                0x01,
+                0x00,
+                FT_FILETYPE,
+                ED2K_FILETYPE_PROGRAM,
+                0,
+                0,
+                0
+            ]),
         "TYPETAGINTEGER server must receive the integer file type"
     );
     // and NOT the string term "Pro".
@@ -957,6 +965,8 @@ fn offer_files_payload_uses_integer_file_type_for_typetaginteger_servers() {
 
 #[test]
 fn offer_files_payload_advertises_large_file_size_truthfully() {
+    use super::super::SERVER_TCP_FLAG_NEWTAGS;
+
     let large_size = (5u64 << 32) + 12_345;
     let shared_catalog = vec![Ed2kSharedEntry {
         file_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
@@ -981,7 +991,7 @@ fn offer_files_payload_advertises_large_file_size_truthfully() {
         Some(0x521B_5895),
         Ipv4Addr::LOCALHOST,
         46671,
-        Some(SERVER_TCP_FLAG_LARGEFILES),
+        Some(SERVER_TCP_FLAG_LARGEFILES | SERVER_TCP_FLAG_NEWTAGS),
     );
 
     assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 1);
@@ -1006,6 +1016,46 @@ fn offer_files_payload_advertises_large_file_size_truthfully() {
         large_size,
         "size reconstructs truthfully"
     );
+
+    let legacy_payload = encode_offer_files_payload(
+        &shared_catalog,
+        Some(0x521B_5895),
+        Ipv4Addr::LOCALHOST,
+        46671,
+        Some(SERVER_TCP_FLAG_LARGEFILES),
+    );
+    let size_tags = [
+        0x03,
+        0x01,
+        0x00,
+        FT_FILESIZE,
+        0x39,
+        0x30,
+        0x00,
+        0x00,
+        0x03,
+        0x01,
+        0x00,
+        FT_FILESIZE_HI,
+        0x05,
+        0x00,
+        0x00,
+        0x00,
+    ];
+    assert!(
+        legacy_payload
+            .windows(size_tags.len())
+            .any(|bytes| bytes == size_tags)
+    );
+
+    let no_large_file_support = encode_offer_files_payload(
+        &shared_catalog,
+        Some(0x521B_5895),
+        Ipv4Addr::LOCALHOST,
+        46671,
+        Some(SERVER_TCP_FLAG_NEWTAGS),
+    );
+    assert_eq!(no_large_file_support, 0u32.to_le_bytes());
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use std::net::Ipv4Addr;
 
+use super::super::SERVER_TCP_FLAG_UNICODE;
 use super::super::tag_codec::{DecodedTagValue, decode_tag_value};
 use crate::{ed2k_string::Ed2kStringEncoding, ed2k_transfer::Ed2kSharedEntry};
 
@@ -153,18 +154,28 @@ fn old_server_offer_files_use_long_media_names_and_string_length() {
     entry.media.length_seconds = 3_661;
     entry.media.bitrate_kbps = 128;
     entry.media.codec = "PCM".to_string();
-    let payload = encode_offer_files_payload(
-        &[entry],
-        Some(u32::from_le_bytes([192, 168, 1, 210])),
-        Ipv4Addr::new(192, 168, 1, 210),
-        4662,
-        None,
-    );
-
-    assert!(payload.windows(6).any(|window| window == b"length"));
-    assert!(payload.windows(7).any(|window| window == b"1:01:01"));
-    assert!(payload.windows(7).any(|window| window == b"bitrate"));
-    assert!(payload.windows(5).any(|window| window == b"codec"));
+    for (flags, duration_tag) in [
+        (0, b"\x02\x06\x00length\x07\x001:01:01".as_slice()),
+        (
+            SERVER_TCP_FLAG_COMPRESSION,
+            b"\x03\x06\x00length\x4d\x0e\x00\x00".as_slice(),
+        ),
+    ] {
+        let payload = encode_offer_files_payload(
+            std::slice::from_ref(&entry),
+            Some(u32::from_le_bytes([192, 168, 1, 210])),
+            Ipv4Addr::new(192, 168, 1, 210),
+            4662,
+            Some(flags),
+        );
+        let media_tags = [
+            duration_tag,
+            b"\x03\x07\x00bitrate\x80\x00\x00\x00",
+            b"\x02\x05\x00codec\x03\x00PCM",
+        ]
+        .concat();
+        assert!(payload.ends_with(&media_tags));
+    }
 }
 
 #[test]
@@ -191,35 +202,23 @@ fn offer_files_uses_incomplete_sentinel_for_part_files() {
 }
 
 #[test]
-fn offer_files_uses_legacy_codepage_without_unicode_capability() {
+fn offer_files_uses_raw_utf8_with_either_tag_format_without_unicode_capability() {
     let mut entry = one_entry();
-    entry.display_name = "café.bin".to_string();
-    let payload = encode_offer_files_payload(
-        &[entry],
-        Some(u32::from_le_bytes([192, 168, 1, 210])),
-        Ipv4Addr::new(192, 168, 1, 210),
-        4662,
-        None,
-    );
-
-    let tag_count_offset = 26;
-    let (tag_name, tag_value, _rest) =
-        decode_tag_value(&payload[tag_count_offset + 4..], Ed2kStringEncoding::Legacy).unwrap();
-    let encoded_name = Ed2kStringEncoding::Legacy.encode("café.bin");
-
-    assert_eq!(tag_name, Some(FT_FILENAME));
-    assert_eq!(
-        tag_value,
-        Some(DecodedTagValue::String(
-            Ed2kStringEncoding::Legacy.decode(&encoded_name)
-        ))
-    );
-    #[cfg(not(windows))]
-    assert!(
-        payload
-            .windows(encoded_name.len())
-            .any(|bytes| bytes == encoded_name.as_slice())
-    );
+    entry.display_name = "漢.bin".to_string();
+    for (flags, header) in [
+        (0, [0x02, 0x01, 0x00, FT_FILENAME, 0x07, 0x00].as_slice()),
+        (SERVER_TCP_FLAG_NEWTAGS, [0x97, FT_FILENAME].as_slice()),
+    ] {
+        let payload = encode_offer_files_payload(
+            std::slice::from_ref(&entry),
+            Some(u32::from_le_bytes([192, 168, 1, 210])),
+            Ipv4Addr::new(192, 168, 1, 210),
+            4662,
+            Some(flags),
+        );
+        let first_tag = [header, entry.display_name.as_bytes()].concat();
+        assert!(payload[30..].starts_with(&first_tag));
+    }
 }
 
 #[test]
