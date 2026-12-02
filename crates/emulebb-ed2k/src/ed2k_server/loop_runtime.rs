@@ -185,14 +185,18 @@ pub async fn run_ed2k_server_loop(options: Ed2kServerLoopOptions) {
         if max_simultaneous_server_attempts(plan.config().safe_server_connect, target_endpoint) == 2
             && selected_servers.len() > 1
         {
+            let config = plan.config();
             let outcome = run_parallel_server_cycle(
                 selected_servers,
                 &session_context,
                 &search_inbox,
-                &state,
                 &mut server_connect_plan,
                 &reconnect_signal,
                 &reachability_writer,
+                |configured| async move {
+                    let result = resolve_server_entry(&configured, bind_ip, config).await;
+                    (configured, result)
+                },
             )
             .await;
             match outcome {
@@ -642,123 +646,32 @@ struct ParallelServerAttempt {
 /// MFC keeps two automatic server attempts in flight when Safe Connect is off.
 /// Each attempt gets private state so a losing socket cannot overwrite the
 /// selected session; only the first logged-in attempt is mirrored publicly.
-async fn run_parallel_server_cycle(
+async fn run_parallel_server_cycle<Fut>(
     configured_servers: Vec<ConfiguredServerEntry>,
     context: &ServerSessionContext,
     search_inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
-    public_state: &Arc<RwLock<Ed2kServerState>>,
     server_connect_plan: &mut watch::Receiver<Ed2kServerConnectPlan>,
     reconnect_signal: &Notify,
     runtime_reachability: &RuntimeReachabilityWriter,
-) -> ParallelServerCycleOutcome {
+    resolve: impl Fn(ConfiguredServerEntry) -> Fut,
+) -> ParallelServerCycleOutcome
+where
+    Fut: Future<Output = (ConfiguredServerEntry, anyhow::Result<ResolvedServerEntry>)>,
+{
+    let public_state = &context.state;
     {
         let mut state = public_state.write().await;
         state.connecting = true;
         state.connected = false;
         state.endpoint = None;
     }
-    let plan = server_connect_plan.borrow().clone();
     let mut pending = VecDeque::from(configured_servers);
     let mut active = Vec::<ParallelServerAttempt>::new();
+    let mut resolving = std::pin::pin!(None);
 
     loop {
-        while active.len() < 2 {
-            match server_connect_plan.has_changed() {
-                Ok(true) => {
-                    return retire_parallel_cycle(
-                        &mut active,
-                        public_state,
-                        ParallelServerCycleOutcome::PlanChanged,
-                    )
-                    .await;
-                }
-                Ok(false) => {}
-                Err(_) => {
-                    return retire_parallel_cycle(
-                        &mut active,
-                        public_state,
-                        ParallelServerCycleOutcome::Shutdown,
-                    )
-                    .await;
-                }
-            }
-            let Some(configured) = pending.pop_front() else {
-                break;
-            };
-            let resolve_result = tokio::select! {
-                result = resolve_server_entry(&configured, context.bind_ip, plan.config()) => Some(result),
-                changed = server_connect_plan.changed() => {
-                    let outcome = if changed.is_ok() {
-                        ParallelServerCycleOutcome::PlanChanged
-                    } else {
-                        ParallelServerCycleOutcome::Shutdown
-                    };
-                    return retire_parallel_cycle(&mut active, public_state, outcome).await;
-                }
-                () = reconnect_signal.notified() => {
-                    return retire_parallel_cycle(
-                        &mut active,
-                        public_state,
-                        ParallelServerCycleOutcome::ReconnectRequested,
-                    ).await;
-                }
-                () = wait_for_shutdown(&context.shutdown) => {
-                    return retire_parallel_cycle(
-                        &mut active,
-                        public_state,
-                        ParallelServerCycleOutcome::Shutdown,
-                    ).await;
-                }
-            };
-            match resolve_result.expect("resolve branch returns a result") {
-                Ok(server) => {
-                    let Some(reachability) = runtime_reachability.begin_server_session() else {
-                        return retire_parallel_cycle(
-                            &mut active,
-                            public_state,
-                            ParallelServerCycleOutcome::Shutdown,
-                        )
-                        .await;
-                    };
-                    let reachability_writer = reachability.writer();
-                    let attempt_state = Arc::new(RwLock::new(Ed2kServerState::default()));
-                    let mut attempt_context = context.clone();
-                    attempt_context.state = Arc::clone(&attempt_state);
-                    let (activation, activator) = ServerSessionActivation::pending();
-                    attempt_context.activation = activation;
-                    let cancel = CancellationToken::new();
-                    attempt_context.session_cancel = cancel.clone();
-                    let attempt_server = server.clone();
-                    let attempt_inbox = Arc::clone(search_inbox);
-                    let task = AbortOnDropTask::new(tokio::spawn(async move {
-                        run_one_server_session(
-                            &attempt_server,
-                            &attempt_context,
-                            &attempt_inbox,
-                            &reachability_writer,
-                        )
-                        .await
-                    }));
-                    active.push(ParallelServerAttempt {
-                        configured,
-                        server,
-                        state: attempt_state,
-                        activation: activator,
-                        cancel,
-                        reachability,
-                        task,
-                    });
-                }
-                Err(error) => report_parallel_attempt_failure(
-                    context,
-                    &configured,
-                    None,
-                    Ed2kServerFailure::dns(error.to_string()),
-                ),
-            }
-        }
-
         if context.shutdown.load(Ordering::Relaxed) {
+            resolving.set(None);
             return retire_parallel_cycle(
                 &mut active,
                 public_state,
@@ -769,6 +682,7 @@ async fn run_parallel_server_cycle(
 
         match server_connect_plan.has_changed() {
             Ok(true) => {
+                resolving.set(None);
                 return retire_parallel_cycle(
                     &mut active,
                     public_state,
@@ -778,6 +692,7 @@ async fn run_parallel_server_cycle(
             }
             Ok(false) => {}
             Err(_) => {
+                resolving.set(None);
                 return retire_parallel_cycle(
                     &mut active,
                     public_state,
@@ -795,6 +710,9 @@ async fn run_parallel_server_cycle(
             }
         }
         if let Some(winner_index) = winner_index {
+            // The losing DNS future owns no session state. Drop it before
+            // retiring any sockets or activating the selected attempt.
+            resolving.set(None);
             let winner = active.swap_remove(winner_index);
             retire_parallel_attempts(&mut active).await;
             return mirror_winning_server_session(
@@ -832,13 +750,22 @@ async fn run_parallel_server_cycle(
             }
         }
 
-        if active.is_empty() && pending.is_empty() {
+        if resolving.is_none()
+            && active.len() < 2
+            && let Some(configured) = pending.pop_front()
+        {
+            // DNS consumes one attempt slot, but does not block observation
+            // of a socket that is already negotiating login.
+            resolving.set(Some(resolve(configured)));
+        }
+        if active.is_empty() && pending.is_empty() && resolving.is_none() {
             clear_server_connection_state(public_state).await;
             return ParallelServerCycleOutcome::Exhausted;
         }
-        tokio::select! {
-            () = tokio::time::sleep(PARALLEL_ATTEMPT_POLL_INTERVAL) => {}
+        let (configured, result) = tokio::select! {
+            biased;
             changed = server_connect_plan.changed() => {
+                resolving.set(None);
                 let outcome = if changed.is_ok() {
                     ParallelServerCycleOutcome::PlanChanged
                 } else {
@@ -847,6 +774,7 @@ async fn run_parallel_server_cycle(
                 return retire_parallel_cycle(&mut active, public_state, outcome).await;
             }
             () = reconnect_signal.notified() => {
+                resolving.set(None);
                 return retire_parallel_cycle(
                     &mut active,
                     public_state,
@@ -854,12 +782,66 @@ async fn run_parallel_server_cycle(
                 ).await;
             }
             () = wait_for_shutdown(&context.shutdown) => {
+                resolving.set(None);
                 return retire_parallel_cycle(
                     &mut active,
                     public_state,
                     ParallelServerCycleOutcome::Shutdown,
                 ).await;
             }
+            () = tokio::time::sleep(PARALLEL_ATTEMPT_POLL_INTERVAL), if !active.is_empty() => {
+                continue;
+            }
+            result = async {
+                resolving.as_mut().as_pin_mut().expect("active DNS lookup").await
+            }, if resolving.is_some() => result,
+        };
+        resolving.set(None);
+        match result {
+            Ok(server) => {
+                let Some(reachability) = runtime_reachability.begin_server_session() else {
+                    return retire_parallel_cycle(
+                        &mut active,
+                        public_state,
+                        ParallelServerCycleOutcome::Shutdown,
+                    )
+                    .await;
+                };
+                let reachability_writer = reachability.writer();
+                let attempt_state = Arc::new(RwLock::new(Ed2kServerState::default()));
+                let mut attempt_context = context.clone();
+                attempt_context.state = Arc::clone(&attempt_state);
+                let (activation, activator) = ServerSessionActivation::pending();
+                attempt_context.activation = activation;
+                let cancel = CancellationToken::new();
+                attempt_context.session_cancel = cancel.clone();
+                let attempt_server = server.clone();
+                let attempt_inbox = Arc::clone(search_inbox);
+                let task = AbortOnDropTask::new(tokio::spawn(async move {
+                    run_one_server_session(
+                        &attempt_server,
+                        &attempt_context,
+                        &attempt_inbox,
+                        &reachability_writer,
+                    )
+                    .await
+                }));
+                active.push(ParallelServerAttempt {
+                    configured,
+                    server,
+                    state: attempt_state,
+                    activation: activator,
+                    cancel,
+                    reachability,
+                    task,
+                });
+            }
+            Err(error) => report_parallel_attempt_failure(
+                context,
+                &configured,
+                None,
+                Ed2kServerFailure::dns(error.to_string()),
+            ),
         }
     }
 }
@@ -1538,6 +1520,116 @@ mod tests {
         timeout(Duration::from_secs(2), replacement_server)
             .await
             .expect("replacement server should observe loop shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_login_wins_while_another_hostname_is_still_resolving() {
+        struct NotifyOnDrop(Arc<Notify>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        let bind_ip = crate::test_bind_ip();
+        let listener = TcpListener::bind((bind_ip, 0)).await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let lookup_started = Arc::new(Notify::new());
+        let lookup_dropped = Arc::new(Notify::new());
+        let server = tokio::spawn({
+            let lookup_started = Arc::clone(&lookup_started);
+            async move {
+                let mut stream = accept_login(listener).await;
+                lookup_started.notified().await;
+                establish_login(&mut stream).await;
+                drain_until_closed(stream).await;
+            }
+        });
+        let config = test_config(
+            vec![endpoint.to_string(), "delayed.example:4661".to_string()],
+            false,
+        );
+        let candidates = configured_server_entries(&config).unwrap();
+        let (_plan, mut plan_rx) = watch::channel(Ed2kServerConnectPlan::new(
+            config.clone(),
+            Ed2kServerConnectMode::Automatic,
+        ));
+        let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+        let (_search, inbox) = new_ed2k_server_search_channel(1);
+        let inbox = Arc::new(Mutex::new(inbox));
+        let (callback_sessions, _callbacks) = ed2k_callback_session_channel();
+        let authority = ReachabilityRuntimeAuthority::new();
+        let reachability = authority.begin_runtime();
+        let context = ServerSessionContext {
+            bind_ip,
+            egress_route: config.egress_route.clone(),
+            nat: Arc::new(NatManager::default()),
+            hello_identity: Ed2kHelloIdentity {
+                advertisement: Default::default(),
+                user_hash: [0x11; 16],
+                client_id: 0,
+                tcp_port: 4662,
+                udp_port: 4672,
+                server_ip: 0,
+                server_port: 0,
+                connect_options: 0,
+                direct_udp_callback: false,
+            },
+            nickname: config.server_nickname(),
+            last_client_id: Arc::new(AtomicU32::new(0)),
+            probe_search_term: None,
+            shared_catalog: Arc::new(RwLock::new(IndexedSharedCatalog::default())),
+            state: Arc::clone(&state),
+            kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
+            keepalive_interval: None,
+            connect_timeout: Duration::from_secs(2),
+            rotation_interval: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            session_cancel: CancellationToken::new(),
+            public_ip: authority.reader(),
+            activation: ServerSessionActivation::active(),
+            server_list_events: None,
+            add_servers_from_server: false,
+            offer_files_capability_enabled: false,
+            callback_sessions,
+        };
+        let reconnect = Notify::new();
+        let writer = reachability.writer();
+        let cycle = run_parallel_server_cycle(
+            candidates,
+            &context,
+            &inbox,
+            &mut plan_rx,
+            &reconnect,
+            &writer,
+            |configured| {
+                let config = &config;
+                let lookup_started = Arc::clone(&lookup_started);
+                let lookup_dropped = Arc::clone(&lookup_dropped);
+                async move {
+                    if configured.host == "delayed.example" {
+                        let _cancel_witness = NotifyOnDrop(lookup_dropped);
+                        lookup_started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    let result = resolve_server_entry(&configured, bind_ip, config).await;
+                    (configured, result)
+                }
+            },
+        );
+        let observe = async {
+            wait_for_connected_endpoint(&state, endpoint).await;
+            timeout(Duration::from_secs(1), lookup_dropped.notified())
+                .await
+                .expect("losing DNS future should be dropped before activation");
+            context.shutdown.store(true, Ordering::SeqCst);
+        };
+        let (outcome, ()) = tokio::join!(cycle, observe);
+        assert_eq!(outcome, ParallelServerCycleOutcome::Shutdown);
+        timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
             .unwrap();
     }
 
