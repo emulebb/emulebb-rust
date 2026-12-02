@@ -19,7 +19,7 @@ pub use error::NetError;
 pub use obfuscation::ObfuscationLayer;
 pub use rate_limit::RateLimiter;
 pub use rpc::{
-    ForeignDatagramHandler, KadReplyTarget, KadUdpProbeReservation, ReceivedKadPacket,
+    ForeignDatagramHandler, KadIpFilter, KadReplyTarget, KadUdpProbeReservation, ReceivedKadPacket,
     RpcClassBudgetConfig, RpcConfig, RpcManager, RpcObservabilitySnapshot,
     RpcResponseOpcodeSnapshot, RpcTrackerBucketSnapshot, RpcWorkClass, RpcWorkClassSnapshot,
     SearchResponseRegistration,

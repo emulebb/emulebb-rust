@@ -72,16 +72,7 @@ pub struct TraversalCandidate {
     pub distance: NodeId,
 }
 
-/// A lightweight, crate-external IP-filter hook for per-`RES`-contact dropping.
-///
-/// Returns `true` when the given IPv4 address is **filtered/banned** and the
-/// contact must be dropped. The real [`IpFilter`](../../emulebb_ed2k) lives in
-/// `emulebb-ed2k`, which depends on this crate, so it cannot be referenced here
-/// directly (dependency inversion). Core — which depends on both crates — bridges
-/// the live filter into this hook so traversal can enforce it without moving the
-/// filter. Mirrors the oracle per-contact `theApp.ipfilter->IsFiltered()` drop in
-/// `Process_KADEMLIA2_RES` (`KademliaUDPListener.cpp:830-857`).
-pub type KadIpFilter = Arc<dyn Fn(Ipv4Addr) -> bool + Send + Sync>;
+pub use emulebb_kad_net::KadIpFilter;
 
 /// A sink fed every good `KADEMLIA2_RES` contact learned during traversal, the
 /// moment it arrives — mirroring the oracle `Process_KADEMLIA2_RES` path which

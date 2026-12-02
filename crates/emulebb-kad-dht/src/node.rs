@@ -67,7 +67,6 @@ struct DhtInner {
     /// Optional per-`RES`-contact ip-filter hook, bridged from the live ed2k
     /// `IpFilter` by core at startup (set once). Applied in traversal's
     /// `sanitize_res_contacts` (oracle KademliaUDPListener.cpp:830-857).
-    ip_filter: std::sync::OnceLock<crate::traversal::KadIpFilter>,
     /// Sender side of the RES-contact ingestion channel (oracle `AddUnfiltered`):
     /// every good RES contact learned during any traversal is forwarded here and
     /// drained into the routing table by the node's ingestion task.
@@ -221,7 +220,6 @@ impl DhtNode {
                 bootstrapped: std::sync::atomic::AtomicBool::new(false),
                 bootstrap_sweep: StdMutex::new(bootstrap::BootstrapSweep::default()),
                 legacy_challenges: Mutex::new(LegacyChallengeTracker::default()),
-                ip_filter: std::sync::OnceLock::new(),
                 res_contact_tx,
                 res_contact_drain,
             }),
@@ -469,12 +467,12 @@ impl DhtNode {
     /// filtered/banned IPs from `RES` answers (oracle KademliaUDPListener.cpp
     /// per-contact `IsFiltered` drop).
     pub fn set_ip_filter(&self, filter: crate::traversal::KadIpFilter) -> bool {
-        self.inner.ip_filter.set(filter).is_ok()
+        self.inner.rpc.set_ip_filter(filter)
     }
 
     /// The installed ip-filter hook, if any, cloned for a traversal config.
     pub(crate) fn ip_filter(&self) -> Option<crate::traversal::KadIpFilter> {
-        self.inner.ip_filter.get().cloned()
+        self.inner.rpc.ip_filter()
     }
 
     /// A RES-contact sink bound to this node's routing-table ingestion channel

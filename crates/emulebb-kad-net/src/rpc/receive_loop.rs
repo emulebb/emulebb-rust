@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use emulebb_kad_proto::{KadPacket, NodeId};
@@ -26,6 +26,14 @@ impl RpcManager {
             loop {
                 match inner.transport.recv_raw().await {
                     Ok((data, from)) => {
+                        // WHY: A datagram from a blocked sender must not satisfy a
+                        // pending request, teach an obfuscation key or reach eD2K.
+                        if let IpAddr::V4(ip) = from.ip()
+                            && inner.ip_filter.get().is_some_and(|filter| filter(ip))
+                        {
+                            trace!(%from, "shared UDP datagram rejected by IP policy");
+                            continue;
+                        }
                         let peer_key_epoch = inner.obfuscation.peer_key_epoch();
                         let DecryptResult {
                             data: plain,

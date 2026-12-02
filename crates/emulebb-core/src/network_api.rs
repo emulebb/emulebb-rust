@@ -4,6 +4,13 @@ use super::*;
 /// eMule `CClientList::Process` `BAN_CLEANUP_TIME` = `MIN2MS(20)` (20 minutes).
 const ED2K_CLIENT_STATE_PRUNE_INTERVAL: Duration = Duration::from_secs(20 * 60);
 
+fn kad_ip_filter(
+    ip_filter: emulebb_ed2k::ipfilter::IpFilter,
+    bans: Arc<emulebb_ed2k::ban_store::BanStore>,
+) -> emulebb_kad_dht::traversal::KadIpFilter {
+    Arc::new(move |ip| ip_filter.is_filtered(ip) || bans.is_banned(Some(ip), None))
+}
+
 struct Ed2kStartupCandidate {
     nat: Option<Arc<NatManager>>,
     reachability: Option<ReachabilityRuntimeLease>,
@@ -637,15 +644,12 @@ impl EmulebbCore {
             .await
             .context("failed to initialize Kad runtime for ED2K listener")?;
             pending_dht.0 = Some(dht.clone());
-            // Bridge the live ed2k IpFilter into the Kad traversal layer so per-RES
-            // contacts from filtered/banned IPs are dropped (oracle
-            // KademliaUDPListener.cpp:830-857). The IpFilter lives in emulebb-ed2k
-            // which depends on emulebb-kad-dht, so core (depending on both) bridges it
-            // via a closure hook rather than moving the filter across the boundary.
-            {
-                let kad_ip_filter = network.ip_filter.clone();
-                dht.set_ip_filter(std::sync::Arc::new(move |ip| kad_ip_filter.is_filtered(ip)));
-            }
+            // Stock checks the IP policy at UDP ingress and again for referrals
+            // carried inside a reply. Both use the live filter and shared bans.
+            dht.set_ip_filter(kad_ip_filter(
+                network.ip_filter.clone(),
+                self.ed2k_transfers.ban_store(),
+            ));
             // Seed `CKadUDPKey` binding state before any bootstrap packet can use a
             // restored key. This may be unknown at startup; the sync task below
             // applies server/STUN changes as reachability learns or clears it.
@@ -1565,6 +1569,25 @@ mod client_state_prune_tests {
     use emulebb_ed2k::tracked_client_identity::{
         TrackedClientIdentityObservation, TrackedClientIdentityStore,
     };
+
+    #[test]
+    fn kad_ip_policy_observes_filter_reload_and_shared_bans() {
+        let filters = emulebb_ed2k::ipfilter::IpFilter::default();
+        let bans = Arc::new(BanStore::new());
+        let policy = kad_ip_filter(filters.clone(), Arc::clone(&bans));
+        let ip = Ipv4Addr::new(192, 0, 2, 10);
+        assert!(!policy(ip));
+
+        filters.reload_from("192.0.2.10 - 192.0.2.10 , 0 , Example", 127);
+        assert!(policy(ip));
+        filters.reload_from("", 127);
+        assert!(!policy(ip));
+
+        bans.ban(Some(ip), None);
+        assert!(policy(ip));
+        bans.unban(Some(ip), None);
+        assert!(!policy(ip));
+    }
 
     #[tokio::test]
     async fn client_state_prune_loop_reclaims_expired_entries_and_honors_shutdown() {

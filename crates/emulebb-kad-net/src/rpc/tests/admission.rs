@@ -190,6 +190,91 @@ async fn encrypted_source_port_53_with_nonzero_sender_key_remains_valid() {
 }
 
 #[tokio::test]
+async fn live_ip_policy_rejects_correlated_replies_before_udp_state_changes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let receiver_addr = make_local_addr();
+    let receiver_id = NodeId::from_bytes([0x11; 16]);
+    let transport = Arc::new(MockTransport::new(receiver_addr));
+    let inject_tx = transport.injector();
+    let rpc = RpcManager::new(
+        transport,
+        ObfuscationLayer::new(receiver_id, 0x1234_5678, true),
+        RpcConfig::default(),
+    );
+    let peer_addr: SocketAddr = "192.0.2.10:4672".parse().unwrap();
+    let sentinel_addr: SocketAddr = "198.51.100.10:4672".parse().unwrap();
+    let blocked = Arc::new(AtomicBool::new(false));
+    assert!(rpc.set_ip_filter(Arc::new({
+        let blocked = Arc::clone(&blocked);
+        move |ip| IpAddr::V4(ip) == peer_addr.ip() && blocked.load(Ordering::SeqCst)
+    })));
+    let mut subscriber = rpc.subscribe();
+    let receive_loop = rpc.start();
+    let request_rpc = rpc.clone();
+    let request = tokio::spawn(async move {
+        request_rpc
+            .request(
+                peer_addr,
+                &KadPacket::HelloReq(emulebb_kad_proto::HelloReq {
+                    node_id: receiver_id,
+                    tcp_port: 4662,
+                    version: 10,
+                    tags: Vec::new(),
+                }),
+                opcode::HELLO_RES,
+                Duration::from_secs(3),
+            )
+            .await
+    });
+    wait_for_pending(&rpc, 1).await;
+
+    let peer_id = NodeId::from_bytes([0x22; 16]);
+    let sender = ObfuscationLayer::new(peer_id, 0x5566_7788, true);
+    sender.register_peer_identity(receiver_addr, receiver_id);
+    sender.register_peer_version(receiver_addr, 10);
+    let response = KadPacket::HelloRes(emulebb_kad_proto::HelloRes {
+        node_id: peer_id,
+        tcp_port: 4662,
+        version: 10,
+        tags: Vec::new(),
+    })
+    .encode()
+    .unwrap();
+    let encrypted = sender.encrypt(receiver_addr, opcode::HELLO_RES, &response);
+    assert_ne!(encrypted, response);
+    blocked.store(true, Ordering::SeqCst);
+    inject_tx
+        .send((encrypted.clone(), peer_addr))
+        .await
+        .unwrap();
+    inject_tx
+        .send((KadPacket::Ping.encode().unwrap(), sentinel_addr))
+        .await
+        .unwrap();
+    let sentinel = tokio::time::timeout(Duration::from_secs(1), subscriber.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sentinel.from, sentinel_addr);
+    assert_eq!(rpc.pending_len(), 1);
+    assert!(rpc.known_peer_key(peer_addr).is_none());
+    let state = rpc
+        .inner
+        .obfuscation
+        .inspect_outbound(peer_addr, opcode::PING);
+    assert!(state.peer_node_id.is_none());
+    assert!(state.peer_kad_version.is_none());
+
+    blocked.store(false, Ordering::SeqCst);
+    inject_tx.send((encrypted, peer_addr)).await.unwrap();
+    assert_eq!(request.await.unwrap().unwrap().encode().unwrap(), response);
+    assert_eq!(rpc.pending_len(), 0);
+    assert!(rpc.known_peer_key(peer_addr).is_some());
+    receive_loop.abort();
+}
+
+#[tokio::test]
 async fn flood_banned_response_cannot_learn_metadata_or_consume_pending() {
     let transport = MockTransport::new(make_local_addr());
     let inject_tx = transport.injector();
