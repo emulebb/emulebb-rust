@@ -30,8 +30,6 @@ use emulebb_kad_dht::DhtNode;
 use emulebb_kad_proto::{Ed2kHash, NodeId};
 use tracing::trace;
 
-use emulebb_kad_proto::Ed2kHash as KadEd2kHash;
-
 use super::codec::OP_REASKCALLBACKUDP;
 use super::outbound::{ClientUdpDatagram, build_reask_callback_udp_packet};
 use super::state::ReaskSource;
@@ -107,11 +105,14 @@ pub(super) fn build_downloader_callback_origination(
     complete_source_count: u16,
 ) -> Option<(SocketAddr, ClientUdpDatagram)> {
     let ((buddy_ip, buddy_port), buddy_id) = source.buddy_reask_target()?;
+    // WHY: stock converts the Kad publication ID via CUInt128::ToByteArray
+    // before writing the eD2K reask prefix (DownloadQueue.cpp:1589).
+    let wire_buddy_id = Ed2kHash::from_bytes(NodeId::from_bytes(buddy_id).to_be_bytes());
     // Tail gating keys on the firewalled SOURCE's advertised UDP version
     // (oracle UDPReaskForDownload buddy branch: `GetUDPVersion()` of the
     // source client, not ours).
     let datagram = build_reask_callback_udp_packet(
-        &KadEd2kHash::from_bytes(buddy_id),
+        &wire_buddy_id,
         &source.file_hash,
         our_part_status,
         complete_source_count,
@@ -139,10 +140,9 @@ pub(super) fn relay_buddy_reask_callback(
         return false;
     };
     let frame = encode_reask_callback_tcp_relay(callback, *v4.ip(), v4.port());
-    // The registry relays only when the buddy-id matches the held inbound buddy
-    // socket (oracle GetBuddyID guard). NodeId and Ed2kHash share the 16-byte
-    // wire layout, so the buddy-id field keys the registry directly.
-    let buddy_id = NodeId::from_bytes(callback.buddy_id.0);
+    // WHY: the registry keys the socket by the raw Kad FINDBUDDY_REQ ID.
+    // Convert the canonical eD2K prefix back to that layout for lookup.
+    let buddy_id = NodeId::from_be_bytes(callback.buddy_id.0);
     if buddy_registry.relay_to_inbound(buddy_id, frame) {
         trace!(
             "ed2k udp reask: relayed OP_REASKCALLBACKTCP to served buddy for requester {from} \
@@ -201,8 +201,57 @@ mod tests {
     use crate::ed2k_client_udp::codec::ReaskCallbackUdp;
     use crate::ed2k_client_udp::dispatch::{InboundReaskMessage, parse_inbound_reask_datagram};
 
+    const KAD_BUDDY_ID: [u8; 16] = *b"0123456789abcdef";
+    const ED2K_BUDDY_ID: [u8; 16] = *b"32107654ba98fedc";
+
     fn buddy() -> Ed2kHash {
-        Ed2kHash::from_bytes([0x11; 16])
+        Ed2kHash::from_bytes(ED2K_BUDDY_ID)
+    }
+
+    #[test]
+    fn downloader_reask_writes_stock_buddy_id_from_kad_source_tags() {
+        use emulebb_kad_dht::SourceResult;
+        use emulebb_kad_proto::{Tag, TagValue, tag_name};
+
+        let tags = vec![
+            Tag::new_short(tag_name::SOURCEIP, TagValue::U32(0xC0000214)),
+            Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(4662)),
+            Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(4672)),
+            Tag::new_short(tag_name::SOURCETYPE, TagValue::U8(3)),
+            Tag::new_short(tag_name::SERVERIP, TagValue::U32(0x1E6433C6)),
+            Tag::new_short(tag_name::SERVERPORT, TagValue::U16(5000)),
+            Tag::new_short(
+                tag_name::BUDDYHASH,
+                TagValue::String(hex::encode(KAD_BUDDY_ID)),
+            ),
+        ];
+        let published = SourceResult::from_tags(file(), Ed2kHash::from_bytes([0x10; 16]), tags)
+            .expect("a valid stock LowID source publication");
+        let (_job_store, job_token) =
+            crate::ed2k_transfer::test_support::admit_protocol_job(file());
+        let endpoint = published.buddy_ip.map(|ip| (ip, published.buddy_port));
+        let source = ReaskSource::new(
+            job_token,
+            (published.ip, published.udp_port),
+            published.file_hash,
+            4,
+            std::time::Instant::now(),
+        )
+        .with_buddy(
+            published.is_firewalled_buddy_source(),
+            endpoint,
+            published.buddy_id,
+        );
+        let (destination, datagram) =
+            build_downloader_callback_origination(&source, None, 0).unwrap();
+
+        assert_eq!(
+            destination,
+            "198.51.100.30:5000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(&datagram.bytes[..2], &[OP_EMULEPROT, OP_REASKCALLBACKUDP]);
+        assert_eq!(&datagram.bytes[2..18], &ED2K_BUDDY_ID);
+        assert_eq!(&datagram.bytes[18..34], &file().0);
     }
 
     fn file() -> Ed2kHash {
@@ -278,18 +327,38 @@ mod tests {
 
     #[test]
     fn relay_forwards_callback_to_matching_held_buddy_socket() {
+        use emulebb_kad_proto::{CallbackReq, KadPacket, OP_KADEMLIAHEADER, opcode};
         // We are the source's buddy: an OP_REASKCALLBACKUDP whose leading buddy-id
         // matches our held inbound buddy socket is relayed as OP_REASKCALLBACKTCP
         // down that socket; a mismatching buddy-id is dropped.
         use tokio::sync::mpsc;
         let registry = BuddySocketRegistry::new();
-        let served_buddy_id = NodeId::from_bytes([0x11; 16]);
+        let mut find_buddy = vec![OP_KADEMLIAHEADER, opcode::FINDBUDDY_REQ];
+        find_buddy.extend_from_slice(&KAD_BUDDY_ID);
+        find_buddy.extend_from_slice(&[0x10; 16]);
+        find_buddy.extend_from_slice(&4662u16.to_le_bytes());
+        let KadPacket::FindBuddyReq(registration) = KadPacket::decode(&find_buddy).unwrap() else {
+            panic!("stock buddy registration must decode");
+        };
         let (tx, mut relay_rx) = mpsc::unbounded_channel();
-        assert!(registry.attach_inbound(served_buddy_id, tx));
+        assert!(registry.attach_inbound(registration.buddy_id, tx));
 
         let requester: SocketAddr = "198.51.100.7:4672".parse().unwrap();
         // Matching buddy-id (== buddy()) -> relayed.
-        relay_buddy_reask_callback(&registry, &callback(&[0x03, 0x00]), requester);
+        let mut stock_datagram = vec![OP_EMULEPROT, OP_REASKCALLBACKUDP];
+        stock_datagram.extend_from_slice(&ED2K_BUDDY_ID);
+        stock_datagram.extend_from_slice(&file().0);
+        stock_datagram.extend_from_slice(&[0x03, 0x00]);
+        let Some(InboundReaskMessage::CallbackUdp(stock_reask)) =
+            parse_inbound_reask_datagram(&stock_datagram, [198, 51, 100, 7], &[0; 16], 4)
+        else {
+            panic!("stock reask datagram must decode");
+        };
+        assert!(relay_buddy_reask_callback(
+            &registry,
+            &stock_reask,
+            requester
+        ));
         let frame = relay_rx
             .try_recv()
             .expect("a relayed OP_REASKCALLBACKTCP frame");
@@ -301,12 +370,27 @@ mod tests {
 
         // Mismatching buddy-id -> nothing relayed.
         let mut mismatch = callback(&[]);
+        mismatch.buddy_id = Ed2kHash::from_bytes(KAD_BUDDY_ID);
+        assert!(!relay_buddy_reask_callback(&registry, &mismatch, requester));
         mismatch.buddy_id = Ed2kHash::from_bytes([0x99; 16]);
-        relay_buddy_reask_callback(&registry, &mismatch, requester);
+        assert!(!relay_buddy_reask_callback(&registry, &mismatch, requester));
         assert!(
             relay_rx.try_recv().is_err(),
             "mismatched buddy-id must not relay"
         );
+
+        let kad_callback = KadPacket::CallbackReq(CallbackReq {
+            buddy_id: registration.buddy_id,
+            file_hash: file(),
+            tcp_port: 4662,
+        })
+        .encode()
+        .unwrap();
+        assert_eq!(
+            &kad_callback[..2],
+            &[OP_KADEMLIAHEADER, opcode::CALLBACK_REQ]
+        );
+        assert_eq!(&kad_callback[2..18], &KAD_BUDDY_ID);
     }
 
     #[test]
@@ -314,7 +398,7 @@ mod tests {
         use tokio::sync::mpsc;
         let registry = BuddySocketRegistry::new();
         let (tx, mut relay_rx) = mpsc::unbounded_channel();
-        assert!(registry.attach_inbound(NodeId::from_bytes([0x11; 16]), tx));
+        assert!(registry.attach_inbound(NodeId::from_bytes(KAD_BUDDY_ID), tx));
         let v6: SocketAddr = "[2001:db8::1]:4672".parse().unwrap();
         relay_buddy_reask_callback(&registry, &callback(&[]), v6);
         assert!(

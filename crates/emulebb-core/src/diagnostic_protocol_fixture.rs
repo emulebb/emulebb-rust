@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use chrono::Utc;
 use emulebb_ed2k::DiagnosticQueuedSourceReask;
 use emulebb_ed2k::ed2k_server::Ed2kFoundSource;
-use emulebb_kad_proto::Ed2kHash;
+use emulebb_kad_proto::{Ed2kHash, NodeId};
 use serde_json::json;
 
 use crate::EmulebbCore;
@@ -93,6 +93,7 @@ pub struct QueuedLowIdSourceFixture {
     pub source_udp_version: u8,
     pub buddy_ip: Ipv4Addr,
     pub buddy_udp_port: u16,
+    /// The exact buddy prefix expected in the injected source's eD2K reask.
     pub buddy_id: [u8; 16],
 }
 
@@ -481,7 +482,7 @@ fn fixture_source(fixture: &QueuedLowIdSourceFixture) -> Ed2kFoundSource {
         obfuscation_options: None,
         user_hash: Some(fixture.source_user_hash),
         source_server: None,
-        buddy_id: Some(fixture.buddy_id),
+        buddy_id: Some(NodeId::from_be_bytes(fixture.buddy_id).0),
         buddy_endpoint: Some((fixture.buddy_ip, fixture.buddy_udp_port)),
         source_udp_port: Some(fixture.source_udp_port),
     }
@@ -532,7 +533,7 @@ mod tests {
             source_udp_version: 4,
             buddy_ip: Ipv4Addr::new(198, 51, 100, 30),
             buddy_udp_port: 5000,
-            buddy_id: [0x33; 16],
+            buddy_id: *b"32107654ba98fedc",
         }
     }
 
@@ -556,7 +557,7 @@ mod tests {
         assert_eq!(source.file_hash, Ed2kHash::from_bytes(fixture.file_hash));
         assert_eq!(source.source_udp_port, Some(fixture.source_udp_port));
         assert_eq!(source.user_hash, Some(fixture.source_user_hash));
-        assert_eq!(source.buddy_id, Some(fixture.buddy_id));
+        assert_eq!(source.buddy_id, Some(*b"0123456789abcdef"));
         assert_eq!(
             source.buddy_endpoint,
             Some((fixture.buddy_ip, fixture.buddy_udp_port))
