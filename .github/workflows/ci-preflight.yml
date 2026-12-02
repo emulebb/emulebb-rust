@@ -43,7 +43,7 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-libpcpnatpmp
-          ref: 67c794b86283d634b8bf16f21d14c774c2ffbb93
+          ref: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
           path: .ci/emulebb-libpcpnatpmp
       - name: Install pinned Rust with Clippy
         uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1

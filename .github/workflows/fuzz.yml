@@ -15,7 +15,7 @@ permissions:
 env:
   FUZZ_TOOLCHAIN: nightly-2026-07-15
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
-  PCPNATPMP_REF: 67c794b86283d634b8bf16f21d14c774c2ffbb93
+  PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
 
 jobs:
   parser-fuzz:
