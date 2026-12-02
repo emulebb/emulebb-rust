@@ -61,7 +61,7 @@ pub struct Ed2kRuntimeConfig {
     /// Immutable wire advertisement built from the selected profile.
     #[serde(skip)]
     pub advertisement: Arc<PeerAdvertisement>,
-    /// Whether the client should advertise and use ED2K TCP obfuscation.
+    /// Whether to advertise eD2K obfuscation and use it on eligible transports.
     pub obfuscation_enabled: bool,
     /// Optional connected-session ED2K server search probe term used for parity runs.
     pub probe_search_term: Option<String>,

@@ -165,7 +165,6 @@ pub(super) async fn poll_server_descriptions(
                     &socket,
                     &mut server,
                     public_ip.get(),
-                    plan.config().obfuscation_enabled,
                     plan.config().add_servers_from_server,
                     &transaction_events,
                 ) => result,
@@ -277,7 +276,6 @@ async fn poll_one_server(
     socket: &UdpSocket,
     server: &mut ResolvedServerEntry,
     public_ip: Option<std::net::Ipv4Addr>,
-    crypt_enabled: bool,
     add_servers_from_server: bool,
     events: &Ed2kServerListEventSender,
 ) -> anyhow::Result<()> {
@@ -285,7 +283,6 @@ async fn poll_one_server(
         socket,
         server,
         public_ip,
-        crypt_enabled,
         add_servers_from_server,
         events,
         SERVER_CRYPT_PING_RESPONSE_TIMEOUT,
@@ -294,15 +291,10 @@ async fn poll_one_server(
     .await
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "testable bounded server metadata transaction"
-)]
 async fn poll_one_server_with_timeouts(
     socket: &UdpSocket,
     server: &mut ResolvedServerEntry,
     public_ip: Option<std::net::Ipv4Addr>,
-    crypt_enabled: bool,
     add_servers_from_server: bool,
     events: &Ed2kServerListEventSender,
     crypt_timeout: Duration,
@@ -311,7 +303,7 @@ async fn poll_one_server_with_timeouts(
     if !server.entry.udp_key_is_valid_for(public_ip) {
         server.entry.udp_key = 0;
     }
-    let crypt_discovery = public_ip.is_some() && crypt_enabled;
+    let crypt_discovery = public_ip.is_some() && server.udp_obfuscation_enabled;
     let (status_challenge, status_packet, status_started) = if crypt_discovery {
         let challenge = send_server_udp_crypt_status_request(socket, server).await?;
         let started = tokio::time::Instant::now();
@@ -750,6 +742,7 @@ mod tests {
         let configured =
             ConfiguredServerEntry::from_endpoint_text(&format!("127.0.0.1:{base_port}")).unwrap();
         let mut server = ResolvedServerEntry {
+            udp_obfuscation_enabled: true,
             entry: configured,
             ip: Ipv4Addr::LOCALHOST,
         };
@@ -799,7 +792,6 @@ mod tests {
             &client,
             &mut server,
             Some(Ipv4Addr::new(198, 51, 100, 9)),
-            true,
             false,
             &events,
             Duration::from_millis(25),
@@ -887,6 +879,7 @@ mod tests {
         let configured =
             ConfiguredServerEntry::from_endpoint_text(&format!("127.0.0.1:{base_port}")).unwrap();
         let mut server = ResolvedServerEntry {
+            udp_obfuscation_enabled: false,
             entry: configured,
             ip: Ipv4Addr::LOCALHOST,
         };
@@ -936,7 +929,6 @@ mod tests {
             &client,
             &mut server,
             None,
-            false,
             true,
             &events,
             Duration::from_secs(1),

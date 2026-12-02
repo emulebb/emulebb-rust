@@ -651,6 +651,7 @@ mod tests {
             panic!("test server must be IPv4");
         };
         super::super::ResolvedServerEntry {
+            udp_obfuscation_enabled: true,
             entry: super::super::ConfiguredServerEntry::from_endpoint_text(
                 &SocketAddr::V4(endpoint).to_string(),
             )
@@ -921,6 +922,7 @@ mod tests {
         let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let destination = receiver.local_addr().unwrap();
         let server = super::super::ResolvedServerEntry {
+            udp_obfuscation_enabled: true,
             entry: super::super::ConfiguredServerEntry::from_endpoint_text("127.0.0.1:4661")
                 .unwrap(),
             ip: Ipv4Addr::LOCALHOST,
@@ -972,6 +974,7 @@ mod tests {
         let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let destination = receiver.local_addr().unwrap();
         let server = super::super::ResolvedServerEntry {
+            udp_obfuscation_enabled: true,
             entry: super::super::ConfiguredServerEntry::from_endpoint_text("127.0.0.1:4661")
                 .unwrap(),
             ip: Ipv4Addr::LOCALHOST,

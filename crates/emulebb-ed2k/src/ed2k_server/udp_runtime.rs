@@ -163,6 +163,10 @@ pub(super) async fn send_server_udp_crypt_status_request(
     socket: &UdpSocket,
     server: &ResolvedServerEntry,
 ) -> Result<u32> {
+    anyhow::ensure!(
+        server.udp_obfuscation_enabled,
+        "ED2K server UDP obfuscation is disabled"
+    );
     let challenge = loop {
         let value = rand::rng().random::<u32>();
         if value != 0 {
@@ -514,6 +518,7 @@ mod tests {
 
     fn resolved(ip: Ipv4Addr, port: u16) -> ResolvedServerEntry {
         ResolvedServerEntry {
+            udp_obfuscation_enabled: true,
             entry: ConfiguredServerEntry {
                 host: ip.to_string(),
                 port,
@@ -591,6 +596,101 @@ mod tests {
             &datagram[..len],
             &[OP_EDONKEYPROT, OP_SERVER_DESC_REQ, 0xAA, 0xBB]
         );
+    }
+
+    #[tokio::test]
+    async fn restored_server_udp_key_respects_obfuscation_preference_for_each_request() {
+        use super::super::{
+            EMULE_UDP_CRYPT_HEADER_LEN, EMULE_UDP_CRYPT_MAGIC_CLIENT_SERVER,
+            EMULE_UDP_CRYPT_MAGIC_SYNC_SERVER, OP_GLOBGETSOURCES, OP_GLOBSEARCHREQ,
+            OP_GLOBSERVSTATREQ, SERVER_UDP_FLAG_UDPOBFUSCATION, configured_server_entries,
+            resolve_server_entry, udp::derive_server_udp_cipher,
+        };
+        use crate::config::{Ed2kRuntimeConfig, Ed2kServerEntry};
+        use emulebb_kad_proto::Ed2kHash;
+
+        let ip = Ipv4Addr::LOCALHOST;
+        let plain = UdpSocket::bind((ip, 0)).await.unwrap();
+        let crypt = UdpSocket::bind((ip, 0)).await.unwrap();
+        let sender = UdpSocket::bind((ip, 0)).await.unwrap();
+        let key = 0x1234_5678;
+        let public_ip = Ipv4Addr::new(198, 51, 100, 9);
+        let restored_entry = Ed2kServerEntry {
+            host: ip.to_string(),
+            port: plain.local_addr().unwrap().port().checked_sub(4).unwrap(),
+            udp_flags: SERVER_UDP_FLAG_UDPOBFUSCATION,
+            udp_key: key,
+            udp_key_ip: u32::from_le_bytes(public_ip.octets()),
+            obfuscation_port_udp: crypt.local_addr().unwrap().port(),
+            ..Ed2kServerEntry::default()
+        };
+        let file = Ed2kHash::from_bytes([0x5a; 16]);
+
+        for enabled in [false, true] {
+            let config = Ed2kRuntimeConfig {
+                obfuscation_enabled: enabled,
+                server_entries: vec![restored_entry.clone()],
+                ..Ed2kRuntimeConfig::default()
+            };
+            let configured = configured_server_entries(&config).unwrap();
+            let server = resolve_server_entry(&configured[0], ip, &config)
+                .await
+                .unwrap();
+            assert!(server.entry.udp_key_is_valid_for(Some(public_ip)));
+
+            if !enabled {
+                assert!(
+                    super::send_server_udp_crypt_status_request(&sender, &server)
+                        .await
+                        .is_err()
+                );
+            }
+            let challenge = super::send_server_udp_status_request(&sender, &server)
+                .await
+                .unwrap();
+            super::send_udp_keyword_search(&sender, &server, b"sample")
+                .await
+                .unwrap();
+            assert!(
+                super::send_udp_source_search(&sender, &server, file, 42)
+                    .await
+                    .unwrap()
+            );
+
+            let expected = [
+                (OP_GLOBSERVSTATREQ, challenge.to_le_bytes().to_vec()),
+                (OP_GLOBSEARCHREQ, b"sample".to_vec()),
+                (OP_GLOBGETSOURCES, file.0.to_vec()),
+            ];
+            let receiver = if enabled { &crypt } else { &plain };
+            for (opcode, payload) in expected {
+                let mut buffer = [0u8; 128];
+                let (len, _) = timeout(Duration::from_secs(1), receiver.recv_from(&mut buffer))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("missing opcode {opcode:#04x} with obfuscation {enabled}")
+                    })
+                    .unwrap();
+                let mut packet = &mut buffer[..len];
+                if enabled {
+                    assert_ne!(packet[0], OP_EDONKEYPROT);
+                    let key_part = u16::from_le_bytes(packet[1..3].try_into().unwrap());
+                    let mut cipher = derive_server_udp_cipher(
+                        key,
+                        key_part,
+                        EMULE_UDP_CRYPT_MAGIC_CLIENT_SERVER,
+                    );
+                    cipher.apply(&mut packet[3..]);
+                    assert_eq!(
+                        packet[3..7],
+                        EMULE_UDP_CRYPT_MAGIC_SYNC_SERVER.to_le_bytes()
+                    );
+                    packet = &mut packet[EMULE_UDP_CRYPT_HEADER_LEN..];
+                }
+                assert_eq!(packet[..2], [OP_EDONKEYPROT, opcode]);
+                assert_eq!(packet[2..], payload);
+            }
+        }
     }
 
     #[tokio::test]

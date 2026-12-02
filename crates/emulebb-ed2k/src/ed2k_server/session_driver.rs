@@ -1023,8 +1023,8 @@ pub(super) async fn run_one_server_session(
                 if let Some(socket) = server_udp_socket.as_ref()
                     && status_ping_due_at(last_status_ping, TokioInstant::now())
                 {
-                    let crypt_discovery = context.public_ip.is_known()
-                        && context.hello_identity.connect_options & 0x01 != 0;
+                    let crypt_discovery =
+                        context.public_ip.is_known() && live_server.udp_obfuscation_enabled;
                     let request = async {
                         if crypt_discovery {
                             send_server_udp_crypt_status_request(socket, &live_server).await

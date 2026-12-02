@@ -146,6 +146,7 @@ impl ConfiguredServerEntry {
 pub(super) struct ResolvedServerEntry {
     pub(super) entry: ConfiguredServerEntry,
     pub(super) ip: Ipv4Addr,
+    pub(super) udp_obfuscation_enabled: bool,
 }
 
 impl ResolvedServerEntry {
@@ -243,6 +244,7 @@ pub(super) async fn resolve_server_entry(
     Ok(ResolvedServerEntry {
         entry: entry.clone(),
         ip,
+        udp_obfuscation_enabled: config.obfuscation_enabled,
     })
 }
 
@@ -269,6 +271,7 @@ pub(super) async fn resolve_callback_server_entry(
     Ok(ResolvedServerEntry {
         entry: ConfiguredServerEntry::from_endpoint_text(&server_endpoint.to_string())?,
         ip: *endpoint_v4.ip(),
+        udp_obfuscation_enabled: config.obfuscation_enabled,
     })
 }
 

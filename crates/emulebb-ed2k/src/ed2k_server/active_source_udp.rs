@@ -749,6 +749,7 @@ mod tests {
     #[test]
     fn resolved_endpoint_exclusion_matches_ip_even_when_configured_host_differs() {
         let resolved = super::super::ResolvedServerEntry {
+            udp_obfuscation_enabled: true,
             entry: super::super::ConfiguredServerEntry {
                 host: "server.example.invalid".to_string(),
                 port: 5687,

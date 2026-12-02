@@ -399,6 +399,7 @@ mod tests {
             panic!("test server must be IPv4");
         };
         super::super::ResolvedServerEntry {
+            udp_obfuscation_enabled: true,
             entry: super::super::ConfiguredServerEntry::from_endpoint_text(
                 &SocketAddr::V4(endpoint).to_string(),
             )

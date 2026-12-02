@@ -1182,6 +1182,7 @@ fn background_test_server(endpoint: SocketAddr) -> ResolvedServerEntry {
         panic!("ED2K test server must use IPv4");
     };
     let mut server = test_server(0, 0);
+    server.udp_obfuscation_enabled = false;
     server.entry.host = endpoint_v4.ip().to_string();
     server.entry.port = endpoint_v4.port();
     server.ip = *endpoint_v4.ip();

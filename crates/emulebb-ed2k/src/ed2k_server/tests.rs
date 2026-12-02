@@ -109,6 +109,7 @@ pub(super) fn search_result_page_fixture(hash_byte: u8, more: bool) -> Vec<u8> {
 
 fn test_server(obfuscation_port_tcp: u16, udp_flags: u32) -> ResolvedServerEntry {
     ResolvedServerEntry {
+        udp_obfuscation_enabled: true,
         entry: ConfiguredServerEntry {
             host: "127.0.0.1".to_string(),
             port: 4661,
@@ -131,6 +132,7 @@ fn test_server(obfuscation_port_tcp: u16, udp_flags: u32) -> ResolvedServerEntry
 
 fn test_udp_obfuscated_server() -> ResolvedServerEntry {
     ResolvedServerEntry {
+        udp_obfuscation_enabled: true,
         entry: ConfiguredServerEntry {
             host: "127.0.0.1".to_string(),
             port: 4661,
