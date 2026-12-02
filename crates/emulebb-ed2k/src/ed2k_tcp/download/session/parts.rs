@@ -558,7 +558,7 @@ async fn flush_download_blocks(blocks: FlushDownloadBlocks<'_>) -> Result<()> {
     } = blocks;
     let peer_user_hash = session_state.peer_user_hash;
     let peer_connect_options = session_state.peer_connect_options;
-    let credit_user_hash = session_state.verified_credit_user_hash();
+    let credit_identity = session_state.credit_identity();
     flush_ready_download_blocks(ReadyDownloadBlocks {
         transfer_runtime,
         file_hash_hex,
@@ -572,7 +572,7 @@ async fn flush_download_blocks(blocks: FlushDownloadBlocks<'_>) -> Result<()> {
         part_response_deadline: &mut session_state.part_response_deadline,
         peer_user_hash,
         peer_connect_options,
-        credit_user_hash,
+        credit_identity,
     })
     .await
 }

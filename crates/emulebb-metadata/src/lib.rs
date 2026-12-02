@@ -166,7 +166,7 @@ pub use native_file::{
     NativeFileFingerprint, NativeFileIdentity, NativeFileIdentityEvidence, NativeFileTimestamp,
 };
 pub use native_path::NativePath;
-pub use peer_model::MetadataPeerCredit;
+pub use peer_model::{MetadataPeerCredit, MetadataPeerCreditDelta};
 pub use peer_store::{
     MetadataFileUploadDelta, MetadataFileUploadSnapshot, MetadataFileUploadTotals,
 };

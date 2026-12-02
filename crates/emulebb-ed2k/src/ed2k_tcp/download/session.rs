@@ -1597,7 +1597,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     // WHY: stock recycles the upload grant while the peer can
                     // still serve useful parts after a new grant on this socket.
                     // Save eligible received bytes before releasing the old leases.
-                    let credit_user_hash = session_state.verified_credit_user_hash();
+                    let credit_identity = session_state.credit_identity();
                     flush_buffered_download_prefixes(
                         transfer_runtime,
                         file_hash_hex,
@@ -1608,7 +1608,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         transport.mode,
                         session_state.peer_user_hash,
                         session_state.peer_connect_options,
-                        credit_user_hash,
+                        credit_identity,
                     )
                     .await?;
                     pending_part_requests.clear();
@@ -1866,7 +1866,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
     ) {
         let teardown_peer_user_hash = session_state.peer_user_hash;
         let teardown_peer_connect_options = session_state.peer_connect_options;
-        let teardown_credit_user_hash = session_state.verified_credit_user_hash();
+        let teardown_credit_identity = session_state.credit_identity();
         flush_buffered_download_prefixes(
             transfer_runtime,
             file_hash_hex,
@@ -1877,7 +1877,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
             transport.mode,
             teardown_peer_user_hash,
             teardown_peer_connect_options,
-            teardown_credit_user_hash,
+            teardown_credit_identity,
         )
         .await?;
     }

@@ -293,12 +293,16 @@ impl DownloadSessionState {
     /// capability (IS_NOTAVAILABLE). A crypto-capable-but-unverified peer
     /// (IS_IDNEEDED/IDFAILED/IDBADGUY) is skipped because its user hash is
     /// spoofable. Mirrors the upload path's identical gate.
-    pub(super) fn verified_credit_user_hash(&self) -> Option<[u8; 16]> {
+    pub(super) fn credit_identity(&self) -> Option<crate::ed2k_transfer::PeerCreditIdentity> {
         if super::super::super::credit_accrual_allowed(
             self.peer_secure_ident.peer_ident_verified,
             self.remote_supports_secure_ident,
         ) {
             self.peer_user_hash
+                .map(|user_hash| crate::ed2k_transfer::PeerCreditIdentity {
+                    user_hash,
+                    verified: self.peer_secure_ident.peer_ident_verified,
+                })
         } else {
             None
         }

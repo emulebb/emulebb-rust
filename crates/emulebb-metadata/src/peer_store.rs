@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{
-    peer_model::MetadataPeerCredit,
+    peer_model::{MetadataPeerCredit, MetadataPeerCreditDelta},
     store::{decode_fixed_hex, unix_s},
 };
 
@@ -131,11 +131,10 @@ impl super::MetadataStore {
     }
 
     /// Apply a batch of parked peer-credit and file upload-accounting deltas
-    /// in ONE transaction (one WAL fsync), the flush half of the in-memory
-    /// credit parking that replaced the per-fragment/per-block commits.
+    /// in one transaction. A pinned peer only earns verified credit.
     pub fn apply_credit_deltas(
         &self,
-        peer_deltas: &[(String, u64, u64)],
+        peer_deltas: &[MetadataPeerCreditDelta],
         file_deltas: &[MetadataFileUploadDelta],
     ) -> Result<()> {
         if peer_deltas.is_empty() && file_deltas.is_empty() {
@@ -144,8 +143,14 @@ impl super::MetadataStore {
         let now = unix_s();
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
-        for (user_hash, uploaded_delta, downloaded_delta) in peer_deltas {
-            let user_hash_bytes = decode_fixed_hex(user_hash, 16, "peer user hash")?;
+        for delta in peer_deltas {
+            if delta.uploaded_bytes == 0 && delta.downloaded_bytes == 0 {
+                continue;
+            }
+            let user_hash_bytes = decode_fixed_hex(&delta.user_hash, 16, "peer user hash")?;
+            if user_hash_bytes.as_slice() == [0; 16] {
+                continue;
+            }
             let current = tx
                 .prepare_cached(
                     r#"
@@ -162,6 +167,9 @@ impl super::MetadataStore {
                 })
                 .optional()?
                 .unwrap_or((0, 0));
+            // WHY: a first key bind can occur while a legacy delta is parked.
+            // Check the durable pin on the write so delayed credit cannot restore
+            // unverified totals after the account is pinned.
             tx.prepare_cached(
                 r#"
                 INSERT INTO peer_credits(
@@ -172,13 +180,15 @@ impl super::MetadataStore {
                     uploaded_bytes = excluded.uploaded_bytes,
                     downloaded_bytes = excluded.downloaded_bytes,
                     last_seen_at_s = excluded.last_seen_at_s
+                WHERE ?5 OR peer_credits.secure_ident_pubkey IS NULL
                 "#,
             )?
             .execute(params![
                 user_hash_bytes,
-                u64_to_i64_saturating(current.0.saturating_add(*uploaded_delta)),
-                u64_to_i64_saturating(current.1.saturating_add(*downloaded_delta)),
+                u64_to_i64_saturating(current.0.saturating_add(delta.uploaded_bytes)),
+                u64_to_i64_saturating(current.1.saturating_add(delta.downloaded_bytes)),
                 now,
+                delta.verified,
             ])?;
         }
         for delta in file_deltas {
@@ -588,7 +598,15 @@ mod tests {
         assert!(store.apply_credit_deltas(&[], &[request(-1)]).is_err());
         assert!(
             store
-                .apply_credit_deltas(&[("78".repeat(16), 1, 0)], &[bytes(-1)])
+                .apply_credit_deltas(
+                    &[MetadataPeerCreditDelta {
+                        user_hash: "78".repeat(16),
+                        uploaded_bytes: 1,
+                        downloaded_bytes: 0,
+                        verified: false,
+                    }],
+                    &[bytes(-1)],
+                )
                 .is_err()
         );
         assert!(

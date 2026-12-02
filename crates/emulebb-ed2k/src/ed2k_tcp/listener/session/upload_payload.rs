@@ -8,6 +8,7 @@ use crate::{
     ed2k_tcp::{Ed2kTransport, OP_REQUESTPARTS_I64},
     ed2k_transfer::{
         ED2K_EMBLOCK_SIZE, Ed2kTransferRuntime, Ed2kUploadPeerIdentity, Ed2kUploadRangeAdmission,
+        PeerCreditIdentity,
     },
 };
 
@@ -207,10 +208,15 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
     // secure-ident support (IS_NOTAVAILABLE), but skip a crypto-capable peer
     // that has not verified yet -- the credit store is keyed on the user hash
     // and feeds the upload score, so such a hash is spoofable.
-    let peer_user_hash =
+    let credit_identity =
         if crate::ed2k_tcp::credit_accrual_allowed(peer_ident_verified, peer_supports_secure_ident)
         {
-            peer_upload_identity.user_hash
+            peer_upload_identity
+                .user_hash
+                .map(|user_hash| PeerCreditIdentity {
+                    user_hash,
+                    verified: peer_ident_verified,
+                })
         } else {
             None
         };
@@ -523,8 +529,8 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
             }
             request_diag.served_bytes = request_diag.served_bytes.saturating_add(fragment_bytes);
             range_served = true;
-            if let Some(user_hash) = peer_user_hash {
-                transfer_runtime.add_peer_credit_delta(user_hash, fragment_bytes, 0)?;
+            if let Some(identity) = credit_identity {
+                transfer_runtime.add_peer_credit_delta(identity, fragment_bytes, 0)?;
             }
             // Credit the served file's lifetime-uploaded counter so its all-time
             // upload ratio (eMule CKnownFile::GetAllTimeUploadRatio) reflects

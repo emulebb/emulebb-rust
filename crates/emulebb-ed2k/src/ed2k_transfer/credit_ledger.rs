@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use emulebb_kad_proto::Ed2kHash;
-use emulebb_metadata::{MetadataFileUploadDelta, MetadataStore};
+use emulebb_metadata::{MetadataFileUploadDelta, MetadataPeerCreditDelta, MetadataStore};
 use parking_lot::Mutex;
 
 use super::Ed2kTransferRuntime;
@@ -35,8 +35,16 @@ use super::Ed2kTransferRuntime;
 /// window is its clients.met/known.met save timer, measured in minutes.
 const PARKED_CREDIT_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Parked per-peer deltas: user hash -> (uploaded, downloaded).
-type ParkedPeerDeltas = HashMap<[u8; 16], (u64, u64)>;
+/// A credit attribution from one transfer connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PeerCreditIdentity {
+    pub(crate) user_hash: [u8; 16],
+    pub(crate) verified: bool,
+}
+
+/// Separate verified and legacy deltas for the same peer until SQLite applies
+/// the persistent key binding in its credit transaction.
+type ParkedPeerDeltas = HashMap<PeerCreditIdentity, (u64, u64)>;
 /// Parked file demand, byte and accepted-session deltas keyed by lowercase hex hash.
 type ParkedFileDeltas = HashMap<String, ParkedFileCounters>;
 
@@ -151,10 +159,7 @@ fn flush_parked_credit_blocking(runtime_parts: &ParkedCreditFlushParts) -> anyho
         }
         ledger.drain()
     };
-    let peer_rows: Vec<(String, u64, u64)> = peers
-        .iter()
-        .map(|(user_hash, (uploaded, downloaded))| (hex::encode(user_hash), *uploaded, *downloaded))
-        .collect();
+    let peer_rows = peer_delta_rows(&peers);
     let file_rows: Vec<MetadataFileUploadDelta> = files
         .iter()
         .map(|(file_hash, delta)| MetadataFileUploadDelta {
@@ -174,6 +179,20 @@ fn flush_parked_credit_blocking(runtime_parts: &ParkedCreditFlushParts) -> anyho
         return Err(error);
     }
     Ok(())
+}
+
+fn peer_delta_rows(peers: &ParkedPeerDeltas) -> Vec<MetadataPeerCreditDelta> {
+    peers
+        .iter()
+        .map(
+            |(identity, &(uploaded_bytes, downloaded_bytes))| MetadataPeerCreditDelta {
+                user_hash: hex::encode(identity.user_hash),
+                uploaded_bytes,
+                downloaded_bytes,
+                verified: identity.verified,
+            },
+        )
+        .collect()
 }
 
 /// The runtime pieces a flush needs, cloneable into blocking-pool tasks.
@@ -297,16 +316,16 @@ impl Ed2kTransferRuntime {
     /// elapsed. Replaces the per-fragment/per-block SQLite commit.
     pub(crate) fn add_peer_credit_delta(
         &self,
-        user_hash: [u8; 16],
+        identity: PeerCreditIdentity,
         uploaded_delta: u64,
         downloaded_delta: u64,
     ) -> anyhow::Result<()> {
-        if uploaded_delta == 0 && downloaded_delta == 0 {
+        if identity.user_hash == [0; 16] || (uploaded_delta == 0 && downloaded_delta == 0) {
             return Ok(());
         }
         let flush_due = {
             let mut ledger = self.parked_credit.lock();
-            let slot = ledger.peers.entry(user_hash).or_insert((0, 0));
+            let slot = ledger.peers.entry(identity).or_insert((0, 0));
             slot.0 = slot.0.saturating_add(uploaded_delta);
             slot.1 = slot.1.saturating_add(downloaded_delta);
             ledger.last_flush_started.elapsed() >= PARKED_CREDIT_FLUSH_INTERVAL
@@ -384,13 +403,36 @@ impl Ed2kTransferRuntime {
     }
 
     /// Read-through: parked (not yet flushed) deltas for one peer.
-    pub(super) fn parked_peer_credit_delta(&self, user_hash: [u8; 16]) -> (u64, u64) {
-        self.parked_credit
-            .lock()
+    pub(super) fn parked_peer_credit_delta(
+        &self,
+        user_hash: [u8; 16],
+        allow_unverified: bool,
+    ) -> (u64, u64) {
+        let ledger = self.parked_credit.lock();
+        let verified = ledger
             .peers
-            .get(&user_hash)
+            .get(&PeerCreditIdentity {
+                user_hash,
+                verified: true,
+            })
             .copied()
-            .unwrap_or((0, 0))
+            .unwrap_or_default();
+        if allow_unverified {
+            let unverified = ledger
+                .peers
+                .get(&PeerCreditIdentity {
+                    user_hash,
+                    verified: false,
+                })
+                .copied()
+                .unwrap_or_default();
+            (
+                verified.0.saturating_add(unverified.0),
+                verified.1.saturating_add(unverified.1),
+            )
+        } else {
+            verified
+        }
     }
 
     /// Read-through: parked (not yet flushed) uploaded bytes for one file.
@@ -408,18 +450,29 @@ impl Ed2kTransferRuntime {
     /// them afterwards). Runs synchronous SQL like the caller it serves.
     pub(super) fn settle_parked_peer_credit(&self, user_hash: [u8; 16]) -> anyhow::Result<()> {
         let _gate = self.credit_flush_gate.lock();
-        let parked = self.parked_credit.lock().peers.remove(&user_hash);
-        if let Some((uploaded, downloaded)) = parked
-            && let Err(error) = self
-                .metadata
-                .apply_credit_deltas(&[(hex::encode(user_hash), uploaded, downloaded)], &[])
+        let parked: ParkedPeerDeltas = {
+            let mut ledger = self.parked_credit.lock();
+            [true, false]
+                .into_iter()
+                .filter_map(|verified| {
+                    let identity = PeerCreditIdentity {
+                        user_hash,
+                        verified,
+                    };
+                    ledger
+                        .peers
+                        .remove(&identity)
+                        .map(|delta| (identity, delta))
+                })
+                .collect()
+        };
+        if let Err(error) = self
+            .metadata
+            .apply_credit_deltas(&peer_delta_rows(&parked), &[])
         {
             // WHY: a failed settlement must retain its deltas, merging any
             // additions parked while SQL ran instead of overwriting them.
-            self.parked_credit.lock().restore(
-                HashMap::from([(user_hash, (uploaded, downloaded))]),
-                HashMap::new(),
-            );
+            self.parked_credit.lock().restore(parked, HashMap::new());
             return Err(error);
         }
         Ok(())
@@ -430,7 +483,13 @@ impl Ed2kTransferRuntime {
     /// next flush.
     pub(super) fn discard_parked_peer_credit(&self, user_hash: [u8; 16]) {
         let _gate = self.credit_flush_gate.lock();
-        self.parked_credit.lock().peers.remove(&user_hash);
+        let mut ledger = self.parked_credit.lock();
+        for verified in [true, false] {
+            ledger.peers.remove(&PeerCreditIdentity {
+                user_hash,
+                verified,
+            });
+        }
     }
 
     /// Schedule the existing ledger's single-flight checkpoint.
@@ -458,15 +517,63 @@ impl Ed2kTransferRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ed2k_transfer::Ed2kTransferRuntime;
     use crate::paths::unique_test_dir;
+
+    #[tokio::test]
+    async fn parked_credit_retains_separate_identity_proof_until_flush() {
+        let root = unique_test_dir("ed2k-credit-pinned-attribution");
+        let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        let bound = [0x31; 16];
+        let unbound = [0x32; 16];
+        let key = [0x41; 32];
+        runtime.bind_verified_secure_ident(bound, &key).unwrap();
+        drop(runtime);
+        let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        for user_hash in [bound, unbound] {
+            runtime
+                .add_peer_credit_delta(
+                    PeerCreditIdentity {
+                        user_hash,
+                        verified: false,
+                    },
+                    40,
+                    80,
+                )
+                .unwrap();
+        }
+        runtime
+            .add_peer_credit_delta(
+                PeerCreditIdentity {
+                    user_hash: bound,
+                    verified: true,
+                },
+                3,
+                7,
+            )
+            .unwrap();
+        assert_eq!(runtime.parked_peer_credit_delta(bound, false), (3, 7));
+        runtime.checkpoint_upload_accounting().await.unwrap();
+        let bound = runtime.peer_credit_by_hash(bound).unwrap().unwrap();
+        let legacy = runtime.peer_credit_by_hash(unbound).unwrap().unwrap();
+        assert_eq!((bound.uploaded_bytes, bound.downloaded_bytes), (3, 7));
+        assert_eq!((legacy.uploaded_bytes, legacy.downloaded_bytes), (40, 80));
+    }
 
     #[test]
     fn background_checkpoint_admission_is_single_flight_and_released_on_drop() {
         let runtime =
             Ed2kTransferRuntime::load_or_create(&unique_test_dir("ed2k-credit-flush-reservation"))
                 .unwrap();
-        runtime.add_peer_credit_delta([0x43; 16], 1, 2).unwrap();
+        runtime
+            .add_peer_credit_delta(
+                crate::ed2k_transfer::PeerCreditIdentity {
+                    user_hash: [0x43; 16],
+                    verified: true,
+                },
+                1,
+                2,
+            )
+            .unwrap();
         let first = BackgroundCreditFlush::reserve(runtime.parked_credit_flush_parts()).unwrap();
         for _ in 0..100 {
             assert!(BackgroundCreditFlush::reserve(runtime.parked_credit_flush_parts()).is_none());
@@ -475,7 +582,7 @@ mod tests {
         let next = BackgroundCreditFlush::reserve(runtime.parked_credit_flush_parts()).unwrap();
         flush_parked_credit_blocking(&next.0).unwrap();
         drop(next);
-        assert_eq!(runtime.parked_peer_credit_delta([0x43; 16]), (0, 0));
+        assert_eq!(runtime.parked_peer_credit_delta([0x43; 16], true), (0, 0));
         assert!(BackgroundCreditFlush::reserve(runtime.parked_credit_flush_parts()).is_some());
     }
 
@@ -485,7 +592,16 @@ mod tests {
         let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
         let user = [0x7Cu8; 16];
         runtime.record_peer_credit_totals(user, 100, 200).unwrap();
-        runtime.add_peer_credit_delta(user, 1000, 2000).unwrap();
+        runtime
+            .add_peer_credit_delta(
+                crate::ed2k_transfer::PeerCreditIdentity {
+                    user_hash: user,
+                    verified: true,
+                },
+                1000,
+                2000,
+            )
+            .unwrap();
         let database = rusqlite::Connection::open(root.join("metadata.sqlite")).unwrap();
         let stored_row = || {
             database
@@ -523,7 +639,7 @@ mod tests {
             before,
             "failed SQL leaves the durable row unchanged"
         );
-        assert_eq!(runtime.parked_peer_credit_delta(user), (1000, 2000));
+        assert_eq!(runtime.parked_peer_credit_delta(user, true), (1000, 2000));
         let visible = runtime.peer_credit_by_hash(user).unwrap().unwrap();
         assert_eq!(
             (visible.uploaded_bytes, visible.downloaded_bytes),
@@ -531,12 +647,21 @@ mod tests {
         );
 
         // A later add must survive alongside the failed settlement's deltas.
-        runtime.add_peer_credit_delta(user, 7, 11).unwrap();
+        runtime
+            .add_peer_credit_delta(
+                crate::ed2k_transfer::PeerCreditIdentity {
+                    user_hash: user,
+                    verified: true,
+                },
+                7,
+                11,
+            )
+            .unwrap();
         database
             .execute_batch("DROP TRIGGER synthetic_peer_settlement_failure")
             .unwrap();
         runtime.settle_parked_peer_credit(user).unwrap();
-        assert_eq!(runtime.parked_peer_credit_delta(user), (0, 0));
+        assert_eq!(runtime.parked_peer_credit_delta(user, true), (0, 0));
         assert_eq!((stored_row().0, stored_row().1), (1107, 2211));
         runtime.settle_parked_peer_credit(user).unwrap();
         assert_eq!((stored_row().0, stored_row().1), (1107, 2211));
@@ -549,7 +674,7 @@ mod tests {
             (stored.uploaded_bytes, stored.downloaded_bytes),
             (1107, 2211)
         );
-        assert_eq!(reopened.parked_peer_credit_delta(user), (0, 0));
+        assert_eq!(reopened.parked_peer_credit_delta(user, true), (0, 0));
     }
 
     #[test]
@@ -560,20 +685,54 @@ mod tests {
         let user = [0x8Du8; 16];
         let other = [0x9Eu8; 16];
         runtime
-            .add_peer_credit_delta(user, u64::MAX - 3, 20)
+            .add_peer_credit_delta(
+                crate::ed2k_transfer::PeerCreditIdentity {
+                    user_hash: user,
+                    verified: true,
+                },
+                u64::MAX - 3,
+                20,
+            )
             .unwrap();
         // Model the controlled interleaving while settlement owns the flush
         // gate: SQL has the removed bucket, and producers can still park adds.
         let _gate = runtime.credit_flush_gate.lock();
-        let removed = runtime.parked_credit.lock().peers.remove(&user).unwrap();
-        runtime.add_peer_credit_delta(user, 10, 30).unwrap();
-        runtime.add_peer_credit_delta(other, 7, 11).unwrap();
+        let identity = PeerCreditIdentity {
+            user_hash: user,
+            verified: true,
+        };
+        let removed = runtime
+            .parked_credit
+            .lock()
+            .peers
+            .remove(&identity)
+            .unwrap();
+        runtime
+            .add_peer_credit_delta(
+                crate::ed2k_transfer::PeerCreditIdentity {
+                    user_hash: user,
+                    verified: true,
+                },
+                10,
+                30,
+            )
+            .unwrap();
+        runtime
+            .add_peer_credit_delta(
+                crate::ed2k_transfer::PeerCreditIdentity {
+                    user_hash: other,
+                    verified: true,
+                },
+                7,
+                11,
+            )
+            .unwrap();
         runtime
             .parked_credit
             .lock()
-            .restore(HashMap::from([(user, removed)]), HashMap::new());
-        assert_eq!(runtime.parked_peer_credit_delta(user), (u64::MAX, 50));
-        assert_eq!(runtime.parked_peer_credit_delta(other), (7, 11));
+            .restore(HashMap::from([(identity, removed)]), HashMap::new());
+        assert_eq!(runtime.parked_peer_credit_delta(user, true), (u64::MAX, 50));
+        assert_eq!(runtime.parked_peer_credit_delta(other, true), (7, 11));
     }
 
     #[tokio::test]
@@ -581,7 +740,16 @@ mod tests {
         let root = unique_test_dir("ed2k-credit-ledger");
         let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
         let user = [0x5Au8; 16];
-        runtime.add_peer_credit_delta(user, 1000, 2000).unwrap();
+        runtime
+            .add_peer_credit_delta(
+                crate::ed2k_transfer::PeerCreditIdentity {
+                    user_hash: user,
+                    verified: true,
+                },
+                1000,
+                2000,
+            )
+            .unwrap();
 
         // Parked but not yet committed: the raw SQL row does not exist, while
         // the read-through accessor already sees the accrued deltas.
@@ -627,7 +795,16 @@ mod tests {
         let root = unique_test_dir("ed2k-credit-ledger-wipe");
         let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
         let user = [0x6Bu8; 16];
-        runtime.add_peer_credit_delta(user, 4000, 8000).unwrap();
+        runtime
+            .add_peer_credit_delta(
+                crate::ed2k_transfer::PeerCreditIdentity {
+                    user_hash: user,
+                    verified: true,
+                },
+                4000,
+                8000,
+            )
+            .unwrap();
 
         let wiped = runtime
             .record_verified_secure_ident(user, &[9u8; 80])

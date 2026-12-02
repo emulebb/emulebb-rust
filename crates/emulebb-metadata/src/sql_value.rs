@@ -49,7 +49,12 @@ mod tests {
             assert!(
                 store
                     .apply_credit_deltas(
-                        &[("22".repeat(16), 1, 1)],
+                        &[crate::MetadataPeerCreditDelta {
+                            user_hash: "22".repeat(16),
+                            uploaded_bytes: 1,
+                            downloaded_bytes: 1,
+                            verified: false,
+                        }],
                         &[crate::MetadataFileUploadDelta {
                             file_hash: hash.clone(),
                             uploaded_bytes: bytes,

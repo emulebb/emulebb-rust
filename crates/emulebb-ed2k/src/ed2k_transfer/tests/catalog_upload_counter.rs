@@ -228,7 +228,16 @@ async fn accepted_stint_checkpoint_failure_preserves_credit_bytes_and_exactly_on
     let work = runtime.begin_upload_work(&handle).await.unwrap();
     runtime.note_file_upload_accept(&hash, &work).await;
     runtime.add_file_all_time_uploaded(&hash, 11).unwrap();
-    runtime.add_peer_credit_delta(peer, 9, 0).unwrap();
+    runtime
+        .add_peer_credit_delta(
+            crate::ed2k_transfer::PeerCreditIdentity {
+                user_hash: peer,
+                verified: true,
+            },
+            9,
+            0,
+        )
+        .unwrap();
     database
         .execute_batch(
             "CREATE TRIGGER synthetic_accept_failure BEFORE UPDATE ON known_files
@@ -246,7 +255,16 @@ async fn accepted_stint_checkpoint_failure_preserves_credit_bytes_and_exactly_on
         0
     );
     runtime.add_file_all_time_uploaded(&hash, 7).unwrap();
-    runtime.add_peer_credit_delta(peer, 3, 0).unwrap();
+    runtime
+        .add_peer_credit_delta(
+            crate::ed2k_transfer::PeerCreditIdentity {
+                user_hash: peer,
+                verified: true,
+            },
+            3,
+            0,
+        )
+        .unwrap();
     runtime.note_file_upload_accept(&hash, &work).await;
     database
         .execute_batch("DROP TRIGGER synthetic_accept_failure")
@@ -625,7 +643,16 @@ async fn cached_client_session_demand_survives_rejected_sql_write() {
         BEGIN SELECT RAISE(ABORT,'synthetic demand failure'); END;").unwrap();
     runtime.note_file_upload_request(&hash).await;
     runtime.add_file_all_time_uploaded(&hash, 7).unwrap();
-    runtime.add_peer_credit_delta([0x4E; 16], 3, 0).unwrap();
+    runtime
+        .add_peer_credit_delta(
+            crate::ed2k_transfer::PeerCreditIdentity {
+                user_hash: [0x4E; 16],
+                verified: true,
+            },
+            3,
+            0,
+        )
+        .unwrap();
     assert!(runtime.checkpoint_upload_accounting().await.is_err());
     assert_eq!(
         runtime
