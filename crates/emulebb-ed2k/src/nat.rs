@@ -384,7 +384,7 @@ impl ReachabilityStrategy for NatPortPublisher {
     }
 }
 
-/// Returns the preferred NAT providers, trying PCP/NAT-PMP before UPnP IGD.
+/// Returns the default NAT provider order, with UPnP IGD first.
 #[must_use]
 pub fn default_nat_backend_order() -> Vec<NatBackend> {
     NatBackend::DEFAULT_ORDER.to_vec()

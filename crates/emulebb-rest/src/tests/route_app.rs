@@ -236,7 +236,7 @@ async fn nullable_values_arrays_omission_and_explicit_resets_preserve_saved_mode
     );
     assert_eq!(
         nat["backendOrder"],
-        json!({"mode":"default","value":["pcp-natpmp","upnp"]})
+        json!({"mode":"default","value":["upnp","pcp-natpmp"]})
     );
     let (status, third) = atomic_settings_response(
         &app,

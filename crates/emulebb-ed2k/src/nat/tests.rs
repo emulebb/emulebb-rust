@@ -202,10 +202,10 @@ fn renewal_uses_earliest_grant_and_retries_missing_preferred_mapping() {
 }
 
 #[test]
-fn default_nat_config_prefers_pcp_natpmp_then_miniupnpc() {
+fn default_nat_config_prefers_upnp_then_pcp_natpmp() {
     assert_eq!(
         NatConfig::default().backend_order,
-        vec![NatBackend::PcpNatpmp, NatBackend::Upnp]
+        vec![NatBackend::Upnp, NatBackend::PcpNatpmp]
     );
 }
 
@@ -251,9 +251,16 @@ async fn disabled_start_records_config_status_without_task() {
 
 #[tokio::test]
 async fn reconcile_once_uses_configured_default_order() {
-    let provider = Arc::new(FakeProvider {
+    let pcp_natpmp = Arc::new(FakeProvider {
         grant_secs: None,
         backend: NatBackend::PcpNatpmp,
+        failures_before_success: AtomicUsize::new(0),
+        reconcile_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+    });
+    let upnp = Arc::new(FakeProvider {
+        backend: NatBackend::Upnp,
+        grant_secs: None,
         failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
@@ -270,7 +277,7 @@ async fn reconcile_once_uses_configured_default_order() {
     reconcile_once(
         &config,
         &[sample_mapping()],
-        &[provider],
+        &[pcp_natpmp.clone(), upnp.clone()],
         Arc::clone(&status),
         &CancellationToken::new(),
     )
@@ -278,7 +285,9 @@ async fn reconcile_once_uses_configured_default_order() {
     .unwrap();
 
     let status = status.read().await.clone();
-    assert_eq!(status.backend, Some(NatBackend::PcpNatpmp));
+    assert_eq!(upnp.reconcile_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(pcp_natpmp.reconcile_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(status.backend, Some(NatBackend::Upnp));
     assert_eq!(status.bind_ip.as_deref(), Some("192.0.2.10"));
     assert_eq!(status.igd_ip.as_deref(), Some("192.0.2.1"));
     assert_eq!(status.observed_external_addresses, ["203.0.113.10"]);
@@ -286,18 +295,18 @@ async fn reconcile_once_uses_configured_default_order() {
 }
 
 #[tokio::test]
-async fn reconcile_once_falls_back_to_miniupnpc_backend() {
+async fn reconcile_once_falls_back_to_pcp_natpmp_backend() {
     let pcp_natpmp = Arc::new(FakeProvider {
         grant_secs: None,
         backend: NatBackend::PcpNatpmp,
-        failures_before_success: AtomicUsize::new(1),
+        failures_before_success: AtomicUsize::new(0),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
     });
-    let miniupnpc = Arc::new(FakeProvider {
+    let upnp = Arc::new(FakeProvider {
         grant_secs: None,
         backend: NatBackend::Upnp,
-        failures_before_success: AtomicUsize::new(0),
+        failures_before_success: AtomicUsize::new(1),
         reconcile_calls: AtomicUsize::new(0),
         release_calls: AtomicUsize::new(0),
     });
@@ -309,7 +318,7 @@ async fn reconcile_once_falls_back_to_miniupnpc_backend() {
             ..NatConfig::default()
         },
         &[sample_mapping()],
-        &[pcp_natpmp.clone(), miniupnpc.clone()],
+        &[pcp_natpmp.clone(), upnp.clone()],
         Arc::clone(&status),
         &CancellationToken::new(),
     )
@@ -317,8 +326,8 @@ async fn reconcile_once_falls_back_to_miniupnpc_backend() {
     .unwrap();
 
     assert_eq!(pcp_natpmp.reconcile_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(miniupnpc.reconcile_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(status.read().await.backend, Some(NatBackend::Upnp));
+    assert_eq!(upnp.reconcile_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(status.read().await.backend, Some(NatBackend::PcpNatpmp));
 }
 
 #[tokio::test]

@@ -169,7 +169,7 @@ pub(super) fn leaf_schema<T: SettingType>(rule: Rule) -> Value {
                     json!({"type":"string","description":"Unicast IPv4 socket address with a nonzero port."})
                 }
                 Rule::NatBackends => {
-                    json!({"type":"string","enum":NatBackend::DEFAULT_ORDER})
+                    json!({"type":"string","enum":NatBackend::ALL})
                 }
                 _ => {
                     json!({"type":"string","description":"Canonical public IPv4 CIDR with no host bits set."})

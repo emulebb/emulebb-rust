@@ -101,7 +101,8 @@ pub enum NatBackend {
 }
 
 impl NatBackend {
-    pub const DEFAULT_ORDER: [Self; 2] = [Self::PcpNatpmp, Self::Upnp];
+    const ALL: [Self; 2] = [Self::PcpNatpmp, Self::Upnp];
+    pub const DEFAULT_ORDER: [Self; 2] = [Self::Upnp, Self::PcpNatpmp];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -121,7 +122,7 @@ impl std::str::FromStr for NatBackend {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::DEFAULT_ORDER
+        Self::ALL
             .into_iter()
             .find(|backend| backend.as_str() == value)
             .ok_or("invalid NAT backend")
@@ -212,7 +213,7 @@ pub enum Rule {
 impl Rule {
     fn list_bounds(self) -> Option<(usize, usize)> {
         match self {
-            Self::NatBackends => Some((1, NatBackend::DEFAULT_ORDER.len())),
+            Self::NatBackends => Some((1, NatBackend::ALL.len())),
             Self::DnsServers => Some((0, 8)),
             Self::Ipv4Cidrs => Some((0, 256)),
             _ => None,
