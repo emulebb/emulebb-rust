@@ -1051,11 +1051,8 @@ async fn listener_established_session_tolerates_unknown_opcodes_and_continues() 
 }
 
 #[tokio::test]
-async fn listener_source_exchange_excludes_the_requesting_peer() {
-    // The requester connects from the operator LAN IP; a remembered source on
-    // that same IP must be skipped (master CKnownFile::CreateSrcInfoPacket skips
-    // the requester), while a different-IP source is returned.
-    let payload = b"ubuntu linux source exchange self-exclusion".repeat(512);
+async fn listener_source_exchange_excludes_requester_and_returns_same_address_peer() {
+    let payload = b"source exchange requester identity".repeat(512);
     let file_hash = Ed2kHash::from_bytes(Md4::digest(&payload).into());
     let root = unique_test_dir("ed2k-listener-sx-self-exclude");
     let transfer_runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
@@ -1075,36 +1072,40 @@ async fn listener_source_exchange_excludes_the_requesting_peer() {
         .await
         .unwrap();
 
-    // Source 1: the requester's own IP (must be excluded).
-    transfer_runtime
-        .remember_source(
-            job.token,
-            Ed2kSourceHint {
-                ip: test_bind_ip().to_string(),
-                tcp_port: 5001,
-                user_hash: Some(hex::encode([0x71; 16])),
-                connect_options: Some(0x01),
-                file_comment: String::new(),
-                file_rating: 0,
-            },
-        )
-        .await
-        .unwrap();
-    // Source 2: a different IP (must be returned).
-    transfer_runtime
-        .remember_source(
-            job.token,
-            Ed2kSourceHint {
-                ip: "10.20.30.41".to_string(),
-                tcp_port: 4662,
-                user_hash: Some(hex::encode([0x62; 16])),
-                connect_options: Some(0x07),
-                file_comment: String::new(),
-                file_rating: 0,
-            },
-        )
-        .await
-        .unwrap();
+    let requester_ip = test_bind_ip();
+    let other_ip = Ipv4Addr::new(10, 20, 30, 41);
+    let requester_hash = [0x41; 16];
+    let requester_port = 4662;
+    for (ip, tcp_port, user_hash, connect_options) in [
+        (requester_ip, requester_port, Some(requester_hash), 0x01),
+        (requester_ip, 5001, Some([0x71; 16]), 0x01),
+        (other_ip, 4662, Some([0x62; 16]), 0x07),
+        (other_ip, 5002, None, 0x01),
+    ] {
+        transfer_runtime
+            .remember_source(
+                job.token,
+                Ed2kSourceHint {
+                    ip: ip.to_string(),
+                    tcp_port,
+                    user_hash: user_hash.map(hex::encode),
+                    connect_options: Some(connect_options),
+                    file_comment: String::new(),
+                    file_rating: 0,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // A live observation can identify the requester on an otherwise anonymous route.
+    transfer_runtime.note_download_source_bytes_at(
+        job.token,
+        SocketAddr::from((other_ip, 5002)),
+        Some(requester_hash),
+        Some(0x01),
+        1,
+        std::time::Instant::now(),
+    );
 
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
@@ -1135,9 +1136,9 @@ async fn listener_source_exchange_excludes_the_requesting_peer() {
 
     let peer_identity = Ed2kHelloIdentity {
         advertisement: Default::default(),
-        user_hash: [0x41; 16],
-        client_id: 0x2468_1357,
-        tcp_port: 4662,
+        user_hash: requester_hash,
+        client_id: u32::from_le_bytes(requester_ip.octets()),
+        tcp_port: requester_port,
         udp_port: 4672,
         server_ip: 0,
         server_port: 0,
@@ -1152,18 +1153,22 @@ async fn listener_source_exchange_excludes_the_requesting_peer() {
         .unwrap();
     let source_answer =
         read_until_opcode(&mut stream, OP_EMULEPROT, super::OP_ANSWERSOURCES2).await;
-    assert_eq!(&source_answer[7..23], &file_hash.0);
-    // Exactly one source survives the self-exclusion: the different-IP peer.
-    assert_eq!(
-        u16::from_le_bytes([source_answer[23], source_answer[24]]),
-        1
-    );
-    assert_eq!(&source_answer[25..29], &[41, 30, 20, 10]);
-    assert_eq!(
-        u16::from_le_bytes([source_answer[29], source_answer[30]]),
-        4662
-    );
-    assert_eq!(source_answer[53], 0x07);
+    let (returned_hash, sources) =
+        crate::ed2k_tcp::codec::decode_answer_sources2_payload(&source_answer[6..]).unwrap();
+    assert_eq!(returned_hash, file_hash);
+    assert_eq!(sources.len(), 2);
+    assert!(sources.iter().all(|source| source.low_client_id.is_none()));
+    for (ip, port, hash, options) in [
+        (requester_ip, 5001, [0x71; 16], 0x01),
+        (other_ip, 4662, [0x62; 16], 0x07),
+    ] {
+        assert!(sources.iter().any(|source| {
+            source.ip == ip.octets()
+                && source.tcp_port == port
+                && source.user_hash == Some(hash)
+                && source.connect_options == Some(options)
+        }));
+    }
 
     stream
         .write_all(&super::encode_packet(

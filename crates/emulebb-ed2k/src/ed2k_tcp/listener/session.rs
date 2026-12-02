@@ -75,10 +75,10 @@ pub(in crate::ed2k_tcp) mod upload_payload;
 pub(in crate::ed2k_tcp) mod upload_queue;
 
 use shared_file::{
-    PeerFileRequestCapabilities, SourceExchangeResponseThrottle, handle_aich_file_hash_request,
-    handle_hashset_request, handle_hashset_request2, handle_multipacket_ext2_request,
-    handle_multipacket_request, handle_request_filename, handle_set_req_file_id,
-    handle_source_request,
+    PeerFileRequestCapabilities, SourceExchangeRequester, SourceExchangeResponseThrottle,
+    handle_aich_file_hash_request, handle_hashset_request, handle_hashset_request2,
+    handle_multipacket_ext2_request, handle_multipacket_request, handle_request_filename,
+    handle_set_req_file_id, handle_source_request,
 };
 use upload_payload::{UploadPayloadOutcome, UploadPayloadRequest, serve_upload_payload};
 use upload_queue::{ListenerQueuePoll, ListenerUploadQueue};
@@ -904,7 +904,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 if let Some(requested) = handle_multipacket_request(
                     transfer_runtime,
                     &mut transport,
-                    peer_addr,
+                    SourceExchangeRequester::new(peer_addr, &peer_upload_identity),
                     packet.opcode,
                     &packet.payload,
                     peer_supports_aich,
@@ -923,7 +923,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 if let Some(requested) = handle_multipacket_ext2_request(
                     transfer_runtime,
                     &mut transport,
-                    peer_addr,
+                    SourceExchangeRequester::new(peer_addr, &peer_upload_identity),
                     &packet.payload,
                     file_request_capabilities,
                     &mut upload_queue.requester_file_state,
@@ -1136,7 +1136,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 requested_file_hash = handle_source_request(
                     transfer_runtime,
                     &mut transport,
-                    peer_addr,
+                    SourceExchangeRequester::new(peer_addr, &peer_upload_identity),
                     packet.opcode,
                     &packet.payload,
                     upload_queue.requester_file_state.as_ref(),

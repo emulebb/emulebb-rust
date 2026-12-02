@@ -23,7 +23,7 @@ use super::{
     listener::session::{
         PeerHelloStateRefs, apply_peer_hello_profile,
         shared_file::{
-            PeerFileRequestCapabilities, SourceExchangeResponseThrottle,
+            PeerFileRequestCapabilities, SourceExchangeRequester, SourceExchangeResponseThrottle,
             handle_aich_file_hash_request, handle_hashset_request, handle_hashset_request2,
             handle_multipacket_ext2_request, handle_multipacket_request, handle_request_filename,
             handle_set_req_file_id, handle_source_request,
@@ -225,7 +225,7 @@ impl PeerUploadFacet {
                 if let Some(requested) = handle_multipacket_request(
                     transfer_runtime,
                     transport,
-                    peer_addr,
+                    SourceExchangeRequester::new(peer_addr, &self.peer_upload_identity),
                     packet.opcode,
                     &packet.payload,
                     self.peer_supports_aich,
@@ -246,7 +246,7 @@ impl PeerUploadFacet {
                 if let Some(requested) = handle_multipacket_ext2_request(
                     transfer_runtime,
                     transport,
-                    peer_addr,
+                    SourceExchangeRequester::new(peer_addr, &self.peer_upload_identity),
                     &packet.payload,
                     file_request_capabilities,
                     &mut self.upload_queue.requester_file_state,
@@ -390,7 +390,7 @@ impl PeerUploadFacet {
                 self.requested_file_hash = handle_source_request(
                     transfer_runtime,
                     transport,
-                    peer_addr,
+                    SourceExchangeRequester::new(peer_addr, &self.peer_upload_identity),
                     packet.opcode,
                     &packet.payload,
                     self.upload_queue.requester_file_state.as_ref(),

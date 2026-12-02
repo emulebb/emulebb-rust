@@ -18,6 +18,7 @@ use crate::{
     },
     ed2k_transfer::{
         ED2K_LEGACY_FILE_SIZE_MAX, ED2K_PART_SIZE, Ed2kSharedEntry, Ed2kTransferRuntime,
+        Ed2kUploadPeerIdentity,
     },
 };
 
@@ -63,8 +64,44 @@ impl SourceExchangeResponseThrottle {
 struct SourceExchangeReplyContext<'a> {
     transfer_runtime: &'a Ed2kTransferRuntime,
     transport: &'a mut Ed2kTransport,
-    peer_addr: SocketAddr,
+    requester: SourceExchangeRequester,
     throttle: &'a mut SourceExchangeResponseThrottle,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::ed2k_tcp) struct SourceExchangeRequester {
+    peer_addr: SocketAddr,
+    direct_endpoint: Option<(Ipv4Addr, u16)>,
+    user_hash: Option<[u8; 16]>,
+}
+
+impl SourceExchangeRequester {
+    pub(in crate::ed2k_tcp) fn new(
+        peer_addr: SocketAddr,
+        identity: &Ed2kUploadPeerIdentity,
+    ) -> Self {
+        let direct_endpoint = match identity.ip {
+            IpAddr::V4(ip)
+                if identity.client_id == Some(u32::from_le_bytes(ip.octets()))
+                    && identity.classic_sx2_options.is_some() =>
+            {
+                Some((ip, identity.tcp_port))
+            }
+            _ => None,
+        };
+        Self {
+            peer_addr,
+            direct_endpoint,
+            user_hash: identity.user_hash.filter(|hash| *hash != [0; 16]),
+        }
+    }
+
+    fn excludes(self, endpoint: (Ipv4Addr, u16), user_hash: Option<[u8; 16]>) -> bool {
+        // WHY: Stock eMule skips the requester object. Recorded sources can
+        // lack a hash, so match the dialable route as well as a known user hash.
+        self.direct_endpoint == Some(endpoint)
+            || self.user_hash.is_some_and(|hash| user_hash == Some(hash))
+    }
 }
 
 /// Requester-side availability retained for the life of an upload connection.
@@ -103,12 +140,13 @@ impl PeerFileRequestCapabilities {
 pub(in crate::ed2k_tcp) async fn handle_multipacket_ext2_request(
     transfer_runtime: &Ed2kTransferRuntime,
     transport: &mut Ed2kTransport,
-    peer_addr: SocketAddr,
+    requester: SourceExchangeRequester,
     payload: &[u8],
     peer: PeerFileRequestCapabilities,
     requester_file_state: &mut Option<RequesterFileState>,
     source_exchange_throttle: &mut SourceExchangeResponseThrottle,
 ) -> Result<Option<Ed2kHash>> {
+    let peer_addr = requester.peer_addr;
     let (requested_identifier, mut remaining) = Ed2kFileIdentifier::decode(payload)?;
     let requested = requested_identifier.file_hash;
     let Some(shared) = transfer_runtime
@@ -184,7 +222,7 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_ext2_request(
                     &requested,
                     &shared,
                     used_version,
-                    peer_addr.ip(),
+                    requester,
                     requester_file_state.as_ref(),
                 )
                 .await?;
@@ -228,7 +266,7 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_ext2_request(
 pub(in crate::ed2k_tcp) async fn handle_multipacket_request(
     transfer_runtime: &Ed2kTransferRuntime,
     transport: &mut Ed2kTransport,
-    peer_addr: SocketAddr,
+    requester: SourceExchangeRequester,
     opcode: u8,
     payload: &[u8],
     peer_supports_aich: bool,
@@ -237,6 +275,7 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_request(
     requester_file_state: &mut Option<RequesterFileState>,
     source_exchange_throttle: &mut SourceExchangeResponseThrottle,
 ) -> Result<Option<Ed2kHash>> {
+    let peer_addr = requester.peer_addr;
     if payload.len() < 16 {
         anyhow::bail!("short OP_MULTIPACKET payload {}", payload.len());
     }
@@ -300,7 +339,7 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_request(
                     SourceExchangeReplyContext {
                         transfer_runtime,
                         transport,
-                        peer_addr,
+                        requester,
                         throttle: source_exchange_throttle,
                     },
                     &requested,
@@ -513,12 +552,13 @@ pub(in crate::ed2k_tcp) async fn handle_hashset_request2(
 pub(in crate::ed2k_tcp) async fn handle_source_request(
     transfer_runtime: &Ed2kTransferRuntime,
     transport: &mut Ed2kTransport,
-    peer_addr: SocketAddr,
+    requester: SourceExchangeRequester,
     opcode: u8,
     payload: &[u8],
     requester_file_state: Option<&RequesterFileState>,
     source_exchange_throttle: &mut SourceExchangeResponseThrottle,
 ) -> Result<Option<Ed2kHash>> {
+    let peer_addr = requester.peer_addr;
     let (requested, requested_version) = decode_request_sources_payload(opcode, payload)?;
     // Source exchange is SX2-only (REF-002 / the sx1-live-source-exchange
     // omission): we serve OP_REQUESTSOURCES2 -> OP_ANSWERSOURCES2 only. A legacy
@@ -547,7 +587,7 @@ pub(in crate::ed2k_tcp) async fn handle_source_request(
             &requested,
             &shared,
             used_version,
-            peer_addr.ip(),
+            requester,
             requester_file_state,
         )
         .await?;
@@ -602,7 +642,7 @@ async fn answer_source_request_subpacket<'a>(
         requested,
         shared,
         used_version,
-        context.peer_addr.ip(),
+        context.requester,
         requester_file_state,
     )
     .await?;
@@ -610,16 +650,12 @@ async fn answer_source_request_subpacket<'a>(
         return Ok(remaining);
     }
     let reply = encode_answer_sources2(requested, used_version, &sources)?;
+    let peer_addr = context.requester.peer_addr;
     context
         .transport
-        .write_all_diagnostic("listener", context.peer_addr, "answer_sources", &reply)
+        .write_all_diagnostic("listener", peer_addr, "answer_sources", &reply)
         .await
-        .with_context(|| {
-            format!(
-                "failed to send source exchange reply to {}",
-                context.peer_addr
-            )
-        })?;
+        .with_context(|| format!("failed to send source exchange reply to {peer_addr}"))?;
     Ok(remaining)
 }
 
@@ -679,28 +715,22 @@ async fn source_exchange_source_count(
     Ok(endpoints.len())
 }
 
-/// Build the OP_ANSWERSOURCES(2) source list for a shared file, excluding the
-/// requesting peer's own IP (master `CKnownFile::CreateSrcInfoPacket` skips
-/// `forClient` so a requester is never offered itself as a source).
+/// Build the SX2 list of useful sources for a shared file.
 async fn source_exchange_peers(
     transfer_runtime: &Ed2kTransferRuntime,
     requested: &Ed2kHash,
     shared: &Ed2kSharedEntry,
     version: u8,
-    exclude_ip: IpAddr,
+    requester: SourceExchangeRequester,
     requester_file_state: Option<&RequesterFileState>,
 ) -> Result<Vec<SourceExchangePeer>> {
     let requester_part_status =
         requester_file_state.and_then(|state| state.part_status_for(requested));
-    let exclude_ipv4 = match exclude_ip {
-        IpAddr::V4(ip) => Some(ip),
-        _ => None,
-    };
     let recorded = source_exchange_peers_excluding(
         transfer_runtime,
         requested,
         version,
-        exclude_ipv4,
+        Some(requester),
         requester_part_status,
     )
     .await?;
@@ -726,7 +756,8 @@ async fn source_exchange_peers(
                 if candidate.client_id != Some(u32::from_le_bytes(ip.octets()))
                     || candidate.banned
                     || transfer_runtime.is_client_banned(Some(ip), candidate.user_hash.as_ref())
-                    || !source_exchange_eligible(ip, candidate.tcp_port, exclude_ipv4)
+                    || !source_exchange_eligible(ip, candidate.tcp_port)
+                    || requester.excludes((ip, candidate.tcp_port), candidate.user_hash)
                 {
                     return true;
                 }
@@ -774,8 +805,8 @@ async fn source_exchange_peers(
 }
 
 /// Check the endpoint of a source already classified as directly reachable.
-fn source_exchange_eligible(ip: Ipv4Addr, tcp_port: u16, exclude_ipv4: Option<Ipv4Addr>) -> bool {
-    tcp_port != 0 && exclude_ipv4 != Some(ip) && !ip.is_unspecified()
+fn source_exchange_eligible(ip: Ipv4Addr, tcp_port: u16) -> bool {
+    tcp_port != 0 && !ip.is_unspecified()
 }
 
 /// Stock SX usefulness filter (`CKnownFile::CreateSrcInfoPacket`). A source with
@@ -803,7 +834,7 @@ async fn source_exchange_peers_excluding(
     transfer_runtime: &Ed2kTransferRuntime,
     requested: &Ed2kHash,
     version: u8,
-    exclude_ipv4: Option<Ipv4Addr>,
+    requester: Option<SourceExchangeRequester>,
     requester_part_status: Option<&[bool]>,
 ) -> Result<Vec<SourceExchangePeer>> {
     let requested_hex = requested.to_string();
@@ -819,7 +850,7 @@ async fn source_exchange_peers_excluding(
         let IpAddr::V4(ip) = endpoint.ip() else {
             return true;
         };
-        if !source_exchange_eligible(ip, endpoint.port(), exclude_ipv4) {
+        if !source_exchange_eligible(ip, endpoint.port()) {
             return true;
         }
         live.insert(
@@ -844,7 +875,7 @@ async fn source_exchange_peers_excluding(
                 Some(MetadataDownloadSourceRoute::ServerLowId { .. }) => continue,
                 None => None,
             };
-            if !source_exchange_eligible(entry.ip, entry.tcp_port, exclude_ipv4) {
+            if !source_exchange_eligible(entry.ip, entry.tcp_port) {
                 continue;
             }
             let (user_hash, connect_options) = match live.remove(&(entry.ip, entry.tcp_port)) {
@@ -854,6 +885,11 @@ async fn source_exchange_peers_excluding(
                 Some(None) => continue,
                 None => (entry.user_hash, entry.connect_options),
             };
+            if requester
+                .is_some_and(|requester| requester.excludes((entry.ip, entry.tcp_port), user_hash))
+            {
+                continue;
+            }
             let peer = SourceExchangePeer {
                 ip: entry.ip.octets(),
                 low_client_id: None,
@@ -878,6 +914,10 @@ async fn source_exchange_peers_excluding(
         live.into_iter()
             .filter_map(|((ip, tcp_port), status)| {
                 let (user_hash, connect_options) = status?;
+                if requester.is_some_and(|requester| requester.excludes((ip, tcp_port), user_hash))
+                {
+                    return None;
+                }
                 Some(SourceExchangePeer {
                     ip: ip.octets(),
                     low_client_id: None,
@@ -986,26 +1026,40 @@ mod tests {
     }
 
     #[test]
-    fn eligibility_requires_port_non_self_and_highid() {
+    fn source_exchange_eligibility_requires_port_and_address() {
         let public = Ipv4Addr::new(45, 82, 80, 155);
-        // Eligible: public IP, real port, not the requester.
-        assert!(source_exchange_eligible(public, 4662, None));
-        assert!(source_exchange_eligible(
-            public,
-            4662,
-            Some(Ipv4Addr::new(1, 2, 3, 4))
-        ));
-        // Zero port is never dialable.
-        assert!(!source_exchange_eligible(public, 0, None));
-        // Never echo the requester back to itself.
-        assert!(!source_exchange_eligible(public, 4662, Some(public)));
+        assert!(source_exchange_eligible(public, 4662));
+        assert!(!source_exchange_eligible(public, 0));
         // A direct IPv4 endpoint can have a zero final octet.
-        assert!(source_exchange_eligible(
-            Ipv4Addr::new(7, 0, 0, 0),
-            4662,
-            None
-        ));
-        assert!(!source_exchange_eligible(Ipv4Addr::UNSPECIFIED, 4662, None));
+        assert!(source_exchange_eligible(Ipv4Addr::new(7, 0, 0, 0), 4662));
+        assert!(!source_exchange_eligible(Ipv4Addr::UNSPECIFIED, 4662));
+    }
+
+    #[test]
+    fn source_exchange_requester_uses_admitted_hash_and_dialable_route() {
+        let ip = Ipv4Addr::new(198, 51, 100, 8);
+        let peer_addr = SocketAddr::from((ip, 31000));
+        let mut identity = super::super::upload_peer_identity_from_socket(peer_addr);
+        identity.tcp_port = 4662;
+        identity.classic_sx2_options = Some(0);
+        identity.client_id = Some(u32::from_le_bytes(ip.octets()));
+        identity.user_hash = Some([0x24; 16]);
+        let requester = SourceExchangeRequester::new(peer_addr, &identity);
+        assert!(requester.excludes((ip, 4662), None));
+        assert!(requester.excludes((ip, 4663), Some([0x24; 16])));
+        assert!(!requester.excludes((ip, 31000), None));
+        assert!(!requester.excludes((ip, 4663), Some([0x29; 16])));
+
+        identity.client_id = Some(1234);
+        let requester = SourceExchangeRequester::new(peer_addr, &identity);
+        assert!(!requester.excludes((ip, 4662), None));
+        assert!(requester.excludes((ip, 4663), Some([0x24; 16])));
+
+        identity.client_id = Some(u32::from_le_bytes(ip.octets()));
+        identity.classic_sx2_options = None;
+        identity.user_hash = Some([0; 16]);
+        let requester = SourceExchangeRequester::new(peer_addr, &identity);
+        assert!(!requester.excludes((ip, 4662), Some([0; 16])));
     }
 
     #[tokio::test]
@@ -1126,21 +1180,23 @@ mod tests {
         let shared = runtime.local_entry(&hash).await.unwrap().unwrap();
         assert!(shared.verified_complete);
 
-        let requester = Ipv4Addr::new(198, 51, 100, 8);
+        let requester_ip = Ipv4Addr::new(198, 51, 100, 8);
         let uploader = Ipv4Addr::new(198, 51, 100, 7);
         let hybrid = Ipv4Addr::new(198, 51, 100, 0);
         let mut connections = Vec::new();
-        for (marker, ip, classic_options) in [
-            (0x22, uploader, Some(0x07)),
-            (0x23, hybrid, Some(0x01)),
-            (0x24, requester, Some(0x01)),
-            (0x25, Ipv4Addr::new(198, 51, 100, 9), None),
-            (0x26, Ipv4Addr::new(198, 51, 100, 10), Some(0x01)),
-            (0x27, Ipv4Addr::new(198, 51, 100, 11), Some(0x01)),
-            (0x28, Ipv4Addr::new(198, 51, 100, 12), Some(0x01)),
+        let mut requester = None;
+        for (marker, ip, port, classic_options) in [
+            (0x22, uploader, 4662, Some(0x07)),
+            (0x23, hybrid, 4662, Some(0x01)),
+            (0x24, requester_ip, 4662, Some(0x01)),
+            (0x25, Ipv4Addr::new(198, 51, 100, 9), 4662, None),
+            (0x26, Ipv4Addr::new(198, 51, 100, 10), 4662, Some(0x01)),
+            (0x27, Ipv4Addr::new(198, 51, 100, 11), 4662, Some(0x01)),
+            (0x28, Ipv4Addr::new(198, 51, 100, 12), 4662, Some(0x01)),
+            (0x29, requester_ip, 4663, Some(0x01)),
         ] {
             let mut identity =
-                super::super::upload_peer_identity_from_socket(SocketAddr::from((ip, 4662)));
+                super::super::upload_peer_identity_from_socket(SocketAddr::from((ip, port)));
             identity.classic_sx2_options = classic_options;
             identity.user_hash = Some([marker; 16]);
             identity.client_id = Some(if marker == 0x26 {
@@ -1149,6 +1205,12 @@ mod tests {
                 u32::from_le_bytes(ip.octets())
             });
             identity.server_endpoint = Some("203.0.113.8:4661".parse().unwrap());
+            if marker == 0x24 {
+                requester = Some(SourceExchangeRequester::new(
+                    SocketAddr::from((ip, 31000)),
+                    &identity,
+                ));
+            }
             let mut queue = super::super::upload_queue::ListenerUploadQueue::new();
             if marker == 0x22 || marker == 0x28 {
                 queue.requester_file_state = Some(RequesterFileState {
@@ -1168,6 +1230,7 @@ mod tests {
             }
             connections.push(queue);
         }
+        let requester = requester.unwrap();
         let queued = runtime.upload_queue_snapshot().await;
         assert!(queued.iter().any(|entry| {
             entry.ip == IpAddr::from(uploader)
@@ -1186,38 +1249,31 @@ mod tests {
             complete_source_count: 0,
             pending_observation: true,
         };
-        let v2 = source_exchange_peers(
-            &runtime,
-            &hash,
-            &shared,
-            2,
-            requester.into(),
-            Some(&request),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            v2.iter().map(|peer| peer.ip).collect::<Vec<_>>(),
-            [uploader.octets()]
-        );
-        let v4 = source_exchange_peers(
-            &runtime,
-            &hash,
-            &shared,
-            4,
-            requester.into(),
-            Some(&request),
-        )
-        .await
-        .unwrap();
-        assert_eq!(v4.len(), 2);
+        let v2 = source_exchange_peers(&runtime, &hash, &shared, 2, requester, Some(&request))
+            .await
+            .unwrap();
+        let v4 = source_exchange_peers(&runtime, &hash, &shared, 4, requester, Some(&request))
+            .await
+            .unwrap();
+        assert_eq!(v2.len(), 2);
+        assert_eq!(v4.len(), 3);
+        for peers in [&v2, &v4] {
+            let same_ip = peers
+                .iter()
+                .find(|peer| peer.ip == requester_ip.octets())
+                .unwrap();
+            assert_eq!(same_ip.tcp_port, 4663);
+            assert_eq!(same_ip.user_hash, Some([0x29; 16]));
+            assert!(peers.iter().all(|peer| peer.user_hash != Some([0x24; 16])));
+        }
         assert!(v4.iter().any(|peer| peer.ip == hybrid.octets()));
+        let v2_source = *v2.iter().find(|peer| peer.ip == uploader.octets()).unwrap();
         let source = *v4.iter().find(|peer| peer.ip == uploader.octets()).unwrap();
         // Stock eMule and aMule KnownFile.cpp classic entry: hybrid IPv4
         // byte order and the HELLO encryption option byte are versioned.
         let mut classic = vec![198, 51, 100, 7, 0x36, 0x12, 203, 0, 113, 8, 0x35, 0x12];
         classic.extend_from_slice(&[0x22; 16]);
-        let v2_packet = encode_answer_sources2(&hash, 2, &v2).unwrap();
+        let v2_packet = encode_answer_sources2(&hash, 2, &[v2_source]).unwrap();
         assert_eq!(&v2_packet[25..], classic);
         classic[..4].reverse();
         classic.push(0x07);
