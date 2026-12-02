@@ -37,6 +37,35 @@ impl Drop for StartupRegistration<'_> {
 pub(crate) struct KadStartupGate {
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
+    pub pause_nat: bool,
+}
+
+const P2P_LISTENER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A pending persistence handoff may retain a DHT clone after cancelled startup.
+struct PendingDhtTransport(Option<DhtNode>);
+
+impl Drop for PendingDhtTransport {
+    fn drop(&mut self) {
+        if let Some(dht) = self.0.take() {
+            dht.close_transport();
+        }
+    }
+}
+
+async fn drain_p2p_listener(listener: Option<(CancellationToken, JoinHandle<()>)>) {
+    let Some((cancel, mut task)) = listener else {
+        return;
+    };
+    cancel.cancel();
+    if tokio::time::timeout(P2P_LISTENER_DRAIN_TIMEOUT, &mut task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("eD2K listener exceeded its P2P shutdown deadline");
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 struct PendingNetworkTasks(Vec<JoinHandle<()>>);
@@ -459,9 +488,10 @@ impl EmulebbCore {
             return Ok(status);
         }
 
-        let cancel = CancellationToken::new();
+        let cancel = Arc::new(CancellationToken::new());
+        let vpn_registration = self.register_guarded_p2p(&network, &cancel)?;
         *self.ed2k_startup.lock() = Some(PendingEd2kStartup {
-            cancel: cancel.clone(),
+            cancel: (*cancel).clone(),
             nat: None,
         });
         let _registration = StartupRegistration(&self.ed2k_startup);
@@ -469,7 +499,9 @@ impl EmulebbCore {
         tokio::select! {
             biased;
             () = cancel.cancelled() => anyhow::bail!("P2P startup cancelled"),
-            result = self.start_ed2k_runtime(network, config, next_connect_plan, kad_network_enabled, &cancel) => result,
+            result = self.start_ed2k_runtime(
+                network, config, next_connect_plan, kad_network_enabled, &cancel, vpn_registration,
+            ) => result,
         }
     }
 
@@ -480,6 +512,7 @@ impl EmulebbCore {
         next_connect_plan: Ed2kServerConnectPlan,
         kad_network_enabled: bool,
         cancel: &CancellationToken,
+        vpn_registration: Option<network_binding::VpnP2pRegistration>,
     ) -> Result<NetworkStatus> {
         ensure!(
             !self.vpn_guard_status().startup_blocked,
@@ -522,6 +555,7 @@ impl EmulebbCore {
         // WHY: reserve both local endpoints before asking the router to expose them.
         // A failed bind must not forward traffic to a different process. Incoming
         // TCP and the Kad receive loop start only after the initial mapping gate.
+        let mut pending_dht = PendingDhtTransport(None);
         let bound_sockets = async {
             let persistence = self
                 .persistence_owner
@@ -546,6 +580,7 @@ impl EmulebbCore {
             })
             .await
             .context("failed to initialize Kad runtime for ED2K listener")?;
+            pending_dht.0 = Some(dht.clone());
             // Bridge the live ed2k IpFilter into the Kad traversal layer so per-RES
             // contacts from filtered/banned IPs are dropped (oracle
             // KademliaUDPListener.cpp:830-857). The IpFilter lives in emulebb-ed2k
@@ -587,11 +622,19 @@ impl EmulebbCore {
         }
         // Publish gateway-granted ports before the first login can advertise them.
         if network.nat_config.enabled {
-            let initial_reconcile = tokio::time::timeout(
-                ED2K_NAT_INITIAL_RECONCILE_TIMEOUT,
-                startup_candidate.nat().start(),
-            )
-            .await;
+            let initial_reconcile =
+                tokio::time::timeout(ED2K_NAT_INITIAL_RECONCILE_TIMEOUT, async {
+                    #[cfg(test)]
+                    {
+                        let gate = self.kad_startup_gate.lock().unwrap().clone();
+                        if let Some(gate) = gate.filter(|gate| gate.pause_nat) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                    }
+                    startup_candidate.nat().start().await
+                })
+                .await;
             match initial_reconcile {
                 Ok(Ok(())) => {
                     let status = startup_candidate.nat().status().await;
@@ -651,7 +694,7 @@ impl EmulebbCore {
             #[cfg(test)]
             {
                 let gate = self.kad_startup_gate.lock().unwrap().clone();
-                if let Some(gate) = gate {
+                if let Some(gate) = gate.filter(|gate| !gate.pause_nat) {
                     gate.entered.notify_one();
                     gate.release.notified().await;
                 }
@@ -672,6 +715,7 @@ impl EmulebbCore {
                 .await);
         }
         let (nat, reachability) = startup_candidate.install();
+        let reachability = Arc::new(parking_lot::Mutex::new(reachability));
         let hello_identity = self.ed2k_hello_identity(&network);
         let (callback_sessions, callback_session_inbox) = ed2k_callback_session_channel();
         let mut tasks = PendingNetworkTasks(Vec::new());
@@ -853,7 +897,8 @@ impl EmulebbCore {
             )));
         }
         let port_test_registry = PortTestRegistry::new();
-        tasks.push(tokio::spawn(run_ed2k_listener(Ed2kListenerOptions {
+        let listener_task = tokio::spawn(run_ed2k_listener(Ed2kListenerOptions {
+            cancel: cancel.clone(),
             egress_route: network.egress_route.clone(),
             listener: Arc::clone(&ed2k_listener),
             dht: dht.clone(),
@@ -863,7 +908,6 @@ impl EmulebbCore {
             secure_ident: Arc::clone(&network.secure_ident),
             transfer_runtime: Arc::clone(&self.ed2k_transfers),
             hello_identity: hello_identity.clone(),
-            shutdown: Arc::clone(&shutdown),
             ip_filter: network.ip_filter.clone(),
             reachability: self.ed2k_reachability.clone(),
             buddy_registry: buddy_registry.clone(),
@@ -876,7 +920,7 @@ impl EmulebbCore {
                 u64::from(network.ed2k.tcp_error_flooder_interval_minutes).saturating_mul(60),
             ),
             tcp_error_flooder_threshold: network.ed2k.tcp_error_flooder_threshold,
-        })));
+        }));
         // Learned public-IP cell (eMule theApp public IP), shared by the server
         // loop (sets it from OP_IDCHANGE) and the UDP reask loop (obfuscation key).
         let ed2k_public_ip = self.ed2k_reachability.clone();
@@ -1029,6 +1073,27 @@ impl EmulebbCore {
                 ),
             ));
         }
+        if let Some(registration) = &vpn_registration {
+            let mut abort_handles = Vec::with_capacity(tasks.len() + 1);
+            abort_handles.push(server_task.abort_handle());
+            abort_handles.extend(tasks.iter().map(|task| task.abort_handle()));
+            let installed = registration.install_io(vpn_guard::GuardedP2pIo {
+                dht: dht.clone(),
+                shutdown: Arc::clone(&shutdown),
+                tasks: abort_handles,
+                reachability: Arc::clone(&reachability),
+                nat: Arc::clone(&nat),
+                downloads: Arc::clone(&self.ed2k_download_tasks),
+            });
+            if !installed {
+                listener_task.abort();
+                server_task.abort();
+                anyhow::bail!("P2P startup no longer admitted");
+            }
+        } else {
+            self.ed2k_download_tasks.start();
+        }
+        pending_dht.0.take();
         *runtime_guard = Some(Ed2kRuntime {
             search_handle,
             server_state,
@@ -1040,6 +1105,8 @@ impl EmulebbCore {
             reachability,
             nat,
             shutdown,
+            listener_task: Some((cancel.clone(), listener_task)),
+            vpn_registration,
             server_connect_plan,
             server_task,
             kad_firewall_recheck,
@@ -1047,7 +1114,6 @@ impl EmulebbCore {
         });
         self.ed2k_startup.lock().take();
         kad_handoff.commit();
-        self.ed2k_download_tasks.start();
         drop(runtime_guard);
         self.start_download_scheduler();
         self.queue_ed2k_shared_catalog_publish();
@@ -1086,6 +1152,57 @@ impl EmulebbCore {
         }
     }
 
+    /// Drain the exact retired generation after its socket and task fence has closed.
+    pub(crate) async fn retire_vpn_guard_runtime(&self, cancel: &Arc<CancellationToken>) {
+        let _startup = self.ed2k_startup_serial.lock().await;
+        let mut runtime = {
+            let mut slot = self.ed2k_runtime.lock().await;
+            if !slot.as_ref().is_some_and(|runtime| {
+                runtime
+                    .vpn_registration
+                    .as_ref()
+                    .is_some_and(|guard| guard.owns(cancel))
+            }) {
+                return;
+            }
+            slot.take().expect("verified the retiring runtime")
+        };
+        let _abort_listener = AbortNetworkOnDrop(
+            runtime
+                .listener_task
+                .iter()
+                .map(|(_, task)| task.abort_handle())
+                .collect(),
+        );
+        *self.ed2k_reask_handle.lock().unwrap() = None;
+        self.state.lock().await.kad_running = false;
+        tracing::warn!("VPN Guard retired the shared P2P runtime");
+
+        drain_p2p_listener(runtime.listener_task.take()).await;
+        let _ = (&mut runtime.server_task).await;
+        for task in std::mem::take(&mut runtime.tasks) {
+            let _ = task.await;
+        }
+
+        // Snapshot after senders have stopped while the retired DHT still owns
+        // routing data. A failed snapshot must not skip NAT or task cleanup.
+        let persisted = async {
+            if !runtime.kad_persistence_finished {
+                let persistence = self
+                    .persistence_owner
+                    .owner(&self.metadata_store, &self.state)?;
+                persistence.finish_kad(&runtime.dht).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = persisted {
+            tracing::warn!(%error, "failed to persist Kad during VPN Guard retirement");
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), runtime.nat.stop()).await;
+        self.finish_disconnected_download_tasks().await;
+    }
+
     /// Finish the final Kad snapshot while its source runtime is still owned.
     pub async fn finish_kad_persistence(&self) -> Result<()> {
         let mut runtime = self.ed2k_runtime.lock().await;
@@ -1116,29 +1233,50 @@ impl EmulebbCore {
             self.cancel_p2p_startup();
             slot.take()
         };
-        if let Some(mut runtime) = runtime {
-            let mut handles = Vec::with_capacity(runtime.tasks.len() + 1);
+        if let Some(runtime) = runtime {
+            let mut handles = Vec::with_capacity(runtime.tasks.len() + 2);
             handles.push(runtime.server_task.abort_handle());
             handles.extend(runtime.tasks.iter().map(|task| task.abort_handle()));
+            handles.extend(
+                runtime
+                    .listener_task
+                    .iter()
+                    .map(|(_, task)| task.abort_handle()),
+            );
             let _abort_on_drop = AbortNetworkOnDrop(handles);
-            runtime.reachability.retire();
+            runtime.reachability.lock().retire();
             runtime.shutdown.store(true, Ordering::SeqCst);
+            self.ed2k_download_tasks.quiesce_now();
+            runtime.dht.close_transport();
+            if let Some((cancel, _)) = &runtime.listener_task {
+                cancel.cancel();
+            }
             runtime.server_control.wake_supervisor();
             let Ed2kRuntime {
                 server_task,
                 tasks,
+                listener_task,
+                vpn_registration: _vpn_registration,
                 nat,
                 ..
             } = runtime;
+            for task in &tasks {
+                task.abort();
+            }
+            drain_p2p_listener(listener_task).await;
             retire_ed2k_server_task(server_task).await;
             for task in tasks {
-                task.abort();
                 let _ = task.await;
             }
             // WHY: REST disconnect must not hang behind network cleanup after a failed
             // server dial; the runtime has already been removed and tasks aborted.
             let _ = tokio::time::timeout(Duration::from_secs(2), nat.stop()).await;
         }
+        self.finish_disconnected_download_tasks().await;
+        Ok(self.ed2k_status().await)
+    }
+
+    async fn finish_disconnected_download_tasks(&self) {
         self.ed2k_download_tasks
             .stop_and_drain(self.ed2k_transfers.checkpoint_dirty_download_progress())
             .await;
@@ -1151,7 +1289,6 @@ impl EmulebbCore {
                 state.active_download_peer_endpoints.remove(&endpoint);
             }
         }
-        Ok(self.ed2k_status().await)
     }
 }
 

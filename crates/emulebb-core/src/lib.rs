@@ -393,9 +393,11 @@ struct Ed2kRuntime {
     kad_firewall: Arc<Mutex<KadFirewallState>>,
     /// Exclusive ownership of reachability facts published by this runtime.
     /// Retired before shutdown begins so late task writes are generation-fenced.
-    reachability: ReachabilityRuntimeLease,
+    reachability: Arc<parking_lot::Mutex<ReachabilityRuntimeLease>>,
     nat: Arc<NatManager>,
     shutdown: Arc<AtomicBool>,
+    listener_task: Option<(CancellationToken, JoinHandle<()>)>,
+    vpn_registration: Option<network_binding::VpnP2pRegistration>,
     server_connect_plan: tokio::sync::watch::Sender<Ed2kServerConnectPlan>,
     /// Top-level server supervisor. It owns and drains all description/session
     /// descendants before completing.

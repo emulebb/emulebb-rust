@@ -14,14 +14,15 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
-use tokio::sync::{Mutex, RwLock};
+use tokio::{
+    sync::{Mutex, RwLock},
+    task::JoinSet,
+};
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use emulebb_kad_dht::DhtNode;
@@ -68,7 +69,7 @@ pub(in crate::ed2k_tcp) struct UploadPromoteDriver {
     /// Maximum time a granted disconnected waiter may take to attach a TCP
     /// connection (direct dial or callback) before its revocable slot expires.
     pub(in crate::ed2k_tcp) callback_timeout: Duration,
-    pub(in crate::ed2k_tcp) shutdown: Arc<AtomicBool>,
+    pub(in crate::ed2k_tcp) cancel: CancellationToken,
 }
 
 impl UploadPromoteDriver {
@@ -76,16 +77,38 @@ impl UploadPromoteDriver {
     /// (the master drives `AddUpNextClient` from its upload timer).
     pub(in crate::ed2k_tcp) async fn run(self) {
         let driver = Arc::new(self);
-        while !driver.shutdown.load(Ordering::Relaxed) {
-            tokio::time::sleep(ED2K_UPLOAD_QUEUE_POLL_INTERVAL).await;
-            driver.promote_pending_once().await;
+        let mut workers = JoinSet::new();
+        let mut ticks = tokio::time::interval_at(
+            tokio::time::Instant::now() + ED2K_UPLOAD_QUEUE_POLL_INTERVAL,
+            ED2K_UPLOAD_QUEUE_POLL_INTERVAL,
+        );
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                () = driver.cancel.cancelled() => break,
+                Some(result) = workers.join_next(), if !workers.is_empty() => {
+                    if let Err(error) = result {
+                        debug!("upload promotion worker failed: {error}");
+                    }
+                }
+                _ = ticks.tick() => driver.promote_pending_once(&mut workers).await,
+            }
+        }
+        while let Some(result) = workers.join_next().await {
+            if let Err(error) = result {
+                debug!("upload promotion worker failed during retirement: {error}");
+            }
         }
     }
 
     /// Drain pending connection work once. HighID grants own a slot and are
     /// dialed directly; LowID callback permits remain waiting entitlements and
     /// therefore never release or cool an active upload session on failure.
-    pub(in crate::ed2k_tcp) async fn promote_pending_once(self: &Arc<Self>) {
+    pub(in crate::ed2k_tcp) async fn promote_pending_once(
+        self: &Arc<Self>,
+        workers: &mut JoinSet<()>,
+    ) {
         // Run the complete queue maintenance pass before handing out slots:
         // purge unshared files, expire dead/revoked leases, and promote waiters.
         // This tick is Rust's analog of the master's upload timer walk.
@@ -105,9 +128,13 @@ impl UploadPromoteDriver {
         for promotion in grants {
             match promotion {
                 Ed2kUploadPendingPromotion::DirectDial(grant) => {
-                    if let Some(peer_endpoint) = dialable_tcp_endpoint(&grant.peer) {
+                    if self.cancel.is_cancelled() {
+                        self.transfer_runtime
+                            .release_upload_session(&grant.handle)
+                            .await;
+                    } else if let Some(peer_endpoint) = dialable_tcp_endpoint(&grant.peer) {
                         let driver = Arc::clone(self);
-                        tokio::spawn(async move {
+                        workers.spawn(async move {
                             driver.connect_promoted_upload(peer_endpoint, grant).await;
                         });
                     } else {
@@ -121,7 +148,8 @@ impl UploadPromoteDriver {
                     }
                 }
                 Ed2kUploadPendingPromotion::Callback(permit) => {
-                    self.dispatch_upload_callback(permit, callback_routes).await;
+                    self.dispatch_upload_callback(permit, callback_routes, workers)
+                        .await;
                 }
             }
         }
@@ -131,7 +159,14 @@ impl UploadPromoteDriver {
         self: &Arc<Self>,
         permit: Ed2kUploadCallbackPermit,
         routes: UploadCallbackRouteSnapshot,
+        workers: &mut JoinSet<()>,
     ) {
+        if self.cancel.is_cancelled() {
+            self.transfer_runtime
+                .cancel_upload_callback_known_not_sent(&permit)
+                .await;
+            return;
+        }
         let action = plan_upload_callback(&permit.peer, routes);
         let armed_route = match action {
             UploadCallbackAction::DirectUdp { endpoint } => {
@@ -178,13 +213,14 @@ impl UploadPromoteDriver {
                 // settlement until the callback deadline. Keep the upload queue
                 // maintenance loop non-blocking while the typed command owns the
                 // permit and its cancellation token.
-                tokio::spawn(dispatch_server_upload_callback(
+                workers.spawn(dispatch_server_upload_callback(
                     self.server_search.clone(),
                     Arc::clone(&self.transfer_runtime),
                     endpoint,
                     session_generation,
                     client_id,
                     permit,
+                    self.cancel.clone(),
                 ));
             }
             UploadCallbackAction::Unavailable => unreachable!("handled before route arming"),
@@ -216,8 +252,15 @@ impl UploadPromoteDriver {
             .reachability
             .advertised_tcp_port(self.hello_identity.tcp_port);
         let cancel = permit.cancellation_token();
-        let outcome = DirectCallbackSender::new(self.dht.clone(), self.reachability.clone())
-            .dispatch(
+        let cancel_on_drop = cancel.clone().drop_guard();
+        let sender = DirectCallbackSender::new(self.dht.clone(), self.reachability.clone());
+        let outcome = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                cancel.cancel();
+                return;
+            }
+            result = sender.dispatch(
                 DirectCallbackArgs {
                     dest: endpoint,
                     our_tcp_port,
@@ -228,8 +271,9 @@ impl UploadPromoteDriver {
                 },
                 permit.expires_at,
                 &cancel,
-            )
-            .await;
+            ) => result,
+        };
+        let _ = cancel_on_drop.disarm();
         match outcome {
             Ok(DirectCallbackDispatchOutcome::Sent) => {
                 debug!("sent OP_DIRECTCALLBACKREQ to promote LowID waiter {endpoint}")
@@ -253,7 +297,10 @@ impl UploadPromoteDriver {
     ) {
         let handle = grant.handle.clone();
         let peer = grant.peer.clone();
-        if let Err(error) = self.serve_promoted_upload(peer_endpoint, grant).await {
+        let result = self.serve_promoted_upload(peer_endpoint, grant).await;
+        if self.cancel.is_cancelled() {
+            self.transfer_runtime.release_upload_session(&handle).await;
+        } else if let Err(error) = result {
             debug!("outbound upload promote-connect to {peer_endpoint} failed: {error:#}");
             // Seed the IP-scoped churn cooldown for a promoted waiter we could not
             // hand the slot to (RUST-PAR-020 U-GAP3: failed-admission / no-socket,
@@ -279,6 +326,8 @@ impl UploadPromoteDriver {
             .should_crypt
             .then_some(EMULE_CRYPT_SUPPORTS | EMULE_CRYPT_REQUESTS);
         let transport = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Ok(()),
             _ = grant.handle.cancelled() => {
                 anyhow::bail!("upload promotion lease was revoked before connect completed");
             }
@@ -313,6 +362,7 @@ impl UploadPromoteDriver {
                 buddy_registry: &self.buddy_registry,
                 port_test_registry: &self.port_test_registry,
                 callback_sessions: self.callback_sessions.clone(),
+                cancel: &self.cancel,
             },
         )
         .await
@@ -326,24 +376,39 @@ async fn dispatch_server_upload_callback(
     session_generation: u64,
     client_id: u32,
     permit: Ed2kUploadCallbackPermit,
+    runtime_cancel: CancellationToken,
 ) {
     let cancel = permit.cancellation_token();
-    let outcome = request_callback_via_background_session(
-        &server_search,
-        endpoint,
-        session_generation,
-        client_id,
-        permit.expires_at,
-        &cancel,
-    )
-    .await;
+    // A queued server command can outlive this worker. Abort must also cancel
+    // its permit so the server owner cannot send it after retirement.
+    let cancel_on_drop = cancel.clone().drop_guard();
+    let outcome = tokio::select! {
+        biased;
+        () = runtime_cancel.cancelled() => {
+            cancel.cancel();
+            return;
+        }
+        result = request_callback_via_background_session(
+            &server_search,
+            endpoint,
+            session_generation,
+            client_id,
+            permit.expires_at,
+            &cancel,
+        ) => result,
+    };
     match outcome {
         Ok(Ed2kBackgroundCallbackDispatchOutcome::Sent { refusal }) => {
             debug!("sent OP_CALLBACKREQUEST via shared server {endpoint} for LowID {client_id}");
-            if matches!(
-                tokio::time::timeout_at(permit.expires_at.into(), refusal).await,
-                Ok(Ok(()))
-            ) {
+            let refusal = tokio::select! {
+                biased;
+                () = runtime_cancel.cancelled() => {
+                    cancel.cancel();
+                    return;
+                }
+                result = tokio::time::timeout_at(permit.expires_at.into(), refusal) => result,
+            };
+            if matches!(refusal, Ok(Ok(()))) {
                 debug!("server {endpoint} refused callback for LowID {client_id}");
                 transfer_runtime
                     .cancel_upload_callback_known_not_sent(&permit)
@@ -362,6 +427,7 @@ async fn dispatch_server_upload_callback(
             "OP_CALLBACKREQUEST delivery via shared server {endpoint} for LowID {client_id} is unknown; retaining callback entitlement: {error:#}"
         ),
     }
+    let _ = cancel_on_drop.disarm();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -755,6 +821,7 @@ mod tests {
             7,
             0x1234,
             permit,
+            CancellationToken::new(),
         )
         .await;
         assert_eq!(confirmation.await.unwrap(), (server, 7, 0x1234));

@@ -186,7 +186,7 @@ impl ListenerTestRuntime {
             callback_sessions: callback_session_handle_for_test(),
             bind_ip: test_bind_ip(),
             callback_timeout: crate::ed2k_tcp::ED2K_CONNECTION_IDLE_TIMEOUT,
-            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -197,11 +197,11 @@ impl ListenerTestRuntime {
         &self,
     ) -> (
         Ed2kCallbackSessionHandle,
-        Arc<std::sync::atomic::AtomicBool>,
+        tokio_util::sync::CancellationToken,
         tokio::task::JoinHandle<()>,
     ) {
         let (handle, inbox) = ed2k_callback_session_channel();
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn(crate::ed2k_tcp::listener::run_callback_session_supervisor(
             inbox,
             crate::ed2k_tcp::listener::Ed2kCallbackSessionRuntime {
@@ -218,10 +218,10 @@ impl ListenerTestRuntime {
                 port_test_registry: crate::PortTestRegistry::new(),
                 callback_sessions: handle.clone(),
                 bind_ip: test_bind_ip(),
-                shutdown: Arc::clone(&shutdown),
+                cancel: cancel.clone(),
             },
         ));
-        (handle, shutdown, task)
+        (handle, cancel, task)
     }
 
     pub(super) fn spawn_listener_connections(
@@ -371,6 +371,7 @@ pub(super) fn spawn_single_listener_connection_with_port_test_registry(
                 buddy_registry: &crate::buddy_socket::BuddySocketRegistry::new(),
                 port_test_registry: &port_test_registry,
                 callback_sessions: callback_session_handle_for_test(),
+                cancel: &tokio_util::sync::CancellationToken::new(),
             },
         )
         .await

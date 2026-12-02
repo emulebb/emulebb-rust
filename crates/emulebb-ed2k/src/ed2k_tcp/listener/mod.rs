@@ -1,16 +1,11 @@
-use std::{
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{io, sync::Arc, time::Duration};
 
 use tokio::{
     net::TcpListener,
     sync::{Mutex, RwLock},
+    task::JoinSet,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use emulebb_kad_dht::DhtNode;
@@ -54,7 +49,8 @@ pub struct Ed2kListenerOptions {
     pub secure_ident: Arc<Ed2kSecureIdent>,
     pub transfer_runtime: Arc<Ed2kTransferRuntime>,
     pub hello_identity: Ed2kHelloIdentity,
-    pub shutdown: Arc<AtomicBool>,
+    /// Revokes all work owned by this listener's P2P runtime.
+    pub cancel: CancellationToken,
     /// IPv4 range filter; inbound connections from filtered peers are dropped.
     pub ip_filter: crate::ipfilter::IpFilter,
     /// External reachability (advertised external TCP/UDP ports), read per
@@ -88,7 +84,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
         secure_ident,
         transfer_runtime,
         hello_identity,
-        shutdown,
+        cancel,
         ip_filter,
         reachability,
         buddy_registry,
@@ -118,7 +114,12 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
             return;
         }
     };
-    tokio::spawn(callback::run_callback_session_supervisor(
+    // WHY: aborting or losing the listener must also close all sockets that
+    // were opened by this listener, including its outbound helpers.
+    let cancel = cancel.child_token();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let mut children = JoinSet::new();
+    children.spawn(callback::run_callback_session_supervisor(
         callback_session_inbox,
         callback::Ed2kCallbackSessionRuntime {
             dht: dht.clone(),
@@ -134,14 +135,14 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
             callback_sessions: callback_sessions.clone(),
             egress_route: egress_route.clone(),
             bind_ip,
-            shutdown: Arc::clone(&shutdown),
+            cancel: cancel.clone(),
         },
     ));
     // Outbound promote-connect driver: hands upload slots to waiters whose
     // connection is gone by dialing their advertised endpoint and pushing
     // OP_ACCEPTUPLOADREQ (master AddUpNextClient connect-out,
     // UploadQueue.cpp:327-361).
-    tokio::spawn(
+    children.spawn(
         super::upload_promote::UploadPromoteDriver {
             dht: dht.clone(),
             server_state: Arc::clone(&server_state),
@@ -157,12 +158,23 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
             egress_route: egress_route.clone(),
             bind_ip,
             callback_timeout,
-            shutdown: Arc::clone(&shutdown),
+            cancel: cancel.clone(),
         }
         .run(),
     );
-    while !shutdown.load(Ordering::Relaxed) {
-        match listener.accept().await {
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            Some(result) = children.join_next(), if !children.is_empty() => {
+                if let Err(error) = result {
+                    debug!("eD2k listener child failed: {error}");
+                }
+                continue;
+            }
+            accepted = listener.accept() => accepted,
+        };
+        match accepted {
             Ok((stream, peer_addr)) => {
                 if let std::net::IpAddr::V4(ip) = peer_addr.ip() {
                     if ip_filter.is_filtered(ip) {
@@ -226,7 +238,8 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                 let callback_sessions = callback_sessions.clone();
                 let tcp_error_flood = Arc::clone(&tcp_error_flood);
                 let hello_identity = hello_identity.clone();
-                tokio::spawn(async move {
+                let session_cancel = cancel.clone();
+                children.spawn(async move {
                     // Hold the admission guard for the whole handler so the
                     // inbound slot is released on every exit path (Drop).
                     let _inbound_guard = inbound_guard;
@@ -244,6 +257,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                             buddy_registry: &buddy_registry,
                             port_test_registry: &port_test_registry,
                             callback_sessions,
+                            cancel: &session_cancel,
                         },
                     )
                     .await
@@ -266,6 +280,13 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                 warn!("eD2k listener accept failed: {error}");
                 break;
             }
+        }
+    }
+    cancel.cancel();
+    drop(listener);
+    while let Some(result) = children.join_next().await {
+        if let Err(error) = result {
+            debug!("eD2k listener child failed during retirement: {error}");
         }
     }
 }

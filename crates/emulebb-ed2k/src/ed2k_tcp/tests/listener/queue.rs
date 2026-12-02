@@ -276,9 +276,10 @@ async fn listener_upload_queue_dials_disconnected_waiter_for_slot_grant() {
 
     // Drive the promote driver until it dials the waiter's endpoint.
     let driver = runtime.upload_promote_driver();
+    let mut workers = tokio::task::JoinSet::new();
     let mut waiter_side = None;
     for _ in 0..50 {
-        driver.promote_pending_once().await;
+        driver.promote_pending_once(&mut workers).await;
         match tokio::time::timeout(Duration::from_millis(200), waiter_listener.accept()).await {
             Ok(accepted) => {
                 waiter_side = Some(accepted.unwrap().0);

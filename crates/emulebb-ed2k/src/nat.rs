@@ -493,11 +493,16 @@ impl NatManager {
             .map_err(anyhow::Error::msg)
     }
 
+    /// Requests retirement without waiting for an outstanding gateway call.
+    pub fn request_stop(&self) {
+        self.shutdown.cancel();
+    }
+
     /// Stops reconciliation and waits for the owner task to finish releasing its grants.
     pub async fn stop(&self) -> Result<()> {
         // WHY: aborting an async caller does not stop a native gateway request.
         // Let the owner collect its result and release grants in the same task.
-        self.shutdown.cancel();
+        self.request_stop();
         let mut task = self.task.lock().await;
         let Some(running) = task.as_mut() else {
             return Ok(());

@@ -596,9 +596,11 @@ async fn status_reports_live_dht_runtime_kad_contacts() {
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
         kad_firewall: Arc::clone(&kad_firewall),
-        reachability,
+        reachability: Arc::new(parking_lot::Mutex::new(reachability)),
         nat: Arc::new(NatManager::default()),
         shutdown: Arc::clone(&shutdown),
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task,
         kad_firewall_recheck: None,
@@ -753,9 +755,11 @@ async fn server_disconnect_waits_for_supervisor_retirement_ack() {
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability,
+        reachability: Arc::new(parking_lot::Mutex::new(reachability)),
         nat: Arc::new(NatManager::default()),
         shutdown,
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task,
         kad_firewall_recheck: None,
@@ -821,9 +825,13 @@ async fn full_disconnect_waits_for_server_supervisor_retirement() {
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability_authority.begin_runtime(),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
         nat: Arc::new(NatManager::default()),
         shutdown,
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task,
         kad_firewall_recheck: None,
@@ -1173,6 +1181,101 @@ async fn cancelled_actual_startup_before_install_retires_owner_handoff() {
     core.drain_persistence().await.unwrap();
 }
 
+fn core_with_guarded_local_p2p(root: &std::path::Path, mapping_enabled: bool) -> EmulebbCore {
+    let mut network = test_network_config_with_store(
+        root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
+    network.listen_port = 0;
+    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Block;
+    network.vpn_interface_bound_runtime = Some(Arc::new(AtomicBool::new(true)));
+    network.nat_config.enabled = mapping_enabled;
+    network.ed2k.enable_udp_reask = false;
+    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    let index = test_index_with_settings(
+        FileIndex::in_memory().unwrap(),
+        serde_json::json!({"network": {"kadEnabled": false}}),
+    );
+    EmulebbCore::new_with_network("test", index, root, Some(network)).unwrap()
+}
+
+#[tokio::test]
+async fn vpn_guard_cancels_startup_during_initial_nat_wait() {
+    let root = unique_runtime_dir("vpn-startup-nat-cancellation");
+    let core = Arc::new(core_with_guarded_local_p2p(&root, true));
+    let gate = Arc::new(crate::network_api::KadStartupGate {
+        pause_nat: true,
+        ..Default::default()
+    });
+    *core.kad_startup_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let starting = {
+        let core = Arc::clone(&core);
+        tokio::spawn(async move { core.connect_ed2k().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(core.status().await.ed2k.operation_queued, Some(true));
+    core.update_vpn_guard_binding(false);
+    let error = tokio::time::timeout(Duration::from_secs(1), starting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("P2P startup cancelled"));
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    assert_eq!(core.status().await.lifecycle.state, "running");
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
+async fn vpn_guard_revokes_peer_only_runtime_before_waiting_for_its_lock() {
+    let root = unique_runtime_dir("vpn-peer-only-revocation");
+    let core = Arc::new(core_with_guarded_local_p2p(&root, false));
+    core.connect_ed2k().await.unwrap();
+    core.disconnect_ed2k_server().await.unwrap();
+    let status = core.status().await;
+    assert!(!status.ed2k.connected);
+    assert!(!status.kad.running);
+
+    let watch = {
+        let core = Arc::clone(&core);
+        tokio::spawn(async move { core.run_vpn_guard_p2p_revocations().await })
+    };
+    let runtime = core.ed2k_runtime.lock().await;
+    let active = runtime.as_ref().unwrap();
+    let old_dht = active.dht.clone();
+    let addr = old_dht.bind_addr().unwrap();
+    let writer = active.reachability.lock().writer();
+    writer.set_fallback_public_ip(Ipv4Addr::new(8, 8, 8, 8));
+    assert_eq!(
+        core.ed2k_reachability.get(),
+        Some(Ipv4Addr::new(8, 8, 8, 8))
+    );
+
+    core.update_vpn_guard_binding(false);
+    let rebound = tokio::net::UdpSocket::bind(addr).await.unwrap();
+    assert_eq!(rebound.local_addr().unwrap(), addr);
+    assert!(old_dht.send_raw_datagram(addr, b"retired").await.is_err());
+    assert!(core.ed2k_reachability.get().is_none());
+    assert!(active.listener_task.as_ref().unwrap().0.is_cancelled());
+    core.update_vpn_guard_binding(true);
+    assert!(core.vpn_guard_status().startup_blocked);
+    drop(runtime);
+
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_vpn_guard_startup())
+        .await
+        .unwrap();
+    assert_eq!(core.status().await.lifecycle.state, "running");
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    watch.abort();
+    core.drain_persistence().await.unwrap();
+}
+
 #[tokio::test]
 async fn final_kad_capture_survives_timed_out_network_cleanup() {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
@@ -1244,9 +1347,13 @@ async fn final_kad_capture_survives_timed_out_network_cleanup() {
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: false,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability_authority.begin_runtime(),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
         nat: Arc::new(NatManager::default()),
         shutdown: Arc::new(AtomicBool::new(false)),
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task: tokio::spawn(std::future::pending()),
         kad_firewall_recheck: None,
@@ -1331,9 +1438,13 @@ async fn network_kademlia_disabled_reports_kad_stopped_even_with_ed2k_runtime() 
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability_authority.begin_runtime(),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
         nat: Arc::new(NatManager::default()),
         shutdown: Arc::clone(&shutdown),
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task: test_server_task(),
         kad_firewall_recheck: None,

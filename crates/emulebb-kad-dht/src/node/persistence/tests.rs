@@ -36,6 +36,37 @@ async fn node() -> DhtNode {
 }
 
 #[tokio::test]
+async fn closed_transport_releases_udp_port_with_a_stale_node_handle() {
+    let dht = node().await;
+    dht.add_contact(contact(1, Ipv4Addr::new(192, 0, 2, 1)))
+        .await
+        .unwrap();
+    let before = dht.capture_routing_projection().await.unwrap();
+    let original_addr = dht.bind_addr().unwrap();
+    let stale = dht.clone();
+    let receiver = dht.start();
+    tokio::task::yield_now().await;
+
+    dht.close_transport();
+    stale.set_running(true);
+    assert!(!stale.is_running());
+    let rebound = tokio::net::UdpSocket::bind(original_addr).await.unwrap();
+    assert_eq!(rebound.local_addr().unwrap(), original_addr);
+    assert!(matches!(
+        stale.send_raw_datagram(original_addr, b"retired").await,
+        Err(DhtError::Net(emulebb_kad_net::NetError::ChannelClosed))
+    ));
+    assert_eq!(
+        stale.capture_routing_projection().await.unwrap().token,
+        before.token
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn compact_projection_ignores_unrelated_key_changes_and_tracks_bound_key() {
     let dht = node().await;
     let source = contact(1, Ipv4Addr::new(192, 0, 2, 1));

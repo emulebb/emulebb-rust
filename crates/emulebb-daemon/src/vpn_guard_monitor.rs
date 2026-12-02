@@ -10,10 +10,6 @@ const VPN_GUARD_RUNTIME_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
 const VPN_GUARD_STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const VPN_GUARD_VERIFIED_REPROBE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
-/// Process exit code used when the runtime VPN Guard trips (binding lost). A distinct
-/// non-zero code lets a supervisor/soak distinguish a fail-closed VPN stop from a crash.
-const VPN_GUARD_BINDING_LOSS_EXIT_CODE: i32 = 3;
-
 #[derive(Debug, Clone)]
 pub(crate) struct VpnGuardRuntimeMonitor {
     binding: EgressBinding,
@@ -42,6 +38,7 @@ pub(crate) async fn run(
         biased;
         _ = shutdown.wait_for(|stopping| *stopping) => {}
         () = check_binding(&core, &monitor) => {}
+        () = core.run_vpn_guard_p2p_revocations() => {}
         () = refresh_egress(&core), if verify_egress => {}
     }
 }
@@ -73,28 +70,5 @@ async fn check_binding(core: &EmulebbCore, monitor: &VpnGuardRuntimeMonitor) {
             })
             .unwrap_or(false);
         core.update_vpn_guard_binding(confirmed);
-
-        let guard = core.vpn_guard_status();
-        if !guard.startup_blocked {
-            continue;
-        }
-        let status = core.status().await;
-        if !(status.ed2k.connected || status.kad.running) {
-            continue;
-        }
-
-        tracing::error!(
-            reason = %guard.startup_block_reason,
-            "VPN Guard runtime monitor: VPN binding lost — closing P2P and exiting the process (fail-closed)"
-        );
-        // Fail-closed on runtime VPN binding loss. Close P2P first so nothing is left in
-        // flight on a non-tunnel path, then HARD-EXIT the process: keeping the daemon
-        // alive (even REST-only) is not leak-proof, because a later config/interface
-        // change could resume public P2P off-tunnel. This mirrors eMuleBB-MFC
-        // `ExitForVpnGuardFailure` (`::ExitProcess` from the bind-loss watchdog). The
-        // supervisor/soak is expected to treat this non-zero exit as a guarded stop.
-        core.set_kad_running(false).await;
-        let _ = core.disconnect_ed2k().await;
-        std::process::exit(VPN_GUARD_BINDING_LOSS_EXIT_CODE);
     }
 }

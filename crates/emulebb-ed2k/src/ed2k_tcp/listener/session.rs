@@ -155,6 +155,7 @@ pub(in crate::ed2k_tcp) struct Ed2kConnectionContext<'a> {
     pub(in crate::ed2k_tcp) port_test_registry: &'a PortTestRegistry,
     /// Dispatcher used when this peer relays an authorized Kad callback.
     pub(in crate::ed2k_tcp) callback_sessions: super::Ed2kCallbackSessionHandle,
+    pub(in crate::ed2k_tcp) cancel: &'a tokio_util::sync::CancellationToken,
 }
 
 pub(in crate::ed2k_tcp) async fn handle_connection(
@@ -173,6 +174,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         buddy_registry,
         port_test_registry,
         callback_sessions,
+        cancel,
     } = context;
     let kad_udp_port = dht
         .bind_addr()
@@ -190,17 +192,20 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         tcp_port: ports.tcp,
         ..hello_identity
     };
-    let response_identity = enrich_hello_identity(
-        response_identity,
-        server_state,
-        kad_firewall,
-        KadHelloIdentityState {
-            running: dht.is_running(),
-            connected: dht.has_had_contact(),
-            public_ip: dht.public_ip_for_udp_keys(),
-        },
-    )
-    .await;
+    let response_identity = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(()),
+        identity = enrich_hello_identity(
+            response_identity,
+            server_state,
+            kad_firewall,
+            KadHelloIdentityState {
+                running: dht.is_running(),
+                connected: dht.has_had_contact(),
+                public_ip: dht.public_ip_for_udp_keys(),
+            },
+        ) => identity,
+    };
     let established_context = Ed2kEstablishedPeerContext {
         dht: dht.clone(),
         kad_firewall: Arc::clone(kad_firewall),
@@ -217,12 +222,15 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             dump_ed2k_tcp_listener_meta(peer_addr, None, "tcp_accept", || {
                 format!("local_addr={local_addr}")
             });
-            let transport = match tokio::time::timeout(
-                ED2K_CONNECTION_IDLE_TIMEOUT,
-                Ed2kTransport::accept(stream, hello_identity.user_hash),
-            )
-            .await
-            {
+            let handshake = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(()),
+                result = tokio::time::timeout(
+                    ED2K_CONNECTION_IDLE_TIMEOUT,
+                    Ed2kTransport::accept(stream, hello_identity.user_hash),
+                ) => result,
+            };
+            let transport = match handshake {
                 Ok(Ok(transport)) => transport,
                 Ok(Err(error)) => {
                     dump_ed2k_tcp_listener_meta(peer_addr, None, "accept_failed", || {
@@ -354,14 +362,20 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             &response_identity,
             !transfer_runtime.advertises_shared_files(),
         );
-        if let Err(error) = transport
-            .write_all_diagnostic("listener", peer_addr, "hello_request", &hello_packet)
-            .await
-        {
+        let hello = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            result = transport.write_all_diagnostic(
+                "listener", peer_addr, "hello_request", &hello_packet,
+            ) => Some(result),
+        };
+        if !matches!(hello, Some(Ok(()))) {
+            drop(transport);
             if let Some(grant) = pending_promoted_grant.take() {
                 transfer_runtime.release_upload_session(&grant.handle).await;
             }
-            return Err(error)
+            return hello
+                .unwrap_or(Ok(()))
                 .with_context(|| format!("failed to send OP_HELLO to outbound peer {peer_addr}"));
         }
     }
@@ -382,7 +396,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     let handshake_deadline = last_packet_at + ED2K_CONNECTION_IDLE_TIMEOUT;
     let mut pre_establishment_frames = 0_usize;
     let mut pre_establishment_bytes = 0_usize;
-    let result: Result<()> = async {
+    let result: Result<()> = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ok(()),
+        result = async {
         loop {
         let now = tokio::time::Instant::now();
         if buddy_hold.as_ref().is_some_and(|hold| hold.liveness.receive_deadline() <= now) {
@@ -1535,9 +1552,11 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             hold.liveness.record_received(last_packet_at);
         }
         }
-    }
-    .await;
+    } => result,
+    };
 
+    // Close the P2P transport before awaiting local upload/buddy bookkeeping.
+    drop(transport);
     if let Some(grant) = pending_promoted_grant.take() {
         transfer_runtime.release_upload_session(&grant.handle).await;
     }

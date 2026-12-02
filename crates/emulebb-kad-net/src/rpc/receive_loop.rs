@@ -551,6 +551,7 @@ impl RpcManager {
                             dump_kad_udp_packet("recv", from, &data, &plain, dump_summary);
                         }
                     }
+                    Err(NetError::ChannelClosed) => break,
                     Err(e) => {
                         if matches!(&e, NetError::Io(io_err) if io_err.raw_os_error() == Some(10054))
                         {
@@ -560,9 +561,6 @@ impl RpcManager {
                             );
                         } else {
                             error!("transport recv error: {}", e);
-                        }
-                        if matches!(e, NetError::ChannelClosed) {
-                            break;
                         }
                     }
                 }

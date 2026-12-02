@@ -337,10 +337,10 @@ fn callback_request(
 }
 
 async fn stop_callback_supervisor(
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: tokio_util::sync::CancellationToken,
     supervisor: tokio::task::JoinHandle<()>,
 ) {
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+    shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(2), supervisor)
         .await
         .unwrap()

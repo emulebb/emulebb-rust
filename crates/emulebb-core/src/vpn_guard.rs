@@ -1,4 +1,12 @@
-use std::{net::Ipv4Addr, sync::atomic::Ordering};
+use std::{
+    net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use tokio_util::sync::CancellationToken;
 
 use emulebb_ed2k::NetworkInterface;
 use emulebb_ed2k::public_ip_probe::BoundProbeResult;
@@ -16,10 +24,47 @@ pub struct EgressProbeReport {
 }
 
 /// A binding transition or newer probe invalidates outstanding probe tickets.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct EgressProbeState {
     generation: u64,
     pub(crate) report: EgressProbeReport,
+    pub(crate) binding_cancel: CancellationToken,
+    pub(crate) p2p: Option<GuardedP2p>,
+}
+
+pub(crate) struct GuardedP2p {
+    pub(crate) cancel: Arc<CancellationToken>,
+    pub(crate) io: Option<GuardedP2pIo>,
+}
+
+pub(crate) struct GuardedP2pIo {
+    pub(crate) dht: crate::DhtNode,
+    pub(crate) reachability: Arc<parking_lot::Mutex<crate::ReachabilityRuntimeLease>>,
+    pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) nat: Arc<emulebb_ed2k::NatManager>,
+    pub(crate) tasks: Vec<tokio::task::AbortHandle>,
+    pub(crate) downloads: Arc<crate::DownloadTaskSupervisor>,
+}
+
+impl GuardedP2p {
+    /// Cancel startup or installed I/O without waiting for the async runtime lock.
+    pub(crate) fn revoke(&self) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        self.cancel.cancel();
+        if let Some(io) = &self.io {
+            io.shutdown.store(true, Ordering::SeqCst);
+            io.nat.request_stop();
+            io.downloads.quiesce_now();
+            io.reachability.lock().retire();
+            io.dht.close_transport();
+            for task in &io.tasks {
+                task.abort();
+            }
+        }
+        true
+    }
 }
 
 impl EgressProbeState {
@@ -31,6 +76,8 @@ impl EgressProbeState {
     pub(crate) fn invalidate(&mut self) {
         self.begin();
         self.report = EgressProbeReport::default();
+        self.binding_cancel.cancel();
+        self.binding_cancel = CancellationToken::new();
     }
 
     pub(crate) fn finish(&mut self, ticket: u64, report: EgressProbeReport) -> bool {

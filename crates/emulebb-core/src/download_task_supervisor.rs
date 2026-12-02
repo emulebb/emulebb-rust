@@ -66,6 +66,13 @@ impl DownloadTaskSupervisor {
         state.accepting = true;
     }
 
+    /// Fence new tasks and signal active workers before asynchronous teardown.
+    pub(crate) fn quiesce_now(&self) {
+        let mut state = self.state.lock();
+        state.accepting = false;
+        state.quiesce.cancel();
+    }
+
     /// Fences new work, requests cooperative quiescence, checkpoints final
     /// progress, and aborts only tasks that exceed the shutdown deadline.
     pub(crate) async fn stop_and_drain(

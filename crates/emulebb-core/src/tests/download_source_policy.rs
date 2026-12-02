@@ -511,9 +511,13 @@ async fn callback_preparation_dispatches_udp_routes_without_hydration_or_udp_rea
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability_authority.begin_runtime(),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
         nat: Arc::new(NatManager::default()),
         shutdown: Arc::new(AtomicBool::new(false)),
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task: test_server_task(),
         kad_firewall_recheck: None,
@@ -634,6 +638,7 @@ async fn callback_preparation_dispatches_udp_routes_without_hydration_or_udp_rea
         .as_ref()
         .unwrap()
         .reachability
+        .lock()
         .writer()
         .set_fallback_public_ip(Ipv4Addr::LOCALHOST);
     target.preparation_id = None;
