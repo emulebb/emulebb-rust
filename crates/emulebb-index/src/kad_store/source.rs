@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use emulebb_kad_proto::{Ed2kHash, NodeId, Tag, TagName, TagValue, tag_name};
 
 use super::entry_store::{
-    AdmissionDisposition, DedupEntry, TargetedEntry, TimedEntry, oldest_target_entry_index,
+    AdmissionDisposition, TargetedEntry, TimedEntry, oldest_target_entry_index,
 };
 use super::size_tags::{
     is_integer_tag_value, stock_first_keyword_source_file_size, stock_stored_publish_tags,
@@ -24,7 +24,6 @@ pub(super) struct StoredSourcePublish {
     pub(super) source_tcp_port: u16,
     pub(super) source_udp_port: u16,
     pub(super) tags: Vec<Tag>,
-    pub(super) dedup_key: String,
 }
 
 impl TimedEntry for StoredSourcePublish {
@@ -36,12 +35,6 @@ impl TimedEntry for StoredSourcePublish {
 impl TargetedEntry for StoredSourcePublish {
     fn target(&self) -> NodeId {
         self.target
-    }
-}
-
-impl DedupEntry for StoredSourcePublish {
-    fn dedup_key(&self) -> &str {
-        &self.dedup_key
     }
 }
 
@@ -239,13 +232,4 @@ fn source_replacement_matches(
             && (candidate.source_tcp_port == source_tcp_port
                 || candidate.source_udp_port == source_udp_port)
     })
-}
-
-pub(super) fn source_dedup_key(
-    target: NodeId,
-    source_ip: Ipv4Addr,
-    source_tcp_port: u16,
-    source_udp_port: u16,
-) -> String {
-    format!("source:{target}:{source_ip}:{source_tcp_port}:{source_udp_port}")
 }

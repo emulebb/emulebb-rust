@@ -12,7 +12,10 @@ use emulebb_kad_proto::{
 };
 use std::{net::Ipv4Addr, time::Duration};
 
-use crate::{KadNotePublishSnapshot, KadPublishCacheSnapshot, KadSourcePublishSnapshot};
+use crate::{
+    KadKeywordPublishSnapshot, KadNotePublishSnapshot, KadPublishCacheSnapshot,
+    KadSourcePublishSnapshot,
+};
 
 use helpers::*;
 
@@ -2508,6 +2511,95 @@ fn restrictive_keyword_search_stops_at_request_wide_candidate_budget() {
         .expect("bounded partial response");
 
     assert_eq!(response.results.len(), 2);
+}
+
+#[test]
+fn restrictive_keyword_search_ignores_unrelated_entries_beyond_default_budget() {
+    let candidate_cap = DEFAULT_RESTRICTIVE_SEARCH_LIMITS.candidate_entries;
+    let mut store = KadLocalStore::new(KadLocalStoreConfig {
+        keyword_capacity: candidate_cap + 1,
+        ..config()
+    });
+    let entries = keyword_entries_with_names(&["sample match"]);
+    for index in 0..candidate_cap {
+        store.record_keyword_publish_batch(
+            numbered_node_id(index),
+            &entries,
+            publisher_ip(),
+            ts(2),
+        );
+    }
+    let target = numbered_node_id(candidate_cap);
+    store.record_keyword_publish_batch(target, &entries, publisher_ip(), ts(1));
+    assert_eq!(store.keyword_entry_count(), candidate_cap + 1);
+
+    let sender = NodeId::from_bytes([9; 16]);
+    let request = SearchKeyReq {
+        target,
+        start_position: 0x8000,
+        restrictive_payload: restrictive_string_payload("match"),
+    };
+    let response = store
+        .keyword_search_response(sender, &request, 10, ts(3))
+        .expect("matching entry after unrelated entries");
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(response.results[0].entry_id, entries[0].hash);
+    assert!(
+        store
+            .keyword_search_response(sender, &request, 10, ts(61))
+            .is_none()
+    );
+    assert_eq!(store.keyword_entry_count(), candidate_cap);
+}
+
+#[test]
+fn restrictive_keyword_search_caps_large_same_key_bucket_at_default_budget() {
+    let candidate_cap = DEFAULT_RESTRICTIVE_SEARCH_LIMITS.candidate_entries;
+    let mut store = KadLocalStore::new(KadLocalStoreConfig {
+        keyword_capacity: candidate_cap + 1,
+        ..config()
+    });
+    let target = NodeId::from_bytes([1; 16]);
+    let file_hash = |index| Ed2kHash::from_bytes(numbered_node_id(index).0);
+    store.merge_publish_snapshot(
+        KadPublishCacheSnapshot {
+            keyword_publishes: (0..=candidate_cap)
+                .map(|index| KadKeywordPublishSnapshot {
+                    observed_at: ts(1),
+                    target,
+                    file_hash: file_hash(index),
+                    tags: vec![
+                        Tag::filename(if index >= candidate_cap - 1 {
+                            "sample match"
+                        } else {
+                            "sample other"
+                        }),
+                        Tag::filesize(123),
+                    ],
+                    load: None,
+                    publisher_names: Vec::new(),
+                })
+                .collect(),
+            ..KadPublishCacheSnapshot::default()
+        },
+        ts(2),
+    );
+    assert_eq!(store.keyword_entry_count(), candidate_cap + 1);
+
+    let response = store
+        .keyword_search_response(
+            NodeId::from_bytes([9; 16]),
+            &SearchKeyReq {
+                target,
+                start_position: 0x8000,
+                restrictive_payload: restrictive_string_payload("match"),
+            },
+            10,
+            ts(3),
+        )
+        .expect("matching entry at the candidate cap");
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(response.results[0].entry_id, file_hash(candidate_cap - 1));
 }
 
 #[test]

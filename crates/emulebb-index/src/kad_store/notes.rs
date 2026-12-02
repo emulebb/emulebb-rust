@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use emulebb_kad_proto::{NodeId, Tag, TagName, TagValue, tag_name};
 
 use super::entry_store::{
-    AdmissionDisposition, DedupEntry, TargetedEntry, TimedEntry, oldest_target_entry_index,
+    AdmissionDisposition, TargetedEntry, TimedEntry, oldest_target_entry_index,
 };
 use super::size_tags::{stock_first_file_size, stock_first_filename};
 
@@ -20,7 +20,6 @@ pub(super) struct StoredNotesPublish {
     pub(super) publisher_id: NodeId,
     pub(super) publisher_ip: Ipv4Addr,
     pub(super) tags: Vec<Tag>,
-    pub(super) dedup_key: String,
 }
 
 impl TimedEntry for StoredNotesPublish {
@@ -32,12 +31,6 @@ impl TimedEntry for StoredNotesPublish {
 impl TargetedEntry for StoredNotesPublish {
     fn target(&self) -> NodeId {
         self.target
-    }
-}
-
-impl DedupEntry for StoredNotesPublish {
-    fn dedup_key(&self) -> &str {
-        &self.dedup_key
     }
 }
 
@@ -144,12 +137,4 @@ pub(super) fn has_stock_note_tags(tags: &[Tag]) -> bool {
         (TagName::Short(name), _) => *name != tag_name::FILENAME && *name != tag_name::FILESIZE,
         (TagName::Long(_), _) => true,
     })
-}
-
-pub(super) fn notes_dedup_key(
-    target: NodeId,
-    publisher_id: NodeId,
-    publisher_ip: Ipv4Addr,
-) -> String {
-    format!("notes:{target}:{publisher_id}:{publisher_ip}")
 }

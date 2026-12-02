@@ -1,10 +1,9 @@
 //! Keyword publish store: the stored keyword record plus the publish-decision,
 //! dedup, restrictive-payload filtering, and result-tag materialisation logic
-//! specific to keyword->file publishes. The `KadLocalStore` orchestrator in the
-//! parent owns the entry vector and drives these helpers.
+//! specific to keyword->file publishes.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +15,7 @@ use crate::kad_publish_snapshot::{
     KadKeywordPublisherName, MAX_KEYWORD_FILENAME_BYTES, MAX_KEYWORD_PUBLISHERS,
 };
 
-use super::entry_store::{DedupEntry, TimedEntry};
+use super::keyword_entries::KeywordEntries;
 use super::size_tags::{
     stock_first_filename, stock_first_keyword_source_file_size, stock_stored_publish_tags,
 };
@@ -56,6 +55,36 @@ struct KeywordPublisher {
     aich_root: Option<[u8; 20]>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct KeywordPublisherExpiry {
+    last_seen: DateTime<Utc>,
+    target: [u8; 16],
+    file_hash: [u8; 16],
+    size: u64,
+    ip: Ipv4Addr,
+}
+
+impl KeywordPublisherExpiry {
+    fn new(key: KeywordPublishKey, ip: Ipv4Addr, last_seen: DateTime<Utc>) -> Self {
+        let (target, file_hash, size) = key;
+        Self {
+            last_seen,
+            target: target.0,
+            file_hash: file_hash.0,
+            size,
+            ip,
+        }
+    }
+
+    fn key(&self) -> KeywordPublishKey {
+        (
+            NodeId::from_bytes(self.target),
+            Ed2kHash::from_bytes(self.file_hash),
+            self.size,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct KeywordDiversity {
     publishers: HashMap<Ipv4Addr, KeywordPublisher>,
@@ -89,6 +118,9 @@ impl KeywordDiversity {
 pub(super) struct KeywordPublishTracker {
     entries: HashMap<KeywordPublishKey, KeywordDiversity>,
     global_subnet_counts: HashMap<[u8; 3], u32>,
+    // WHY: Trust depends on live publishers across all targets. Keep one expiry
+    // record per publisher so searches can update it without scanning live buckets.
+    by_age: BTreeSet<KeywordPublisherExpiry>,
 }
 
 fn subnet24(ip: Ipv4Addr) -> [u8; 3] {
@@ -151,6 +183,7 @@ impl KeywordPublishTracker {
         restoring: bool,
     ) {
         let diversity = self.entries.entry(key).or_default();
+        let expiry = KeywordPublisherExpiry::new(key, ip, observation.last_seen);
         if let Some(previous) = diversity.publishers.get_mut(&ip) {
             if restoring || previous.last_seen > observation.last_seen {
                 return;
@@ -160,6 +193,8 @@ impl KeywordPublishTracker {
             {
                 current.since = old.since;
             }
+            self.by_age
+                .remove(&KeywordPublisherExpiry::new(key, ip, previous.last_seen));
             *previous = observation;
         } else {
             if diversity.publishers.len() >= MAX_KEYWORD_PUBLISHERS
@@ -167,14 +202,18 @@ impl KeywordPublishTracker {
                     .publishers
                     .iter()
                     .min_by_key(|(ip, publisher)| (publisher.last_seen, **ip))
-                    .map(|(&ip, _)| ip)
+                    .map(|(&ip, publisher)| {
+                        KeywordPublisherExpiry::new(key, ip, publisher.last_seen)
+                    })
             {
-                diversity.publishers.remove(&evicted);
-                decrement_subnet_count(&mut self.global_subnet_counts, evicted);
+                diversity.publishers.remove(&evicted.ip);
+                self.by_age.remove(&evicted);
+                decrement_subnet_count(&mut self.global_subnet_counts, evicted.ip);
             }
             diversity.publishers.insert(ip, observation);
             *self.global_subnet_counts.entry(subnet24(ip)).or_insert(0) += 1;
         }
+        self.by_age.insert(expiry);
         if !restoring {
             diversity.refresh_names();
         }
@@ -215,39 +254,35 @@ impl KeywordPublishTracker {
     /// enclosing stored file entry. This prevents stale AICH roots and
     /// `PUBLISHINFO` counts surviving for the full lifetime of a newer publish.
     pub(super) fn prune_expired(&mut self, ttl: Duration, now: DateTime<Utc>) {
-        let subnet_counts = &mut self.global_subnet_counts;
-        self.entries.retain(|_, entry| {
-            let before = entry.publishers.len();
-            entry.publishers.retain(|&ip, publisher| {
-                if ttl_expired(publisher.last_seen, ttl, now) {
-                    decrement_subnet_count(subnet_counts, ip);
-                    return false;
-                }
-                true
-            });
-            if entry.publishers.len() != before {
+        let mut changed = HashSet::new();
+        while let Some(&expiry) = self.by_age.first() {
+            if !ttl_expired(expiry.last_seen, ttl, now) {
+                break;
+            }
+            self.by_age.pop_first();
+            let key = expiry.key();
+            let entry = self.entries.get_mut(&key).unwrap();
+            entry.publishers.remove(&expiry.ip);
+            decrement_subnet_count(&mut self.global_subnet_counts, expiry.ip);
+            changed.insert(key);
+        }
+        for key in changed {
+            let entry = self.entries.get_mut(&key).unwrap();
+            if entry.publishers.is_empty() {
+                self.entries.remove(&key);
+            } else {
                 entry.refresh_names();
             }
-            !entry.publishers.is_empty()
-        });
+        }
     }
 
-    /// Drop every tracked entry whose key is not in `live_keys`, releasing its
-    /// global /24 bookkeeping (oracle `CleanUpTrackedPublishers` /
-    /// `AdjustGlobalPublishTracking(ip, false)` on expiry / eviction). Keeps the
-    /// global counter consistent with the surviving entry set.
-    pub(super) fn retain_keys(&mut self, live_keys: &HashSet<KeywordPublishKey>) {
-        let dropped: Vec<KeywordPublishKey> = self
-            .entries
-            .keys()
-            .filter(|key| !live_keys.contains(*key))
-            .copied()
-            .collect();
-        for key in dropped {
-            if let Some(diversity) = self.entries.remove(&key) {
-                for ip in diversity.publishers.keys() {
-                    decrement_subnet_count(&mut self.global_subnet_counts, *ip);
-                }
+    /// Release the publisher evidence and global /24 counts for a removed entry.
+    pub(super) fn remove(&mut self, key: KeywordPublishKey) {
+        if let Some(diversity) = self.entries.remove(&key) {
+            for (ip, publisher) in diversity.publishers {
+                self.by_age
+                    .remove(&KeywordPublisherExpiry::new(key, ip, publisher.last_seen));
+                decrement_subnet_count(&mut self.global_subnet_counts, ip);
             }
         }
     }
@@ -314,7 +349,7 @@ impl KeywordPublishTracker {
     }
 }
 
-fn ttl_expired(observed_at: DateTime<Utc>, ttl: Duration, now: DateTime<Utc>) -> bool {
+pub(super) fn ttl_expired(observed_at: DateTime<Utc>, ttl: Duration, now: DateTime<Utc>) -> bool {
     now.signed_duration_since(observed_at)
         .to_std()
         .is_ok_and(|age| age >= ttl)
@@ -349,24 +384,11 @@ pub(super) struct StoredKeywordPublish {
     pub(super) file_hash: Ed2kHash,
     pub(super) size: u64,
     pub(super) tags: Vec<Tag>,
-    pub(super) dedup_key: String,
 }
 
 impl StoredKeywordPublish {
     pub(super) fn key(&self) -> KeywordPublishKey {
         (self.target, self.file_hash, self.size)
-    }
-}
-
-impl TimedEntry for StoredKeywordPublish {
-    fn observed_at(&self) -> DateTime<Utc> {
-        self.observed_at
-    }
-}
-
-impl DedupEntry for StoredKeywordPublish {
-    fn dedup_key(&self) -> &str {
-        &self.dedup_key
     }
 }
 
@@ -501,7 +523,7 @@ pub(super) fn has_stock_keyword_filename(tags: &[Tag]) -> bool {
 }
 
 pub(super) fn stock_keyword_publish_decision(
-    entries: &[StoredKeywordPublish],
+    entries: &KeywordEntries,
     target: NodeId,
     file_hash: Ed2kHash,
 ) -> (u8, bool) {
@@ -509,14 +531,18 @@ pub(super) fn stock_keyword_publish_decision(
         return (100, false);
     }
 
-    let source_count = keyword_source_count(entries, target);
+    let source_hashes = entries
+        .target(target)
+        .map(|entry| entry.file_hash)
+        .collect::<HashSet<_>>();
+    let source_count = source_hashes.len();
     if source_count == 0 {
         return (1, true);
     }
     if source_count > STOCK_MAX_KEYWORD_INDEX {
         return (100, false);
     }
-    if keyword_source_exists(entries, target, file_hash)
+    if source_hashes.contains(&file_hash)
         && source_count > STOCK_MAX_KEYWORD_INDEX - STOCK_HOT_KEYWORD_REPUBLISH_MARGIN
     {
         return (100, false);
@@ -524,27 +550,4 @@ pub(super) fn stock_keyword_publish_decision(
 
     let load = (source_count * 100 / STOCK_MAX_KEYWORD_INDEX) as u8;
     (load, true)
-}
-
-fn keyword_source_count(entries: &[StoredKeywordPublish], target: NodeId) -> usize {
-    entries
-        .iter()
-        .filter(|entry| entry.target == target)
-        .map(|entry| entry.file_hash)
-        .collect::<HashSet<_>>()
-        .len()
-}
-
-fn keyword_source_exists(
-    entries: &[StoredKeywordPublish],
-    target: NodeId,
-    file_hash: Ed2kHash,
-) -> bool {
-    entries
-        .iter()
-        .any(|entry| entry.target == target && entry.file_hash == file_hash)
-}
-
-pub(super) fn keyword_dedup_key(target: NodeId, file_hash: Ed2kHash, size: u64) -> String {
-    format!("keyword:{target}:{file_hash}:{size}")
 }

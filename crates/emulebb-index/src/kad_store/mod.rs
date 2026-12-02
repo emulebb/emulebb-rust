@@ -1,7 +1,7 @@
 //! In-memory Kad publish cache used to answer inbound search traffic.
 //!
 //! The store mirrors the semantic meaning of the publish/search packet families:
-//! keyword publishes are indexed by file hash, source publishes by publisher
+//! keyword publishes are indexed by keyword target, source publishes by publisher
 //! identity and IP, and notes publishes by publisher identity plus note tags.
 
 use std::{net::Ipv4Addr, time::Duration};
@@ -19,20 +19,22 @@ use crate::{
 
 mod entry_store;
 mod keyword;
+mod keyword_entries;
 mod notes;
 mod restrictive_search;
 mod size_tags;
 mod source;
 
-use entry_store::{purge_expired, upsert_entry};
+use entry_store::purge_expired;
 use keyword::{
-    KeywordPublishTracker, KeywordResultPage, STOCK_MAX_KEYWORD_ENTRIES, StoredKeywordPublish,
-    has_stock_keyword_filename, keyword_dedup_key, keyword_result_tags, stock_aich_publish_hash,
+    KeywordPublishKey, KeywordPublishTracker, KeywordResultPage, STOCK_MAX_KEYWORD_ENTRIES,
+    StoredKeywordPublish, has_stock_keyword_filename, keyword_result_tags, stock_aich_publish_hash,
     stock_keyword_file_size, stock_keyword_publish_decision, stock_stored_keyword_publish_tags,
 };
+use keyword_entries::KeywordEntries;
 use notes::{
-    StoredNotesPublish, has_stock_note_tags, notes_dedup_key, notes_result_tags,
-    stock_notes_publish_load, upsert_notes_entry,
+    StoredNotesPublish, has_stock_note_tags, notes_result_tags, stock_notes_publish_load,
+    upsert_notes_entry,
 };
 use restrictive_search::{
     DEFAULT_RESTRICTIVE_SEARCH_LIMITS, RestrictiveSearch, RestrictiveSearchBudget,
@@ -43,8 +45,8 @@ use size_tags::{
     stock_source_file_size_matches_request, stock_stored_publish_tags,
 };
 use source::{
-    StoredSourcePublish, is_stock_source_publish, source_dedup_key, source_entry_id,
-    source_result_tags, stock_source_publish_load, stock_source_tcp_port, stock_source_udp_port,
+    StoredSourcePublish, is_stock_source_publish, source_entry_id, source_result_tags,
+    stock_source_publish_load, stock_source_tcp_port, stock_source_udp_port,
     stock_stored_source_publish_tags, upsert_source_entry,
 };
 
@@ -113,7 +115,7 @@ impl Default for KadLocalStoreConfig {
 #[derive(Debug, Clone)]
 pub struct KadLocalStore {
     config: KadLocalStoreConfig,
-    keyword_entries: Vec<StoredKeywordPublish>,
+    keyword_entries: KeywordEntries,
     source_entries: Vec<StoredSourcePublish>,
     notes_entries: Vec<StoredNotesPublish>,
     /// Live per-keyword-entry publish diversity feeding the `FT_PUBLISHINFO`
@@ -126,7 +128,7 @@ impl KadLocalStore {
     pub fn new(config: KadLocalStoreConfig) -> Self {
         Self {
             config,
-            keyword_entries: Vec::new(),
+            keyword_entries: KeywordEntries::default(),
             source_entries: Vec::new(),
             notes_entries: Vec::new(),
             keyword_tracker: KeywordPublishTracker::default(),
@@ -149,11 +151,11 @@ impl KadLocalStore {
         if !self.config.enabled {
             return load;
         }
-        purge_expired(
-            &mut self.keyword_entries,
-            self.config.keyword_ttl,
-            observed_at,
-        );
+        let mut removed_keys = Vec::new();
+        self.keyword_entries
+            .purge_expired(self.config.keyword_ttl, observed_at, |key| {
+                removed_keys.push(key)
+            });
         self.keyword_tracker
             .prune_expired(self.config.keyword_ttl, observed_at);
         for entry in entries {
@@ -169,20 +171,16 @@ impl KadLocalStore {
             if !should_store {
                 continue;
             }
-            let dedup_key = keyword_dedup_key(target, entry.hash, size);
-            upsert_entry(
-                &mut self.keyword_entries,
+            removed_keys.extend(self.keyword_entries.upsert(
                 self.config.keyword_capacity,
-                dedup_key.clone(),
                 StoredKeywordPublish {
                     observed_at,
                     target,
                     file_hash: entry.hash,
                     size,
                     tags: stock_stored_keyword_publish_tags(&entry.tags),
-                    dedup_key,
                 },
-            );
+            ));
             // Track this publisher IP + filename for the FT_PUBLISHINFO tag
             // (oracle CKeyEntry publish tracking).
             self.keyword_tracker.record(
@@ -193,19 +191,24 @@ impl KadLocalStore {
                 observed_at,
             );
         }
-        self.reconcile_keyword_tracker();
+        self.remove_evicted_keyword_tracking(removed_keys);
         load
     }
 
-    /// Prune the keyword publish tracker to the surviving entry set (after any
-    /// purge / capacity eviction), keeping its global /24 counter consistent.
-    fn reconcile_keyword_tracker(&mut self) {
-        let live_keys = self
-            .keyword_entries
-            .iter()
-            .map(StoredKeywordPublish::key)
-            .collect();
-        self.keyword_tracker.retain_keys(&live_keys);
+    fn remove_evicted_keyword_tracking(&mut self, removed_keys: Vec<KeywordPublishKey>) {
+        // WHY: A key reinserted within the batch retains its publisher evidence.
+        for key in removed_keys {
+            if !self.keyword_entries.contains(&key) {
+                self.keyword_tracker.remove(key);
+            }
+        }
+    }
+
+    fn purge_expired_keywords(&mut self, now: DateTime<Utc>) {
+        let tracker = &mut self.keyword_tracker;
+        self.keyword_entries
+            .purge_expired(self.config.keyword_ttl, now, |key| tracker.remove(key));
+        tracker.prune_expired(self.config.keyword_ttl, now);
     }
 
     pub fn record_source_publish(
@@ -241,7 +244,6 @@ impl KadLocalStore {
             source_tcp_port,
             source_udp_port,
         );
-        let dedup_key = source_dedup_key(target, source_ip, source_tcp_port, source_udp_port);
         let disposition = upsert_source_entry(
             &mut self.source_entries,
             self.config.source_per_file_capacity,
@@ -254,7 +256,6 @@ impl KadLocalStore {
                 source_tcp_port,
                 source_udp_port,
                 tags: stock_stored_source_publish_tags(tags),
-                dedup_key,
             },
         );
         Some(disposition.publish_load(load))
@@ -282,7 +283,6 @@ impl KadLocalStore {
             publisher_id,
             publisher_ip,
         );
-        let dedup_key = notes_dedup_key(target, publisher_id, publisher_ip);
         let disposition = upsert_notes_entry(
             &mut self.notes_entries,
             self.config.notes_per_file_capacity,
@@ -293,7 +293,6 @@ impl KadLocalStore {
                 publisher_id,
                 publisher_ip,
                 tags: stock_stored_publish_tags(tags),
-                dedup_key,
             },
         );
         Some(disposition.publish_load(load))
@@ -343,20 +342,12 @@ impl KadLocalStore {
         } else {
             None
         };
-        purge_expired(&mut self.keyword_entries, self.config.keyword_ttl, now);
-        self.keyword_tracker
-            .prune_expired(self.config.keyword_ttl, now);
-        // Keep the publish tracker consistent with entries dropped by the purge.
-        self.reconcile_keyword_tracker();
+        self.purge_expired_keywords(now);
         let offset = usize::from(request.start_position & 0x7FFF);
         let tracker = &self.keyword_tracker;
         let Some(restrictive_search) = restrictive_search else {
             let mut page = KeywordResultPage::new(offset, limit);
-            for entry in self
-                .keyword_entries
-                .iter()
-                .filter(|entry| entry.target == request.target)
-            {
+            for entry in self.keyword_entries.target(request.target) {
                 if page.push(entry, tracker) {
                     break;
                 }
@@ -380,13 +371,10 @@ impl KadLocalStore {
         let mut page = KeywordResultPage::new(offset, result_limit);
         let mut stop_reason = None;
 
-        for entry in &self.keyword_entries {
+        for entry in self.keyword_entries.target(request.target) {
             if let Err(reason) = budget.examine_candidate() {
                 stop_reason = Some(reason);
                 break;
-            }
-            if entry.target != request.target {
-                continue;
             }
             let Some(filename) = tracker.leading_filename(entry) else {
                 continue;
@@ -492,16 +480,13 @@ impl KadLocalStore {
         if !self.config.enabled {
             return KadPublishCacheSnapshot::default();
         }
-        purge_expired(&mut self.keyword_entries, self.config.keyword_ttl, now);
-        self.keyword_tracker
-            .prune_expired(self.config.keyword_ttl, now);
-        self.reconcile_keyword_tracker();
+        self.purge_expired_keywords(now);
         purge_expired(&mut self.source_entries, self.config.source_ttl, now);
         purge_expired(&mut self.notes_entries, self.config.notes_ttl, now);
         KadPublishCacheSnapshot {
             keyword_publishes: self
                 .keyword_entries
-                .iter()
+                .in_insertion_order()
                 .map(|entry| KadKeywordPublishSnapshot {
                     observed_at: entry.observed_at,
                     target: entry.target,
@@ -548,6 +533,7 @@ impl KadLocalStore {
         if !self.config.enabled {
             return;
         }
+        let mut removed_keys = Vec::new();
         for entry in snapshot.keyword_publishes {
             if entry.observed_at + self.config.keyword_ttl <= now {
                 continue;
@@ -555,20 +541,16 @@ impl KadLocalStore {
             let Some(size) = stock_keyword_file_size(&entry.tags) else {
                 continue;
             };
-            let dedup_key = keyword_dedup_key(entry.target, entry.file_hash, size);
-            upsert_entry(
-                &mut self.keyword_entries,
+            removed_keys.extend(self.keyword_entries.upsert(
                 self.config.keyword_capacity,
-                dedup_key.clone(),
                 StoredKeywordPublish {
                     observed_at: entry.observed_at,
                     target: entry.target,
                     file_hash: entry.file_hash,
                     size,
                     tags: stock_stored_keyword_publish_tags(&entry.tags),
-                    dedup_key,
                 },
-            );
+            ));
             self.keyword_tracker.restore(
                 (entry.target, entry.file_hash, size),
                 entry.publisher_names,
@@ -576,7 +558,7 @@ impl KadLocalStore {
                 now,
             );
         }
-        self.reconcile_keyword_tracker();
+        self.remove_evicted_keyword_tracking(removed_keys);
         for entry in snapshot.source_publishes {
             let source_udp_port = stock_source_udp_port(&entry.tags, entry.source_udp_port);
             if entry.observed_at + self.config.source_ttl <= now
@@ -598,12 +580,6 @@ impl KadLocalStore {
                     source_tcp_port: entry.source_tcp_port,
                     source_udp_port,
                     tags: entry.tags,
-                    dedup_key: source_dedup_key(
-                        entry.target,
-                        entry.source_ip,
-                        entry.source_tcp_port,
-                        source_udp_port,
-                    ),
                 },
             );
         }
@@ -623,11 +599,6 @@ impl KadLocalStore {
                     publisher_id: entry.publisher_id,
                     publisher_ip: entry.publisher_ip,
                     tags: entry.tags,
-                    dedup_key: notes_dedup_key(
-                        entry.target,
-                        entry.publisher_id,
-                        entry.publisher_ip,
-                    ),
                 },
             );
         }
