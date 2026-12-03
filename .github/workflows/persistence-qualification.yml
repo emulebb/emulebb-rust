@@ -116,7 +116,11 @@ jobs:
         run: npm install --global npm@11.20.0
       - name: Build private qualification archive
         working-directory: repos/emulebb-build
-        run: python -B -m emule_workspace package-emulebb-rust-linux-ci --libc gnu --architecture amd64 --persistence-qualification
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-persistence/builds/rust/target
+        run: |
+          mkdir -p "$CARGO_TARGET_DIR"
+          python -B -m emule_workspace package-emulebb-rust-linux-ci --libc gnu --architecture amd64 --persistence-qualification
       - name: Retain qualification archive for this attempt
         id: archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

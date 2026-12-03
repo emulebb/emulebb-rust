@@ -25,6 +25,10 @@ const ED2K_RESUME_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 // persists every piece touched since the last durable store.
 const ED2K_RESUME_CHECKPOINT_BYTES: u64 = 8 * ED2K_EMBLOCK_SIZE;
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the serving view is returned by value and consumed immediately; boxing would allocate on each successful file request"
+)]
 pub(super) enum ServingView {
     Resolved(Option<super::Ed2kFileServingView>),
     EligibilityPending,
