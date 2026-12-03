@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use emulebb_kad_proto::{Ed2kHash, NodeId, Tag, TagName, TagValue, tag_name};
 
 use crate::kad_publish_snapshot::{
-    KadKeywordPublisherName, MAX_KEYWORD_FILENAME_BYTES, MAX_KEYWORD_PUBLISHERS,
+    KadKeywordPublisherObservation, MAX_KEYWORD_FILENAME_BYTES, MAX_KEYWORD_PUBLISHERS,
 };
 
 use super::keyword_entries::KeywordEntries;
@@ -148,7 +148,7 @@ impl KeywordPublishTracker {
     pub(super) fn restore(
         &mut self,
         key: KeywordPublishKey,
-        votes: Vec<KadKeywordPublisherName>,
+        votes: Vec<KadKeywordPublisherObservation>,
         ttl: Duration,
         now: DateTime<Utc>,
     ) {
@@ -156,16 +156,17 @@ impl KeywordPublishTracker {
             if vote.first_seen > vote.last_seen || ttl_expired(vote.last_seen, ttl, now) {
                 continue;
             }
-            let Some(filename) = PublisherFilename::new(&vote.name, vote.first_seen) else {
-                continue;
-            };
+            let filename = vote
+                .name
+                .as_deref()
+                .and_then(|name| PublisherFilename::new(name, vote.first_seen));
             self.update(
                 key,
                 vote.publisher,
                 KeywordPublisher {
                     last_seen: vote.last_seen,
-                    filename: Some(filename),
-                    aich_root: None,
+                    filename,
+                    aich_root: vote.aich_root,
                 },
                 true,
             );
@@ -219,21 +220,25 @@ impl KeywordPublishTracker {
         }
     }
 
-    pub(super) fn snapshot_names(&self, key: KeywordPublishKey) -> Vec<KadKeywordPublisherName> {
+    pub(super) fn snapshot_observations(
+        &self,
+        key: KeywordPublishKey,
+    ) -> Vec<KadKeywordPublisherObservation> {
         let Some(entry) = self.entries.get(&key) else {
             return Vec::new();
         };
         let mut votes = entry
             .publishers
             .iter()
-            .filter_map(|(&ip, publisher)| {
-                let filename = publisher.filename.as_ref()?;
-                Some(KadKeywordPublisherName {
+            .map(|(&ip, publisher)| {
+                let filename = publisher.filename.as_ref();
+                KadKeywordPublisherObservation {
                     publisher: ip,
-                    name: Arc::clone(&filename.name),
-                    first_seen: filename.since,
+                    name: filename.map(|filename| Arc::clone(&filename.name)),
+                    first_seen: filename.map_or(publisher.last_seen, |filename| filename.since),
                     last_seen: publisher.last_seen,
-                })
+                    aich_root: publisher.aich_root,
+                }
             })
             .collect::<Vec<_>>();
         votes.sort_unstable_by_key(|vote| vote.publisher);

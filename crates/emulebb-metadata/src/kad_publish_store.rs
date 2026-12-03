@@ -43,7 +43,7 @@ impl super::MetadataStore {
             tx.execute(
                 r#"
                 INSERT INTO temp.incoming_kad_keyword_publishes(
-                    target_node_id, ed2k_hash, known_file_id, raw_tags, load, valid, observed_at_s, size_bytes, publisher_names
+                    target_node_id, ed2k_hash, known_file_id, raw_tags, load, valid, observed_at_s, size_bytes, publisher_observations
                 )
                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)
                 "#,
@@ -55,7 +55,7 @@ impl super::MetadataStore {
                     publish.load.map(i64::from),
                     publish.observed_at_s,
                     publish.size_bytes.to_be_bytes().as_slice(),
-                    publish.publisher_names,
+                    publish.publisher_observations,
                 ],
             )?;
         }
@@ -315,7 +315,7 @@ fn known_file_id_by_hash(tx: &rusqlite::Transaction<'_>, file_hash: &[u8]) -> Re
 fn load_keyword_publishes(conn: &rusqlite::Connection) -> Result<Vec<MetadataKadKeywordPublish>> {
     let mut stmt = conn.prepare(
         r#"
-        SELECT lower(hex(target_node_id)), lower(hex(ed2k_hash)), raw_tags, load, observed_at_s, size_bytes, publisher_names
+        SELECT lower(hex(target_node_id)), lower(hex(ed2k_hash)), raw_tags, load, observed_at_s, size_bytes, publisher_observations
         FROM kad_keyword_publishes
         WHERE valid = 1
         ORDER BY observed_at_s, id
@@ -329,7 +329,7 @@ fn load_keyword_publishes(conn: &rusqlite::Connection) -> Result<Vec<MetadataKad
             raw_tags: row.get(2)?,
             load: row.get::<_, Option<u8>>(3)?,
             observed_at_s: row.get(4)?,
-            publisher_names: row.get(6)?,
+            publisher_observations: row.get(6)?,
         })
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -414,7 +414,7 @@ mod tests {
                 target_node_id: "00112233445566778899aabbccddeeff".to_string(),
                 file_hash: "11112222333344445555666677778888".to_string(),
                 raw_tags: b"keyword-tags".to_vec(),
-                publisher_names: vec![1, 2, 3],
+                publisher_observations: vec![1, 2, 3],
                 load: Some(2),
                 observed_at_s: 10,
             }],
@@ -462,7 +462,7 @@ mod tests {
                     target_node_id: "00112233445566778899aabbccddeeff".to_string(),
                     file_hash: "11112222333344445555666677778888".to_string(),
                     raw_tags: Vec::new(),
-                    publisher_names: Vec::new(),
+                    publisher_observations: Vec::new(),
                     load: None,
                     observed_at_s: 1,
                 }],

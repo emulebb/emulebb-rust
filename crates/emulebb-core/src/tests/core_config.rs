@@ -522,7 +522,8 @@ async fn network_config_initializes_kad_local_store() {
 #[tokio::test]
 async fn network_config_hydrates_kad_publish_cache() {
     let transfer_root = unique_runtime_dir("emulebb-core-kad-publish-cache-hydrate");
-    let metadata_store = MetadataStore::in_memory().unwrap();
+    let metadata_path = transfer_root.join("metadata.sqlite");
+    let metadata_store = MetadataStore::open(&metadata_path).unwrap();
     let target = NodeId::from_bytes([1; 16]);
     let file_hash = Ed2kHash::from_bytes([2; 16]);
     let allowed_relay = Ipv4Addr::new(198, 51, 100, 136);
@@ -567,7 +568,13 @@ async fn network_config_hydrates_kad_publish_cache() {
                 Tag::filesize(123),
             ],
             load: None,
-            publisher_names: Vec::new(),
+            publisher_observations: vec![emulebb_index::KadKeywordPublisherObservation {
+                publisher: Ipv4Addr::new(192, 0, 2, 1),
+                name: Some(Arc::from("Sample Publish Cache.bin")),
+                first_seen: Utc::now(),
+                last_seen: Utc::now(),
+                aich_root: Some([0xAB; 20]),
+            }],
         }],
         source_publishes,
         note_publishes: Vec::new(),
@@ -577,6 +584,8 @@ async fn network_config_hydrates_kad_publish_cache() {
             &emulebb_index::metadata_from_publish_snapshot(&snapshot).unwrap(),
         )
         .unwrap();
+    drop(metadata_store);
+    let metadata_store = MetadataStore::open(&metadata_path).unwrap();
 
     let mut network = test_network_config_with_store(
         &transfer_root,
@@ -601,6 +610,10 @@ async fn network_config_hydrates_kad_publish_cache() {
     let hydrated = core.kad_publish_cache_snapshot_for_tests().await.unwrap();
     assert_eq!(hydrated.keyword_publishes.len(), 1);
     assert_eq!(hydrated.keyword_publishes[0].file_hash, file_hash);
+    assert_eq!(
+        hydrated.keyword_publishes[0].publisher_observations,
+        snapshot.keyword_publishes[0].publisher_observations
+    );
     assert_eq!(hydrated.source_publishes.len(), 1);
     assert_eq!(
         hydrated.source_publishes[0].publisher_id,

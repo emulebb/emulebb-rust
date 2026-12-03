@@ -119,7 +119,7 @@ pub struct KadLocalStore {
     source_entries: Vec<StoredSourcePublish>,
     notes_entries: Vec<StoredNotesPublish>,
     /// Live per-keyword-entry publish diversity feeding the `FT_PUBLISHINFO`
-    /// search-result tag. Not persisted; rebuilt from republishes.
+    /// search-result tag. Rebuilt from the stored per-publisher observations.
     keyword_tracker: KeywordPublishTracker,
 }
 
@@ -493,7 +493,7 @@ impl KadLocalStore {
                     file_hash: entry.file_hash,
                     tags: entry.tags.clone(),
                     load: None,
-                    publisher_names: self.keyword_tracker.snapshot_names(entry.key()),
+                    publisher_observations: self.keyword_tracker.snapshot_observations(entry.key()),
                 })
                 .collect(),
             source_publishes: self
@@ -553,7 +553,7 @@ impl KadLocalStore {
             ));
             self.keyword_tracker.restore(
                 (entry.target, entry.file_hash, size),
-                entry.publisher_names,
+                entry.publisher_observations,
                 self.config.keyword_ttl,
                 now,
             );
