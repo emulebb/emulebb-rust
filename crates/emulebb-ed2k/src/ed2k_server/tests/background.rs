@@ -1082,6 +1082,8 @@ fn background_test_context(
         shutdown: Arc::new(AtomicBool::new(false)),
         session_cancel: CancellationToken::new(),
         public_ip: reachability_authority.reader(),
+        udp_poll_schedule: Arc::default(),
+        udp_status_interval: super::super::session_driver::SERVER_UDP_STATUS_TICK,
         activation: super::super::types::ServerSessionActivation::active(),
         server_list_events: None,
         add_servers_from_server: false,
@@ -2018,23 +2020,7 @@ async fn long_tcp_keepalive_timeout_does_not_delay_the_first_udp_status_request(
 }
 
 async fn assert_connected_udp_status_with_keepalive(keepalive: Option<Duration>) {
-    use rand::RngExt;
-
-    let bind_ip = crate::test_bind_ip();
-    let mut sockets = None;
-    // Plain eD2K status uses TCP base port + 4. Sample independent candidates
-    // below the default dynamic range: TCP and UDP reservations differ, and
-    // sequential ephemeral allocations can land in the same UDP exclusion.
-    for _ in 0..32 {
-        let port = rand::rng().random_range(10_000..49_148);
-        if let Ok(listener) = TcpListener::bind((bind_ip, port)).await
-            && let Ok(udp) = tokio::net::UdpSocket::bind((bind_ip, port + 4)).await
-        {
-            sockets = Some((listener, udp));
-            break;
-        }
-    }
-    let (listener, status_socket) = sockets.expect("could not allocate paired server ports");
+    let (listener, status_socket) = bind_status_poll_test_server().await;
     let server = background_test_server(listener.local_addr().unwrap());
     let state = Arc::new(RwLock::new(Ed2kServerState::default()));
     let mut context = background_test_context(Arc::clone(&state), Duration::from_secs(5));

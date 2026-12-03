@@ -321,6 +321,8 @@ pub(super) struct ServerSessionContext {
     /// Learned public IP (eMule `theApp.SetPublicIP`): set from the HighID
     /// `OP_IDCHANGE` client_id, cleared on disconnect/LowID.
     pub(super) public_ip: crate::reachability::ExternalReachability,
+    pub(super) udp_poll_schedule: Arc<super::server_status::ServerUdpPollSchedule>,
+    pub(super) udp_status_interval: Duration,
     /// Serial sessions are active immediately. Parallel attempts remain private
     /// until the loop selects exactly one winner and opens this gate.
     pub(super) activation: ServerSessionActivation,

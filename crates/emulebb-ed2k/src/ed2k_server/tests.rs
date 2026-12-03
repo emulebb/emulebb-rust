@@ -6,6 +6,7 @@ use super::offer_policy::{
 use super::session::{OfferFilesPacingMode, ServerSessionPhase};
 use super::session_driver::ServerSessionExit;
 use super::types::{ServerSessionActivation, ServerSessionContext};
+
 use super::{
     BackgroundServerSearchRequest, CT_EMULE_VERSION, CT_NAME, CT_SERVER_FLAGS,
     CT_SERVER_UDPSEARCH_FLAGS, CT_VERSION, ConfiguredServerEntry, ED2K_FILETYPE_PROGRAM,
@@ -340,6 +341,8 @@ async fn connected_id_change_fixture() -> (
         shutdown: Arc::new(AtomicBool::new(false)),
         session_cancel: CancellationToken::new(),
         public_ip: reachability_authority.reader(),
+        udp_poll_schedule: Arc::default(),
+        udp_status_interval: super::session_driver::SERVER_UDP_STATUS_TICK,
         activation: ServerSessionActivation::active(),
         server_list_events: Some(server_list_events),
         add_servers_from_server: false,
@@ -556,6 +559,23 @@ async fn client_id_reassignment_republishes_catalog_with_new_endpoint() {
         "reassignment emits exactly one additional ConnectSucceeded event"
     );
     read_single_offer_file(&mut peer, high_id).await;
+}
+
+pub(super) async fn bind_status_poll_test_server() -> (TcpListener, tokio::net::UdpSocket) {
+    use rand::RngExt;
+
+    let ip = crate::test_bind_ip();
+    // Sample outside the usual ephemeral range to avoid consecutive reserved
+    // UDP ports on Windows. Plain server status uses the base port plus four.
+    for _ in 0..32 {
+        let port = rand::rng().random_range(10_000..49_148);
+        if let Ok(tcp) = TcpListener::bind((ip, port)).await
+            && let Ok(udp) = tokio::net::UdpSocket::bind((ip, port + 4)).await
+        {
+            return (tcp, udp);
+        }
+    }
+    panic!("could not allocate paired server ports");
 }
 
 mod background;

@@ -71,11 +71,15 @@ impl<T> Drop for AbortOnDropTask<T> {
 }
 
 /// Runs the minimal oracle-shaped ED2K server session loop for the configured endpoints.
+pub async fn run_ed2k_server_loop(options: Ed2kServerLoopOptions) {
+    run_server_loop(options, super::session_driver::SERVER_UDP_STATUS_TICK).await;
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "linear protocol orchestration flow"
 )]
-pub async fn run_ed2k_server_loop(options: Ed2kServerLoopOptions) {
+async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Duration) {
     let Ed2kServerLoopOptions {
         bind_ip,
         nat,
@@ -118,6 +122,8 @@ pub async fn run_ed2k_server_loop(options: Ed2kServerLoopOptions) {
         shutdown: Arc::clone(&shutdown),
         session_cancel: CancellationToken::new(),
         public_ip,
+        udp_poll_schedule: Arc::default(),
+        udp_status_interval,
         activation: ServerSessionActivation::active(),
         server_list_events,
         add_servers_from_server: initial_config.add_servers_from_server,
@@ -131,6 +137,7 @@ pub async fn run_ed2k_server_loop(options: Ed2kServerLoopOptions) {
         server_connect_plan.clone(),
         Arc::clone(&state),
         session_context_base.public_ip.clone(),
+        Arc::clone(&session_context_base.udp_poll_schedule),
         Arc::clone(&shutdown),
         Arc::clone(&server_enabled),
         session_context_base.server_list_events.clone(),
@@ -1169,6 +1176,18 @@ mod tests {
         initial_plan: Ed2kServerConnectPlan,
         connect_options: u8,
     ) -> TestServerLoop {
+        spawn_test_server_loop_with_status_interval(
+            initial_plan,
+            connect_options,
+            super::super::session_driver::SERVER_UDP_STATUS_TICK,
+        )
+    }
+
+    fn spawn_test_server_loop_with_status_interval(
+        initial_plan: Ed2kServerConnectPlan,
+        connect_options: u8,
+        udp_status_interval: Duration,
+    ) -> TestServerLoop {
         let (plan, plan_rx) = watch::channel(initial_plan);
         let state = Arc::new(RwLock::new(Ed2kServerState::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -1205,7 +1224,7 @@ mod tests {
             server_list_events: Some(server_list_events),
             callback_sessions,
         };
-        let task = tokio::spawn(run_ed2k_server_loop(options));
+        let task = tokio::spawn(run_server_loop(options, udp_status_interval));
         TestServerLoop {
             plan,
             state,
@@ -1323,6 +1342,10 @@ mod tests {
     }
 
     async fn accept_login(listener: TcpListener) -> TcpStream {
+        accept_login_on(&listener).await
+    }
+
+    async fn accept_login_on(listener: &TcpListener) -> TcpStream {
         let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("server loop should connect")
@@ -1338,6 +1361,94 @@ mod tests {
         let mut payload = vec![0; payload_len];
         stream.read_exact(&mut payload).await.unwrap();
         stream
+    }
+
+    #[tokio::test]
+    async fn connected_udp_status_poll_preserves_cadence_and_rejects_a_superseded_address_reply() {
+        use std::net::Ipv4Addr;
+
+        use super::super::tests::bind_status_poll_test_server;
+        use super::super::{OP_EDONKEYPROT, OP_GLOBSERVSTATREQ, OP_GLOBSERVSTATRES};
+
+        let (listener, udp) = bind_status_poll_test_server().await;
+        let first = listener.local_addr().unwrap();
+        let (other_listener, other_udp) = bind_status_poll_test_server().await;
+        let second = other_listener.local_addr().unwrap();
+        let tick = Duration::from_millis(50);
+        let runtime = spawn_test_server_loop_with_status_interval(
+            Ed2kServerConnectPlan::new(
+                test_config(vec![first.to_string()], true),
+                Ed2kServerConnectMode::Manual,
+            ),
+            emule_connect_options(false),
+            tick,
+        );
+        let mut stream = accept_login_on(&listener).await;
+        establish_login(&mut stream).await;
+        wait_for_connected_endpoint(&runtime.state, first).await;
+
+        let mut packet = [0u8; 64];
+        let (len, client) = timeout(Duration::from_secs(1), udp.recv_from(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 6);
+        assert_eq!(&packet[..2], &[OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
+
+        let changed_ip = Ipv4Addr::new(198, 51, 100, 11);
+        establish_login_with_id(&mut stream, u32::from_le_bytes(changed_ip.octets())).await;
+        timeout(Duration::from_secs(1), async {
+            while runtime.reachability.get() != Some(changed_ip) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut late = vec![OP_EDONKEYPROT, OP_GLOBSERVSTATRES];
+        late.extend_from_slice(&packet[2..6]);
+        late.extend_from_slice(&9u32.to_le_bytes());
+        late.extend_from_slice(&18u32.to_le_bytes());
+        late.resize(42, 0);
+        late[38..42].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        udp.send_to(&late, client).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(150), async {
+                loop {
+                    if runtime.state.read().await.server_udp_key.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(runtime.state.read().await.server_users, None);
+
+        runtime.server_control.request_reconnect();
+        let mut reconnected = accept_login_on(&listener).await;
+        establish_login_with_id(&mut reconnected, u32::from_le_bytes(changed_ip.octets())).await;
+        wait_for_connected_endpoint(&runtime.state, first).await;
+        assert!(
+            timeout(Duration::from_millis(150), udp.recv_from(&mut packet))
+                .await
+                .is_err()
+        );
+
+        runtime.plan.send_replace(Ed2kServerConnectPlan::new(
+            test_config(vec![second.to_string()], true),
+            Ed2kServerConnectMode::Manual,
+        ));
+        let mut switched = accept_login_on(&other_listener).await;
+        establish_login_with_id(&mut switched, u32::from_le_bytes(changed_ip.octets())).await;
+        wait_for_connected_endpoint(&runtime.state, second).await;
+        let (len, _) = timeout(Duration::from_secs(1), other_udp.recv_from(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 6);
+        assert_eq!(&packet[..2], &[OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
+        stop_test_server_loop(runtime).await;
     }
 
     async fn reject_encrypted_probe(listener: &TcpListener) {
@@ -1808,6 +1919,8 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             session_cancel: CancellationToken::new(),
             public_ip: authority.reader(),
+            udp_poll_schedule: Arc::default(),
+            udp_status_interval: super::super::session_driver::SERVER_UDP_STATUS_TICK,
             activation: ServerSessionActivation::active(),
             server_list_events: None,
             add_servers_from_server: false,
