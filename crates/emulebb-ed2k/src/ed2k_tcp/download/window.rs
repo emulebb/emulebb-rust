@@ -23,6 +23,9 @@ pub(in crate::ed2k_tcp) struct PendingPartRequest {
     pub(in crate::ed2k_tcp) queued: bool,
     pub(in crate::ed2k_tcp) received_end: u64,
     pub(in crate::ed2k_tcp) response_bytes: Vec<u8>,
+    /// Received file-data bytes, independent of the logical response range.
+    pub(in crate::ed2k_tcp) buffered_credit_bytes: u64,
+    pub(in crate::ed2k_tcp) awaiting_compressed_end: bool,
     pub(in crate::ed2k_tcp) lease: Option<Ed2kDownloadBlockLease>,
 }
 
@@ -35,6 +38,8 @@ impl PendingPartRequest {
             queued: false,
             received_end: start,
             response_bytes: Vec::new(),
+            buffered_credit_bytes: 0,
+            awaiting_compressed_end: false,
             lease: None,
         }
     }
@@ -47,6 +52,8 @@ impl PendingPartRequest {
             queued: false,
             received_end: lease.start(),
             response_bytes: Vec::new(),
+            buffered_credit_bytes: 0,
+            awaiting_compressed_end: false,
             lease: Some(lease),
         }
     }
@@ -80,7 +87,7 @@ impl PendingPartRequest {
     }
 
     pub(in crate::ed2k_tcp) fn is_ready(&self) -> bool {
-        self.received_end == self.end
+        self.received_end == self.end && !self.awaiting_compressed_end
     }
 }
 

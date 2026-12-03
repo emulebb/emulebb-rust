@@ -164,23 +164,28 @@ impl Drop for Ed2kTcpSendCapture<'_> {
     }
 }
 
-#[cfg(feature = "packet-diagnostics")]
 pub(super) struct Ed2kTcpDiagnosticFrameWriter<'transport, 'frame> {
     transport: &'transport mut Ed2kTransport,
+    clear_frame: &'frame [u8],
+    wire_written: usize,
+    #[cfg(feature = "packet-diagnostics")]
     capture: Ed2kTcpSendCapture<'frame>,
-    clear_written: usize,
 }
 
-#[cfg(feature = "packet-diagnostics")]
 impl Ed2kTcpDiagnosticFrameWriter<'_, '_> {
+    pub(super) fn wire_bytes_written(&self) -> usize {
+        self.wire_written
+    }
+
     pub(super) async fn write_chunk(&mut self, clear_chunk: &[u8]) -> Result<()> {
-        let clear_end = self.clear_written.saturating_add(clear_chunk.len());
-        if clear_end > self.capture.clear_frame.len()
-            || self.capture.clear_frame[self.clear_written..clear_end] != *clear_chunk
+        let clear_end = self.wire_written.saturating_add(clear_chunk.len());
+        if clear_end > self.clear_frame.len()
+            || self.clear_frame[self.wire_written..clear_end] != *clear_chunk
         {
             let error = anyhow::anyhow!(
                 "eD2k diagnostic frame chunk does not match the declared clear frame"
             );
+            #[cfg(feature = "packet-diagnostics")]
             self.capture.emit("send_failed", Some(error.to_string()));
             return Err(error);
         }
@@ -196,7 +201,7 @@ impl Ed2kTcpDiagnosticFrameWriter<'_, '_> {
         } else {
             clear_chunk
         };
-        let mut written = 0usize;
+        let mut written = 0;
         while written < wire_chunk.len() {
             match self.transport.stream.write(&wire_chunk[written..]).await {
                 Ok(0) => {
@@ -204,68 +209,42 @@ impl Ed2kTcpDiagnosticFrameWriter<'_, '_> {
                         io::ErrorKind::WriteZero,
                         "failed to write complete eD2k frame",
                     );
+                    #[cfg(feature = "packet-diagnostics")]
                     self.capture.emit("send_failed", Some(error.to_string()));
                     return Err(error.into());
                 }
                 Ok(count) => {
+                    #[cfg(feature = "packet-diagnostics")]
                     self.capture
                         .record_written(&wire_chunk[written..written + count]);
                     written += count;
+                    self.wire_written += count;
                 }
                 Err(error) => {
+                    #[cfg(feature = "packet-diagnostics")]
                     self.capture.emit("send_failed", Some(error.to_string()));
                     return Err(error.into());
                 }
             }
         }
-        self.clear_written = clear_end;
-        Ok(())
-    }
-
-    pub(super) fn finish(mut self) -> Result<()> {
-        if self.clear_written != self.capture.clear_frame.len() {
-            let error = anyhow::anyhow!(
-                "eD2k diagnostic frame ended after {} of {} clear bytes",
-                self.clear_written,
-                self.capture.clear_frame.len()
-            );
-            self.capture.emit("send_failed", Some(error.to_string()));
-            return Err(error);
-        }
-        self.capture.emit("send_succeeded", None);
-        Ok(())
-    }
-}
-
-#[cfg(not(feature = "packet-diagnostics"))]
-pub(super) struct Ed2kTcpDiagnosticFrameWriter<'transport, 'frame> {
-    transport: &'transport mut Ed2kTransport,
-    clear_frame: &'frame [u8],
-    clear_written: usize,
-}
-
-#[cfg(not(feature = "packet-diagnostics"))]
-impl Ed2kTcpDiagnosticFrameWriter<'_, '_> {
-    pub(super) async fn write_chunk(&mut self, clear_chunk: &[u8]) -> Result<()> {
-        let clear_end = self.clear_written.saturating_add(clear_chunk.len());
-        if clear_end > self.clear_frame.len()
-            || self.clear_frame[self.clear_written..clear_end] != *clear_chunk
-        {
-            anyhow::bail!("eD2k diagnostic frame chunk does not match the declared clear frame");
-        }
-        self.transport.write_all(clear_chunk).await?;
-        self.clear_written = clear_end;
         Ok(())
     }
 
     pub(super) fn finish(self) -> Result<()> {
-        if self.clear_written != self.clear_frame.len() {
-            anyhow::bail!(
+        #[cfg(feature = "packet-diagnostics")]
+        let mut capture = self.capture;
+        if self.wire_written != self.clear_frame.len() {
+            let error = anyhow::anyhow!(
                 "eD2k diagnostic frame ended after {} of {} clear bytes",
-                self.clear_written,
+                self.wire_written,
                 self.clear_frame.len()
             );
+            #[cfg(feature = "packet-diagnostics")]
+            capture.emit("send_failed", Some(error.to_string()));
+            return Err(error);
         }
+        #[cfg(feature = "packet-diagnostics")]
+        capture.emit("send_succeeded", None);
         Ok(())
     }
 }
@@ -623,6 +602,7 @@ impl Ed2kTransport {
         self.read_packet().await
     }
 
+    #[cfg(test)]
     pub(super) async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         if let Some(cipher) = self.send_cipher.as_mut() {
             self.write_buf.clear();
@@ -660,6 +640,8 @@ impl Ed2kTransport {
         let peer_hash = self.diagnostic_peer_hash;
         Ed2kTcpDiagnosticFrameWriter {
             transport: self,
+            clear_frame,
+            wire_written: 0,
             capture: Ed2kTcpSendCapture {
                 flow,
                 remote_addr,
@@ -671,7 +653,6 @@ impl Ed2kTransport {
                 attempted_len,
                 completed: false,
             },
-            clear_written: 0,
         }
     }
 
@@ -686,7 +667,7 @@ impl Ed2kTransport {
         Ed2kTcpDiagnosticFrameWriter {
             transport: self,
             clear_frame,
-            clear_written: 0,
+            wire_written: 0,
         }
     }
 

@@ -766,9 +766,10 @@ pub(super) async fn read_transport_upload_bytes(
     file_hash: &Ed2kHash,
     expected_start: u64,
     expected_end: u64,
-) -> (Vec<u8>, bool) {
+) -> (Vec<u8>, bool, u64) {
     let mut reconstructed = Vec::new();
     let mut saw_compressed = false;
+    let mut wire_bytes = 0;
     let mut pending = None;
     while reconstructed.len() < usize::try_from(expected_end - expected_start).unwrap() {
         let packet = tokio::time::timeout(Duration::from_secs(5), transport.read_packet())
@@ -778,6 +779,8 @@ pub(super) async fn read_transport_upload_bytes(
             .expect("transport closed before upload payload completed");
         match (packet.protocol, packet.opcode) {
             (OP_EMULEPROT, OP_COMPRESSEDPART) => {
+                wire_bytes +=
+                    (crate::ed2k_tcp::TCP_PACKET_HEADER_LEN + packet.payload.len()) as u64;
                 saw_compressed = true;
                 let (decoded_hash, start, advertised_len, fragment) =
                     decode_compressed_part_fragment(&packet.payload, false).unwrap();
@@ -812,6 +815,8 @@ pub(super) async fn read_transport_upload_bytes(
                 }
             }
             (OP_EDONKEYPROT, OP_SENDINGPART) => {
+                wire_bytes +=
+                    (crate::ed2k_tcp::TCP_PACKET_HEADER_LEN + packet.payload.len()) as u64;
                 let (decoded_hash, start, end, bytes) =
                     decode_sending_part_payload(&packet.payload, false).unwrap();
                 assert_eq!(decoded_hash, *file_hash);
@@ -825,7 +830,7 @@ pub(super) async fn read_transport_upload_bytes(
             _ => {}
         }
     }
-    (reconstructed, saw_compressed)
+    (reconstructed, saw_compressed, wire_bytes)
 }
 
 /// Obfuscated-transport counterpart of [`complete_peer_secure_ident_with_listener`].

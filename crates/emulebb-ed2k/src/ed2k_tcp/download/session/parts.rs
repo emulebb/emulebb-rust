@@ -129,6 +129,7 @@ pub(super) async fn handle_download_part_packet(
             .await;
         };
         let expected_request = pending_part_requests[pending_index].clone();
+        pending_part_requests[pending_index].awaiting_compressed_end = true;
         let expected_part = expected_request.piece_index;
         let expected_start = expected_request.start;
         let expected_end = expected_request.end;
@@ -264,8 +265,17 @@ pub(super) async fn handle_download_part_packet(
                     )
                 },
             );
-        } else if pending.uncompressed_written == piece_len {
-            pending_compressed_parts.remove(compressed_index);
+        } else {
+            // A final fragment can carry only the zlib trailer. Keep the
+            // request live until it arrives and credit actual file-data bytes.
+            let request = &mut pending_part_requests[pending_index];
+            request.buffered_credit_bytes = request
+                .buffered_credit_bytes
+                .saturating_add(compressed_fragment.len() as u64);
+            if finished {
+                request.awaiting_compressed_end = false;
+                pending_compressed_parts.remove(compressed_index);
+            }
         }
         flush_download_blocks(FlushDownloadBlocks {
             transfer_runtime,
@@ -355,6 +365,9 @@ pub(super) async fn handle_download_part_packet(
                 .await;
             }
             pending_part_requests[pending_index].buffer_response_bytes(start, end, bytes)?;
+            let request = &mut pending_part_requests[pending_index];
+            request.buffered_credit_bytes =
+                request.buffered_credit_bytes.saturating_add(payload_len);
             session_state.stale_block_guard.reset();
         } else if let Some(pending_index) = pending_part_requests.iter().position(|request| {
             request.queued
@@ -375,6 +388,10 @@ pub(super) async fn handle_download_part_packet(
                     end,
                     &bytes[skip..],
                 )?;
+                let request = &mut pending_part_requests[pending_index];
+                request.buffered_credit_bytes = request
+                    .buffered_credit_bytes
+                    .saturating_add(end - received_end);
                 session_state.stale_block_guard.reset();
                 dump_ed2k_tcp_download_meta(
                     peer_addr,

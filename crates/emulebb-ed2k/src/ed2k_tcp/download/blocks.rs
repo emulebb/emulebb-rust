@@ -135,7 +135,7 @@ pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
         let downloaded_bytes = request.end.saturating_sub(request.start);
         *session_payload_down = session_payload_down.saturating_add(downloaded_bytes);
         if let Some(identity) = credit_identity {
-            transfer_runtime.add_peer_credit_delta(identity, 0, downloaded_bytes)?;
+            transfer_runtime.add_peer_credit_delta(identity, 0, request.buffered_credit_bytes)?;
         }
         transfer_runtime.note_download_payload_bytes(manifest.token, downloaded_bytes);
         transfer_runtime.note_download_source_bytes(
@@ -269,9 +269,10 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
                 .is_none_or(|lease| lease.job_token() == manifest.token),
             "buffered download prefix belongs to another job generation"
         );
-        let (piece_index, start, end, bytes, request_complete) = {
+        let (piece_index, start, end, bytes, credit_bytes, request_complete) = {
             let request = &mut pending_part_requests[0];
             let bytes = std::mem::take(&mut request.response_bytes);
+            let credit_bytes = std::mem::take(&mut request.buffered_credit_bytes);
             let start = request.start;
             let end = request.received_end;
             request.start = end;
@@ -280,6 +281,7 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
                 start,
                 end,
                 bytes,
+                credit_bytes,
                 request.start == request.end,
             )
         };
@@ -313,7 +315,7 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
         }
         note_ich_outcome(outcome, peer_addr, transport_mode, file_hash_hex);
         if let Some(identity) = credit_identity {
-            transfer_runtime.add_peer_credit_delta(identity, 0, end.saturating_sub(start))?;
+            transfer_runtime.add_peer_credit_delta(identity, 0, credit_bytes)?;
         }
         transfer_runtime.note_download_payload_bytes(manifest.token, end.saturating_sub(start));
         transfer_runtime.note_download_source_bytes(

@@ -1055,7 +1055,13 @@ fn upload_part_packets_select_compressed_opcode_per_block() {
 }
 
 #[tokio::test]
-async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
+async fn listener_credits_clear_and_compressed_uploads_in_wire_units() {
+    for (file_name, compressed) in [("upload.txt", true), ("upload.zip", false)] {
+        assert_upload_credit_bytes(file_name, compressed).await;
+    }
+}
+
+async fn assert_upload_credit_bytes(file_name: &str, compressed: bool) {
     let mut payload = Vec::new();
     for index in 0..12_000u32 {
         writeln!(
@@ -1072,7 +1078,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
     let job = crate::ed2k_transfer::test_support::admit_download_job(
         &transfer_runtime,
         file_hash,
-        "upload.txt".to_string(),
+        file_name.to_string(),
         payload.len() as u64,
     );
     transfer_runtime.ensure_job(&job).await.unwrap();
@@ -1136,6 +1142,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
 
     let mut reconstructed = Vec::new();
     let mut saw_compressed = false;
+    let mut wire_bytes = 0;
     let mut request_start = 0u64;
     while reconstructed.len() < payload.len() {
         let request_end = request_start
@@ -1154,6 +1161,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
             let packet = read_packet(&mut stream).await;
             match (packet[0], packet[5]) {
                 (OP_EMULEPROT, super::OP_COMPRESSEDPART) => {
+                    wire_bytes += packet.len() as u64;
                     saw_compressed = true;
                     let (decoded_hash, start, advertised_len, fragment) =
                         super::decode_compressed_part_fragment(&packet[6..], false).unwrap();
@@ -1185,6 +1193,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
                     }
                 }
                 (OP_EDONKEYPROT, super::OP_SENDINGPART) => {
+                    wire_bytes += packet.len() as u64;
                     let (_, _, _, bytes) =
                         super::decode_sending_part_payload(&packet[6..], false).unwrap();
                     reconstructed.extend_from_slice(bytes);
@@ -1195,7 +1204,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
         request_start = request_end;
     }
 
-    assert!(saw_compressed);
+    assert_eq!(saw_compressed, compressed);
     assert_eq!(reconstructed, payload);
     let upload_snapshot = transfer_runtime.upload_queue_snapshot().await;
     assert_eq!(upload_snapshot.len(), 1);
@@ -1208,7 +1217,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
             .peer_credit_by_hash(peer_hello_identity().user_hash)
             .unwrap()
             .map(|credit| credit.uploaded_bytes),
-        Some(payload.len() as u64)
+        Some(wire_bytes)
     );
 }
 
@@ -1422,6 +1431,7 @@ async fn listener_obfuscated_upload_session_serves_verified_file_via_compressed_
 
     let mut reconstructed = Vec::new();
     let mut saw_compressed = false;
+    let mut wire_bytes = 0;
     let mut request_start = 0u64;
     while reconstructed.len() < file.payload.len() {
         let request_end = request_start
@@ -1433,7 +1443,7 @@ async fn listener_obfuscated_upload_session_serves_verified_file_via_compressed_
             &[(request_start, request_end)],
         )
         .await;
-        let (bytes, compressed) = read_transport_upload_bytes(
+        let (bytes, compressed, frame_bytes) = read_transport_upload_bytes(
             &mut transport,
             &file.file_hash,
             request_start,
@@ -1442,6 +1452,7 @@ async fn listener_obfuscated_upload_session_serves_verified_file_via_compressed_
         .await;
         reconstructed.extend_from_slice(&bytes);
         saw_compressed |= compressed;
+        wire_bytes += frame_bytes;
         request_start = request_end;
     }
 
@@ -1459,6 +1470,6 @@ async fn listener_obfuscated_upload_session_serves_verified_file_via_compressed_
             .peer_credit_by_hash(peer_hello_identity().user_hash)
             .unwrap()
             .map(|credit| credit.uploaded_bytes),
-        Some(file.payload.len() as u64)
+        Some(wire_bytes)
     );
 }
