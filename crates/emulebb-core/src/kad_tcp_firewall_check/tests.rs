@@ -9,6 +9,7 @@ use emulebb_ed2k::{
         send_kad_firewall_tcp_ack,
     },
     networking::{EgressBinding, EgressRoute},
+    reachability::NatPortGrant,
 };
 use emulebb_index::{FileIndex, KadLocalStoreConfig, SnoopQueueConfig};
 use emulebb_kad_dht::DhtConfig;
@@ -22,7 +23,7 @@ use crate::{
 };
 
 #[tokio::test]
-async fn keyed_kad_tcp_firewall_round_keeps_helper_key_and_accepts_callback() {
+async fn keyed_kad_tcp_firewall_round_advertises_mapped_port_until_expiry() {
     let requester_ip = Ipv4Addr::LOCALHOST;
     let helper_ip = Ipv4Addr::new(127, 0, 0, 2);
     let requester = DhtNode::new(DhtConfig {
@@ -71,8 +72,31 @@ async fn keyed_kad_tcp_firewall_round_keeps_helper_key_and_accepts_callback() {
     let requester_task = requester.start();
     let listener = Arc::new(TcpListener::bind((requester_ip, 0)).await.unwrap());
     let tcp_addr = listener.local_addr().unwrap();
+    let mapped_listener = TcpListener::bind((requester_ip, 0)).await.unwrap();
+    let mapped_port = mapped_listener.local_addr().unwrap().port();
+    assert_ne!(mapped_port, tcp_addr.port());
+    let mut forwarder = tokio::spawn(async move {
+        let (mut helper, addr) = mapped_listener.accept().await.unwrap();
+        // The loopback forwarder models destination NAT, retaining the
+        // source IP that the inbound eD2K listener uses for attribution.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::new(addr.ip(), 0)).unwrap();
+        let mut requester = socket.connect(tcp_addr).await.unwrap();
+        tokio::io::copy_bidirectional(&mut helper, &mut requester)
+            .await
+            .unwrap()
+    });
     let firewall = Arc::new(Mutex::new(KadFirewallState::default()));
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let reachability_lease = core.ed2k_reachability_authority.begin_runtime();
+    let mapping_lifetime = Duration::from_secs(60);
+    reachability_lease.writer().set_nat_mapped_ports(
+        NatPortGrant::new(
+            mapped_port,
+            Some(tokio::time::Instant::now() + mapping_lifetime),
+        ),
+        None,
+    );
     let root = unique_runtime_dir("kad-keyed-tcp-recheck");
     let network = test_network_config_with_store(
         &root,
@@ -107,60 +131,79 @@ async fn keyed_kad_tcp_firewall_round_keeps_helper_key_and_accepts_callback() {
         tcp_error_flooder_interval: Duration::from_secs(1),
         tcp_error_flooder_threshold: 1,
     }));
-    let round = async {
-        run_kad_tcp_firewall_check_round(&requester, &listener, &firewall, &network)
+    for expected_port in [mapped_port, tcp_addr.port()] {
+        let completed_at_before = firewall.lock().await.last_tcp_check_completed_at;
+        let round = async {
+            run_kad_tcp_firewall_check_round(
+                &requester,
+                &listener,
+                &firewall,
+                &core.ed2k_reachability,
+                &network,
+            )
             .await
             .unwrap();
-    };
-    let response = async {
-        let received = tokio::time::timeout(Duration::from_secs(2), packets.recv())
-            .await
-            .expect("helper should decode the keyed Kad request")
-            .unwrap();
-        assert_eq!(received.from, requester.bind_addr().unwrap());
-        assert!(received.receiver_verify_key_valid);
-        assert_eq!(received.sender_verify_key, Some(sender_key));
-        let KadPacket::Firewalled2Req(request) = received.packet else {
-            panic!("expected a TCP firewall request");
         };
-        assert_eq!(request.tcp_port, tcp_addr.port());
-        send_kad_firewall_tcp_ack(
-            EgressBinding::new(helper_ip, EgressRoute::DirectSystemRoute),
-            tcp_addr,
-            Ed2kHelloIdentity {
-                user_hash: [0x62; 16],
-                tcp_port: 4662,
-                ..hello_identity
-            },
-            request.user_hash.0,
-            request.connect_options,
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if firewall.lock().await.last_tcp_check_completed_at.is_some() {
-                    break;
+        let response = async {
+            let received = tokio::time::timeout(Duration::from_secs(2), packets.recv())
+                .await
+                .expect("helper should decode the keyed Kad request")
+                .unwrap();
+            assert_eq!(received.from, requester.bind_addr().unwrap());
+            assert!(received.receiver_verify_key_valid);
+            assert_eq!(received.sender_verify_key, Some(sender_key));
+            let KadPacket::Firewalled2Req(request) = received.packet else {
+                panic!("expected a TCP firewall request");
+            };
+            assert_eq!(request.tcp_port, expected_port);
+            send_kad_firewall_tcp_ack(
+                EgressBinding::new(helper_ip, EgressRoute::DirectSystemRoute),
+                SocketAddr::from((requester_ip, request.tcp_port)),
+                Ed2kHelloIdentity {
+                    user_hash: [0x62; 16],
+                    tcp_port: 4662,
+                    ..hello_identity.clone()
+                },
+                request.user_hash.0,
+                request.connect_options,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if firewall.lock().await.last_tcp_check_completed_at != completed_at_before {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            })
+            .await
+            .expect("listener should accept the TCP callback from the probed helper");
+            assert_eq!(
+                firewall.lock().await.last_helper_ip,
+                Some(helper_ip.to_string())
+            );
+            // This regression uses one independent helper. A production open
+            // verdict still requires two, so stop the round after observing proof.
+            firewall.lock().await.cancel_tcp_recheck();
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(round, response)
         })
         .await
-        .expect("listener should accept the TCP callback from the probed helper");
-        assert_eq!(
-            firewall.lock().await.last_helper_ip,
-            Some(helper_ip.to_string())
-        );
-        // This regression uses one independent helper. A production open
-        // verdict still requires two, so stop the round after observing proof.
-        requester.set_running(false);
-    };
-    tokio::time::timeout(Duration::from_secs(8), async {
-        tokio::join!(round, response)
-    })
-    .await
-    .expect("helper should decode the request and complete the TCP callback");
+        .expect("helper should decode the request and complete the TCP callback");
+        if expected_port == mapped_port {
+            let forwarded = tokio::time::timeout(Duration::from_secs(2), &mut forwarder)
+                .await
+                .expect("mapped connection should close")
+                .unwrap();
+            assert!(forwarded.0 > 0 && forwarded.1 > 0);
+            tokio::time::pause();
+            tokio::time::advance(mapping_lifetime).await;
+            tokio::time::resume();
+        }
+    }
     cancel.cancel();
     listener_task.await.unwrap();
     helper_task.abort();

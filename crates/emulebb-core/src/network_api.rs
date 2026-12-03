@@ -1115,6 +1115,7 @@ impl EmulebbCore {
                         dht: dht.clone(),
                         ed2k_listener: Arc::clone(&ed2k_listener),
                         kad_firewall: Arc::clone(&kad_firewall),
+                        reachability: self.ed2k_reachability.clone(),
                         network: network.clone(),
                         shutdown: Arc::clone(&shutdown),
                     },

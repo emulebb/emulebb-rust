@@ -33,6 +33,7 @@ use tokio::{net::TcpListener, sync::Mutex};
 
 use emulebb_ed2k::ed2k_tcp::emule_connect_options;
 use emulebb_ed2k::kad_firewall::KadFirewallState;
+use emulebb_ed2k::reachability::ExternalReachability;
 use emulebb_kad_dht::DhtNode;
 use emulebb_kad_proto::{Ed2kHash, Firewalled2Req, KadPacket};
 
@@ -54,6 +55,7 @@ pub(crate) struct KadTcpFirewallCheckOptions {
     pub(crate) dht: DhtNode,
     pub(crate) ed2k_listener: Arc<TcpListener>,
     pub(crate) kad_firewall: Arc<Mutex<KadFirewallState>>,
+    pub(crate) reachability: ExternalReachability,
     pub(crate) network: Ed2kNetworkConfig,
     pub(crate) shutdown: Arc<AtomicBool>,
 }
@@ -69,6 +71,7 @@ pub(crate) async fn run_kad_tcp_firewall_check_loop(options: KadTcpFirewallCheck
         dht,
         ed2k_listener,
         kad_firewall,
+        reachability,
         network,
         shutdown,
     } = options;
@@ -92,8 +95,14 @@ pub(crate) async fn run_kad_tcp_firewall_check_loop(options: KadTcpFirewallCheck
             continue;
         }
 
-        if let Err(error) =
-            run_kad_tcp_firewall_check_round(&dht, &ed2k_listener, &kad_firewall, &network).await
+        if let Err(error) = run_kad_tcp_firewall_check_round(
+            &dht,
+            &ed2k_listener,
+            &kad_firewall,
+            &reachability,
+            &network,
+        )
+        .await
         {
             tracing::debug!("Kad TCP firewall recheck round failed: {error:#}");
         }
@@ -105,13 +114,14 @@ async fn run_kad_tcp_firewall_check_round(
     dht: &DhtNode,
     ed2k_listener: &Arc<TcpListener>,
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
+    reachability: &ExternalReachability,
     network: &Ed2kNetworkConfig,
 ) -> Result<()> {
-    let tcp_port = ed2k_listener
+    let bound_tcp_port = ed2k_listener
         .local_addr()
         .context("failed to read eD2k listener address for Kad TCP firewall recheck")?
         .port();
-    if tcp_port == 0 {
+    if bound_tcp_port == 0 {
         anyhow::bail!("eD2k listener TCP port is unknown; cannot run TCP firewall recheck");
     }
 
@@ -133,6 +143,8 @@ async fn run_kad_tcp_firewall_check_round(
         dht.udp_probe_binding()
     };
     let current = || dht.is_running() && dht.udp_probe_binding() == binding;
+    // Ask every helper in this round to test the same effective listener port.
+    let tcp_port = reachability.advertised_tcp_port(bound_tcp_port);
 
     // Ask each helper over UDP to TCP-connect back to our listener.
     let mut sent_any = false;
