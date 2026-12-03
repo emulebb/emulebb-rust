@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 use emulebb_kad_proto::Ed2kHash;
 
+/// How long a sent reask stays eligible for a reply.
+pub(super) const REASK_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Local physical availability and the corresponding nonzero wire part count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReaskPartStatusSnapshot {
@@ -36,10 +39,15 @@ pub(crate) struct PendingReask {
     pub request_part_status: Option<ReaskPartStatusSnapshot>,
 }
 
+impl PendingReask {
+    pub(super) fn is_expired(&self, now: Instant, timeout: Duration) -> bool {
+        now.saturating_duration_since(self.sent_at) > timeout
+    }
+}
+
 /// Anti-spoof correlation gate for client-UDP reask replies (eMuleBB
-/// `m_bUDPPending` + `GetDownloadClientByIP_UDP`): a reply
-/// (`OP_REASKACK`/`OP_QUEUEFULL`/`OP_FILENOTFOUND`) is accepted only when a reask
-/// to that `(ip, udp_port)` is outstanding; unsolicited replies are dropped.
+/// `m_bUDPPending`): a reply must match a pending reask at the registered route
+/// selected by the service.
 #[derive(Debug, Default)]
 pub(crate) struct ReaskPendingRegistry {
     pending: HashMap<(Ipv4Addr, u16), PendingReask>,
@@ -98,7 +106,7 @@ impl ReaskPendingRegistry {
         let expired: Vec<(Ipv4Addr, u16)> = self
             .pending
             .iter()
-            .filter(|(_, reask)| now.saturating_duration_since(reask.sent_at) > timeout)
+            .filter(|(_, reask)| reask.is_expired(now, timeout))
             .map(|(endpoint, _)| *endpoint)
             .collect();
         expired

@@ -34,6 +34,7 @@ use super::dispatch::{
     InboundReaskMessage, InboundReaskParseError, classify_inbound_reask_datagram,
 };
 use super::dump::ClientUdpDumpOutcome;
+use super::registry::REASK_REPLY_TIMEOUT;
 use super::service::{
     ReaskIgnoredReason, ReaskInboundOutcome, ReaskService, ReaskTickPacing, TransferReaskInfo,
 };
@@ -412,8 +413,6 @@ pub fn reask_event_channel() -> (ReaskEventSender, ReaskEventReceiver) {
     mpsc::unbounded_channel()
 }
 
-/// How long to wait for a reask reply before counting it a UDP failure.
-const REASK_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the loop checks for due reasks + drains timed-out ones. Sources
 /// reask on the ~29 min `FILE_REASK_TIME` cadence, so a coarse tick suffices.
 const REASK_TICK_INTERVAL: Duration = Duration::from_secs(30);
@@ -1105,6 +1104,7 @@ fn ignored_reason_disposition(
             Some(reason.reason().to_string()),
         ),
         ReaskIgnoredReason::UnregisteredEndpoint
+        | ReaskIgnoredReason::AmbiguousSourceIp
         | ReaskIgnoredReason::MissingSourceSet
         | ReaskIgnoredReason::UnsolicitedReply => (
             ClientUdpDumpOutcome::Ignored,
