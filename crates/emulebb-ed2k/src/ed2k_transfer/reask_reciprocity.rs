@@ -17,7 +17,7 @@ use std::{fmt, time::Duration};
 
 use emulebb_kad_proto::Ed2kHash;
 
-use crate::ed2k_client_udp::codec::{decode_reask_file_ping, split_reask_file_ping};
+use crate::ed2k_client_udp::codec::{decode_reask_file_ping_state, split_reask_file_ping};
 use crate::ed2k_client_udp::outbound::ClientUdpDatagram;
 #[cfg(feature = "packet-diagnostics")]
 use crate::ed2k_client_udp::reciprocity::QUEUE_FULL_MARGIN;
@@ -222,7 +222,7 @@ impl Ed2kTransferRuntime {
         };
         let sender_ip = IpAddr::V4(*v4.ip());
         let sender_udp_port = v4.port();
-        let (file_hash, _) = split_reask_file_ping(body)?;
+        let (file_hash, tail) = split_reask_file_ping(body)?;
         let requested_hex = file_hash.to_string();
 
         // `reqfile != NULL`: we serve the requested file — either a verified
@@ -258,19 +258,15 @@ impl Ed2kTransferRuntime {
             // size (thePrefs.GetQueueSize()), not the structural waiting_capacity.
             let queue_size = queue.config().soft_queue_size;
 
-            if file_shared
+            if let Some(file_size) = file_size
                 && let Some(client) = lookup.client()
                 && client.file_hash.eq_ignore_ascii_case(&requested_hex)
             {
                 // Stock reads extended requester state only for a matching
                 // waiter and uses that client's version for both wire shapes.
-                let ping = decode_reask_file_ping(body, client.udp_version)?;
-                queue.refresh_waiting_reask_state(
-                    client,
-                    ping.part_status,
-                    ping.complete_source_count,
-                    now,
-                );
+                let (part_status, complete_source_count) =
+                    decode_reask_file_ping_state(tail, client.udp_version, Some(file_size))?;
+                queue.refresh_waiting_reask_state(client, part_status, complete_source_count, now);
             }
             (lookup, waiting_user_count, queue_size)
         };

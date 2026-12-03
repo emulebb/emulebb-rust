@@ -6,6 +6,24 @@ use std::time::{Duration, Instant};
 
 use emulebb_kad_proto::Ed2kHash;
 
+/// Local physical availability and the corresponding nonzero wire part count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReaskPartStatusSnapshot {
+    pub physical_parts: Vec<bool>,
+    pub wire_part_count: usize,
+}
+
+impl ReaskPartStatusSnapshot {
+    pub(crate) fn new(file_size: Option<u64>, physical_parts: &[bool]) -> Self {
+        Self {
+            physical_parts: physical_parts.to_vec(),
+            wire_part_count: file_size.map_or(physical_parts.len(), |size| {
+                usize::from(crate::ed2k_transfer::ed2k_part_count(size))
+            }),
+        }
+    }
+}
+
 /// One outstanding reask awaiting a reply, keyed by the source's UDP endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingReask {
@@ -15,7 +33,7 @@ pub(crate) struct PendingReask {
     pub peer_udp_version: u8,
     /// Our part-status snapshot from the exact request. It supplies both the
     /// expected V4 ACK part count and the local side of the usefulness verdict.
-    pub request_part_status: Option<Vec<bool>>,
+    pub request_part_status: Option<ReaskPartStatusSnapshot>,
 }
 
 /// Anti-spoof correlation gate for client-UDP reask replies (eMuleBB
@@ -42,7 +60,7 @@ impl ReaskPendingRegistry {
         udp_port: u16,
         file_hash: Ed2kHash,
         peer_udp_version: u8,
-        request_part_status: Option<Vec<bool>>,
+        request_part_status: Option<ReaskPartStatusSnapshot>,
         now: Instant,
     ) {
         self.pending.insert(
@@ -117,11 +135,12 @@ mod tests {
         // Unsolicited reply (no pending reask) -> dropped.
         assert!(registry.take_reply(ip, 4672).is_none());
         // After marking a reask outstanding, the matching reply is accepted once.
-        registry.mark_sent(ip, 4672, hash(), 4, Some(vec![true, false, true]), now);
+        let snapshot = ReaskPartStatusSnapshot::new(None, &[true, false, true]);
+        registry.mark_sent(ip, 4672, hash(), 4, Some(snapshot.clone()), now);
         assert!(registry.is_pending(ip, 4672));
         let accepted = registry.take_reply(ip, 4672).expect("pending reply");
         assert_eq!(accepted.file_hash, hash());
-        assert_eq!(accepted.request_part_status, Some(vec![true, false, true]));
+        assert_eq!(accepted.request_part_status, Some(snapshot));
         // A second reply for the same endpoint is now unsolicited.
         assert!(registry.take_reply(ip, 4672).is_none());
         assert_eq!(registry.len(), 0);

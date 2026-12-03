@@ -1242,7 +1242,7 @@ fn apply_reask_command(
 fn settle_reask_send<E>(
     service: &mut ReaskService,
     source_endpoint: (Ipv4Addr, u16),
-    request_part_status: Option<Vec<bool>>,
+    request_part_status: Option<super::registry::ReaskPartStatusSnapshot>,
     result: Result<(), E>,
     sent_at: Instant,
 ) -> Result<bool, E> {

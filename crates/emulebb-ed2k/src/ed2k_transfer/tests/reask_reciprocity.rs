@@ -10,7 +10,9 @@ use emulebb_kad_proto::Ed2kHash;
 use crate::ed2k_client_udp::codec::OP_QUEUEFULL;
 use crate::ed2k_client_udp::codec::{OP_FILENOTFOUND, OP_REASKACK, encode_reask_file_ping};
 use crate::ed2k_client_udp::dispatch::{InboundReaskMessage, parse_inbound_reask_datagram};
-use crate::ed2k_transfer::{Ed2kSharedEntry, Ed2kTransferRuntime, Ed2kUploadPeerIdentity};
+use crate::ed2k_transfer::{
+    ED2K_PART_SIZE, Ed2kSharedEntry, Ed2kTransferRuntime, Ed2kUploadPeerIdentity,
+};
 use crate::paths::unique_test_dir;
 
 use super::upload_queue_support::{one_slot_config, upload_peer};
@@ -23,7 +25,7 @@ fn shared_entry(file_hash: &Ed2kHash) -> Ed2kSharedEntry {
     Ed2kSharedEntry {
         file_hash: file_hash.to_string(),
         display_name: "Sample.Transfer.iso".to_string(),
-        file_size: 9_728_000,
+        file_size: ED2K_PART_SIZE + 1,
         verified_complete: true,
         verified_ranges: Vec::new(),
         compatibility_hint: false,
@@ -229,7 +231,7 @@ async fn reciprocity_uses_the_waiter_version_for_the_request_and_ack() {
         waiter.udp_version = version;
         let (_waiting, _) = runtime.begin_upload_session(waiter, &file_hash).await;
 
-        let ping = encode_reask_file_ping(None, &file_hash, Some(&[true, false, true]), 9, version);
+        let ping = encode_reask_file_ping(None, &file_hash, Some(&[true, false]), 9, version);
         let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), peer_udp_port);
         let reply = runtime
             .reask_reciprocity_reply(&ping, from, OUR_PUBLIC_IP)
@@ -252,12 +254,80 @@ async fn reciprocity_uses_the_waiter_version_for_the_request_and_ack() {
             .expect("reasking waiter");
         assert_eq!(
             reasker.requester_part_status,
-            (version == 4).then_some(vec![true, false, true])
+            (version == 4).then_some(vec![true, false])
         );
         assert_eq!(
             reasker.requester_complete_source_count,
             (version >= 3).then_some(9)
         );
+    }
+}
+
+#[tokio::test]
+async fn reciprocity_acks_mismatched_part_counts_without_retaining_requester_state() {
+    for physical_count in [2usize, 8] {
+        let root = unique_test_dir("ed2k-reask-reciprocity-bad-part-count");
+        let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        runtime.configure_upload_queue(one_slot_config()).await;
+        let file_hash = Ed2kHash::from_bytes([0xAB; 16]);
+        let file_size = physical_count as u64 * ED2K_PART_SIZE;
+        runtime
+            .shared_catalog()
+            .write()
+            .await
+            .push(Ed2kSharedEntry {
+                file_size,
+                ..shared_entry(&file_hash)
+            });
+        let (_granted, _) = runtime
+            .begin_upload_session(upload_peer(1, 0x11, 0x0A00_0001), &file_hash)
+            .await;
+        let port = 4672;
+        let waiter = reasking_peer(port);
+        let from = SocketAddr::new(waiter.ip, port);
+        let (_waiting, _) = runtime.begin_upload_session(waiter, &file_hash).await;
+        let requester_parts = vec![true; physical_count];
+        let valid = encode_reask_file_ping(
+            Some(file_size),
+            &file_hash,
+            Some(&requester_parts),
+            9,
+            PEER_UDP_VERSION,
+        );
+        let wrong = encode_reask_file_ping(
+            None,
+            &file_hash,
+            Some(&requester_parts),
+            9,
+            PEER_UDP_VERSION,
+        );
+        for (ping, expected) in [(&valid, Some(requester_parts.clone())), (&wrong, None)] {
+            let reply = runtime
+                .reask_reciprocity_reply(ping, from, OUR_PUBLIC_IP)
+                .await
+                .unwrap()
+                .expect("matched waiter still receives its ACK");
+            assert!(matches!(
+                parse_inbound_reask_datagram(
+                    &reply.bytes,
+                    OUR_PUBLIC_IP,
+                    &PEER_USER_HASH,
+                    PEER_UDP_VERSION,
+                ),
+                Some(InboundReaskMessage::Ack(ack)) if ack.queue_position == 1
+            ));
+            let waiting = runtime
+                .upload_queue_snapshot()
+                .await
+                .into_iter()
+                .find(|entry| entry.udp_port == Some(port))
+                .unwrap();
+            assert_eq!(
+                waiting.requester_complete_source_count,
+                expected.as_ref().map(|_| 9)
+            );
+            assert_eq!(waiting.requester_part_status, expected);
+        }
     }
 }
 

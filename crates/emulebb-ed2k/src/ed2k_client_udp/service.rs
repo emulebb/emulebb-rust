@@ -336,7 +336,7 @@ impl ReaskService {
     pub(crate) fn mark_reask_sent(
         &mut self,
         source_endpoint: (Ipv4Addr, u16),
-        request_part_status: Option<Vec<bool>>,
+        request_part_status: Option<super::registry::ReaskPartStatusSnapshot>,
         now: Instant,
     ) -> bool {
         let Some(file_hash) = self.endpoint_index.get(&source_endpoint).copied() else {
@@ -432,11 +432,10 @@ impl ReaskService {
             }
         };
 
-        let request_part_status = pending.and_then(|pending| pending.request_part_status.clone());
-        let (file_hash, set) = reply_route.expect("decoded reask reply has a route");
+        let snapshot = pending.and_then(|pending| pending.request_part_status.as_ref());
         if let Some(part_status) = ack_part_status.as_ref()
             && let (Some(expected), Some(actual)) = (
-                request_part_status.as_deref().map(<[bool]>::len),
+                snapshot.map(|snapshot| snapshot.wire_part_count),
                 part_status.wire_part_count(),
             )
             && actual != 0
@@ -449,6 +448,8 @@ impl ReaskService {
                 },
             ));
         }
+        let request_part_status = snapshot.map(|snapshot| snapshot.physical_parts.clone());
+        let (file_hash, set) = reply_route.expect("decoded reask reply has a route");
         // Capture the lease key BEFORE applying the reply: `DropSource` removes
         // the source from the set, taking its TCP lease endpoint with it.
         let lease_endpoint = set

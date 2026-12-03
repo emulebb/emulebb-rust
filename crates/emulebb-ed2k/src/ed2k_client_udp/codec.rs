@@ -236,11 +236,42 @@ pub(crate) fn encode_reask_file_ping(
 /// Decodes an `OP_REASKFILEPING` body. `sender_udp_version` is the *peer's*
 /// advertised UDP version (learned at hello time).
 pub(crate) fn decode_reask_file_ping(body: &[u8], sender_udp_version: u8) -> Result<ReaskFilePing> {
-    let (file_hash, mut rest) = split_reask_file_ping(body)?;
+    let (file_hash, tail) = split_reask_file_ping(body)?;
+    let (part_status, complete_source_count) =
+        decode_reask_file_ping_state(tail, sender_udp_version, None)?;
+    Ok(ReaskFilePing {
+        file_hash,
+        part_status,
+        complete_source_count,
+    })
+}
+
+pub(crate) fn decode_reask_file_ping_state(
+    mut rest: &[u8],
+    sender_udp_version: u8,
+    file_size: Option<u64>,
+) -> Result<(Option<Vec<bool>>, Option<u16>)> {
     let mut part_status = None;
     if sender_udp_version > 3 {
+        if let Some(file_size) = file_size {
+            let Some(count) = rest.first_chunk::<2>() else {
+                bail!("short reask partstatus header");
+            };
+            let count = u16::from_le_bytes(*count);
+            // Stock clears the old requester state and stops reading extended
+            // info on a count mismatch, but still refreshes the queue and ACKs.
+            if count != 0 && count != crate::ed2k_transfer::ed2k_part_count(file_size) {
+                return Ok((None, None));
+            }
+        }
         let (bitmap, tail, _) = decode_part_status(rest, size_of::<u16>())?;
         part_status = bitmap;
+        if let (Some(parts), Some(file_size)) = (&mut part_status, file_size) {
+            let physical_parts = file_size.div_ceil(crate::ed2k_transfer::ED2K_PART_SIZE);
+            if let Ok(physical_parts) = usize::try_from(physical_parts) {
+                parts.truncate(physical_parts);
+            }
+        }
         rest = tail;
     }
     let mut complete_source_count = None;
@@ -250,11 +281,7 @@ pub(crate) fn decode_reask_file_ping(body: &[u8], sender_udp_version: u8) -> Res
         }
         complete_source_count = Some(u16::from_le_bytes([rest[0], rest[1]]));
     }
-    Ok(ReaskFilePing {
-        file_hash,
-        part_status,
-        complete_source_count,
-    })
+    Ok((part_status, complete_source_count))
 }
 
 pub(crate) fn split_reask_file_ping(body: &[u8]) -> Result<(Ed2kHash, &[u8])> {

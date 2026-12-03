@@ -164,7 +164,8 @@ impl ReaskSourceSet {
                 source_endpoint: (ip, udp_port),
                 destination,
                 datagram,
-                request_part_status: our_part_status.map(<[bool]>::to_vec),
+                request_part_status: our_part_status
+                    .map(|parts| super::registry::ReaskPartStatusSnapshot::new(file_size, parts)),
                 #[cfg(feature = "packet-diagnostics")]
                 diagnostic_identity: source.diagnostic_identity(),
             });
@@ -179,7 +180,7 @@ impl ReaskSourceSet {
         &mut self,
         ip: Ipv4Addr,
         udp_port: u16,
-        request_part_status: Option<Vec<bool>>,
+        request_part_status: Option<super::registry::ReaskPartStatusSnapshot>,
         now: Instant,
     ) -> bool {
         if self.pending.is_pending(ip, udp_port) {

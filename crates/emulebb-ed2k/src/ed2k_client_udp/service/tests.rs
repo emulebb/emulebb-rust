@@ -240,6 +240,82 @@ fn rank_only_ack_uses_the_version_of_the_pending_source() {
 }
 
 #[test]
+fn exact_boundary_ack_matches_the_sent_wire_count() {
+    use crate::ed2k_transfer::ED2K_PART_SIZE;
+
+    let (_store, token) = admitted_job();
+    let now = Instant::now();
+    let target = OutboundReaskTarget {
+        dest_user_hash: OUR_HASH,
+        our_public_ip: peer_v4().0.octets(),
+        obfuscate: false,
+    };
+    for (physical_count, buddy_relay, wide_bitmap) in [
+        (2, false, false),
+        (2, true, false),
+        (8, false, false),
+        (8, true, true),
+    ] {
+        let (mut svc, _reachability) = service();
+        let buddy = (Ipv4Addr::new(203, 0, 113, 80), 5000);
+        svc.register_source(
+            file_hash(),
+            ReaskSource::new(token, peer_v4(), file_hash(), 4, now).with_buddy(
+                buddy_relay,
+                buddy_relay.then_some(buddy),
+                buddy_relay.then_some([0x99; 16]),
+            ),
+        );
+        let size = physical_count as u64 * ED2K_PART_SIZE;
+        let local_parts = vec![false; physical_count];
+        let offered = svc.tick(now, Duration::from_secs(20), |_| TransferReaskInfo {
+            file_size: Some(size),
+            part_status: Some(local_parts.clone()),
+            complete_source_count: 0,
+        });
+        let send = &offered.send[0];
+        let dest = if buddy_relay {
+            SocketAddr::new(buddy.0.into(), buddy.1)
+        } else {
+            peer_addr()
+        };
+        assert_eq!(send.destination, dest);
+        assert!(svc.mark_reask_sent(send.source_endpoint, send.request_part_status.clone(), now));
+
+        let remote_parts = vec![true; physical_count];
+        let invalid = build_reask_ack_datagram(Some(&remote_parts), 12, 4, &target);
+        assert!(matches!(
+            svc.handle_inbound(&invalid, peer_addr(), now),
+            ReaskInboundOutcome::Ignored(ReaskIgnoredReason::Parse(
+                InboundReaskParseError::Malformed { .. }
+            ))
+        ));
+
+        let mut valid = super::super::outbound::build_reask_ack_packet(
+            Some(size),
+            Some(&remote_parts),
+            12,
+            4,
+            &target,
+        )
+        .bytes;
+        if wide_bitmap {
+            // Some writers store the virtual EOF bit in an extra byte.
+            valid.insert(valid.len() - size_of::<u16>(), 1);
+        }
+        assert!(matches!(
+            svc.handle_inbound(&valid, peer_addr(), now),
+            ReaskInboundOutcome::RoutedReply {
+                ack_part_status: Some(status),
+                request_part_status: Some(sent_parts),
+                action: ReaskAction::UpdatedRank(12),
+                ..
+            } if status.wire_part_count() == Some(physical_count + 1) && sent_parts == local_parts
+        ));
+    }
+}
+
+#[test]
 fn v4_ack_rejects_a_nonzero_part_count_mismatch_without_consuming_pending() {
     let now = Instant::now();
     let (mut svc, _reachability) = service();

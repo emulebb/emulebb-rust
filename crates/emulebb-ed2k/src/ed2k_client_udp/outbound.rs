@@ -47,7 +47,7 @@ pub(crate) struct ReaskSend {
     /// Part-status snapshot used to build this request. Stored with the pending
     /// gate only after the socket accepts the send, so ACK validation and state
     /// application are causal to these exact request bytes.
-    pub request_part_status: Option<Vec<bool>>,
+    pub request_part_status: Option<super::registry::ReaskPartStatusSnapshot>,
     #[cfg(feature = "packet-diagnostics")]
     pub diagnostic_identity: ReaskDiagnosticIdentity,
 }

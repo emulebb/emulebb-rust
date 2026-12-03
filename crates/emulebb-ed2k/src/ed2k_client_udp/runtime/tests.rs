@@ -47,7 +47,8 @@ async fn retirement_receipt_removes_only_its_execution_sources_and_reply_gates()
             hash,
             ReaskSource::new(token, endpoint, hash, 4, now).with_lease_endpoint((endpoint.0, 4662)),
         );
-        assert!(svc.mark_reask_sent(endpoint, Some(vec![false]), now));
+        let status = super::super::registry::ReaskPartStatusSnapshot::new(None, &[false]);
+        assert!(svc.mark_reask_sent(endpoint, Some(status), now));
     }
     let (handle, mut commands) = reask_command_channel();
     let retirement = tokio::spawn(async move { handle.retire_execution(old).await });
