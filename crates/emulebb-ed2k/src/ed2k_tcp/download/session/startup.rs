@@ -361,4 +361,58 @@ mod tests {
             PeerSourceExchangeRequest::None
         );
     }
+
+    #[test]
+    fn legacy_info_keeps_negotiated_sx2_and_updates_udp_by_tag_presence() {
+        use crate::ed2k_tcp::hello::decode_emule_info_profile;
+        use crate::ed2k_tcp::{EMULE_PROTOCOL_VERSION, ET_UDPPORT, ET_UDPVER, TAGTYPE_UINT16};
+
+        let mut session = state(false, true, true);
+        let initial = crate::ed2k_tcp::encode_emule_info_request(41000);
+        super::super::apply_emule_info_profile(
+            &mut session,
+            decode_emule_info_profile(&initial[6..]).unwrap(),
+        );
+        for (protocol, fields, expected) in [
+            (EMULE_PROTOCOL_VERSION, None, (41000, 4)),
+            (EMULE_PROTOCOL_VERSION, Some((42000u16, 3u16)), (42000, 3)),
+            (0xff, Some((0, 0)), (42000, 3)),
+            (EMULE_PROTOCOL_VERSION, Some((0, 0)), (0, 0)),
+        ] {
+            let mut info = vec![
+                0x30,
+                protocol,
+                if fields.is_some() { 2 } else { 0 },
+                0,
+                0,
+                0,
+            ];
+            if let Some((port, version)) = fields {
+                for (tag, value) in [(ET_UDPPORT, port), (ET_UDPVER, version)] {
+                    info.extend_from_slice(&[TAGTYPE_UINT16, 1, 0, tag]);
+                    info.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            super::super::apply_emule_info_profile(
+                &mut session,
+                decode_emule_info_profile(&info).unwrap(),
+            );
+            assert_eq!((session.peer_udp_port, session.peer_udp_version), expected);
+            assert_eq!(
+                crate::ed2k_client_udp::udp_reask_eligible(
+                    session.peer_udp_port,
+                    session.peer_udp_version,
+                    true,
+                    false,
+                    false,
+                    false,
+                ),
+                expected.0 != 0 && expected.1 != 0,
+            );
+            assert_eq!(
+                source_exchange_request_for_peer(&session),
+                PeerSourceExchangeRequest::V2
+            );
+        }
+    }
 }

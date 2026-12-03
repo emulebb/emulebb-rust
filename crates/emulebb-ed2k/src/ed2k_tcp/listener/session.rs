@@ -1191,31 +1191,17 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     }
                 }
             }
-            (OP_EMULEPROT, OP_EMULEINFO) => {
-                debug!(
-                    "received eMule OP_EMULEINFO from {peer_addr} transport={}",
-                    transport.mode.as_str()
-                );
-                // Capture the peer's advertised eD2k UDP version + port so a later
-                // UDP reask reply (OP_REASKACK) can gate its leading partstatus on
-                // the peer's udp_version, mirroring eMule's GetUDPVersion() > 3.
+            (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
                 if let Ok(profile) = decode_emule_info_profile(&packet.payload) {
                     peer_extended_requests.apply_info(&profile);
+                    profile.apply_upload_info(
+                        &mut peer_upload_identity,
+                        peer_extended_requests,
+                        &mut peer_accept_comment_version,
+                    );
                     if let Some(secure_ident) = profile.secure_ident {
                         peer_secure_ident.peer_sec_ident = secure_ident;
                         peer_supports_secure_ident = secure_ident != 0;
-                    }
-                    peer_upload_identity.udp_version = profile.udp_version;
-                    if peer_upload_identity.udp_port.is_none() && profile.udp_port != 0 {
-                        peer_upload_identity.udp_port = Some(profile.udp_port);
-                    }
-                    profile.apply_upload_version(&mut peer_upload_identity);
-                    peer_upload_identity.is_emule_client = true;
-                    // OP_EMULEINFO can also advertise comment acceptance (oracle
-                    // BaseClient.cpp ProcessMuleInfoPacket m_byAcceptCommentVer);
-                    // honour it without downgrading a higher hello-advertised one.
-                    if profile.accepts_comments && peer_accept_comment_version == 0 {
-                        peer_accept_comment_version = 1;
                     }
                 } else {
                     valid_buddy_activity = false;
@@ -1223,29 +1209,12 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 let _ = upload_queue
                     .refresh_peer_state(transfer_runtime, &peer_upload_identity)
                     .await;
-                let reply = encode_emule_info_answer(reachability.advertised_udp_port(kad_udp_port));
-                transport
-                    .write_all_diagnostic("listener", peer_addr, "emule_info_answer", &reply)
-                    .await
-                    .with_context(|| format!("failed to send OP_EMULEINFOANSWER to {peer_addr}"))?;
-            }
-            (OP_EMULEPROT, OP_EMULEINFOANSWER) => {
-                debug!(
-                    "received eMule OP_EMULEINFOANSWER from {peer_addr} transport={}",
-                    transport.mode.as_str()
-                );
-                if let Ok(profile) = decode_emule_info_profile(&packet.payload) {
-                    peer_extended_requests.apply_info(&profile);
-                    if let Some(secure_ident) = profile.secure_ident {
-                        peer_secure_ident.peer_sec_ident = secure_ident;
-                        peer_supports_secure_ident = secure_ident != 0;
-                    }
-                    profile.apply_upload_version(&mut peer_upload_identity);
-                    let _ = upload_queue
-                        .refresh_peer_state(transfer_runtime, &peer_upload_identity)
-                        .await;
-                } else {
-                    valid_buddy_activity = false;
+                if packet.opcode == OP_EMULEINFO {
+                    let reply = encode_emule_info_answer(reachability.advertised_udp_port(kad_udp_port));
+                    transport
+                        .write_all_diagnostic("listener", peer_addr, "emule_info_answer", &reply)
+                        .await
+                        .with_context(|| format!("failed to send OP_EMULEINFOANSWER to {peer_addr}"))?;
                 }
             }
             (OP_EMULEPROT, OP_SECIDENTSTATE) => {

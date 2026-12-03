@@ -82,27 +82,30 @@ fn apply_emule_info_profile(
     session_state: &mut DownloadSessionState,
     profile: DecodedEmuleInfoProfile,
 ) {
+    if !profile.supported_protocol {
+        return;
+    }
     session_state.extended_requests.apply_info(&profile);
-    session_state.remote_source_exchange_version = profile.source_exchange_version;
-    session_state.remote_supports_source_exchange = profile.supports_source_exchange;
-    session_state.remote_supports_source_exchange2 = false;
+    // Legacy INFO only describes SX1. SX2 remains owned by HELLO.
+    if let Some(version) = profile.source_exchange_version_update(session_state.extended_requests) {
+        session_state.remote_source_exchange_version = version;
+        session_state.remote_supports_source_exchange = version != 0;
+    }
     if let Some(secure_ident) = profile.secure_ident {
         session_state.peer_secure_ident.peer_sec_ident = secure_ident;
         session_state.remote_supports_secure_ident = secure_ident != 0;
     }
+    if let Some(port) = profile.udp_port_update(session_state.extended_requests) {
+        session_state.peer_udp_port = port;
+    }
+    if let Some(version) = profile.udp_version {
+        session_state.peer_udp_version = version;
+    }
     tracing::debug!(
-        "applied OP_EMULEINFO profile: udp_port={} udp_version={}",
-        profile.udp_port,
-        profile.udp_version,
+        udp_port = session_state.peer_udp_port,
+        udp_version = session_state.peer_udp_version,
+        "applied eMule INFO capabilities"
     );
-    // The hello normally carries both values. Let OP_EMULEINFO fill a missing
-    // port and confirm or refine a non-zero UDP version when the peer sends it.
-    if profile.udp_port != 0 {
-        session_state.peer_udp_port = profile.udp_port;
-    }
-    if profile.udp_version != 0 {
-        session_state.peer_udp_version = profile.udp_version;
-    }
 }
 
 fn check_queue_rank_flood(
@@ -937,34 +940,27 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     }
                     session_state.queued_until = None;
                 }
-                (OP_EMULEPROT, OP_EMULEINFO) => {
-                    let emule_info_profile = decode_emule_info_profile(&packet.payload)?;
+                (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
+                    let profile = decode_emule_info_profile(&packet.payload)?;
+                    apply_emule_info_profile(&mut session_state, profile);
                     if let Some(upload_facet) = upload_facet.as_deref_mut() {
                         upload_facet
-                            .apply_emule_info(transfer_runtime, &emule_info_profile)
+                            .apply_emule_info(transfer_runtime, &profile, session_state.extended_requests)
                             .await;
                     }
-                    apply_emule_info_profile(&mut session_state, emule_info_profile);
-                    transport
-                        .write_all_diagnostic(
-                            "native_download",
-                            peer_addr,
-                            "emule_info_answer",
-                            &encode_emule_info_answer(hello_identity.udp_port),
-                        )
-                        .await
-                        .with_context(|| {
-                            format!("failed to send OP_EMULEINFOANSWER to {peer_addr}")
-                        })?;
-                }
-                (OP_EMULEPROT, OP_EMULEINFOANSWER) => {
-                    let emule_info_profile = decode_emule_info_profile(&packet.payload)?;
-                    if let Some(upload_facet) = upload_facet.as_deref_mut() {
-                        upload_facet
-                            .apply_emule_info(transfer_runtime, &emule_info_profile)
-                            .await;
+                    if packet.opcode == OP_EMULEINFO {
+                        transport
+                            .write_all_diagnostic(
+                                "native_download",
+                                peer_addr,
+                                "emule_info_answer",
+                                &encode_emule_info_answer(hello_identity.udp_port),
+                            )
+                            .await
+                            .with_context(|| {
+                                format!("failed to send OP_EMULEINFOANSWER to {peer_addr}")
+                            })?;
                     }
-                    apply_emule_info_profile(&mut session_state, emule_info_profile);
                 }
                 (OP_EMULEPROT, OP_SECIDENTSTATE) => {
                     secure_ident::handle_secident_state(

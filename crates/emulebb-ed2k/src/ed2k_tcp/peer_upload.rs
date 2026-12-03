@@ -19,7 +19,7 @@ use super::{
     decode_exact_file_hash_payload, decode_optional_file_hash_payload,
     dump::dump_ed2k_tcp_listener_meta,
     established_peer::EstablishedPeerIdentity,
-    hello::{DecodedEmuleInfoProfile, DecodedHelloProfile},
+    hello::{DecodedEmuleInfoProfile, DecodedHelloProfile, ExtendedRequestNegotiation},
     listener::session::{
         PeerHelloStateRefs, apply_peer_hello_profile,
         shared_file::{
@@ -133,18 +133,15 @@ impl PeerUploadFacet {
         &mut self,
         transfer_runtime: &Ed2kTransferRuntime,
         profile: &DecodedEmuleInfoProfile,
+        requests: ExtendedRequestNegotiation,
     ) {
-        self.peer_upload_identity.udp_version = profile.udp_version;
-        if self.peer_upload_identity.udp_port.is_none() && profile.udp_port != 0 {
-            self.peer_upload_identity.udp_port = Some(profile.udp_port);
-        }
-        profile.apply_upload_version(&mut self.peer_upload_identity);
-        self.peer_upload_identity.is_emule_client = true;
+        profile.apply_upload_info(
+            &mut self.peer_upload_identity,
+            requests,
+            &mut self.peer_accept_comment_version,
+        );
         if let Some(secure_ident) = profile.secure_ident {
             self.peer_supports_secure_ident = secure_ident != 0;
-        }
-        if profile.accepts_comments && self.peer_accept_comment_version == 0 {
-            self.peer_accept_comment_version = 1;
         }
         let _ = self
             .upload_queue
