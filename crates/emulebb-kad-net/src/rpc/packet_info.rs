@@ -103,9 +103,6 @@ pub(super) fn should_learn_sender_verify_key(opcode_value: u8) -> bool {
     matches!(
         opcode_value,
         opcode::BOOTSTRAP_REQ
-            | opcode::HELLO_REQ
-            | opcode::HELLO_RES
-            | opcode::HELLO_RES_ACK
             | opcode::REQ
             | opcode::SEARCH_KEY_REQ
             | opcode::SEARCH_SOURCE_REQ

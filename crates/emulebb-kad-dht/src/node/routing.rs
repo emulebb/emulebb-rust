@@ -1,6 +1,7 @@
 use super::{DhtNode, contact_helpers::addr_from_contact};
 use crate::error::DhtError;
 use crate::types::{FirewallCheckHelper, HelloPeerMetadata, parse_hello_peer_metadata};
+use emulebb_kad_net::KadReplyTarget;
 use emulebb_kad_proto::{KadUdpKey, NodeId, Tag};
 use emulebb_kad_routing::{
     Contact, RoutingError, RoutingSplitDeniedReason, RoutingSubnetLimitScope,
@@ -36,6 +37,8 @@ pub enum HelloRoutingUnchangedReason {
     NonIpv4Source,
     /// Stock excludes UDP-firewalled peers from routing admission.
     UdpFirewalled,
+    /// The UDP key binding changed while this packet was queued.
+    StaleKeyBinding,
 }
 
 /// Parsed HELLO metadata and its independent routing-table outcome.
@@ -123,30 +126,32 @@ impl DhtNode {
     async fn add_contact_with_mutation(
         &self,
         contact: Contact,
+        observed_hello_addr: Option<SocketAddr>,
     ) -> Result<(HelloRoutingMutation, bool), RoutingError> {
         let mut contact = contact;
         let addr = addr_from_contact(&contact);
-        if contact.udp_key == KadUdpKey::ZERO
+        if observed_hello_addr.is_none()
+            && contact.udp_key == KadUdpKey::ZERO
             && let Some(known_udp_key) = self.known_peer_key(addr)
             && let Some(public_ip) = self.public_ip_for_udp_keys()
         {
             contact.udp_key = known_udp_key;
             contact.udp_key_ip = Some(public_ip);
         }
-        self.inner.rpc.register_peer_identity(addr, contact.id);
-        self.inner
-            .rpc
-            .register_peer_version(addr, contact.kad_version);
-        if self.udp_key_matches_public_ip(contact.udp_key, contact.udp_key_ip) {
-            self.inner
-                .rpc
-                .register_peer_key(addr, contact.udp_key.value());
-        }
         let contact_id = contact.id;
         let contact_ip = contact.ip;
         let contact_udp_port = contact.udp_port;
         let mut routing_table = self.inner.routing_table.lock().await;
-        let contact_existed = routing_table.get(&contact_id).is_some();
+        let existing = routing_table.get(&contact_id);
+        if observed_hello_addr.is_some()
+            && existing.is_some_and(|stored| {
+                self.udp_key_matches_public_ip(stored.udp_key, stored.udp_key_ip)
+                    && stored.udp_key != contact.udp_key
+            })
+        {
+            return Err(RoutingError::SenderKeyMismatch);
+        }
+        let contact_existed = existing.is_some();
         match routing_table.add_contact(contact) {
             Ok(()) => {
                 let mutation = if contact_existed {
@@ -154,10 +159,21 @@ impl DhtNode {
                 } else {
                     HelloRoutingMutation::Inserted
                 };
-                let verified = routing_table
-                    .get(&contact_id)
-                    .is_some_and(|contact| contact.verified);
-                Ok((mutation, verified))
+                let admitted = routing_table.get(&contact_id).expect("contact admitted");
+                for addr in
+                    std::iter::once(addr).chain(observed_hello_addr.filter(|&peer| peer != addr))
+                {
+                    self.inner.rpc.register_peer_identity(addr, admitted.id);
+                    self.inner
+                        .rpc
+                        .register_peer_version(addr, admitted.kad_version);
+                }
+                if self.udp_key_matches_public_ip(admitted.udp_key, admitted.udp_key_ip) {
+                    self.inner
+                        .rpc
+                        .register_peer_key(addr, admitted.udp_key.value());
+                }
+                Ok((mutation, admitted.verified))
             }
             Err(error) => {
                 log_routing_rejection(&error, contact_id, contact_ip, contact_udp_port);
@@ -168,7 +184,7 @@ impl DhtNode {
 
     /// Upsert a single contact into the routing table.
     pub async fn add_contact(&self, contact: Contact) -> Result<(), DhtError> {
-        self.add_contact_with_mutation(contact)
+        self.add_contact_with_mutation(contact, None)
             .await
             .map(|_| ())
             .map_err(DhtError::from)
@@ -330,13 +346,14 @@ impl DhtNode {
     /// Parse HELLO metadata and report its routing-table mutation independently.
     pub async fn add_contact_from_hello(
         &self,
-        from: SocketAddr,
+        datagram: KadReplyTarget,
         node_id: NodeId,
         tcp_port: u16,
         version: u8,
         tags: &[Tag],
         receiver_verify_key_valid: bool,
     ) -> HelloRoutingOutcome {
+        let from = datagram.addr();
         let mut metadata = parse_hello_peer_metadata(tags);
         if version < 8 {
             metadata.requests_hello_res_ack = false;
@@ -383,16 +400,31 @@ impl DhtNode {
         contact.tcp_firewalled = metadata.tcp_firewalled;
         contact.requests_hello_res_ack = metadata.requests_hello_res_ack;
         contact.received_hello_packet = true;
+        // Keep the packet epoch, public address, routing update and key publication
+        // on the same binding, even when the HELLO waited for the routing lock.
+        let _binding = self.inner.key_binding_gate.lock().await;
+        if !self.inner.rpc.datagram_key_epoch_matches(datagram) {
+            return HelloRoutingOutcome {
+                metadata,
+                contact_verified: false,
+                mutation: HelloRoutingMutation::Unchanged(
+                    HelloRoutingUnchangedReason::StaleKeyBinding,
+                ),
+            };
+        }
         contact.verified = receiver_verify_key_valid;
-        if let Some(known_udp_key) = self.known_peer_key(from) {
-            contact.udp_key = known_udp_key;
-            contact.udp_key_ip = self.public_ip_for_udp_keys();
+        if let Some(public_ip) = self.public_ip_for_udp_keys()
+            && let Some(key) = datagram.receiver_key()
+        {
+            contact.udp_key = KadUdpKey::new(key);
+            contact.udp_key_ip = Some(public_ip);
         }
 
-        let (mutation, contact_verified) = match self.add_contact_with_mutation(contact).await {
-            Ok(outcome) => outcome,
-            Err(error) => (HelloRoutingMutation::Rejected(error), false),
-        };
+        let (mutation, contact_verified) =
+            match self.add_contact_with_mutation(contact, Some(from)).await {
+                Ok(outcome) => outcome,
+                Err(error) => (HelloRoutingMutation::Rejected(error), false),
+            };
         HelloRoutingOutcome {
             metadata,
             mutation,
@@ -408,7 +440,10 @@ fn log_routing_rejection(
     contact_udp_port: u16,
 ) {
     match error {
-        RoutingError::Sealed => {}
+        RoutingError::Sealed
+        | RoutingError::SenderKeyMismatch
+        | RoutingError::HelloVersionRegression
+        | RoutingError::LegacyHelloChanged => {}
         RoutingError::SubnetLimitExceeded { prefix, scope } => {
             log_subnet_limit_rejection(contact_id, contact_ip, contact_udp_port, *prefix, scope);
         }
@@ -525,7 +560,7 @@ mod tests {
 
         let outcome = dht
             .add_contact_from_hello(
-                "198.51.100.22:41002".parse().unwrap(),
+                KadReplyTarget::plaintext("198.51.100.22:41002".parse().unwrap()),
                 node_id,
                 41001,
                 10,
@@ -571,7 +606,7 @@ mod tests {
         // KADMISCOPTIONS bit0 set => UDP firewalled.
         let outcome = dht
             .add_contact_from_hello(
-                "198.51.100.30:42030".parse().unwrap(),
+                KadReplyTarget::plaintext("198.51.100.30:42030".parse().unwrap()),
                 NodeId::from_bytes([0x55; 16]),
                 42031,
                 8,
@@ -602,7 +637,7 @@ mod tests {
         .await
         .unwrap();
         let node_id = NodeId::from_bytes([0x56; 16]);
-        let from = "198.51.100.31:42031".parse().unwrap();
+        let from = KadReplyTarget::plaintext("198.51.100.31:42031".parse().unwrap());
 
         let inserted = dht
             .add_contact_from_hello(from, node_id, 42032, 8, &[], true)
@@ -634,7 +669,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let from = "198.51.100.32:42032".parse().unwrap();
+        let from = KadReplyTarget::plaintext("198.51.100.32:42032".parse().unwrap());
         dht.add_contact_from_hello(from, NodeId::from_bytes([0x57; 16]), 42033, 8, &[], false)
             .await;
 
@@ -647,6 +682,97 @@ mod tests {
         ));
         assert!(!rejected.added_or_updated());
         assert!(!rejected.contact_verified);
+    }
+
+    #[tokio::test]
+    async fn hello_admission_uses_current_datagram_key_and_preserves_rejected_state() {
+        use emulebb_kad_net::ObfuscationLayer;
+        use emulebb_kad_proto::{HelloReq, KadPacket, constants::opcode};
+        use std::time::Duration;
+        use tokio::net::UdpSocket;
+
+        let bind = SocketAddr::from((crate::test_bind_ip(), 0));
+        let dht = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind),
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        dht.set_public_ip_for_udp_keys(Some(crate::test_bind_ip()))
+            .await;
+        let peer = UdpSocket::bind(bind).await.unwrap();
+        let from = peer.local_addr().unwrap();
+        let target = dht.bind_addr().unwrap();
+        let id = NodeId::from_bytes([0x91; 16]);
+        let accepted = ObfuscationLayer::new(id, 0x1234_5678, true);
+        let mismatched = ObfuscationLayer::new(id, 0x8765_4321, true);
+        for crypto in [&accepted, &mismatched] {
+            crypto.register_peer_key(target, dht.verify_key_for_ip(crate::test_bind_ip()));
+        }
+        let mut packets = dht.subscribe_packets();
+        let receive_loop = dht.start();
+        let accepted_key = accepted.verify_key_for_ip(crate::test_bind_ip());
+
+        for (version, return_port, crypto, rejected_key) in [
+            (9, 4665, Some(&accepted), false),
+            (10, 4666, None, true),
+            (10, 4666, Some(&mismatched), true),
+            (8, 4666, Some(&accepted), false),
+            (10, 4666, Some(&accepted), false),
+        ] {
+            let plain = KadPacket::HelloReq(HelloReq {
+                node_id: id,
+                tcp_port: 4662,
+                version,
+                tags: vec![Tag::new_short(
+                    tag_name::SOURCEUPORT,
+                    TagValue::U16(return_port),
+                )],
+            })
+            .encode()
+            .unwrap();
+            let bytes = match crypto {
+                Some(crypto) => crypto.encrypt(target, opcode::HELLO_REQ, &plain),
+                None => plain,
+            };
+            peer.send_to(&bytes, target).await.unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(2), packets.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let KadPacket::HelloReq(hello) = &received.packet else {
+                panic!("expected HELLO_REQ");
+            };
+            let result = dht
+                .add_contact_from_hello(
+                    received.reply_target(),
+                    hello.node_id,
+                    hello.tcp_port,
+                    hello.version,
+                    &hello.tags,
+                    received.receiver_verify_key_valid,
+                )
+                .await;
+            if rejected_key {
+                assert!(matches!(
+                    result.mutation,
+                    HelloRoutingMutation::Rejected(RoutingError::SenderKeyMismatch)
+                ));
+            } else if version == 8 {
+                assert!(matches!(
+                    result.mutation,
+                    HelloRoutingMutation::Rejected(RoutingError::HelloVersionRegression)
+                ));
+            } else {
+                assert!(result.added_or_updated());
+            }
+            let contact = dht.routing_contacts().await.pop().unwrap();
+            let updated = version == 10 && !rejected_key;
+            assert_eq!(contact.udp_port, if updated { 4666 } else { 4665 });
+            assert_eq!(contact.kad_version, if updated { 10 } else { 9 });
+            assert_eq!(dht.known_peer_key(from), Some(KadUdpKey::new(accepted_key)));
+        }
+        receive_loop.abort();
     }
 
     #[tokio::test]
@@ -663,7 +789,7 @@ mod tests {
 
         let outcome = dht
             .add_contact_from_hello(
-                "[2001:db8::1]:42035".parse().unwrap(),
+                KadReplyTarget::plaintext("[2001:db8::1]:42035".parse().unwrap()),
                 NodeId::from_bytes([0x59; 16]),
                 42036,
                 8,

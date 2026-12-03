@@ -5952,7 +5952,7 @@ async fn handle_kad_local_store_packet(
             // key. Mirrors SendMyDetails(..., bAddedOrUpdated && !bValidReceiverKey).
             let routing_outcome = dht
                 .add_contact_from_hello(
-                    from,
+                    reply,
                     req.node_id,
                     req.tcp_port,
                     req.version,
@@ -6002,7 +6002,7 @@ async fn handle_kad_local_store_packet(
         KadPacket::HelloRes(res) => {
             let routing_outcome = dht
                 .add_contact_from_hello(
-                    from,
+                    reply,
                     res.node_id,
                     res.tcp_port,
                     res.version,

@@ -103,6 +103,12 @@ impl KadReplyTarget {
         self.addr
     }
 
+    /// Peer key observed in the datagram, independent of the outbound cache.
+    #[must_use]
+    pub fn receiver_key(self) -> Option<u32> {
+        self.receiver_key
+    }
+
     /// Use a nonzero return port from the HELLO payload.
     #[must_use]
     pub fn with_port(mut self, port: Option<u16>) -> Self {

@@ -268,7 +268,10 @@ fn routing_reply_withholds_probed_contact_until_accepted_hello() {
     let mut wrong_key = peer.clone();
     wrong_key.received_hello_packet = true;
     wrong_key.udp_key = KadUdpKey::new(456);
-    table.add_contact(wrong_key).unwrap();
+    assert!(matches!(
+        table.add_contact(wrong_key),
+        Err(RoutingError::SenderKeyMismatch)
+    ));
     assert!(table.get_closest_max_type(&NodeId::ZERO, 10, 2).is_empty());
 
     peer.received_hello_packet = true;

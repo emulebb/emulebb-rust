@@ -372,10 +372,18 @@ impl RpcManager {
                         if response_target.is_some() && pending_reply.is_none() {
                             continue;
                         }
-                        if let Some(peer_id) = inbound.peer_id {
+                        // HELLO identity and keys are published by the routing owner
+                        // after it accepts this packet's proposed contact update.
+                        let is_hello = matches!(
+                            packet,
+                            KadPacket::HelloReq(_)
+                                | KadPacket::HelloRes(_)
+                                | KadPacket::HelloResAck(_)
+                        );
+                        if !is_hello && let Some(peer_id) = inbound.peer_id {
                             inner.obfuscation.register_peer_identity(from, peer_id);
                         }
-                        if let Some(kad_version) = inbound.kad_version {
+                        if !is_hello && let Some(kad_version) = inbound.kad_version {
                             inner.obfuscation.register_peer_version(from, kad_version);
                         }
                         if should_learn_sender_verify_key(response_opcode)

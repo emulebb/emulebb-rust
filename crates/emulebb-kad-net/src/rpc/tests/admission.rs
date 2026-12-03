@@ -80,6 +80,9 @@ async fn flood_rejected_request_cannot_replace_peer_metadata_or_dispatch() {
     accepted_sender.register_peer_identity(receiver_addr, receiver_id);
     accepted_sender.register_peer_version(receiver_addr, 8);
     let accepted_key = accepted_sender.verify_key_for_ip(v4(receiver_addr.ip()));
+    rpc.register_peer_identity(peer_addr, accepted_id);
+    rpc.register_peer_version(peer_addr, 8);
+    rpc.register_peer_key(peer_addr, accepted_key);
 
     for _ in 0..3 {
         inject_tx
@@ -184,9 +187,9 @@ async fn encrypted_source_port_53_with_nonzero_sender_key_remains_valid() {
         .inner
         .obfuscation
         .inspect_outbound(peer_addr, opcode::PING);
-    assert_eq!(state.peer_node_id, Some(peer_id));
-    assert_eq!(state.peer_kad_version, Some(8));
-    assert_eq!(state.receiver_verify_key, Some(expected_key));
+    assert_eq!(state.peer_node_id, None);
+    assert_eq!(state.peer_kad_version, None);
+    assert_eq!(state.receiver_verify_key, None);
 }
 
 #[tokio::test]
@@ -270,7 +273,7 @@ async fn live_ip_policy_rejects_correlated_replies_before_udp_state_changes() {
     inject_tx.send((encrypted, peer_addr)).await.unwrap();
     assert_eq!(request.await.unwrap().unwrap().encode().unwrap(), response);
     assert_eq!(rpc.pending_len(), 0);
-    assert!(rpc.known_peer_key(peer_addr).is_some());
+    assert!(rpc.known_peer_key(peer_addr).is_none());
     receive_loop.abort();
 }
 
@@ -436,6 +439,6 @@ async fn spoofed_reply_preserves_pending_then_valid_reply_completes_it() {
         .inner
         .obfuscation
         .inspect_outbound(peer_addr, opcode::PING);
-    assert_eq!(valid_state.peer_node_id, Some(valid_id));
-    assert_eq!(valid_state.peer_kad_version, Some(8));
+    assert_eq!(valid_state.peer_node_id, None);
+    assert_eq!(valid_state.peer_kad_version, None);
 }
