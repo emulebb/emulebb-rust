@@ -62,10 +62,10 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: eb0d7fe3688fa4a8c64e87f5e7fd2a81bb2a0369
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:9b647deb477f26a2bf7ccfc61615328f4cc1d53291d6081e92db7dfc793d83f6
-  EMULEBB_BUILD_TESTS_REF: 0d6c629ae36c98b507f2567f101d447fa8dc55db
-  EMULEBB_TOOLING_REF: 9e607eed05f67c663c655cb6c0e0b075a099342a
-  # The release assembler uses the signed APK producer to bind its runtime proofs.
-  EMULEBB_RELEASE_VALIDATOR_REF: 55e972b473eeeb91214c03d4c22a055f60aa8ea8
+  EMULEBB_BUILD_TESTS_REF: 584a74de4fbb96eac3b1f09a27b6a73cb729fd20
+  EMULEBB_TOOLING_REF: c19ce203d8ea150472dea7cb268ac4fc506af306
+  # The signed APK producer assembles its runtime proofs from its own checkout.
+  EMULEBB_RELEASE_VALIDATOR_REF: 0c8b200be3c6a1a485a962b3518303b7f72b7753
   EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF: e80f23dc347bdcf1070f9b74e83be53ea21e95f2
   EMULEBB_APK_BUILD_REF: 55e972b473eeeb91214c03d4c22a055f60aa8ea8
   EMULEBB_APK_BUILD_TESTS_REF: 973e38a120e1013f828429bdf1cbed01d81454af
@@ -1247,6 +1247,14 @@ jobs:
           ref: ${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}
           path: emulebb-build
           persist-credentials: false
+      - name: Checkout signed APK producer for runtime evidence assembly
+        if: ${{ inputs.channel == 'nightly' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ env.EMULEBB_APK_BUILD_REF }}
+          path: emulebb-apk-build
+          persist-credentials: false
       - name: Checkout the unpublished optional distribution reader
         if: ${{ inputs.rehearse_optional_distributions }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1374,7 +1382,7 @@ jobs:
           path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
       - name: Bind seven API proofs to the same signed APK and trusted authorities
         if: ${{ inputs.channel == 'nightly' }}
-        working-directory: emulebb-build
+        working-directory: emulebb-apk-build
         env:
           APK_MANIFEST_SHA256: ${{ needs.android-apk-package.outputs.manifest_sha256 }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
