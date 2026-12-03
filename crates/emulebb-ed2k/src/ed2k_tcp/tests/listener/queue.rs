@@ -6,6 +6,165 @@ fn with_obfuscation(mut identity: Ed2kHelloIdentity) -> Ed2kHelloIdentity {
 }
 
 #[tokio::test]
+async fn listener_negotiates_udp_reask_reply_obfuscation_over_clear_tcp() {
+    use crate::ed2k_client_udp::{
+        InboundReaskMessage, OP_FILENOTFOUND, OP_REASKACK, encode_reask_file_ping,
+        parse_inbound_reask_datagram,
+    };
+
+    for obfuscation_enabled in [true, false] {
+        let mut local = listener_hello_identity();
+        local.connect_options = emule_connect_options(obfuscation_enabled);
+        let mut runtime = ListenerTestRuntime::new(
+            "ed2k-listener-udp-reask-crypt",
+            local,
+            [0x39; 16],
+            0x1122_3344,
+        )
+        .await;
+        runtime.use_one_slot_upload_queue().await;
+        let file = runtime
+            .seed_verified_upload_file("queued.bin", vec![0x51; 4096])
+            .await;
+        let listener = runtime.spawn_listener_loop();
+        let active = connect_peer_until_upload_accepted(
+            runtime.peer_addr,
+            listener_test_identity(0x61, 0x1111_2222, 4661, 4665),
+            &file.file_hash,
+        )
+        .await;
+        let peer = with_obfuscation(listener_test_identity(0x62, 0x2222_3333, 4662, 4666));
+        let peer_hash = peer.user_hash;
+        let peer_udp = SocketAddr::new(runtime.peer_addr.ip(), peer.udp_port);
+        let waiting =
+            connect_peer_until_queue_rank(runtime.peer_addr, peer, &file.file_hash, 1).await;
+
+        let public_ip = [192, 0, 2, 1];
+        let missing = Ed2kHash::from_bytes([0x73; 16]);
+        for (file_hash, opcode) in [(file.file_hash, OP_REASKACK), (missing, OP_FILENOTFOUND)] {
+            let ping = encode_reask_file_ping(None, &file_hash, None, 0, 4);
+            let reply = runtime
+                .transfer_runtime
+                .reask_reciprocity_reply(&ping, peer_udp, public_ip)
+                .await
+                .unwrap()
+                .expect("reply to waiting peer");
+            assert_eq!(reply.opcode, opcode);
+            assert_eq!(reply.obfuscated, obfuscation_enabled);
+            let message = parse_inbound_reask_datagram(&reply.bytes, public_ip, &peer_hash, 4);
+            match opcode {
+                OP_REASKACK => assert!(
+                    matches!(message, Some(InboundReaskMessage::Ack(ack)) if ack.queue_position == 1)
+                ),
+                _ => assert!(matches!(message, Some(InboundReaskMessage::FileNotFound))),
+            }
+        }
+        let unknown = SocketAddr::from(([192, 0, 2, 2], 4666));
+        let reply = runtime
+            .transfer_runtime
+            .reask_reciprocity_reply(&missing.0, unknown, public_ip)
+            .await
+            .unwrap()
+            .expect("file-not-found for unknown peer");
+        assert_eq!(reply.bytes, [OP_EMULEPROT, OP_FILENOTFOUND]);
+
+        drop((active, waiting));
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[tokio::test]
+async fn listener_merges_info_and_infoanswer_into_the_live_reask_identity() {
+    use crate::ed2k_tcp::{EMULE_PROTOCOL_VERSION, ET_UDPPORT, ET_UDPVER, TAGTYPE_UINT16};
+
+    let mut runtime = ListenerTestRuntime::new(
+        "ed2k-listener-info-udp-reask",
+        listener_hello_identity(),
+        [0x39; 16],
+        0x1122_3344,
+    )
+    .await;
+    let file = runtime
+        .seed_verified_upload_file("info.bin", vec![0x51; 4096])
+        .await;
+    let listener = runtime.spawn_listener_connections(1);
+    let peer = peer_hello_identity();
+    let peer_hash = peer.user_hash;
+    let initial_port = peer.udp_port;
+    let replacement_port = initial_port + 1;
+    let mut stream =
+        connect_peer_until_upload_accepted(runtime.peer_addr, peer, &file.file_hash).await;
+
+    for opcode in [OP_EMULEINFO, OP_EMULEINFOANSWER] {
+        for (protocol, fields, expected) in [
+            (
+                EMULE_PROTOCOL_VERSION,
+                Some((initial_port, 4u16)),
+                (Some(initial_port), 4),
+            ),
+            (EMULE_PROTOCOL_VERSION, None, (Some(initial_port), 4)),
+            (
+                EMULE_PROTOCOL_VERSION,
+                Some((replacement_port, 3)),
+                (Some(replacement_port), 3),
+            ),
+            (0xff, Some((0, 0)), (Some(replacement_port), 3)),
+            (EMULE_PROTOCOL_VERSION, Some((0, 0)), (None, 0)),
+        ] {
+            let mut info = vec![
+                0x30,
+                protocol,
+                if fields.is_some() { 2 } else { 0 },
+                0,
+                0,
+                0,
+            ];
+            if let Some((port, version)) = fields {
+                for (tag, value) in [(ET_UDPPORT, port), (ET_UDPVER, version)] {
+                    info.extend_from_slice(&[TAGTYPE_UINT16, 1, 0, tag]);
+                    info.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            stream
+                .write_all(&encode_packet(OP_EMULEPROT, opcode, &info))
+                .await
+                .unwrap();
+            if opcode == OP_EMULEINFOANSWER {
+                // An empty supported INFO is a response barrier without changing the fields.
+                stream
+                    .write_all(&encode_packet(
+                        OP_EMULEPROT,
+                        OP_EMULEINFO,
+                        &[0x30, EMULE_PROTOCOL_VERSION, 0, 0, 0, 0],
+                    ))
+                    .await
+                    .unwrap();
+            }
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                read_until_opcode(&mut stream, OP_EMULEPROT, OP_EMULEINFOANSWER),
+            )
+            .await
+            .unwrap();
+            let entry = runtime
+                .transfer_runtime
+                .upload_queue_snapshot()
+                .await
+                .into_iter()
+                .find(|entry| entry.user_hash == Some(peer_hash))
+                .unwrap();
+            assert_eq!((entry.udp_port, entry.udp_version), expected);
+        }
+    }
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(3), listener)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn listener_upload_queue_promotes_waiter_after_disconnect() {
     let mut runtime = ListenerTestRuntime::new(
         "ed2k-upload-listener-queue-disconnect",
@@ -276,9 +435,10 @@ async fn listener_upload_queue_dials_disconnected_waiter_for_slot_grant() {
 
     // Drive the promote driver until it dials the waiter's endpoint.
     let driver = runtime.upload_promote_driver();
+    let mut workers = tokio::task::JoinSet::new();
     let mut waiter_side = None;
     for _ in 0..50 {
-        driver.promote_pending_once().await;
+        driver.promote_pending_once(&mut workers).await;
         match tokio::time::timeout(Duration::from_millis(200), waiter_listener.accept()).await {
             Ok(accepted) => {
                 waiter_side = Some(accepted.unwrap().0);

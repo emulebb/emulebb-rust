@@ -1,4 +1,4 @@
-use super::{DhtNode, contact_helpers::addr_from_contact};
+use super::{DhtNode, contact_helpers::add_referred_contact};
 use crate::error::DhtError;
 use crate::node::concurrency::{SearchAcquireError, SearchPermit};
 use crate::traversal::refresh::{NodeRefreshConfig, NodeRefreshOutcome, run_node_refresh_lookup};
@@ -98,10 +98,7 @@ impl DhtNode {
                     tcp_port,
                     contact.version,
                 );
-                self.inner
-                    .rpc
-                    .register_peer_identity(addr_from_contact(&c), c.id);
-                let _ = rt.add_contact(c);
+                add_referred_contact(&mut rt, &self.inner.rpc, c);
             }
         }
 

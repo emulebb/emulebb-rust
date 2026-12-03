@@ -6,6 +6,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 mod availability;
+mod useful;
 pub use availability::{
     MetadataDownloadAvailabilityQuery, MetadataDownloadScarcityQuery,
     MetadataDownloadSourceAvailability,
@@ -47,6 +48,7 @@ pub struct MetadataDownloadPeerChange {
 pub struct MetadataDownloadSourceEntry {
     pub id: i64,
     pub source: MetadataTransferSource,
+    pub route: Option<MetadataDownloadSourceRoute>,
     pub reported_file_names: Vec<MetadataTransferFileNameObservation>,
     pub reported_file_names_has_more: bool,
 }
@@ -87,6 +89,20 @@ pub enum MetadataDownloadSourceRoute {
         client_id: u32,
         server: SocketAddrV4,
     },
+}
+
+fn download_source_route(
+    row: &rusqlite::Row<'_>,
+    first: usize,
+) -> rusqlite::Result<Option<MetadataDownloadSourceRoute>> {
+    let Some(server_ip) = row.get::<_, Option<u32>>(first + 1)? else {
+        return Ok(None);
+    };
+    let server = SocketAddrV4::new(Ipv4Addr::from(server_ip), row.get(first + 2)?);
+    Ok(Some(match row.get::<_, Option<u32>>(first)? {
+        Some(client_id) => MetadataDownloadSourceRoute::ServerLowId { client_id, server },
+        None => MetadataDownloadSourceRoute::DirectWithServer(server),
+    }))
 }
 
 #[derive(Debug)]
@@ -160,6 +176,13 @@ fn source_name_from_row(row: &rusqlite::Row<'_>) -> Result<MetadataTransferFileN
     })
 }
 
+fn decode_source_user_hash(hash: Option<&str>) -> Result<Option<Vec<u8>>> {
+    Ok(hash
+        .map(|hash| crate::store::decode_fixed_hex(hash, 16, "source user hash"))
+        .transpose()?
+        .filter(|hash| hash.as_slice() != [0; 16]))
+}
+
 fn source_name_window(
     conn: &Connection,
     token: JobToken,
@@ -167,11 +190,7 @@ fn source_name_window(
     bytes: &mut usize,
     name_bytes: &mut usize,
 ) -> Result<(Vec<MetadataTransferFileNameObservation>, bool)> {
-    let hash = source
-        .user_hash
-        .as_deref()
-        .map(|value| crate::store::decode_fixed_hex(value, 16, "source user hash"))
-        .transpose()?;
+    let hash = decode_source_user_hash(source.user_hash.as_deref())?;
     let mut stmt = conn.prepare_cached(if hash.is_some() {
         SOURCE_HASH_NAMES_SQL
     } else {
@@ -328,10 +347,6 @@ impl MetadataDownloadPeerDelta {
                         && *observed_at_s >= 0,
                     "invalid peer availability geometry or time"
                 );
-                ensure!(
-                    source.user_hash.is_some(),
-                    "availability requires observed peer identity"
-                );
                 source_bytes(source)? + available_parts.capacity() + 128
             }
             Self::Source { source, .. } | Self::RoutedSource { source, .. } => {
@@ -363,11 +378,7 @@ fn upsert_source(
     description: bool,
     route: Option<MetadataDownloadSourceRoute>,
 ) -> Result<bool> {
-    let hash = source
-        .user_hash
-        .as_deref()
-        .map(|hash| crate::store::decode_fixed_hex(hash, 16, "source user hash"))
-        .transpose()?;
+    let hash = decode_source_user_hash(source.user_hash.as_deref())?;
     let now = crate::store::unix_s();
     if description {
         if source.file_comment.is_empty() && source.file_rating == 0 {
@@ -415,11 +426,7 @@ fn insert_observation(
     token: JobToken,
     value: &MetadataTransferFileNameObservation,
 ) -> Result<()> {
-    let hash = value
-        .user_hash
-        .as_deref()
-        .map(|hash| crate::store::decode_fixed_hex(hash, 16, "source user hash"))
-        .transpose()?;
+    let hash = decode_source_user_hash(value.user_hash.as_deref())?;
     conn.execute("INSERT INTO download_job_file_name_observations(job_id,position,source_ip,source_tcp_port,user_hash,
                     client_software,origin,reporter_endpoint,raw_name,normalized_name,observed_at_s)
                     VALUES(?1,(SELECT coalesce(max(position)+1,0) FROM download_job_file_name_observations WHERE job_id=?1),?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -448,7 +455,7 @@ impl MetadataStore {
         let current: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM download_jobs
             WHERE id=?1 AND execution_generation=?2 AND removed_at_s IS NULL
-              AND terminal_completed_at_s IS NULL AND delete_requested_at_s IS NULL
+              AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL
               AND (?3 OR intent='started'))",
             params![token.job_id, i64::try_from(token.generation)?, rename],
             |row| row.get(0),
@@ -506,7 +513,7 @@ impl MetadataStore {
             }
             MetadataDownloadPeerDelta::Rename(value) => {
                 ensure!(tx.execute("UPDATE download_jobs SET display_name=?3,updated_at_s=?4
-                    WHERE id=?1 AND execution_generation=?2 AND terminal_completed_at_s IS NULL AND removed_at_s IS NULL
+                    WHERE id=?1 AND execution_generation=?2 AND finalized_at_s IS NULL AND removed_at_s IS NULL
                       AND delete_requested_at_s IS NULL AND delivery_state='pending'
                       AND NOT EXISTS(SELECT 1 FROM download_delivery_attempts WHERE job_id=?1)",
                     params![token.job_id,i64::try_from(token.generation)?,value,crate::store::unix_s()])? == 1,
@@ -582,24 +589,13 @@ impl MetadataStore {
             } else {
                 Some(hash.as_blob()?.try_into()?)
             };
-            let route = if let Some(server_ip) = row.get::<_, Option<u32>>(6)? {
-                let server = SocketAddrV4::new(Ipv4Addr::from(server_ip), row.get(7)?);
-                Some(match row.get::<_, Option<u32>>(5)? {
-                    Some(client_id) => {
-                        MetadataDownloadSourceRoute::ServerLowId { client_id, server }
-                    }
-                    None => MetadataDownloadSourceRoute::DirectWithServer(server),
-                })
-            } else {
-                None
-            };
             result.push(MetadataDownloadSourceEndpoint {
                 id: row.get(0)?,
                 ip: ip.parse()?,
                 tcp_port: row.get(2)?,
                 user_hash: hash,
                 connect_options: row.get(4)?,
-                route,
+                route: download_source_route(row, 5)?,
             });
         }
         Ok(result)
@@ -714,7 +710,8 @@ impl MetadataStore {
             ),
         };
         let sql = format!(
-            "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.connect_options,s.file_comment,s.file_rating
+            "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.connect_options,s.file_comment,s.file_rating,
+                    s.low_client_id,s.server_ip,s.server_port
             FROM download_job_sources s INDEXED BY {index} JOIN download_jobs j ON j.id=s.job_id
             WHERE s.job_id=?1 AND s.id>?2 AND j.execution_generation=?3 AND j.removed_at_s IS NULL
             {predicate} ORDER BY s.id LIMIT ?4"
@@ -759,6 +756,7 @@ impl MetadataStore {
             result.push(MetadataDownloadSourceEntry {
                 id: row.get(0)?,
                 source,
+                route: download_source_route(row, 7)?,
                 reported_file_names,
                 reported_file_names_has_more,
             });

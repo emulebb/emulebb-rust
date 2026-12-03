@@ -20,9 +20,11 @@ packet-diagnostics = [
 # (tests/vpn_leak_egress.rs) can observe P2P socket bind/pin. Never enabled in the
 # daemon/release build (guarded by tools/check_rust_client_policy.py).
 egress-audit = ["emulebb-ed2k/egress-audit", "emulebb-kad-dht/egress-audit"]
+persistence-qualification = ["emulebb-ed2k/persistence-qualification"]
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 data-encoding.workspace = true
 emulebb-ed2k = { path = "../emulebb-ed2k" }
@@ -36,26 +38,32 @@ emulebb-settings = { path = "../emulebb-settings" }
 futures-util.workspace = true
 globset.workspace = true
 hex.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 ipnet.workspace = true
 md4.workspace = true
 notify.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 sysinfo.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+url.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
-
-[target.'cfg(target_os = "android")'.dependencies]
-# Standalone Android CLI processes have no JVM/context for platform verification.
 webpki-root-certs.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Resolve a path's volume to its physical disk number (per-disk hashing pool) via
@@ -67,6 +75,8 @@ windows-sys = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Ioctl",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
     "Win32_System_SystemServices",
 ] }
 
@@ -74,8 +84,5 @@ windows-sys = { workspace = true, features = [
 tracing-subscriber.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 rusqlite.workspace = true
-rustls.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
-tokio-rustls.workspace = true
-webpki-root-certs.workspace = true

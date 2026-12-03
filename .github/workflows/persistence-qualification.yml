@@ -1,0 +1,222 @@
+name: Persistence qualification
+run-name: Persistence qualification ${{ inputs.library_files || '50000' }} files · ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_source_sha:
+        description: Exact pushed Rust commit
+        required: true
+        type: string
+      library_files:
+        description: Synthetic library size
+        type: choice
+        options: ['50000', '100000']
+        default: '50000'
+      package_only:
+        description: Validate archive production without starting the overnight campaigns
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      expected_source_sha:
+        required: true
+        type: string
+      library_files:
+        type: string
+        default: '50000'
+      package_only:
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 23 * * *"
+      timezone: Europe/Berlin
+
+permissions:
+  contents: read
+
+concurrency:
+  group: persistence-qualification-${{ github.ref }}-${{ github.sha }}-${{ inputs.library_files || '50000' }}
+  cancel-in-progress: false
+
+env:
+  EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+  EMULEBB_RUST_REPO: ${{ github.workspace }}/repos/emulebb-rust
+  EMULEBB_TOOLING_REPO: ${{ github.workspace }}/repos/emulebb-tooling
+  EMULEBB_BUILD_TESTS_REPO: ${{ github.workspace }}/repos/emulebb-build-tests
+  MINIUPNP_ROOT: ${{ github.workspace }}/repos/emulebb-miniupnp
+  PCPNATPMP_ROOT: ${{ github.workspace }}/repos/emulebb-libpcpnatpmp
+  LIBRARY_FILES: ${{ inputs.library_files || '50000' }}
+  BUILDER_REF: f1545a3ccc8ab7be2bca346087a916d56bb9218b
+  HARNESS_REF: 0d6c629ae36c98b507f2567f101d447fa8dc55db
+  TOOLING_REF: 9e607eed05f67c663c655cb6c0e0b075a099342a
+  MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
+  PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
+
+jobs:
+  package:
+    name: Produce exact GNU AMD64 qualification archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      artifact_id: ${{ steps.archive.outputs.artifact-id }}
+    steps:
+      - name: Verify dispatch source
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_source_sha || github.sha }}
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+          [[ "$LIBRARY_FILES" = 50000 || "$LIBRARY_FILES" = 100000 ]]
+          mkdir -p "$RUNNER_TEMP/emulebb-rust-persistence"
+          echo "EMULEBB_WORKSPACE_OUTPUT_ROOT=$RUNNER_TEMP/emulebb-rust-persistence" >> "$GITHUB_ENV"
+      - name: Checkout exact Rust source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: repos/emulebb-rust
+          persist-credentials: false
+      - name: Checkout pinned Builder
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ env.BUILDER_REF }}
+          path: repos/emulebb-build
+          persist-credentials: false
+      - name: Checkout pinned Tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ env.TOOLING_REF }}
+          path: repos/emulebb-tooling
+          persist-credentials: false
+      - name: Checkout pinned MiniUPnP
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-miniupnp
+          ref: ${{ env.MINIUPNP_REF }}
+          path: repos/emulebb-miniupnp
+          persist-credentials: false
+      - name: Checkout pinned PCP/NAT-PMP
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-libpcpnatpmp
+          ref: ${{ env.PCPNATPMP_REF }}
+          path: repos/emulebb-libpcpnatpmp
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.0"
+          package-manager-cache: false
+      - name: Set up pinned Docker
+        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        with:
+          version: v29.6.1
+      - name: Install pinned package inputs
+        run: python -m pip install click==8.4.1 pydantic==2.14.3
+      - name: Install pinned npm
+        run: npm install --global npm@11.20.0
+      - name: Build private qualification archive
+        working-directory: repos/emulebb-build
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-persistence/builds/rust/target
+        run: |
+          mkdir -p "$CARGO_TARGET_DIR"
+          python -B -m emule_workspace package-emulebb-rust-linux-ci --libc gnu --architecture amd64 --persistence-qualification
+      - name: Retain qualification archive for this attempt
+        id: archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: persistence-archive-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/packages/rust-linux-persistence-qualification/${{ github.sha }}/*.tar.zst
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/packages/rust-linux-persistence-qualification/${{ github.sha }}/*.manifest.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/packages/rust-linux-persistence-qualification/${{ github.sha }}/*.sbom.spdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  campaign:
+    name: One-CPU ${{ matrix.policy }} persistence campaign
+    needs: package
+    if: ${{ !inputs.package_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 290
+    strategy:
+      fail-fast: false
+      matrix:
+        policy: [fixed, adaptive]
+    steps:
+      - name: Prepare evidence directory
+        run: |
+          mkdir -p "$RUNNER_TEMP/emulebb-rust-persistence"
+          echo "EMULEBB_WORKSPACE_OUTPUT_ROOT=$RUNNER_TEMP/emulebb-rust-persistence" >> "$GITHUB_ENV"
+      - name: Checkout exact Rust source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: repos/emulebb-rust
+          persist-credentials: false
+      - name: Checkout pinned Builder
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ env.BUILDER_REF }}
+          path: repos/emulebb-build
+          persist-credentials: false
+      - name: Checkout pinned Tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ env.TOOLING_REF }}
+          path: repos/emulebb-tooling
+          persist-credentials: false
+      - name: Checkout pinned Harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.HARNESS_REF }}
+          path: repos/emulebb-build-tests
+          persist-credentials: false
+      - name: Fetch the exact producer archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact_id }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/qualification-archive
+          merge-multiple: true
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+      - name: Set up pinned Docker
+        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        with:
+          version: v29.6.1
+      - name: Install pinned campaign inputs
+        run: python -m pip install click==8.4.1 pydantic==2.14.3
+      - name: Check the measured envelope and exercise the library
+        working-directory: repos/emulebb-build
+        shell: bash
+        env:
+          POLICY: ${{ matrix.policy }}
+        run: |
+          shopt -s nullglob
+          archives=("$EMULEBB_WORKSPACE_OUTPUT_ROOT"/qualification-archive/*.tar.zst)
+          test "${#archives[@]}" = 1
+          python -B -m emule_workspace test rust-library-container-ci \
+            --archive "${archives[0]}" --library-files "$LIBRARY_FILES" --persistence-policy "$POLICY"
+      - name: Retain campaign evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: persistence-${{ matrix.policy }}-${{ env.LIBRARY_FILES }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/report.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/container-result.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/campaign/**/*.json
+          if-no-files-found: warn
+          retention-days: 14

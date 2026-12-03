@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use tokio::sync::broadcast;
 
-use super::{ReceivedKadPacket, RpcManager, RpcObservabilitySnapshot};
+use super::{KadReplyTarget, ReceivedKadPacket, RpcManager, RpcObservabilitySnapshot};
 use crate::error::NetError;
 
 impl RpcManager {
@@ -62,6 +62,13 @@ impl RpcManager {
     #[must_use]
     pub fn known_peer_key(&self, addr: SocketAddr) -> Option<u32> {
         self.inner.obfuscation.receiver_verify_key_for_addr(addr)
+    }
+
+    /// Whether this datagram's key evidence still belongs to the live binding.
+    pub fn datagram_key_epoch_matches(&self, target: KadReplyTarget) -> bool {
+        target
+            .key_epoch
+            .is_none_or(|epoch| epoch == self.inner.obfuscation.peer_key_epoch())
     }
 
     /// Capture a batch of learned keys with their generation and binding epoch.

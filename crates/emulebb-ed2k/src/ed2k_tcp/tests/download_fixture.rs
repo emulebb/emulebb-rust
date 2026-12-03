@@ -32,7 +32,7 @@ pub(super) async fn start_plain_download_session(
     stream: &mut TcpStream,
     peer_addr: SocketAddr,
     _peer_secure_ident: &Ed2kSecureIdent,
-) {
+) -> (u8, u32) {
     let hello = read_packet(stream).await;
     assert_eq!(hello[0], OP_EDONKEYPROT);
     assert_eq!(hello[5], OP_HELLO);
@@ -41,6 +41,7 @@ pub(super) async fn start_plain_download_session(
     let secure_ident_probe = read_packet(stream).await;
     assert_eq!(secure_ident_probe[0], OP_EMULEPROT);
     assert_eq!(secure_ident_probe[5], OP_SECIDENTSTATE);
+    decode_secident_state(&secure_ident_probe[6..]).unwrap()
 }
 
 pub(super) async fn start_obfuscated_download_session(

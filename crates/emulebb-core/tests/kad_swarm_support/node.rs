@@ -12,6 +12,7 @@ use emulebb_kad_proto::{
     Res, constants::K,
 };
 use emulebb_kad_routing::Contact;
+use tokio::net::TcpListener;
 use tokio::{sync::Mutex, task::JoinHandle};
 
 use super::fixtures::node_id;
@@ -75,6 +76,7 @@ impl LocalKadSwarm {
 pub struct LocalKadNode {
     pub dht: DhtNode,
     pub addr: SocketAddr,
+    tcp_listener: TcpListener,
     store: Arc<Mutex<KadLocalStore>>,
     rpc_task: JoinHandle<()>,
     handler_task: JoinHandle<()>,
@@ -106,11 +108,16 @@ impl LocalKadNode {
             enabled: true,
             ..KadLocalStoreConfig::default()
         })));
-        let handler_task = spawn_handler(dht.clone(), Arc::clone(&store));
+        let tcp_listener = TcpListener::bind((bind_ip, 0))
+            .await
+            .expect("bind peer TCP");
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        let handler_task = spawn_handler(dht.clone(), Arc::clone(&store), tcp_port);
 
         Self {
             dht,
             addr,
+            tcp_listener,
             store,
             rpc_task,
             handler_task,
@@ -141,7 +148,7 @@ impl LocalKadNode {
             self.dht.own_id(),
             ip,
             self.addr.port(),
-            self.addr.port(),
+            self.tcp_listener.local_addr().unwrap().port(),
             KAD_VERSION,
         )
     }
@@ -154,11 +161,11 @@ impl Drop for LocalKadNode {
     }
 }
 
-fn spawn_handler(dht: DhtNode, store: Arc<Mutex<KadLocalStore>>) -> JoinHandle<()> {
+fn spawn_handler(dht: DhtNode, store: Arc<Mutex<KadLocalStore>>, tcp_port: u16) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut packets = dht.subscribe_packets();
         while let Ok(received) = packets.recv().await {
-            handle_packet(&dht, &store, received.packet, received.from).await;
+            handle_packet(&dht, &store, tcp_port, received.packet, received.from).await;
         }
     })
 }
@@ -166,6 +173,7 @@ fn spawn_handler(dht: DhtNode, store: Arc<Mutex<KadLocalStore>>) -> JoinHandle<(
 async fn handle_packet(
     dht: &DhtNode,
     store: &Arc<Mutex<KadLocalStore>>,
+    tcp_port: u16,
     packet: KadPacket,
     from: SocketAddr,
 ) {
@@ -177,7 +185,7 @@ async fn handle_packet(
                     from,
                     &KadPacket::BootstrapRes(BootstrapRes {
                         sender_id: dht.own_id(),
-                        sender_tcp_port: dht.bind_addr().map(|addr| addr.port()).unwrap_or(0),
+                        sender_tcp_port: tcp_port,
                         sender_version: KAD_VERSION,
                         contacts,
                     }),

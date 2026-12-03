@@ -21,10 +21,17 @@ use crate::ed2k_server::Ed2kFoundSource;
 use crate::{long_path::long_path, normalize_ed2k_file_name};
 
 use super::hashset::{decode_aich_hash_hex, validate_aich_hashset};
+use super::store::ServingView;
 use super::{
     Ed2kAichHashset, Ed2kAichRootOrigin, Ed2kSharedEntry, Ed2kSourceHint, Ed2kTransferJob,
     Ed2kTransferRuntime,
 };
+
+const FILE_REQUEST_ELIGIBILITY_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(10),
+    Duration::from_millis(30),
+    Duration::from_millis(90),
+];
 
 impl Ed2kTransferRuntime {
     /// Run a path-free peer browse fold on the blocking SQLite worker. The
@@ -507,7 +514,10 @@ impl Ed2kTransferRuntime {
         source: Ed2kSourceHint,
         file_size_bytes: u64,
         available_parts: Vec<bool>,
+        observed_at: std::time::Instant,
     ) -> Result<()> {
+        let age = chrono::TimeDelta::from_std(observed_at.elapsed())?;
+        let observed_at_s = (chrono::Utc::now() - age).timestamp().max(0);
         self.apply_peer_delta(
             token,
             emulebb_metadata::MetadataDownloadPeerDelta::Availability {
@@ -515,7 +525,7 @@ impl Ed2kTransferRuntime {
                 session_id: self.source_discovery_session,
                 file_size_bytes,
                 available_parts,
-                observed_at_s: chrono::Utc::now().timestamp().max(0),
+                observed_at_s,
             },
         )
         .await?;
@@ -701,6 +711,7 @@ impl Ed2kTransferRuntime {
     ) -> Result<Option<super::Ed2kFileServingView>> {
         let hash_hex = file_hash.to_string();
         let mut retry_deadline = None;
+        let mut eligibility_backoff = FILE_REQUEST_ELIGIBILITY_BACKOFF.into_iter();
         loop {
             let mut capacity_revision = self.local_mutations.capacity_revision();
             let view = async {
@@ -723,6 +734,22 @@ impl Ed2kTransferRuntime {
             }
             .await;
             let error = match view {
+                Ok(ServingView::EligibilityPending) if include_request_progress => {
+                    let Some(delay) = eligibility_backoff.next() else {
+                        return Ok(None);
+                    };
+                    // Eligibility can unblock without a capacity notification.
+                    // Drop the manifest guard before waiting and revalidate each try.
+                    #[cfg(test)]
+                    if let Some(waiting) =
+                        self.file_request_eligibility_waiting.lock().unwrap().take()
+                    {
+                        let _ = waiting.send(());
+                    }
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                Ok(view) => return Ok(view.into_resolved()),
                 Err(error)
                     if matches!(
                         error.downcast_ref::<super::LocalMutationError>(),
@@ -731,7 +758,7 @@ impl Ed2kTransferRuntime {
                 {
                     error
                 }
-                other => return other,
+                Err(error) => return Err(error),
             };
             // WHY: a scheduler read can briefly exhaust capacity during an
             // active upload. Wait without its manifest guard, then revalidate.
@@ -750,6 +777,15 @@ impl Ed2kTransferRuntime {
                 Err(_) => return Err(error),
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn signal_file_request_eligibility_wait(
+        &self,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        *self.file_request_eligibility_waiting.lock().unwrap() = Some(sender);
+        receiver
     }
 
     /// Stock filename and multipacket requests check the shared list first.
@@ -959,7 +995,7 @@ impl Ed2kTransferRuntime {
             unreachable!()
         };
         Ok(job
-            .filter(|job| job.removed_at_s.is_none() && job.completed_at_s.is_none())
+            .filter(|job| job.removed_at_s.is_none() && job.finalized_at_s.is_none())
             .map(|job| job.token))
     }
 

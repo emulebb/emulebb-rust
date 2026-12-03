@@ -1,9 +1,14 @@
 use crate::error::NetError;
 use async_trait::async_trait;
+use parking_lot::Mutex as SocketMutex;
+use std::future::poll_fn;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 
 /// Abstract UDP transport. Implemented by UdpTransport and MockTransport.
 #[async_trait]
@@ -36,9 +41,18 @@ where
 
 // ── UdpTransport ──────────────────────────────────────────────────────────────
 
-/// Real UDP transport backed by tokio::net::UdpSocket.
+/// Real UDP transport backed by one synchronously revocable socket.
+#[derive(Clone)]
 pub struct UdpTransport {
-    socket: UdpSocket,
+    inner: Arc<UdpTransportInner>,
+}
+
+struct UdpTransportInner {
+    socket: SocketMutex<Option<UdpSocket>>,
+    closed: Notify,
+    // Tokio's per-direction UDP poll API retains only the last waker.
+    send_gate: AsyncMutex<()>,
+    recv_gate: AsyncMutex<()>,
 }
 
 impl UdpTransport {
@@ -59,14 +73,55 @@ impl UdpTransport {
             if_index,
             true,
         )?;
-        Ok(Self { socket })
+        Ok(Self {
+            inner: Arc::new(UdpTransportInner {
+                socket: SocketMutex::new(Some(socket)),
+                closed: Notify::new(),
+                send_gate: AsyncMutex::new(()),
+                recv_gate: AsyncMutex::new(()),
+            }),
+        })
+    }
+
+    /// Close the underlying socket for every handle and wake blocked I/O.
+    pub fn close(&self) {
+        if self.inner.socket.lock().take().is_some() {
+            self.inner.closed.notify_waiters();
+        }
+    }
+
+    /// Whether the underlying UDP socket is permanently closed.
+    pub fn is_closed(&self) -> bool {
+        self.inner.socket.lock().is_none()
+    }
+
+    async fn poll_socket<T>(
+        &self,
+        mut poll: impl FnMut(&UdpSocket, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Result<T, NetError> {
+        let mut closed = std::pin::pin!(self.inner.closed.notified());
+        poll_fn(|cx| {
+            if closed.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(NetError::ChannelClosed));
+            }
+            // WHY: take or poll the one socket under the same short lock so an
+            // old handle cannot send after close() has released the endpoint.
+            let socket = self.inner.socket.lock();
+            let Some(socket) = socket.as_ref() else {
+                return Poll::Ready(Err(NetError::ChannelClosed));
+            };
+            poll(socket, cx).map(|result| result.map_err(NetError::from))
+        })
+        .await
     }
 }
 
 #[async_trait]
 impl Transport for UdpTransport {
     async fn send_raw(&self, addr: SocketAddr, data: &[u8]) -> Result<(), NetError> {
-        self.socket.send_to(data, addr).await?;
+        let _send = self.inner.send_gate.lock().await;
+        self.poll_socket(|socket, cx| socket.poll_send_to(cx, data, addr))
+            .await?;
         Ok(())
     }
 
@@ -76,13 +131,21 @@ impl Transport for UdpTransport {
         // every (typically well under 1 KB) datagram queued through the
         // unsolicited channel — a fresh heap alloc plus ~10x memory
         // amplification per packet.
+        let _recv = self.inner.recv_gate.lock().await;
         let mut buf = [0u8; 8192];
-        let (len, addr) = self.socket.recv_from(&mut buf).await?;
-        Ok((buf[..len].to_vec(), addr))
+        let mut received = ReadBuf::new(&mut buf);
+        let addr = self
+            .poll_socket(|socket, cx| socket.poll_recv_from(cx, &mut received))
+            .await?;
+        Ok((received.filled().to_vec(), addr))
     }
 
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.socket.local_addr()
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        let socket = self.inner.socket.lock();
+        socket
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "UDP transport closed"))?
+            .local_addr()
     }
 }
 

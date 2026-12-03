@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { DownloadSummary, SearchItem, SearchResult } from "../../src/api";
 import { installMockApi, mockDownloadFixture, type RecordedApiRequest } from "../fixtures/mockApi";
+import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
 const meta = { apiVersion: "2.0.0", nextCursor: null, hasMore: false };
 const hash = "00112233445566778899aabbccddeeff";
@@ -79,7 +80,9 @@ for (const width of [320, 390]) {
     const mock = installMockApi([]);
     const entries: SearchItem[] = [{ id: "7", query: "Existing search", status: "completed", resultCount: 12 }];
     const results: SearchResult[] = Array.from({ length: 12 }, (_, index) => ({
-      id: String(index + 1), hash: index.toString(16).padStart(32, "0"), displayName: `Sample result ${index + 1}`, sizeBytes: 1024, sources: 6
+      id: String(index + 1), hash: index.toString(16).padStart(32, "0"), displayName: `Sample result ${index + 1}`, sizeBytes: "1024", sources: 6,
+      reportedSourceCounts: { completeSources: 2, partialSources: 4 },
+      local: emptySearchLocalEvidence
     }));
     let searchBody: unknown;
     let resultReads = 0;

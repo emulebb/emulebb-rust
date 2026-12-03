@@ -13,7 +13,7 @@ pub(crate) async fn reload_ip_filter(State(state): State<RestState>) -> impl Int
         Ok(status) => api_ok(status).into_response(),
         Err(error) => api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             error.to_string(),
         )
         .into_response(),

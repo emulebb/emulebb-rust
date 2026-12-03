@@ -1,8 +1,9 @@
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ReportedNameTooltip, SearchObservations } from "./searchObservations";
+import { SearchLocalLabels } from "./searchLocalEvidence";
 import { LibraryTags } from "./libraryTags";
-import { clearEd2kHandoff, readEd2kHandoff } from "./ed2kHandoff";
+import { clearEd2kHandoff, isEd2kFileLink, readEd2kHandoff } from "./ed2kHandoff";
 import { useRefreshRead } from "./useRefreshRead";
 import {
   Ban,
@@ -51,16 +52,19 @@ import {
   SearchItem,
   SearchResultMedia,
   SearchResult,
+  SourceCounts,
   ServerItem,
   ServerStatus,
   LibraryScan,
   LibraryRoot,
+  LibraryRootWatchState,
   SharedFileIgnores,
   Snapshot,
   Status,
   DownloadSource,
   Upload,
   VpnGuardStatus,
+  CURSOR_EXPIRED,
   RestError,
   encodeSegment
 } from "./api";
@@ -71,6 +75,7 @@ import {
   identityNameError,
   firewallLabel,
   formatBytes,
+  formatExactSearchBytes,
   formatDurationMs,
   formatKiBRate,
   formatPercent,
@@ -112,8 +117,6 @@ export function Overview(props: {
   snapshot: Snapshot | null;
   stats: Partial<Stats>;
   transfers: DownloadSummary[];
-  uploads: Upload[];
-  uploadQueue: Upload[];
   libraryScan: LibraryScan | null;
   kad: KadStatus;
 }) {
@@ -419,7 +422,7 @@ export function DownloadsView(props: DownloadsViewProps) {
         </form>
         {linksError && <p class="field-error">{linksError}</p>}
       </div>
-      <TableScroll label="Downloads"><table class="table table-vcenter card-table workflow-table transfers-table" aria-label="Downloads"><thead><tr><th>Name</th><th>State</th><th>Progress</th><th>Speed</th><th>Category</th><th>Actions</th></tr></thead><tbody>
+      <TableScroll label="Downloads"><table class="table table-vcenter card-table workflow-table transfers-table" aria-label="Downloads"><thead><tr><th>Name</th><th>State</th><th>Progress</th><th>Speed</th><th title="Distinct sources observed with complete or partial copies">Seeds / Peers</th><th>Category</th><th>Actions</th></tr></thead><tbody>
         {(page?.data ?? []).map((job) => <tr key={job.id} class={selectedId === job.id ? "selected-row" : ""} onClick={(event) => {
           if (event.target instanceof Element && !event.target.closest("button, select, a, input, textarea")) selectDownload(job.id);
         }}>
@@ -431,6 +434,7 @@ export function DownloadsView(props: DownloadsViewProps) {
             <span>{formatProgress(job)}</span>
           </div>}</td>
           <td class="transfer-speed">{formatRate(job.downloadRateBytesPerSecond)}</td>
+          <td><SourceCountPair counts={job.observedSourceCounts} /></td>
           <td><select class="form-select" aria-label={`Category for ${job.name}`} value={job.category ?? ""} onInput={(event) => void props.run(() => props.client.patch(`downloads/${job.id}`, { category: event.currentTarget.value || null }), "Category updated")}>
             <option value="">Uncategorized</option>{props.categories.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
           </select></td>
@@ -443,7 +447,7 @@ export function DownloadsView(props: DownloadsViewProps) {
             <Action title="Delete" icon={<Trash2 size={15} />} onClick={() => remove(job, true)} />
           </div></td>
         </tr>)}
-        {page?.data.length === 0 && <EmptyRow colSpan={6} text="No downloads." />}
+        {page?.data.length === 0 && <EmptyRow colSpan={7} text="No downloads." />}
       </tbody></table></TableScroll>
       <div class="workflow-results-pagination" role="group" aria-label="Download pages">
         <CursorControls cursor={cursor} nextCursor={page?.meta.nextCursor ?? null} loading={loading && !page} change={changePage} />
@@ -469,7 +473,8 @@ export function DownloadsView(props: DownloadsViewProps) {
           {sources.map((source) => {
             const peer = source.clientId ?? "";
             const path = `downloads/${selectedId}/sources/${encodeSegment(peer)}/operations`;
-            const canBrowse = Boolean(peer && source.viewSharedFiles);
+            const reachableRememberedSource = source.downloadState === "remembered" && !source.lowId && Boolean(source.port);
+            const canBrowse = Boolean(peer && (source.viewSharedFiles || source.sharedFilesRequestPending || reachableRememberedSource));
             const browseTitle = !canBrowse ? "Shared-file browsing unavailable" : source.sharedFilesRequestPending ? "View browse progress" : "Browse shared files";
             return <tr key={peer}>
             <td>{source.userName ?? peer}</td><td><StatusPill value={source.downloadState ?? "unknown"} /></td><td>{formatRate(source.downloadRateBytesPerSecond)}</td>
@@ -505,15 +510,31 @@ const peerBrowseStatus: Record<PeerBrowsePage["status"], string> = {
   limit: "The browse response reached the results limit.",
 };
 
-function SourceBrowsePanel(props: { path: string; peer: string; client: RestClient; close: () => void }) {
+type SavedPeerPage = Pick<PeerBrowsePage, "total" | "offset" | "files"> & { savedAt: number };
+type BrowsedFile = PeerBrowsePage["files"][number];
+
+function SourceBrowsePanel(props: { path: string; peer: string; client: RestClient; close: () => void; snapshot?: string; canBrowse?: boolean }) {
   const [searchId, setSearchId] = useState("");
+  const [request, setRequest] = useState(props.snapshot ? 0 : 1);
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<PeerBrowsePage | null>(null);
+  const [savedAt, setSavedAt] = useState<number | null>(null);
+  const [filter, setFilter] = useState("");
+  const [directory, setDirectory] = useState("");
+  const [selection, setSelection] = useState<Map<string, BrowsedFile>>(new Map());
+  const [queueStatus, setQueueStatus] = useState("");
+  const [queueing, setQueueing] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    if (!request) return;
     let cancelled = false;
+    setSearchId("");
+    setError("");
+    setLoading(true);
+    setPage(null);
+    setSavedAt(null);
     void props.client.post<PeerBrowseStart>(props.path).then((value) => {
       if (!cancelled) setSearchId(value.searchId);
     }).catch((caught) => {
@@ -523,15 +544,25 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
       }
     });
     return () => { cancelled = true; };
-  }, [props.client, props.path]);
+  }, [props.client, props.path, request]);
 
   useEffect(() => {
-    if (!searchId) return;
+    if (!searchId && (!props.snapshot || request)) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const loadPage = async () => {
       try {
-        const value = await props.client.get<PeerBrowsePage>(`${props.path}/${encodeSegment(searchId)}?offset=${offset}&limit=${peerBrowsePageSize}`);
+        const query = new URLSearchParams({ offset: String(offset), limit: String(peerBrowsePageSize) });
+        if (filter) query.set("filter", filter);
+        if (directory) query.set("directory", directory);
+        let value: PeerBrowsePage;
+        if (searchId) {
+          value = await props.client.get<PeerBrowsePage>(`${props.path}/${encodeSegment(searchId)}?${query}`);
+        } else {
+          const saved = await props.client.get<SavedPeerPage>(`${props.snapshot}?${query}`);
+          if (!cancelled) setSavedAt(saved.savedAt);
+          value = { ...saved, searchId: "", status: "complete" };
+        }
         if (cancelled) return;
         setPage(value);
         if (value.status === "pending") timer = setTimeout(() => void loadPage(), 1_000);
@@ -545,26 +576,61 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
     setError("");
     void loadPage();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [props.client, props.path, searchId, offset]);
+  }, [props.client, props.path, props.snapshot, request, searchId, offset, filter, directory]);
+
+  const fileKey = (file: BrowsedFile) => `${file.fileHash}:${file.sizeBytes}`;
+  const toggle = (file: BrowsedFile) => setSelection((current) => {
+    const next = new Map(current);
+    if (next.has(fileKey(file))) next.delete(fileKey(file));
+    else next.set(fileKey(file), file);
+    return next;
+  });
+  const queue = async () => {
+    setQueueing(true);
+    const results: string[] = [];
+    try {
+      for (const file of selection.values()) {
+        try {
+          await createDownloadWithChoice((redownload) => props.client.post("downloads", {
+            source: { type: "content", hash: file.fileHash, name: file.displayName, sizeBytes: file.sizeBytes },
+            intent: "started", redownload,
+          }));
+          results.push(`${file.displayName}: queued`);
+        } catch (caught) { results.push(`${file.displayName}: ${errorMessage(caught)}`); }
+      }
+      setQueueStatus(results.join("\n"));
+    } finally { setQueueing(false); }
+  };
 
   const status = page ? peerBrowseStatus[page.status] : "Requesting shared files…";
   return <section class="panel card">
     <div class="section-title"><h2>Shared files from {props.peer}</h2>
       <div class="row-actions">
+        {props.canBrowse !== false && <button type="button" class="btn" disabled={loading || page?.status === "pending"} onClick={() => { setOffset(0); setSelection(new Map()); setRequest(request + 1); }}>Browse now</button>}
         <button type="button" class="btn" disabled={loading || offset === 0} onClick={() => setOffset(Math.max(0, offset - peerBrowsePageSize))}>Previous</button>
         <button type="button" class="btn" disabled={loading || !page || offset + page.files.length >= page.total} onClick={() => setOffset(offset + peerBrowsePageSize)}>Next</button>
         <button type="button" class="btn" onClick={props.close}>Close</button>
       </div>
     </div>
+    {props.snapshot && request > 0 && <button type="button" class="btn" onClick={() => {setSearchId(""); setOffset(0); setRequest(0);}}>View last saved list</button>}
+    {savedAt !== null && <p>Saved {new Date(savedAt * 1000).toLocaleString()}</p>}
+    <div class="form-row">
+      <input class="form-control" aria-label="Filter shared files" placeholder="Filter files" maxLength={64} value={filter} onInput={(event) => {setOffset(0); setFilter(event.currentTarget.value);}} />
+      <button type="button" class="btn" disabled={!directory} onClick={() => {setOffset(0); setDirectory("");}}>All folders</button>
+      {directory && <span>{directory}</span>}
+      <button type="button" class="btn" disabled={queueing || !selection.size || page?.status !== "complete"} onClick={() => void queue()}>Queue selected ({selection.size})</button>
+    </div>
+    {queueStatus && <pre role="status">{queueStatus}</pre>}
     {error ? <div class="notice alert alert-danger" role="alert">{error}</div>
       : <p role="status">{status}{page && page.total > 0 ? ` · ${page.total} files` : ""}</p>}
     {page && <TableScroll label="Peer shared files"><table class="table table-vcenter card-table">
-      <thead><tr><th>Name</th><th>Directory</th><th>Size</th><th>File hash</th></tr></thead>
+      <thead><tr><th>Select</th><th>Name</th><th>Directory</th><th>Size</th><th>File hash</th></tr></thead>
       <tbody>
         {page.files.map((file, index) => <tr key={`${page.offset + index}:${file.fileHash}`}>
-          <td>{file.displayName}</td><td>{file.directory ?? "—"}</td><td>{formatBytes(file.sizeBytes)}</td><td>{file.fileHash}</td>
+          <td><input type="checkbox" aria-label={`Select ${file.displayName}`} disabled={page.status !== "complete"} checked={selection.has(fileKey(file))} onChange={() => toggle(file)} /></td>
+          <td>{file.displayName}</td><td>{file.directory ? <button type="button" class="btn" onClick={() => {setOffset(0); setDirectory(file.directory ?? "");}}>{file.directory}</button> : "—"}</td><td>{formatBytes(file.sizeBytes)}</td><td>{file.fileHash}</td>
         </tr>)}
-        {page.status === "complete" && page.files.length === 0 && <EmptyRow colSpan={4} text="No shared files." />}
+        {page.status === "complete" && page.files.length === 0 && <EmptyRow colSpan={5} text="No shared files." />}
       </tbody>
     </table></TableScroll>}
   </section>;
@@ -607,17 +673,29 @@ export function queueSearchResult(
   );
 }
 
-function requestSearchDownload(
+async function requestSearchDownload(
   props: Pick<SearchViewProps, "client" | "queueDownload">,
-  result: SearchResult, searchId: string, category: string, paused: boolean, offerRedownload = true
+  result: Pick<SearchResult, "id" | "hash">, searchId: string, category: string, paused: boolean, offerRedownload = true
 ) {
-  return props.queueDownload(result.hash, (signal) => {
-    const create = (redownload: boolean) => props.client.post<DownloadSummary>(`searches/${searchId}/results/${result.id}/download`, {
+  let created = true;
+  await props.queueDownload(result.hash, async (signal) => {
+    const path = `searches/${searchId}/results/${result.id}/download`;
+    const body = (redownload: boolean) => ({
       intent: paused ? "stopped" : "started", category: category || null, redownload
-    }, signal);
-    return offerRedownload ? createDownloadWithChoice(create) : create(false);
+    });
+    if (offerRedownload) {
+      return createDownloadWithChoice((redownload) => props.client.post<DownloadSummary>(path, body(redownload), signal));
+    }
+    const reply = await props.client.postWithStatus<DownloadSummary>(path, body(false), signal);
+    created = reply.status === 201;
+    return reply.data;
   });
+  return created;
 }
+
+const SEARCH_BATCH_SELECTION_LIMIT = 200;
+type SelectedSearchResult = Pick<SearchResult, "id" | "hash" | "displayName">;
+type SearchBatchOutcome = { id: string; name: string; status: string };
 
 const searchTypeIcons = {
   audio: Music2, video: Film, image: FileImage, doc: FileText, arc: FileArchive,
@@ -650,7 +728,8 @@ export function SearchView(props: SearchViewProps) {
   const [paused, setPaused] = useState(false);
   const [observationSelection, setObservationSelection] = useState<{ session: string; claim: string } | null>(null);
   const queryInput = useRef<HTMLInputElement>(null);
-  const [batchStatus, setBatchStatus] = useState<{ session: string; text: string } | null>(null);
+  const [selection, setSelection] = useState<{ session: string; results: Map<string, SelectedSearchResult> } | null>(null);
+  const [batchStatus, setBatchStatus] = useState<{ session: string; queued: number; rows: SearchBatchOutcome[] } | null>(null);
   const [batchRunning, setBatchRunning] = useState(false);
   const batchController = useRef<AbortController | null>(null);
   useLayoutEffect(() => () => batchController.current?.abort(), [props.client]);
@@ -668,14 +747,27 @@ export function SearchView(props: SearchViewProps) {
   const selectedSummary = props.searches.find((search) => search.id === props.selectedSearchId);
   const displayedSearch = selectedSearch ?? selectedSummary;
   const results = props.resultPage?.data ?? [];
+  const selectedResults = selection?.session === props.selectedSearchId ? selection?.results : undefined;
   const eligibleResults = new Map<string, SearchResult>();
   for (const result of results) {
     const hash = result.hash.toLowerCase();
     if (!props.downloadStatus.has(hash) && !eligibleResults.has(hash)) eligibleResults.set(hash, result);
   }
-  const downloadPage = async () => {
+  const toggleBatchResult = (result: SearchResult) => {
+    const session = props.selectedSearchId;
+    if (!session) return;
+    const next = new Map(selectedResults);
+    if (next.has(result.id)) next.delete(result.id);
+    else if (next.size < SEARCH_BATCH_SELECTION_LIMIT) {
+      next.set(result.id, { id: result.id, hash: result.hash, displayName: result.displayName });
+    }
+    setSelection({ session, results: next });
+  };
+  const downloadBatch = async (batch: Iterable<SelectedSearchResult>) => {
     const searchId = props.selectedSearchId;
     if (!searchId || batchController.current) return;
+    // Snapshot exact claim IDs and names before a refresh or sort changes the page.
+    const requested = [...batch];
     const controller = new AbortController();
     batchController.current = controller;
     setBatchRunning(true);
@@ -683,27 +775,26 @@ export function SearchView(props: SearchViewProps) {
     try {
       await props.run(async () => {
         let queued = 0;
-        let skipped = 0;
-        let failed = 0;
-        let firstError = "";
-        for (const result of eligibleResults.values()) {
+        const rows: SearchBatchOutcome[] = [];
+        for (const result of requested) {
           if (controller.signal.aborted) return;
+          let status: string;
           try {
-            await requestSearchDownload(props, result, searchId, category, paused, false);
-            queued++;
+            const created = await requestSearchDownload(props, result, searchId, category, paused, false);
+            if (created) queued++;
+            status = created ? "Queued" : "Already in downloads";
           } catch (caught) {
-            if (caught instanceof OperationCancelledError ||
-                (caught instanceof RestError && caught.code === "LOCAL_CONTENT_CHOICE_REQUIRED")) skipped++;
-            else {
-              failed++;
-              firstError ||= errorMessage(caught);
-            }
+            if (caught instanceof OperationCancelledError) status = "Already in downloads";
+            else if (caught instanceof RestError && caught.code === "LOCAL_CONTENT_CHOICE_REQUIRED") status = "Already recorded locally";
+            else if (caught instanceof RestError && caught.status === 404) status = "Result no longer available";
+            else status = errorMessage(caught);
           }
+          rows.push({ id: result.id, name: result.displayName, status });
         }
-        if (!controller.signal.aborted) setBatchStatus({
-          session: searchId,
-          text: `${queued} queued · ${skipped} skipped · ${failed} failed${firstError ? ` · ${firstError}` : ""}`
-        });
+        if (!controller.signal.aborted) {
+          setBatchStatus({ session: searchId, queued, rows });
+          setSelection((current) => current?.session === searchId ? null : current);
+        }
       }, "");
     } finally {
       batchController.current = null;
@@ -712,6 +803,7 @@ export function SearchView(props: SearchViewProps) {
   };
   const resultLoading = Boolean(props.selectedSearchId) && !props.resultPage && !props.readError;
   const searchQueryError = searchQueryValidationError(query);
+  const searchSizeError = searchSizeValidationError(minSizeBytes, maxSizeBytes);
   const displayedStatus = displayedSearch?.status ?? "unknown";
   const searchProgress = displayedSearch?.progress;
   const searchPhaseLabel = searchProgress?.phase
@@ -729,8 +821,8 @@ export function SearchView(props: SearchViewProps) {
   const criteria = displayedSearch?.criteria;
   const criteriaRows = [
     criteria?.extension ? ["Extension", `.${criteria.extension.replace(/^\./, "")}`] : null,
-    criteria?.minSizeBytes != null ? ["Minimum size", formatBytes(criteria.minSizeBytes)] : null,
-    criteria?.maxSizeBytes != null ? ["Maximum size", formatBytes(criteria.maxSizeBytes)] : null,
+    criteria?.minSizeBytes != null ? ["Minimum size", formatExactSearchBytes(criteria.minSizeBytes)] : null,
+    criteria?.maxSizeBytes != null ? ["Maximum size", formatExactSearchBytes(criteria.maxSizeBytes)] : null,
     criteria?.minAvailability != null ? ["Minimum sources", String(criteria.minAvailability)] : null,
     criteria?.minCompleteSources != null ? ["Minimum complete", String(criteria.minCompleteSources)] : null,
     criteria?.minBitrateKbps != null ? ["Minimum bitrate", `${criteria.minBitrateKbps.toLocaleString()} kbps`] : null,
@@ -743,7 +835,7 @@ export function SearchView(props: SearchViewProps) {
 
   const startSearch = async () => {
     const normalizedQuery = normalizeSearchQuery(query);
-    const error = searchQueryValidationError(query);
+    const error = searchQueryError ?? searchSizeError;
     if (error) {
       throw new Error(error);
     }
@@ -753,8 +845,8 @@ export function SearchView(props: SearchViewProps) {
       method,
       type: fileType,
       ...(extension.trim() ? { extension: extension.trim() } : {}),
-      ...(minSizeBytes ? { minSizeBytes: Number(minSizeBytes) } : {}),
-      ...(maxSizeBytes ? { maxSizeBytes: Number(maxSizeBytes) } : {}),
+      ...(minSizeBytes ? { minSizeBytes } : {}),
+      ...(maxSizeBytes ? { maxSizeBytes } : {}),
       ...(minAvailability ? { minAvailability: Number(minAvailability) } : {}),
       ...(minCompleteSources ? { minCompleteSources: Number(minCompleteSources) } : {}),
       ...(minBitrateKbps ? { minBitrateKbps: Number(minBitrateKbps) } : {}),
@@ -778,8 +870,8 @@ export function SearchView(props: SearchViewProps) {
     setMethod(displayedSearch.requestedMethod ?? "automatic");
     setFileType(displayedSearch.type ?? "");
     setExtension(source?.extension ?? "");
-    setMinSizeBytes(numberText(source?.minSizeBytes));
-    setMaxSizeBytes(numberText(source?.maxSizeBytes));
+    setMinSizeBytes(source?.minSizeBytes ?? "");
+    setMaxSizeBytes(source?.maxSizeBytes ?? "");
     setMinAvailability(numberText(source?.minAvailability));
     setMinCompleteSources(numberText(source?.minCompleteSources));
     setMinBitrateKbps(numberText(source?.minBitrateKbps));
@@ -811,7 +903,7 @@ export function SearchView(props: SearchViewProps) {
       </div>
       <form class="workflow-search-form" onSubmit={(event) => {
         event.preventDefault();
-        if (!searchQueryError) {
+        if (!searchQueryError && !searchSizeError) {
           void props.run(startSearch, "Search started", { refresh: false });
         }
       }}>
@@ -834,7 +926,7 @@ export function SearchView(props: SearchViewProps) {
             <option value="pro">Program</option>
             <option value="emulecollection">eMule collection</option>
           </select>
-          <button class="btn" type="submit" disabled={!normalizeSearchQuery(query) || Boolean(searchQueryError)}><Search size={16} />Start</button>
+          <button class="btn" type="submit" disabled={!normalizeSearchQuery(query) || Boolean(searchQueryError || searchSizeError)}><Search size={16} />Start</button>
         </div>
         {parentSearchId && <div class="form-row"><span>New search linked to #{parentSearchId}</span>
           <button class="btn" type="button" onClick={() => setParentSearchId(null)}>Clear link</button></div>}
@@ -843,8 +935,8 @@ export function SearchView(props: SearchViewProps) {
           <legend>Advanced search filters</legend>
           <div class="form-row">
             <input class="form-control" value={extension} maxlength={256} placeholder="Extension" onInput={(event) => setExtension(event.currentTarget.value)} />
-            <input class="form-control" type="number" min="0" step="1" value={minSizeBytes} placeholder="Minimum bytes" onInput={(event) => setMinSizeBytes(event.currentTarget.value)} />
-            <input class="form-control" type="number" min="0" step="1" value={maxSizeBytes} placeholder="Maximum bytes" onInput={(event) => setMaxSizeBytes(event.currentTarget.value)} />
+            <input class="form-control" type="text" inputMode="numeric" value={minSizeBytes} placeholder="Minimum bytes" onInput={(event) => setMinSizeBytes(event.currentTarget.value)} />
+            <input class="form-control" type="text" inputMode="numeric" value={maxSizeBytes} placeholder="Maximum bytes" onInput={(event) => setMaxSizeBytes(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" max="1000000" step="1" value={minAvailability} placeholder="Minimum sources" onInput={(event) => setMinAvailability(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" max="1000000" step="1" value={minCompleteSources} placeholder="Minimum complete sources" onInput={(event) => setMinCompleteSources(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" max="4294967295" step="1" value={minBitrateKbps} placeholder="Minimum bitrate (kbps)" onInput={(event) => setMinBitrateKbps(event.currentTarget.value)} />
@@ -854,6 +946,7 @@ export function SearchView(props: SearchViewProps) {
             <input class="form-control" value={album} maxlength={256} placeholder="Album" onInput={(event) => setAlbum(event.currentTarget.value)} />
             <input class="form-control" value={artist} maxlength={256} placeholder="Artist" onInput={(event) => setArtist(event.currentTarget.value)} />
           </div>
+          {searchSizeError && <p class="field-error">{searchSizeError}</p>}
         </fieldset>
       </form>
       {(orderedSearches.length > 0 || displayedSearch != null) && (
@@ -965,8 +1058,8 @@ export function SearchView(props: SearchViewProps) {
               props.selectSearchSort(sort, order);
             }}
           >
-            <option value="sources:desc">Sources, most first</option>
-            <option value="completeSources:desc">Complete sources, most first</option>
+            <option value="sources:desc">Reported total sources, most first</option>
+            <option value="completeSources:desc">Reported complete sources, most first</option>
             <option value="rating:desc">Rating, highest first</option>
             <option value="sizeBytes:desc">Size, largest first</option>
             <option value="sizeBytes:asc">Size, smallest first</option>
@@ -990,20 +1083,27 @@ export function SearchView(props: SearchViewProps) {
                 <input class="form-check-input" type="checkbox" checked={paused} onInput={(event) => setPaused(event.currentTarget.checked)} />
                 Queue paused
               </label>
-          <button class="btn" type="button" disabled={batchRunning || !props.selectedSearchId || !eligibleResults.size}
-            onClick={() => void downloadPage()}><Download size={15} aria-hidden="true" />Download this page</button>
+          <button class="btn" type="button" disabled={batchRunning || !props.selectedSearchId || !(selectedResults?.size || eligibleResults.size)}
+            onClick={() => void downloadBatch((selectedResults?.size ? selectedResults : eligibleResults).values())}>
+            <Download size={15} aria-hidden="true" />
+            {selectedResults?.size ? `Download selected (${selectedResults.size})` : "Download this page"}
+          </button>
         </div>
       </div>
       {batchStatus?.session === props.selectedSearchId && batchStatus &&
-        <p class="subtle-row" role="status">{batchStatus.text}</p>}
+        <details class="subtle-row">
+          <summary><span role="status">{batchStatus.queued} of {batchStatus.rows.length} queued</span></summary>
+          <ul>{batchStatus.rows.map((row) => <li key={row.id}>{row.name} · {row.status}</li>)}</ul>
+        </details>}
       {!props.resultPage && props.readError && <div class="notice alert alert-danger" role="alert">{props.readError}</div>}
       <TableScroll label="Search results">
         <table class="table table-vcenter card-table workflow-table search-results-table" aria-label="Search results">
           <thead>
             <tr>
+              <th scope="col"><span class="visually-hidden">Select for batch</span></th>
               <th>Name</th>
               <th>Size</th>
-              <th>Sources</th>
+              <th title="Reported complete and partial source estimates from one search observation">Seeds / Peers</th>
               <th>Rating</th>
               <th>Type</th>
               <th>Details</th>
@@ -1017,20 +1117,26 @@ export function SearchView(props: SearchViewProps) {
               const downloadStatus = props.downloadStatus.get(result.hash.toLowerCase());
               return (
               <tr key={result.id}>
+                <td><input class="form-check-input" type="checkbox"
+                  aria-label={`Select ${result.displayName}`}
+                  checked={selectedResults?.has(result.id) ?? false}
+                  disabled={batchRunning || !props.selectedSearchId ||
+                    (selectedResults?.size === SEARCH_BATCH_SELECTION_LIMIT && !selectedResults.has(result.id))}
+                  onChange={() => toggleBatchResult(result)} /></td>
                 <td class="search-result-name-cell">
                   <ReportedNameTooltip client={props.client} session={props.selectedSearchId}
                     claim={result.id} name={result.displayName ?? result.hash} />
+                  <SearchLocalLabels local={result.local} />
                   {result.complete && <span class="search-result-complete">Complete file</span>}
                   {result.directory && <span class="search-result-directory">Folder: {result.directory}</span>}
                   {mediaSummary && <span class="search-result-media">{mediaSummary}</span>}
                   {result.aichHash && <span class="search-result-aich">AICH: {result.aichHash}</span>}
                 </td>
-                <td>{result.sizeBytes === null ? "Unknown" : formatBytes(result.sizeBytes)}</td>
-                <td>
-                  {result.sources ?? 0}
-                  <span class="search-complete-sources">{result.completeSources ?? 0} complete</span>
+                <td class="search-result-number" title={result.sizeBytes === null ? undefined : result.sizeBytes + " bytes"}>{result.sizeBytes === null ? "Unknown" : formatExactSearchBytes(result.sizeBytes)}</td>
+                <td class="search-result-number">
+                  <SourceCountPair counts={result.reportedSourceCounts} />
                 </td>
-                <td>{(result.rating ?? 0) > 0 ? `${result.rating}/5` : "—"}</td>
+                <td class="search-result-number">{(result.rating ?? 0) > 0 ? `${result.rating}/5` : "—"}</td>
                 <td><SearchType type={result.fileType} /></td>
                 <td><button class="btn btn-icon btn-outline-secondary icon-button" type="button"
                   aria-label="Show result details" title="Show result details" aria-expanded={activeObservation?.claim === result.id}
@@ -1056,7 +1162,7 @@ export function SearchView(props: SearchViewProps) {
               );
             })}
             {results.length === 0 && !props.readError && (
-              <EmptyRow colSpan={8} text={resultLoading ? "Loading results…" : "No results."} />
+              <EmptyRow colSpan={9} text={resultLoading ? "Loading results…" : "No results."} />
             )}
           </tbody>
         </table>
@@ -1113,14 +1219,20 @@ function formatMediaDuration(totalSeconds: number): string {
     : `${minutes}:${String(remainder).padStart(2, "0")}`;
 }
 
+const ROOT_WATCH_LABEL: Record<LibraryRootWatchState, string> = {
+  disabled: "Watch disabled",
+  starting: "Starting watcher",
+  watching: "Watching",
+  degraded: "Watcher degraded",
+  reconciling: "Recovering watcher",
+};
+
 export function SharingView(props: {
   refreshGeneration: number;
   directories: LibraryScan | null;
   ignores: SharedFileIgnores | null;
   stats: Record<string, unknown>;
   sharedFileCount?: number;
-  uploads: Upload[];
-  uploadQueue: Upload[];
   client: RestClient;
   run: RunFunction;
 }) {
@@ -1235,7 +1347,9 @@ export function SharingView(props: {
                       void props.run(() => props.client.patch(`library/roots/${root.id}`, { watchEnabled }), "Watch policy updated");
                     }} /></td>
                   <td><StatusPill value={root.accessible === false || root.shareable === false ? "unavailable" : "available"} />
-                    {root.scanRequired && <div role="status"><strong>Scan required</strong><small> Use Reload to refresh library files.</small></div>}</td>
+                    {root.watchEnabled && <div role="status">{ROOT_WATCH_LABEL[root.watchState]}</div>}
+                    {root.scanRequired && <div><strong>Scan required</strong>
+                      {root.watchState !== "reconciling" && <small> Use Reload to refresh library files.</small>}</div>}</td>
                   <td>
                     {!root.managed && <Action title="Remove" icon={<Trash2 size={15} />} onClick={() => {
                       if (window.confirm("Remove this shared folder tree?")) {
@@ -1517,28 +1631,35 @@ type UploadRow = {
   item: Upload;
 };
 
-function useUploadPage(client: RestClient, refreshGeneration: number, resource: "uploads" | "upload-queue") {
+function useUploadPage(client: RestClient, refreshGeneration: number, resource: "uploads" | "upload-queue", countTotal = true) {
   const [cursor, setCursor] = useState<string | null>(null);
   const [page, setPage] = useState<CursorPage<Upload> | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => {
-    let current = true;
+  const read = useCallback(async (signal: AbortSignal) => {
     setLoading(true);
-    setError("");
-    const query = new URLSearchParams({ limit: "100", countTotal: "true" });
+    const query = new URLSearchParams({ limit: "100" });
+    if (countTotal) query.set("countTotal", "true");
     if (cursor) query.set("cursor", cursor);
-    void client.getPage<Upload>(`${resource}?${query}`).then((page) => {
-      if (current) setPage(page);
-    }).catch((error) => {
-      if (!current) return;
-      if (error instanceof RestError && error.status === 409 && cursor) {
+    try {
+      const result = await client.getPage<Upload>(`${resource}?${query}`, signal);
+      if (!signal.aborted) {
+        setPage(result);
+        setError("");
+      }
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof RestError && error.code === CURSOR_EXPIRED && cursor) {
         setPage(null);
         setCursor(null);
-      } else setError(errorMessage(error));
-    }).finally(() => { if (current) setLoading(false); });
-    return () => { current = false; };
-  }, [client, refreshGeneration, cursor, resource]);
+      } else {
+        setError(errorMessage(error));
+      }
+    } finally {
+      if (!signal.aborted) setLoading(false);
+    }
+  }, [client, countTotal, cursor, resource]);
+  useRefreshRead(read, refreshGeneration);
   return { cursor, page, loading, error, change: (value: string | null) => { setPage(null); setCursor(value); } };
 }
 
@@ -1856,14 +1977,17 @@ type NetworkDownloadSource = DownloadSource & {
 };
 
 export function NetworkHealthView(props: {
+  refreshGeneration: number;
   serverStatus: ServerStatus | undefined;
   transfers: DownloadSummary[];
-  uploads: Upload[];
-  uploadQueue: Upload[];
   kad: KadStatus;
   settings: SettingsSnapshot | null;
   client: RestClient;
 }) {
+  const activeUploads = useUploadPage(props.client, props.refreshGeneration, "uploads", false);
+  const waitingUploads = useUploadPage(props.client, props.refreshGeneration, "upload-queue", false);
+  const uploads = activeUploads.page?.data;
+  const uploadQueue = waitingUploads.page?.data;
   const [nodes, setNodes] = useState<KadNode[]>([]);
   const [sources, setSources] = useState<NetworkDownloadSource[]>([]);
   const [filter, setFilter] = useState("");
@@ -1934,8 +2058,8 @@ export function NetworkHealthView(props: {
 
   const bindPolicy = networkBindPolicy(props.settings);
   const rows = useMemo(
-    () => networkEndpointRows(servers, nodes, sources, props.uploads, props.uploadQueue, bindPolicy),
-    [bindPolicy, nodes, servers, props.uploadQueue, props.uploads, sources]
+    () => networkEndpointRows(servers, nodes, sources, uploads ?? [], uploadQueue ?? [], bindPolicy),
+    [bindPolicy, nodes, servers, uploadQueue, uploads, sources]
   );
   const filteredRows = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -1963,7 +2087,7 @@ export function NetworkHealthView(props: {
       <section class="view-grid">
         <Metric label="Kad Nodes" value={String(nodes.length)} />
         <Metric label="Servers" value={`${props.serverStatus?.connected ? 1 : 0}/${props.serverStatus?.serverCount ?? "unknown"}`} />
-        <Metric label="Peer Endpoints (page)" value={String(sources.length + props.uploads.length + props.uploadQueue.length)} />
+        <Metric label="Peer Endpoints (page)" value={String(sources.length + (uploads?.length ?? 0) + (uploadQueue?.length ?? 0))} />
         <Metric label="DNS Pending" value={String(unresolved)} />
         <Metric label="DNS Failed" value={String(dnsFailed)} />
         <Metric label="Bind Policy" value={bindPolicy.label} />
@@ -1982,7 +2106,7 @@ export function NetworkHealthView(props: {
           <h2>Network Health</h2>
           <span>{rows.length} endpoints</span>
         </div>
-        {loadError && <div class="notice alert alert-danger">{loadError}</div>}
+        {(loadError || activeUploads.error || waitingUploads.error) && <div class="notice alert alert-danger">{[loadError, activeUploads.error, waitingUploads.error].filter(Boolean).join(" · ")}</div>}
         <div class="network-summary">
           <div class="kv compact">
             <span>P2P bind</span><strong>{bindPolicy.detail}</strong>
@@ -2632,7 +2756,83 @@ function CategoryRow(props: { category: Category; client: RestClient; run: RunFu
   </tr>;
 }
 
+type KnownPeer = {
+  id: string;
+  userHash: string;
+  endpoint: string;
+  friendName: string | null;
+  connected: boolean;
+  browseAvailable: boolean;
+  lastSeenAt: number;
+  lastAttemptAt: number | null;
+  lastAttemptStatus: PeerBrowsePage["status"] | null;
+  lastSuccessfulAt: number | null;
+};
+
+function WelcomePeers(props: { client: RestClient; hash?: string; onBrowse: (peer: KnownPeer) => void }) {
+  const [cursors, setCursors] = useState<(string | null)[]>([null]);
+  const cursor = cursors[cursors.length - 1];
+  const [page, setPage] = useState<CursorPage<KnownPeer> | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const query = new URLSearchParams({ limit: "50" });
+    if (cursor) query.set("cursor", cursor);
+    if (props.hash) query.set("userHash", props.hash);
+    const read = async () => {
+      try {
+        const value = await props.client.getPage<KnownPeer>(`peers?${query}`, signal);
+        if (!signal.aborted) {
+          setPage(value);
+          setError("");
+        }
+      } catch (caught) {
+        if (!signal.aborted) setError(errorMessage(caught));
+      } finally {
+        if (!signal.aborted) timer = setTimeout(() => void read(), 5_000);
+      }
+    };
+    void read();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [props.client, props.hash, cursor]);
+  const navigate = (history: (string | null)[]) => {
+    setPage(null);
+    setError("");
+    setCursors(history);
+  };
+  const next = page?.meta.nextCursor;
+  return <section class="panel card">
+    <div class="section-title"><h2>{props.hash ? "Friend connections" : "Known Clients"}</h2>
+      <div class="row-actions">
+        <button type="button" class="btn" disabled={cursors.length <= 1} onClick={() => navigate(cursors.slice(0, -1))}>Previous</button>
+        <button type="button" class="btn" disabled={!next} onClick={() => { if (next) navigate([...cursors, next]); }}>Next</button>
+      </div>
+    </div>
+    {error && <p class="notice" role="alert">{error}</p>}
+    <TableScroll label="Known clients"><table class="table table-vcenter card-table">
+      <thead><tr><th>Peer</th><th>Connection</th><th>Last seen</th><th>Last attempt</th><th>Last successful browse</th><th>Shared files</th></tr></thead>
+      <tbody>{page?.data.map((peer) => <tr key={peer.id}>
+        <td>{peer.friendName || peer.endpoint}<br />{peer.userHash}</td>
+        <td>{peer.connected ? "Connected" : "Offline"}</td>
+        <td>{new Date(peer.lastSeenAt * 1000).toLocaleString()}</td>
+        <td>{peer.lastAttemptAt === null ? "—" : new Date(peer.lastAttemptAt * 1000).toLocaleString()}
+          {peer.lastAttemptStatus && <><br />{peerBrowseStatus[peer.lastAttemptStatus]}</>}</td>
+        <td>{peer.lastSuccessfulAt === null ? "—" : new Date(peer.lastSuccessfulAt * 1000).toLocaleString()}</td>
+        <td>{peer.browseAvailable || peer.lastSuccessfulAt !== null
+          ? <button type="button" class="btn" onClick={() => props.onBrowse(peer)}>{peer.lastSuccessfulAt === null ? "Browse" : "View saved files"}</button>
+          : "No browsable session or direct route"}</td>
+      </tr>)}
+      {page?.data.length === 0 && <EmptyRow colSpan={6} text="No remembered connections." />}</tbody>
+    </table></TableScroll>
+  </section>;
+}
+
 export function FriendsView(props: { friends: Friend[]; client: RestClient; run: RunFunction }) {
+  const [view, setView] = useState<"known" | "friends">("known");
+  const [friendHash, setFriendHash] = useState("");
+  const [browsePeer, setBrowsePeer] = useState<KnownPeer | null>(null);
   const [userHash, setUserHash] = useState("");
   const [name, setName] = useState("");
   const [browseKeySha256, setBrowseKeySha256] = useState("");
@@ -2653,6 +2853,18 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
     setBrowseKeySha256("");
   };
   return (
+    <>
+    <nav class="row-actions" aria-label="Peer views">
+      <button type="button" class="btn" aria-pressed={view === "known"} onClick={() => setView("known")}>Known Clients</button>
+      <button type="button" class="btn" aria-pressed={view === "friends"} onClick={() => setView("friends")}>Friends</button>
+    </nav>
+    {browsePeer && <SourceBrowsePanel key={browsePeer.id} client={props.client}
+      path={`peers/${encodeSegment(browsePeer.id)}/operations/browse`}
+      peer={browsePeer.friendName || browsePeer.endpoint}
+      snapshot={browsePeer.lastSuccessfulAt === null ? undefined : `peers/${encodeSegment(browsePeer.id)}/browse-snapshot`}
+      canBrowse={browsePeer.browseAvailable} close={() => setBrowsePeer(null)} />}
+    {view === "known" ? <WelcomePeers client={props.client} onBrowse={setBrowsePeer} /> :
+    <>
     <section class="panel card">
       <div class="section-title">
         <h2>Friends</h2>
@@ -2690,7 +2902,8 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
                   <td>{hash}</td>
                   <td>{friend.address ?? ""}{friend.port ? `:${friend.port}` : ""}</td>
                   <td>{friend.lastSeen == null ? "" : new Date(friend.lastSeen * 1000).toLocaleString()}</td>
-                  <td><Action title="Delete" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.delete(`friends/${hash}`), "Friend deleted")} /></td>
+                  <td><button type="button" class="btn" onClick={() => setFriendHash(hash)}>Show connections</button>
+                    <Action title="Delete" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.delete(`friends/${hash}`), "Friend deleted")} /></td>
                 </tr>
               );
             })}
@@ -2699,6 +2912,9 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
         </table>
       </TableScroll>
     </section>
+    {friendHash && <WelcomePeers key={friendHash} client={props.client} hash={friendHash} onBrowse={setBrowsePeer} />}
+    </>}
+    </>
   );
 }
 
@@ -2727,14 +2943,10 @@ function transferLinksValidationError(value: string): string | undefined {
   if (links.length > 100) {
     return "Add links accepts at most 100 eD2K links.";
   }
-  if (links.some((link) => !isTransferAddLinkText(link))) {
+  if (links.some((link) => !isEd2kFileLink(link))) {
     return TRANSFER_ADD_LINK_TEXT_ERROR;
   }
   return undefined;
-}
-
-function isTransferAddLinkText(value: string): boolean {
-  return value.length <= 2048 && /^[eE][dD]2[kK]:\/\/[^\s\u0000-\u001f\u007f-\u009f]+$/.test(value);
 }
 
 function parseUrlImportText(value: string): string | null {
@@ -2791,7 +3003,17 @@ function friendNameError(value: string): string | undefined {
 
 
 export function normalizeSearchQuery(value: string): string {
-  return value.trim().split(/[ \t\n\r\f\v]+/).filter(Boolean).join(" ");
+  return value.split(/[ \t\n\r\f]+/).filter(Boolean).join(" ");
+}
+
+function searchSizeValidationError(min: string, max: string): string | undefined {
+  const maximum = 18446744073709551615n;
+  for (const value of [min, max]) {
+    if (value && (!/^(0|[1-9][0-9]{0,19})(?![\s\S])/.test(value) || BigInt(value) > maximum)) {
+      return "Enter a byte count from 0 to 18446744073709551615 without leading zeros.";
+    }
+  }
+  return min && max && BigInt(max) < BigInt(min) ? "Maximum bytes must be at least minimum bytes." : undefined;
 }
 
 export function searchQueryValidationError(value: string): string | undefined {
@@ -2802,7 +3024,7 @@ export function searchQueryValidationError(value: string): string | undefined {
   if (/[\u0000-\u001f\u007f-\u009f]/.test(normalized)) {
     return "Search query must not contain control characters.";
   }
-  return normalized.length <= 160 ? undefined : "Search query must be at most 160 characters.";
+  return normalized.length <= 160 ? undefined : "Search query must be at most 160 UTF-16 code units after whitespace normalization.";
 }
 
 function sharedRootPathError(value: string): string | undefined {
@@ -3000,6 +3222,14 @@ export function LogsView(props: { logs: LogRecord[]; client: RestClient; run: Ru
       </div>
     </section>
   );
+}
+
+export function SourceCountPair({ counts }: { counts?: SourceCounts | null }) {
+  if (!counts) return <><span aria-hidden="true">—</span><span class="visually-hidden">Unknown source counts</span></>;
+  return <>
+    <span aria-hidden="true">{counts.completeSources} / {counts.partialSources}</span>
+    <span class="visually-hidden">{counts.completeSources} seeds, {counts.partialSources} peers</span>
+  </>;
 }
 
 export function DownloadStateLabel({ download }: { download: DownloadSummary }) {

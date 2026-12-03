@@ -1,6 +1,8 @@
 //! Thin keyset library pages and admitted hash details.
+
 use super::prelude::*;
 use super::resource::{decode_cursor, encode_cursor, item_document, page_document, retained_json};
+use crate::ErrorCode;
 use axum::{
     body::Bytes,
     extract::{Path, RawQuery, State},
@@ -73,7 +75,12 @@ impl std::io::Write for FilterDigest {
 }
 
 fn missing() -> Response {
-    api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "library file not found").into_response()
+    api_error(
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+        "library file not found",
+    )
+    .into_response()
 }
 
 pub(crate) async fn library_files(
@@ -184,7 +191,7 @@ pub(crate) async fn library_files(
         {
             return api_error(
                 StatusCode::CONFLICT,
-                "CURSOR_EXPIRED",
+                ErrorCode::CursorExpired,
                 "library cursor anchor no longer exists",
             )
             .into_response();

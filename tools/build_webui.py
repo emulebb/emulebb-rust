@@ -33,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
 
     workspace = prepare_webui_workspace("webui-build")
     stage_dir = require_output_path(args.stage_dir, workspace.output_root, "--stage-dir")
-    assert_paths_do_not_overlap(stage_dir, (workspace.source, workspace.dist), "--stage-dir")
+    assert_paths_do_not_overlap(stage_dir, (workspace.source.parent, workspace.dist), "--stage-dir")
     build_and_stage(stage_dir, workspace)
     return 0
 

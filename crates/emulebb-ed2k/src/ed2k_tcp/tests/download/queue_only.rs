@@ -381,6 +381,143 @@ async fn queued_peer_waits_past_read_timeout_for_late_accept_upload() {
 }
 
 #[tokio::test]
+async fn clear_tcp_queue_session_negotiates_an_obfuscated_udp_reask() {
+    use crate::ed2k_client_udp::{
+        OutboundReaskTarget, ReaskCommand, build_reask_file_ping_datagram, reask_command_channel,
+    };
+
+    const PEER_HASH: [u8; 16] = [0x42; 16];
+    const SIZE: u64 = 32_768;
+    let root = unique_test_dir("ed2k-clear-queue-keyed-reask");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let file_hash = emulebb_kad_proto::Ed2kHash::from_bytes([0x5a; 16]);
+    let job = crate::ed2k_transfer::test_support::admit_download_job(
+        &runtime,
+        file_hash,
+        "queued.bin".to_string(),
+        SIZE,
+    );
+    runtime.ensure_job(&job).await.unwrap();
+    let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let hello = read_packet(&mut stream).await;
+        assert_eq!(hello[0], OP_EDONKEYPROT);
+        assert_eq!(hello[5], OP_HELLO);
+        stream
+            .write_all(&encode_hello_answer(&Ed2kHelloIdentity {
+                advertisement: Default::default(),
+                user_hash: PEER_HASH,
+                client_id: u32::from_le_bytes(test_bind_ip().octets()),
+                tcp_port: peer_addr.port(),
+                udp_port: 41010,
+                server_ip: 0,
+                server_port: 0,
+                connect_options: emule_connect_options(true),
+                direct_udp_callback: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut stream).await[5], OP_SECIDENTSTATE);
+        let request = read_packet(&mut stream).await;
+        assert_startup_multipacket_ext2(
+            request[0],
+            request[5],
+            &request[6..],
+            &file_hash,
+            SIZE,
+            false,
+        );
+        stream
+            .write_all(&encode_startup_multipacket_ext2_answer(
+                &file_hash,
+                SIZE,
+                "queued.bin",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut stream).await[5], super::OP_STARTUPLOADREQ);
+        stream
+            .write_all(&super::encode_queue_ranking(1))
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+    });
+    let (handle, mut commands) = reask_command_channel();
+    let outcome = download_file_from_peer(Ed2kPeerDownloadOptions {
+        job_token: job.token,
+        bind_ip: test_bind_ip(),
+        egress_route: crate::networking::EgressRoute::StrictInterface,
+        peer: &Ed2kFoundSource {
+            file_hash,
+            ip: test_bind_ip(),
+            tcp_port: peer_addr.port(),
+            client_id: u32::from_le_bytes(test_bind_ip().octets()),
+            low_id: false,
+            obfuscated: false,
+            obfuscation_options: None,
+            user_hash: None,
+            source_server: None,
+            buddy_id: None,
+            buddy_endpoint: None,
+            source_udp_port: None,
+        },
+        hello_identity: Ed2kHelloIdentity {
+            advertisement: Default::default(),
+            user_hash: [0x11; 16],
+            client_id: 0,
+            tcp_port: 41001,
+            udp_port: 41000,
+            server_ip: 0,
+            server_port: 0,
+            connect_options: emule_connect_options(true),
+            direct_udp_callback: false,
+        },
+        secure_ident: &Arc::new(
+            Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap())
+                .unwrap(),
+        ),
+        transfer_runtime: &runtime,
+        display_name: "queued.bin".to_string(),
+        file_size: SIZE,
+        current_source_count: 0,
+        timeout: Duration::from_secs(3),
+        upload_context: None,
+        established_context: None,
+        reask_register: Some(handle),
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(outcome, Ed2kPeerDownloadOutcome::QueuedDetachedForUdpReask);
+    let ReaskCommand::Register(args) = commands.try_recv().unwrap() else {
+        panic!("expected the detached source registration");
+    };
+    assert_eq!(args.user_hash, Some(PEER_HASH));
+    assert!(args.should_crypt);
+    let public_ip = [192, 0, 2, 50];
+    let datagram = build_reask_file_ping_datagram(
+        &file_hash,
+        None,
+        0,
+        args.udp_version,
+        &OutboundReaskTarget {
+            dest_user_hash: args.user_hash.unwrap(),
+            our_public_ip: public_ip,
+            obfuscate: args.should_crypt,
+        },
+    );
+    let plain = crate::ed2k_client_udp_obfuscation::deobfuscate_client_udp(
+        &PEER_HASH, public_ip, &datagram,
+    )
+    .expect("negotiated peer key should decrypt the UDP datagram");
+    assert_eq!(plain[1], crate::ed2k_client_udp::OP_REASKFILEPING);
+    assert_eq!(&plain[2..18], &file_hash.0);
+}
+
+#[tokio::test]
 async fn obfuscated_queued_peer_waits_for_late_accept_upload() {
     let root = unique_test_dir("ed2k-obfuscated-queued-peer-late-accept");
     let transfer_runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
@@ -400,7 +537,9 @@ async fn obfuscated_queued_peer_waits_for_late_accept_upload() {
     let payload_for_server = payload.clone();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let mut transport = Ed2kTransport::accept(stream, peer_user_hash).await.unwrap();
+        let mut transport = Ed2kTransport::accept(stream, Some(peer_user_hash))
+            .await
+            .unwrap();
         assert_eq!(transport.mode, Ed2kTransportMode::Obfuscated);
 
         let hello = transport.read_packet().await.unwrap().unwrap();

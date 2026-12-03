@@ -9,19 +9,19 @@ fn edit(value: Value) -> SettingsEdit {
 }
 
 #[test]
-fn complete_defaults_and_metadata_have_exactly_the_same_61_typed_leaves() {
+fn complete_defaults_and_metadata_have_exactly_the_same_typed_leaves() {
     let saved = SavedSettings::default();
     let values = saved.values();
     assert!(values.validate().is_empty());
     let specs = setting_specs();
-    assert_eq!(specs.len(), 61);
+    assert_eq!(specs.len(), 63);
     assert_eq!(
         specs
             .iter()
             .map(|spec| spec.key)
             .collect::<HashSet<_>>()
             .len(),
-        61
+        63
     );
     let plain = serde_json::to_value(values).unwrap();
     let document = serde_json::to_value(&saved).unwrap();
@@ -32,14 +32,6 @@ fn complete_defaults_and_metadata_have_exactly_the_same_61_typed_leaves() {
     assert_eq!(
         document, fixture,
         "Regenerate the harness fixture from compiled setting metadata after changing defaults."
-    );
-    let ui_fixture: Value = serde_json::from_str(include_str!(
-        "../../../../webui/tests/fixtures/settings-defaults.json"
-    ))
-    .unwrap();
-    assert_eq!(
-        document, ui_fixture,
-        "Refresh the WebUI test snapshot from the canonical defaults fixture."
     );
     for spec in specs {
         let pointer = format!("/{}", spec.key.replace('.', "/"));
@@ -53,10 +45,8 @@ fn complete_defaults_and_metadata_have_exactly_the_same_61_typed_leaves() {
             Some(&spec.default_value)
         );
     }
-    assert_eq!(
-        SavedSettings::from_json_bytes(&saved.to_json_bytes().unwrap()).unwrap(),
-        saved
-    );
+    assert_eq!(saved.to_overrides_json_bytes().unwrap(), b"{}");
+    assert_eq!(SavedSettings::decode_overrides(b"{}").unwrap(), saved);
 }
 
 #[test]
@@ -183,7 +173,10 @@ fn whole_candidate_reports_independent_issues_without_mutating_the_receiver() {
     let SettingsError::Validation(issues) = initial.edited(&invalid).unwrap_err() else {
         panic!("expected validation issues")
     };
-    let paths = issues.iter().map(|issue| issue.key).collect::<HashSet<_>>();
+    let paths = issues
+        .iter()
+        .map(|issue| issue.key.as_str())
+        .collect::<HashSet<_>>();
     assert_eq!(paths.len(), issues.len());
     for path in [
         "network.connections.maxHalfOpenConnections",
@@ -206,7 +199,7 @@ fn dependent_checks_do_not_report_secondary_connection_errors_after_invalid_cap(
     values.network.connections.max_connections = 0;
     let issues = values.validate();
     assert_eq!(issues.len(), 1);
-    assert_eq!(issues[0].key, "network.connections.maxConnections");
+    assert_eq!(issues[0].key.as_str(), "network.connections.maxConnections");
 }
 
 #[test]
@@ -223,11 +216,19 @@ fn lists_addresses_controls_and_canonical_cidrs_use_current_typed_rules() {
         ),
         (
             "security.vpnGuard.allowedPublicIpCidrs",
-            json!(["192.0.2.1/24"]),
+            json!(["8.8.8.1/24"]),
         ),
         (
             "security.vpnGuard.allowedPublicIpCidrs",
-            json!(["192.0.2.0/24", "192.0.2.0/24"]),
+            json!(["8.8.8.0/24", "8.8.8.0/24"]),
+        ),
+        (
+            "security.vpnGuard.allowedPublicIpCidrs",
+            json!(["127.0.0.0/8"]),
+        ),
+        (
+            "security.vpnGuard.allowedPublicIpCidrs",
+            json!(["0.0.0.0/0"]),
         ),
         ("network.p2p.bindIp", json!("0.0.0.0")),
         ("network.nickname", json!("Sample\nName")),
@@ -246,7 +247,7 @@ fn lists_addresses_controls_and_canonical_cidrs_use_current_typed_rules() {
         initial
             .with_value(
                 key("security.vpnGuard.allowedPublicIpCidrs"),
-                &json!(["192.0.2.0/24"])
+                &json!(["8.8.8.0/24"])
             )
             .is_ok()
     );

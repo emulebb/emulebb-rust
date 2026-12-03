@@ -124,6 +124,9 @@ class TestWebUiWorkspace(unittest.TestCase):
             output_root = temp_root / "output"
             webui_root.mkdir(parents=True)
             (webui_root / "package.json").write_text("{}\n", encoding="utf-8")
+            fixture = repo_root / WEBUI_WORKSPACE.SETTINGS_FIXTURE
+            fixture.parent.mkdir(parents=True)
+            fixture.write_text('{"name":"settings"}\n', encoding="utf-8")
             for name in WEBUI_WORKSPACE.GENERATED_DIRECTORY_NAMES:
                 generated = webui_root / name
                 generated.mkdir()
@@ -146,10 +149,14 @@ class TestWebUiWorkspace(unittest.TestCase):
                 WEBUI_WORKSPACE.ROOT = original_root
                 WEBUI_WORKSPACE.WEBUI_ROOT = original_webui_root
 
-            self.assertEqual(staged.source, output_root / "builds" / "rust" / "webui-test-source")
+            self.assertEqual(staged.source, output_root / "builds" / "rust" / "webui-test-source" / "webui")
             self.assertNotIn("npm_config_call", staged.env)
             self.assertEqual(staged.dist, output_root / "builds" / "rust" / "webui-test-dist")
             self.assertTrue((staged.source / "package.json").is_file())
+            self.assertEqual(
+                (staged.source.parent / WEBUI_WORKSPACE.SETTINGS_FIXTURE).read_bytes(),
+                fixture.read_bytes(),
+            )
             for name in WEBUI_WORKSPACE.GENERATED_DIRECTORY_NAMES:
                 self.assertFalse((staged.source / name).exists())
             self.assertEqual(staged.env["NPM_CONFIG_CACHE"], str(output_root / "cache" / "npm"))

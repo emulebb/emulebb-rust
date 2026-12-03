@@ -335,6 +335,103 @@ async fn part_frequencies_union_known_identity_endpoints_without_merging_unknown
 }
 
 #[tokio::test]
+async fn a_new_useful_reask_bitmap_only_wakes_its_selected_generation_once() {
+    let root = unique_test_dir("ed2k-transfer-source-reask-wake");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let job = admit_download_job(
+        &runtime,
+        Ed2kHash([0x62; 16]),
+        "parts.bin".into(),
+        ED2K_PART_SIZE + 1,
+    );
+    runtime.ensure_job(&job).await.unwrap();
+    let peer = "192.0.2.1:4662".parse().unwrap();
+    let start = Instant::now();
+    let note = |seconds, bitmap: Vec<bool>| {
+        runtime.note_download_source_reask_bitmap(
+            job.token,
+            peer,
+            bitmap,
+            start + Duration::from_secs(seconds),
+            Some(&[true, false]),
+        )
+    };
+    let wait = |token| {
+        tokio::time::timeout(
+            Duration::ZERO,
+            runtime.wait_for_useful_download_parts(token),
+        )
+    };
+    assert!(note(0, vec![true, false]));
+    assert!(wait(job.token).await.is_err());
+    assert!(note(1, vec![true, true]));
+    assert!(note(2, vec![true, true]));
+    assert!(!note(0, vec![true, false]));
+    assert!(
+        wait(emulebb_metadata::JobToken {
+            generation: job.token.generation + 1,
+            ..job.token
+        })
+        .await
+        .is_err()
+    );
+    assert!(wait(job.token).await.is_ok());
+    assert!(wait(job.token).await.is_err());
+}
+
+#[tokio::test]
+async fn observed_source_counts_age_by_status_and_deduplicate_hello_identities() {
+    let root = unique_test_dir("ed2k-transfer-observed-source-counts");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let job = admit_download_job(
+        &runtime,
+        Ed2kHash([0x63; 16]),
+        "parts.bin".into(),
+        ED2K_PART_SIZE + 1,
+    );
+    runtime.ensure_job(&job).await.unwrap();
+    let start = Instant::now();
+    let peer = |last| SocketAddr::from((Ipv4Addr::new(192, 0, 2, last), 4662));
+    let read = |now| {
+        runtime
+            .observed_download_source_counts_at(job.token, 2, now)
+            .map(|counts| (counts.complete_sources, counts.partial_sources))
+    };
+    assert_eq!(read(start), None);
+    for (last, identity, bitmap, offset) in [
+        (1, 1, vec![true, true], 0),
+        (2, 1, vec![false, true], 1),
+        (3, 2, vec![false, false], 2),
+        (4, 3, vec![true], 3),
+    ] {
+        assert!(runtime.note_download_source_part_bitmap_at(
+            job.token,
+            peer(last),
+            Some([identity; 16]),
+            None,
+            bitmap,
+            start + Duration::from_secs(offset)
+        ));
+    }
+    assert_eq!(read(start + Duration::from_secs(3)), Some((0, 1)));
+    let deadline = start + Duration::from_secs(40 * 60);
+    runtime.note_download_source_bytes_at(job.token, peer(2), Some([1; 16]), None, 0, deadline);
+    assert_eq!(read(deadline + Duration::from_secs(2)), Some((0, 0)));
+    assert_eq!(read(deadline + Duration::from_secs(3)), None);
+    assert_eq!(
+        runtime.observed_download_source_counts_at(
+            emulebb_metadata::JobToken {
+                generation: job.token.generation + 1,
+                ..job.token
+            },
+            2,
+            start
+        ),
+        None
+    );
+}
+
+#[tokio::test]
 async fn complete_source_protocol_count_survives_until_the_stock_reask_window() {
     let root = unique_test_dir("ed2k-transfer-complete-source-retention");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
@@ -1677,7 +1774,7 @@ async fn two_peers_lease_distinct_blocks_from_the_same_part() {
             job.token,
             "127.0.0.2:4662".parse().unwrap(),
             None,
-            Some(0),
+            Some(super::DownloadPiecePreference::Active(0)),
             1_000,
             &tokio_util::sync::CancellationToken::new(),
         )

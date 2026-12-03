@@ -67,7 +67,7 @@ impl EmulebbCore {
             || job.intent != DownloadIntent::Started
             || job.storage_failure.is_some()
             || job.removed_at_s.is_some()
-            || job.completed_at_s.is_some()
+            || job.finalized_at_s.is_some()
             || job.expected_size_bytes.is_none()
         {
             return Ok(None);

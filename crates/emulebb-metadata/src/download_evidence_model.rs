@@ -3,13 +3,13 @@ use std::path::PathBuf;
 use crate::NativeFileFingerprint;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MetadataDownloadHistoryEntry {
+pub struct MetadataDownloadContentVerification {
     pub file_hash: String,
     pub display_name: String,
     pub file_size: u64,
     pub aich_root: Option<String>,
-    pub first_completed_at_s: i64,
-    pub last_completed_at_s: i64,
+    pub first_verified_at_s: i64,
+    pub last_verified_at_s: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

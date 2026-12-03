@@ -4,7 +4,9 @@ use crate::{
     download_attempts::{AdmissionDenied, DownloadAttemptGuard},
 };
 use anyhow::Result;
-use emulebb_metadata::JobId;
+use emulebb_kad_proto::Ed2kHash;
+use emulebb_metadata::{JobId, JobToken};
+use std::cmp::Reverse;
 use tokio::{
     sync::watch,
     task::JoinSet,
@@ -13,6 +15,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const PAGE_SIZE: usize = 32;
+const SOURCE_FRESHNESS: Duration = Duration::from_secs(30);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_SELECTION_INTERVAL: Duration = Duration::from_secs(30);
 mod displacement;
@@ -44,12 +47,70 @@ impl SelectionProgress {
     }
 }
 
+#[derive(Default)]
+struct DownloadSelection {
+    after: Option<JobId>,
+    pending: Vec<DownloadCandidate>,
+    consecutive_ranked: u8,
+}
+
+struct DownloadCandidate {
+    token: JobToken,
+    hash: Ed2kHash,
+    remaining_bytes: Option<u64>,
+    useful_sources: u8,
+}
+
+fn source_band(count: u8) -> u8 {
+    match count {
+        0..=1 => count,
+        2..=4 => 2,
+        _ => 3,
+    }
+}
+
+impl DownloadSelection {
+    fn take_next(&mut self) -> Option<DownloadCandidate> {
+        let oldest_unknown = self.pending.iter().position(|job| job.useful_sources == 0);
+        let index = if let Some(index) = oldest_unknown
+            && self.consecutive_ranked >= 3
+        {
+            index
+        } else {
+            self.pending
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, job)| {
+                    (
+                        Reverse(source_band(job.useful_sources)),
+                        if job.useful_sources == 0 {
+                            u64::MAX
+                        } else {
+                            job.remaining_bytes.unwrap_or(u64::MAX)
+                        },
+                        job.token.job_id,
+                    )
+                })?
+                .0
+        };
+        // Keep keyset order in the bounded pending page for the rotating probe.
+        let job = self.pending.remove(index);
+        if job.useful_sources == 0 {
+            self.consecutive_ranked = 0;
+        } else {
+            self.consecutive_ranked = self.consecutive_ranked.saturating_add(1);
+        }
+        Some(job)
+    }
+}
+
 /// Ready owners still consume the existing preparation allowance until promotion.
 struct ReadyDownload {
     guard: DownloadAttemptGuard,
     source: crate::download_preparation::DownloadPreparation,
     remaining_bytes: u64,
     rare: bool,
+    useful_sources: u8,
 }
 impl ReadyDownload {
     fn deadline(&self) -> Option<tokio::time::Instant> {
@@ -73,7 +134,7 @@ impl EmulebbCore {
         let mut workers = JoinSet::new();
         let mut preparations = JoinSet::new();
         let mut ready = Vec::new();
-        let mut cursor = None;
+        let mut selection = DownloadSelection::default();
         let mut last_admitted = None;
         let (ticks, clock) = watch::channel(());
         let mut interval = tokio::time::interval(RETRY_INTERVAL);
@@ -81,7 +142,7 @@ impl EmulebbCore {
         let mut memory = crate::download_admission::MemorySampler::new();
         self.refresh_download_admission(&mut memory).await;
         if let Err(error) = self
-            .select_download_page(&mut cursor, &mut preparations, &shutdown)
+            .select_download_page(&mut selection, &mut preparations, &shutdown)
             .await
         {
             tracing::warn!(%error, "download selection deferred");
@@ -103,10 +164,10 @@ impl EmulebbCore {
             // WHY: source-less preparations retire without retaining a wake.
             // Refill their bounded slots during this cursor pass; once the
             // pass is exhausted, keep the retry clock instead of hot rescanning.
-            if cursor.is_some()
+            if selection.after.is_some()
                 && self.download_attempts.available().1 > 0
                 && let Err(error) = self
-                    .select_download_page(&mut cursor, &mut preparations, &shutdown)
+                    .select_download_page(&mut selection, &mut preparations, &shutdown)
                     .await
             {
                 tracing::warn!(%error, "download selection deferred");
@@ -128,14 +189,14 @@ impl EmulebbCore {
                     if let Some(result) = result { collect_ready(&mut ready, result); }
                 }
                 () = self.download_attempts.changed.notified(), if workers.is_empty() && preparations.is_empty() => {
-                    if let Err(error) = self.select_download_page(&mut cursor, &mut preparations, &shutdown).await {
+                    if let Err(error) = self.select_download_page(&mut selection, &mut preparations, &shutdown).await {
                         tracing::warn!(%error, "download selection deferred");
                     }
                 }
                 _ = interval.tick() => {
                     ticks.send_replace(());
                     self.refresh_download_admission(&mut memory).await;
-                    if let Err(error) = self.select_download_page(&mut cursor, &mut preparations, &shutdown).await {
+                    if let Err(error) = self.select_download_page(&mut selection, &mut preparations, &shutdown).await {
                         tracing::warn!(%error, "download selection deferred");
                     }
                 }
@@ -181,9 +242,6 @@ impl EmulebbCore {
     ) {
         // Re-evaluate current proof rather than retaining a score across waits.
         // Missing/stale proof is ordinary work, never evidence of rarity.
-        for entry in ready.iter_mut() {
-            entry.rare = self.ready_source_is_rare(entry).await;
-        }
         let mut index = 0;
         while index < ready.len() {
             if shutdown.is_cancelled()
@@ -196,6 +254,27 @@ impl EmulebbCore {
             } else {
                 index += 1;
             }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let counts = self
+            .useful_source_counts(ready.iter().map(|entry| entry.guard.token()))
+            .await;
+        for (entry, count) in ready.iter_mut().zip(counts) {
+            entry.rare = self.prepare_ready_source_opportunity(entry).await;
+            let received = match &entry.source {
+                crate::download_preparation::DownloadPreparation::Direct(source) => {
+                    Some(source.peer.availability().observed_at)
+                }
+                crate::download_preparation::DownloadPreparation::Callback(source) => {
+                    Some(source.observed_at)
+                }
+                _ => None,
+            };
+            entry.useful_sources = count.max(u8::from(
+                received.is_some_and(|at| at.elapsed() <= SOURCE_FRESHNESS),
+            ));
         }
         while !ready.is_empty() && !shutdown.is_cancelled() {
             if crate::download_admission::hydration_starts(
@@ -214,6 +293,11 @@ impl EmulebbCore {
                     let id = entry.guard.token().job_id;
                     (
                         !entry.rare,
+                        Reverse(if entry.rare {
+                            0
+                        } else {
+                            source_band(entry.useful_sources)
+                        }),
                         entry.remaining_bytes,
                         last_admitted.is_some_and(|last| id <= last),
                         id,
@@ -221,6 +305,14 @@ impl EmulebbCore {
                 })
                 .expect("nonempty ready cohort")
                 .0;
+            if ready[index].rare
+                && !self
+                    .prepare_ready_source_opportunity(&mut ready[index])
+                    .await
+            {
+                ready[index].rare = false;
+                continue;
+            }
             if !ready[index].guard.promote_ready(ready[index].rare) {
                 if ready[index].rare {
                     self.displace_ordinary_download(&ready[index], shutdown)
@@ -240,44 +332,67 @@ impl EmulebbCore {
         }
     }
 
+    async fn useful_source_counts(&self, tokens: impl Iterator<Item = JobToken>) -> Vec<u8> {
+        let tokens: Vec<_> = tokens.collect();
+        let count = tokens.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        self.ed2k_transfers
+            .download_useful_source_counts(tokens)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::debug!(%error, "ordinary source ranking deferred");
+                vec![0; count]
+            })
+    }
+
     async fn select_download_page(
         &self,
-        cursor: &mut Option<JobId>,
+        selection: &mut DownloadSelection,
         workers: &mut JoinSet<Option<ReadyDownload>>,
         shutdown: &CancellationToken,
     ) -> Result<()> {
         if self.download_attempts.available().1 == 0 {
             return Ok(());
         }
-        let page = self
-            .ed2k_transfers
-            .download_jobs_after(*cursor, PAGE_SIZE, true)
-            .await?;
-        // Copy only scalar selection keys, then release the page's native loan
-        // before any worker can reserve mutation/hydration workspace.
-        let candidates = page
-            .iter()
-            .map(|job| {
-                Ok((
-                    job.token,
-                    job.file_hash.parse()?,
-                    job.expected_size_bytes
-                        .map(|size| size.saturating_sub(job.checkpointed_bytes)),
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if page.is_empty() {
-            *cursor = None;
+        if selection.pending.is_empty() {
+            let page = self
+                .ed2k_transfers
+                .download_jobs_after(selection.after, PAGE_SIZE, true)
+                .await?;
+            // Keep only scalar keys after releasing the retained database page.
+            selection.pending = page
+                .iter()
+                .map(|job| {
+                    Ok(DownloadCandidate {
+                        token: job.token,
+                        hash: job.file_hash.parse()?,
+                        remaining_bytes: job
+                            .expected_size_bytes
+                            .map(|size| size.saturating_sub(job.checkpointed_bytes)),
+                        useful_sources: 0,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            selection.after = selection.pending.last().map(|job| job.token.job_id);
         }
-        drop(page);
-        for (token, hash, remaining_bytes) in candidates {
-            if shutdown.is_cancelled() {
+        let counts = self
+            .useful_source_counts(selection.pending.iter().map(|job| job.token))
+            .await;
+        for (job, count) in selection.pending.iter_mut().zip(counts) {
+            job.useful_sources = count;
+        }
+        while !shutdown.is_cancelled() && self.download_attempts.available().1 > 0 {
+            let Some(DownloadCandidate {
+                token,
+                hash,
+                remaining_bytes,
+                ..
+            }) = selection.take_next()
+            else {
                 break;
-            }
-            if self.download_attempts.available().1 == 0 {
-                break;
-            }
-            *cursor = Some(token.job_id);
+            };
             let admission = self.download_attempts.try_prepare(token, hash);
             let guard = match admission {
                 Ok(guard) => guard,
@@ -293,7 +408,7 @@ impl EmulebbCore {
                     match core.prepare_download_sources(&guard, &shutdown).await {
                         Ok(crate::download_preparation::DownloadPreparation::Waiting) => None,
                         Ok(source) => {
-                            let ready = ReadyDownload { guard, source, remaining_bytes, rare: false };
+                            let ready = ReadyDownload { guard, source, remaining_bytes, rare: false, useful_sources: 0 };
                             ready.guard.mark_ready(ready.deadline());
                             Some(ready)
                         },
@@ -318,7 +433,8 @@ impl EmulebbCore {
         memory: &mut crate::download_admission::MemorySampler,
     ) {
         use crate::download_admission::{AdmissionWindow, next_window};
-        let Some(network) = self.ed2k_network.as_ref() else {
+        let admitted = self.admitted_ed2k_network();
+        let Some(network) = admitted.as_deref() else {
             self.download_attempts
                 .apply_admission_window(AdmissionWindow {
                     active: 0,
@@ -329,6 +445,9 @@ impl EmulebbCore {
             return;
         };
         let available = memory.available().await;
+        self.ed2k_transfers.set_persistence_memory_pressure(
+            available.is_some_and(|bytes| bytes < 32 * 1024 * 1024),
+        );
         let native = self.ed2k_transfers.download_resource_snapshot();
         let (previous, active) = self.download_attempts.admission_counts();
         let next = next_window(
@@ -346,7 +465,8 @@ impl EmulebbCore {
         mut guard: DownloadAttemptGuard,
         shutdown: CancellationToken,
     ) -> Result<()> {
-        let Some(network) = self.ed2k_network.as_ref() else {
+        let admitted = self.admitted_ed2k_network();
+        let Some(network) = admitted.as_deref() else {
             return Ok(());
         };
         let selected = self
@@ -756,6 +876,38 @@ fn collect_ready(
 mod tests {
     use super::*;
     use crate::{DownloadCreate, DownloadCreateSource};
+
+    #[test]
+    fn source_bands_prioritize_useful_jobs_and_preserve_an_unknown_probe() {
+        let pending = [
+            (1, 0, 1024),
+            (2, 1, 200),
+            (3, 2, 500),
+            (4, 5, 900),
+            (5, 4, 450),
+            (6, 0, 1),
+            (7, 8, 900),
+        ]
+        .into_iter()
+        .map(|(id, useful_sources, remaining_bytes)| DownloadCandidate {
+            token: JobToken {
+                job_id: JobId::new(id).unwrap(),
+                generation: 0,
+            },
+            hash: Ed2kHash([0; 16]),
+            remaining_bytes: Some(remaining_bytes),
+            useful_sources,
+        })
+        .collect();
+        let mut selection = DownloadSelection {
+            pending,
+            ..Default::default()
+        };
+        let sequence = std::iter::from_fn(|| selection.take_next())
+            .map(|candidate| candidate.token.job_id.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(sequence, ["4", "7", "5", "1", "3", "2", "6"]);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn progress_extends_selection_but_idle_rounds_eventually_yield() {

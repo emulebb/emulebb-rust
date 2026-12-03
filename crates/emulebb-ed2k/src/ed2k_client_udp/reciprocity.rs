@@ -96,6 +96,8 @@ pub(crate) struct ReciprocityReplyFraming {
     /// Our part availability for the requested file (partfile bitmap, or `None`
     /// for a complete/unshared file).
     pub our_part_status: Option<Vec<bool>>,
+    /// File geometry for a version-4 part status.
+    pub file_size: Option<u64>,
 }
 
 /// Build the ready-to-send uploader reply datagram for an inbound reask (or
@@ -126,6 +128,7 @@ pub(crate) fn build_reciprocity_reply_packet(
     match answer_inbound_reask(req) {
         InboundReaskAnswer::Ack { queue_position } => {
             Some(super::outbound::build_reask_ack_packet(
+                framing.file_size,
                 framing.our_part_status.as_deref(),
                 queue_position,
                 framing.peer_udp_version,
@@ -180,6 +183,7 @@ mod tests {
             dest_user_hash: peer_hash,
             should_crypt: true,
             our_part_status: None,
+            file_size: None,
         };
         let datagram = build_reciprocity_reply(&req, &framing, our_ip).expect("ack reply");
         // The peer parses the obfuscated ack: it keys on its own hash (== peer_hash)
@@ -204,6 +208,7 @@ mod tests {
             dest_user_hash: [0u8; 16],
             should_crypt: false,
             our_part_status: None,
+            file_size: None,
         };
         assert!(build_reciprocity_reply(&req, &framing, [203, 0, 113, 9]).is_none());
     }

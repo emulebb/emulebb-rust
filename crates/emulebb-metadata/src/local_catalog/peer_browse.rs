@@ -62,7 +62,7 @@ impl MetadataStore {
         let has_queue = view == MetadataPeerBrowseView::DirectoryList
             && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM download_jobs WHERE removed_at_s IS NULL
-             AND terminal_completed_at_s IS NULL AND delete_requested_at_s IS NULL)",
+             AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL)",
                 [],
                 |row| row.get::<_, bool>(0),
             )?;

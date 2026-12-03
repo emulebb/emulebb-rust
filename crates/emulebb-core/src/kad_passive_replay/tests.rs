@@ -36,18 +36,28 @@ async fn passive_notes_remain_remote_evidence_independent_of_local_metadata() {
             .unwrap();
         let note = KadNoteResult {
             file_hash: hash,
-            source_id: Ed2kHash::from_bytes([0x53; 16]),
+            publisher_id: Ed2kHash::from_bytes([0x53; 16]),
+            reporter_endpoint: "192.0.2.10:4665".parse().unwrap(),
+            reported_file_name: Some("  Sample Original.bin  ".into()),
+            reported_size_bytes: Some(4096),
             comment: Some("Remote note".into()),
             rating: Some(4),
-            source_tags: Vec::new(),
         };
         let mut other = note.clone();
-        other.source_id = Ed2kHash::from_bytes([0x54; 16]);
+        other.publisher_id = Ed2kHash::from_bytes([0x54; 16]);
+        let unresolved = KadNoteResult {
+            reported_size_bytes: None,
+            ..note.clone()
+        };
         let mut unrelated = note.clone();
         unrelated.file_hash = Ed2kHash::from_bytes([0x55; 16]);
-        observe_passive_note_results(&owner, &[note.clone(), other, unrelated.clone(), note])
-            .await
-            .unwrap();
+        let reporter_endpoint = note.reporter_endpoint;
+        observe_passive_note_results(
+            &owner,
+            &[note.clone(), unresolved, other, unrelated.clone(), note],
+        )
+        .await
+        .unwrap();
         let stored = core
             .metadata_store
             .download_job_manifest(id)
@@ -64,7 +74,7 @@ async fn passive_notes_remain_remote_evidence_independent_of_local_metadata() {
         assert_eq!(core.metadata_store.table_count("known_files").unwrap(), 1);
         assert_eq!(
             core.metadata_store.table_count("content_claims").unwrap(),
-            2
+            3
         );
         let evidence = core
             .metadata_store
@@ -74,8 +84,12 @@ async fn passive_notes_remain_remote_evidence_independent_of_local_metadata() {
         assert!(!evidence.has_more);
         for item in &evidence.items {
             assert_eq!(item.event.claim.hash, hash.0);
-            assert_eq!(item.event.claim.size_bytes, None);
-            assert_eq!(item.event.reporter_endpoint, None);
+            assert_eq!(item.event.claim.size_bytes, Some(4096));
+            assert_eq!(item.event.reporter_endpoint, Some(reporter_endpoint));
+            assert_eq!(
+                item.event.metadata.name.as_deref(),
+                Some("  Sample Original.bin  ")
+            );
             assert_eq!(item.event.metadata.comment.as_deref(), Some("Remote note"));
             assert_eq!(item.event.metadata.rating, Some(4));
         }
@@ -89,6 +103,15 @@ async fn passive_notes_remain_remote_evidence_independent_of_local_metadata() {
             Some([0x54; 16])
         );
         assert_eq!(evidence.items[1].receipt.observation_count, 1);
+        let unresolved = core
+            .metadata_store
+            .content_observations_page(2, 0, 100)
+            .unwrap();
+        assert_eq!(unresolved.items.len(), 1);
+        let event = &unresolved.items[0].event;
+        assert_eq!(event.claim.hash, hash.0);
+        assert_eq!(event.claim.size_bytes, None);
+        assert_eq!(event.metadata.publisher_id, Some([0x53; 16]));
         assert_eq!(
             core.metadata_store.table_count("search_sessions").unwrap(),
             0

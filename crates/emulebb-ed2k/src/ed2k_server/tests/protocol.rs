@@ -104,7 +104,6 @@ fn udp_source_request_batch_encodes_legacy_hashes() {
 
 #[test]
 fn udp_source_request_without_legacy_extension_encodes_exactly_one_hash() {
-    let server = test_server(0, 0);
     let targets = [
         Ed2kUdpSourceRequestTarget {
             file_hash: Ed2kHash::from_bytes([0x11; 16]),
@@ -116,19 +115,30 @@ fn udp_source_request_without_legacy_extension_encodes_exactly_one_hash() {
         },
     ];
 
-    let encoded = encode_udp_source_request_batch(&server, &targets).expect("encode source batch");
-
-    assert_eq!(encoded.opcode, OP_GLOBGETSOURCES);
-    assert_eq!(encoded.included_hashes.len(), 1);
-    assert_eq!(encoded.included_large_files, 0);
-    assert_eq!(encoded.payload, vec![0x11; 16]);
+    for (flags, opcode, payload_len) in [
+        (0, OP_GLOBGETSOURCES, 16),
+        (SERVER_UDP_FLAG_EXT_GETSOURCES2, OP_GLOBGETSOURCES2, 20),
+    ] {
+        let server = test_server(0, flags);
+        let encoded = encode_udp_source_request_batch(&server, &targets).unwrap();
+        assert_eq!(encoded.opcode, opcode);
+        assert_eq!(encoded.included_hashes, [targets[0].file_hash]);
+        assert_eq!(encoded.included_large_files, 0);
+        assert_eq!(encoded.payload.len(), payload_len);
+        assert_eq!(&encoded.payload[..16], &[0x11; 16]);
+        if opcode == OP_GLOBGETSOURCES2 {
+            assert_eq!(&encoded.payload[16..], &1234u32.to_le_bytes());
+        }
+    }
 }
 
 #[test]
 fn udp_source_request_batch_encodes_getsources2_sizes() {
     let server = test_server(
         0,
-        SERVER_UDP_FLAG_EXT_GETSOURCES2 | SERVER_UDP_FLAG_LARGEFILES,
+        SERVER_UDP_FLAG_EXT_GETSOURCES
+            | SERVER_UDP_FLAG_EXT_GETSOURCES2
+            | SERVER_UDP_FLAG_LARGEFILES,
     );
     let large_size = crate::ed2k_transfer::ED2K_LEGACY_FILE_SIZE_MAX + 1;
     let targets = [
@@ -592,6 +602,29 @@ fn metadata_with_tcp_obfuscation_flag_uses_obfuscated_transport() {
 }
 
 #[test]
+fn learned_tcp_obfuscation_port_selects_encrypted_reconnect_without_udp_flags() {
+    let learned = test_server(4665, 0);
+    let attempts = server_transport_attempts(emule_connect_options(true), &learned);
+    assert_eq!(
+        attempts,
+        vec![
+            ServerTransportMode::Obfuscated,
+            ServerTransportMode::Plaintext
+        ]
+    );
+    assert_eq!(
+        learned
+            .transport_endpoint(attempts[0].is_obfuscated())
+            .port(),
+        4665
+    );
+    assert_eq!(
+        learned.transport_endpoint(attempts[1].is_obfuscated()),
+        learned.base_endpoint()
+    );
+}
+
+#[test]
 fn server_transport_plan_falls_back_to_the_ordinary_endpoint_once() {
     let metadata_poor = test_server(0, 0);
     let attempts = server_transport_attempts(0x03, &metadata_poor);
@@ -871,7 +904,7 @@ fn plaintext_server_sessions_preserve_crypt_capability_bits() {
 }
 
 #[test]
-fn offer_files_payload_matches_oracle_search_session_sample() {
+fn offer_files_payload_matches_stock_legacy_offer_on_compression_only_server() {
     let shared_catalog = vec![Ed2kSharedEntry {
         file_hash: hex::encode(OFFER_FILE_SAMPLE_HASH),
         display_name: OFFER_FILE_SAMPLE_NAME.to_string(),
@@ -906,7 +939,7 @@ fn offer_files_payload_matches_oracle_search_session_sample() {
     // Server has no SRV_TCPFLG_TYPETAGINTEGER, so FT_FILETYPE is the STRING term
     // for a .iso (CD-image folds to PROGRAM = "Pro"), not an integer.
     let expected = decode(
-            "e34c00000015010000009f3c23db7651efbac9a837a8a0ae3ed9fcfcfcfcfcfc0300000082011e007562756e74752d6c696e75782d6f7261636c652d73616d706c652e69736f830200002000930350726f",
+            "e35400000015010000009f3c23db7651efbac9a837a8a0ae3ed9fcfcfcfcfcfc03000000020100011e007562756e74752d6c696e75782d6f7261636c652d73616d706c652e69736f030100020000200002010003030050726f",
         )
         .unwrap();
 
@@ -941,11 +974,19 @@ fn offer_files_payload_uses_integer_file_type_for_typetaginteger_servers() {
         Some(SERVER_TCP_FLAG_TYPETAGINTEGER),
     );
     // FT_FILETYPE is an integer search-ID (PROGRAM=4 for a CD-image) on a
-    // TYPETAGINTEGER server: short u8 tag `89 03 04`.
+    // TYPETAGINTEGER server without NEWTAGS: legacy UINT32 tag.
     assert!(
-        packet
-            .windows(3)
-            .any(|window| window == [0x80 | 0x09, FT_FILETYPE, ED2K_FILETYPE_PROGRAM]),
+        packet.windows(8).any(|window| window
+            == [
+                0x03,
+                0x01,
+                0x00,
+                FT_FILETYPE,
+                ED2K_FILETYPE_PROGRAM,
+                0,
+                0,
+                0
+            ]),
         "TYPETAGINTEGER server must receive the integer file type"
     );
     // and NOT the string term "Pro".
@@ -957,6 +998,8 @@ fn offer_files_payload_uses_integer_file_type_for_typetaginteger_servers() {
 
 #[test]
 fn offer_files_payload_advertises_large_file_size_truthfully() {
+    use super::super::SERVER_TCP_FLAG_NEWTAGS;
+
     let large_size = (5u64 << 32) + 12_345;
     let shared_catalog = vec![Ed2kSharedEntry {
         file_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
@@ -981,7 +1024,7 @@ fn offer_files_payload_advertises_large_file_size_truthfully() {
         Some(0x521B_5895),
         Ipv4Addr::LOCALHOST,
         46671,
-        Some(SERVER_TCP_FLAG_LARGEFILES),
+        Some(SERVER_TCP_FLAG_LARGEFILES | SERVER_TCP_FLAG_NEWTAGS),
     );
 
     assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 1);
@@ -1006,6 +1049,46 @@ fn offer_files_payload_advertises_large_file_size_truthfully() {
         large_size,
         "size reconstructs truthfully"
     );
+
+    let legacy_payload = encode_offer_files_payload(
+        &shared_catalog,
+        Some(0x521B_5895),
+        Ipv4Addr::LOCALHOST,
+        46671,
+        Some(SERVER_TCP_FLAG_LARGEFILES),
+    );
+    let size_tags = [
+        0x03,
+        0x01,
+        0x00,
+        FT_FILESIZE,
+        0x39,
+        0x30,
+        0x00,
+        0x00,
+        0x03,
+        0x01,
+        0x00,
+        FT_FILESIZE_HI,
+        0x05,
+        0x00,
+        0x00,
+        0x00,
+    ];
+    assert!(
+        legacy_payload
+            .windows(size_tags.len())
+            .any(|bytes| bytes == size_tags)
+    );
+
+    let no_large_file_support = encode_offer_files_payload(
+        &shared_catalog,
+        Some(0x521B_5895),
+        Ipv4Addr::LOCALHOST,
+        46671,
+        Some(SERVER_TCP_FLAG_NEWTAGS),
+    );
+    assert_eq!(no_large_file_support, 0u32.to_le_bytes());
 }
 
 #[test]
@@ -1125,10 +1208,11 @@ fn source_request_encoding_uses_large_file_sentinel() {
 
 #[test]
 fn source_request_opcode_uses_obfuscated_variant_when_supported() {
-    assert_eq!(
-        source_request_opcode(0x01, Some(SERVER_TCP_FLAG_TCPOBFUSCATION)),
-        OP_GETSOURCES_OBFU
-    );
+    // IDCHANGE 0x0400 advertises server TCP obfuscation. The client-login
+    // support and require bits have no such meaning in the server flag word.
+    assert_eq!(source_request_opcode(0x01, Some(0x0400)), 0x23);
+    assert_eq!(source_request_opcode(0x01, Some(0x0200)), 0x19);
+    assert_eq!(source_request_opcode(0x01, Some(0x0800)), 0x19);
     assert_eq!(
         source_request_opcode(0x00, Some(SERVER_TCP_FLAG_TCPOBFUSCATION)),
         OP_GETSOURCES

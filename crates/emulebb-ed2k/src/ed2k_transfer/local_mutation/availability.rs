@@ -192,15 +192,15 @@ impl LocalMutationRegistry {
                         expected_size_bytes: job.expected_size_bytes,
                     }
                 });
-                let previously_completed = metadata.download_history_by_hash(&hash)?.map(|entry| {
-                    transfer::Ed2kPreviouslyCompletedEvidence {
+                let previously_completed = metadata
+                    .download_content_verification_by_hash(&hash)?
+                    .map(|entry| transfer::Ed2kPreviouslyCompletedEvidence {
                         display_name: entry.display_name,
                         file_size: entry.file_size,
                         aich_root: entry.aich_root,
-                        first_completed_at_s: entry.first_completed_at_s,
-                        last_completed_at_s: entry.last_completed_at_s,
-                    }
-                });
+                        first_completed_at_s: entry.first_verified_at_s,
+                        last_completed_at_s: entry.last_verified_at_s,
+                    });
                 metadata.validate_download_availability(&cut)?;
                 ensure!(
                     epoch.load(std::sync::atomic::Ordering::Acquire) == root_cut,

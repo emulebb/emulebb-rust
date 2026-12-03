@@ -296,8 +296,8 @@ async fn search_spec_is_canonicalized_before_persistence() {
     assert_eq!(search.spec.method, "automatic");
     assert_eq!(search.spec.r#type, "audio");
     assert_eq!(search.spec.extension, "mp3");
-    assert_eq!(search.spec.min_size_bytes, None);
-    assert_eq!(search.spec.max_size_bytes, None);
+    assert_eq!(search.spec.min_size_bytes, Some(0));
+    assert_eq!(search.spec.max_size_bytes, Some(0));
     assert_eq!(search.spec.min_availability, None);
     assert_eq!(search.spec.min_complete_sources, None);
     assert_eq!(search.spec.min_bitrate_kbps, None);
@@ -348,7 +348,7 @@ async fn invalid_search_spec_is_rejected_before_creating_a_search() {
                 query: "x".repeat(161),
                 ..SearchCreate::default()
             },
-            "query must be at most 160 characters",
+            "query must be at most 160 UTF-16 code units after whitespace normalization",
         ),
         (
             SearchCreate {
@@ -1151,9 +1151,23 @@ async fn udp_server_metadata_reports_failure_for_an_unknown_endpoint() {
         .is_none()
     );
     assert!(
-        core.note_ed2k_server_status("192.0.2.99:4661", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,)
-            .await
-            .is_none()
+        core.note_ed2k_server_status(
+            "192.0.2.99:4661",
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            Some(11),
+            12,
+        )
+        .await
+        .is_none()
     );
 }
 
@@ -1198,7 +1212,7 @@ async fn server_udp_status_persists_and_stale_keys_are_not_reused() {
             0x30,
             0x1122_3344,
             key_ip_client_id,
-            4711,
+            Some(4711),
             4723,
         )
         .await
@@ -1285,16 +1299,22 @@ async fn install_test_server_plan_runtime(
     let (server_connect_plan, server_connect_plan_rx) =
         tokio::sync::watch::channel(Ed2kServerConnectPlan::new(initial_config, mode));
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(server_state)),
         server_control: test_server_control_handle(),
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability_authority.begin_runtime(),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
         nat: Arc::new(NatManager::default()),
         shutdown: Arc::clone(&shutdown),
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: server_connect_plan.clone(),
         server_task: test_server_task(),
         kad_firewall_recheck: None,
@@ -1559,7 +1579,19 @@ async fn server_status_metadata_refreshes_the_live_plan_in_place() {
 
     assert_eq!(
         core.note_ed2k_server_status(
-            endpoint, 12_345, 67_890, 20_000, 500, 42, 100_000, 120_000, 0x30, 0, 0, 4711, 4723,
+            endpoint,
+            12_345,
+            67_890,
+            20_000,
+            500,
+            42,
+            100_000,
+            120_000,
+            0x30,
+            0,
+            0,
+            Some(4711),
+            4723,
         )
         .await
         .as_deref(),
@@ -1626,16 +1658,22 @@ async fn explicit_server_connect_targets_running_server_loop() {
     );
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
         server_control: test_server_control_handle(),
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability_authority.begin_runtime(),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
         nat: Arc::new(NatManager::default()),
         shutdown: Arc::clone(&shutdown),
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: server_connect_plan.clone(),
         server_task: test_server_task(),
         kad_firewall_recheck: None,
@@ -1720,16 +1758,22 @@ async fn explicit_server_connect_to_live_endpoint_is_idempotent() {
     }));
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state,
         server_control: test_server_control_handle(),
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability_authority.begin_runtime(),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
         nat: Arc::new(NatManager::default()),
         shutdown: Arc::clone(&shutdown),
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: server_connect_plan.clone(),
         server_task: test_server_task(),
         kad_firewall_recheck: None,
@@ -2008,6 +2052,48 @@ async fn connect_failed_never_drops_static_server() {
 }
 
 #[tokio::test]
+async fn server_obfuscated_login_updates_one_configured_row_and_survives_short_status() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let endpoint = "server.example:4661";
+    core.create_server_resource(&emulebb_metadata::MetadataServerCreate {
+        address: "server.example".to_string(),
+        port: 4661,
+        priority: "normal".into(),
+        static_server: false,
+        enabled: true,
+    })
+    .await
+    .unwrap();
+    core.note_ed2k_server_connect_failed(endpoint, 3).await;
+    core.note_ed2k_server_connect_succeeded(endpoint, Some(4665))
+        .await;
+    core.note_ed2k_server_connect_succeeded(endpoint, None)
+        .await;
+    core.note_ed2k_server_status(endpoint, 1, 2, 0, 0, 1, 0, 0, 0, 0, 0, None, 0)
+        .await
+        .unwrap();
+
+    let rows = core.metadata_store.load_servers().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].endpoint(), endpoint);
+    assert_eq!(rows[0].obfuscation_tcp_port, Some(4665));
+    assert_eq!(rows[0].failed_count, 0);
+    assert_eq!(rows[0].udp_flags, None);
+    let config = core
+        .effective_ed2k_config(&Ed2kRuntimeConfig::default())
+        .await
+        .unwrap();
+    let entry = config
+        .server_entries
+        .iter()
+        .find(|entry| entry.host == "server.example")
+        .unwrap();
+    assert_eq!(entry.port, 4661);
+    assert_eq!(entry.obfuscation_port_tcp, 4665);
+    assert_eq!(entry.udp_flags, 0);
+}
+
+#[tokio::test]
 async fn connect_succeeded_clears_fail_count() {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
     core.create_server_resource(&emulebb_metadata::MetadataServerCreate {
@@ -2025,7 +2111,8 @@ async fn connect_succeeded_clears_fail_count() {
     core.note_ed2k_server_connect_failed(endpoint, 3).await;
     core.note_ed2k_server_connect_failed(endpoint, 3).await;
     assert_eq!(core.server(endpoint).await.unwrap().failed_count, 2);
-    core.note_ed2k_server_connect_succeeded(endpoint).await;
+    core.note_ed2k_server_connect_succeeded(endpoint, None)
+        .await;
     assert_eq!(core.server(endpoint).await.unwrap().failed_count, 0);
     // The cleared count means it now takes the full threshold again to drop.
     core.note_ed2k_server_connect_failed(endpoint, 3).await;
@@ -2312,25 +2399,66 @@ async fn raw_search_evidence_counts_once_survives_filters_and_freezes_terminal_m
 
 #[tokio::test]
 async fn search_state_survives_core_restart_and_downloads_result() {
+    use super::download_source_policy::{read_sx2_fixture_frame, write_sx2_fixture_frame};
+    use emulebb_ed2k::networking::EgressRoute;
+    use emulebb_metadata::MetadataObservationOrigin;
+
+    let loopback = (Ipv4Addr::LOCALHOST, 0);
+    let server = TcpListener::bind(loopback).await.unwrap();
+    let SocketAddr::V4(reporter) = server.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let bind_probe = std::net::TcpListener::bind(loopback).unwrap();
+    let listen_port = bind_probe.local_addr().unwrap().port();
+    drop(bind_probe);
     let runtime_dir = unique_runtime_dir("search-state");
     let transfer_root = runtime_dir.join("transfers");
     let metadata_path = runtime_dir.join("metadata.sqlite");
+    let mut network = test_network_config_with_store(
+        &transfer_root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
+    network.kad_bind_addr = SocketAddr::from(loopback);
+    network.listen_port = listen_port;
+    network.egress_route = EgressRoute::DirectSystemRoute;
+    network.nat_config.enabled = false;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.ed2k.egress_route = EgressRoute::DirectSystemRoute;
+    network.ed2k.listen_port = Some(listen_port);
+    network.ed2k.server_entries.clear();
+    network.ed2k.server_endpoints = vec![reporter.to_string()];
+    network.ed2k.obfuscation_enabled = false;
     let open = || {
         EmulebbCore::new_with_network(
             "test",
-            FileIndex::open(&metadata_path).unwrap(),
+            test_index_with_settings(
+                FileIndex::open(&metadata_path).unwrap(),
+                serde_json::json!({"network": {"kadEnabled": false}}),
+            ),
             &transfer_root,
-            Some(test_network_config_with_store(
-                &transfer_root,
-                KadLocalStoreConfig::default(),
-                SnoopQueueConfig::default(),
-            )),
+            Some(network.clone()),
         )
         .unwrap()
     };
 
     let (search_id, file_hash) = {
         let core = open();
+        core.connect_ed2k().await.unwrap();
+        let mut server_stream = tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let (protocol, opcode, _) = read_sx2_fixture_frame(&mut stream).await;
+            assert_eq!((protocol, opcode), (0xE3, 0x01)); // OP_LOGINREQUEST
+            write_sx2_fixture_frame(&mut stream, 0xE3, 0x40, &[127, 0, 0, 1]).await; // OP_IDCHANGE
+            while core.connected_ed2k_server_endpoint().await != Some(reporter.into()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            stream
+        })
+        .await
+        .expect("Core must log in to the test server");
         let search = core
             .create_search(SearchCreate {
                 parent_search_id: None,
@@ -2359,30 +2487,63 @@ async fn search_state_survives_core_restart_and_downloads_result() {
                 .result_count,
             0
         );
-        let mut raw = crate::search_observations::tests::raw_file();
-        raw.file_name = Some("Sample Search Payload.bin".into());
-        raw.file_size = Some(1234);
-        raw.file_type = Some("Arc".into());
-        raw.source_count = Some(7);
-        let reporter = "192.0.2.4:4661".parse().unwrap();
-        let projected = crate::search_query::search_result_from_ed2k(
-            &search.id,
-            &search.spec,
-            "server",
-            Some(reporter),
-            raw.clone(),
-        );
-        let update = crate::search_observations::ed2k(
-            projected,
-            emulebb_metadata::MetadataObservationOrigin::Server,
-            Some(reporter),
-            &raw,
-        );
-        core.apply_search_live_update(&search.id, &search.spec, update)
-            .await
-            .unwrap();
-        core.complete_search_with_results(&search.id, &search.spec, "server", None, None)
-            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (protocol, opcode, _) = read_sx2_fixture_frame(&mut server_stream).await;
+                if (protocol, opcode) == (0xE3, 0x16) {
+                    // OP_SEARCHREQUEST
+                    break;
+                }
+            }
+            let mut payload = 2_u32.to_le_bytes().to_vec();
+            for (hash, valid) in [(0x55, true), (0x56, false)] {
+                payload.extend_from_slice(&[hash; 16]);
+                payload.extend_from_slice(&[1, 2, 3, 4]);
+                payload.extend_from_slice(&4662_u16.to_le_bytes());
+                payload.extend_from_slice(&6_u32.to_le_bytes());
+                for (tag, value) in [(0x01, "Sample Search Payload.bin"), (0x03, "Arc")] {
+                    payload.extend_from_slice(&[0x82, tag]); // compact-name string
+                    payload.extend_from_slice(&(value.len() as u16).to_le_bytes());
+                    payload.extend_from_slice(value.as_bytes());
+                }
+                for (tag, value) in [(0x02, 1234_u32), (0x15, 7_u32)] {
+                    payload.extend_from_slice(&[0x83, tag]); // compact-name uint32
+                    payload.extend_from_slice(&value.to_le_bytes());
+                }
+                if valid {
+                    for tag in [0x30, 0xD3] {
+                        // complete sources, duration: explicit zero
+                        payload.extend_from_slice(&[0x83, tag]);
+                        payload.extend_from_slice(&0_u32.to_le_bytes());
+                    }
+                } else {
+                    for tag in [0x3A, 0xD4] {
+                        // split high word, bitrate: overwide
+                        payload.extend_from_slice(&[0x8B, tag]);
+                        payload.extend_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
+                    }
+                }
+            }
+            payload.push(0); // terminal page
+            write_sx2_fixture_frame(&mut server_stream, 0xE3, 0x33, &payload).await;
+            let id = search.id.parse().unwrap();
+            loop {
+                if core
+                    .metadata_store
+                    .search_header(id)
+                    .unwrap()
+                    .unwrap()
+                    .data
+                    .status
+                    == "completed"
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the native search page must settle");
         let recorded = core
             .metadata_store
             .search_result_headers_page(search.id.parse().unwrap(), 0, 1)
@@ -2390,7 +2551,9 @@ async fn search_state_survives_core_restart_and_downloads_result() {
             .unwrap();
         assert_eq!(recorded.items.len(), 1);
         assert!(core.state.lock().await.searches.is_empty());
-        (search.id, recorded.items[0].file_hash.clone())
+        let file_hash = recorded.items[0].file_hash.clone();
+        core.disconnect_ed2k().await.unwrap();
+        (search.id, file_hash)
     };
 
     let reloaded = open();
@@ -2416,7 +2579,7 @@ async fn search_state_survives_core_restart_and_downloads_result() {
     assert_eq!(searches.items[0].data.spec.artist, "");
     assert_eq!(
         searches.items[0].data.resolved_method.as_deref(),
-        Some("server")
+        Some("global")
     );
     let results = reloaded
         .metadata_store
@@ -2426,16 +2589,35 @@ async fn search_state_survives_core_restart_and_downloads_result() {
     assert_eq!(results.items[0].summary.name, "Sample Search Payload.bin");
     assert_eq!(results.items[0].summary.file_type, "Arc");
 
-    assert_eq!(
-        reloaded
-            .metadata_store
-            .content_observations_page(1, 0, 10)
-            .unwrap()
-            .items[0]
-            .receipt
-            .observation_count,
-        1
-    );
+    let precise = reloaded
+        .metadata_store
+        .content_observations_page(results.items[0].claim_id, 0, 10)
+        .unwrap();
+    assert_eq!(precise.items.len(), 1);
+    let precise = &precise.items[0];
+    assert_eq!(precise.receipt.observation_count, 1);
+    assert_eq!(precise.event.origin, MetadataObservationOrigin::Server);
+    assert_eq!(precise.event.reporter_endpoint, Some(reporter));
+    assert_eq!(precise.event.claim.size_bytes, Some(1234));
+    assert_eq!(precise.event.metadata.source_count, Some(7));
+    assert_eq!(precise.event.metadata.complete_source_count, Some(0));
+    assert_eq!(precise.event.metadata.source_client_id, Some(0x0403_0201));
+    assert_eq!(precise.event.metadata.source_client_port, Some(4662));
+    assert_eq!(precise.event.metadata.media_length_seconds, Some(0));
+    assert_eq!(precise.event.metadata.media_bitrate_kbps, None);
+
+    let unknown = reloaded
+        .metadata_store
+        .content_observations_page(results.items[0].claim_id + 1, 0, 10)
+        .unwrap();
+    assert_eq!(unknown.items.len(), 1);
+    let unknown = &unknown.items[0].event;
+    assert_eq!(unknown.claim.hash, [0x56; 16]);
+    assert_eq!(unknown.claim.size_bytes, None);
+    assert_eq!(unknown.reporter_endpoint, Some(reporter));
+    assert_eq!(unknown.metadata.source_count, Some(7));
+    assert_eq!(unknown.metadata.complete_source_count, None);
+    assert_eq!(unknown.metadata.media_bitrate_kbps, None);
     assert_eq!(results.items[0].file_hash, file_hash);
 
     let (_, download) = reloaded
@@ -2458,8 +2640,8 @@ async fn startup_keeps_one_hundred_thousand_retained_sessions_out_of_runtime_sta
     {
         let sql = rusqlite::Connection::open(&path).unwrap();
         sql.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
-            INSERT INTO search_sessions(id,query,normalized_query,requested_method,status,created_at_s,updated_at_s)
-            SELECT i,'sample','sample','server',CASE WHEN i<3 THEN 'running' ELSE 'completed' END,1,1 FROM n;").unwrap();
+            INSERT INTO search_sessions(id,query,normalized_query,requested_method,status,created_at_s,updated_at_s,completed_at_s)
+            SELECT i,'sample','sample','server',CASE WHEN i<3 THEN 'running' ELSE 'completed' END,1,1,CASE WHEN i<3 THEN NULL ELSE 1 END FROM n;").unwrap();
     }
     let core = EmulebbCore::new_with_network(
         "test",

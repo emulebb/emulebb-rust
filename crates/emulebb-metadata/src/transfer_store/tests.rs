@@ -132,24 +132,30 @@ fn local_note_edit_and_durable_notes_clock_reset_are_atomic() {
     let job = completed_pending_download_manifest(&store);
     let publish = crate::MetadataKadOutboundPublish {
         file_hash: job.file_hash.clone(),
-        publish_kind: crate::MetadataKadOutboundPublishKind::Notes,
-        keyword: String::new(),
+        key: crate::MetadataKadOutboundPublishKey::Notes,
         published_at_s: 100,
     };
+    let source = crate::MetadataKadOutboundPublish {
+        key: crate::MetadataKadOutboundPublishKey::Source,
+        ..publish.clone()
+    };
+    store.upsert_kad_outbound_publish(&source, 100).unwrap();
     store.upsert_kad_outbound_publish(&publish, 100).unwrap();
     let edit = store
         .update_shared_content_metadata(&job.file_hash, None, Some(("Local note", 4)))
         .unwrap()
         .unwrap();
     assert!(edit.notes_changed && edit.rating_changed);
-    assert!(
+    assert_eq!(
         store
             .load_kad_outbound_publish_schedule()
             .unwrap()
             .publishes
-            .is_empty()
+            .as_slice(),
+        std::slice::from_ref(&source)
     );
     store.upsert_kad_outbound_publish(&publish, 100).unwrap();
+    let expected = [publish, source];
     for (priority, comment) in [
         (Some(("high", false)), None),
         (None, Some(("Local note", 4))),
@@ -165,7 +171,7 @@ fn local_note_edit_and_durable_notes_clock_reset_are_atomic() {
                 .unwrap()
                 .publishes
                 .as_slice(),
-            std::slice::from_ref(&publish)
+            expected.as_slice()
         );
     }
     store
@@ -202,7 +208,7 @@ fn local_note_edit_and_durable_notes_clock_reset_are_atomic() {
             .load_kad_outbound_publish_schedule()
             .unwrap()
             .publishes,
-        [publish]
+        expected
     );
 }
 
@@ -812,6 +818,78 @@ fn old_generation_cannot_checkpoint_or_begin_delivery_after_stop() {
 }
 
 #[test]
+fn verified_delivery_and_removal_record_only_the_first_job_outcome() {
+    for remove_first in [true, false] {
+        let store = MetadataStore::in_memory().unwrap();
+        let mut manifest = completed_download_manifest(&store);
+        store.upsert_transfer_manifest(&manifest).unwrap();
+        assert!(
+            store
+                .download_content_verification_by_hash(&manifest.file_hash)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(store.table_count("download_job_outcomes").unwrap(), 0);
+        let id = manifest.token.job_id;
+        let mut unverified = manifest.clone();
+        unverified.delivery_state = MetadataTransferDeliveryState::Delivered;
+        unverified.delivery_ownership = MetadataTransferDeliveryOwnership::Unowned;
+        unverified.delivered_path = Some(std::env::temp_dir().join("job-outcome.bin"));
+        unverified.final_rehash_pending = true;
+        assert!(store.upsert_transfer_manifest(&unverified).is_err());
+        {
+            let mut conn = store.connection().unwrap();
+            let tx = conn.transaction().unwrap();
+            let path_id =
+                crate::store::upsert_local_path(&tx, unverified.delivered_path.as_deref().unwrap())
+                    .unwrap();
+            assert!(tx.execute(
+                "UPDATE download_jobs SET delivery_state='delivered',delivery_ownership='unowned',delivered_path_id=?2,final_rehash_pending=1 WHERE id=?1",
+                params![id, path_id],
+            ).is_err());
+        }
+        if remove_first {
+            assert!(store.remove_download_job(id).unwrap());
+        }
+        manifest.delivery_state = MetadataTransferDeliveryState::Delivered;
+        manifest.delivery_ownership = MetadataTransferDeliveryOwnership::Unowned;
+        manifest.delivered_path = Some(std::env::temp_dir().join("job-outcome.bin"));
+        let delivery = store.upsert_transfer_manifest(&manifest);
+        if remove_first {
+            assert!(delivery.is_err());
+        } else {
+            delivery.unwrap();
+            store.upsert_transfer_manifest(&manifest).unwrap();
+            assert!(store.remove_download_job(id).unwrap());
+        }
+        let cleanup = store
+            .removed_download_cleanup_snapshot(id)
+            .unwrap()
+            .unwrap();
+        assert!(store.finalize_transfer_retirement(id).unwrap());
+        assert!(store.finalize_removed_download_job(cleanup.token).unwrap());
+        assert!(store.download_job(id).unwrap().is_none());
+        let outcome = store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT outcome FROM download_job_outcomes WHERE job_id=?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            if remove_first {
+                "cancelled"
+            } else {
+                "completed"
+            }
+        );
+    }
+}
+
+#[test]
 fn terminal_job_survives_retirement_and_old_callbacks_cannot_touch_redownload() {
     let store = MetadataStore::in_memory().unwrap();
     let mut manifest = completed_download_manifest(&store);
@@ -848,7 +926,7 @@ fn terminal_job_survives_retirement_and_old_callbacks_cannot_touch_redownload() 
     store.upsert_transfer_manifest(&manifest).unwrap();
     assert!(store.request_transfer_retirement(manifest.token).unwrap());
     let completed = store.download_job(manifest.token.job_id).unwrap().unwrap();
-    assert!(completed.completed_at_s.is_some());
+    assert!(completed.finalized_at_s.is_some());
     assert_eq!(completed.checkpointed_bytes, 16);
     assert_eq!(completed.progress(), Some(1.0));
     assert!(completed.removed_at_s.is_none());
@@ -876,7 +954,7 @@ fn terminal_job_survives_retirement_and_old_callbacks_cannot_touch_redownload() 
     );
     assert_eq!(store.table_count("download_job_pieces").unwrap(), 0);
     let retired = store.download_job(manifest.token.job_id).unwrap().unwrap();
-    assert_eq!(retired.completed_at_s, completed.completed_at_s);
+    assert_eq!(retired.finalized_at_s, completed.finalized_at_s);
     assert!(retired.internal_storage_retired);
     assert_eq!(retired.checkpointed_bytes, 0);
     assert_eq!(retired.progress(), Some(1.0));
@@ -927,6 +1005,24 @@ fn terminal_job_survives_retirement_and_old_callbacks_cannot_touch_redownload() 
         2
     );
     assert!(store.remove_download_job(manifest.token.job_id).unwrap());
+    assert!(
+        store
+            .download_content_verification_by_hash(&manifest.file_hash)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT outcome FROM download_job_outcomes WHERE job_id=?1",
+                [manifest.token.job_id],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+        "completed"
+    );
     assert_eq!(
         store
             .latest_download_job(&manifest.file_hash)
@@ -1056,7 +1152,7 @@ fn accepted_network_decision_roundtrips_without_becoming_known_content_identity(
     manifest.completed = false;
     manifest.payload_fingerprint = None;
     manifest.aich_root = Some("11".repeat(20));
-    manifest.aich_root_origin = Some("network_consensus".to_string());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::NetworkConsensus);
     manifest.aich_trust_generation = 1;
     store.upsert_transfer_manifest(&manifest).unwrap();
     assert_eq!(
@@ -1088,7 +1184,7 @@ fn root_origin_and_part_set_cannot_manufacture_an_accepted_decision() {
     invalid.aich_root = Some("11".repeat(20));
     assert!(store.upsert_transfer_manifest(&invalid).is_err());
     invalid = manifest.clone();
-    invalid.aich_root_origin = Some("network_consensus".to_string());
+    invalid.aich_root_origin = Some(crate::Ed2kAichRootOrigin::NetworkConsensus);
     assert!(store.upsert_transfer_manifest(&invalid).is_err());
     invalid = manifest.clone();
     invalid.aich_hashset_acquired = true;
@@ -1104,7 +1200,7 @@ fn accepted_local_identity_and_stale_checkpoint_preserve_md4_verified_progress()
     let mut stale = completed_download_manifest(&store);
     stale.completed = false;
     stale.aich_root = Some("11".repeat(20));
-    stale.aich_root_origin = Some("network_consensus".to_owned());
+    stale.aich_root_origin = Some(crate::Ed2kAichRootOrigin::NetworkConsensus);
     stale.aich_trust_generation = 1;
     stale.aich_hashset_acquired = true;
     stale.aich_hashset = vec!["33".repeat(20)];
@@ -1139,7 +1235,10 @@ fn accepted_local_identity_and_stale_checkpoint_preserve_md4_verified_progress()
         .unwrap()
         .unwrap();
     assert_eq!(accepted.aich_root, content.aich_root);
-    assert_eq!(accepted.aich_root_origin.as_deref(), Some("local_computed"));
+    assert_eq!(
+        accepted.aich_root_origin,
+        Some(crate::Ed2kAichRootOrigin::LocalComputed)
+    );
     assert_eq!(accepted.aich_trust_generation, 2);
     assert!(!accepted.aich_hashset_acquired);
     assert!(accepted.aich_hashset.is_empty());
@@ -1181,7 +1280,7 @@ fn local_acceptance_of_same_master_preserves_acquired_parts_and_progress() {
     let mut manifest = completed_pending_download_manifest(&store);
     manifest.md4_hashset = vec!["22".repeat(16)];
     manifest.aich_root = Some("11".repeat(20));
-    manifest.aich_root_origin = Some("network_consensus".to_owned());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::NetworkConsensus);
     manifest.aich_trust_generation = 7;
     manifest.aich_hashset_acquired = true;
     manifest.aich_hashset = vec!["33".repeat(20)];
@@ -1203,7 +1302,7 @@ fn local_acceptance_of_same_master_preserves_acquired_parts_and_progress() {
         rating: 0,
     };
     store.upsert_verified_local_content(&content).unwrap();
-    manifest.aich_root_origin = Some("local_computed".to_owned());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::LocalComputed);
     manifest.aich_trust_generation = 8;
     // Provenance changed, but the acquired set is still bound to the same
     // master. Whole-manifest equality also preserves independent MD4/progress.
@@ -1224,12 +1323,12 @@ fn unverified_operator_claim_does_not_override_verified_content_authority() {
     let mut manifest = completed_download_manifest(&store);
     manifest.completed = false;
     manifest.aich_root = Some("11".repeat(20));
-    manifest.aich_root_origin = Some("operator_link".to_string());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::OperatorLink);
     manifest.aich_trust_generation = 1;
     store.upsert_transfer_manifest(&manifest).unwrap();
     let mut proposal = manifest.clone();
     proposal.aich_root = Some("22".repeat(20));
-    proposal.aich_root_origin = Some("network_consensus".to_string());
+    proposal.aich_root_origin = Some(crate::Ed2kAichRootOrigin::NetworkConsensus);
     proposal.aich_trust_generation = 2;
     store.upsert_transfer_manifest(&proposal).unwrap();
 
@@ -1255,7 +1354,10 @@ fn unverified_operator_claim_does_not_override_verified_content_authority() {
         .unwrap()
         .unwrap();
     assert_eq!(accepted.aich_root, content.aich_root);
-    assert_eq!(accepted.aich_root_origin.as_deref(), Some("local_computed"));
+    assert_eq!(
+        accepted.aich_root_origin,
+        Some(crate::Ed2kAichRootOrigin::LocalComputed)
+    );
     store.upsert_transfer_manifest(&manifest).unwrap();
     assert_eq!(
         store
@@ -1375,7 +1477,7 @@ fn accepted_identity_survives_conflicting_transfer_and_index_observations() {
     let mut manifest = completed_download_manifest(&store);
     manifest.completed = false;
     manifest.aich_root = Some("11".repeat(20));
-    manifest.aich_root_origin = Some("operator_link".to_string());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::OperatorLink);
     manifest.aich_trust_generation = 1;
     store.upsert_transfer_manifest(&manifest).unwrap();
     store
@@ -1582,7 +1684,7 @@ fn transfer_manifest_roundtrips_sql_tables() {
             .changed
     );
     manifest.aich_root = Some("1111111111111111111111111111111111111111".to_string());
-    manifest.aich_root_origin = Some("operator_link".to_string());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::OperatorLink);
     manifest.aich_trust_generation = 1;
     manifest.aich_hashset_acquired = true;
     manifest.aich_hashset = vec!["2222222222222222222222222222222222222222".to_string()];
@@ -1910,7 +2012,7 @@ fn deleting_download_preserves_same_hash_local_content() {
     // A newly accepted master retires parts stored without that authority. MD4
     // hashes and verified progress remain independent of this AICH transition.
     manifest.aich_root = content.aich_root.clone();
-    manifest.aich_root_origin = Some("local_computed".to_string());
+    manifest.aich_root_origin = Some(crate::Ed2kAichRootOrigin::LocalComputed);
     manifest.aich_trust_generation += 1;
     manifest.aich_hashset.clear();
     manifest.aich_hashset_acquired = false;
@@ -2500,7 +2602,7 @@ fn destructive_deletion_intent_is_idempotent_and_required_for_finalization() {
     );
     assert!(
         store
-            .download_job_timestamps(manifest.token.job_id)
+            .download_job_verification_timestamps(manifest.token.job_id)
             .unwrap()
             .is_some()
     );
@@ -2568,7 +2670,7 @@ fn destructive_deletion_intent_is_idempotent_and_required_for_finalization() {
     );
     assert!(
         store
-            .download_job_timestamps(manifest.token.job_id)
+            .download_job_verification_timestamps(manifest.token.job_id)
             .unwrap()
             .is_none()
     );
@@ -3317,8 +3419,8 @@ fn delivered_verification_refresh_is_exact_unowned_and_preserves_terminal_histor
             .download_job(manifest.token.job_id)
             .unwrap()
             .unwrap()
-            .completed_at_s,
-        completed.completed_at_s
+            .finalized_at_s,
+        completed.finalized_at_s
     );
     let replacement = fingerprint(16, 93);
     assert!(
@@ -3452,7 +3554,7 @@ fn delivered_before_retirement_survives_reopen_without_becoming_pending() {
             .download_job(manifest.token.job_id)
             .unwrap()
             .unwrap()
-            .completed_at_s
+            .finalized_at_s
             .is_none()
     );
     drop(store);

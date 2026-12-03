@@ -129,7 +129,7 @@ async fn search_create_body_uses_canonical_validation() {
         ),
         (
             format!(r#"{{"query":"{long_query}"}}"#),
-            "query must be at most 160 characters",
+            "query must be at most 160 UTF-16 code units after whitespace normalization",
         ),
         (
             r#"{"query":"sample","method":1}"#.to_string(),
@@ -152,15 +152,23 @@ async fn search_create_body_uses_canonical_validation() {
             "extension must be a string",
         ),
         (
-            r#"{"query":"sample","minSizeBytes":"1"}"#.to_string(),
-            "minSizeBytes must be an unsigned number",
+            r#"{"query":"sample","minSizeBytes":1}"#.to_string(),
+            "minSizeBytes must be a canonical unsigned 64-bit decimal string or null",
         ),
         (
-            r#"{"query":"sample","maxSizeBytes":-1}"#.to_string(),
-            "maxSizeBytes must be an unsigned number",
+            r#"{"query":"sample","maxSizeBytes":"-1"}"#.to_string(),
+            "maxSizeBytes must be a canonical unsigned 64-bit decimal string or null",
         ),
         (
-            r#"{"query":"sample","minSizeBytes":10,"maxSizeBytes":9}"#.to_string(),
+            r#"{"query":"sample","maxSizeBytes":"18446744073709551616"}"#.to_string(),
+            "maxSizeBytes must be a canonical unsigned 64-bit decimal string or null",
+        ),
+        (
+            r#"{"query":"sample","minSizeBytes":"01"}"#.to_string(),
+            "minSizeBytes must be a canonical unsigned 64-bit decimal string or null",
+        ),
+        (
+            r#"{"query":"sample","minSizeBytes":"10","maxSizeBytes":"9"}"#.to_string(),
             "maxSizeBytes must be greater than or equal to minSizeBytes",
         ),
         (
@@ -203,6 +211,60 @@ async fn search_create_body_uses_canonical_validation() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn search_size_bounds_are_exact_in_created_and_saved_criteria() {
+    let app = test_search_router();
+    for (min, max) in [
+        (Some("0"), Some("18446744073709551615")),
+        (Some("9007199254740993"), None),
+    ] {
+        let (status, created) = request(
+            &app,
+            "POST",
+            "/api/v1/searches",
+            Some(
+                json!({"query":"sample", "method":"server", "minSizeBytes":min,"maxSizeBytes":max}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["data"]["id"].as_str().unwrap();
+        let (status, saved) = request(&app, "GET", &format!("/api/v1/searches/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        for value in [created, saved] {
+            assert_eq!(value["data"]["criteria"]["minSizeBytes"], json!(min));
+            assert_eq!(value["data"]["criteria"]["maxSizeBytes"], json!(max));
+        }
+    }
+}
+
+#[tokio::test]
+async fn search_query_limit_applies_after_normalization_in_utf16_units() {
+    let app = test_search_router();
+    let boundary = "😀".repeat(80);
+    let (status, created) = request(
+        &app,
+        "POST",
+        "/api/v1/searches",
+        Some(json!({"query": format!("{}{}\t", " ".repeat(160), boundary), "method": "server"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["data"]["query"], boundary);
+    let (status, rejected) = request(
+        &app,
+        "POST",
+        "/api/v1/searches",
+        Some(json!({"query": "😀".repeat(81), "method": "server"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        rejected["error"]["message"],
+        "query must be at most 160 UTF-16 code units after whitespace normalization"
+    );
 }
 
 #[tokio::test]

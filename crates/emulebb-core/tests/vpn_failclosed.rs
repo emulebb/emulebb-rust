@@ -32,9 +32,8 @@ async fn data_plane_fails_closed_when_tunnel_down_control_plane_unaffected() {
     let transfer_root = unique_runtime_dir("vpn-failclosed-down");
     let mut network = test_network_config(&transfer_root);
     network.vpn_guard = VpnGuardConfig {
-        enabled: true,
-        mode: "block".to_string(),
-        allowed_public_ip_cidrs: String::new(),
+        mode: emulebb_settings::product::VpnMode::Block,
+        allowed_public_ip_cidrs: Vec::new(),
     };
     // Tunnel is NOT confirmed-bound: the data plane must fail closed.
     network.vpn_interface_bound = false;
@@ -84,9 +83,8 @@ async fn data_plane_recovers_when_tunnel_is_confirmed() {
     let runtime_bound = Arc::new(AtomicBool::new(false));
     let mut network = test_network_config(&transfer_root);
     network.vpn_guard = VpnGuardConfig {
-        enabled: true,
-        mode: "block".to_string(),
-        allowed_public_ip_cidrs: String::new(),
+        mode: emulebb_settings::product::VpnMode::Block,
+        allowed_public_ip_cidrs: Vec::new(),
     };
     network.vpn_interface_bound = true;
     network.vpn_interface_bound_runtime = Some(Arc::clone(&runtime_bound));
@@ -109,16 +107,15 @@ async fn data_plane_recovers_when_tunnel_is_confirmed() {
 #[test]
 fn direct_route_rejects_conflicting_guard_or_named_interface() {
     use emulebb_ed2k::networking::EgressRoute;
-    for case in ["allowed", "guard-enabled", "guard-mode", "named-interface"] {
+    for case in ["allowed", "guard-mode", "named-interface"] {
         let root = unique_runtime_dir(case);
         let mut network = test_network_config(&root);
         // This is an auto-resolved address in the public runtime shape, not
         // evidence of an operator-selected bind IP.
         network.egress_route = EgressRoute::DirectSystemRoute;
-        network.vpn_guard.mode = "off".into();
+        network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
         match case {
-            "guard-enabled" => network.vpn_guard.enabled = true,
-            "guard-mode" => network.vpn_guard.mode = "block".into(),
+            "guard-mode" => network.vpn_guard.mode = emulebb_settings::product::VpnMode::Block,
             "named-interface" => network.p2p_bind_interface = Some("tunnel".into()),
             _ => {}
         }

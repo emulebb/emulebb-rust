@@ -35,11 +35,16 @@ pub(crate) const ED2K_CONNECTED_SERVER_SOURCE_FRAME_MAX_FILES: usize = 15;
 pub(crate) const ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 const ED2K_KAD_SOURCE_REASK_MAX_MULTIPLIER: u8 = 7;
 
-#[derive(Clone, Debug)]
-pub(crate) struct ClaimedEd2kUdpSourceBatch {
+#[derive(Default)]
+pub(crate) struct Ed2kUdpSourceWalk {
+    last_queried: HashMap<Ed2kHash, Instant>,
+    cursor: Option<Ed2kHash>,
+    pub(crate) last_sent_at: Option<Instant>,
+}
+
+pub(crate) struct Ed2kUdpSourceBatch {
     pub targets: Vec<Ed2kUdpSourceBatchTarget>,
     pub transfers: HashMap<Ed2kHash, DownloadSourceTarget>,
-    claimed_at: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -49,14 +54,12 @@ pub(crate) struct ClaimedConnectedServerSourceBatch {
     claimed_at: Instant,
 }
 
-impl ClaimedEd2kUdpSourceBatch {
-    pub(crate) fn release_capability_skips(&self, state: &mut CoreState, skipped: &[Ed2kHash]) {
-        release_skipped_reservations(
-            &mut state.ed2k_udp_source_batch_last_queried,
-            &self.transfers,
-            self.claimed_at,
-            skipped,
-        );
+impl Ed2kUdpSourceWalk {
+    pub(crate) fn record_send(&mut self, hashes: &[Ed2kHash], sent_at: Instant) {
+        self.last_queried
+            .extend(hashes.iter().map(|&hash| (hash, sent_at)));
+        self.cursor = hashes.last().copied();
+        self.last_sent_at = Some(sent_at);
     }
 }
 
@@ -95,19 +98,18 @@ fn release_skipped_reservations(
     }
 }
 
-pub(crate) fn claim_ed2k_udp_source_batch(
-    state: &mut CoreState,
+pub(crate) fn select_ed2k_udp_source_batch(
+    walk: &mut Ed2kUdpSourceWalk,
+    state: &CoreState,
     current_transfer: &DownloadSourceTarget,
     current_file_hash: Ed2kHash,
     current_source_count: usize,
     udp_source_cap: usize,
     now: Instant,
-) -> ClaimedEd2kUdpSourceBatch {
-    state
-        .ed2k_udp_source_batch_last_queried
-        .retain(|_, last_queried| {
-            now.saturating_duration_since(*last_queried) < ED2K_SERVER_UDP_SOURCE_BATCH_COOLDOWN
-        });
+) -> Ed2kUdpSourceBatch {
+    walk.last_queried.retain(|_, last_queried| {
+        now.saturating_duration_since(*last_queried) < ED2K_SERVER_UDP_SOURCE_BATCH_COOLDOWN
+    });
 
     let mut targets = Vec::new();
     let mut transfers = HashMap::new();
@@ -142,12 +144,9 @@ pub(crate) fn claim_ed2k_udp_source_batch(
         // Oracle GetMaxSourcePerFileUDP gate: only walk files still under
         // their UDP source cap (0 = uncapped).
         let under_cap = udp_source_cap == 0 || source_count < udp_source_cap;
-        if !under_cap || was_recently_queried(state, &transfer.hash, now) {
+        if !under_cap || walk.last_queried.contains_key(&file_hash) {
             continue;
         }
-        state
-            .ed2k_udp_source_batch_last_queried
-            .insert(transfer.hash.clone(), now);
         targets.push(Ed2kUdpSourceBatchTarget {
             file_hash,
             file_size: transfer.size_bytes,
@@ -155,11 +154,13 @@ pub(crate) fn claim_ed2k_udp_source_batch(
         transfers.insert(file_hash, transfer);
     }
 
-    ClaimedEd2kUdpSourceBatch {
-        targets,
-        transfers,
-        claimed_at: now,
-    }
+    targets.sort_unstable_by_key(|target| {
+        (
+            walk.cursor.is_some_and(|cursor| target.file_hash <= cursor),
+            target.file_hash,
+        )
+    });
+    Ed2kUdpSourceBatch { targets, transfers }
 }
 
 pub(crate) fn claim_connected_server_source_batch(
@@ -258,15 +259,6 @@ pub(crate) fn claim_kad_source_refresh(
     true
 }
 
-fn was_recently_queried(state: &CoreState, file_hash: &str, now: Instant) -> bool {
-    state
-        .ed2k_udp_source_batch_last_queried
-        .get(file_hash)
-        .is_some_and(|last_queried| {
-            now.saturating_duration_since(*last_queried) < ED2K_SERVER_UDP_SOURCE_BATCH_COOLDOWN
-        })
-}
-
 fn was_recently_queried_on_connected_server(
     state: &CoreState,
     file_hash: &str,
@@ -321,16 +313,18 @@ mod tests {
     }
 
     #[test]
-    fn claim_batches_current_and_other_active_scarce_transfers_once() {
+    fn udp_cooldown_starts_only_for_successfully_sent_hashes() {
         let now = Instant::now();
         let current_hash = Ed2kHash::from_bytes([0x11; 16]);
         let other_hash = Ed2kHash::from_bytes([0x22; 16]);
         let current = transfer(current_hash, "downloading", 1024);
         let other = transfer(other_hash, "queued", 2048);
-        let mut state = core_state_with_transfers([current.clone(), other.clone()]);
+        let state = core_state_with_transfers([current.clone(), other.clone()]);
 
-        let claimed = claim_ed2k_udp_source_batch(
-            &mut state,
+        let mut walk = Ed2kUdpSourceWalk::default();
+        let claimed = select_ed2k_udp_source_batch(
+            &mut walk,
+            &state,
             &DownloadSourceTarget::from(&current),
             current_hash,
             1,
@@ -342,15 +336,36 @@ mod tests {
         assert!(claimed.transfers.contains_key(&current_hash));
         assert!(claimed.transfers.contains_key(&other_hash));
 
-        let repeated = claim_ed2k_udp_source_batch(
-            &mut state,
+        assert!(walk.last_queried.is_empty());
+        let sent_at = now + Duration::from_secs(1);
+        walk.record_send(&[current_hash], sent_at);
+        let repeated = select_ed2k_udp_source_batch(
+            &mut walk,
+            &state,
             &DownloadSourceTarget::from(&current),
             current_hash,
             1,
             2,
-            now,
+            now + ED2K_SERVER_UDP_SOURCE_BATCH_COOLDOWN,
         );
-        assert!(repeated.targets.is_empty());
+        assert_eq!(repeated.targets.len(), 1);
+        assert_eq!(repeated.targets[0].file_hash, other_hash);
+        let next = select_ed2k_udp_source_batch(
+            &mut walk,
+            &state,
+            &DownloadSourceTarget::from(&current),
+            current_hash,
+            1,
+            2,
+            sent_at + ED2K_SERVER_UDP_SOURCE_BATCH_COOLDOWN,
+        );
+        assert_eq!(
+            next.targets
+                .iter()
+                .map(|target| target.file_hash)
+                .collect::<Vec<_>>(),
+            [other_hash, current_hash]
+        );
     }
 
     #[test]
@@ -362,10 +377,12 @@ mod tests {
         let current = transfer(current_hash, "downloading", 1024);
         let completed = transfer(completed_hash, "completed", 2048);
         let insufficient = transfer(insufficient_hash, "insufficient", 2048);
-        let mut state = core_state_with_transfers([current.clone(), completed, insufficient]);
+        let state = core_state_with_transfers([current.clone(), completed, insufficient]);
 
-        let claimed = claim_ed2k_udp_source_batch(
-            &mut state,
+        let mut walk = Ed2kUdpSourceWalk::default();
+        let claimed = select_ed2k_udp_source_batch(
+            &mut walk,
+            &state,
             &DownloadSourceTarget::from(&current),
             current_hash,
             3,
@@ -459,17 +476,10 @@ mod tests {
         let mut state = core_state_with_transfers([current, other]);
         let now = Instant::now();
         let tcp = claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), now);
-        let udp = claim_ed2k_udp_source_batch(&mut state, &target, hash, 0, 0, now);
         tcp.release_capability_skips(&mut state, &[hash]);
-        udp.release_capability_skips(&mut state, &[hash]);
         assert!(
             !state
                 .ed2k_server_source_last_queried
-                .contains_key(&target.hash)
-        );
-        assert!(
-            !state
-                .ed2k_udp_source_batch_last_queried
                 .contains_key(&target.hash)
         );
         assert_eq!(state.ed2k_server_source_last_frame_at, Some(now));
@@ -477,29 +487,17 @@ mod tests {
             state.ed2k_server_source_last_queried[&other_hash.to_string()],
             now
         );
-        assert_eq!(
-            state.ed2k_udp_source_batch_last_queried[&other_hash.to_string()],
-            now
-        );
 
         let later = now + ED2K_SERVER_UDP_SOURCE_BATCH_COOLDOWN;
         let tcp_later =
             claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), later);
-        let udp_later = claim_ed2k_udp_source_batch(&mut state, &target, hash, 0, 0, later);
         tcp.release_capability_skips(&mut state, &[hash, other_hash]);
-        udp.release_capability_skips(&mut state, &[hash, other_hash]);
         assert_eq!(state.ed2k_server_source_last_frame_at, Some(later));
         assert_eq!(state.ed2k_server_source_last_queried[&target.hash], later);
-        assert_eq!(
-            state.ed2k_udp_source_batch_last_queried[&target.hash],
-            later
-        );
 
         tcp_later.release_capability_skips(&mut state, &[hash, other_hash]);
-        udp_later.release_capability_skips(&mut state, &[hash, other_hash]);
         assert_eq!(state.ed2k_server_source_last_frame_at, None);
         assert!(state.ed2k_server_source_last_queried.is_empty());
-        assert!(state.ed2k_udp_source_batch_last_queried.is_empty());
     }
 
     #[test]
@@ -595,7 +593,6 @@ mod tests {
             ed2k_dead_sources: crate::ed2k_dead_source_list::DeadSourceList::default(),
             ed2k_server_source_last_queried: HashMap::new(),
             ed2k_server_source_last_frame_at: None,
-            ed2k_udp_source_batch_last_queried: HashMap::new(),
             ed2k_kad_source_last_queried: HashMap::new(),
             ed2k_kad_callback_last_sent: HashMap::new(),
             ed2k_server_callback_last_sent: HashMap::new(),

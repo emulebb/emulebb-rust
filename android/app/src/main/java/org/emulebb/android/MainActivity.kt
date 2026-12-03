@@ -290,7 +290,8 @@ class MainActivity : Activity() {
             pendingLinkError = ""
             try {
                 val raw = requireNotNull(intent.dataString)
-                require(raw.length <= 2048)
+                // JNI validates the scalar limit; bound UTF-16 transport size before encoding.
+                require(raw.length <= 2 * 2048)
                 pendingLink = NativeBridge.call("validateLink", "link" to raw) as String
             } catch (_: Exception) { pendingLinkError = "Unsupported or malformed eD2K file link" }
         }

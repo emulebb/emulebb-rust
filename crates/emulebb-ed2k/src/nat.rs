@@ -1,22 +1,23 @@
 //! NAT reachability and port-mapping model for the eMuleBB Rust client.
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use parking_lot::Mutex as SyncMutex;
+pub use emulebb_settings::product::NatBackend;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{Mutex, RwLock, oneshot},
+    sync::{Mutex, RwLock, mpsc, oneshot},
     task::JoinHandle,
+    time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
+
+use crate::reachability::{NatPortGrant, RuntimeReachabilityWriter};
 
 #[path = "nat/miniupnpc.rs"]
 mod miniupnpc;
@@ -27,8 +28,9 @@ pub use miniupnpc::MiniupnpcPortMappingProvider;
 pub use pcpnatpmp::PcpNatPmpPortMappingProvider;
 
 mod types {
-    use std::net::SocketAddr;
+    use std::{net::SocketAddr, time::Duration};
 
+    use super::{Instant, NatBackend};
     use serde::{Deserialize, Serialize};
 
     /// Transport protocol for one NAT port mapping.
@@ -73,22 +75,102 @@ mod types {
     /// Gateway selected by a NAT backend during discovery.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct SelectedGateway {
-        pub backend: String,
+        pub backend: NatBackend,
         pub control_url: String,
         pub local_ip: Option<String>,
         pub gateway_ip: Option<String>,
         pub external_ip: Option<String>,
     }
 
-    /// Active external endpoint created by a NAT backend.
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    /// Validity of one gateway mapping confirmation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MappingLease {
+        Finite {
+            expires_at: Instant,
+        },
+        Permanent,
+        /// The gateway reported an active entry without a lease duration.
+        Unknown {
+            recheck_by: Instant,
+        },
+    }
+
+    impl MappingLease {
+        #[must_use]
+        pub fn finite(remaining: Duration) -> Self {
+            Self::Finite {
+                expires_at: Instant::now() + remaining,
+            }
+        }
+
+        /// Deadline after which this confirmation is no longer current.
+        #[must_use]
+        pub fn valid_until(self) -> Option<Instant> {
+            match self {
+                Self::Finite { expires_at } => Some(expires_at),
+                Self::Permanent => None,
+                Self::Unknown { recheck_by } => Some(recheck_by),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MappingLeaseKind {
+        Finite,
+        Permanent,
+        Unknown,
+    }
+
+    /// Gateway-confirmed external endpoint with an in-memory validity deadline.
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct MappedEndpoint {
         pub name: String,
         pub protocol: TransportProtocol,
         pub local_addr: SocketAddr,
         pub external_addr: SocketAddr,
-        pub lease_expires_in_secs: u32,
-        pub backend: String,
+        pub lease: MappingLease,
+        pub backend: NatBackend,
+    }
+
+    impl MappedEndpoint {
+        fn snapshot(&self, now: Instant) -> MappedEndpointSnapshot {
+            let (lease_kind, lease_expires_in_secs) = match self.lease {
+                MappingLease::Finite { expires_at } => (
+                    MappingLeaseKind::Finite,
+                    Some(expires_at.saturating_duration_since(now).as_secs()),
+                ),
+                MappingLease::Permanent => (MappingLeaseKind::Permanent, None),
+                MappingLease::Unknown { .. } => (MappingLeaseKind::Unknown, None),
+            };
+            MappedEndpointSnapshot {
+                name: self.name.clone(),
+                protocol: self.protocol,
+                local_addr: self.local_addr,
+                external_addr: self.external_addr,
+                lease_kind,
+                lease_expires_in_secs,
+                backend: self.backend,
+            }
+        }
+
+        pub(super) fn is_current_at(&self, now: Instant) -> bool {
+            self.lease
+                .valid_until()
+                .is_none_or(|deadline| now < deadline)
+        }
+    }
+
+    /// Current gateway mapping for diagnostics and REST.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct MappedEndpointSnapshot {
+        pub name: String,
+        pub protocol: TransportProtocol,
+        pub local_addr: SocketAddr,
+        pub external_addr: SocketAddr,
+        pub lease_kind: MappingLeaseKind,
+        pub lease_expires_in_secs: Option<u64>,
+        pub backend: NatBackend,
     }
 
     /// Serializable NAT status view for diagnostics and REST surfaces.
@@ -96,7 +178,7 @@ mod types {
     pub struct NatStatusSnapshot {
         pub enabled: bool,
         pub gateway_discovered: bool,
-        pub backend: Option<String>,
+        pub backend: Option<NatBackend>,
         pub protocol: Option<String>,
         pub bind_ip: Option<String>,
         pub pcp_server_ip: Option<String>,
@@ -106,7 +188,7 @@ mod types {
         pub external_ip_override: Option<String>,
         pub gateway: Option<SelectedGateway>,
         #[serde(default)]
-        pub mappings: Vec<MappedEndpoint>,
+        pub mappings: Vec<MappedEndpointSnapshot>,
         #[serde(default)]
         pub observed_external_addresses: Vec<String>,
         pub last_refresh_unix_secs: Option<u64>,
@@ -114,11 +196,11 @@ mod types {
     }
 
     /// Mutable NAT status maintained by the runtime manager.
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
     pub struct NatStatus {
         pub enabled: bool,
         pub gateway_discovered: bool,
-        pub backend: Option<String>,
+        pub backend: Option<NatBackend>,
         pub protocol: Option<String>,
         pub bind_ip: Option<String>,
         pub pcp_server_ip: Option<String>,
@@ -137,10 +219,11 @@ mod types {
         /// Returns a detached serializable snapshot of the current NAT state.
         #[must_use]
         pub fn snapshot(&self) -> NatStatusSnapshot {
+            let now = Instant::now();
             NatStatusSnapshot {
                 enabled: self.enabled,
                 gateway_discovered: self.gateway_discovered,
-                backend: self.backend.clone(),
+                backend: self.backend,
                 protocol: self.protocol.clone(),
                 bind_ip: self.bind_ip.clone(),
                 pcp_server_ip: self.pcp_server_ip.clone(),
@@ -149,7 +232,12 @@ mod types {
                 ssdp_local_port: self.ssdp_local_port,
                 external_ip_override: self.external_ip_override.clone(),
                 gateway: self.gateway.clone(),
-                mappings: self.mappings.clone(),
+                mappings: self
+                    .mappings
+                    .iter()
+                    .filter(|mapping| mapping.is_current_at(now))
+                    .map(|mapping| mapping.snapshot(now))
+                    .collect(),
                 observed_external_addresses: self.observed_external_addresses.clone(),
                 last_refresh_unix_secs: self.last_refresh_unix_secs,
                 last_error: self.last_error.clone(),
@@ -159,21 +247,17 @@ mod types {
 }
 
 pub use types::{
-    MappedEndpoint, MappingExposure, MappingSpec, NatStatus, NatStatusSnapshot, SelectedGateway,
-    TransportProtocol,
+    MappedEndpoint, MappedEndpointSnapshot, MappingExposure, MappingLease, MappingLeaseKind,
+    MappingSpec, NatStatus, NatStatusSnapshot, SelectedGateway, TransportProtocol,
 };
 
-/// MiniUPnPc backend identifier inherited from the original Rust agent.
-pub const UPNP_MINIUPNPC_BACKEND: &str = "upnp_miniupnpc";
-/// Shared libpcpnatpmp PCP/NAT-PMP backend identifier.
-pub const PCP_NATPMP_BACKEND: &str = "pcp_natpmp";
 /// NAT traversal configuration loaded from the daemon config.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct NatConfig {
     pub enabled: bool,
     pub require_initial_mapping: bool,
-    pub backend_order: Vec<String>,
+    pub backend_order: Vec<NatBackend>,
     pub bind_ip: Option<String>,
     pub pcp_server_ip: Option<String>,
     pub igd_ip: Option<String>,
@@ -205,20 +289,16 @@ impl Default for NatConfig {
 }
 
 impl NatConfig {
-    /// Validate the bounded migration form of `nat.backendOrder`.
-    ///
-    /// An explicitly empty list keeps the default. Retired or unknown provider
-    /// names fail instead of being ignored or silently falling back.
+    /// Check backend selection and the optional PCP server address.
     pub fn validate(&self) -> Result<()> {
-        for backend in &self.backend_order {
-            if ![PCP_NATPMP_BACKEND, UPNP_MINIUPNPC_BACKEND].contains(&backend.as_str()) {
-                bail!(
-                    "nat.backendOrder supports only {} and {}; remove unsupported backend {:?} from the configuration",
-                    PCP_NATPMP_BACKEND,
-                    UPNP_MINIUPNPC_BACKEND,
-                    backend
-                );
-            }
+        if self.backend_order.is_empty()
+            || self
+                .backend_order
+                .iter()
+                .enumerate()
+                .any(|(index, backend)| self.backend_order[..index].contains(backend))
+        {
+            bail!("network.nat.backendOrder must select distinct NAT backends");
         }
         if let Some(server_ip) = self.pcp_server_ip.as_deref() {
             server_ip.parse::<std::net::Ipv4Addr>().with_context(|| {
@@ -226,14 +306,6 @@ impl NatConfig {
             })?;
         }
         Ok(())
-    }
-
-    fn effective_backend_order(&self) -> Vec<String> {
-        if self.backend_order.is_empty() {
-            default_nat_backend_order()
-        } else {
-            self.backend_order.clone()
-        }
     }
 }
 
@@ -247,7 +319,7 @@ pub trait NatCapableAgent: Send + Sync + 'static {
 /// Backend interface for UPnP/NAT-PMP-style port mapping providers.
 #[async_trait]
 pub trait PortMappingProvider: Send + Sync + 'static {
-    fn name(&self) -> &'static str;
+    fn backend(&self) -> NatBackend;
 
     async fn reconcile(
         &self,
@@ -256,12 +328,8 @@ pub trait PortMappingProvider: Send + Sync + 'static {
         status: Arc<RwLock<NatStatus>>,
     ) -> Result<()>;
 
-    async fn release(
-        &self,
-        config: &NatConfig,
-        mappings: &[MappedEndpoint],
-        status: Arc<RwLock<NatStatus>>,
-    ) -> Result<()>;
+    /// Releases grants owned by this provider instance.
+    async fn release(&self, config: &NatConfig) -> Result<()>;
 }
 
 /// Callback surface for components that react to changed NAT reachability.
@@ -277,13 +345,49 @@ pub struct NoopReachabilityStrategy;
 #[async_trait]
 impl ReachabilityStrategy for NoopReachabilityStrategy {}
 
-/// Returns the preferred NAT providers, trying PCP/NAT-PMP before UPnP IGD.
+/// Publishes completed gateway grants into the owning P2P runtime generation.
+pub struct NatPortPublisher {
+    writer: RuntimeReachabilityWriter,
+    tcp_port: u16,
+    udp_port: u16,
+}
+
+impl NatPortPublisher {
+    #[must_use]
+    pub fn new(writer: RuntimeReachabilityWriter, tcp_port: u16, udp_port: u16) -> Self {
+        Self {
+            writer,
+            tcp_port,
+            udp_port,
+        }
+    }
+}
+
+#[async_trait]
+impl ReachabilityStrategy for NatPortPublisher {
+    async fn on_nat_status_changed(&self, status: NatStatus) {
+        let grant = |protocol, internal| {
+            status
+                .mappings
+                .iter()
+                .filter(|mapping| {
+                    mapping.protocol == protocol && mapping.local_addr.port() == internal
+                })
+                .find_map(|mapping| {
+                    NatPortGrant::new(mapping.external_addr.port(), mapping.lease.valid_until())
+                })
+        };
+        self.writer.set_nat_mapped_ports(
+            grant(TransportProtocol::Tcp, self.tcp_port),
+            grant(TransportProtocol::Udp, self.udp_port),
+        );
+    }
+}
+
+/// Returns the default NAT provider order, with UPnP IGD first.
 #[must_use]
-pub fn default_nat_backend_order() -> Vec<String> {
-    vec![
-        PCP_NATPMP_BACKEND.to_string(),
-        UPNP_MINIUPNPC_BACKEND.to_string(),
-    ]
+pub fn default_nat_backend_order() -> Vec<NatBackend> {
+    NatBackend::DEFAULT_ORDER.to_vec()
 }
 
 /// Returns compiled-in port mapping providers.
@@ -291,7 +395,7 @@ pub fn default_nat_backend_order() -> Vec<String> {
 pub fn built_in_port_mapping_providers() -> Vec<Arc<dyn PortMappingProvider>> {
     vec![
         Arc::new(PcpNatPmpPortMappingProvider::default()),
-        Arc::new(MiniupnpcPortMappingProvider),
+        Arc::new(MiniupnpcPortMappingProvider::default()),
     ]
 }
 
@@ -352,9 +456,8 @@ impl NatManagerBuilder {
             providers: self.providers,
             reachability: self.reachability,
             status: Arc::new(RwLock::new(NatStatus::default())),
-            task: SyncMutex::new(None),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            reconcile_lock: Arc::new(Mutex::new(())),
+            task: Mutex::new(None),
+            shutdown: CancellationToken::new(),
         }
     }
 }
@@ -366,9 +469,8 @@ pub struct NatManager {
     providers: Vec<Arc<dyn PortMappingProvider>>,
     reachability: Arc<dyn ReachabilityStrategy>,
     status: Arc<RwLock<NatStatus>>,
-    task: SyncMutex<Option<JoinHandle<()>>>,
-    shutdown: Arc<AtomicBool>,
-    reconcile_lock: Arc<Mutex<()>>,
+    task: Mutex<Option<ManagerTask>>,
+    shutdown: CancellationToken,
 }
 
 impl Default for NatManager {
@@ -378,144 +480,96 @@ impl Default for NatManager {
 }
 
 impl NatManager {
-    /// Starts NAT reconciliation when enabled by config.
+    /// Starts NAT reconciliation and waits for its initial result.
     pub async fn start(&self) -> Result<()> {
+        self.request_reconcile(true).await
+    }
+
+    /// Requests a reconcile from the owner task and waits for the result.
+    /// Cancelling the caller leaves any submitted gateway operation owned.
+    pub async fn reconcile_now(&self) -> Result<()> {
+        self.request_reconcile(false).await
+    }
+
+    async fn request_reconcile(&self, initial_only: bool) -> Result<()> {
         self.config.validate()?;
         if !self.config.enabled || self.mappings.is_empty() {
-            self.write_config_status(None).await;
+            self.write_config_status().await;
             return Ok(());
         }
 
-        self.write_config_status(None).await;
-        let initial_rx = {
-            let mut slot = self.task.lock();
-            if slot.is_some() {
+        let (response_tx, response_rx) = oneshot::channel();
+        let mut task = self.task.lock().await;
+        if self.shutdown.is_cancelled() {
+            bail!("NAT manager has stopped");
+        }
+        if let Some(existing) = task.as_ref() {
+            if initial_only {
                 return Ok(());
             }
-            self.shutdown.store(false, Ordering::SeqCst);
-
-            let config = self.config.clone();
-            let mappings = self.mappings.clone();
-            let providers = self.providers.clone();
-            let status = Arc::clone(&self.status);
-            let shutdown = Arc::clone(&self.shutdown);
-            let reachability = Arc::clone(&self.reachability);
-            let reconcile_lock = Arc::clone(&self.reconcile_lock);
-            let (initial_tx, initial_rx) = oneshot::channel();
-            *slot = Some(tokio::spawn(async move {
-                run_manager_loop(
-                    ManagerLoopState {
-                        config,
-                        mappings,
-                        providers,
-                        status,
-                        reachability,
-                        shutdown,
-                        reconcile_lock,
-                    },
-                    initial_tx,
-                )
-                .await;
-            }));
-            initial_rx
-        };
-        initial_rx
+            let refresh = existing.refresh.clone();
+            drop(task);
+            refresh
+                .send(response_tx)
+                .await
+                .map_err(|_| anyhow!("NAT manager stopped before accepting refresh"))?;
+        } else {
+            self.write_config_status().await;
+            let (refresh, requests) = mpsc::channel(1);
+            let state = ManagerLoopState {
+                config: self.config.clone(),
+                mappings: self.mappings.clone(),
+                providers: self.providers.clone(),
+                status: Arc::clone(&self.status),
+                reachability: Arc::clone(&self.reachability),
+                shutdown: self.shutdown.clone(),
+            };
+            let handle = tokio::spawn(run_manager_loop(state, response_tx, requests));
+            *task = Some(ManagerTask { handle, refresh });
+            drop(task);
+        }
+        response_rx
             .await
-            .map_err(|_| anyhow!("NAT manager stopped before initial reconcile completed"))?
+            .map_err(|_| anyhow!("NAT manager stopped before reconciliation completed"))?
             .map_err(anyhow::Error::msg)
     }
 
-    /// Runs a single reconcile pass synchronously and returns once the port
-    /// mappings are confirmed complete (or definitively unavailable).
-    ///
-    /// Connection ordering (bind -> VPN guard -> UPnP await -> connect): the eD2k
-    /// server login must announce an already-forwarded listen port to win HighID on
-    /// the first connect. The background [`start`] loop only *spawns* the reconcile,
-    /// so a login sent right after `start` races the async forward and announces the
-    /// internal (unmapped) port, yielding LowID. Callers await this before sending
-    /// the login so the mapped external port is in [`status`] first.
-    ///
-    /// Returns `Ok(())` when a reconcile succeeded *or* when NAT is disabled / has no
-    /// mappings (definitively unavailable — nothing to wait for). Returns `Err` when
-    /// every backend failed, so the caller can proceed to connect anyway (best
-    /// effort) after logging the reason.
-    pub async fn reconcile_now(&self) -> Result<()> {
-        self.config.validate()?;
-        if !self.config.enabled || self.mappings.is_empty() {
-            return Ok(());
-        }
-        let _reconcile_guard = self.reconcile_lock.lock().await;
-        reconcile_once(
-            &self.config,
-            &self.mappings,
-            &self.providers,
-            Arc::clone(&self.status),
-        )
-        .await
+    /// Requests retirement without waiting for an outstanding gateway call.
+    pub fn request_stop(&self) {
+        self.shutdown.cancel();
     }
 
-    /// Runs one operator-triggered reconcile pass and returns the resulting
-    /// status snapshot. Mapping failures are recorded in `last_error` so REST
-    /// clients can diagnose the NAT state without losing the normal status body.
+    /// Stops reconciliation and waits for the owner task to finish releasing its grants.
+    pub async fn stop(&self) -> Result<()> {
+        // WHY: aborting an async caller does not stop a native gateway request.
+        // Let the owner collect its result and release grants in the same task.
+        self.request_stop();
+        let mut task = self.task.lock().await;
+        let Some(running) = task.as_mut() else {
+            return Ok(());
+        };
+        let result = (&mut running.handle).await;
+        *task = None;
+        result.context("NAT manager task failed during stop")?
+    }
+
+    /// Runs one operator-triggered reconcile and returns the resulting status.
     pub async fn refresh_now(&self) -> NatStatus {
-        if !self.config.enabled || self.mappings.is_empty() {
-            self.write_config_status(None).await;
-            return self.status().await;
-        }
         if let Err(error) = self.reconcile_now().await {
-            self.write_refresh_error(error.to_string()).await;
+            debug!("NAT refresh could not complete: {error:#}");
         }
         self.status().await
     }
 
-    /// Stops NAT reconciliation and asks providers to release active mappings.
-    pub async fn stop(&self) -> Result<()> {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let task = self.task.lock().take();
-        let task_result = match task {
-            Some(task) => {
-                task.abort();
-                match task.await {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.is_cancelled() => Ok(()),
-                    Err(error) => Err(anyhow!("NAT manager task failed during stop: {error}")),
-                }
-            }
-            None => Ok(()),
-        };
-        let _reconcile_guard = self.reconcile_lock.lock().await;
-
-        let status = self.status.read().await.clone();
-        let mappings = if status.mappings.is_empty() {
-            release_targets_from_specs(&self.mappings, self.config.lease_duration_secs)
-        } else {
-            status.mappings
-        };
-        if mappings.is_empty() {
-            return task_result;
-        }
-
-        let configured_order = self.config.effective_backend_order();
-        for backend_name in release_backend_order(&status.backend, &configured_order) {
-            if let Some(provider) = self
-                .providers
-                .iter()
-                .find(|provider| provider.name() == backend_name.as_str())
-            {
-                let _ = provider
-                    .release(&self.config, &mappings, Arc::clone(&self.status))
-                    .await;
-            }
-        }
-        task_result
-    }
-
-    /// Returns a cloned NAT status.
+    /// Returns a cloned NAT status with expired confirmations omitted.
     pub async fn status(&self) -> NatStatus {
-        self.status.read().await.clone()
+        let mut status = self.status.read().await.clone();
+        let now = Instant::now();
+        status.mappings.retain(|mapping| mapping.is_current_at(now));
+        status
     }
 
-    async fn write_config_status(&self, last_error: Option<String>) {
+    async fn write_config_status(&self) {
         let mut status = self.status.write().await;
         status.enabled = self.config.enabled;
         status.bind_ip = self.config.bind_ip.clone();
@@ -524,34 +578,21 @@ impl NatManager {
         status.minissdpd_socket = self.config.minissdpd_socket.clone();
         status.ssdp_local_port = self.config.ssdp_local_port;
         status.external_ip_override = self.config.external_ip_override.clone();
-        status.last_error = last_error;
-    }
-
-    async fn write_refresh_error(&self, last_error: String) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let mut status = self.status.write().await;
-        status.enabled = self.config.enabled;
-        status.bind_ip = self.config.bind_ip.clone();
-        status.pcp_server_ip = self.config.pcp_server_ip.clone();
-        status.igd_ip = self.config.igd_ip.clone();
-        status.minissdpd_socket = self.config.minissdpd_socket.clone();
-        status.ssdp_local_port = self.config.ssdp_local_port;
-        status.external_ip_override = self.config.external_ip_override.clone();
-        status.last_refresh_unix_secs = Some(now);
-        status.last_error = Some(last_error);
     }
 }
 
 impl Drop for NatManager {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        if let Some(task) = self.task.get_mut().take() {
-            task.abort();
-        }
+        // Dropping the join handle detaches the task so it can finish cleanup.
+        self.shutdown.cancel();
     }
+}
+
+type ReconcileReply = oneshot::Sender<std::result::Result<(), String>>;
+
+struct ManagerTask {
+    handle: JoinHandle<Result<()>>,
+    refresh: mpsc::Sender<ReconcileReply>,
 }
 
 struct ManagerLoopState {
@@ -560,14 +601,14 @@ struct ManagerLoopState {
     providers: Vec<Arc<dyn PortMappingProvider>>,
     status: Arc<RwLock<NatStatus>>,
     reachability: Arc<dyn ReachabilityStrategy>,
-    shutdown: Arc<AtomicBool>,
-    reconcile_lock: Arc<Mutex<()>>,
+    shutdown: CancellationToken,
 }
 
 async fn run_manager_loop(
     state: ManagerLoopState,
-    initial_tx: oneshot::Sender<std::result::Result<(), String>>,
-) {
+    initial_tx: ReconcileReply,
+    mut requests: mpsc::Receiver<ReconcileReply>,
+) -> Result<()> {
     let ManagerLoopState {
         config,
         mappings,
@@ -575,7 +616,6 @@ async fn run_manager_loop(
         status,
         reachability,
         shutdown,
-        reconcile_lock,
     } = state;
     let refresh_period = Duration::from_secs(
         config
@@ -593,38 +633,47 @@ async fn run_manager_loop(
     const BACKOFF_MAX: Duration = Duration::from_secs(300);
     let mut failure_backoff = BACKOFF_INITIAL;
     let mut consecutive_failures: u32 = 0;
-    let mut initial_tx = Some(initial_tx);
+    let mut response = Some(initial_tx);
 
-    while !shutdown.load(Ordering::Relaxed) {
+    while !shutdown.is_cancelled() {
         info!(
             "NAT reconcile starting: bind_ip={} pcp_server_ip={} igd_ip={} backends={} mappings={}",
             option_display(config.bind_ip.as_deref(), "auto"),
             option_display(config.pcp_server_ip.as_deref(), "auto"),
             option_display(config.igd_ip.as_deref(), "auto"),
-            backend_order_display(&config.effective_backend_order()),
+            backend_order_display(&config.backend_order),
             requested_mappings_display(&mappings)
         );
-        let result = {
-            let _reconcile_guard = reconcile_lock.lock().await;
-            reconcile_once(&config, &mappings, &providers, Arc::clone(&status)).await
-        };
-        if let Some(sender) = initial_tx.take() {
-            let _ = sender.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
-        }
-        match result {
+        let result = reconcile_once(
+            &config,
+            &mappings,
+            &providers,
+            Arc::clone(&status),
+            &shutdown,
+        )
+        .await;
+        let reply = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+        let retry_delay = match result {
             Ok(()) => {
                 let snapshot = status.read().await.clone();
                 info!(
                     "NAT reconcile succeeded via backend {} protocol {}: external_ip={} mappings={}",
-                    option_display(snapshot.backend.as_deref(), "unknown"),
+                    option_display(snapshot.backend.map(NatBackend::as_str), "unknown"),
                     option_display(snapshot.protocol.as_deref(), "unknown"),
                     observed_external_ip_display(&snapshot.observed_external_addresses),
                     mapped_endpoints_display(&snapshot.mappings)
                 );
-                reachability.on_nat_status_changed(snapshot).await;
+                let now = Instant::now();
+                let delay =
+                    next_mapping_refresh(&config, &mappings, &snapshot, refresh_period, now);
+                let mut current = snapshot;
+                current
+                    .mappings
+                    .retain(|mapping| mapping.is_current_at(now));
+                reachability.on_nat_status_changed(current).await;
                 failure_backoff = BACKOFF_INITIAL;
                 consecutive_failures = 0;
-                tokio::time::sleep(refresh_period).await;
+                delay
             }
             Err(error) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
@@ -652,11 +701,79 @@ async fn run_manager_loop(
                 guard.last_error = Some(error.to_string());
                 guard.last_refresh_unix_secs = Some(now);
                 drop(guard);
-                tokio::time::sleep(failure_backoff).await;
+                let delay = failure_backoff;
                 failure_backoff = failure_backoff.saturating_mul(2).min(BACKOFF_MAX);
+                delay
             }
+        };
+        if let Some(sender) = response.take() {
+            let _ = sender.send(reply);
+        }
+        response = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            request = requests.recv() => match request {
+                Some(request) => Some(request),
+                None => break,
+            },
+            () = tokio::time::sleep(retry_delay) => None,
+        };
+    }
+
+    let mut cleanup = Ok(());
+    for backend in &config.backend_order {
+        if let Some(provider) = providers
+            .iter()
+            .find(|provider| provider.backend() == *backend)
+            && let Err(error) = provider.release(&config).await
+        {
+            warn!(%backend, %error, "could not release NAT grants");
+            cleanup = Err(error);
         }
     }
+    status.write().await.mappings.clear();
+    cleanup
+}
+
+const PREFERRED_MAPPING_RETRY: Duration = Duration::from_secs(30);
+const MIN_MAPPING_REFRESH_DELAY: Duration = Duration::from_millis(250);
+
+fn next_mapping_refresh(
+    config: &NatConfig,
+    specs: &[MappingSpec],
+    status: &NatStatus,
+    refresh_period: Duration,
+    now: Instant,
+) -> Duration {
+    let renew_margin = Duration::from_secs(config.renew_margin_secs);
+    let mut delay = refresh_period;
+    for mapping in &status.mappings {
+        let Some(deadline) = mapping.lease.valid_until() else {
+            continue;
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        // A short grant can be smaller than the configured margin.
+        let margin = renew_margin.min(remaining / 2);
+        delay = delay.min(remaining.saturating_sub(margin));
+    }
+    if specs
+        .iter()
+        .filter(|spec| spec.exposure == MappingExposure::Preferred)
+        .any(|spec| !has_current_mapping(spec, status, now))
+    {
+        delay = delay.min(PREFERRED_MAPPING_RETRY);
+    }
+    delay.max(MIN_MAPPING_REFRESH_DELAY)
+}
+
+fn has_current_mapping(spec: &MappingSpec, status: &NatStatus, now: Instant) -> bool {
+    status.mappings.iter().any(|mapping| {
+        mapping.name == spec.name
+            && mapping.local_addr == spec.local_addr
+            && mapping.protocol == spec.protocol
+            && mapping.external_addr.port() != 0
+            && mapping.is_current_at(now)
+    })
 }
 
 async fn reconcile_once(
@@ -664,14 +781,18 @@ async fn reconcile_once(
     mappings: &[MappingSpec],
     providers: &[Arc<dyn PortMappingProvider>],
     status: Arc<RwLock<NatStatus>>,
+    shutdown: &CancellationToken,
 ) -> Result<()> {
     config.validate()?;
-    let backend_order = config.effective_backend_order();
+    let backend_order = &config.backend_order;
     let mut backend_errors = Vec::new();
-    for backend_name in &backend_order {
+    for backend_name in backend_order {
+        if shutdown.is_cancelled() {
+            bail!("NAT manager has stopped");
+        }
         let Some(provider) = providers
             .iter()
-            .find(|provider| provider.name() == backend_name.as_str())
+            .find(|provider| provider.backend() == *backend_name)
         else {
             backend_errors.push(format!(
                 "{backend_name}: backend not available in this build"
@@ -683,7 +804,22 @@ async fn reconcile_once(
             .reconcile(config, mappings, Arc::clone(&status))
             .await
         {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                let snapshot = status.read().await;
+                let now = Instant::now();
+                if let Some(spec) = mappings
+                    .iter()
+                    .filter(|spec| spec.exposure == MappingExposure::Required)
+                    .find(|spec| !has_current_mapping(spec, &snapshot, now))
+                {
+                    backend_errors.push(format!(
+                        "{backend_name}: no current grant for required mapping {}",
+                        spec.name
+                    ));
+                } else {
+                    return Ok(());
+                }
+            }
             Err(error) => backend_errors.push(format!("{backend_name}: {error}")),
         }
     }
@@ -696,50 +832,19 @@ async fn reconcile_once(
     ))
 }
 
-fn release_targets_from_specs(
-    mappings: &[MappingSpec],
-    lease_duration_secs: u32,
-) -> Vec<MappedEndpoint> {
-    mappings
-        .iter()
-        .map(|spec| MappedEndpoint {
-            name: spec.name.clone(),
-            protocol: spec.protocol,
-            local_addr: spec.local_addr,
-            external_addr: spec.local_addr,
-            lease_expires_in_secs: lease_duration_secs,
-            backend: String::new(),
-        })
-        .collect()
-}
-
-fn release_backend_order(
-    selected_backend: &Option<String>,
-    configured_order: &[String],
-) -> Vec<String> {
-    let mut order = Vec::new();
-    if let Some(selected_backend) = selected_backend {
-        order.push(selected_backend.clone());
-    }
-    if selected_backend.is_none() {
-        for backend in configured_order {
-            if !order.iter().any(|existing| existing == backend) {
-                order.push(backend.clone());
-            }
-        }
-    }
-    order
-}
-
 fn option_display(value: Option<&str>, fallback: &str) -> String {
     value.unwrap_or(fallback).to_string()
 }
 
-fn backend_order_display(backends: &[String]) -> String {
+fn backend_order_display(backends: &[NatBackend]) -> String {
     if backends.is_empty() {
         return "none".to_string();
     }
-    backends.join(",")
+    backends
+        .iter()
+        .map(|backend| backend.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn requested_mappings_display(mappings: &[MappingSpec]) -> String {

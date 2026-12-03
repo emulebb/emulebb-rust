@@ -132,13 +132,13 @@ impl EmulebbCore {
             };
             Ok(DownloadDetail {
                 payload_verified: detail.job.payload_verified,
-                summary: summary_from_job(
+                summary: live_download_summary(
+                    &self.ed2k_transfers,
                     detail.job,
                     category.map(|value| value.name.as_str()),
                     &running,
                     &verifying,
                     &waiting,
-                    |token| self.ed2k_transfers.download_speed_bytes_per_sec(token),
                 ),
                 delivery: DownloadDelivery {
                     state: delivery_state,

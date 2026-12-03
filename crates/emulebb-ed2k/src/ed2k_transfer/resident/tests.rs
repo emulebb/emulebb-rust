@@ -89,7 +89,7 @@ fn maximum_geometry_reports_concurrent_resident_requirement() {
     let one = backing_bytes(&manifest).unwrap();
     let selected_jobs = 18;
     let selected = selected_jobs * one;
-    let writers = super::super::local_mutation::MAX_UNITS;
+    let writers = super::super::local_mutation::RESIDENT_WORK_UNITS;
     let with_writer = selected + writers * MANIFEST_BYTES;
     eprintln!(
         "resident capacity: per_job={one}, selected_jobs={selected_jobs}, selected_bytes={selected}, concurrent_writers={writers}, with_writers={with_writer}, cap={MAX_BYTES}"

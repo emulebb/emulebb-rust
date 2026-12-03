@@ -21,6 +21,15 @@ pub enum RoutingSplitDeniedReason {
 /// Routing-table insertion or split failures that matter for oracle parity.
 #[derive(Debug, thiserror::Error)]
 pub enum RoutingError {
+    /// The update did not prove the current sender-key binding.
+    #[error("Kad contact update has a missing or mismatched sender key")]
+    SenderKeyMismatch,
+    /// The HELLO cannot lower the recorded Kad version.
+    #[error("Kad HELLO reports an older protocol version")]
+    HelloVersionRegression,
+    /// An already-confirmed legacy contact may only refresh its existing endpoint.
+    #[error("legacy Kad HELLO changed the contact endpoint or version")]
+    LegacyHelloChanged,
     #[error("routing table is sealed")]
     Sealed,
     /// The table-level hard cap blocked further growth.

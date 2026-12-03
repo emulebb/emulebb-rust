@@ -439,8 +439,8 @@ fn oversized_restored_pin_cannot_replace_an_admitted_wire_key() {
     );
 }
 
-#[test]
-fn secure_ident_v2_requires_negotiation_and_a_real_receiver_address() {
+#[tokio::test]
+async fn secure_ident_v2_requires_negotiation_and_a_real_receiver_address() {
     let us = ident();
     let peer = ident();
     let challenge = 0x1234_5678;
@@ -448,30 +448,24 @@ fn secure_ident_v2_requires_negotiation_and_a_real_receiver_address() {
     let local: SocketAddr = "192.0.2.12:4662".parse().unwrap();
     let local_ip: Ipv4Addr = "192.0.2.12".parse().unwrap();
     let high_id_ip: Ipv4Addr = "203.0.113.80".parse().unwrap();
-    let mut identity = Ed2kHelloIdentity {
-        advertisement: Default::default(),
-        user_hash: [0x11; 16],
-        client_id: 42,
-        tcp_port: 4662,
-        udp_port: 4672,
-        server_ip: u32::from_le_bytes([192, 0, 2, 40]),
-        server_port: 4661,
-        connect_options: 0,
-        direct_udp_callback: false,
-    };
+    let server = RwLock::new(Ed2kServerState {
+        connected: true,
+        client_id: Some(42),
+        ..Default::default()
+    });
     assert_eq!(
-        secure_ident_receiver_ipv4(&identity, Some(local)),
+        secure_ident_receiver_ipv4(Some(&server), Some(local)).await,
         Some(local_ip)
     );
-    assert_eq!(secure_ident_receiver_ipv4(&identity, None), None);
-    identity.client_id = u32::from_le_bytes(high_id_ip.octets());
+    assert_eq!(secure_ident_receiver_ipv4(Some(&server), None).await, None);
+    server.write().await.client_id = Some(u32::from_le_bytes(high_id_ip.octets()));
     assert_eq!(
-        secure_ident_receiver_ipv4(&identity, Some(local)),
+        secure_ident_receiver_ipv4(Some(&server), Some(local)).await,
         Some(high_id_ip)
     );
-    identity.server_port = 0;
+    server.write().await.connected = false;
     assert_eq!(
-        secure_ident_receiver_ipv4(&identity, Some(local)),
+        secure_ident_receiver_ipv4(Some(&server), Some(local)).await,
         Some(local_ip)
     );
 
@@ -510,37 +504,56 @@ fn secure_ident_v2_requires_negotiation_and_a_real_receiver_address() {
     );
 }
 
-#[test]
-fn outbound_signature_v2_selected_for_v2_only_peer() {
+#[tokio::test]
+async fn outbound_secure_ident_v2_uses_the_current_server_assignment() {
     let our_ip = Ipv4Addr::new(203, 0, 113, 9);
     let peer_ip = Ipv4Addr::new(198, 51, 100, 7);
+    let server = RwLock::new(Ed2kServerState {
+        connected: true,
+        client_id: Some(u32::from_le_bytes(our_ip.octets())),
+        ..Default::default()
+    });
 
     // secIdent=2 (bit 0 clear) -> V2. HighID (our IP known) signs LOCALCLIENT with
     // our own public IP (master GetClientID()).
     assert_eq!(
-        select_outbound_challenge_ip(2, Some(our_ip), Some(peer_ip)),
+        select_outbound_challenge_ip(2, Some(&server), Some(peer_ip)).await,
         Some((CRYPT_CIP_LOCALCLIENT, our_ip)),
     );
-    // secIdent=2 + LowID (our IP unknown) -> V2 REMOTECLIENT with the peer's IP.
+    // A remembered HighID after disconnect cannot supply the signing address.
+    server.write().await.connected = false;
     assert_eq!(
-        select_outbound_challenge_ip(2, None, Some(peer_ip)),
+        select_outbound_challenge_ip(2, Some(&server), Some(peer_ip)).await,
+        Some((CRYPT_CIP_REMOTECLIENT, peer_ip)),
+    );
+    {
+        let mut server = server.write().await;
+        server.connected = true;
+        server.client_id = Some(42);
+    }
+    assert_eq!(
+        select_outbound_challenge_ip(2, Some(&server), Some(peer_ip)).await,
+        Some((CRYPT_CIP_REMOTECLIENT, peer_ip)),
+    );
+    assert_eq!(
+        select_outbound_challenge_ip(2, None, Some(peer_ip)).await,
         Some((CRYPT_CIP_REMOTECLIENT, peer_ip)),
     );
 
     // secIdent=3 (bit 0 set) -> V1 (no challenge-IP trailer), the common case.
     assert_eq!(
-        select_outbound_challenge_ip(3, Some(our_ip), Some(peer_ip)),
+        select_outbound_challenge_ip(3, Some(&server), Some(peer_ip)).await,
         None
     );
     // Unknown level (0) stays on the safe V1 path.
     assert_eq!(
-        select_outbound_challenge_ip(0, Some(our_ip), Some(peer_ip)),
+        select_outbound_challenge_ip(0, Some(&server), Some(peer_ip)).await,
         None
     );
 }
 
-#[test]
-fn outbound_v2_payload_differs_from_v1() {
+#[tokio::test]
+async fn outbound_secure_ident_v2_payload_differs_from_v1() {
     // A V2 payload carries an extra ip-kind trailer byte after the signature, so a
     // V2-only peer (secIdent=2) and a V1 peer (secIdent=3) produce different wire
     // payloads from the same challenge.
@@ -549,8 +562,13 @@ fn outbound_v2_payload_differs_from_v1() {
     let challenge = 0x1234_5678u32;
     let our_ip = Ipv4Addr::new(203, 0, 113, 9);
 
-    let v2_sel = select_outbound_challenge_ip(2, Some(our_ip), None);
-    let v1_sel = select_outbound_challenge_ip(3, Some(our_ip), None);
+    let server = RwLock::new(Ed2kServerState {
+        connected: true,
+        client_id: Some(u32::from_le_bytes(our_ip.octets())),
+        ..Default::default()
+    });
+    let v2_sel = select_outbound_challenge_ip(2, Some(&server), None).await;
+    let v1_sel = select_outbound_challenge_ip(3, Some(&server), None).await;
     let v2 = us
         .signature_payload_with_challenge_ip(peer.public_key_der(), challenge, v2_sel)
         .expect("v2 payload");

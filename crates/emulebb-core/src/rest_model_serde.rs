@@ -31,6 +31,32 @@ pub(crate) fn deserialize_nullable_category<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
+/// Search carries full-range byte counts across JSON without floating-point rounding.
+pub(crate) mod optional_search_size {
+    use serde::Deserialize;
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &Option<u64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(size) => serializer.collect_str(size),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|value| {
+                crate::parse_search_size(&value)
+                    .ok_or_else(|| serde::de::Error::custom(crate::SEARCH_SIZE_VALUE_DESCRIPTION))
+            })
+            .transpose()
+    }
+}
+
 /// Canonical native job IDs are decimal strings on the wire, independent of hashes.
 pub(crate) mod job_id {
     use emulebb_metadata::JobId;

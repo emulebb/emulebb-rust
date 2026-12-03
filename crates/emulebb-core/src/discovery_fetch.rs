@@ -16,6 +16,15 @@ pub enum DiscoveryUrlPolicy {
 }
 
 impl DiscoveryUrlPolicy {
+    pub(crate) fn user_agent(self) -> &'static str {
+        match self {
+            Self::OperatorImport => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            }
+            Self::TrustedBootstrap => concat!("eMuleBB-Rust/", env!("CARGO_PKG_VERSION")),
+        }
+    }
+
     fn accepts(self, url: &Url) -> bool {
         match self {
             Self::OperatorImport => matches!(url.scheme(), "http" | "https"),
@@ -110,6 +119,66 @@ pub async fn fetch_discovery_bytes(
     tokio::time::timeout(budget, operation)
         .await
         .map_err(|_| anyhow::anyhow!("discovery fetch exceeded its elapsed-time budget"))?
+}
+
+impl crate::EmulebbCore {
+    /// Fetch discovery data through the current P2P route when one is configured.
+    pub async fn fetch_p2p_discovery_bytes(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        budget: Duration,
+        policy: DiscoveryUrlPolicy,
+    ) -> Result<Vec<u8>> {
+        let egress = self
+            .ed2k_network
+            .as_ref()
+            .map(|_| self.standalone_p2p_egress("discovery fetch"))
+            .transpose()
+            .map_err(anyhow::Error::msg)?;
+        if egress.is_none() {
+            let state = self.state.lock().await;
+            let settings = state.settings.values();
+            let p2p = &settings.network.p2p;
+            ensure!(
+                p2p.bind_ip.is_none()
+                    && p2p.bind_interface.is_none()
+                    && !settings.security.vpn_guard.mode.is_blocking(),
+                "no admitted P2P route for discovery"
+            );
+        }
+        if let Some((network, cancel)) = &egress {
+            let binding = emulebb_ed2k::networking::EgressBinding::new(
+                network.bind_ip,
+                network.egress_route.clone(),
+            );
+            if binding.route != emulebb_ed2k::networking::EgressRoute::DirectSystemRoute {
+                return crate::discovery_fetch_bound::fetch_bound_discovery_bytes(
+                    url,
+                    max_bytes,
+                    budget,
+                    policy,
+                    &binding,
+                    network.ed2k.dns.as_ref(),
+                    cancel,
+                )
+                .await;
+            }
+        }
+        let client = discovery_client_builder(policy)?
+            .user_agent(policy.user_agent())
+            .timeout(budget)
+            .build()?;
+        if let Some((_, cancel)) = egress {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => bail!("discovery route was revoked"),
+                result = fetch_discovery_bytes(&client, url, max_bytes, budget, policy) => result,
+            }
+        } else {
+            fetch_discovery_bytes(&client, url, max_bytes, budget, policy).await
+        }
+    }
 }
 
 #[cfg(test)]

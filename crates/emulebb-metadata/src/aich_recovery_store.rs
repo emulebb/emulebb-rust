@@ -77,7 +77,7 @@ impl MetadataStore {
     /// Missing rows are durable coverage state, never a request to read payloads.
     pub fn missing_live_aich_recovery_count(&self) -> Result<u64> {
         let count: i64 = self.connection()?.query_row(
-            "SELECT count(*) FROM verified_local_content c JOIN known_files f ON f.id=c.known_file_id WHERE c.aich_root IS NOT NULL AND f.size_bytes>184320 AND NOT EXISTS (SELECT 1 FROM aich_recovery_sets r WHERE r.root=c.aich_root AND r.size_bytes=f.size_bytes)",
+            "SELECT count(*) FROM verified_local_content c JOIN known_files f ON f.id=c.known_file_id WHERE c.aich_root_verified AND f.aich_root IS NOT NULL AND f.size_bytes>184320 AND NOT EXISTS (SELECT 1 FROM aich_recovery_sets r WHERE r.root=f.aich_root AND r.size_bytes=f.size_bytes)",
             [], |row| row.get(0),
         )?;
         Ok(count.try_into()?)
@@ -86,7 +86,7 @@ impl MetadataStore {
     /// Recovery imports only enrich live accepted content, never unmatched staging rows.
     pub fn has_live_aich_content(&self, root: &[u8], size: i64) -> Result<bool> {
         Ok(self.connection()?.query_row(
-            "SELECT 1 FROM verified_local_content c JOIN known_files f ON f.id=c.known_file_id WHERE c.aich_root=?1 AND f.size_bytes=?2 LIMIT 1",
+            "SELECT 1 FROM verified_local_content c JOIN known_files f ON f.id=c.known_file_id WHERE c.aich_root_verified AND f.aich_root=?1 AND f.size_bytes=?2 LIMIT 1",
             params![root,size], |_|Ok(()),
         ).optional()?.is_some())
     }
@@ -192,7 +192,7 @@ pub(crate) fn write_set(
     // Enrich missing part lists by content, without opening or rebinding paths.
     if size > PART {
         for (query, table, key) in [(
-            "SELECT c.known_file_id FROM verified_local_content c JOIN known_files f ON f.id=c.known_file_id WHERE c.aich_root=?1 AND f.size_bytes=?2",
+            "SELECT c.known_file_id FROM verified_local_content c JOIN known_files f ON f.id=c.known_file_id WHERE c.aich_root_verified AND f.aich_root=?1 AND f.size_bytes=?2",
             "verified_local_aich_hashes",
             "known_file_id",
         )] {

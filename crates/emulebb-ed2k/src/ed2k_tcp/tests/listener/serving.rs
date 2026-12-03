@@ -475,6 +475,131 @@ async fn listener_file_status_respects_stock_large_file_capability() {
 }
 
 #[tokio::test]
+async fn listener_refuses_filename_part_count_mismatches_and_keeps_connection() {
+    let root = unique_test_dir("ed2k-filename-part-count-refusal");
+    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let file_size = 2 * ED2K_PART_SIZE + 1;
+    let part = vec![0x41; ED2K_PART_SIZE as usize];
+    let part_hash: [u8; 16] = Md4::digest(&part).into();
+    let part_hashes = vec![part_hash, part_hash, Md4::digest([0]).into()];
+    let mut file_hasher = Md4::new();
+    for part_hash in &part_hashes {
+        file_hasher.update(part_hash);
+    }
+    let hash = Ed2kHash::from_bytes(file_hasher.finalize().into());
+    let job = crate::ed2k_transfer::test_support::admit_download_job(
+        &runtime,
+        hash,
+        "partial.bin".to_string(),
+        file_size,
+    );
+    runtime.ensure_job(&job).await.unwrap();
+    runtime
+        .store_md4_hashset(job.token, part_hashes)
+        .await
+        .unwrap();
+    runtime.store_piece_data(job.token, 0, &part).await.unwrap();
+    assert!(
+        runtime
+            .local_file_request_entry(&hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    for version in [1, 2] {
+        let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let server = spawn_single_listener_connection(
+            listener,
+            test_dht().await,
+            Arc::new(RwLock::new(Ed2kServerState::default())),
+            Arc::new(Mutex::new(KadFirewallState::default())),
+            listener_secure_ident(),
+            Arc::clone(&runtime),
+            listener_hello_identity(),
+        );
+        let mut hello = encode_hello_request(&peer_hello_identity());
+        let misc_header = [TAGTYPE_UINT32, 1, 0, CT_EMULE_MISCOPTIONS1];
+        let version_byte = hello
+            .windows(4)
+            .position(|part| part == misc_header)
+            .unwrap()
+            + 5;
+        hello[version_byte] = (hello[version_byte] & 0xf0) | version;
+        let mut stream = TcpStream::connect(peer_addr).await.unwrap();
+        stream.write_all(&hello).await.unwrap();
+        read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+        read_until_opcode(&mut stream, OP_EMULEPROT, OP_SECIDENTSTATE).await;
+
+        for (protocol, opcode, expected_reply) in [
+            (OP_EDONKEYPROT, OP_REQUESTFILENAME, OP_REQFILENAMEANSWER),
+            (OP_EMULEPROT, OP_MULTIPACKET, OP_MULTIPACKETANSWER),
+            (OP_EMULEPROT, OP_MULTIPACKET_EXT, OP_MULTIPACKETANSWER),
+            (OP_EMULEPROT, OP_MULTIPACKET_EXT2, OP_MULTIPACKETANSWER_EXT2),
+        ] {
+            let request = |part_count: u16| {
+                let mut payload = Vec::new();
+                if opcode == OP_MULTIPACKET_EXT2 {
+                    Ed2kFileIdentifier {
+                        file_hash: hash,
+                        file_size: Some(file_size),
+                        aich_root: None,
+                    }
+                    .encode_into(&mut payload);
+                } else {
+                    payload.extend_from_slice(&hash.0);
+                    if opcode == OP_MULTIPACKET_EXT {
+                        payload.extend_from_slice(&file_size.to_le_bytes());
+                    }
+                }
+                if protocol == OP_EMULEPROT {
+                    payload.extend_from_slice(&[OP_SETREQFILEID, OP_REQUESTFILENAME]);
+                }
+                payload.extend_from_slice(&part_count.to_le_bytes());
+                payload.push(0);
+                if version == 2 {
+                    payload.extend_from_slice(&0u16.to_le_bytes());
+                }
+                encode_packet(protocol, opcode, &payload)
+            };
+            stream.write_all(&request(2)).await.unwrap();
+            let refused = tokio::time::timeout(Duration::from_secs(5), read_packet(&mut stream))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("missing refusal for version {version}, opcode {opcode:#04x}")
+                });
+            assert_eq!(refused, encode_file_req_ans_nofil(&hash));
+
+            if opcode == OP_MULTIPACKET_EXT2 {
+                let mut unsupported = vec![
+                    Ed2kFileIdentifier::INCLUDE_MD4 | Ed2kFileIdentifier::MANDATORY_OPTION_BITS,
+                ];
+                unsupported.extend_from_slice(&hash.0);
+                unsupported.push(OP_SETREQFILEID);
+                let mut requests = encode_packet(protocol, opcode, &unsupported);
+                requests.extend(encode_packet(protocol, opcode, &[0, OP_SETREQFILEID]));
+                stream.write_all(&requests).await.unwrap();
+            }
+            stream.write_all(&request(3)).await.unwrap();
+            let accepted = tokio::time::timeout(Duration::from_secs(5), read_packet(&mut stream))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("missing answer for version {version}, opcode {opcode:#04x}")
+                });
+            assert_eq!((accepted[0], accepted[5]), (protocol, expected_reply));
+            assert!(
+                accepted
+                    .windows(b"partial.bin".len())
+                    .any(|part| part == b"partial.bin")
+            );
+        }
+        drop(stream);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn listener_distinguishes_unknown_filename_and_empty_partial_status() {
     let root = unique_test_dir("ed2k-standalone-file-status");
     let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
@@ -571,6 +696,131 @@ async fn listener_distinguishes_unknown_filename_and_empty_partial_status() {
         read_next_edonkey_packet(&mut stream).await[5],
         OP_FILESTATUS
     );
+    drop(stream);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn listener_revalidates_filename_after_share_eligibility_recovers() {
+    let root = tempfile::tempdir().unwrap();
+    let payload = b"verified file under an independent share";
+    let file_name = "verified.bin";
+    let path = root.path().join(file_name);
+    std::fs::write(&path, payload).unwrap();
+
+    let mut runtime = ListenerTestRuntime::new(
+        "filename-eligibility-retry",
+        listener_hello_identity(),
+        [0x3c; 16],
+        0x1122_3344,
+    )
+    .await;
+    let transfer = &runtime.transfer_runtime;
+    transfer.ingest_local_file(&path, file_name).await.unwrap();
+    crate::ed2k_transfer::test_support::admit_local_share(transfer, root.path(), &path).await;
+    let hash = Ed2kHash::from_bytes(Md4::digest(payload).into());
+    let root_mutation = transfer.begin_category_root_mutation().await.unwrap();
+    let waiting = transfer.signal_file_request_eligibility_wait();
+
+    let server = runtime.spawn_listener_connections(1);
+    let mut stream =
+        connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
+    stream
+        .write_all(&super::encode_request_filename(
+            &hash,
+            payload.len() as u64,
+            FILENAME_EXTENSION_V2,
+            std::iter::once(true),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("filename request should defer while eligibility is unresolved")
+        .unwrap();
+    drop(root_mutation);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let reply = read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_REQFILENAMEANSWER).await;
+        assert_eq!(&reply[6..22], &hash.0);
+        request_upload_file(&mut stream, &hash).await;
+        read_until_opcode(&mut stream, OP_EDONKEYPROT, super::OP_ACCEPTUPLOADREQ).await;
+        request_upload_parts(&mut stream, &hash, &[(0, payload.len() as u64)]).await;
+        assert_eq!(
+            read_upload_bytes(&mut stream, &hash, 0, payload.len() as u64).await,
+            payload
+        );
+    })
+    .await
+    .expect("the same connection should serve the filename and verified bytes");
+    drop(stream);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn listener_serves_standalone_aich_only_for_shareable_files() {
+    let mut runtime = ListenerTestRuntime::new(
+        "standalone-aich-share-gate",
+        listener_hello_identity(),
+        [0x3c; 16],
+        0x1122_3344,
+    )
+    .await;
+    let complete = runtime
+        .seed_verified_upload_file("complete.bin", vec![0x31; 512])
+        .await;
+    let transfer = Arc::clone(&runtime.transfer_runtime);
+    let first_part = vec![0x32; ED2K_PART_SIZE as usize];
+    let first_hash: [u8; 16] = Md4::digest(&first_part).into();
+    let last_hash: [u8; 16] = Md4::digest([0x33]).into();
+    let mut hashset_hasher = Md4::new();
+    hashset_hasher.update(first_hash);
+    hashset_hasher.update(last_hash);
+    let partial_hash = Ed2kHash::from_bytes(hashset_hasher.finalize().into());
+    let job = crate::ed2k_transfer::test_support::admit_download_job(
+        &transfer,
+        partial_hash,
+        "partial.bin".to_string(),
+        ED2K_PART_SIZE + 1,
+    );
+    transfer.ensure_job(&job).await.unwrap();
+    let link_root = [0x34; 20];
+    transfer
+        .reconcile_aich_root(job.token, Some(link_root))
+        .await
+        .unwrap();
+    transfer
+        .store_md4_hashset(job.token, vec![first_hash, last_hash])
+        .await
+        .unwrap();
+
+    let server = runtime.spawn_listener_connections(1);
+    let mut stream =
+        connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
+    // The completed file's reply fences the silent request on the same stream.
+    for hash in [partial_hash, complete.file_hash] {
+        stream
+            .write_all(&super::encode_aich_file_hash_request(&hash))
+            .await
+            .unwrap();
+    }
+    let packet = read_until_opcode(&mut stream, OP_EMULEPROT, super::OP_AICHFILEHASHANS).await;
+    let (hash, _) = super::decode_aich_file_hash_answer(&packet[6..]).unwrap();
+    assert_eq!(hash, complete.file_hash);
+
+    transfer
+        .store_piece_data(job.token, 0, &first_part)
+        .await
+        .unwrap();
+    stream
+        .write_all(&super::encode_aich_file_hash_request(&partial_hash))
+        .await
+        .unwrap();
+    let packet = read_until_opcode(&mut stream, OP_EMULEPROT, super::OP_AICHFILEHASHANS).await;
+    let (hash, root) = super::decode_aich_file_hash_answer(&packet[6..]).unwrap();
+    assert_eq!(hash, partial_hash);
+    assert_eq!(root, link_root);
+
     drop(stream);
     server.await.unwrap();
 }
@@ -862,7 +1112,13 @@ fn upload_part_packets_select_compressed_opcode_per_block() {
 }
 
 #[tokio::test]
-async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
+async fn listener_credits_clear_and_compressed_uploads_in_wire_units() {
+    for (file_name, compressed) in [("upload.txt", true), ("upload.zip", false)] {
+        assert_upload_credit_bytes(file_name, compressed).await;
+    }
+}
+
+async fn assert_upload_credit_bytes(file_name: &str, compressed: bool) {
     let mut payload = Vec::new();
     for index in 0..12_000u32 {
         writeln!(
@@ -879,7 +1135,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
     let job = crate::ed2k_transfer::test_support::admit_download_job(
         &transfer_runtime,
         file_hash,
-        "upload.txt".to_string(),
+        file_name.to_string(),
         payload.len() as u64,
     );
     transfer_runtime.ensure_job(&job).await.unwrap();
@@ -943,6 +1199,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
 
     let mut reconstructed = Vec::new();
     let mut saw_compressed = false;
+    let mut wire_bytes = 0;
     let mut request_start = 0u64;
     while reconstructed.len() < payload.len() {
         let request_end = request_start
@@ -961,6 +1218,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
             let packet = read_packet(&mut stream).await;
             match (packet[0], packet[5]) {
                 (OP_EMULEPROT, super::OP_COMPRESSEDPART) => {
+                    wire_bytes += packet.len() as u64;
                     saw_compressed = true;
                     let (decoded_hash, start, advertised_len, fragment) =
                         super::decode_compressed_part_fragment(&packet[6..], false).unwrap();
@@ -992,6 +1250,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
                     }
                 }
                 (OP_EDONKEYPROT, super::OP_SENDINGPART) => {
+                    wire_bytes += packet.len() as u64;
                     let (_, _, _, bytes) =
                         super::decode_sending_part_payload(&packet[6..], false).unwrap();
                     reconstructed.extend_from_slice(bytes);
@@ -1002,7 +1261,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
         request_start = request_end;
     }
 
-    assert!(saw_compressed);
+    assert_eq!(saw_compressed, compressed);
     assert_eq!(reconstructed, payload);
     let upload_snapshot = transfer_runtime.upload_queue_snapshot().await;
     assert_eq!(upload_snapshot.len(), 1);
@@ -1015,7 +1274,7 @@ async fn listener_upload_session_serves_verified_file_via_compressed_parts() {
             .peer_credit_by_hash(peer_hello_identity().user_hash)
             .unwrap()
             .map(|credit| credit.uploaded_bytes),
-        Some(payload.len() as u64)
+        Some(wire_bytes)
     );
 }
 
@@ -1229,6 +1488,7 @@ async fn listener_obfuscated_upload_session_serves_verified_file_via_compressed_
 
     let mut reconstructed = Vec::new();
     let mut saw_compressed = false;
+    let mut wire_bytes = 0;
     let mut request_start = 0u64;
     while reconstructed.len() < file.payload.len() {
         let request_end = request_start
@@ -1240,7 +1500,7 @@ async fn listener_obfuscated_upload_session_serves_verified_file_via_compressed_
             &[(request_start, request_end)],
         )
         .await;
-        let (bytes, compressed) = read_transport_upload_bytes(
+        let (bytes, compressed, frame_bytes) = read_transport_upload_bytes(
             &mut transport,
             &file.file_hash,
             request_start,
@@ -1249,6 +1509,7 @@ async fn listener_obfuscated_upload_session_serves_verified_file_via_compressed_
         .await;
         reconstructed.extend_from_slice(&bytes);
         saw_compressed |= compressed;
+        wire_bytes += frame_bytes;
         request_start = request_end;
     }
 
@@ -1266,6 +1527,6 @@ async fn listener_obfuscated_upload_session_serves_verified_file_via_compressed_
             .peer_credit_by_hash(peer_hello_identity().user_hash)
             .unwrap()
             .map(|credit| credit.uploaded_bytes),
-        Some(file.payload.len() as u64)
+        Some(wire_bytes)
     );
 }

@@ -78,11 +78,7 @@ impl MetadataStore {
                 rating: 0,
             },
             unix_s(),
-            "stock_import",
-        )?;
-        tx.execute(
-            "UPDATE known_files SET aich_root=coalesce(aich_root,?2) WHERE ed2k_hash=?1",
-            params![hash, root],
+            crate::transfer_model::AcceptedAichRootOrigin::StockImport,
         )?;
         tx.execute("UPDATE known_files SET all_time_uploaded_bytes=max(all_time_uploaded_bytes,?2),all_time_upload_requests=max(all_time_upload_requests,?3),all_time_upload_accepts=max(all_time_upload_accepts,?4),last_upload_requested_at_s=CASE WHEN ?5 IS NULL THEN last_upload_requested_at_s ELSE max(coalesce(last_upload_requested_at_s,?5),?5) END WHERE ed2k_hash=?1",params![hash,i64::try_from(entry.all_time_uploaded_bytes)?,i64::try_from(entry.all_time_upload_requests)?,i64::try_from(entry.all_time_upload_accepts)?,entry.last_upload_requested_at_s])?;
         tx.commit()?;
@@ -162,14 +158,8 @@ impl MetadataStore {
                     rating: 0,
                 },
                 now,
-                "stock_import",
+                crate::transfer_model::AcceptedAichRootOrigin::StockImport,
             )?;
-            if let Some(root) = &entry.aich_root {
-                tx.execute(
-                    "UPDATE known_files SET aich_root=coalesce(aich_root,?2) WHERE ed2k_hash=?1",
-                    params![hash, decode_fixed_hex(root, 20, "AICH root")?],
-                )?;
-            }
             tx.execute(
                 "UPDATE known_files SET
                 all_time_uploaded_bytes = max(all_time_uploaded_bytes, ?2),
@@ -216,7 +206,9 @@ mod tests {
     #[test]
     fn accepted_stock_batch_is_atomic_and_requires_matching_file_metadata() {
         let store = MetadataStore::in_memory().unwrap();
-        let file = imported_file("00112233445566778899aabbccddeeff");
+        let mut file = imported_file("00112233445566778899aabbccddeeff");
+        file.upload_priority = "high".into();
+        file.auto_upload_priority = true;
         let fingerprint = NativeFileFingerprint {
             identity: crate::NativeFileIdentity::Unix {
                 device_id: 7,
@@ -249,6 +241,14 @@ mod tests {
                 evidence,
             )])
             .unwrap();
+        let priority: String = store
+            .connection()
+            .unwrap()
+            .query_row("SELECT upload_priority FROM known_files", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(priority, "auto");
         let mut enriched = file.clone();
         enriched.aich_root = Some("11".repeat(20));
         store

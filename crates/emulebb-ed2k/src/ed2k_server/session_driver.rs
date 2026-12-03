@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{net::Ipv4Addr, sync::Arc};
 
 use anyhow::Result;
 use emulebb_kad_proto::Ed2kHash;
@@ -8,8 +8,7 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-use super::server_status::status_ping_due_at;
-use super::session::OfferFilesWaitReason;
+use super::session::{OfferFilesWaitReason, ServerSessionTarget};
 use super::types::{ServerSessionContext, ServerUdpPacket};
 use super::udp_runtime::{
     bind_server_udp_socket, read_server_udp_packet_with_key, send_server_udp_crypt_status_request,
@@ -31,10 +30,18 @@ use super::{
 };
 
 /// Check UDP status eligibility independently of the operator's idle TCP timeout.
-const SERVER_UDP_STATUS_TICK: std::time::Duration = std::time::Duration::from_secs(60);
+pub(super) const SERVER_UDP_STATUS_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 const SERVER_CRYPT_PING_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
 const PENDING_LOGIN_SHUTDOWN_POLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(50);
+
+#[derive(Clone, Copy)]
+struct ServerStatusProbe {
+    challenge: u32,
+    sent_at: TokioInstant,
+    public_ip: Option<Ipv4Addr>,
+    fallback_at: Option<TokioInstant>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ServerSessionExit {
@@ -65,7 +72,19 @@ async fn connect_server_transport(
     context: &ServerSessionContext,
     observed_external_ip: Option<&str>,
     offer_files_mode: &OfferFilesHandshakeMode,
+    fixed_mode: Option<ServerTransportMode>,
 ) -> Result<ServerSession> {
+    if let Some(mode) = fixed_mode {
+        return connect_server_transport_attempt(
+            server,
+            context,
+            observed_external_ip,
+            mode,
+            offer_files_mode,
+        )
+        .await
+        .map_err(|failure| failure.error);
+    }
     let attempts = server_transport_attempts(context.hello_identity.connect_options, server);
     let base_endpoint = server.base_endpoint().to_string();
     let (session, _) = run_server_transport_attempts(
@@ -133,7 +152,11 @@ async fn connect_server_transport_attempt(
     let transport_endpoint = server.transport_endpoint(use_server_obfuscation);
     let mut session = ServerSession::connect_until_with_trace_id(
         crate::networking::EgressBinding::new(context.bind_ip, context.egress_route.clone()),
-        transport_endpoint,
+        ServerSessionTarget {
+            transport: transport_endpoint,
+            base: server.base_endpoint(),
+            directory_key: server.entry.base_endpoint_text(),
+        },
         Arc::clone(&context.state),
         "background",
         mode.label(),
@@ -222,6 +245,7 @@ pub(super) async fn run_one_server_session(
     context: &ServerSessionContext,
     search_inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
     reachability_writer: &crate::reachability::ServerReachabilityWriter,
+    fixed_mode: Option<ServerTransportMode>,
 ) -> Result<ServerSessionExit> {
     let nat_status = context.nat.status().await;
     let observed_external_ip = nat_status.observed_external_addresses.first().cloned();
@@ -238,6 +262,7 @@ pub(super) async fn run_one_server_session(
             context,
             observed_external_ip.as_deref(),
             &offer_files_mode,
+            fixed_mode,
         ) => result?,
         () = context.session_cancel.cancelled() => {
             clear_server_connection_state(&context.state).await;
@@ -245,15 +270,6 @@ pub(super) async fn run_one_server_session(
         }
     };
     let mut live_server = server.clone();
-    if !live_server
-        .entry
-        .udp_key_is_valid_for(context.public_ip.get())
-    {
-        // WHY: server UDP keys are issued for one observed public IPv4. Never
-        // reuse a persisted key after an address change; the crypt-ping/status
-        // discovery cycle below will refresh it for the current identity.
-        live_server.entry.udp_key = 0;
-    }
     let server_udp_socket = match bind_server_udp_socket(crate::networking::EgressBinding::new(
         context.bind_ip,
         context.egress_route.clone(),
@@ -290,26 +306,23 @@ pub(super) async fn run_one_server_session(
         .map(|interval| TokioInstant::now() + interval);
     let mut queued_background_search = None;
     let mut pending_background_search = None;
-    // Outstanding UDP global-server-status challenge (eMule `CServer::SetChallenge`):
-    // set when we send OP_GLOBSERVSTATREQ, validated against the echoed challenge in
-    // the OP_GLOBSERVSTATRES handler, then cleared.
-    let mut server_status_challenge: Option<u32> = None;
-    let mut server_crypt_ping_fallback_deadline: Option<TokioInstant> = None;
-    // Per-server UDP global-server-status ping cadence gate (eMule
-    // `CServerList::ServerStats`): a status ping is sent at most once every
-    // `UDPSERVSTATREASKTIME` (4.5h, floored at the 20min min-reask), DECOUPLED
-    // from the ~60s TCP keepalive tick. Sending it every keepalive tick (as the
-    // old code did) is a ~270x over-ping and a live-network ban risk.
-    let mut last_status_ping: Option<TokioInstant> = None;
+    let mut status_probe: Option<ServerStatusProbe> = None;
     // Anchor the timer once so a stream of TCP packets and background
     // commands cannot postpone status indefinitely.
     let mut status_tick = tokio::time::interval_at(
-        TokioInstant::now() + SERVER_UDP_STATUS_TICK,
-        SERVER_UDP_STATUS_TICK,
+        TokioInstant::now() + context.udp_status_interval,
+        context.udp_status_interval,
     );
     status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        let udp_public_ip = context.public_ip.get();
+        if !live_server.entry.udp_key_is_valid_for(udp_public_ip) {
+            live_server.entry.udp_key = 0;
+        }
+        if status_probe.is_some_and(|probe| probe.public_ip != udp_public_ip) {
+            status_probe = None;
+        }
         if context.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             fail_background_search_request(
                 &mut queued_background_search,
@@ -640,7 +653,7 @@ pub(super) async fn run_one_server_session(
                             };
                             log_search_result_page(session.endpoint, &page.files);
                             super::background::emit_keyword_observations(
-                                result_sink.as_ref(), session.endpoint, &page.files,
+                                result_sink.as_ref(), server.base_endpoint(), &page.files,
                             ).await;
                             page_count += 1;
                             let request_more = page.should_request_more(page_count);
@@ -740,7 +753,7 @@ pub(super) async fn run_one_server_session(
                             }
                             let results = annotate_found_sources_server(
                                 decoded.sources,
-                                session.endpoint,
+                                server.base_endpoint(),
                             );
                             if let Err(error) = validate_found_sources(&results, file_hash) {
                                 warn!(
@@ -844,7 +857,7 @@ pub(super) async fn run_one_server_session(
                             }
                             let results = annotate_found_sources_server(
                                 decoded.sources,
-                                session.endpoint,
+                                server.base_endpoint(),
                             );
                             if let Err(error) = validate_found_sources(&results, response_hash) {
                                 warn!(
@@ -864,7 +877,7 @@ pub(super) async fn run_one_server_session(
                             results_by_hash.insert(
                                 response_hash,
                                 Ed2kServerSourceSearchResult {
-                                    server_endpoint: session.endpoint,
+                                    server_endpoint: server.base_endpoint(),
                                     trace_id: session.trace_id,
                                     transport_mode: session.transport_mode,
                                     response_opcode: packet.opcode,
@@ -934,8 +947,8 @@ pub(super) async fn run_one_server_session(
             }
             udp_packet = async {
                 if let Some(socket) = server_udp_socket.as_ref() {
-                    let temporary_key = server_crypt_ping_fallback_deadline
-                        .and(server_status_challenge);
+                    let temporary_key = status_probe
+                        .and_then(|probe| probe.fallback_at.map(|_| probe.challenge));
                     read_server_udp_packet_with_key(socket, &live_server, temporary_key).await
                 } else {
                     std::future::pending::<Result<Option<ServerUdpPacket>>>().await
@@ -943,27 +956,28 @@ pub(super) async fn run_one_server_session(
             } => {
                 match udp_packet {
                     Ok(Some(packet)) => {
-                        let status_ping_ms = last_status_ping
-                            .map(|sent| {
-                                u32::try_from(TokioInstant::now().duration_since(sent).as_millis())
-                                    .unwrap_or(u32::MAX)
-                            })
-                            .unwrap_or_default();
+                        // The receive future may have started before the address changed.
+                        if context.public_ip.get() != udp_public_ip {
+                            continue;
+                        }
+                        let mut challenge = status_probe.map(|probe| probe.challenge);
+                        let status_ping_ms = status_probe.map_or(0, |probe| {
+                            u32::try_from(probe.sent_at.elapsed().as_millis()).unwrap_or(u32::MAX)
+                        });
                         handle_background_udp_packet(
                             &mut live_server,
                             &packet,
                             &mut pending_background_search,
                             &context.state,
-                            &mut server_status_challenge,
-                            context
-                                .public_ip
-                                .get()
+                            &mut challenge,
+                            status_probe
+                                .and_then(|probe| probe.public_ip)
                                 .map(|ip| u32::from_le_bytes(ip.octets())),
                             status_ping_ms,
                             context.server_list_events.as_ref(),
                         ).await?;
-                        if server_status_challenge.is_none() {
-                            server_crypt_ping_fallback_deadline = None;
+                        if challenge.is_none() {
+                            status_probe = None;
                         }
                     }
                     Ok(None) => {}
@@ -976,24 +990,32 @@ pub(super) async fn run_one_server_session(
                 }
             }
             _ = async {
-                if let Some(deadline) = server_crypt_ping_fallback_deadline {
+                if let Some(deadline) = status_probe.and_then(|probe| probe.fallback_at) {
                     tokio::time::sleep_until(deadline).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            }, if server_crypt_ping_fallback_deadline.is_some() => {
+            }, if status_probe.is_some_and(|probe| probe.fallback_at.is_some()) => {
+                status_probe = None;
                 let Some(socket) = server_udp_socket.as_ref() else {
-                    server_crypt_ping_fallback_deadline = None;
                     continue;
                 };
+                if context.public_ip.get() != udp_public_ip {
+                    continue;
+                }
                 // Stock gives the exploratory crypt-ping twenty seconds. A
                 // silent server then receives an ordinary framed status ping;
                 // the failed probe is not counted as a server failure.
-                match send_server_udp_status_request(socket, &live_server).await {
+                let mut plaintext_server = live_server.clone();
+                plaintext_server.entry.udp_key = 0;
+                match send_server_udp_status_request(socket, &plaintext_server).await {
                     Ok(challenge) => {
-                        server_status_challenge = Some(challenge);
-                        last_status_ping = Some(TokioInstant::now());
-                        server_crypt_ping_fallback_deadline = None;
+                        status_probe = Some(ServerStatusProbe {
+                            challenge,
+                            sent_at: TokioInstant::now(),
+                            public_ip: udp_public_ip,
+                            fallback_at: None,
+                        });
                     }
                     Err(error) => warn!(
                         "failed to send plaintext ED2K server UDP status fallback to {}: {error}",
@@ -1012,15 +1034,17 @@ pub(super) async fn run_one_server_session(
                 debug!("sent ED2K server keepalive to {}", server.base_endpoint());
             }
             _ = status_tick.tick(), if session.login_accepted => {
-                // The UDP global-server-status ping is GATED on its own 4.5h
-                // cadence and decoupled from the keepalive tick above: pinging on
-                // every ~60s keepalive is a ~270x over-ping (eMule pings at most
-                // once per `UDPSERVSTATREASKTIME`), which risks a server ban.
                 if let Some(socket) = server_udp_socket.as_ref()
-                    && status_ping_due_at(last_status_ping, TokioInstant::now())
+                    && context.public_ip.get() == udp_public_ip
+                    && context.udp_poll_schedule.claim(
+                        live_server.base_endpoint(),
+                        TokioInstant::now(),
+                        udp_public_ip,
+                        live_server.udp_obfuscation_enabled,
+                    ).is_ok()
                 {
-                    let crypt_discovery = context.public_ip.is_known()
-                        && context.hello_identity.connect_options & 0x01 != 0;
+                    let crypt_discovery = udp_public_ip.is_some() && live_server.udp_obfuscation_enabled;
+                    status_probe = None;
                     let request = async {
                         if crypt_discovery {
                             send_server_udp_crypt_status_request(socket, &live_server).await
@@ -1030,10 +1054,14 @@ pub(super) async fn run_one_server_session(
                     };
                     match request.await {
                         Ok(challenge) => {
-                            server_status_challenge = Some(challenge);
-                            last_status_ping = Some(TokioInstant::now());
-                            server_crypt_ping_fallback_deadline = crypt_discovery
-                                .then(|| TokioInstant::now() + SERVER_CRYPT_PING_FALLBACK_DELAY);
+                            let sent_at = TokioInstant::now();
+                            status_probe = Some(ServerStatusProbe {
+                                challenge,
+                                sent_at,
+                                public_ip: udp_public_ip,
+                                fallback_at: crypt_discovery
+                                    .then(|| sent_at + SERVER_CRYPT_PING_FALLBACK_DELAY),
+                            });
                         }
                         Err(error) => warn!(
                             "failed to send ED2K server UDP status request to {}: {error}",

@@ -9,7 +9,7 @@ use crate::reachability::ServerReachabilityWriter;
 
 use super::offer_policy::{OfferFilesCapabilityAdvertisement, OfferFilesPolicy};
 use super::server_description::valid_dynamic_host;
-use super::server_events::Ed2kServerListEvent;
+use super::server_events::{Ed2kServerListEvent, Ed2kServerListEventSender};
 use super::tag_codec::{DecodedTag, DecodedTagName, DecodedTagValue, decode_tag_details};
 use super::types::{CallbackRequest, ServerSessionContext};
 use super::{
@@ -31,6 +31,46 @@ pub(super) fn log_uncorrelated_server_reject(endpoint: SocketAddr, payload_len: 
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CallbackRefusal {
+    Untagged,
+    Target(u32),
+}
+
+pub(super) fn decode_callback_refusal(payload: &[u8]) -> Option<CallbackRefusal> {
+    match payload {
+        [] => Some(CallbackRefusal::Untagged),
+        // Current eD2K-server and eNode-go name the LowID for classic callback
+        // reasons: target gone (5), target unreachable (7), or rate limited (8).
+        [a, b, c, d, 5 | 7 | 8] => Some(CallbackRefusal::Target(u32::from_le_bytes([
+            *a, *b, *c, *d,
+        ]))),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PendingServerMetadata(Vec<Ed2kPacket>);
+
+impl PendingServerMetadata {
+    fn retain(&mut self, packet: Ed2kPacket) {
+        const MAX_FRAMES: usize = 8;
+        const MAX_BYTES: usize = 64 * 1024;
+        if matches!(packet.opcode, OP_SERVERIDENT | OP_SERVERMESSAGE)
+            && self.0.len() < MAX_FRAMES
+            && self
+                .0
+                .iter()
+                .map(|saved| saved.payload.len())
+                .sum::<usize>()
+                + packet.payload.len()
+                <= MAX_BYTES
+        {
+            self.0.push(packet);
+        }
+    }
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "linear protocol orchestration flow"
@@ -43,17 +83,24 @@ pub(super) async fn handle_server_packet(
     allow_probe_search: bool,
 ) -> Result<()> {
     if !context.activation.is_active() && packet.opcode != OP_IDCHANGE {
-        debug!(
-            endpoint = %session.endpoint,
-            opcode = packet.opcode,
-            "ignoring ED2K server packet from an unselected parallel attempt"
-        );
+        session.pending_metadata.retain(packet);
         return Ok(());
     }
     match packet.opcode {
         OP_IDCHANGE => {
             let id_change = decode_id_change_payload(&packet.payload)?;
             if id_change.client_id == 0 {
+                // WHY: Stock leaves an established assignment intact. Its login
+                // deadline is already retired, so returning to pending would
+                // strand the active socket.
+                if session.login_accepted {
+                    if id_change.server_flags.is_some() {
+                        let flags = session.accepted_server_flags(id_change.server_flags);
+                        session.server_flags = flags;
+                        session.state.write().await.server_flags = flags;
+                    }
+                    return Ok(());
+                }
                 if context.activation.is_active() {
                     // `last_client_id` is successful-login history. A zero ID
                     // rejects this login attempt but cannot erase that history.
@@ -77,6 +124,11 @@ pub(super) async fn handle_server_packet(
                 );
                 return Ok(());
             }
+            let server_flags = session.accepted_server_flags(id_change.server_flags);
+            let crypt_port = session
+                .receive_cipher
+                .is_some()
+                .then_some(session.endpoint.port());
             {
                 let mut guard = session.state.write().await;
                 guard.connecting = false;
@@ -90,7 +142,10 @@ pub(super) async fn handle_server_packet(
                     guard.offer_files_publication.reset();
                 }
                 guard.client_id = Some(id_change.client_id);
-                guard.server_flags = id_change.server_flags;
+                guard.server_flags = server_flags;
+                if crypt_port.is_some() {
+                    guard.server_obfuscation_port_tcp = crypt_port;
+                }
             }
             // Stock eMule runs the connected-server startup exactly once per
             // assigned client ID (ServerSocket.cpp OP_IDCHANGE). A server that
@@ -104,14 +159,14 @@ pub(super) async fn handle_server_packet(
                 "ED2K server assigned client_id={} high_id={} server_flags={} reported_client_ip={}",
                 id_change.client_id,
                 !is_low_id(id_change.client_id),
-                format_server_flags(id_change.server_flags.unwrap_or_default()),
+                format_server_flags(server_flags.unwrap_or_default()),
                 id_change
                     .reported_client_ip
                     .map(|ip| ip.to_string())
                     .unwrap_or_else(|| "unknown".to_string())
             );
             session.assigned_client_id = Some(id_change.client_id);
-            session.server_flags = id_change.server_flags;
+            session.server_flags = server_flags;
             session.login_accepted = true;
             session.pending_login_deadline = None;
             if !context.activation.wait_until_active().await {
@@ -120,11 +175,13 @@ pub(super) async fn handle_server_packet(
             context
                 .last_client_id
                 .store(id_change.client_id, std::sync::atomic::Ordering::Relaxed);
+            context.smart_id.record_assignment(id_change.client_id);
             // eMule `CServerList::ServerStats`: a successful connect resets the
             // server's fail-count. Report the login so the core clears it.
             if connected_transition && let Some(sender) = context.server_list_events.as_ref() {
                 let _ = sender.send(Ed2kServerListEvent::ConnectSucceeded {
-                    endpoint: session.endpoint.to_string(),
+                    endpoint: session.directory_key.clone(),
+                    obfuscation_tcp_port: crypt_port,
                 });
             }
             // Learn our public IP exactly as eMule does (theApp.SetPublicIP).
@@ -148,6 +205,21 @@ pub(super) async fn handle_server_packet(
                 reachability_writer.set_server_public_ip(ipv4_from_client_id(id_change.client_id));
             }
             if connected_transition {
+                for saved in std::mem::take(&mut session.pending_metadata).0 {
+                    if saved.opcode == OP_SERVERIDENT {
+                        apply_server_ident(
+                            session,
+                            &saved.payload,
+                            false,
+                            context.server_list_events.as_ref(),
+                        )
+                        .await;
+                    } else if let Err(error) =
+                        apply_server_message(session, context, &saved.payload).await
+                    {
+                        debug!(%error, endpoint = %session.endpoint, "ignoring malformed pre-login eD2K server message");
+                    }
+                }
                 send_connected_server_startup(
                     session,
                     &context.shared_catalog,
@@ -213,42 +285,13 @@ pub(super) async fn handle_server_packet(
             }
         }
         OP_SERVERIDENT => {
-            if session.has_server_ident_snapshot() {
-                debug!(
-                    "ignoring repeated ED2K server ident from {} after the connection snapshot was fixed",
-                    session.endpoint
-                );
-            } else {
-                let ident = decode_server_ident_snapshot_with_encoding(
-                    &packet.payload,
-                    server_string_encoding(session.server_flags),
-                );
-                {
-                    let mut guard = session.state.write().await;
-                    if let Some(name) = &ident.name {
-                        guard.server_name = Some(name.clone());
-                    }
-                    if let Some(description) = &ident.description {
-                        guard.server_description = Some(description.clone());
-                    }
-                }
-                dump_ed2k_server_ident_applied(
-                    session,
-                    ident.name.as_deref(),
-                    ident.description.as_deref(),
-                );
-                session.apply_legacy_server_offer_limits(ident.soft_files, ident.hard_files);
-                session
-                    .observe_offer_files_capability(ident.offer_files_capability.clone())
-                    .await;
-                debug!(
-                    "ED2K server ident from {}: name={} description={} offer_files_capability={:?}",
-                    session.endpoint,
-                    ident.name.as_deref().unwrap_or("-"),
-                    ident.description.as_deref().unwrap_or("-"),
-                    ident.offer_files_capability,
-                );
-            }
+            apply_server_ident(
+                session,
+                &packet.payload,
+                true,
+                context.server_list_events.as_ref(),
+            )
+            .await;
             if allow_probe_search {
                 maybe_send_probe_search(session, context).await?;
             }
@@ -282,53 +325,7 @@ pub(super) async fn handle_server_packet(
             }
         }
         OP_SERVERMESSAGE => {
-            if let Some(message) = decode_ed2k_string(
-                &packet.payload,
-                server_string_encoding(session.server_flags),
-            )? {
-                let decoded = decode_server_message(&message);
-                for line in &decoded.lines {
-                    match line.kind {
-                        ServerMessageLineKind::Error => {
-                            error!("ED2K server error from {}: {}", session.endpoint, line.text);
-                        }
-                        ServerMessageLineKind::Warning => {
-                            warn!(
-                                "ED2K server warning from {}: {}",
-                                session.endpoint, line.text
-                            );
-                        }
-                        ServerMessageLineKind::Information => {
-                            info!(
-                                "ED2K server message from {}: {}",
-                                session.endpoint, line.text
-                            );
-                        }
-                    }
-                }
-                if decoded.version.is_some() || decoded.dynamic_host.is_some() {
-                    {
-                        let mut guard = session.state.write().await;
-                        if let Some(version) = decoded.version.as_ref() {
-                            guard.server_version = Some(version.clone());
-                        }
-                        if let Some(dynamic_host) = decoded.dynamic_host.as_ref() {
-                            guard.server_dynamic_host = Some(dynamic_host.clone());
-                        }
-                    }
-                    if let Some(sender) = context.server_list_events.as_ref() {
-                        let _ = sender.send(Ed2kServerListEvent::MetadataUpdated {
-                            endpoint: session.endpoint.to_string(),
-                            udp_evidence: None,
-                            name: None,
-                            description: None,
-                            dynamic_host: decoded.dynamic_host,
-                            version: decoded.version,
-                            auxiliary_ports: Vec::new(),
-                        });
-                    }
-                }
-            }
+            apply_server_message(session, context, &packet.payload).await?;
             if allow_probe_search {
                 maybe_send_probe_search(session, context).await?;
             }
@@ -365,10 +362,11 @@ pub(super) async fn handle_server_packet(
             }
         }
         OP_CALLBACK_FAIL => {
-            let attributed = packet.payload.is_empty()
-                && session
+            let attributed = decode_callback_refusal(&packet.payload).is_some_and(|refusal| {
+                session
                     .callback_requests
-                    .refuse(tokio::time::Instant::now());
+                    .refuse(refusal, tokio::time::Instant::now())
+            });
             debug!(
                 endpoint = %session.endpoint,
                 attributed,
@@ -403,6 +401,117 @@ enum ServerMessageLineKind {
     Information,
     Warning,
     Error,
+}
+
+async fn apply_server_message(
+    session: &ServerSession,
+    context: &ServerSessionContext,
+    payload: &[u8],
+) -> Result<()> {
+    if let Some(message) =
+        decode_ed2k_string(payload, server_string_encoding(session.server_flags))?
+    {
+        let decoded = decode_server_message(&message);
+        for line in &decoded.lines {
+            match line.kind {
+                ServerMessageLineKind::Error => {
+                    error!("ED2K server error from {}: {}", session.endpoint, line.text);
+                }
+                ServerMessageLineKind::Warning => {
+                    warn!(
+                        "ED2K server warning from {}: {}",
+                        session.endpoint, line.text
+                    );
+                }
+                ServerMessageLineKind::Information => {
+                    info!(
+                        "ED2K server message from {}: {}",
+                        session.endpoint, line.text
+                    );
+                }
+            }
+        }
+        if decoded.version.is_some() || decoded.dynamic_host.is_some() {
+            {
+                let mut guard = session.state.write().await;
+                if let Some(version) = decoded.version.as_ref() {
+                    guard.server_version = Some(version.clone());
+                }
+                if let Some(dynamic_host) = decoded.dynamic_host.as_ref() {
+                    guard.server_dynamic_host = Some(dynamic_host.clone());
+                }
+            }
+            if let Some(sender) = context.server_list_events.as_ref() {
+                let _ = sender.send(Ed2kServerListEvent::MetadataUpdated {
+                    endpoint: session.directory_key.clone(),
+                    udp_evidence: None,
+                    name: None,
+                    description: None,
+                    dynamic_host: decoded.dynamic_host,
+                    version: decoded.version,
+                    auxiliary_ports: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn apply_server_ident(
+    session: &mut ServerSession,
+    payload: &[u8],
+    post_login: bool,
+    events: Option<&Ed2kServerListEventSender>,
+) {
+    if post_login && session.has_server_ident_snapshot() {
+        debug!(
+            "ignoring repeated ED2K server ident from {} after the connection snapshot was fixed",
+            session.endpoint
+        );
+        return;
+    }
+    let ident = decode_server_ident_snapshot_with_encoding(
+        payload,
+        server_string_encoding(session.server_flags),
+    );
+    {
+        let mut guard = session.state.write().await;
+        if let Some(name) = &ident.name {
+            guard.server_name = Some(name.clone());
+        }
+        if let Some(description) = &ident.description {
+            guard.server_description = Some(description.clone());
+        }
+    }
+    dump_ed2k_server_ident_applied(session, ident.name.as_deref(), ident.description.as_deref());
+    // Pre-login identity may describe the server. Negotiation still belongs
+    // to the first eligible post-login advertisement.
+    if post_login {
+        session.apply_legacy_server_offer_limits(ident.soft_files, ident.hard_files);
+        session
+            .observe_offer_files_capability(ident.offer_files_capability.clone())
+            .await;
+    }
+    debug!(
+        "ED2K server ident from {}: name={} description={} offer_files_capability={:?}",
+        session.endpoint,
+        ident.name.as_deref().unwrap_or("-"),
+        ident.description.as_deref().unwrap_or("-"),
+        ident.offer_files_capability,
+    );
+    if (ident.name.is_some() || ident.description.is_some())
+        && let Some(sender) = events
+    {
+        let _ = sender.send(Ed2kServerListEvent::MetadataUpdated {
+            endpoint: session.directory_key.clone(),
+            udp_evidence: None,
+            name: ident.name,
+            description: ident.description,
+            dynamic_host: None,
+            version: None,
+            auxiliary_ports: Vec::new(),
+        });
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,8 +555,9 @@ fn decode_server_message(message: &str) -> DecodedServerMessage {
         };
         decoded.lines.push(ServerMessageLine { kind, text });
 
-        if line.len() >= VERSION_PREFIX.len()
-            && line[..VERSION_PREFIX.len()].eq_ignore_ascii_case(VERSION_PREFIX)
+        if line
+            .get(..VERSION_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(VERSION_PREFIX))
         {
             let version = line[VERSION_PREFIX.len()..]
                 .trim_start_matches([':', ' '])

@@ -51,6 +51,8 @@ impl DownloadTaskSupervisor {
     {
         let mut state = self.state.lock();
         if state.accepting {
+            // Completed per-request browse tasks cannot accumulate until shutdown.
+            while state.tasks.try_join_next().is_some() {}
             let quiesce = state.quiesce.child_token();
             state.tasks.spawn(task(quiesce));
         }
@@ -62,6 +64,13 @@ impl DownloadTaskSupervisor {
         debug_assert!(state.tasks.is_empty());
         state.quiesce = CancellationToken::new();
         state.accepting = true;
+    }
+
+    /// Fence new tasks and signal active workers before asynchronous teardown.
+    pub(crate) fn quiesce_now(&self) {
+        let mut state = self.state.lock();
+        state.accepting = false;
+        state.quiesce.cancel();
     }
 
     /// Fences new work, requests cooperative quiescence, checkpoints final

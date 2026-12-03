@@ -1,5 +1,37 @@
 use super::*;
 
+#[cfg(feature = "persistence-qualification")]
+#[test]
+fn qualification_policies_resolve_distinct_budgets_on_the_same_detected_resources() {
+    const MIB: u64 = 1024 * 1024;
+    for (value, constrained, larger) in [
+        ("adaptive", (16, 4), (64, 11)),
+        ("fixed", (8, 4), (8, 4)),
+        ("scaled-bytes", (16, 4), (64, 4)),
+        ("candidate-eight", (16, 4), (64, 8)),
+    ] {
+        let policy = value.parse::<PersistenceQualification>().unwrap();
+        assert_eq!(policy.name(), value);
+        for (memory_mib, cpus, expected) in
+            [(512, 1, (8, 4)), (1024, 1, constrained), (4096, 8, larger)]
+        {
+            let limits = policy.limits(Some(effective_resources::Resources {
+                memory_bytes: memory_mib * MIB,
+                cpus,
+                source: "test",
+            }));
+            assert_eq!(
+                (limits.transient_bytes() as u64 / MIB, limits.work_units()),
+                expected
+            );
+        }
+        assert_eq!(policy.limits(None), TransferPersistenceLimits::default());
+    }
+    for invalid in ["", "Adaptive", "fixed ", "candidate-12"] {
+        assert!(invalid.parse::<PersistenceQualification>().is_err());
+    }
+}
+
 #[test]
 fn inactive_clean_cache_allows_admission_but_dirty_and_anonymous_memory_do_not() {
     let mib = 1024 * 1024;

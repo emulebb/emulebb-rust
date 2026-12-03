@@ -240,7 +240,7 @@ pub(crate) fn publish(
     file_count: usize,
     stats: PublishAttemptStats,
 ) {
-    let outcome = publish_outcome(stats);
+    let outcome = publish_outcome(kind, stats);
     // `fileCount` mirrors the MFC oracle body key (files carried by this publish:
     // the keyword's file batch, or 1 for a single source/notes STORE). rust also
     // emits the richer contact stats as a superset.
@@ -283,8 +283,12 @@ impl KadPublishOutcome {
     }
 }
 
-fn publish_outcome(stats: PublishAttemptStats) -> KadPublishOutcome {
-    if stats.acked_contacts > 0 {
+fn publish_outcome(kind: KadPublishKind, stats: PublishAttemptStats) -> KadPublishOutcome {
+    let acknowledgements = match kind {
+        KadPublishKind::Keyword => stats.fully_acked_keyword_contacts,
+        KadPublishKind::Source | KadPublishKind::Notes => stats.acked_contacts,
+    };
+    if acknowledgements > 0 {
         KadPublishOutcome::Acked
     } else if stats.attempted_contacts > 0 {
         KadPublishOutcome::NoAck
@@ -817,6 +821,7 @@ mod tests {
             closest_contacts_considered: 10,
             attempted_contacts: 8,
             acked_contacts: 5,
+            fully_acked_keyword_contacts: 5,
             timed_out_contacts: 3,
             total_load: 0,
             load_responses: 0,
@@ -985,6 +990,7 @@ mod tests {
         let acked = PublishAttemptStats {
             attempted_contacts: 8,
             acked_contacts: 1,
+            fully_acked_keyword_contacts: 1,
             ..PublishAttemptStats::default()
         };
         let no_ack = PublishAttemptStats {
@@ -995,25 +1001,46 @@ mod tests {
         };
         let no_contacts = PublishAttemptStats::default();
 
-        assert_eq!(publish_outcome(acked), KadPublishOutcome::Acked);
+        let keyword = KadPublishKind::Keyword;
+        assert_eq!(publish_outcome(keyword, acked), KadPublishOutcome::Acked);
         assert_eq!(
-            publish_milestone(KadPublishKind::Keyword, publish_outcome(acked)),
+            publish_milestone(keyword, publish_outcome(keyword, acked)),
             "keyword_published"
         );
-        assert_eq!(publish_severity(publish_outcome(acked)), "info");
+        assert_eq!(publish_severity(publish_outcome(keyword, acked)), "info");
 
-        assert_eq!(publish_outcome(no_ack), KadPublishOutcome::NoAck);
+        assert_eq!(publish_outcome(keyword, no_ack), KadPublishOutcome::NoAck);
         assert_eq!(
-            publish_milestone(KadPublishKind::Keyword, publish_outcome(no_ack)),
+            publish_milestone(keyword, publish_outcome(keyword, no_ack)),
             "keyword_publish_no_ack"
         );
-        assert_eq!(publish_severity(publish_outcome(no_ack)), "low");
+        assert_eq!(publish_severity(publish_outcome(keyword, no_ack)), "low");
 
-        assert_eq!(publish_outcome(no_contacts), KadPublishOutcome::NoContacts);
+        let source = KadPublishKind::Source;
         assert_eq!(
-            publish_milestone(KadPublishKind::Source, publish_outcome(no_contacts)),
+            publish_outcome(source, no_contacts),
+            KadPublishOutcome::NoContacts
+        );
+        assert_eq!(
+            publish_milestone(source, publish_outcome(source, no_contacts)),
             "source_publish_no_contacts"
         );
-        assert_eq!(publish_severity(publish_outcome(no_contacts)), "low");
+        assert_eq!(
+            publish_severity(publish_outcome(source, no_contacts)),
+            "low"
+        );
+
+        let partial_keyword = PublishAttemptStats {
+            fully_acked_keyword_contacts: 0,
+            ..acked
+        };
+        assert_eq!(
+            publish_outcome(keyword, partial_keyword),
+            KadPublishOutcome::NoAck
+        );
+        assert_eq!(
+            publish_outcome(source, partial_keyword),
+            KadPublishOutcome::Acked
+        );
     }
 }

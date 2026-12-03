@@ -17,7 +17,7 @@ async fn empty_upload_page_keeps_its_charge_through_owned_json_without_hydration
         core.ed2k_transfers
             .download_resource_snapshot()
             .transient_bytes,
-        crate::UPLOAD_PAGE_BYTES
+        crate::upload_api::EMPTY_UPLOAD_PAGE_BYTES
     );
     assert_eq!(
         core.ed2k_transfers
@@ -35,7 +35,7 @@ async fn empty_upload_page_keeps_its_charge_through_owned_json_without_hydration
         core.ed2k_transfers
             .download_resource_snapshot()
             .transient_bytes,
-        crate::UPLOAD_PAGE_BYTES + encoded.len()
+        crate::upload_api::EMPTY_UPLOAD_PAGE_BYTES + encoded.len()
     );
     drop(page);
     assert_eq!(

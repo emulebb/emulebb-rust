@@ -623,7 +623,7 @@ impl Ed2kTransferRuntime {
         count_total: bool,
     ) -> anyhow::Result<super::RetainedRead<super::Ed2kUploadQueuePage>> {
         self.local_mutations
-            .retain_read(1024 * 1024, || async {
+            .retain_upload_read(1024 * 1024, || async {
                 let queue = self.upload_queue.lock().await;
                 Ok(queue.waiting_page(after, limit, count_total, Instant::now())?)
             })
@@ -639,7 +639,7 @@ impl Ed2kTransferRuntime {
         count_total: bool,
     ) -> anyhow::Result<super::RetainedRead<super::Ed2kUploadQueuePage>> {
         self.local_mutations
-            .retain_read(1024 * 1024, || async {
+            .retain_upload_read(1024 * 1024, || async {
                 let queue = self.upload_queue.lock().await;
                 Ok(queue.active_page(after, limit, count_total, Instant::now())?)
             })
@@ -708,7 +708,10 @@ impl Ed2kTransferRuntime {
         user_hash: [u8; 16],
     ) -> anyhow::Result<Option<MetadataPeerCredit>> {
         let stored = self.metadata.peer_credit_by_hash(&hex::encode(user_hash))?;
-        let (parked_uploaded, parked_downloaded) = self.parked_peer_credit_delta(user_hash);
+        let (parked_uploaded, parked_downloaded) = self.parked_peer_credit_delta(
+            user_hash,
+            self.pinned_secure_ident_public_key(user_hash)?.is_none(),
+        );
         if stored.is_none() && parked_uploaded == 0 && parked_downloaded == 0 {
             return Ok(None);
         }
@@ -745,6 +748,10 @@ impl Ed2kTransferRuntime {
         user_hash: [u8; 16],
         public_key: &[u8],
     ) -> anyhow::Result<Ed2kSecureIdentBindOutcome> {
+        anyhow::ensure!(
+            user_hash != [0; 16],
+            "SecureIdent binding requires a peer user hash"
+        );
         if let Some(pinned_public_key) = self.pinned_secure_ident_public_key(user_hash)?
             && pinned_public_key != public_key
         {
@@ -858,9 +865,10 @@ impl Ed2kTransferRuntime {
     }
 
     fn peer_credit_score_permille(&self, peer: &Ed2kUploadPeerIdentity) -> i128 {
-        // Credit system off (eMule !thePrefs.GetCreditSystem()): everyone gets the
-        // neutral 1.0 ratio, so stored bytes never weight the queue order.
-        if !self.credit_system_enabled.load(Ordering::Relaxed) {
+        // Award queue credit only to verified identities. Stock eMule also
+        // weights peers in IS_NOTAVAILABLE, whose hash claim is unauthenticated.
+        // With the credit system off, every peer gets the neutral 1.0 ratio.
+        if !peer.ident_verified || !self.credit_system_enabled.load(Ordering::Relaxed) {
             return DEFAULT_CREDIT_SCORE_PERMILLE;
         }
         let Some(user_hash) = peer.user_hash else {
@@ -873,7 +881,7 @@ impl Ed2kTransferRuntime {
             .peer_credit_by_hash(&hex::encode(user_hash))
             .ok()
             .flatten();
-        let (parked_uploaded, parked_downloaded) = self.parked_peer_credit_delta(user_hash);
+        let (parked_uploaded, parked_downloaded) = self.parked_peer_credit_delta(user_hash, false);
         if stored.is_none() && parked_uploaded == 0 && parked_downloaded == 0 {
             return DEFAULT_CREDIT_SCORE_PERMILLE;
         }

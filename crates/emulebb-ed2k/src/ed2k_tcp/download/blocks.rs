@@ -3,7 +3,9 @@ use std::net::SocketAddr;
 use anyhow::Result;
 use flate2::Decompress;
 
-use crate::ed2k_transfer::{Ed2kTransferRuntime, PieceWriteOutcome, ResidentManifest};
+use crate::ed2k_transfer::{
+    Ed2kTransferRuntime, PeerCreditIdentity, PieceWriteOutcome, ResidentManifest,
+};
 
 use super::super::{Ed2kFileIdentifier, Ed2kTransportMode, dump_ed2k_tcp_download_meta};
 use super::window::{ActiveDownloadPiece, PendingPartRequest};
@@ -43,13 +45,9 @@ pub(in crate::ed2k_tcp) struct ReadyDownloadBlocks<'a> {
     pub(in crate::ed2k_tcp) part_response_deadline: &'a mut Option<tokio::time::Instant>,
     pub(in crate::ed2k_tcp) peer_user_hash: Option<[u8; 16]>,
     pub(in crate::ed2k_tcp) peer_connect_options: Option<u8>,
-    /// The peer user hash to attribute *download credit* to, set to `Some` only
-    /// when the peer's secure identity is cryptographically verified (eMule
-    /// `CClientCredits::AddDownloaded` early-returns for IS_IDFAILED/IDBADGUY/
-    /// IDNEEDED when crypto is available; `ClientCredits.cpp:83-91`). Distinct
-    /// from `peer_user_hash`, which is the hello-claimed hash used for ban
-    /// attribution + live source display and must NOT gate credit.
-    pub(in crate::ed2k_tcp) credit_user_hash: Option<[u8; 16]>,
+    /// Per-connection credit attribution. Legacy deltas can settle only against
+    /// an unpinned peer. The hello claim separately identifies live sources.
+    pub(in crate::ed2k_tcp) credit_identity: Option<PeerCreditIdentity>,
 }
 
 pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
@@ -68,7 +66,7 @@ pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
         part_response_deadline,
         peer_user_hash,
         peer_connect_options,
-        credit_user_hash,
+        credit_identity,
     } = blocks;
     while pending_part_requests
         .first()
@@ -136,8 +134,8 @@ pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
         *completed_block_count = completed_block_count.saturating_add(1);
         let downloaded_bytes = request.end.saturating_sub(request.start);
         *session_payload_down = session_payload_down.saturating_add(downloaded_bytes);
-        if let Some(user_hash) = credit_user_hash {
-            transfer_runtime.add_peer_credit_delta(user_hash, 0, downloaded_bytes)?;
+        if let Some(identity) = credit_identity {
+            transfer_runtime.add_peer_credit_delta(identity, 0, request.buffered_credit_bytes)?;
         }
         transfer_runtime.note_download_payload_bytes(manifest.token, downloaded_bytes);
         transfer_runtime.note_download_source_bytes(
@@ -245,7 +243,7 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
     transport_mode: Ed2kTransportMode,
     peer_user_hash: Option<[u8; 16]>,
     peer_connect_options: Option<u8>,
-    credit_user_hash: Option<[u8; 16]>,
+    credit_identity: Option<PeerCreditIdentity>,
 ) -> Result<()> {
     while let Some(first_request) = pending_part_requests.first() {
         if !first_request.queued || first_request.response_bytes.is_empty() {
@@ -271,9 +269,10 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
                 .is_none_or(|lease| lease.job_token() == manifest.token),
             "buffered download prefix belongs to another job generation"
         );
-        let (piece_index, start, end, bytes, request_complete) = {
+        let (piece_index, start, end, bytes, credit_bytes, request_complete) = {
             let request = &mut pending_part_requests[0];
             let bytes = std::mem::take(&mut request.response_bytes);
+            let credit_bytes = std::mem::take(&mut request.buffered_credit_bytes);
             let start = request.start;
             let end = request.received_end;
             request.start = end;
@@ -282,6 +281,7 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
                 start,
                 end,
                 bytes,
+                credit_bytes,
                 request.start == request.end,
             )
         };
@@ -314,8 +314,8 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
             *active_piece_request = None;
         }
         note_ich_outcome(outcome, peer_addr, transport_mode, file_hash_hex);
-        if let Some(user_hash) = credit_user_hash {
-            transfer_runtime.add_peer_credit_delta(user_hash, 0, end.saturating_sub(start))?;
+        if let Some(identity) = credit_identity {
+            transfer_runtime.add_peer_credit_delta(identity, 0, credit_bytes)?;
         }
         transfer_runtime.note_download_payload_bytes(manifest.token, end.saturating_sub(start));
         transfer_runtime.note_download_source_bytes(

@@ -80,7 +80,7 @@ fn current_job(conn: &Connection, hash: &str) -> Result<Option<crate::JobToken>>
         .query_row(
             "SELECT j.id,j.execution_generation FROM known_files k
         JOIN download_jobs j ON j.known_file_id=k.id WHERE k.ed2k_hash=?1
-        AND j.removed_at_s IS NULL AND j.terminal_completed_at_s IS NULL
+        AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL
         AND j.delete_requested_at_s IS NULL",
             [raw],
             |row| {

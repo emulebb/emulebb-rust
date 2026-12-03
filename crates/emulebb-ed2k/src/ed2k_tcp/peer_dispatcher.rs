@@ -51,8 +51,14 @@ impl Ed2kPeerDispatcher {
     /// None means the socket has bytes or EOF ready for the packet reader.
     pub(super) async fn wait_for_input(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         if let Some(session) = &mut self.browse.session {
+            let info_deadline = self.browse.legacy_info_deadline;
             tokio::select! {
-                Some(frame) = session.recv() => return Ok(Some(frame)),
+                Some(frame) = async {
+                    if let Some(deadline) = info_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                    session.recv().await
+                } => return Ok(Some(frame)),
                 ready = self.transport.prefetch_frame() => ready?,
             }
         } else {

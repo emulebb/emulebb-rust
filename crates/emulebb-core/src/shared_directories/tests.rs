@@ -5,6 +5,130 @@ use std::fs;
 use std::sync::atomic::AtomicU64;
 
 #[tokio::test]
+async fn watched_root_recovery_reconciles_deletion_and_creation_without_scanning_sibling() {
+    let dir = scratch_dir("targeted-watch-recovery");
+    let target = dir.join("target");
+    let sibling = dir.join("sibling");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(target.join("old.bin"), b"old target bytes").unwrap();
+    fs::write(sibling.join("sibling.bin"), b"sibling bytes").unwrap();
+
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let store = &core.metadata_store;
+    let target_id = store
+        .create_library_root(&target, true, true)
+        .unwrap()
+        .unwrap()
+        .id;
+    let sibling_id = store
+        .create_library_root(&sibling, true, true)
+        .unwrap()
+        .unwrap()
+        .id;
+    for (id, path) in [(target_id, &target), (sibling_id, &sibling)] {
+        assert!(store.mark_library_root_scan_required(id).unwrap());
+        let receipt = queue_watch_recovery(&core, id, path.clone())
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), receipt)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    let before = core.shares().await;
+    assert_eq!(before.len(), 2);
+    let old_hash = before
+        .iter()
+        .find(|share| share.name == "old.bin")
+        .unwrap()
+        .hash
+        .clone();
+    let sibling_hash = before
+        .iter()
+        .find(|share| share.name == "sibling.bin")
+        .unwrap()
+        .hash
+        .clone();
+    let target_revision = store.shared_root_scan_completion(&target).unwrap().unwrap();
+    let sibling_revision = store
+        .shared_root_scan_completion(&sibling)
+        .unwrap()
+        .unwrap();
+
+    let offline = dir.join("offline");
+    fs::rename(&target, &offline).unwrap();
+    assert!(store.mark_library_root_scan_required(target_id).unwrap());
+    let receipt = queue_watch_recovery(&core, target_id, target.clone())
+        .unwrap()
+        .unwrap();
+    assert!(receipt.await.unwrap().is_err());
+    assert_eq!(store.active_shared_content_count().unwrap(), 2);
+    assert_eq!(
+        store.shared_root_scan_completion(&target).unwrap(),
+        Some(target_revision)
+    );
+    assert!(
+        store
+            .library_root(target_id)
+            .unwrap()
+            .unwrap()
+            .scan_required
+    );
+    fs::rename(&offline, &target).unwrap();
+
+    fs::remove_file(target.join("old.bin")).unwrap();
+    fs::write(target.join("new.bin"), b"new target bytes").unwrap();
+    fs::write(sibling.join("unindexed.bin"), b"untouched sibling change").unwrap();
+
+    let gate = core.shared_reload_gate.lock().await;
+    let receipt = queue_watch_recovery(&core, target_id, target.clone())
+        .unwrap()
+        .unwrap();
+    assert!(
+        queue_watch_recovery(&core, sibling_id, sibling.clone())
+            .unwrap()
+            .is_none()
+    );
+    drop(gate);
+    tokio::time::timeout(std::time::Duration::from_secs(10), receipt)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drain_reload(&core).await.unwrap();
+
+    assert_eq!(
+        store.shared_root_scan_completion(&target).unwrap(),
+        Some((target_id, target_revision.1 + 1))
+    );
+    assert_eq!(
+        store.shared_root_scan_completion(&sibling).unwrap(),
+        Some(sibling_revision)
+    );
+    assert!(
+        !store
+            .library_root(target_id)
+            .unwrap()
+            .unwrap()
+            .scan_required
+    );
+    let after = core.shares().await;
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().all(|share| share.hash != old_hash));
+    assert!(after.iter().any(|share| share.hash == sibling_hash));
+    assert!(after.iter().any(|share| share.name == "new.bin"));
+    assert!(
+        store
+            .local_file_instance(&sibling.join("unindexed.bin"))
+            .unwrap()
+            .is_none()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn followup_scan_requests_preserve_active_pass_progress() {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
     let guard = core.shared_reload_gate.lock().await;
@@ -1386,7 +1510,8 @@ fn shared_scan_applies_custom_patterns_and_removable_defaults() {
     )
     .unwrap();
     let mut output = Vec::new();
-    let skipped = collect_shared_directory_files_with_policy(&root, &mut output, &policy).unwrap();
+    let skipped =
+        collect_shared_directory_files_with_policy(&root, &mut output, &policy, false).unwrap();
 
     assert_eq!(skipped, 3);
     assert_eq!(names(output), vec!["desktop.ini", "public.bin"]);
@@ -1406,7 +1531,8 @@ fn custom_ignore_distinguishes_native_bytes_from_a_replacement_character() {
 
     let policy = SharedFileIgnorePolicy::new(vec!["*-\u{fffd}.bin".into()], vec![]).unwrap();
     let mut output = Vec::new();
-    let skipped = collect_shared_directory_files_with_policy(&root, &mut output, &policy).unwrap();
+    let skipped =
+        collect_shared_directory_files_with_policy(&root, &mut output, &policy, false).unwrap();
     assert_eq!(skipped, 1);
     assert_eq!(output.len(), 1);
     assert_eq!(output[0].path, native);

@@ -42,6 +42,9 @@ mod shutdown;
 pub mod support_diagnostics;
 mod vpn_guard_monitor;
 
+#[cfg(feature = "persistence-qualification")]
+#[doc(hidden)]
+pub use emulebb_core::PersistenceQualification;
 pub use profile_import::{ProfileImportApplySummary, apply_profile_import};
 pub use profile_ownership::ProfileLease;
 pub use shutdown::{ShutdownRequest, ShutdownSignal};
@@ -296,6 +299,44 @@ impl DaemonProfile {
             return Ok(None);
         }
         let binding = self.admit_egress_binding(detected_interfaces)?;
+        self.build_ed2k_network_config(metadata, detected_interfaces, binding)
+            .map(Some)
+    }
+
+    fn ed2k_network_config_for_startup(
+        &self,
+        metadata: &MetadataStore,
+        interfaces: &[emulebb_ed2k::NetworkInterface],
+    ) -> Result<Option<Ed2kNetworkConfig>> {
+        match self.ed2k_network_config_from_interfaces(metadata, interfaces) {
+            Err(error)
+                if error
+                    .downcast_ref::<NetworkStartupError>()
+                    .is_some_and(|reason| {
+                        // Android hosts keep their network-availability retry
+                        // contract before announcing the embedded daemon ready.
+                        !cfg!(target_os = "android")
+                            || *reason != NetworkStartupError::DefaultRouteUnavailable
+                    }) =>
+            {
+                info!(%error, "P2P waiting for a usable local binding");
+                let waiting = emulebb_ed2k::networking::EgressBinding::new(
+                    Ipv4Addr::UNSPECIFIED,
+                    emulebb_ed2k::networking::EgressRoute::UnavailableInterface,
+                );
+                self.build_ed2k_network_config(metadata, interfaces, waiting)
+                    .map(Some)
+            }
+            other => other,
+        }
+    }
+
+    fn build_ed2k_network_config(
+        &self,
+        metadata: &MetadataStore,
+        detected_interfaces: &[emulebb_ed2k::NetworkInterface],
+        binding: emulebb_ed2k::networking::EgressBinding,
+    ) -> Result<Ed2kNetworkConfig> {
         let bind_ip = binding.address;
         let listen_port = self.resolve_ed2k_listen_port()?;
         let user_hash = load_or_create_user_hash(metadata)?;
@@ -306,7 +347,7 @@ impl DaemonProfile {
             self.p2p_bind_interface.as_deref(),
             detected_interfaces,
         );
-        Ok(Some(Ed2kNetworkConfig {
+        Ok(Ed2kNetworkConfig {
             egress_route: binding.route,
             bind_ip,
             kad_bind_addr: self.kad_bind_addr(bind_ip)?,
@@ -329,13 +370,9 @@ impl DaemonProfile {
             kad_routing_maintenance_enabled: self.kad.routing_maintenance_enabled,
             nat_config: self.nat_config(bind_ip),
             ed2k: self.ed2k.clone(),
-            p2p_bind_ip: Some(bind_ip),
+            p2p_bind_ip: self.p2p_bind_ip,
             p2p_bind_interface: self.p2p_bind_interface.clone(),
-            vpn_guard: VpnGuardConfig {
-                enabled: self.vpn_guard.enabled,
-                mode: self.vpn_guard.mode.clone(),
-                allowed_public_ip_cidrs: self.vpn_guard.allowed_public_ip_cidrs.clone(),
-            },
+            vpn_guard: self.vpn_guard.clone(),
             vpn_interface_bound,
             vpn_interface_bound_runtime: Some(Arc::new(AtomicBool::new(vpn_interface_bound))),
             ip_filter,
@@ -350,7 +387,7 @@ impl DaemonProfile {
                 })
                 .flatten(),
             ip_filter_level: self.ip_filter.level,
-        }))
+        })
     }
 
     /// Loads the configured `ipfilter.dat` into an `IpFilter`. Returns an empty
@@ -390,7 +427,9 @@ impl DaemonProfile {
 
     fn nat_config(&self, bind_ip: Ipv4Addr) -> NatConfig {
         let mut nat = self.nat.clone();
-        nat.bind_ip.get_or_insert_with(|| bind_ip.to_string());
+        if !bind_ip.is_unspecified() {
+            nat.bind_ip.get_or_insert_with(|| bind_ip.to_string());
+        }
         nat
     }
 
@@ -594,7 +633,38 @@ async fn finalize_daemon(core: &Arc<EmulebbCore>) -> Result<()> {
 }
 
 pub async fn run(profile: DaemonProfile) -> Result<()> {
-    run_inner(profile, None).await
+    run_inner(
+        profile,
+        None,
+        detect_interfaces,
+        vpn_guard_monitor::BINDING_INTERVAL,
+        EmulebbCore::new_with_network_progressive_catalog,
+    )
+    .await
+}
+
+#[cfg(feature = "persistence-qualification")]
+#[doc(hidden)]
+pub async fn run_with_persistence_qualification(
+    profile: DaemonProfile,
+    policy: PersistenceQualification,
+) -> Result<()> {
+    run_inner(
+        profile,
+        None,
+        detect_interfaces,
+        vpn_guard_monitor::BINDING_INTERVAL,
+        |version, index, transfer_root, network| {
+            EmulebbCore::new_with_network_persistence_qualification(
+                version,
+                index,
+                transfer_root,
+                network,
+                policy,
+            )
+        },
+    )
+    .await
 }
 
 /// Run inside an application-owned runtime without installing process signal handlers.
@@ -607,7 +677,14 @@ pub async fn run_hosted(
     shutdown: ShutdownSignal,
     ready: oneshot::Sender<HostedReady>,
 ) -> Result<()> {
-    run_inner(profile, Some(HostedLifecycle { shutdown, ready })).await
+    run_inner(
+        profile,
+        Some(HostedLifecycle { shutdown, ready }),
+        detect_interfaces,
+        vpn_guard_monitor::BINDING_INTERVAL,
+        EmulebbCore::new_with_network_progressive_catalog,
+    )
+    .await
 }
 
 /// Read-only status for one hosted daemon lifetime.
@@ -627,7 +704,18 @@ struct HostedLifecycle {
     ready: oneshot::Sender<HostedReady>,
 }
 
-async fn run_inner(mut profile: DaemonProfile, host: Option<HostedLifecycle>) -> Result<()> {
+async fn run_inner(
+    mut profile: DaemonProfile,
+    host: Option<HostedLifecycle>,
+    inventory: impl Fn() -> Result<Vec<emulebb_ed2k::NetworkInterface>> + Send + Sync + 'static,
+    binding_interval: std::time::Duration,
+    start_core: impl FnOnce(
+        &'static str,
+        FileIndex,
+        PathBuf,
+        Option<Ed2kNetworkConfig>,
+    ) -> Result<EmulebbCore>,
+) -> Result<()> {
     if let Some(host) = &host {
         if host.shutdown.is_requested() {
             return Ok(());
@@ -652,30 +740,30 @@ async fn run_inner(mut profile: DaemonProfile, host: Option<HostedLifecycle>) ->
     }
     let index = FileIndex::from_metadata_store(profile.open_metadata_store()?);
     let metadata_store = index.metadata_store();
-    let ed2k_network = profile.ed2k_network_config(&metadata_store)?;
-    discovery_bootstrap::seed_empty_discovery(&metadata_store).await?;
+    let initial_interfaces = inventory().context("failed to enumerate local interfaces")?;
+    let ed2k_network =
+        profile.ed2k_network_config_for_startup(&metadata_store, &initial_interfaces)?;
     let ed2k_network_configured = ed2k_network.is_some();
-    let vpn_guard_monitor = ed2k_network
-        .as_ref()
-        .and_then(vpn_guard_monitor::monitor_config);
+    let selection = ed2k_network_configured
+        .then(|| profile.p2p_bind_selection())
+        .transpose()?;
+    let vpn_guard_monitor = match (ed2k_network.as_ref(), selection) {
+        (Some(network), Some(selection)) => {
+            vpn_guard_monitor::monitor_config(network, selection, profile.nat.bind_ip.clone())
+        }
+        _ => None,
+    };
     let incoming_dir = profile.incoming_dir();
     fs::create_dir_all(&incoming_dir)
         .with_context(|| format!("failed to create incoming dir {}", incoming_dir.display()))?;
     let core = Arc::new(
-        EmulebbCore::new_with_network_progressive_catalog(
-            BUILD_VERSION,
-            index,
-            profile.transfer_root(),
-            ed2k_network,
-        )?
-        .with_profile_dir(profile.profile_io_dir().to_path_buf())
-        .with_incoming_dir(incoming_dir),
+        start_core(BUILD_VERSION, index, profile.transfer_root(), ed2k_network)?
+            .with_profile_dir(profile.profile_io_dir().to_path_buf())
+            .with_incoming_dir(incoming_dir),
     );
+    let initial_generation = core.initial_p2p_generation();
     let shutdown_error = Arc::new(std::sync::Mutex::new(None));
     let run_result: Result<()> = async {
-    if let Err(error) = discovery_bootstrap::seed_pending_kad(&core).await {
-        warn!(%error, "Kad discovery initialization unavailable; retrying next launch");
-    }
     // Download storage is reconciled only when selected. Durable cleanup runs
     // in bounded pages after listener startup; history is never hydrated here.
     let initial_shared_catalog_entries = core.hydrate_initial_shared_catalog().await?;
@@ -758,11 +846,38 @@ async fn run_inner(mut profile: DaemonProfile, host: Option<HostedLifecycle>) ->
         }
     });
     if let Some(monitor) = vpn_guard_monitor {
-        tokio::spawn(vpn_guard_monitor::run(Arc::clone(&core), monitor));
+        tokio::spawn(vpn_guard_monitor::run(
+            Arc::clone(&core),
+            monitor,
+            inventory,
+            binding_interval,
+            shutdown_rx.clone(),
+        ));
     }
     if ed2k_network_configured {
         let connect_core = Arc::clone(&core);
+        let mut connect_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
+                () = connect_core.wait_for_p2p_stop(initial_generation) => return,
+                () = connect_core.wait_for_vpn_guard_startup() => {}
+            }
+            // Bootstrap waits for REST readiness and an admitted P2P route.
+            tokio::select! {
+                biased;
+                _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
+                () = connect_core.wait_for_p2p_stop(initial_generation) => return,
+                () = async {
+                    if let Err(error) = discovery_bootstrap::seed_empty_discovery(&connect_core).await {
+                        warn!(%error, "server discovery initialization unavailable");
+                    }
+                    if let Err(error) = discovery_bootstrap::seed_pending_kad(&connect_core).await {
+                        warn!(%error, "Kad discovery initialization unavailable; retrying next launch");
+                    }
+                } => {}
+            }
             let settings = match connect_core.effective_settings().await {
                 Ok(settings) => settings,
                 Err(error) => {
@@ -771,20 +886,19 @@ async fn run_inner(mut profile: DaemonProfile, host: Option<HostedLifecycle>) ->
                 }
             };
             if !settings.network.auto_connect { return; }
-            // Record Kad as desired before constructing the shared eD2K/Kad
-            // runtime. The connect path applies this flag to the new DHT, so a
-            // fresh profile starts both networks without a WebUI Start click.
-            if let Err(error) = connect_core.start_kad().await {
-                tracing::warn!(%error, "automatic Kad startup failed; REST start remains available");
-            }
-            match connect_core.auto_connect_ed2k().await {
+            match connect_core.auto_connect_ed2k(initial_generation).await {
                 Ok(status) => {
                     info!(
                         connected = status.connected,
                         firewalled = status.firewalled.unwrap_or(false),
                         "automatic ED2K/Kad startup complete"
                     );
-                    connect_to_most_popular_server(&connect_core).await;
+                    tokio::select! {
+                        biased;
+                        _ = connect_shutdown.wait_for(|stopping| *stopping) => {}
+                        () = connect_core.wait_for_p2p_stop(initial_generation) => {}
+                        () = connect_to_most_popular_server(&connect_core) => {}
+                    }
                 }
                 Err(error) => tracing::warn!(
                     %error,
@@ -948,7 +1062,7 @@ async fn log_regular_diagnostic_summary(core: &EmulebbCore) {
     let vpn_guard = core.vpn_guard_status();
     tracing::debug!(
         uptime_secs = status.uptime_secs,
-        vpn_guard_enabled = vpn_guard.enabled,
+        vpn_guard_enabled = vpn_guard.mode.is_blocking(),
         vpn_guard_startup_blocked = vpn_guard.startup_blocked,
         vpn_guard_egress_verified = vpn_guard.egress_verified,
         vpn_guard_http_attempted = vpn_guard.http_probe.attempted,
@@ -956,7 +1070,7 @@ async fn log_regular_diagnostic_summary(core: &EmulebbCore) {
         vpn_guard_stun_attempted = vpn_guard.stun_probe.attempted,
         vpn_guard_stun_succeeded = vpn_guard.stun_probe.succeeded,
         ed2k_connected = status.ed2k.connected,
-        ed2k_high_id = status.ed2k.connected && !status.ed2k.firewalled.unwrap_or(false),
+        ed2k_high_id = ?status.ed2k.connected.then_some(status.ed2k.firewalled).flatten().map(|firewalled| !firewalled),
         kad_connected = status.kad.connected,
         active_uploads = upload_policy.active_sessions,
         waiting_uploads = upload_policy.waiting_sessions,

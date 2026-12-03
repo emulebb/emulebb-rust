@@ -179,33 +179,33 @@ async fn callback_preparation_waits_for_start_skip_or_cancellation_without_early
         else {
             panic!("expected accepted peer availability");
         };
-        let user_hash = availability.user_hash;
-        let availability = std::sync::Arc::new(availability.available_parts.clone());
+        let opportunity = runtime
+            .transfer_runtime
+            .download_live_source_rare_opportunity(
+                job.token,
+                16,
+                availability.peer,
+                availability.user_hash,
+                std::sync::Arc::clone(&availability.available_parts),
+                availability.observed_at,
+            )
+            .await
+            .unwrap();
+        assert!(opportunity.is_some());
         assert!(
             runtime
                 .transfer_runtime
-                .download_live_source_has_rare_part(
+                .download_live_source_rare_opportunity(
                     job.token,
                     16,
-                    user_hash,
-                    std::sync::Arc::clone(&availability),
-                    std::time::Instant::now()
+                    availability.peer,
+                    availability.user_hash,
+                    std::sync::Arc::clone(&availability.available_parts),
+                    availability.observed_at - Duration::from_secs(31),
                 )
                 .await
                 .unwrap()
-        );
-        assert!(
-            !runtime
-                .transfer_runtime
-                .download_live_source_has_rare_part(
-                    job.token,
-                    16,
-                    user_hash,
-                    std::sync::Arc::clone(&availability),
-                    std::time::Instant::now() - Duration::from_secs(31)
-                )
-                .await
-                .unwrap()
+                .is_none()
         );
         assert!(
             runtime
@@ -265,7 +265,7 @@ async fn callback_preparation_waits_for_start_skip_or_cancellation_without_early
                     ));
                 }
             }
-            owner.start(token).unwrap();
+            owner.start(token, opportunity).unwrap();
             if decision == 3 {
                 yield_point_rx.await.unwrap();
                 assert!(
@@ -337,10 +337,10 @@ fn callback_request(
 }
 
 async fn stop_callback_supervisor(
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: tokio_util::sync::CancellationToken,
     supervisor: tokio::task::JoinHandle<()>,
 ) {
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+    shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(2), supervisor)
         .await
         .unwrap()
@@ -673,7 +673,7 @@ async fn inbound_callback_claim_is_scoped_to_the_server_route() {
 }
 
 #[tokio::test]
-async fn inbound_ticketed_callback_switches_a4af_after_file_not_found() {
+async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
     let mut runtime = ListenerTestRuntime::new(
         "ed2k-inbound-ticketed-callback-a4af",
         listener_hello_identity(),
@@ -687,7 +687,10 @@ async fn inbound_ticketed_callback_switches_a4af_after_file_not_found() {
     let server_ip = Ipv4Addr::new(203, 0, 113, 19);
     let server_endpoint = SocketAddr::from((server_ip, 4661));
     let first_hash = Ed2kHash::from_bytes([0x51; 16]);
-    let second_hash = Ed2kHash::from_bytes([0x52; 16]);
+    let payload = vec![0x52; 200 * 1024];
+    let payload_len = payload.len() as u64;
+    let second_hash = Ed2kHash::from_bytes(Md4::digest(&payload).into());
+    let (root, proof) = crate::ed2k_transfer::test_support::recovery_answer_for_part(&payload, 0);
     let source = Ed2kSourceHint {
         ip: test_bind_ip().to_string(),
         tcp_port: peer_tcp_port,
@@ -696,18 +699,26 @@ async fn inbound_ticketed_callback_switches_a4af_after_file_not_found() {
         file_comment: String::new(),
         file_rating: 0,
     };
-    let [first_hash_job, second_hash_job] =
-        [(first_hash, "first.bin"), (second_hash, "second.bin")].map(|(hash, name)| {
-            crate::ed2k_transfer::test_support::admit_download_job(
-                &runtime.transfer_runtime,
-                hash,
-                name.to_string(),
-                1,
-            )
-        });
+    let [first_hash_job, second_hash_job] = [
+        (first_hash, "first.bin", 1),
+        (second_hash, "second.bin", payload_len),
+    ]
+    .map(|(hash, name, size)| {
+        crate::ed2k_transfer::test_support::admit_download_job(
+            &runtime.transfer_runtime,
+            hash,
+            name.to_string(),
+            size,
+        )
+    });
     for job in [&first_hash_job, &second_hash_job] {
         runtime.transfer_runtime.ensure_job(job).await.unwrap();
     }
+    runtime
+        .transfer_runtime
+        .reconcile_aich_root(second_hash_job.token, Some(root))
+        .await
+        .unwrap();
 
     let first_reservation = runtime
         .transfer_runtime
@@ -755,7 +766,7 @@ async fn inbound_ticketed_callback_switches_a4af_after_file_not_found() {
                         job_token: second_hash_job.token,
                         file_hash: second_hash,
                         display_name: "second.bin".to_string(),
-                        file_size: 1,
+                        file_size: payload_len,
                         source,
                     },
                     Duration::from_secs(30),
@@ -784,27 +795,93 @@ async fn inbound_ticketed_callback_switches_a4af_after_file_not_found() {
         .await
         .unwrap();
 
-    for expected_hash in [first_hash, second_hash] {
-        let request = loop {
-            let packet = read_packet(&mut stream).await;
-            if matches!(
-                packet[5],
-                OP_REQUESTFILENAME | OP_MULTIPACKET | OP_MULTIPACKET_EXT | OP_MULTIPACKET_EXT2
-            ) {
-                break packet;
-            }
-        };
-        assert!(
-            request
-                .windows(expected_hash.0.len())
-                .any(|window| window == expected_hash.0),
-            "callback A4AF must advance in reservation order"
-        );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let first = read_until_opcode(&mut stream, OP_EMULEPROT, OP_MULTIPACKET_EXT2).await;
+        assert!(first.windows(16).any(|bytes| bytes == first_hash.0));
         stream
-            .write_all(&encode_file_req_ans_nofil(&expected_hash))
+            .write_all(&encode_file_req_ans_nofil(&first_hash))
             .await
             .unwrap();
-    }
+        let second = read_until_opcode(&mut stream, OP_EMULEPROT, OP_MULTIPACKET_EXT2).await;
+        assert!(second.windows(16).any(|bytes| bytes == second_hash.0));
+        stream
+            .write_all(&encode_startup_multipacket_ext2_answer(
+                &second_hash,
+                payload_len,
+                "second.bin",
+                true,
+            ))
+            .await
+            .unwrap();
+        stream
+            .write_all(&encode_aich_file_hash_answer(&second_hash, root))
+            .await
+            .unwrap();
+        read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_STARTUPLOADREQ).await;
+        stream.write_all(&encode_accept_upload_req()).await.unwrap();
+
+        let mut recovery_sent = false;
+        loop {
+            let packet = read_packet(&mut stream).await;
+            match (packet[0], packet[5]) {
+                (OP_EDONKEYPROT, OP_REQUESTPARTS) => {
+                    let (hash, ranges) = decode_request_parts_payload(&packet[6..], false).unwrap();
+                    assert_eq!(hash, second_hash);
+                    for (start, end) in ranges {
+                        let mut block = payload[start as usize..end as usize].to_vec();
+                        if !recovery_sent && end == payload_len {
+                            *block.last_mut().unwrap() ^= 1;
+                        }
+                        stream
+                            .write_all(
+                                &encode_sending_part(&hash, start, end, &block, false).unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    if recovery_sent {
+                        break;
+                    }
+                }
+                (OP_EMULEPROT, OP_AICHREQUEST) => {
+                    assert!(!recovery_sent);
+                    let request = decode_aich_recovery_request_payload(&packet[6..]).unwrap();
+                    assert_eq!(
+                        (request.file_hash, request.part, request.master_hash),
+                        (second_hash, 0, root)
+                    );
+                    for hash in [first_hash, second_hash] {
+                        let answer =
+                            crate::ed2k_tcp::encode_aich_recovery_answer(&hash, 0, root, &proof);
+                        stream.write_all(&answer).await.unwrap();
+                    }
+                    recovery_sent = true;
+                }
+                _ => {}
+            }
+        }
+        loop {
+            if runtime
+                .transfer_runtime
+                .manifest(second_hash_job.token)
+                .await
+                .unwrap()
+                .completed
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the switched inbound transfer must recover and complete");
+    assert_eq!(runtime.transfer_runtime.recovery_payload_reads(), 1);
+    let path = runtime
+        .transfer_runtime
+        .payload_path(second_hash_job.token.job_id)
+        .unwrap();
+    assert_eq!(tokio::fs::read(path).await.unwrap(), payload);
+    drop(stream);
     listener_task.await.unwrap();
 }
 
@@ -1207,6 +1284,7 @@ async fn callback_connect_stays_plaintext_when_local_obfuscation_is_disabled() {
 async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let helper_addr = listener.local_addr().unwrap();
+    let assigned_ip = Ipv4Addr::new(203, 0, 113, 9);
 
     let server = tokio::spawn(async move {
         let (mut stream, peer_addr) = listener.accept().await.unwrap();
@@ -1216,7 +1294,7 @@ async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
         assert_eq!(hello[0], OP_EDONKEYPROT);
         assert_eq!(hello[5], OP_HELLO);
 
-        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+        let mut hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
             advertisement: Default::default(),
             user_hash: [0x10; 16],
             client_id: 0x521B_5895,
@@ -1227,10 +1305,10 @@ async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
             connect_options: emule_connect_options(false),
             direct_udp_callback: false,
         });
-        stream.write_all(&hello_answer).await.unwrap();
-
+        super::super::common::advertise_secure_ident_v2_only(&mut hello_answer);
         let emule_info = encode_emule_info_request(46673);
         stream.write_all(&emule_info).await.unwrap();
+        stream.write_all(&hello_answer).await.unwrap();
 
         let mut saw_emule_info_answer = false;
         let mut saw_secure_ident_probe = false;
@@ -1252,17 +1330,18 @@ async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
             }
         }
         assert!(saw_emule_info_answer || saw_secure_ident_probe);
+        super::super::common::challenge_high_id_v2_signature(&mut stream, assigned_ip).await;
         fwcheck.expect("expected OP_FWCHECKUDPREQ after hello exchange")
     });
 
-    let disposition = request_udp_firewall_check(
-        None,
-        crate::networking::EgressBinding::new(
+    let disposition = request_udp_firewall_check(crate::ed2k_tcp::UdpFirewallCheckOptions {
+        dht: None,
+        binding: crate::networking::EgressBinding::new(
             test_bind_ip(),
             crate::networking::EgressRoute::StrictInterface,
         ),
         helper_addr,
-        Ed2kHelloIdentity {
+        hello_identity: Ed2kHelloIdentity {
             advertisement: Default::default(),
             user_hash: [0x77; 16],
             client_id: 0x1234_5678,
@@ -1273,17 +1352,22 @@ async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
             connect_options: emule_connect_options(false),
             direct_udp_callback: false,
         },
-        Arc::new(
+        secure_ident: Arc::new(
             Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap())
                 .unwrap(),
         ),
-        FirewallCheckUdpRequest {
+        server_state: Some(Arc::new(RwLock::new(Ed2kServerState {
+            connected: true,
+            client_id: Some(u32::from_le_bytes(assigned_ip.octets())),
+            ..Default::default()
+        }))),
+        request: FirewallCheckUdpRequest {
             internal_udp_port: 41000,
             external_udp_port: 41000,
             sender_udp_key: 0xAABB_CCDD,
         },
-        Duration::from_secs(3),
-    )
+        timeout: Duration::from_secs(3),
+    })
     .await
     .unwrap();
 
@@ -1332,14 +1416,14 @@ async fn udp_firewall_check_request_skips_silent_helper_before_request() {
         }
     });
 
-    let error = request_udp_firewall_check(
-        None,
-        crate::networking::EgressBinding::new(
+    let error = request_udp_firewall_check(crate::ed2k_tcp::UdpFirewallCheckOptions {
+        dht: None,
+        binding: crate::networking::EgressBinding::new(
             test_bind_ip(),
             crate::networking::EgressRoute::StrictInterface,
         ),
         helper_addr,
-        Ed2kHelloIdentity {
+        hello_identity: Ed2kHelloIdentity {
             advertisement: Default::default(),
             user_hash: [0x77; 16],
             client_id: 0x1234_5678,
@@ -1350,17 +1434,18 @@ async fn udp_firewall_check_request_skips_silent_helper_before_request() {
             connect_options: emule_connect_options(false),
             direct_udp_callback: false,
         },
-        Arc::new(
+        secure_ident: Arc::new(
             Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap())
                 .unwrap(),
         ),
-        FirewallCheckUdpRequest {
+        server_state: None,
+        request: FirewallCheckUdpRequest {
             internal_udp_port: 41000,
             external_udp_port: 41000,
             sender_udp_key: 0xAABB_CCDD,
         },
-        Duration::from_millis(300),
-    )
+        timeout: Duration::from_millis(300),
+    })
     .await
     .expect_err("silent helper must not receive firewall request");
     assert!(
@@ -1431,6 +1516,19 @@ async fn kad_firewall_tcp_ack_sends_hello_then_modern_ack() {
 
         let hello = read_packet(&mut stream).await;
         assert_eq!(hello, expected_hello);
+
+        let answer = crate::ed2k_tcp::encode_hello_answer(&Ed2kHelloIdentity {
+            advertisement: Default::default(),
+            user_hash: [0x10; 16],
+            client_id: 0,
+            tcp_port: peer_addr.port(),
+            udp_port: 0,
+            server_ip: 0,
+            server_port: 0,
+            connect_options: 0,
+            direct_udp_callback: false,
+        });
+        stream.write_all(&answer).await.unwrap();
 
         let ack = read_packet(&mut stream).await;
         assert_eq!(ack[0], OP_EMULEPROT);

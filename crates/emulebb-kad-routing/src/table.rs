@@ -172,15 +172,14 @@ impl RoutingTable {
         result
     }
 
-    /// Get up to `n` contacts closest to `target` by XOR distance, restricted to
-    /// contacts whose oracle freshness type is at most `max_type` AND that are
-    /// IP-verified.
+    /// Get up to `n` IP-verified contacts closest to `target` by XOR distance
+    /// whose maintained probe grade is at most `max_type`.
     ///
     /// Mirrors `CRoutingZone::GetClosestTo(uMaxType, ...)` /
     /// `CRoutingBin::GetClosestTo` (`GetType() <= uMaxType && IsIpVerified()`):
     /// the `KADEMLIA2_REQ` responder passes `max_type = 2` and must never hand
     /// out an unverified (potentially source-spoofed) contact. Bootstrap uses
-    /// the unfiltered [`get_closest`](Self::get_closest).
+    /// [`bootstrap_contacts`](Self::bootstrap_contacts).
     pub fn get_closest_max_type(&self, target: &NodeId, n: usize, max_type: u8) -> Vec<Contact> {
         let mut result = Vec::new();
         self.root

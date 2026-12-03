@@ -226,13 +226,17 @@ impl transfer::Ed2kTransferRuntime {
         watch: Option<(u64, u64)>,
         sharing: Option<bool>,
     ) -> Result<ContentMetadataOutcome> {
+        let mut capacity_priority = None;
         loop {
             let capacity_revision = self.local_mutations.capacity_revision();
             match self
                 .local_mutations
                 .submit_content_metadata(self, hash, priority, comment, watch, sharing)
             {
-                Ok(receipt) => return receipt.await.map_err(|_| LocalMutationError::Unknown)?,
+                Ok(receipt) => {
+                    drop(capacity_priority.take());
+                    return receipt.await.map_err(|_| LocalMutationError::Unknown)?;
+                }
                 Err(error)
                     if matches!(
                         error.downcast_ref::<LocalMutationError>(),
@@ -240,7 +244,7 @@ impl transfer::Ed2kTransferRuntime {
                     ) =>
                 {
                     self.local_mutations
-                        .wait_for_completion(capacity_revision)
+                        .wait_for_durable_capacity(capacity_revision, &mut capacity_priority)
                         .await?;
                 }
                 Err(error) => return Err(error),

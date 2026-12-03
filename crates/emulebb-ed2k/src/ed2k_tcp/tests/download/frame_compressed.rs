@@ -1,7 +1,14 @@
 use super::*;
+use crate::ed2k_tcp::ED2K_SECURE_IDENT_SIGNATURE_NEEDED;
 
 #[tokio::test]
-async fn small_file_download_accepts_split_compressed_part_frames() {
+async fn download_credits_clear_data_and_split_compressed_data_in_wire_units() {
+    for compressed in [false, true] {
+        assert_small_file_download_credit_bytes(compressed).await;
+    }
+}
+
+async fn assert_small_file_download_credit_bytes(use_compression: bool) {
     let root = unique_test_dir("ed2k-small-file-split-compressedpart");
     let transfer_runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let payload = vec![0x5A; 8 * 1024];
@@ -17,11 +24,46 @@ async fn small_file_download_accepts_split_compressed_part_frames() {
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
     let peer_public_key = test_peer_secure_ident();
+    // Test a fresh peer on the clear route and a persisted pin on the compressed route.
+    if use_compression {
+        assert!(
+            transfer_runtime
+                .bind_verified_secure_ident([0x42; 16], peer_public_key.public_key_der())
+                .unwrap()
+                .accepted()
+        );
+    }
+    let local_ident = test_peer_secure_ident();
+    let local_public_key = local_ident.public_key_der().to_vec();
     let payload_for_server = payload.clone();
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
 
-        start_plain_download_session(&mut stream, peer_addr, &peer_public_key).await;
+        let (state, challenge) =
+            start_plain_download_session(&mut stream, peer_addr, &peer_public_key).await;
+        if use_compression {
+            assert_eq!(state, ED2K_SECURE_IDENT_SIGNATURE_NEEDED);
+        } else {
+            assert_eq!(state, ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED);
+            stream
+                .write_all(&encode_packet(
+                    OP_EMULEPROT,
+                    OP_PUBLICKEY,
+                    &peer_public_key.public_key_payload().unwrap(),
+                ))
+                .await
+                .unwrap();
+        }
+        stream
+            .write_all(&encode_packet(
+                OP_EMULEPROT,
+                OP_SIGNATURE,
+                &peer_public_key
+                    .signature_payload_with_challenge_ip(&local_public_key, challenge, None)
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
         answer_startup_metadata(
             &mut stream,
             &file_hash,
@@ -35,10 +77,22 @@ async fn small_file_download_accepts_split_compressed_part_frames() {
         assert_eq!(requested_hash, file_hash);
         assert_eq!(ranges, vec![(0, payload_for_server.len() as u64)]);
 
+        if !use_compression {
+            let packet = encode_sending_part(
+                &file_hash,
+                0,
+                payload_for_server.len() as u64,
+                &payload_for_server,
+                false,
+            )
+            .unwrap();
+            stream.write_all(&packet).await.unwrap();
+            return payload_for_server.len() as u64;
+        }
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(&payload_for_server).unwrap();
         let compressed = encoder.finish().unwrap();
-        let split_at = (compressed.len() / 2).max(1);
+        let split_at = compressed.len() - 4; // Send the zlib checksum on its own.
 
         let first_fragment = super::encode_compressed_part_fragment(
             &file_hash,
@@ -59,6 +113,7 @@ async fn small_file_download_accepts_split_compressed_part_frames() {
         )
         .unwrap();
         stream.write_all(&second_fragment).await.unwrap();
+        compressed.len() as u64
     });
 
     let result = download_file_from_peer_test!(
@@ -88,10 +143,7 @@ async fn small_file_download_accepts_split_compressed_part_frames() {
             connect_options: emule_connect_options(false),
             direct_udp_callback: false,
         },
-        &Arc::new(
-            Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap())
-                .unwrap(),
-        ),
+        &local_ident,
         &transfer_runtime,
         "captured.epub".to_string(),
         payload.len() as u64,
@@ -106,7 +158,15 @@ async fn small_file_download_accepts_split_compressed_part_frames() {
         .await
         .unwrap();
     assert!(manifest.completed);
-    server.await.unwrap();
+    let expected_credit = server.await.unwrap();
+    assert_eq!(
+        transfer_runtime
+            .peer_credit_by_hash([0x42; 16])
+            .unwrap()
+            .unwrap()
+            .downloaded_bytes,
+        expected_credit,
+    );
 }
 
 #[tokio::test]
@@ -129,7 +189,9 @@ async fn small_file_download_accepts_obfuscated_packed_startup_and_compressed_pa
     let payload_for_server = payload.clone();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let mut transport = Ed2kTransport::accept(stream, peer_user_hash).await.unwrap();
+        let mut transport = Ed2kTransport::accept(stream, Some(peer_user_hash))
+            .await
+            .unwrap();
         assert_eq!(transport.mode, Ed2kTransportMode::Obfuscated);
 
         let hello = transport.read_packet().await.unwrap().unwrap();

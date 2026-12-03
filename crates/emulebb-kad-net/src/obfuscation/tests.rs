@@ -194,7 +194,7 @@ fn test_pre_v6_contacts_fall_back_to_plaintext_without_receiver_key() {
 }
 
 #[test]
-fn test_pre_v6_requests_use_receiver_key_when_available() {
+fn test_only_v6_and_newer_use_encryption_when_peer_version_is_known() {
     let sender = ObfuscationLayer::new(NodeId::from_bytes([0x99; 16]), 0xCAFE_BABE, true);
     let receiver = ObfuscationLayer::new(NodeId::from_bytes([0xAA; 16]), 0xBEEF_CAFE, true);
     let sender_ip = match sender_addr().ip() {
@@ -203,14 +203,21 @@ fn test_pre_v6_requests_use_receiver_key_when_available() {
     };
 
     sender.register_peer_identity(receiver_addr(), receiver.our_node_id);
-    sender.register_peer_version(receiver_addr(), 5);
-    sender.register_peer_key(receiver_addr(), receiver.verify_key_for_ip(sender_ip));
+    let other_port = SocketAddr::new(receiver_addr().ip(), receiver_addr().port() + 1);
+    sender.register_peer_key(other_port, receiver.verify_key_for_ip(sender_ip));
 
-    let plaintext = vec![OP_KADEMLIAHEADER, opcode::PUBLISH_SOURCE_REQ, 0x10, 0x20];
-    let encrypted = sender.encrypt(receiver_addr(), opcode::PUBLISH_SOURCE_REQ, &plaintext);
-
-    assert_ne!(encrypted, plaintext);
-    assert_eq!(encrypted[0] & 0x03, KAD_MARKER_RECEIVER_KEY);
+    for opcode in [opcode::PUBLISH_SOURCE_REQ, opcode::CALLBACK_REQ] {
+        let plaintext = [OP_KADEMLIAHEADER, opcode, 0x10, 0x20];
+        for version in 2..=5 {
+            sender.register_peer_version(receiver_addr(), version);
+            let wire = sender.encrypt(receiver_addr(), opcode, &plaintext);
+            assert_eq!(wire, plaintext, "Kad v{version}");
+        }
+        sender.register_peer_version(receiver_addr(), 6);
+        let wire = sender.encrypt(receiver_addr(), opcode, &plaintext);
+        assert_ne!(wire, plaintext);
+        assert_eq!(receiver.decrypt(sender_addr(), &wire).data, plaintext);
+    }
 }
 
 #[test]

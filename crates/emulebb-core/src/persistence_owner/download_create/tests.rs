@@ -89,3 +89,60 @@ async fn shared_owner_refusal_precedes_durable_creation() {
     }
     owner.close_and_drain().await.unwrap();
 }
+
+#[tokio::test]
+async fn create_keeps_its_response_capacity_when_pressure_arrives_after_commit() {
+    let (core, owner) = setup();
+    let gate = Arc::new(PublicationGate::default());
+    *owner.publication_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let name = "a".repeat(65_536);
+    let create = {
+        let core = Arc::clone(&core);
+        let mut request = request();
+        let DownloadCreateSource::Content {
+            name: request_name, ..
+        } = &mut request.source
+        else {
+            unreachable!();
+        };
+        request_name.clone_from(&name);
+        tokio::spawn(async move { core.create_download(request).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the download did not reach the post-commit gate");
+    let jobs = core
+        .metadata_store
+        .download_job_page(DownloadJobQuery::default())
+        .unwrap()
+        .jobs;
+    assert_eq!(jobs.len(), 1);
+
+    // Hold every remaining response allowance while the committed request
+    // projects its own receipt. A fresh allocation of this name could not fit.
+    let mut pressure = Vec::new();
+    loop {
+        match core
+            .ed2k_transfers
+            .reserve_download_admission_response()
+            .await
+        {
+            Ok(reservation) => pressure.push(reservation),
+            Err(error) => {
+                assert!(matches!(
+                    error.downcast_ref::<emulebb_ed2k::ed2k_transfer::LocalMutationError>(),
+                    Some(emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy)
+                ));
+                break;
+            }
+        }
+    }
+    gate.release.notify_one();
+    let (created, response) = create.await.unwrap().unwrap();
+    assert!(created);
+    assert_eq!(response.id, jobs[0].token.job_id);
+    assert_eq!(response.name, name);
+    drop(response);
+    drop(pressure);
+    owner.close_and_drain().await.unwrap();
+}

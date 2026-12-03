@@ -8,8 +8,13 @@
 //! unsolicited reply. The user/file counters therefore live at offset 4/8, not
 //! 0/4, and the server's live UDP capability flags trail at offset 24.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 
+use parking_lot::Mutex;
 use tokio::time::Instant as TokioInstant;
 
 /// Base re-ask interval between successive UDP global-server-status pings for one
@@ -23,6 +28,51 @@ pub(super) const UDP_SERV_STAT_REASK_TIME: Duration = Duration::from_secs(4 * 36
 /// (eMule `Opcodes.h`: `UDPSERVSTATMINREASKTIME = MIN2S(20)` = 20 minutes). Acts
 /// as a hard floor below which we never re-ping a server.
 pub(super) const UDP_SERV_STAT_MIN_REASK_TIME: Duration = Duration::from_secs(20 * 60);
+
+/// One runtime-wide clock per resolved server base endpoint. Both UDP status
+/// drivers claim a probe here before sending, including across TCP reconnects.
+#[derive(Default)]
+pub(super) struct ServerUdpPollSchedule(Mutex<HashMap<SocketAddr, ServerUdpPoll>>);
+
+struct ServerUdpPoll {
+    attempted_at: TokioInstant,
+    public_ip: Option<Ipv4Addr>,
+}
+
+impl ServerUdpPollSchedule {
+    pub(super) fn claim(
+        &self,
+        endpoint: SocketAddr,
+        now: TokioInstant,
+        public_ip: Option<Ipv4Addr>,
+        obfuscation_enabled: bool,
+    ) -> Result<(), TokioInstant> {
+        let mut polls = self.0.lock();
+        if let Some(last) = polls.get(&endpoint) {
+            let address_changed =
+                obfuscation_enabled && public_ip.is_some() && last.public_ip != public_ip;
+            let next = last.attempted_at
+                + if address_changed {
+                    UDP_SERV_STAT_MIN_REASK_TIME
+                } else {
+                    UDP_SERV_STAT_REASK_TIME
+                };
+            if now < next {
+                return Err(next);
+            }
+        }
+        // Entries older than the regular interval no longer restrict a probe.
+        polls.retain(|_, poll| !status_ping_due_at(Some(poll.attempted_at), now));
+        polls.insert(
+            endpoint,
+            ServerUdpPoll {
+                attempted_at: now,
+                public_ip,
+            },
+        );
+        Ok(())
+    }
+}
 
 /// Whether a UDP global-server-status ping is due for a server whose last ping
 /// happened at `last_status_ping` (or never, `None`), evaluated at `now`.
@@ -64,7 +114,8 @@ pub(super) struct ServerStatusResponse {
     pub(super) udp_flags: u32,
     pub(super) low_id_users: u32,
     pub(super) obfuscation_port_udp: u16,
-    pub(super) obfuscation_port_tcp: u16,
+    /// Absent when the status carried no TCP port evidence.
+    pub(super) obfuscation_port_tcp: Option<u16>,
     pub(super) udp_key: u32,
 }
 
@@ -143,7 +194,8 @@ pub(super) fn decode_server_status_response(
         udp_flags,
         low_id_users,
         obfuscation_port_udp,
-        obfuscation_port_tcp,
+        obfuscation_port_tcp: (obfuscation_port_tcp != 0 || payload.len() >= 40)
+            .then_some(obfuscation_port_tcp),
         udp_key,
     })
 }
@@ -151,6 +203,36 @@ pub(super) fn decode_server_status_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_poll_schedule_shares_endpoint_cadence_and_bounds_rekeying() {
+        let schedule = ServerUdpPollSchedule::default();
+        let now = TokioInstant::now();
+        let server = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4661));
+        let other = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 4661));
+        let before = Some(Ipv4Addr::new(198, 51, 100, 1));
+        let after = Some(Ipv4Addr::new(198, 51, 100, 2));
+        assert_eq!(schedule.claim(server, now, before, true), Ok(()));
+        assert_eq!(schedule.claim(other, now, before, true), Ok(()));
+        assert_eq!(
+            schedule.claim(server, now + Duration::from_secs(60), before, true),
+            Err(now + UDP_SERV_STAT_REASK_TIME)
+        );
+        let refresh = now + UDP_SERV_STAT_MIN_REASK_TIME;
+        assert_eq!(
+            schedule.claim(server, refresh - Duration::from_secs(1), after, true),
+            Err(refresh)
+        );
+        assert_eq!(
+            schedule.claim(server, refresh, after, false),
+            Err(now + UDP_SERV_STAT_REASK_TIME)
+        );
+        assert_eq!(schedule.claim(server, refresh, after, true), Ok(()));
+        assert_eq!(
+            schedule.claim(server, refresh, after, true),
+            Err(refresh + UDP_SERV_STAT_REASK_TIME)
+        );
+    }
 
     fn body(challenge: u32, users: u32, files: u32, trailer: &[u8]) -> Vec<u8> {
         let mut payload = Vec::new();
@@ -184,7 +266,7 @@ mod tests {
         assert_eq!(decoded.udp_flags, 0);
         assert_eq!(decoded.low_id_users, 0);
         assert_eq!(decoded.obfuscation_port_udp, 0);
-        assert_eq!(decoded.obfuscation_port_tcp, 0);
+        assert_eq!(decoded.obfuscation_port_tcp, None);
         assert_eq!(decoded.udp_key, 0);
     }
 
@@ -244,7 +326,7 @@ mod tests {
                 .expect("matching challenge");
 
         assert_eq!(decoded.low_id_users, 25);
-        assert_eq!(decoded.obfuscation_port_tcp, 4661);
+        assert_eq!(decoded.obfuscation_port_tcp, Some(4661));
         assert_eq!(decoded.obfuscation_port_udp, 4673);
         assert_eq!(decoded.udp_key, 0xAABB_CCDD);
     }

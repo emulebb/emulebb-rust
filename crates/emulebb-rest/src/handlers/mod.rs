@@ -20,6 +20,8 @@ pub(crate) mod app;
 pub(crate) mod categories;
 pub(crate) mod downloads;
 pub(crate) mod friends;
+mod peers;
+pub(crate) use peers::{known_peers, peer_browse, peer_browse_page, peer_browse_snapshot};
 pub(crate) mod ip_filter;
 pub(crate) mod kad;
 mod library_files;

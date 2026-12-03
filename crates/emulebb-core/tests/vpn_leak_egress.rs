@@ -191,9 +191,8 @@ fn tunnel_network_config(
         p2p_bind_ip: Some(ip),
         p2p_bind_interface: None,
         vpn_guard: VpnGuardConfig {
-            enabled: true,
-            mode: "block".to_string(),
-            allowed_public_ip_cidrs: String::new(),
+            mode: emulebb_settings::product::VpnMode::Block,
+            allowed_public_ip_cidrs: Vec::new(),
         },
         vpn_interface_bound: bound,
         vpn_interface_bound_runtime: runtime_bound,

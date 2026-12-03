@@ -1,0 +1,176 @@
+//! Owned, single-root reconciliation after native watcher loss.
+use super::*;
+use emulebb_ed2k::ed2k_transfer::{NativeDirectoryScanIdentity, native_directory_scan_identity};
+use tokio::sync::oneshot;
+
+pub(super) struct WatchRecovery {
+    id: i64,
+    path: PathBuf,
+    settled: oneshot::Sender<Result<()>>,
+}
+
+/// Queue one owned recovery behind existing reload work. The receipt may be
+/// dropped without cancelling the accepted scan. A full slot can be retried.
+pub(crate) fn queue_watch_recovery(
+    core: &EmulebbCore,
+    root_id: i64,
+    path: PathBuf,
+) -> Result<Option<oneshot::Receiver<Result<()>>>> {
+    anyhow::ensure!(root_id > 0, "watch recovery requires an active root ID");
+    let mut state = core.shared_reload_control.state.lock().unwrap();
+    if state.sealed {
+        return Err(crate::persistence_owner::PersistenceError::Closing.into());
+    }
+    // WHY: a full scan can precede one targeted recovery, but a monitor tick
+    // must not schedule a second walk while that request owns the worker.
+    if state.recovery.is_some() || state.recovery_running {
+        return Ok(None);
+    }
+    let (settled, receipt) = oneshot::channel();
+    state.recovery = Some(WatchRecovery {
+        id: root_id,
+        path,
+        settled,
+    });
+    start_reload_worker(core, &mut state);
+    core.shared_reload_control.wake.notify_one();
+    Ok(Some(receipt))
+}
+
+impl WatchRecovery {
+    pub(super) async fn run(self, core: &EmulebbCore) -> (oneshot::Sender<Result<()>>, Result<()>) {
+        // Shared with native event application. The loss marker can still
+        // advance independently and invalidate the walk at transaction time.
+        let _reload_guard = core.shared_reload_gate.lock().await;
+        record_reload_progress(core, |progress| {
+            *progress = SharedDirectoryReloadProgress {
+                phase: "scanning".into(),
+                updated_at: Some(current_time_s()),
+                ..Default::default()
+            };
+        });
+        let result = run_watch_recovery(core, self.id, self.path).await;
+        record_reload_progress(core, |progress| {
+            progress.phase = if result.is_ok() { "idle" } else { "failed" }.into();
+            progress.error_code = result.is_err().then(|| "SCAN_FAILED".into());
+            finish_reload_progress(progress);
+        });
+        if let Err(error) = &result {
+            tracing::warn!(root_id = self.id, %error, "watched-root recovery deferred");
+        }
+        (self.settled, result)
+    }
+}
+
+async fn run_watch_recovery(core: &EmulebbCore, id: i64, path: PathBuf) -> Result<()> {
+    anyhow::ensure!(
+        core.lifecycle_state_name() == "running",
+        "daemon is closing"
+    );
+    let metadata = core.metadata_store.clone();
+    let walk_path = path.clone();
+    let policy = load_shared_file_ignore_policy(core)?;
+    let (watermark, identity, files, skipped) = tokio::task::spawn_blocking(move || {
+        let watermark = metadata.watched_root_recovery_watermark(id, &walk_path)?;
+        let identity = watched_root_identity(&walk_path)?;
+        let mut files = Vec::new();
+        let skipped =
+            collect_shared_directory_files_with_policy(&walk_path, &mut files, &policy, true)?;
+        if metadata.delivery_output_exclusions_present()? {
+            let mut allowed = Vec::with_capacity(files.len());
+            for file in files {
+                if !metadata.delivery_output_is_excluded(&file.path)? {
+                    allowed.push(file);
+                }
+            }
+            files = allowed;
+        }
+        Ok::<_, anyhow::Error>((watermark, identity, files, skipped))
+    })
+    .await??;
+    record_reload_progress(core, |progress| {
+        progress.phase = "planning".into();
+        progress.scanned_count = files.len();
+        progress.skipped_intake_count = skipped;
+    });
+    let root = long_path(&path);
+    let members = files
+        .iter()
+        .map(|file| {
+            let relative = file.path.strip_prefix(&root)?.to_path_buf();
+            let fingerprint = file
+                .source_fingerprint
+                .clone()
+                .context("watched-root candidate lacks a verified fingerprint")?;
+            Ok((file.path.clone(), relative, fingerprint))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut plan = plan_incremental_reload_for(core, files, ReloadScope::WatchRecovery).await?;
+    plan.stats.skipped_intake_count = skipped;
+    record_reload_progress(core, |progress| {
+        *progress = plan.stats.into_diagnostics(
+            "hashing",
+            true,
+            core.shared_reload_pending.load(Ordering::Acquire),
+        );
+    });
+    anyhow::ensure!(
+        hash_reload_targets(core, plan.to_hash).await,
+        "watched-root payload verification was incomplete"
+    );
+    anyhow::ensure!(
+        core.lifecycle_state_name() == "running",
+        "daemon is closing"
+    );
+
+    let metadata = core.metadata_store.clone();
+    let mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
+    let changed = tokio::task::spawn_blocking(move || {
+        let _mutation = mutation;
+        anyhow::ensure!(
+            watched_root_identity(&path)? == identity,
+            "watched-root directory changed during recovery"
+        );
+        metadata.recover_watched_root_memberships(&path, &watermark, members)
+    })
+    .await??;
+    for reused in plan.reused_shares {
+        register_monitor_shared_hash(
+            core,
+            reused.source_path,
+            &reused.file_hash,
+            reused.source_fingerprint,
+        )
+        .await;
+    }
+    record_reload_progress(core, |progress| progress.phase = "rebuilding".into());
+    // Membership is authoritative even if closing interrupts cache refresh.
+    // Startup reconstructs it from the same durable eligibility state.
+    for hash in changed {
+        if core.lifecycle_state_name() != "running" {
+            break;
+        }
+        if let Err(error) = core
+            .ed2k_transfers
+            .refresh_shared_catalog_entry(&Ed2kHash::from_bytes(hash).to_string())
+            .await
+        {
+            // The committed membership revision will not be repeated by the
+            // next walk. Repair publication from the durable catalog now.
+            tracing::warn!(root_id = id, %error, "watch recovery catalog refresh failed");
+            let running = core.clone();
+            core.ed2k_transfers
+                .refresh_complete_shared_catalog_while(move || {
+                    running.lifecycle_state_name() == "running"
+                })
+                .await?;
+            break;
+        }
+    }
+    core.queue_ed2k_shared_catalog_publish();
+    Ok(())
+}
+
+fn watched_root_identity(path: &Path) -> Result<NativeDirectoryScanIdentity> {
+    native_directory_scan_identity(&long_path(path)).context("watched-root identity unavailable")
+}

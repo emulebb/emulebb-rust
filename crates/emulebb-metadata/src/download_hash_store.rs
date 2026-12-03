@@ -37,7 +37,7 @@ impl MetadataStore {
             .query_row(
                 "SELECT expected_size_bytes,part_size_bytes FROM download_jobs
              WHERE id=?1 AND execution_generation=?2 AND intent='started'
-               AND removed_at_s IS NULL AND terminal_completed_at_s IS NULL
+               AND removed_at_s IS NULL AND finalized_at_s IS NULL
                AND delete_requested_at_s IS NULL AND delivery_state='pending'
                AND NOT EXISTS(SELECT 1 FROM download_retirements WHERE job_id=?1)",
                 params![token.job_id, i64::try_from(token.generation)?],
@@ -111,15 +111,6 @@ impl MetadataStore {
             !state.acquired || state.identity.root.is_some(),
             "AICH parts require authority"
         );
-        if let Some(origin) = state.identity.origin.as_deref() {
-            ensure!(
-                matches!(
-                    origin,
-                    "local_computed" | "stock_import" | "operator_link" | "network_consensus"
-                ),
-                "invalid AICH origin"
-            );
-        }
         for hash in &state.hashes {
             ensure!(
                 hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -131,7 +122,7 @@ impl MetadataStore {
         let current:Option<(Vec<u8>,u64,u64)>=tx.query_row(
             "SELECT k.ed2k_hash,j.expected_size_bytes,j.part_size_bytes FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
              WHERE j.id=?1 AND j.execution_generation=?2 AND j.aich_trust_generation=?3 AND j.intent='started'
-             AND j.removed_at_s IS NULL AND j.terminal_completed_at_s IS NULL AND j.delete_requested_at_s IS NULL
+             AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL AND j.delete_requested_at_s IS NULL
              AND j.delivery_state='pending' AND NOT EXISTS(SELECT 1 FROM download_retirements WHERE job_id=j.id)",
             params![token.job_id,i64::try_from(token.generation)?,i64::try_from(expected_generation)?],
             |row|Ok((row.get(0)?,crate::sql_value::unsigned(row,1)?,crate::sql_value::unsigned(row,2)?))).optional()?;
@@ -195,7 +186,7 @@ mod tests {
         let state = || MetadataDownloadAichState {
             identity: crate::MetadataTransferAichIdentity {
                 root: Some("11".repeat(20)),
-                origin: Some("operator_link".into()),
+                origin: Some(crate::Ed2kAichRootOrigin::OperatorLink),
                 generation: 1,
             },
             acquired: true,

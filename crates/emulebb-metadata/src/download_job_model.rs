@@ -160,7 +160,7 @@ pub struct DownloadJobRecord {
     pub delivery_state: crate::MetadataTransferDeliveryState,
     pub created_at_s: i64,
     pub updated_at_s: i64,
-    pub completed_at_s: Option<i64>,
+    pub finalized_at_s: Option<i64>,
     pub removed_at_s: Option<i64>,
     pub internal_storage_retired: bool,
 }
@@ -176,7 +176,7 @@ impl DownloadJobRecord {
     /// complete after internal pieces are retired; unknown totals have no fraction.
     pub fn progress(&self) -> Option<f64> {
         let size = self.expected_size_bytes.filter(|size| *size > 0)?;
-        Some(if self.completed_at_s.is_some() {
+        Some(if self.finalized_at_s.is_some() {
             1.0
         } else {
             self.checkpointed_bytes as f64 / size as f64

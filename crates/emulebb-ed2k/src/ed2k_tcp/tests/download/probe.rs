@@ -136,7 +136,10 @@ async fn accepted_probe_preserves_listener_ownership_without_hydration_or_payloa
         match (mode, result) {
             (0, Ok(AcceptedFileProbeOutcome::Available(prepared))) => {
                 assert_eq!(prepared.availability().user_hash, [0x42; 16]);
-                assert_eq!(prepared.availability().available_parts, [true, false]);
+                assert_eq!(
+                    prepared.availability().available_parts.as_slice(),
+                    [true, false]
+                );
                 let other = runtime.try_admit_source_probe().unwrap();
                 assert!(
                     runtime.try_admit_source_probe().is_none(),
@@ -157,7 +160,10 @@ async fn accepted_probe_preserves_listener_ownership_without_hydration_or_payloa
                 page.status,
                 crate::ed2k_tcp::browse::requests::PeerBrowseStatus::Complete
             );
-            assert!(browse.supports(Some([0x42; 16]), peer_addr));
+            assert_eq!(
+                browse.peer_state(Some([0x42; 16]), peer_addr),
+                (true, false)
+            );
         }
         assert_eq!(
             runtime.download_resource_snapshot().resident_bytes,
@@ -399,6 +405,7 @@ fn options<'request>(
         egress_route: crate::networking::EgressRoute::StrictInterface,
         peer: source,
         hello_identity: peer_hello_identity(),
+        server_state: None,
         secure_ident: Arc::clone(secure),
         transfer_runtime: Arc::clone(runtime),
         job_token: None,
@@ -406,6 +413,41 @@ fn options<'request>(
         verified_parts: &[],
         timeout: Duration::from_secs(3),
     }
+}
+
+#[tokio::test]
+async fn outbound_probe_signs_secure_ident_v2_with_the_server_assignment() {
+    let root = unique_test_dir("secure-ident-v2-outbound-probe");
+    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let secure = test_peer_secure_ident();
+    let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let source = source(addr);
+    let assigned_ip = Ipv4Addr::new(203, 0, 113, 9);
+    let server_state = Arc::new(RwLock::new(Ed2kServerState {
+        connected: true,
+        client_id: Some(u32::from_le_bytes(assigned_ip.octets())),
+        ..Default::default()
+    }));
+    let mut options = options(&runtime, &source, &secure);
+    options.server_state = Some(server_state);
+    let peer = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLO).await;
+        let mut hello = test_peer_hello(addr);
+        super::super::common::advertise_secure_ident_v2_only(&mut hello);
+        stream.write_all(&hello).await.unwrap();
+        super::super::common::challenge_high_id_v2_signature(&mut stream, assigned_ip).await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(probe_file_from_peer(options), peer)
+    })
+    .await
+    .unwrap();
+    assert!(
+        result.is_err(),
+        "peer closes before returning file availability"
+    );
 }
 
 #[tokio::test]
@@ -466,7 +508,7 @@ async fn probe_observes_peer_status_without_job_storage_or_payload_requests() {
     };
     let status = prepared.availability();
     assert_eq!(status.user_hash, [0x42; 16]);
-    assert_eq!(status.available_parts, [true, false]);
+    assert_eq!(status.available_parts.as_slice(), [true, false]);
     assert_eq!(status.file_name.as_deref(), Some("Sample Probe.bin"));
     assert_eq!(runtime.download_resource_snapshot().connections, 1);
     drop(prepared);
@@ -742,6 +784,145 @@ async fn prepared_peer_download_with_envelope(envelope: u8) {
 }
 
 #[tokio::test]
+async fn prepared_rare_part_is_the_first_request_parts_offset() {
+    for promote_rare in [false, true] {
+        let root = unique_test_dir("prepared-rare-part-first-request");
+        let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+        let secure = test_peer_secure_ident();
+        let size = 2 * ED2K_PART_SIZE + 1;
+        let hashes = [[0x10; 16], [0x11; 16], [0x12; 16]];
+        let mut master = Md4::new();
+        for part in hashes {
+            master.update(part);
+        }
+        let hash = Ed2kHash::from_bytes(master.finalize().into());
+        let job = crate::ed2k_transfer::test_support::admit_download_job(
+            &runtime,
+            hash,
+            "Sample.bin".into(),
+            size,
+        );
+
+        // Only the selected socket carries both full parts. The other peer
+        // contributes a real probe reply for part zero and then disconnects.
+        let mut selected = None;
+        for (identity, status, selected_peer) in
+            [([0x41; 16], 0b001, false), ([0x42; 16], 0b011, true)]
+        {
+            let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut source = source(addr);
+            source.file_hash = hash;
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(read_packet(&mut stream).await[5], OP_HELLO);
+                stream
+                    .write_all(&test_peer_hello_with_obfuscation(addr, identity, false))
+                    .await
+                    .unwrap();
+                assert_eq!(read_packet(&mut stream).await[5], OP_SECIDENTSTATE);
+                let request = read_packet(&mut stream).await;
+                assert_startup_multipacket_ext2_with_source_exchange(
+                    request[0],
+                    request[5],
+                    &request[6..],
+                    &hash,
+                    size,
+                    true,
+                    false,
+                );
+                let answer = crate::ed2k_tcp::encode_multipacket_ext2_answer(
+                    &Ed2kFileIdentifier {
+                        file_hash: hash,
+                        file_size: Some(size),
+                        aich_root: None,
+                    },
+                    "Sample.bin",
+                    crate::ed2k_string::Ed2kStringEncoding::Utf8,
+                    true,
+                    Some(&[3, 0, status]),
+                )
+                .unwrap();
+                stream.write_all(&answer).await.unwrap();
+                if selected_peer {
+                    let (requested_hash, ranges) =
+                        accept_upload_and_read_parts_request(&mut stream, false).await;
+                    assert_eq!(requested_hash, hash);
+                    assert_eq!(
+                        ranges.first().map(|range| range.0),
+                        Some(if promote_rare { ED2K_PART_SIZE } else { 0 }),
+                    );
+                } else {
+                    let mut byte = [0];
+                    assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+                }
+            });
+            let mut input = options(&runtime, &source, &secure);
+            input.file_size = size;
+            input.job_token = Some(job.token);
+            let Ed2kPeerProbeOutcome::Available(prepared) =
+                probe_file_from_peer(input).await.unwrap()
+            else {
+                panic!("expected prepared availability report");
+            };
+            prepared.remember_availability(job.token).await.unwrap();
+            if selected_peer {
+                selected = Some((prepared, server));
+            } else {
+                drop(prepared);
+                server.await.unwrap();
+            }
+        }
+        let (mut prepared, server) = selected.unwrap();
+        let availability = prepared.availability();
+        let opportunity = runtime
+            .download_live_source_rare_opportunity(
+                job.token,
+                size,
+                availability.peer,
+                availability.user_hash,
+                Arc::clone(&availability.available_parts),
+                availability.observed_at,
+            )
+            .await
+            .unwrap();
+        assert!(opportunity.is_some());
+        if promote_rare {
+            prepared.set_rare_opportunity(opportunity);
+        }
+
+        let selected = runtime
+            .begin_download_job_execution(job.token, None)
+            .await
+            .unwrap();
+        let token = selected.as_ref().unwrap().token;
+        drop(selected);
+        let execution =
+            crate::ed2k_transfer::new_transfer_job(token, hash, "Sample.bin".into(), size);
+        drop(runtime.ensure_job(&execution).await.unwrap());
+        drop(
+            runtime
+                .store_md4_hashset(token, hashes.to_vec())
+                .await
+                .unwrap(),
+        );
+        let outcome = prepared
+            .download(Ed2kPreparedDownloadOptions {
+                job_token: token,
+                timeout: Duration::from_secs(3),
+                current_source_count: usize::MAX,
+                upload_context: None,
+                established_context: None,
+                reask_register: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn prepared_status_is_applied_before_cached_hashes_can_join_the_queue() {
     let root = unique_test_dir("prepared-peer-no-needed-parts");
     let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
@@ -808,7 +989,7 @@ async fn prepared_status_is_applied_before_cached_hashes_can_join_the_queue() {
     else {
         panic!("missing prepared peer")
     };
-    assert_eq!(prepared.availability().available_parts, [false]);
+    assert_eq!(prepared.availability().available_parts.as_slice(), [false]);
     let result = prepared
         .download(Ed2kPreparedDownloadOptions {
             job_token: job.token,

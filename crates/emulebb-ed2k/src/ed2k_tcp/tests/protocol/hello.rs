@@ -515,14 +515,14 @@ fn emule_info_advertises_stock_comments_but_not_preview() {
 fn emule_info_decode_preserves_stock_capability_tags() {
     let packet = encode_emule_info_request(41000);
     let profile = decode_emule_info_profile(&packet[6..]).unwrap();
+    let mut requests = crate::ed2k_tcp::hello::ExtendedRequestNegotiation::default();
+    requests.apply_info(&profile);
 
     assert_eq!(profile.data_compression_version, Some(1));
-    assert_eq!(profile.udp_version, 4);
-    assert_eq!(profile.udp_port, 41000);
-    assert_eq!(profile.source_exchange_version, 0);
-    assert!(!profile.supports_source_exchange);
+    assert_eq!(profile.udp_version, Some(4));
+    assert_eq!(profile.udp_port_update(requests), Some(41000));
+    assert_eq!(profile.source_exchange_version_update(requests), Some(0));
     assert_eq!(profile.extended_requests_version, Some(2));
-    assert!(profile.accepts_comments);
     assert_eq!(profile.secure_ident, Some(3));
     assert!(!profile.supports_preview);
 }

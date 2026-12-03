@@ -11,9 +11,9 @@ use tracing::debug;
 use super::packet_info::{
     is_publish_opcode, opcode_name, outbound_transport_reason, targeted_request_reply,
 };
-use super::{PendingEntry, ReceivedKadPacket, RpcInner, RpcManager, RpcWorkClass};
+use super::{KadReplyTarget, PendingEntry, ReceivedKadPacket, RpcInner, RpcManager, RpcWorkClass};
 use crate::error::NetError;
-use crate::obfuscation::{ObfuscationLayer, OutboundKadEncryptionMode};
+use crate::obfuscation::{ObfuscationLayer, OutboundKadEncryptionInfo, OutboundKadEncryptionMode};
 use crate::rate_limit::RateLimiter;
 use crate::wire_dump::{KadUdpDumpSummary, KadUdpOutcome, dump_kad_udp_packet};
 
@@ -298,15 +298,32 @@ impl RpcManager {
         response: &ReceivedKadPacket,
         work_class: RpcWorkClass,
     ) -> Result<(), NetError> {
-        let Some(key) = response.sender_verify_key.filter(|&key| key != 0) else {
+        let target = response.reply_target();
+        if target.receiver_key.is_none() {
             return Ok(());
-        };
+        }
+        match self
+            .send_reply(target, &KadPacket::PublishResAck, work_class)
+            .await
+        {
+            Err(NetError::RequestCancelled) => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Send a Kad reply using the admitted packet's address and crypt evidence.
+    pub async fn send_reply(
+        &self,
+        target: KadReplyTarget,
+        packet: &KadPacket,
+        work_class: RpcWorkClass,
+    ) -> Result<(), NetError> {
         self.send_with_class_for_request(
-            response.from,
-            &KadPacket::PublishResAck,
+            target.addr,
+            packet,
             work_class,
             None,
-            Some((key, response.key_epoch)),
+            Some(target),
             &|| true,
         )
         .await
@@ -318,7 +335,7 @@ impl RpcManager {
         packet: &KadPacket,
         work_class: RpcWorkClass,
         request_id: Option<u64>,
-        reply_key: Option<(u32, u64)>,
+        reply: Option<KadReplyTarget>,
         may_dispatch: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<(), NetError> {
         if !self.kad_enabled() {
@@ -372,21 +389,35 @@ impl RpcManager {
                 return Err(error.into());
             }
         };
-        let mut outbound = self
-            .inner
-            .obfuscation
-            .inspect_outbound(addr, packet.opcode());
-        if let Some((key, epoch)) = reply_key {
-            let IpAddr::V4(ip) = addr.ip() else {
-                return Ok(());
-            };
-            if self.inner.obfuscation.peer_key_epoch() != epoch {
-                return Ok(());
+        let obfuscation = &self.inner.obfuscation;
+        let outbound = if let Some(reply) = reply {
+            if reply
+                .key_epoch
+                .is_some_and(|epoch| epoch != obfuscation.peer_key_epoch())
+            {
+                return Err(NetError::RequestCancelled);
             }
-            outbound.mode = OutboundKadEncryptionMode::ReceiverVerifyKey;
-            outbound.receiver_verify_key = Some(key);
-            outbound.sender_verify_key = Some(self.inner.obfuscation.verify_key_for_ip(ip));
-        }
+            let (mode, sender_verify_key) = match addr.ip() {
+                IpAddr::V4(ip) if obfuscation.is_enabled() && reply.node_id.is_some() => (
+                    OutboundKadEncryptionMode::NodeId,
+                    Some(obfuscation.verify_key_for_ip(ip)),
+                ),
+                IpAddr::V4(ip) if obfuscation.is_enabled() && reply.receiver_key.is_some() => (
+                    OutboundKadEncryptionMode::ReceiverVerifyKey,
+                    Some(obfuscation.verify_key_for_ip(ip)),
+                ),
+                _ => (OutboundKadEncryptionMode::Plaintext, None),
+            };
+            OutboundKadEncryptionInfo {
+                mode,
+                peer_node_id: reply.node_id,
+                peer_kad_version: None,
+                receiver_verify_key: reply.receiver_key,
+                sender_verify_key,
+            }
+        } else {
+            obfuscation.inspect_outbound(addr, packet.opcode())
+        };
         debug!(
             "kad send opcode={} to={} mode={} reason={} peer_version={} receiver_verify_key={} sender_verify_key={} peer_node_id={}",
             opcode_name(packet.opcode()),

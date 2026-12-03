@@ -41,7 +41,9 @@ impl AcceptedFilePreparation {
     pub(in crate::ed2k_tcp) fn into_session(
         mut self: Box<Self>,
         source_exchange_allowed: bool,
+        opportunity: Option<crate::ed2k_transfer::Ed2kRarePartOpportunity>,
     ) -> (PreparedDownloadSession, DownloadConnectionState) {
+        self.metadata.state.rare_opportunity = opportunity;
         self.metadata.state.startup_file_requests_sent = true;
         self.metadata.state.source_exchange_allowed = source_exchange_allowed;
         let connection = self.metadata.state.connection_state();

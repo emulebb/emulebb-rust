@@ -251,15 +251,47 @@ impl EmulebbCore {
 
     /// Clear a server's failure count after a successful connect (eMule resets the
     /// count on a successful response/connect).
-    pub(crate) async fn note_ed2k_server_connect_succeeded(&self, endpoint: &str) {
+    pub(crate) async fn note_ed2k_server_connect_succeeded(
+        &self,
+        endpoint: &str,
+        obfuscation_tcp_port: Option<u16>,
+    ) {
         let _server_mutation = self.server_mutation_gate.lock().await;
         let Some(stored_endpoint) = self.resolve_server_event_endpoint(endpoint).await else {
             return;
         };
-        let mut state = self.state.lock().await;
-        state.server_fail_counts.remove(&stored_endpoint);
-        if let Some(server) = state.servers.get_mut(&stored_endpoint) {
-            server.failed_count = 0;
+        {
+            let mut state = self.state.lock().await;
+            state.server_fail_counts.remove(&stored_endpoint);
+            if let Some(server) = state.servers.get_mut(&stored_endpoint) {
+                server.failed_count = 0;
+                if server.obfuscation_tcp_port == obfuscation_tcp_port {
+                    return;
+                }
+            }
+        }
+        let Some(port) = obfuscation_tcp_port else {
+            return;
+        };
+        let Some(mut server) = self.server(&stored_endpoint).await else {
+            return;
+        };
+        server.obfuscation_tcp_port = Some(port);
+        if let Err(error) =
+            profile_state::persist_server(&self.metadata_store, &server, server.enabled)
+        {
+            tracing::warn!(
+                "failed to persist ED2K server TCP obfuscation port for {stored_endpoint}: {error}"
+            );
+            return;
+        }
+        self.state
+            .lock()
+            .await
+            .servers
+            .insert(stored_endpoint, server);
+        if let Err(error) = self.refresh_ed2k_server_connect_plan().await {
+            tracing::warn!("failed to refresh ED2K server plan after obfuscated login: {error}");
         }
     }
 
@@ -331,7 +363,7 @@ impl EmulebbCore {
         udp_flags: u32,
         udp_key: u32,
         udp_key_ip: u32,
-        obfuscation_port_tcp: u16,
+        obfuscation_port_tcp: Option<u16>,
         obfuscation_port_udp: u16,
     ) -> Option<String> {
         let _server_mutation = self.server_mutation_gate.lock().await;
@@ -347,7 +379,9 @@ impl EmulebbCore {
         server.udp_flags = (udp_flags != 0).then_some(udp_flags);
         server.udp_key = (udp_key != 0).then_some(udp_key);
         server.udp_key_ip = (udp_key_ip != 0).then_some(udp_key_ip);
-        server.obfuscation_tcp_port = (obfuscation_port_tcp != 0).then_some(obfuscation_port_tcp);
+        if let Some(port) = obfuscation_port_tcp {
+            server.obfuscation_tcp_port = (port != 0).then_some(port);
+        }
         server.obfuscation_udp_port = (obfuscation_port_udp != 0).then_some(obfuscation_port_udp);
         let enabled = !self
             .state

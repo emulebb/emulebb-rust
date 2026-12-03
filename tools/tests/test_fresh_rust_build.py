@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import importlib.util
 import argparse
+import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -18,52 +19,108 @@ FRESH_BUILD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(FRESH_BUILD)
 
 
-def test_stage_release_outputs_copies_cargo_pdb_under_staged_exe_name(tmp_path: Path) -> None:
-    release_dir = tmp_path / "target" / "release"
-    stage_dir = tmp_path / "stage"
-    release_dir.mkdir(parents=True)
-    exe = release_dir / "emulebb-rust-diagnostics.exe"
-    pdb = release_dir / "emulebb_rust_diagnostics.pdb"
-    exe.write_bytes(b"exe")
-    pdb.write_bytes(b"pdb")
+class TestFreshBuildArtifacts(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_path = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
-    FRESH_BUILD.stage_release_outputs({"emulebb-rust-diagnostics": exe}, stage_dir)
+    @mock.patch.object(FRESH_BUILD, "EXE_SUFFIX", ".exe")
+    def test_stage_release_outputs_copies_cargo_pdb_under_staged_exe_name(self) -> None:
+        tmp_path = self.tmp_path
+        release_dir = tmp_path / "target" / "release"
+        stage_dir = tmp_path / "stage"
+        release_dir.mkdir(parents=True)
+        exe = release_dir / "emulebb-rust-diagnostics.exe"
+        pdb = release_dir / "emulebb_rust_diagnostics.pdb"
+        exe.write_bytes(b"exe")
+        pdb.write_bytes(b"pdb")
 
-    assert (stage_dir / "emulebb-rust-diagnostics.exe").read_bytes() == b"exe"
-    assert (stage_dir / "emulebb-rust-diagnostics.pdb").read_bytes() == b"pdb"
-    assert (stage_dir / "emulebb_rust_diagnostics.pdb").read_bytes() == b"pdb"
+        FRESH_BUILD.stage_release_outputs({"emulebb-rust-diagnostics": exe}, stage_dir)
 
+        self.assertEqual((stage_dir / "emulebb-rust-diagnostics.exe").read_bytes(), b"exe")
+        self.assertEqual((stage_dir / "emulebb-rust-diagnostics.pdb").read_bytes(), b"pdb")
+        self.assertEqual((stage_dir / "emulebb_rust_diagnostics.pdb").read_bytes(), b"pdb")
 
-def test_remove_profile_outputs_removes_stale_staged_and_cargo_pdb_names(tmp_path: Path) -> None:
-    for name in (
-        "emulebb-rust-diagnostics.exe",
-        "emulebb-rust-diagnostics.pdb",
-        "emulebb_rust_diagnostics.pdb",
-    ):
-        (tmp_path / name).write_bytes(b"old")
+    @mock.patch.object(FRESH_BUILD, "EXE_SUFFIX", ".exe")
+    def test_remove_profile_outputs_removes_stale_staged_and_cargo_pdb_names(self) -> None:
+        tmp_path = self.tmp_path
+        for name in (
+            "emulebb-rust-diagnostics.exe",
+            "emulebb-rust-diagnostics.pdb",
+            "emulebb_rust_diagnostics.pdb",
+        ):
+            (tmp_path / name).write_bytes(b"old")
 
-    FRESH_BUILD.remove_profile_outputs(tmp_path, ("emulebb-rust-diagnostics",))
+        FRESH_BUILD.remove_profile_outputs(tmp_path, ("emulebb-rust-diagnostics",))
 
-    assert not (tmp_path / "emulebb-rust-diagnostics.exe").exists()
-    assert not (tmp_path / "emulebb-rust-diagnostics.pdb").exists()
-    assert not (tmp_path / "emulebb_rust_diagnostics.pdb").exists()
+        self.assertFalse((tmp_path / "emulebb-rust-diagnostics.exe").exists())
+        self.assertFalse((tmp_path / "emulebb-rust-diagnostics.pdb").exists())
+        self.assertFalse((tmp_path / "emulebb_rust_diagnostics.pdb").exists())
 
+    def test_remove_stale_release_stage_artifacts_prunes_dead_slint_ui(self) -> None:
+        tmp_path = self.tmp_path
+        for name in (
+            "emulebb-rust-ui.exe",
+            "emulebb-rust-ui.pdb",
+            "emulebb_rust_ui.pdb",
+            "emulebb-rust.exe",
+        ):
+            (tmp_path / name).write_bytes(b"old")
 
-def test_remove_stale_release_stage_artifacts_prunes_dead_slint_ui(tmp_path: Path) -> None:
-    for name in (
-        "emulebb-rust-ui.exe",
-        "emulebb-rust-ui.pdb",
-        "emulebb_rust_ui.pdb",
-        "emulebb-rust.exe",
-    ):
-        (tmp_path / name).write_bytes(b"old")
+        FRESH_BUILD.remove_stale_release_stage_artifacts(tmp_path)
 
-    FRESH_BUILD.remove_stale_release_stage_artifacts(tmp_path)
+        self.assertFalse((tmp_path / "emulebb-rust-ui.exe").exists())
+        self.assertFalse((tmp_path / "emulebb-rust-ui.pdb").exists())
+        self.assertFalse((tmp_path / "emulebb_rust_ui.pdb").exists())
+        self.assertTrue((tmp_path / "emulebb-rust.exe").exists())
 
-    assert not (tmp_path / "emulebb-rust-ui.exe").exists()
-    assert not (tmp_path / "emulebb-rust-ui.pdb").exists()
-    assert not (tmp_path / "emulebb_rust_ui.pdb").exists()
-    assert (tmp_path / "emulebb-rust.exe").exists()
+    def test_linked_runtime_probe_binds_version_to_executable_bytes(self) -> None:
+        tmp_path = self.tmp_path
+        executable = tmp_path / FRESH_BUILD.executable_name("emulebb-rust")
+        executable.write_bytes(b"synthetic executable")
+        result = mock.Mock(stdout=b'{"sqliteRuntimeVersion":"3.54.1"}\n')
+        env = {"SYNTHETIC_BUILD_ENV": "omitted from receipt"}
+        with mock.patch.object(FRESH_BUILD.subprocess, "run", return_value=result) as run:
+            self.assertEqual(FRESH_BUILD.linked_runtime_artifact("release", executable, env), {
+                "profile": "release",
+                "artifact": executable.name,
+                "sha256": hashlib.sha256(b"synthetic executable").hexdigest(),
+                "sqliteRuntimeVersion": "3.54.1",
+            })
+        run.assert_called_once_with(
+            [str(executable), "build-info"], cwd=FRESH_BUILD.ROOT, env=env,
+            capture_output=True, check=True, timeout=20,
+        )
+
+    def test_linked_runtime_probe_rejects_invalid_output(self) -> None:
+        executable = self.tmp_path / FRESH_BUILD.executable_name("emulebb-rust")
+        executable.write_bytes(b"synthetic executable")
+        cases = (
+            (b"invalid-json", "Invalid SQLite build-info response"),
+            (b'{"sqliteRuntimeVersion":"3.54.1","unexpected":true}', "Invalid SQLite build-info response"),
+            (b'{"sqliteRuntimeVersion":3}', "Invalid linked SQLite version"),
+            (b'{"sqliteRuntimeVersion":"3.054.1"}', "Invalid linked SQLite version"),
+            (b'{"sqliteRuntimeVersion":"3.54.1000"}', "Invalid linked SQLite version"),
+            (b" " * 129, "response exceeds the output limit"),
+        )
+        for stdout, error in cases:
+            with self.subTest(stdout=stdout):
+                result = mock.Mock(stdout=stdout)
+                with (mock.patch.object(FRESH_BUILD.subprocess, "run", return_value=result),
+                      self.assertRaisesRegex(RuntimeError, error)):
+                    FRESH_BUILD.linked_runtime_artifact("release", executable, {})
+
+    def test_linked_runtime_probe_refuses_changed_executable(self) -> None:
+        tmp_path = self.tmp_path
+        executable = tmp_path / FRESH_BUILD.executable_name("emulebb-rust")
+        executable.write_bytes(b"before")
+
+        def probe(*_args, **_kwargs):
+            executable.write_bytes(b"after")
+            return mock.Mock(stdout=b'{"sqliteRuntimeVersion":"3.54.1"}\n')
+
+        with (mock.patch.object(FRESH_BUILD.subprocess, "run", side_effect=probe),
+              self.assertRaisesRegex(RuntimeError, "Executable changed during SQLite build-info probe")):
+            FRESH_BUILD.linked_runtime_artifact("release", executable, {})
 
 
 class TestRegisteredRuntimeStage(unittest.TestCase):
@@ -159,13 +216,36 @@ class TestRegisteredRuntimeStage(unittest.TestCase):
             output = Path(directory)
             args = argparse.Namespace(force_rebuild=False, webui_dist=output / "built-ui")
             webui = mock.Mock()
+            debug = output / "target" / "debug" / FRESH_BUILD.executable_name("emulebb-rust")
+            release = output / "target" / "release" / FRESH_BUILD.executable_name("emulebb-rust")
+            diagnostics = release.with_name(FRESH_BUILD.executable_name("emulebb-rust-diagnostics"))
+            env = {"EMULEBB_WORKSPACE_OUTPUT_ROOT": str(output)}
+
+            def probe(profile, artifact, _env):
+                return {"profile": profile, "artifact": artifact.name, "sha256": "c" * 64,
+                        "sqliteRuntimeVersion": "3.54.1"}
+
             with (mock.patch.dict("sys.modules", {"build_webui": webui}),
                   mock.patch.object(FRESH_BUILD, "run") as run,
-                  mock.patch.object(FRESH_BUILD, "verify_profile_outputs", return_value={}),
+                  mock.patch.object(FRESH_BUILD, "verify_profile_outputs", side_effect=[
+                      {"emulebb-rust": debug},
+                      {"emulebb-rust": release, "emulebb-rust-diagnostics": diagnostics},
+                  ]),
+                  mock.patch.object(FRESH_BUILD, "linked_runtime_artifact", side_effect=probe) as invoke_probe,
                   mock.patch.object(FRESH_BUILD, "stage_release_outputs"),
                   mock.patch.object(FRESH_BUILD, "remove_profile_outputs"),
                   mock.patch.object(FRESH_BUILD, "remove_stale_release_stage_artifacts")):
-                FRESH_BUILD.build_workspace({"EMULEBB_WORKSPACE_OUTPUT_ROOT": str(output)},
-                                            output / "target", output / "pending/bin", args)
+                FRESH_BUILD.build_workspace(env, output / "target", output / "pending/bin", args)
             self.assertEqual(run.call_count, 3)
+            self.assertEqual(invoke_probe.call_args_list, [
+                mock.call("debug", debug, env),
+                mock.call("release", release, env),
+                mock.call("release", diagnostics, env),
+            ])
+            report = output / "reports" / "ci-environment" / "linked-runtime.json"
+            self.assertEqual(json.loads(report.read_text(encoding="utf-8")), {
+                "schema": "emulebb.rust.linked-runtime/1",
+                "artifacts": [probe("debug", debug, env), probe("release", release, env),
+                              probe("release", diagnostics, env)],
+            })
             webui.stage_dist.assert_called_once_with(args.webui_dist, output / "pending/bin/webui", output)

@@ -84,11 +84,12 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
             source,
             crate::download_preparation::DownloadPreparation::Direct(_)
         ));
-        let entry = ReadyDownload {
+        let mut entry = ReadyDownload {
             guard,
             source,
             remaining_bytes: payload.len() as u64,
             rare: false,
+            useful_sources: 0,
         };
         entry.guard.mark_ready(entry.deadline());
         if index == 1 {
@@ -106,10 +107,11 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
                     },
                     payload.len() as u64,
                     vec![true],
+                    std::time::Instant::now(),
                 )
                 .await
                 .unwrap();
-            assert!(!core.ready_source_is_rare(&entry).await);
+            assert!(!core.prepare_ready_source_opportunity(&mut entry).await);
         }
         ready.push(entry);
         files.push((id, hash, payload));
@@ -223,7 +225,7 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
         .unwrap();
     assert!(verified.payload_verified);
     assert!(
-        verified.completed_at_s.is_none(),
+        verified.finalized_at_s.is_none(),
         "output delivery is still held"
     );
     drop(verified);

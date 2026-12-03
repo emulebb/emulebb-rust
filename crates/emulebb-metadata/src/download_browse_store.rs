@@ -61,7 +61,7 @@ impl MetadataStore {
             .query_row(
                 "SELECT expected_size_bytes,part_size_bytes FROM download_jobs
             WHERE id=?1 AND execution_generation=?2 AND intent='started'
-            AND removed_at_s IS NULL AND terminal_completed_at_s IS NULL
+            AND removed_at_s IS NULL AND finalized_at_s IS NULL
             AND delete_requested_at_s IS NULL AND storage_failure_code IS NULL
             AND internal_storage_retired=0 AND expected_size_bytes>0",
                 params![token.job_id, i64::try_from(token.generation)?],

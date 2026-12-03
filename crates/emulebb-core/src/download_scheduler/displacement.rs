@@ -1,40 +1,63 @@
 //! One rare-opportunity displacement, with actual owner retirement accounting.
 use super::*;
+use crate::download_preparation::DownloadPreparation;
+use emulebb_ed2k::ed2k_transfer::Ed2kRarePartOpportunity;
 use emulebb_metadata::JobToken;
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 impl EmulebbCore {
-    pub(super) async fn ready_source_is_rare(&self, entry: &ReadyDownload) -> bool {
-        use crate::download_preparation::DownloadPreparation;
-        let result = match &entry.source {
+    async fn ready_source_opportunity(
+        &self,
+        entry: &ReadyDownload,
+    ) -> Option<Ed2kRarePartOpportunity> {
+        let (file_size, peer, user_hash, available_parts, observed_at) = match &entry.source {
             DownloadPreparation::Direct(source) => {
-                self.ed2k_transfers
-                    .download_source_has_rare_part(
-                        entry.guard.token(),
-                        source.peer.availability().user_hash,
-                    )
-                    .await
+                let availability = source.peer.availability();
+                (
+                    source.peer.file_size(),
+                    availability.peer,
+                    availability.user_hash,
+                    Arc::clone(&availability.available_parts),
+                    availability.observed_at,
+                )
             }
-            DownloadPreparation::Callback(source) => {
-                self.ed2k_transfers
-                    .download_live_source_has_rare_part(
-                        entry.guard.token(),
-                        source.file_size,
-                        source.user_hash,
-                        std::sync::Arc::clone(&source.available_parts),
-                        source.observed_at,
-                    )
-                    .await
-            }
-            _ => Ok(false),
+            DownloadPreparation::Callback(source) => (
+                source.file_size,
+                source.peer,
+                source.user_hash,
+                Arc::clone(&source.available_parts),
+                source.observed_at,
+            ),
+            _ => return None,
         };
-        match result {
-            Ok(rare) => rare,
+        match self
+            .ed2k_transfers
+            .download_live_source_rare_opportunity(
+                entry.guard.token(),
+                file_size,
+                peer,
+                user_hash,
+                available_parts,
+                observed_at,
+            )
+            .await
+        {
+            Ok(opportunity) => opportunity,
             Err(error) => {
                 tracing::debug!(job_id=%entry.guard.token().job_id,%error,"ready scarcity observation unavailable");
-                false
+                None
             }
         }
+    }
+
+    pub(super) async fn prepare_ready_source_opportunity(&self, entry: &mut ReadyDownload) -> bool {
+        let opportunity = self.ready_source_opportunity(entry).await;
+        match &mut entry.source {
+            DownloadPreparation::Direct(source) => source.peer.set_rare_opportunity(opportunity),
+            DownloadPreparation::Callback(source) => source.rare_opportunity = opportunity,
+            _ => {}
+        }
+        opportunity.is_some()
     }
 
     pub(super) async fn displace_ordinary_download(
@@ -78,7 +101,13 @@ impl EmulebbCore {
         let Some((_, token, bytes)) = candidate else {
             return;
         };
-        if !self.ready_source_is_rare(ready).await
+        let prepared_opportunity = match &ready.source {
+            DownloadPreparation::Direct(source) => source.peer.rare_opportunity(),
+            DownloadPreparation::Callback(source) => source.rare_opportunity,
+            _ => None,
+        };
+        if prepared_opportunity.is_none()
+            || self.ready_source_opportunity(ready).await != prepared_opportunity
             || shutdown.is_cancelled()
             || ready.guard.cancellation().is_cancelled()
             || ready

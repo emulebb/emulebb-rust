@@ -240,13 +240,12 @@ pub(super) fn encode_emule_info_answer(kad_udp_port: u16) -> Vec<u8> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct DecodedEmuleInfoProfile {
     pub(super) data_compression_version: Option<u8>,
-    pub(super) udp_version: u8,
-    pub(super) udp_port: u16,
-    pub(super) source_exchange_version: u8,
-    pub(super) supports_source_exchange: bool,
+    pub(super) udp_version: Option<u8>,
+    udp_port: Option<u16>,
+    source_exchange_version: Option<u8>,
     pub(super) extended_requests_version: Option<u8>,
-    supported_protocol: bool,
-    pub(super) accepts_comments: bool,
+    pub(super) supported_protocol: bool,
+    accept_comment_version: Option<u8>,
     pub(super) secure_ident: Option<u8>,
     pub(super) supports_preview: bool,
     /// Peer eMule compatibility version byte (eMule `m_byEmuleVersion`, leading
@@ -256,10 +255,57 @@ pub(super) struct DecodedEmuleInfoProfile {
 }
 
 impl DecodedEmuleInfoProfile {
+    pub(super) fn udp_port_update(&self, requests: ExtendedRequestNegotiation) -> Option<u16> {
+        self.data_extension_update(requests, self.udp_port)
+    }
+
+    pub(super) fn source_exchange_version_update(
+        &self,
+        requests: ExtendedRequestNegotiation,
+    ) -> Option<u8> {
+        self.data_extension_update(requests, self.source_exchange_version)
+    }
+
+    fn data_extension_update<T: Default>(
+        &self,
+        requests: ExtendedRequestNegotiation,
+        value: Option<T>,
+    ) -> Option<T> {
+        if !self.supported_protocol {
+            None
+        } else if requests.compression_version == 0 {
+            Some(T::default())
+        } else {
+            value
+        }
+    }
+
     pub(super) fn apply_upload_version(&self, peer: &mut Ed2kUploadPeerIdentity) {
         peer.emule_version = self.emule_version;
         if self.supported_protocol {
             peer.stock_software.apply_info(self.compatible_client);
+        }
+    }
+
+    pub(super) fn apply_upload_info(
+        &self,
+        peer: &mut Ed2kUploadPeerIdentity,
+        requests: ExtendedRequestNegotiation,
+        accept_comment_version: &mut u8,
+    ) {
+        self.apply_upload_version(peer);
+        if !self.supported_protocol {
+            return;
+        }
+        peer.is_emule_client = true;
+        if let Some(version) = self.udp_version {
+            peer.udp_version = version;
+        }
+        if let Some(port) = self.udp_port_update(requests) {
+            peer.udp_port = (port != 0).then_some(port);
+        }
+        if let Some(version) = self.data_extension_update(requests, self.accept_comment_version) {
+            *accept_comment_version = version;
         }
     }
 }
@@ -515,6 +561,9 @@ pub(super) fn decode_emule_info_profile(payload: &[u8]) -> Result<DecodedEmuleIn
     let mut profile = DecodedEmuleInfoProfile {
         emule_version,
         supported_protocol: true,
+        udp_version: (0x23..0x25).contains(&emule_version).then_some(1),
+        source_exchange_version: (0x22..0x25).contains(&emule_version).then_some(1),
+        accept_comment_version: (emule_version == 0x24).then_some(1),
         ..DecodedEmuleInfoProfile::default()
     };
     for _ in 0..tag_count {
@@ -522,13 +571,10 @@ pub(super) fn decode_emule_info_profile(payload: &[u8]) -> Result<DecodedEmuleIn
         if let Some(value) = decode_hello_tag_u32(&tag) {
             match tag.tag_name {
                 Some(ET_COMPRESSION) => profile.data_compression_version = Some(value as u8),
-                Some(ET_UDPVER) => profile.udp_version = value as u8,
-                Some(ET_UDPPORT) => profile.udp_port = value as u16,
-                Some(ET_SOURCEEXCHANGE) => {
-                    profile.source_exchange_version = value as u8;
-                    profile.supports_source_exchange = value != 0;
-                }
-                Some(ET_COMMENTS) => profile.accepts_comments = value != 0,
+                Some(ET_UDPVER) => profile.udp_version = Some(value as u8),
+                Some(ET_UDPPORT) => profile.udp_port = Some(value as u16),
+                Some(ET_SOURCEEXCHANGE) => profile.source_exchange_version = Some(value as u8),
+                Some(ET_COMMENTS) => profile.accept_comment_version = Some(value as u8),
                 Some(ET_EXTENDEDREQUEST) => profile.extended_requests_version = Some(value as u8),
                 Some(ET_COMPATIBLECLIENT)
                     if matches!(
@@ -546,12 +592,6 @@ pub(super) fn decode_emule_info_profile(payload: &[u8]) -> Result<DecodedEmuleIn
             }
         }
         cursor = tag.remaining;
-    }
-    if profile.data_compression_version.unwrap_or_default() == 0 {
-        profile.source_exchange_version = 0;
-        profile.supports_source_exchange = false;
-        profile.accepts_comments = false;
-        profile.udp_port = 0;
     }
     Ok(profile)
 }

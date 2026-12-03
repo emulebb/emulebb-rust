@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
 
 use crate::ed2k_transfer::{
-    ED2K_PART_SIZE, Ed2kDownloadBlockLease, Ed2kResumeManifest, Ed2kTransferRuntime,
-    expected_piece_length,
+    DownloadPiecePreference, ED2K_PART_SIZE, Ed2kDownloadBlockLease, Ed2kRarePartOpportunity,
+    Ed2kResumeManifest, Ed2kTransferRuntime, expected_piece_length,
 };
 
 use super::super::{Ed2kTransport, dump_ed2k_tcp_download_meta, encode_request_parts_batch};
@@ -23,6 +23,9 @@ pub(in crate::ed2k_tcp) struct PendingPartRequest {
     pub(in crate::ed2k_tcp) queued: bool,
     pub(in crate::ed2k_tcp) received_end: u64,
     pub(in crate::ed2k_tcp) response_bytes: Vec<u8>,
+    /// Received file-data bytes, independent of the logical response range.
+    pub(in crate::ed2k_tcp) buffered_credit_bytes: u64,
+    pub(in crate::ed2k_tcp) awaiting_compressed_end: bool,
     pub(in crate::ed2k_tcp) lease: Option<Ed2kDownloadBlockLease>,
 }
 
@@ -35,6 +38,8 @@ impl PendingPartRequest {
             queued: false,
             received_end: start,
             response_bytes: Vec::new(),
+            buffered_credit_bytes: 0,
+            awaiting_compressed_end: false,
             lease: None,
         }
     }
@@ -47,6 +52,8 @@ impl PendingPartRequest {
             queued: false,
             received_end: lease.start(),
             response_bytes: Vec::new(),
+            buffered_credit_bytes: 0,
+            awaiting_compressed_end: false,
             lease: Some(lease),
         }
     }
@@ -80,7 +87,7 @@ impl PendingPartRequest {
     }
 
     pub(in crate::ed2k_tcp) fn is_ready(&self) -> bool {
-        self.received_end == self.end
+        self.received_end == self.end && !self.awaiting_compressed_end
     }
 }
 
@@ -101,6 +108,8 @@ pub(in crate::ed2k_tcp) struct DownloadRequestWindowState<'a> {
     /// Connected peer's advertised per-part availability (OP_FILESTATUS), if
     /// learned. Gates part picking so we only claim parts the peer holds.
     pub(in crate::ed2k_tcp) peer_part_bitmap: Option<&'a [bool]>,
+    pub(in crate::ed2k_tcp) peer_user_hash: Option<[u8; 16]>,
+    pub(in crate::ed2k_tcp) rare_opportunity: &'a mut Option<Ed2kRarePartOpportunity>,
     pub(in crate::ed2k_tcp) upload_accepted_at: tokio::time::Instant,
     pub(in crate::ed2k_tcp) completed_block_count: usize,
     pub(in crate::ed2k_tcp) session_payload_down: u64,
@@ -129,6 +138,8 @@ pub(in crate::ed2k_tcp) async fn pump_download_request_window(
         active_piece_request,
         pending_part_requests,
         peer_part_bitmap,
+        peer_user_hash,
+        rare_opportunity,
         upload_accepted_at,
         completed_block_count,
         session_payload_down,
@@ -152,7 +163,15 @@ pub(in crate::ed2k_tcp) async fn pump_download_request_window(
                     manifest.token,
                     peer_addr,
                     peer_part_bitmap,
-                    active_piece_request.as_ref().map(|piece| piece.piece_index),
+                    rare_opportunity
+                        .take()
+                        .filter(|opportunity| Some(opportunity.user_hash) == peer_user_hash)
+                        .map(DownloadPiecePreference::PreparedRare)
+                        .or_else(|| {
+                            active_piece_request
+                                .as_ref()
+                                .map(|piece| DownloadPiecePreference::Active(piece.piece_index))
+                        }),
                     peer_rate,
                     redundant_peer,
                 )

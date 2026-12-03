@@ -221,7 +221,6 @@ pub(crate) struct CoreState {
     pub(crate) ed2k_dead_sources: DeadSourceList,
     pub(crate) ed2k_server_source_last_queried: HashMap<String, Instant>,
     pub(crate) ed2k_server_source_last_frame_at: Option<Instant>,
-    pub(crate) ed2k_udp_source_batch_last_queried: HashMap<String, Instant>,
     pub(crate) ed2k_kad_source_last_queried: HashMap<String, (Instant, u8)>,
     /// Last settled outbound Kad callback per firewalled peer/route. One inbound
     /// callback session can negotiate all A4AF files, while direct-buddy and

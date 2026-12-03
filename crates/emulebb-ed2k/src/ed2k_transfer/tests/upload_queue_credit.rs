@@ -111,9 +111,8 @@ async fn disabled_credit_system_gives_everyone_the_neutral_ratio() {
 
 #[tokio::test]
 async fn unverified_ident_earns_no_credit_ratio_bonus() {
-    // A4: eMule `GetScoreRatio` returns the neutral 1.0 for a peer that is not
-    // IS_IDENTIFIED (crypto available), so an unverified peer must not jump ahead
-    // of a plain waiter even when its user hash carries large persisted credits.
+    // Rust requires a verified identity for queue weight, including when the
+    // peer cannot use SecureIdent. Stock can weight its IS_NOTAVAILABLE state.
     let root = unique_test_dir("ed2k-upload-queue-unverified-credit");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     runtime.configure_upload_queue(one_slot_config()).await;

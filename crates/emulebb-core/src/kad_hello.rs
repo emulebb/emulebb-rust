@@ -25,7 +25,7 @@ use emulebb_ed2k::{
     kad_firewall::KadFirewallState,
     reachability::ExternalReachability,
 };
-use emulebb_kad_dht::DhtNode;
+use emulebb_kad_dht::{DhtNode, KadReplyTarget};
 use emulebb_kad_proto::{
     Firewalled2Req, FirewalledRes, HelloReq, HelloRes, KAD_VERSION, KadPacket, NodeId, Tag,
     TagValue, constants::KADEMLIA_VERSION8_49B, tag_name,
@@ -45,11 +45,8 @@ const KAD_FIREWALLED_TCP_PROBE_TIMEOUT_SECS: u64 = 20;
 /// Mirrors the oracle `bAddedOrUpdated && !bValidReceiverKey` predicate in
 /// `Process_KADEMLIA2_HELLO_REQ`: only request the ACK when the contact was
 /// added or updated and the peer has not already proven a valid receiver key.
-pub(crate) fn should_request_hello_res_ack(
-    added_or_updated: bool,
-    receiver_verify_key_valid: bool,
-) -> bool {
-    added_or_updated && !receiver_verify_key_valid
+pub(crate) fn should_request_hello_res_ack(added_or_updated: bool, contact_verified: bool) -> bool {
+    added_or_updated && !contact_verified
 }
 
 /// Mask a KADEMLIA2_REQ type byte to its low 5 bits and reject the malformed
@@ -90,18 +87,14 @@ pub(crate) fn kad_publish_within_tolerance(
 /// a PING / legacy challenge instead and never receives the tag.
 fn push_send_my_details_tags(
     tags: &mut Vec<Tag>,
-    kad_udp_port: u16,
-    can_advertise_source_udp_port: bool,
+    explicit_udp_port: Option<u16>,
     udp_firewalled: bool,
     tcp_firewalled: bool,
     request_ack: bool,
     contact_version: u8,
 ) {
-    if can_advertise_source_udp_port {
-        tags.push(Tag::new_short(
-            tag_name::SOURCEUPORT,
-            TagValue::U16(kad_udp_port),
-        ));
+    if let Some(port) = explicit_udp_port {
+        tags.push(Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(port)));
     }
     if contact_version >= KADEMLIA_VERSION8_49B && (request_ack || udp_firewalled || tcp_firewalled)
     {
@@ -116,8 +109,7 @@ fn push_send_my_details_tags(
 }
 
 pub(crate) fn build_kad_hello_response_tags(
-    kad_udp_port: u16,
-    can_advertise_source_udp_port: bool,
+    explicit_udp_port: Option<u16>,
     udp_firewalled: bool,
     tcp_firewalled: bool,
     request_ack: bool,
@@ -129,8 +121,7 @@ pub(crate) fn build_kad_hello_response_tags(
     let mut tags = Vec::new();
     push_send_my_details_tags(
         &mut tags,
-        kad_udp_port,
-        can_advertise_source_udp_port,
+        explicit_udp_port,
         udp_firewalled,
         tcp_firewalled,
         request_ack,
@@ -140,24 +131,34 @@ pub(crate) fn build_kad_hello_response_tags(
 }
 
 pub(crate) fn build_kad_hello_request_tags(
-    kad_udp_port: u16,
-    can_advertise_source_udp_port: bool,
+    explicit_udp_port: Option<u16>,
     udp_firewalled: bool,
     tcp_firewalled: bool,
-    request_ack: bool,
     contact_version: u8,
 ) -> Vec<Tag> {
     let mut tags = Vec::new();
     push_send_my_details_tags(
         &mut tags,
-        kad_udp_port,
-        can_advertise_source_udp_port,
+        explicit_udp_port,
         udp_firewalled,
         tcp_firewalled,
-        request_ack,
+        false,
         contact_version,
     );
     tags
+}
+
+/// Omit the internal port when fresh proof establishes a translated UDP route.
+/// Kad peers then use the datagram source port, as in stock eMule.
+pub(crate) fn kad_explicit_udp_port(
+    dht: &DhtNode,
+    firewall: &KadFirewallState,
+    internal_port: u16,
+) -> Option<u16> {
+    let external_only = firewall
+        .current_udp_peer_verification(dht.udp_probe_binding(), Utc::now())
+        .is_some_and(|proof| proof.external_address.port() != internal_port);
+    (!external_only).then_some(internal_port)
 }
 
 pub(crate) async fn build_kad_hello_request(
@@ -165,7 +166,7 @@ pub(crate) async fn build_kad_hello_request(
     ed2k_listener: &TcpListener,
     server_state: &Arc<RwLock<Ed2kServerState>>,
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
-    request_ack: bool,
+    reachability: &ExternalReachability,
     contact_version: u8,
 ) -> Result<HelloReq> {
     let bind_addr = dht.bind_addr()?;
@@ -183,19 +184,12 @@ pub(crate) async fn build_kad_hello_request(
 
     Ok(HelloReq {
         node_id: dht.own_id(),
-        tcp_port,
+        tcp_port: reachability.advertised_tcp_port(tcp_port),
         version: KAD_VERSION,
         tags: build_kad_hello_request_tags(
-            bind_addr.port(),
-            // Stock advertises SOURCEUPORT (our intern Kad UDP port) whenever
-            // `!GetUseExternKadPort()`, i.e. always for a node on its intern port
-            // — NOT gated on the UDP firewall verdict. rust uses a single intern
-            // Kad port, so this is unconditionally true; a fresh/firewalled node
-            // still advertises its port exactly like stock.
-            true,
+            kad_explicit_udp_port(dht, &firewall, bind_addr.port()),
             firewall.udp_verified && !firewall.udp_open,
             tcp_firewalled,
-            request_ack,
             contact_version,
         ),
     })
@@ -221,6 +215,7 @@ pub(crate) async fn build_kad_hello_response(
     ed2k_listener: &TcpListener,
     server_state: &Arc<RwLock<Ed2kServerState>>,
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
+    reachability: &ExternalReachability,
     request_ack: bool,
     contact_version: u8,
 ) -> Result<HelloRes> {
@@ -239,14 +234,10 @@ pub(crate) async fn build_kad_hello_response(
 
     Ok(HelloRes {
         node_id: dht.own_id(),
-        tcp_port,
+        tcp_port: reachability.advertised_tcp_port(tcp_port),
         version: KAD_VERSION,
         tags: build_kad_hello_response_tags(
-            bind_addr.port(),
-            // Mirror the request builder: SOURCEUPORT is advertised whenever we are
-            // on our intern Kad port (`!GetUseExternKadPort()`), unconditionally for
-            // rust's single-port model — not gated on the UDP firewall verdict.
-            true,
+            kad_explicit_udp_port(dht, &firewall, bind_addr.port()),
             firewall.udp_verified && !firewall.udp_open,
             tcp_firewalled,
             request_ack,
@@ -262,13 +253,14 @@ pub(crate) fn firewalled_response_ip_for_sender(from: SocketAddr) -> Option<u32>
     }
 }
 
-async fn send_kad_firewalled_response(dht: &DhtNode, from: SocketAddr) -> Result<()> {
+async fn send_kad_firewalled_response(dht: &DhtNode, reply: KadReplyTarget) -> Result<()> {
+    let from = reply.addr();
     let Some(ip) = firewalled_response_ip_for_sender(from) else {
         tracing::debug!("ignoring Kad FIREWALLED request from non-IPv4 peer {from}");
         return Ok(());
     };
 
-    dht.send_packet(from, &KadPacket::FirewalledRes(FirewalledRes { ip }))
+    dht.send_reply(reply, &KadPacket::FirewalledRes(FirewalledRes { ip }))
         .await
         .with_context(|| format!("failed to send Kad FIREWALLED_RES to {from}"))?;
     Ok(())
@@ -358,10 +350,11 @@ pub(crate) fn spawn_kad_firewalled_response(
     reachability: ExternalReachability,
     kad_firewall: Arc<Mutex<KadFirewallState>>,
     our_tcp_port: u16,
-    from: SocketAddr,
+    reply: KadReplyTarget,
     tcp_port: u16,
 ) {
     tokio::spawn(async move {
+        let from = reply.addr();
         // Oracle RequestTCP gate (ClientList.cpp:836-866): silent when refused.
         if !kad_firewalled_request_allowed(
             &reachability,
@@ -374,7 +367,7 @@ pub(crate) fn spawn_kad_firewalled_response(
         {
             return;
         }
-        if let Err(error) = send_kad_firewalled_response(&dht, from).await {
+        if let Err(error) = send_kad_firewalled_response(&dht, reply).await {
             tracing::debug!("Kad FIREWALLED_RES failed for {from}: {error:#}");
             return;
         }
@@ -386,7 +379,13 @@ pub(crate) fn spawn_kad_firewalled_response(
         let timeout = Duration::from_secs(KAD_FIREWALLED_TCP_PROBE_TIMEOUT_SECS);
         match probe_kad_firewalled_tcp(binding, peer_addr, timeout).await {
             Ok(()) => {
-                if let Err(error) = dht.send_packet(from, &KadPacket::FirewalledAckRes).await {
+                if let Err(error) = dht
+                    .send_reply(
+                        KadReplyTarget::plaintext(from),
+                        &KadPacket::FirewalledAckRes,
+                    )
+                    .await
+                {
                     tracing::debug!("Kad FIREWALLED_ACK_RES failed for {from}: {error:#}");
                 }
             }
@@ -442,10 +441,11 @@ pub(crate) fn spawn_modern_kad_firewalled_response(
     kad_firewall: Arc<Mutex<KadFirewallState>>,
     reachability: ExternalReachability,
     network: Ed2kNetworkConfig,
-    from: SocketAddr,
+    reply: KadReplyTarget,
     req: Firewalled2Req,
 ) {
     tokio::spawn(async move {
+        let from = reply.addr();
         // Oracle RequestTCP gate (ClientList.cpp:836-866): silent when refused.
         if !kad_firewalled_request_allowed(
             &reachability,
@@ -458,7 +458,7 @@ pub(crate) fn spawn_modern_kad_firewalled_response(
         {
             return;
         }
-        if let Err(error) = send_kad_firewalled_response(&dht, from).await {
+        if let Err(error) = send_kad_firewalled_response(&dht, reply).await {
             tracing::debug!("Kad FIREWALLED_RES failed for modern request from {from}: {error:#}");
             return;
         }
@@ -520,12 +520,11 @@ mod tests {
         // Stock advertises TAG_SOURCEUPORT whenever on the intern Kad port
         // (!GetUseExternKadPort), independent of the firewall verdict. A firewalled
         // node therefore still emits SOURCEUPORT (plus KADMISCOPTIONS).
-        for build in [
-            build_kad_hello_request_tags as fn(u16, bool, bool, bool, bool, u8) -> Vec<Tag>,
-            build_kad_hello_response_tags,
+        for tags in [
+            build_kad_hello_request_tags(Some(4672), true, true, KAD_VERSION),
+            build_kad_hello_response_tags(Some(4672), true, true, false, KAD_VERSION),
         ] {
             // A v8+ contact receives KADMISCOPTIONS; SOURCEUPORT is version-independent.
-            let tags = build(4672, true, true, true, false, KAD_VERSION);
             use emulebb_kad_proto::TagName::Short;
             assert!(
                 tags.iter()

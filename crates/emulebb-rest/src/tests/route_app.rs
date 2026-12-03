@@ -54,7 +54,7 @@ async fn atomic_settings_response(app: &Router, method: &str, body: Value) -> (S
 fn saved_settings_row(connection: &rusqlite::Connection) -> (i64, String) {
     connection
         .query_row(
-            "SELECT revision,document_json FROM app_settings WHERE id=1",
+            "SELECT revision,overrides_json FROM app_settings WHERE id=1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -236,7 +236,7 @@ async fn nullable_values_arrays_omission_and_explicit_resets_preserve_saved_mode
     );
     assert_eq!(
         nat["backendOrder"],
-        json!({"mode":"default","value":["pcp-natpmp","upnp"]})
+        json!({"mode":"default","value":["upnp","pcp-natpmp"]})
     );
     let (status, third) = atomic_settings_response(
         &app,
@@ -812,7 +812,23 @@ async fn snapshot_returns_bounded_emulebb_polling_shape() {
         },
     );
 
+    let upload_request = |uri: &'static str| {
+        app.clone().oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("X-API-Key", "secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let active = upload_request("/api/v1/uploads").await.unwrap();
+    assert_eq!(active.status(), StatusCode::OK);
+    let waiting = upload_request("/api/v1/upload-queue").await.unwrap();
+    assert_eq!(waiting.status(), StatusCode::OK);
+    let saturated = upload_request("/api/v1/uploads").await.unwrap();
+    assert_eq!(saturated.status(), StatusCode::SERVICE_UNAVAILABLE);
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/v1/snapshot?limit=1")
@@ -831,13 +847,17 @@ async fn snapshot_returns_bounded_emulebb_polling_shape() {
     assert_eq!(data["status"]["lifecycle"]["state"], "running");
     assert_eq!(data["downloads"], json!({"unfinished":0,"completed":0}));
     assert_eq!(data["status"]["servers"]["serverCount"], 1);
-    assert_eq!(data["uploads"].as_array().unwrap().len(), 0);
-    assert_eq!(data["uploadQueue"].as_array().unwrap().len(), 0);
+    assert!(data.get("uploads").is_none());
+    assert!(data.get("uploadQueue").is_none());
     assert!(data["kad"].is_object());
     assert!(data["network"]["ports"].is_object());
     assert!(data["network"]["binding"].is_object());
     assert!(data["network"]["vpnGuard"].is_object());
     assert!(data["logs"].as_array().unwrap().len() <= 1);
+    drop(active);
+    let recovered = upload_request("/api/v1/uploads").await.unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
+    drop(waiting);
 }
 
 #[tokio::test]
@@ -883,7 +903,7 @@ async fn upload_queue_cursors_are_scoped_and_departed_anchors_require_refresh() 
         if status == StatusCode::CONFLICT {
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let value: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(value["error"]["code"], "CONFLICT");
+            assert_eq!(value["error"]["code"], "CURSOR_EXPIRED");
             assert!(
                 value["error"]["message"]
                     .as_str()

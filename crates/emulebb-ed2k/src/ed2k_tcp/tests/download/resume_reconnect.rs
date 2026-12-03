@@ -239,7 +239,7 @@ async fn small_file_download_resumes_partial_piece_after_obfuscated_reconnect() 
     let payload_for_server = payload.clone();
     let server = tokio::spawn(async move {
         let (first_stream, _) = listener.accept().await.unwrap();
-        let mut first_transport = Ed2kTransport::accept(first_stream, peer_user_hash)
+        let mut first_transport = Ed2kTransport::accept(first_stream, Some(peer_user_hash))
             .await
             .unwrap();
         assert_eq!(first_transport.mode, Ed2kTransportMode::Obfuscated);
@@ -278,7 +278,7 @@ async fn small_file_download_resumes_partial_piece_after_obfuscated_reconnect() 
         drop(first_transport);
 
         let (resumed_stream, _) = listener.accept().await.unwrap();
-        let mut resumed_transport = Ed2kTransport::accept(resumed_stream, peer_user_hash)
+        let mut resumed_transport = Ed2kTransport::accept(resumed_stream, Some(peer_user_hash))
             .await
             .unwrap();
         assert_eq!(resumed_transport.mode, Ed2kTransportMode::Obfuscated);

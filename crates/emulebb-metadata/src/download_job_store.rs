@@ -91,8 +91,8 @@ pub(crate) const JOB_COLUMNS: &str = "j.id,j.execution_generation,lower(hex(k.ed
     CASE WHEN length(CAST(j.display_name AS BLOB))<=65536 THEN j.display_name END,
     k.size_bytes,j.expected_size_bytes,j.category_id,j.intent,p.platform,
     CASE WHEN length(p.native_path)<=65536 THEN p.native_path END,
-    j.completed,j.final_rehash_pending,j.delivery_state,j.created_at_s,j.updated_at_s,
-    j.terminal_completed_at_s,j.removed_at_s,j.internal_storage_retired,
+    j.payload_complete,j.final_rehash_pending,j.delivery_state,j.created_at_s,j.updated_at_s,
+    j.finalized_at_s,j.removed_at_s,j.internal_storage_retired,
     length(CAST(j.display_name AS BLOB)),length(p.native_path),
     storage.platform,CASE WHEN length(storage.native_path)<=65536 THEN storage.native_path END,
     j.storage_directory_marker_id,CASE WHEN length(j.storage_directory_identity)<=64 THEN j.storage_directory_identity END,length(storage.native_path),length(j.storage_directory_identity),
@@ -177,7 +177,7 @@ pub(crate) fn row_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadJobRe
         },
         created_at_s: row.get(13)?,
         updated_at_s: row.get(14)?,
-        completed_at_s: row.get(15)?,
+        finalized_at_s: row.get(15)?,
         removed_at_s: row.get(16)?,
         internal_storage_retired: row.get(17)?,
     })
@@ -271,7 +271,7 @@ impl MetadataStore {
         let existing = tx
             .query_row(
                 "SELECT j.id FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
-            WHERE k.ed2k_hash=?1 AND j.removed_at_s IS NULL AND j.terminal_completed_at_s IS NULL",
+            WHERE k.ed2k_hash=?1 AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL",
                 [&hash],
                 |row| row.get::<_, JobId>(0),
             )
@@ -334,8 +334,8 @@ impl MetadataStore {
             "unsupported eD2K download size"
         );
         tx.execute("INSERT INTO download_jobs(known_file_id,expected_size_bytes,display_name,part_size_bytes,part_count,
-            intent,category_id,visible_state,delivery_state,created_at_s,updated_at_s,aich_root,aich_root_origin)
-            VALUES(?1,?2,?3,?4,0,?5,?6,'queued','pending',?7,?7,?8,CASE WHEN ?8 IS NOT NULL THEN 'operator_link' END)",
+            intent,category_id,delivery_state,created_at_s,updated_at_s,aich_root,aich_root_origin)
+            VALUES(?1,?2,?3,?4,0,?5,?6,'pending',?7,?7,?8,CASE WHEN ?8 IS NOT NULL THEN 'operator_link' END)",
             params![known,expected,request.display_name,i64::try_from(request.piece_size)?,request.intent.as_str(),request.category_id,unix_s(),aich])?;
         let id = JobId::new(tx.last_insert_rowid())?;
         tx.execute(
@@ -361,7 +361,7 @@ impl MetadataStore {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(job) = read_job(&tx, token.job_id)?
-            .filter(|j| j.token == token && j.removed_at_s.is_none() && j.completed_at_s.is_none())
+            .filter(|j| j.token == token && j.removed_at_s.is_none() && j.finalized_at_s.is_none())
         else {
             return Ok(false);
         };
@@ -448,7 +448,7 @@ impl MetadataStore {
             "UPDATE download_jobs SET execution_generation=?3,updated_at_s=?4
              WHERE id=?1 AND execution_generation=?2 AND intent='started'
                AND storage_failure_code IS NULL AND removed_at_s IS NULL
-               AND terminal_completed_at_s IS NULL AND delete_requested_at_s IS NULL",
+               AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL",
             params![
                 token.job_id,
                 i64::try_from(token.generation)?,
@@ -481,7 +481,7 @@ impl MetadataStore {
         let Some(current) = current.filter(|job| {
             job.token == token
                 && job.removed_at_s.is_none()
-                && job.completed_at_s.is_none()
+                && job.finalized_at_s.is_none()
                 && (!selecting
                     || (job.intent == DownloadIntent::Started && job.storage_failure.is_none()))
         }) else {
@@ -547,7 +547,7 @@ impl MetadataStore {
         let identity = identity.storage_bytes();
         Ok(self.connection()?.execute("UPDATE download_jobs SET storage_directory_identity=?3,updated_at_s=?4
             WHERE id=?1 AND execution_generation=?2 AND intent='started' AND removed_at_s IS NULL
-              AND terminal_completed_at_s IS NULL AND delete_requested_at_s IS NULL AND storage_path_id IS NOT NULL
+              AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL AND storage_path_id IS NOT NULL
               AND (storage_directory_identity IS NULL OR storage_directory_identity=?3)",
             params![token.job_id,i64::try_from(token.generation)?,identity,unix_s()])?!=0)
     }
@@ -567,7 +567,7 @@ impl MetadataStore {
         let applied = tx.execute("UPDATE download_jobs SET execution_generation=execution_generation+1,
             storage_failure_code=?3,storage_failure_message=?4,storage_failed_at_s=?5,updated_at_s=?6
             WHERE id=?1 AND execution_generation=?2 AND execution_generation<9223372036854775807
-            AND removed_at_s IS NULL AND terminal_completed_at_s IS NULL AND delete_requested_at_s IS NULL",
+            AND removed_at_s IS NULL AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL",
             params![token.job_id,generation,failure.code(),failure.message(),failure.failed_at_s(),unix_s()])? != 0;
         let job = read_job(&tx, token.job_id)?;
         tx.commit()?;
@@ -596,7 +596,7 @@ impl MetadataStore {
             return Ok(false);
         }
         let changed = tx.execute("UPDATE download_jobs SET intent='stopped',execution_generation=execution_generation+1,
-            updated_at_s=?3 WHERE id=?1 AND execution_generation=?2 AND intent='started' AND removed_at_s IS NULL AND terminal_completed_at_s IS NULL",
+            updated_at_s=?3 WHERE id=?1 AND execution_generation=?2 AND intent='started' AND removed_at_s IS NULL AND finalized_at_s IS NULL",
             params![token.job_id,generation,unix_s()])? != 0;
         if changed {
             tx.commit()?;
@@ -613,7 +613,7 @@ impl MetadataStore {
         ensure!((1..=256).contains(&limit), "invalid download job page size");
         let conn = self.connection()?;
         let predicate = if runnable_only {
-            "AND j.intent='started' AND j.terminal_completed_at_s IS NULL AND j.storage_failure_code IS NULL"
+            "AND j.intent='started' AND j.finalized_at_s IS NULL AND j.storage_failure_code IS NULL"
         } else {
             ""
         };

@@ -139,6 +139,7 @@ pub(super) struct DownloadSessionState {
     /// until a status frame is seen. Gates part picking so we only request parts
     /// the peer holds (master `sender->IsPartAvailable`).
     pub(super) peer_part_bitmap: Option<Arc<[bool]>>,
+    pub(super) rare_opportunity: Option<crate::ed2k_transfer::Ed2kRarePartOpportunity>,
     /// Parts whose MD4 verification just failed and which need an OP_AICHREQUEST
     /// to drive ICH block salvage. Drained by the session once a trusted AICH
     /// root is known and the peer supports AICH.
@@ -225,6 +226,7 @@ impl DownloadSessionState {
             peer_identity: connection_state.peer_identity,
             peer_buddy_endpoint: connection_state.peer_buddy_endpoint,
             peer_part_bitmap: None,
+            rare_opportunity: None,
             aich_request: None,
             stale_block_guard: StaleBlockPacketGuard::default(),
         }
@@ -291,12 +293,16 @@ impl DownloadSessionState {
     /// capability (IS_NOTAVAILABLE). A crypto-capable-but-unverified peer
     /// (IS_IDNEEDED/IDFAILED/IDBADGUY) is skipped because its user hash is
     /// spoofable. Mirrors the upload path's identical gate.
-    pub(super) fn verified_credit_user_hash(&self) -> Option<[u8; 16]> {
+    pub(super) fn credit_identity(&self) -> Option<crate::ed2k_transfer::PeerCreditIdentity> {
         if super::super::super::credit_accrual_allowed(
             self.peer_secure_ident.peer_ident_verified,
             self.remote_supports_secure_ident,
         ) {
             self.peer_user_hash
+                .map(|user_hash| crate::ed2k_transfer::PeerCreditIdentity {
+                    user_hash,
+                    verified: self.peer_secure_ident.peer_ident_verified,
+                })
         } else {
             None
         }

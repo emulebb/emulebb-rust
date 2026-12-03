@@ -9,6 +9,9 @@ pub struct RetainedRead<T> {
     lease: CapacityLease,
 }
 impl<T> RetainedRead<T> {
+    pub fn upload_permit(&self) -> Option<std::sync::Arc<super::capacity::UploadReadPermit>> {
+        self.lease.upload_permit()
+    }
     pub(super) fn new(value: T, lease: CapacityLease) -> Self {
         Self { value, lease }
     }
@@ -70,17 +73,35 @@ impl<T> RetainedRead<T> {
         &self,
         value: &U,
     ) -> anyhow::Result<RetainedRead<Box<[u8]>>> {
-        let mut length = EncodedLength(0);
+        let mut length = EncodedLength {
+            length: 0,
+            limit: self.lease.transient_limit(),
+        };
         serde_json::to_writer(&mut length, value)?;
         // WHY: escaped text can expand sixfold. Reserve the simultaneous output
         // before allocating it; reusing only the input lease undercounts backing.
-        let output_lease = self.lease.reserve_result(length.0)?;
-        let mut encoded = vec![0u8; length.0].into_boxed_slice();
+        let output_lease = self.lease.reserve_result(length.length)?;
+        let mut encoded = vec![0u8; length.length].into_boxed_slice();
         let mut remaining = encoded.as_mut();
         // A stateful serializer cannot grow this fixed slice beyond admission.
         serde_json::to_writer(&mut remaining, value)?;
         anyhow::ensure!(remaining.is_empty(), "read encoding length changed");
         Ok(RetainedRead::new(encoded, output_lease))
+    }
+}
+
+impl RetainedRead<()> {
+    /// Project with capacity reserved before an operation took effect. The
+    /// reservation must cover the resulting backing and conversion scratch.
+    pub fn project<T, U>(
+        self,
+        source: RetainedRead<T>,
+        convert: impl FnOnce(T) -> U,
+    ) -> RetainedRead<U> {
+        let RetainedRead { value, lease } = source;
+        let output = convert(value);
+        drop(lease);
+        RetainedRead::new(output, self.lease)
     }
 }
 
@@ -91,6 +112,28 @@ impl AsRef<[u8]> for RetainedRead<Box<[u8]>> {
 }
 
 impl super::LocalMutationRegistry {
+    pub(in crate::ed2k_transfer) async fn retain_upload_read<T, F>(
+        &self,
+        bytes: usize,
+        read: impl FnOnce() -> F,
+    ) -> anyhow::Result<RetainedRead<T>>
+    where
+        F: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        let lease = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| super::LocalMutationError::Unknown)?;
+            anyhow::ensure!(!state.sealed, super::LocalMutationError::Closing);
+            anyhow::ensure!(!state.faulted, super::LocalMutationError::Unknown);
+            let permit = state.capacity.start_upload_read()?;
+            state.capacity.reserve_upload(bytes, false, permit)?
+        };
+        let value = read().await?;
+        Ok(RetainedRead::new(value, lease))
+    }
+
     /// Admit an in-memory read before cloning its backing. This shares the
     /// existing byte budget and does not create a worker or filesystem slot.
     pub(in crate::ed2k_transfer) async fn retain_read<T, F>(
@@ -118,13 +161,16 @@ impl super::LocalMutationRegistry {
 
 /// Count without backing allocation, rejecting output larger than the entire
 /// existing registry budget before an encoded buffer can be allocated.
-struct EncodedLength(usize);
+struct EncodedLength {
+    length: usize,
+    limit: usize,
+}
 impl std::io::Write for EncodedLength {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
+        self.length = self
+            .length
             .checked_add(bytes.len())
-            .filter(|&length| length <= super::MAX_BYTES)
+            .filter(|&length| length <= self.limit)
             .ok_or_else(|| std::io::Error::other(super::LocalMutationError::TooLarge))?;
         Ok(bytes.len())
     }

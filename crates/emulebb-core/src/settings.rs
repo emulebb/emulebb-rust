@@ -124,7 +124,16 @@ impl EmulebbCore {
             .set_credit_system_enabled(values.transfers.upload.credit_system_enabled);
         self.ed2k_transfers
             .set_shared_files_visibility(values.transfers.upload.shared_files_visibility);
+        self.ed2k_transfers.peer_browse_registry().set_auto_browse(
+            values.network.peer_browsing.auto_browse_enabled,
+            values.network.peer_browsing.auto_browse_interval_days,
+        );
         self.download_attempts
             .apply_concurrency_limit(values.transfers.max_concurrent_downloads);
+        if self.apply_forward_dns_settings(&values.network.hostname_lookup.dns_servers)
+            && let Err(error) = self.refresh_ed2k_server_connect_plan().await
+        {
+            tracing::warn!(%error, "could not refresh the eD2K server plan after DNS update");
+        }
     }
 }

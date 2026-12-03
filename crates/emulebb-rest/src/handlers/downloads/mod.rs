@@ -8,7 +8,7 @@ pub(crate) use browse::{
 };
 pub(crate) use sources::*;
 
-use super::resource::{invalid, item, page};
+use super::resource::{invalid, invalid_cursor, item, page};
 use crate::handlers::prelude::*;
 use axum::{
     body::Bytes,
@@ -16,11 +16,16 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use emulebb_core::{DownloadCreate, DownloadPatchError, DownloadUpdate, JobId};
+use emulebb_core::{DownloadCreate, DownloadPatchError, DownloadSummary, DownloadUpdate, JobId};
 use serde::{Deserialize, Serialize};
 
 fn missing() -> Response {
-    api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "download not found").into_response()
+    api_error(
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+        "download not found",
+    )
+    .into_response()
 }
 fn job_id(value: &str) -> Result<JobId, Box<Response>> {
     value
@@ -57,11 +62,9 @@ fn decode_cursor(value: &str, scope: &str) -> Result<u64, Box<Response>> {
     if !position.bytes().all(|byte| byte.is_ascii_digit())
         || (position.len() > 1 && position.starts_with('0'))
     {
-        return Err(Box::new(invalid("cursor is invalid for this collection")));
+        return Err(Box::new(invalid_cursor()));
     }
-    position
-        .parse()
-        .map_err(|_| Box::new(invalid("cursor is invalid for this collection")))
+    position.parse().map_err(|_| Box::new(invalid_cursor()))
 }
 
 pub(crate) async fn create_download(State(state): State<RestState>, body: Bytes) -> Response {
@@ -70,16 +73,23 @@ pub(crate) async fn create_download(State(state): State<RestState>, body: Bytes)
         Err(error) => return *error,
     };
     match state.core.create_download(request).await {
-        Ok((created, value)) => item(
-            if created {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            },
-            &*value,
-        ),
+        Ok((created, value)) => creation_response(created, &value),
         Err(error) => download_creation_error(error),
     }
+}
+
+pub(super) fn creation_response(created: bool, download: &DownloadSummary) -> Response {
+    if !created {
+        return item(StatusCode::OK, download);
+    }
+    let mut response = item(StatusCode::CREATED, download);
+    response.headers_mut().insert(
+        axum::http::header::LOCATION,
+        format!("/api/v1/downloads/{}", download.id)
+            .parse()
+            .expect("allocated download identity is a valid path"),
+    );
+    response
 }
 pub(crate) async fn download(State(state): State<RestState>, Path(id): Path<String>) -> Response {
     let id = match job_id(&id) {
@@ -113,11 +123,18 @@ pub(crate) async fn update_download(
                 DownloadPatchError::NameFixed
                 | DownloadPatchError::SizeConflict
                 | DownloadPatchError::Stale,
-            ) => api_error(StatusCode::CONFLICT, "DOWNLOAD_CONFLICT", error.to_string())
-                .into_response(),
-            Some(DownloadPatchError::CategoryNotFound) => {
-                api_error(StatusCode::NOT_FOUND, "NOT_FOUND", error.to_string()).into_response()
-            }
+            ) => api_error(
+                StatusCode::CONFLICT,
+                ErrorCode::DownloadConflict,
+                error.to_string(),
+            )
+            .into_response(),
+            Some(DownloadPatchError::CategoryNotFound) => api_error(
+                StatusCode::NOT_FOUND,
+                ErrorCode::NotFound,
+                error.to_string(),
+            )
+            .into_response(),
             _ => super::persistence::persistence_error(error),
         },
     }

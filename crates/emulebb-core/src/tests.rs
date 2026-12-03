@@ -59,9 +59,38 @@ fn ed2k_link_parser_decodes_stock_utf8_filename() {
     let link = "ed2k://|file|Linux%20Guide%20%C3%A9%25.pdf|123|00112233445566778899aabbccddeeff|/";
     let parsed = parse_ed2k_link(link).expect("stock encoded ED2K link");
     assert_eq!(parsed.name, "Linux Guide é%.pdf");
-    assert_eq!(parsed.size_bytes, 123);
+    assert_eq!(parsed.size_bytes, Some(123));
     assert_eq!(parsed.file_hash, "00112233445566778899aabbccddeeff");
     assert_eq!(parsed.aich_root, None);
+}
+
+#[test]
+fn ed2k_link_accepts_unknown_size_with_file_evidence() {
+    let link = "ed2k://|file|Unknown%20Size.bin||00112233445566778899aabbccddeeff|h=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|sources,192.0.2.10:4662|/";
+    validate_ed2k_file_link(link).unwrap();
+    let parsed = parse_ed2k_link(link).unwrap();
+    assert_eq!(parsed.size_bytes, None);
+    assert_eq!(parsed.name, "Unknown Size.bin");
+    assert_eq!(parsed.aich_root, Some([0; 20]));
+    assert_eq!(parsed.sources.len(), 1);
+    assert_eq!(parsed.sources[0].tcp_port, 4662);
+}
+
+#[test]
+fn ed2k_link_explicit_size_must_match_download_geometry() {
+    let hash = "00112233445566778899aabbccddeeff";
+    let max = emulebb_metadata::ED2K_MAX_FILE_SIZE;
+    for size in [1, max] {
+        let link = format!("ed2k://|file|Sample.bin|{size}|{hash}|/");
+        assert_eq!(parse_ed2k_link(&link).unwrap().size_bytes, Some(size));
+    }
+    for invalid in ["0", "no-size", &(max + 1).to_string()] {
+        assert!(
+            validate_ed2k_file_link(&format!("ed2k://|file|Sample.bin|{invalid}|{hash}|/"))
+                .is_err()
+        );
+    }
+    assert!(validate_ed2k_file_link(&format!("ed2k://|file|Sample.bin|{hash}|/")).is_err());
 }
 
 #[test]
@@ -443,16 +472,22 @@ async fn ed2k_shared_catalog_publish_waits_for_connected_server() {
     let dht_task = dht.start();
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
         server_control: test_server_control_handle(),
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability_authority.begin_runtime(),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
         nat: Arc::new(NatManager::default()),
         shutdown: Arc::clone(&shutdown),
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task: test_server_task(),
         kad_firewall_recheck: None,

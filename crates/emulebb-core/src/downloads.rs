@@ -1,7 +1,9 @@
 //! Canonical compact job browsing. Durable history never hydrates execution geometry.
 use crate::EmulebbCore;
 use anyhow::{Context, Result, ensure};
-use emulebb_ed2k::ed2k_transfer::RetainedRead;
+use emulebb_ed2k::ed2k_transfer::{
+    ED2K_PART_SIZE, Ed2kObservedSourceCounts, Ed2kTransferRuntime, RetainedRead,
+};
 use emulebb_metadata::{DownloadIntent, DownloadJobQuery, DownloadJobRecord, JobId, JobToken};
 use serde::Serialize;
 
@@ -38,6 +40,7 @@ pub struct DownloadSummary {
     pub size_bytes: Option<u64>,
     pub progress: Option<f64>,
     pub download_rate_bytes_per_second: u64,
+    pub observed_source_counts: Option<Ed2kObservedSourceCounts>,
     #[serde(serialize_with = "serialize_intent")]
     pub intent: DownloadIntent,
     pub state: DownloadState,
@@ -90,14 +93,34 @@ pub(crate) fn summary_from_job(
         size_bytes: job.expected_size_bytes,
         progress,
         download_rate_bytes_per_second,
+        observed_source_counts: None,
         intent: job.intent,
         state,
         waiting_reason,
         category: category.map(str::to_owned),
         created_at: job.created_at_s,
         updated_at: job.updated_at_s,
-        completed_at: job.completed_at_s,
+        completed_at: job.finalized_at_s,
     }
+}
+
+pub(crate) fn live_download_summary(
+    runtime: &Ed2kTransferRuntime,
+    job: DownloadJobRecord,
+    category: Option<&str>,
+    running: &[(JobToken, bool)],
+    verifying: &[JobToken],
+    waiting: &WaitingObservation,
+) -> DownloadSummary {
+    let counts = job
+        .expected_size_bytes
+        .and_then(|size| usize::try_from(size.div_ceil(ED2K_PART_SIZE)).ok())
+        .and_then(|parts| runtime.observed_download_source_counts(job.token, parts));
+    let mut summary = summary_from_job(job, category, running, verifying, waiting, |token| {
+        runtime.download_speed_bytes_per_sec(token)
+    });
+    summary.observed_source_counts = counts;
+    summary
 }
 
 pub(crate) fn observed_state(
@@ -105,7 +128,7 @@ pub(crate) fn observed_state(
     running: &[(JobToken, bool)],
     verifying: &[JobToken],
 ) -> DownloadState {
-    if job.completed_at_s.is_some() {
+    if job.finalized_at_s.is_some() {
         return DownloadState::Completed;
     }
     if job.removed_at_s.is_some() {
@@ -207,13 +230,13 @@ impl EmulebbCore {
                     .category_id
                     .and_then(|id| state.categories.get(&id))
                     .map(|value| value.name.as_str());
-                downloads.push(summary_from_job(
+                downloads.push(live_download_summary(
+                    &self.ed2k_transfers,
                     job,
                     category,
                     &running,
                     &verifying,
                     &waiting,
-                    |token| self.ed2k_transfers.download_speed_bytes_per_sec(token),
                 ));
             }
             Ok(DownloadPage {
@@ -273,8 +296,9 @@ impl EmulebbCore {
         {
             let registry = self.ed2k_transfers.peer_browse_registry();
             let user_hash = crate::parse_ban_hash(source.user_hash.as_deref());
-            source.view_shared_files = registry.supports(user_hash, endpoint);
-            source.shared_files_request_pending = registry.pending(user_hash, endpoint);
+            let (supports_browse, pending) = registry.peer_state(user_hash, endpoint);
+            source.view_shared_files = supports_browse;
+            source.shared_files_request_pending = pending;
         }
         crate::apply_download_source_stats(
             &self.ed2k_transfers,

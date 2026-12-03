@@ -54,7 +54,7 @@ impl LocalMutationRegistry {
         }
         let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
         Self::reap(&mut state);
-        let lease = Self::reserve_unit(&mut state, CHECKPOINT_WORKSPACE, false, false)?;
+        let lease = Self::reserve_task(&mut state, CHECKPOINT_WORKSPACE, false, false, false)?;
         let mut pieces = Vec::with_capacity(count);
         for piece in manifest
             .pieces

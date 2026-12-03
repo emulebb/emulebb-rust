@@ -4,10 +4,12 @@ import { Download, Ellipsis, Search } from "lucide-preact";
 import type { SearchItem } from "./api";
 import type { Appearance, AppearancePreference } from "./appearance";
 import { UpdateWarning } from "./components";
-import { formatBytes, formatProgress } from "./format";
+import { formatBytes, formatExactSearchBytes, formatProgress } from "./format";
+import { SearchLocalDetails, SearchLocalLabels } from "./searchLocalEvidence";
 import { pathForRoute, type AppRoute, type Tab } from "./routes";
 import {
   DownloadStateLabel,
+  SourceCountPair,
   normalizeSearchQuery,
   queueSearchResult,
   searchQueryValidationError,
@@ -181,6 +183,7 @@ export function MobileDownloads(props: DownloadsViewProps) {
           : <button type="button" onClick={() => void props.run(() => props.client.controlDownloads("stop", [job.id]), "Download stopped")}>Stop</button>)}
       </div>
       <div class="phone-card-meta"><DownloadStateLabel download={job} /><span>{formatProgress(job)}</span></div>
+      <div class="phone-card-meta"><span title="Distinct sources observed with complete or partial copies">Seeds / Peers <SourceCountPair counts={job.observedSourceCounts} /></span></div>
       {job.progress !== null && <progress value={job.progress} max={1} aria-label={`Progress for ${job.name}`} />}
     </article>)}
     <PhonePages cursor={downloads.cursor} next={downloads.page?.meta.nextCursor} change={downloads.changePage} label="Download pages" />
@@ -263,8 +266,11 @@ export function MobileSearch(props: SearchViewProps) {
       const status = props.downloadStatus.get(result.hash.toLowerCase());
       return <article class="phone-card phone-list" key={result.id}>
         <strong>{result.displayName ?? result.hash}</strong>
+        <SearchLocalLabels local={result.local} />
+        <PhoneSearchLocalDetails client={props.client} local={result.local} />
         <div class="phone-card-meta">
-          <span>{result.sizeBytes === null ? "Unknown size" : formatBytes(result.sizeBytes)} · {result.sources ?? 0} sources</span>
+          <span title={result.sizeBytes === null ? undefined : result.sizeBytes + " bytes"}>{result.sizeBytes === null ? "Unknown size" : formatExactSearchBytes(result.sizeBytes)}</span>
+          <span title="Reported complete and partial source estimates from one search observation">Seeds / Peers <SourceCountPair counts={result.reportedSourceCounts} /></span>
           {typeof status === "string" ? <span class="phone-queued">Queued</span>
             : <button type="button" class="phone-primary" disabled={typeof status === "symbol" || !props.selectedSearchId}
               onClick={() => void queueSearchResult(props, result)}>{typeof status === "symbol" ? "Queuing…" : "Download"}</button>}
@@ -273,4 +279,14 @@ export function MobileSearch(props: SearchViewProps) {
     })}
     <PhonePages cursor={props.resultCursor} next={props.resultPage?.meta.nextCursor} change={props.selectSearchPage} label="Search result pages" />
   </section>;
+}
+
+function PhoneSearchLocalDetails(props: Parameters<typeof SearchLocalDetails>[0]) {
+  const [open, setOpen] = useState(false);
+  const local = props.local;
+  if (!local.inLibrary && local.downloadId === null && local.lastCompletedAt === null && local.lastCancellation === null) return null;
+  return <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>Local details</summary>
+    {open && <SearchLocalDetails {...props} />}
+  </details>;
 }

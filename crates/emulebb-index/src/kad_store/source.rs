@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use emulebb_kad_proto::{Ed2kHash, NodeId, Tag, TagName, TagValue, tag_name};
 
 use super::entry_store::{
-    AdmissionDisposition, DedupEntry, TargetedEntry, TimedEntry, oldest_target_entry_index,
+    AdmissionDisposition, TargetedEntry, TimedEntry, oldest_target_entry_index,
 };
 use super::size_tags::{
     is_integer_tag_value, stock_first_keyword_source_file_size, stock_stored_publish_tags,
@@ -17,6 +17,7 @@ use super::size_tags::{
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct StoredSourcePublish {
+    pub(super) position: u64,
     pub(super) observed_at: DateTime<Utc>,
     pub(super) target: NodeId,
     pub(super) publisher_id: NodeId,
@@ -24,7 +25,6 @@ pub(super) struct StoredSourcePublish {
     pub(super) source_tcp_port: u16,
     pub(super) source_udp_port: u16,
     pub(super) tags: Vec<Tag>,
-    pub(super) dedup_key: String,
 }
 
 impl TimedEntry for StoredSourcePublish {
@@ -39,20 +39,16 @@ impl TargetedEntry for StoredSourcePublish {
     }
 }
 
-impl DedupEntry for StoredSourcePublish {
-    fn dedup_key(&self) -> &str {
-        &self.dedup_key
-    }
-}
-
 pub(super) fn stock_stored_source_publish_tags(tags: &[Tag]) -> Vec<Tag> {
     stock_stored_publish_tags(tags)
         .into_iter()
         .filter(|tag| {
             !matches!(
                 (&tag.name, &tag.value),
-                (TagName::Short(name), value)
-                    if *name == tag_name::SERVERIP && !is_integer_tag_value(value)
+                (TagName::Short(tag_name::SOURCEIP), _)
+            ) && !matches!(
+                (&tag.name, &tag.value),
+                (TagName::Short(tag_name::SERVERIP), value) if !is_integer_tag_value(value)
             )
         })
         .collect()
@@ -68,14 +64,7 @@ pub(super) fn stock_source_tcp_port(tags: &[Tag]) -> Option<u16> {
         if !matches!(tag.name, TagName::Short(tag_name::SOURCEPORT)) {
             return None;
         }
-        match tag.value {
-            TagValue::UInt(value) => u16::try_from(value).ok().filter(|port| *port > 0),
-            TagValue::U64(value) => u16::try_from(value).ok().filter(|port| *port > 0),
-            TagValue::U32(value) => u16::try_from(value).ok().filter(|port| *port > 0),
-            TagValue::U16(value) => (value > 0).then_some(value),
-            TagValue::U8(value) => (value > 0).then_some(u16::from(value)),
-            _ => None,
-        }
+        source_port_tag_value(&tag.value)
     })
 }
 
@@ -103,9 +92,10 @@ pub(super) fn source_result_tags(entry: &StoredSourcePublish) -> Vec<Tag> {
                     saw_source_type = true;
                 }
             }
-            TagName::Short(name) if name == tag_name::FILESIZE => {}
+            // Only the observed address owns SOURCEIP, including for replayed records.
+            TagName::Short(tag_name::FILESIZE | tag_name::SOURCEIP) => {}
             TagName::Short(name) if name == tag_name::SOURCEPORT => {
-                if !saw_source_tcp_port {
+                if !saw_source_tcp_port && source_port_tag_value(&tag.value).is_some() {
                     tags.push(normalized_source_port_tag(tag));
                     saw_source_tcp_port = true;
                 }
@@ -149,11 +139,15 @@ fn source_udp_port_tag_value(tag: &Tag) -> Option<u16> {
     if tag.name != TagName::Short(tag_name::SOURCEUPORT) {
         return None;
     }
-    let value = match tag.value {
-        TagValue::UInt(value) | TagValue::U64(value) => value,
-        TagValue::U32(value) => u64::from(value),
-        TagValue::U16(value) => u64::from(value),
-        TagValue::U8(value) => u64::from(value),
+    source_port_tag_value(&tag.value)
+}
+
+fn source_port_tag_value(value: &TagValue) -> Option<u16> {
+    let value = match value {
+        TagValue::UInt(value) | TagValue::U64(value) => *value,
+        TagValue::U32(value) => u64::from(*value),
+        TagValue::U16(value) => u64::from(*value),
+        TagValue::U8(value) => u64::from(*value),
         _ => return None,
     };
     // Do not turn an out-of-range advertised value into a different endpoint.
@@ -164,11 +158,38 @@ pub(super) fn source_entry_id(publisher_id: NodeId) -> Ed2kHash {
     Ed2kHash::from_bytes(publisher_id.to_be_bytes())
 }
 
+pub(super) fn persisted_key(
+    entry: &StoredSourcePublish,
+) -> emulebb_metadata::MetadataKadPublishKey {
+    emulebb_metadata::MetadataKadPublishKey::Source {
+        target_node_id: entry.target.to_string(),
+        source_ip: entry.source_ip.to_string(),
+        source_tcp_port: entry.source_tcp_port,
+        source_udp_port: entry.source_udp_port,
+    }
+}
+
+impl From<&StoredSourcePublish> for crate::KadSourcePublishSnapshot {
+    fn from(entry: &StoredSourcePublish) -> Self {
+        Self {
+            observed_at: entry.observed_at,
+            target: entry.target,
+            publisher_id: entry.publisher_id,
+            source_ip: entry.source_ip,
+            source_tcp_port: entry.source_tcp_port,
+            source_udp_port: entry.source_udp_port,
+            tags: entry.tags.clone(),
+            load: None,
+        }
+    }
+}
+
 pub(super) fn upsert_source_entry(
     entries: &mut Vec<StoredSourcePublish>,
     per_file_capacity: usize,
     capacity: usize,
-    entry: StoredSourcePublish,
+    mut entry: StoredSourcePublish,
+    on_change: impl FnOnce(Option<&StoredSourcePublish>, &StoredSourcePublish),
 ) -> AdmissionDisposition {
     if let Some(existing) = entries.iter_mut().find(|candidate| {
         candidate.target == entry.target
@@ -176,6 +197,8 @@ pub(super) fn upsert_source_entry(
             && (candidate.source_tcp_port == entry.source_tcp_port
                 || candidate.source_udp_port == entry.source_udp_port)
     }) {
+        entry.position = existing.position;
+        on_change(Some(existing), &entry);
         *existing = entry;
         return AdmissionDisposition::Refreshed;
     }
@@ -189,6 +212,7 @@ pub(super) fn upsert_source_entry(
         > per_file_capacity
         && let Some(oldest_index) = oldest_target_entry_index(entries, entry.target)
     {
+        on_change(Some(&entries[oldest_index]), &entry);
         entries.remove(oldest_index);
         entries.push(entry);
         return AdmissionDisposition::Recycled;
@@ -199,6 +223,7 @@ pub(super) fn upsert_source_entry(
     if entries.len() >= capacity {
         return AdmissionDisposition::RejectedGlobalCapacity;
     }
+    on_change(None, &entry);
     entries.push(entry);
     AdmissionDisposition::Inserted
 }
@@ -239,13 +264,4 @@ fn source_replacement_matches(
             && (candidate.source_tcp_port == source_tcp_port
                 || candidate.source_udp_port == source_udp_port)
     })
-}
-
-pub(super) fn source_dedup_key(
-    target: NodeId,
-    source_ip: Ipv4Addr,
-    source_tcp_port: u16,
-    source_udp_port: u16,
-) -> String {
-    format!("source:{target}:{source_ip}:{source_tcp_port}:{source_udp_port}")
 }

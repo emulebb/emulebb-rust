@@ -47,6 +47,102 @@ pub(crate) fn local_preparation_core(
 }
 
 #[tokio::test]
+async fn stopped_download_browses_a_disconnected_hashless_link_source() {
+    use emulebb_ed2k::ed2k_tcp::PeerBrowseStatus;
+    use emulebb_metadata::DownloadIntent;
+
+    let root = unique_runtime_dir("stopped-link-source-browse");
+    let library = root.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(library.join("Sample.bin"), [0x61; 2048]).unwrap();
+    let (seed, network) = local_preparation_core(&root.join("seed"), [0x61; 16], None);
+    seed.create_library_root(&library.to_string_lossy(), false)
+        .await
+        .unwrap()
+        .unwrap();
+    let shares = seed.reload_shared_directories().await.unwrap();
+    let hash = shares
+        .iter()
+        .find(|share| share.name == "Sample.bin")
+        .unwrap()
+        .hash
+        .clone();
+    drop(shares);
+    seed.connect_ed2k().await.unwrap();
+
+    let endpoint = format!("127.0.0.1:{}", network.listen_port);
+    let (requester, _) = local_preparation_core(&root.join("requester"), [0x62; 16], None);
+    let (_, admitted) = requester
+        .create_download(DownloadCreate {
+            source: DownloadCreateSource::Ed2kLink {
+                link: format!("ed2k://|file|Sample.bin||{hash}|sources,{endpoint}|/"),
+            },
+            intent: DownloadIntent::Stopped,
+            category: None,
+            redownload: false,
+        })
+        .await
+        .unwrap();
+    let id = admitted.id;
+    let source = requester
+        .download_source(id, &endpoint)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.download_state, "remembered");
+    assert!(source.user_hash.is_none());
+    assert!(!source.view_shared_files);
+    drop(source);
+    let before = requester
+        .ed2k_transfers
+        .download_job(id)
+        .await
+        .unwrap()
+        .unwrap();
+    // WHY: install the stopped link before starting background discovery so
+    // its metadata work cannot contend with the fixture's download creation.
+    requester.connect_ed2k().await.unwrap();
+    let start = requester
+        .browse_download_source(id, &endpoint)
+        .await
+        .unwrap()
+        .unwrap();
+    let page = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let page = requester
+                .download_source_browse_page(id, &endpoint, start.search_id, 0, 10)
+                .await
+                .unwrap()
+                .unwrap();
+            if page.status != PeerBrowseStatus::Pending {
+                break page;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(page.status, PeerBrowseStatus::Complete);
+    assert_eq!(page.total, 1);
+    let row = &page.files[0].file;
+    assert_eq!(row.file_hash.to_string(), hash);
+    assert_eq!(row.file_size, 2048);
+    assert_eq!(row.display_name, "Sample.bin");
+    let after = requester
+        .ed2k_transfers
+        .download_job(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.intent, DownloadIntent::Stopped);
+    assert_eq!(after.token, before.token);
+    assert_eq!(after.expected_size_bytes, None);
+    drop((before, after, admitted));
+    requester.disconnect_ed2k().await.unwrap();
+    seed.disconnect_ed2k().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_probe_capacity_refusal_releases_only_its_exact_core_reservation() {
     use emulebb_ed2k::{
         ed2k_tcp::{Ed2kPeerProbeOptions, Ed2kPeerProbeOutcome, probe_file_from_peer},
@@ -91,6 +187,7 @@ async fn native_probe_capacity_refusal_releases_only_its_exact_core_reservation(
         egress_route: network.egress_route.clone(),
         peer: &source,
         hello_identity: core.ed2k_hello_identity(&network),
+        server_state: None,
         secure_ident: Arc::clone(&network.secure_ident),
         transfer_runtime: Arc::clone(&core.ed2k_transfers),
         job_token: Some(owner.token()),
@@ -633,7 +730,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
                     .await
                     .unwrap()
                     .unwrap();
-                if job.completed_at_s.is_some() {
+                if job.finalized_at_s.is_some() {
                     break share;
                 }
             }
@@ -677,7 +774,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
         .await
         .unwrap()
         .unwrap();
-    assert!(job.completed_at_s.is_some());
+    assert!(job.finalized_at_s.is_some());
     assert!(job.storage_failure.is_none());
     assert!(
         job.token.generation <= selected.generation + 1,
@@ -1008,6 +1105,7 @@ async fn assert_ready_admission_order(prefer_rare: bool) {
                     },
                     *size,
                     vec![true],
+                    std::time::Instant::now(),
                 )
                 .await
                 .unwrap();
@@ -1138,7 +1236,7 @@ async fn assert_ready_job_published(core: &EmulebbCore, id: emulebb_metadata::Jo
                 "ready job {id} failed: {:?}",
                 job.storage_failure
             );
-            let completed = job.completed_at_s.is_some();
+            let completed = job.finalized_at_s.is_some();
             drop(job);
             if completed && core.share(hash).await.is_some() {
                 break;
@@ -1155,7 +1253,7 @@ async fn assert_ready_job_published(core: &EmulebbCore, id: emulebb_metadata::Jo
                 job.token,
                 job.checkpointed_bytes,
                 job.payload_verified,
-                job.completed_at_s,
+                job.finalized_at_s,
                 &job.storage_failure,
             ))
         );

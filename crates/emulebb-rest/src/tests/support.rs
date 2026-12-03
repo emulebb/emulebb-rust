@@ -242,19 +242,7 @@ pub(crate) async fn request(
     path: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header("X-API-Key", "secret")
-                .header("Content-Type", "application/json")
-                .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = request_response(app, method, path, body).await;
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
         .await
@@ -267,6 +255,26 @@ pub(crate) async fn request(
             serde_json::from_slice(&bytes).unwrap()
         },
     )
+}
+
+pub(crate) async fn request_response(
+    app: &Router,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("X-API-Key", "secret")
+                .header("Content-Type", "application/json")
+                .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
 }
 
 pub(crate) async fn known_library_hash(app: &Router, byte: u8) -> String {
@@ -286,7 +294,7 @@ fn seed_recorded_search(store: &emulebb_metadata::MetadataStore, files: &[Indexe
         MetadataObservationOrigin, MetadataSearchData, MetadataSearchProjection,
         MetadataSearchResultFields, MetadataSearchSpec,
     };
-    let mut header = MetadataSearchData {
+    let header = MetadataSearchData {
         parent_search_id: None,
         normalized_query: "paged result".into(),
         spec: MetadataSearchSpec {
@@ -366,7 +374,16 @@ fn seed_recorded_search(store: &emulebb_metadata::MetadataStore, files: &[Indexe
             )
             .unwrap();
     }
-    header.status = "completed".into();
-    header.completed_at_s = Some(1);
-    store.transition_search(session_id, &header, &[]).unwrap();
+    store
+        .transition_search(
+            session_id,
+            &emulebb_metadata::MetadataSearchTransition {
+                status: emulebb_metadata::MetadataSearchStatus::Completed,
+                status_reason: None,
+                resolved_method: None,
+                updated_at_s: header.updated_at_s,
+            },
+            &[],
+        )
+        .unwrap();
 }

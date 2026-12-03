@@ -41,8 +41,7 @@ pub(crate) fn push_u32_tag(payload: &mut Vec<u8>, name: u8, value: u32) {
 
 /// Write a legacy textual-name tag with an exact UINT32 value type.
 ///
-/// Capability negotiation tags can require an exact wire type, so they must
-/// not use [`push_named_int_tag`], which intentionally down-sizes small values.
+/// Capability negotiation and legacy server offers use this exact wire type.
 pub(super) fn push_named_u32_tag(payload: &mut Vec<u8>, name: &str, value: u32) {
     payload.push(TAGTYPE_UINT32);
     payload.extend_from_slice(
@@ -91,6 +90,7 @@ pub(crate) fn push_short_int_tag(payload: &mut Vec<u8>, name: u8, value: u64) {
 }
 
 /// `WriteNewEd2kTag` integer encoding with a legacy textual tag name.
+#[cfg(test)]
 pub(super) fn push_named_int_tag(payload: &mut Vec<u8>, name: &str, value: u64) {
     let (tag_type, value_bytes): (u8, Vec<u8>) = if value <= u64::from(u8::MAX) {
         (TAGTYPE_UINT8, vec![value as u8])
@@ -125,11 +125,8 @@ pub(crate) fn push_string_tag(
     value: &str,
     encoding: Ed2kStringEncoding,
 ) {
-    // Server login string tags use eMule `CTag::WriteTagToFile`: always
-    // `TAGTYPE_STRING` with a u16 length prefix, NEVER the `WriteNewEd2kTag`
-    // compact-string optimization (that is `push_short_string_tag`, used for
-    // OP_OFFERFILES). Emitting a compact STR type here (0x15…) produced a hybrid
-    // no stock writer can generate — a unique non-stock fingerprint on every login.
+    // Stock `CTag::WriteTagToFile` writes a string with a u16 length prefix
+    // for login and server offers without NEWTAGS.
     let value_bytes = encoding.encode(value);
     payload.push(TAGTYPE_STRING);
     payload.extend_from_slice(&1u16.to_le_bytes());
@@ -162,15 +159,20 @@ pub(crate) fn push_short_string_tag(
     payload.extend_from_slice(&value_bytes);
 }
 
-/// `WriteNewEd2kTag` string encoding with a legacy textual tag name.
+/// Write a textual-name string tag with the selected stock tag format.
 pub(super) fn push_named_string_tag(
     payload: &mut Vec<u8>,
     name: &str,
     value: &str,
     encoding: Ed2kStringEncoding,
+    use_new_tags: bool,
 ) {
     let value_bytes = encoding.encode(value);
-    let type_byte = ed2k_string_tag_type(value_bytes.len());
+    let type_byte = if use_new_tags {
+        ed2k_string_tag_type(value_bytes.len())
+    } else {
+        TAGTYPE_STRING
+    };
     payload.push(type_byte);
     payload.extend_from_slice(
         &u16::try_from(name.len())

@@ -38,8 +38,11 @@ class TestPlatformGraph(unittest.TestCase):
         })
         self.assertEqual(set(release["assemble-candidate"]["needs"]), {
             "prepare", "native-package-smoke", "musl-package", "image-native-validation", "android-package",
-            "android-apk-package", "android-apk-admission", "android-apk-qualification",
+            "android-apk-package", "android-apk-admission", "android-apk-qualification", "optional-fedora",
         })
+        self.assertNotIn("needs.optional-fedora.result", release["assemble-candidate"]["if"])
+        self.assertIn("!inputs.publish", release["optional-fedora"]["if"])
+        self.assertIn("github.event_name != 'push'", release["optional-fedora"]["if"])
         self.assertEqual(set(release["image-candidate"]["needs"]), {"prepare", "native-package", "musl-package"})
         self.assertEqual(release["native-package-smoke"]["needs"], ["prepare", "native-package"])
         for name in ("optional-macos-package", "optional-macos-smoke"):
@@ -106,7 +109,7 @@ class TestPlatformGraph(unittest.TestCase):
     @unittest.skipUnless(BASH, "Aggregate scripts require Bash")
     def test_actual_aggregate_shell_fails_for_each_failed_cancelled_or_skipped_dependency(self):
         scope_keys = {"SCOPE_RESULT", "SCOPE", "DOCS_VALIDATED", "CLASSIFIED_TESTED_SHA", "CLASSIFIER_BLOB",
-                      "EXPECTED_TESTED_SHA", "PR_EVENT", "DRAFT_PR"}
+                      "EXPECTED_TESTED_SHA", "PR_EVENT", "DRAFT_PR", "MANUAL_LANE"}
         heavy_keys = {"PREFLIGHT_RESULT", "BUILD_LINUX_RESULT", "BUILD_TEST_RESULT", "BUILD_MUSL_RESULT", "REST_OPENAPI_RESULT",
                       "MACOS_RESULT", "ANDROID_RESULT", "ANALYZE_RESULT"}
         for workflow, name in (("ci.yml", "required-ci"), ("optional-platforms.yml", "optional-platform-ci"),
@@ -119,6 +122,8 @@ class TestPlatformGraph(unittest.TestCase):
                 environment["PR_EVENT"] = "true" if workflow == "ci.yml" else "false"
             if "DRAFT_PR" in step["env"]:
                 environment["DRAFT_PR"] = "false"
+            if "MANUAL_LANE" in step["env"]:
+                environment["MANUAL_LANE"] = ""
             def execute():
                 return subprocess.run([BASH, "-c", step["run"]], env=environment,
                                       capture_output=True, text=True, timeout=5).returncode
@@ -153,6 +158,39 @@ class TestPlatformGraph(unittest.TestCase):
                     environment[key] = original
 
     @unittest.skipUnless(BASH, "Aggregate scripts require Bash")
+    def test_manual_lane_fails_for_missing_selected_proof_or_an_unexpected_platform(self):
+        step = jobs("ci.yml")["required-ci"]["steps"][0]
+        core = {
+            "SCOPE_RESULT": "success", "SCOPE": "full", "DOCS_VALIDATED": "false",
+            "CLASSIFIED_TESTED_SHA": "a" * 40, "EXPECTED_TESTED_SHA": "a" * 40,
+            "SINGLE_ACTIVE_PR_RESULT": "success", "WORKFLOW_LINT_RESULT": "success",
+            "SUPPLY_CHAIN_RESULT": "success", "PREFLIGHT_RESULT": "success",
+            "EXTRA_PLATFORMS_RESULT": "skipped",
+        }
+        selected = {
+            "preflight": (),
+            "linux-rest": ("BUILD_LINUX_RESULT", "REST_OPENAPI_RESULT"),
+            "windows": ("BUILD_TEST_RESULT",),
+            "musl": ("BUILD_MUSL_RESULT",),
+            "full": ("BUILD_LINUX_RESULT", "REST_OPENAPI_RESULT", "BUILD_TEST_RESULT",
+                     "BUILD_MUSL_RESULT", "QUALITY_RESULT"),
+        }
+        for lane, required in selected.items():
+            flags = {key: "success" if key in required else "skipped" for key in selected["full"]}
+            environment = {**os.environ, **core, **flags, "MANUAL_LANE": lane}
+
+            def execute():
+                return subprocess.run([BASH, "-c", step["run"]], env=environment,
+                                      capture_output=True, text=True, timeout=5).returncode
+
+            with self.subTest(lane=lane):
+                self.assertEqual(execute(), 0)
+                for key, result in flags.items():
+                    environment[key] = "skipped" if result == "success" else "success"
+                    self.assertNotEqual(execute(), 0, key)
+                    environment[key] = result
+
+    @unittest.skipUnless(BASH, "Aggregate scripts require Bash")
     def test_draft_feedback_and_reusable_optional_workflow_expect_only_their_real_jobs(self):
         for workflow, name, event, draft, fixed_skips in (
             ("ci.yml", "required-ci", "true", "true", ("PREFLIGHT_RESULT", "BUILD_LINUX_RESULT", "BUILD_MUSL_RESULT",
@@ -171,6 +209,8 @@ class TestPlatformGraph(unittest.TestCase):
                         "CLASSIFIER_BLOB": "b" * 40,
                     }
                     environment.update(dict.fromkeys(fixed_skips, "skipped"))
+                    if "MANUAL_LANE" in step["env"]:
+                        environment["MANUAL_LANE"] = ""
                     if scope == "docs":
                         for dependency in ("BUILD_TEST_RESULT", "MACOS_RESULT", "ANDROID_RESULT"):
                             if dependency in step["env"]:

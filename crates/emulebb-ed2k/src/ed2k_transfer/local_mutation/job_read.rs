@@ -1,4 +1,6 @@
 //! Retained metadata reads, with execution hydration admitted explicitly.
+use std::time::{Duration, Instant};
+
 use super::read_result::RetainedRead;
 use super::*;
 use crate::ed2k_transfer as transfer;
@@ -15,6 +17,7 @@ pub(in crate::ed2k_transfer) enum JobRead {
     Counts,
     Waiting(Vec<JobId>),
     UploadFile([u8; 16]),
+    UploadFiles(Vec<[u8; 16]>, Arc<super::capacity::UploadReadPermit>),
     ServerPage(emulebb_metadata::MetadataServerQuery),
     Server(i64),
     ServerSummary(Option<(String, u16)>),
@@ -33,6 +36,7 @@ pub(in crate::ed2k_transfer) enum JobRead {
     SelectExecution(emulebb_metadata::JobToken),
     Sources(emulebb_metadata::JobToken, i64, usize),
     SourceAvailability(emulebb_metadata::MetadataDownloadAvailabilityQuery),
+    UsefulSources(Vec<emulebb_metadata::JobToken>, [u8; 16]),
     SourceScarcity(emulebb_metadata::MetadataDownloadScarcityQuery),
     LiveSourceScarcity(
         emulebb_metadata::MetadataDownloadScarcityQuery,
@@ -64,6 +68,7 @@ pub(in crate::ed2k_transfer) enum JobReadResult {
     Counts(RetainedRead<emulebb_metadata::DownloadJobCounts>),
     Waiting(RetainedRead<u64>),
     UploadFile(Option<RetainedRead<emulebb_metadata::MetadataUploadFileSummary>>),
+    UploadFiles(RetainedRead<emulebb_metadata::MetadataUploadFileBatch>),
     ServerPage(RetainedRead<emulebb_metadata::MetadataServerPage>),
     Server(Option<RetainedRead<emulebb_metadata::MetadataServerRecord>>),
     ServerSummary(RetainedRead<emulebb_metadata::MetadataServerSummary>),
@@ -77,7 +82,9 @@ pub(in crate::ed2k_transfer) enum JobReadResult {
     Execution(Option<transfer::ResidentManifest>),
     Sources(RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceEntry>>),
     SourceAvailability(RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceAvailability>>),
+    UsefulSources(Vec<u8>),
     SourceScarcity(bool),
+    LiveSourceRarePart(Option<u32>),
     Comments(RetainedRead<emulebb_metadata::MetadataDownloadCommentPage>),
     Source(RetainedRead<Option<emulebb_metadata::MetadataDownloadSourceEntry>>),
     Endpoints(RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceEndpoint>>),
@@ -106,7 +113,9 @@ impl LocalMutationRegistry {
                 2 * 1024 * 1024 + 4096
             }
             JobRead::Counts | JobRead::TransferCounts => 4096,
-            JobRead::UploadFile(_) => 256 * 1024,
+            JobRead::UploadFile(_) | JobRead::UploadFiles(..) => {
+                emulebb_metadata::UPLOAD_FILE_BATCH_BYTES
+            }
             JobRead::ServerPage(query) => {
                 ensure!(
                     (1..=200).contains(&query.limit) && query.after_id.is_none_or(|id| id > 0),
@@ -161,6 +170,10 @@ impl LocalMutationRegistry {
                 .and_then(|bytes| bytes.checked_add(4096))
                 .context("waiting download request size overflow")?,
             JobRead::Scheduling(..) => transfer::download_scheduling::WORK_BYTES,
+            JobRead::UsefulSources(ref tokens, _) => {
+                ensure!(tokens.len() <= 32, "invalid useful-source page");
+                128 * 1024
+            }
             JobRead::VerifiedParts(_)
             | JobRead::SourceScarcity(_)
             | JobRead::LiveSourceScarcity(..) => 128 * 1024,
@@ -220,8 +233,16 @@ impl LocalMutationRegistry {
                     Self::reserve_unit(&mut state, charge, false, false)
                 })?;
                 (lease, Some(resident))
+            } else if let JobRead::UploadFiles(_, ref permit) = request {
+                (
+                    Self::reserve_upload_worker(&mut state, charge, Arc::clone(permit))?,
+                    None,
+                )
             } else {
-                (Self::reserve_unit(&mut state, charge, false, false)?, None)
+                (
+                    Self::reserve_task(&mut state, charge, false, false, false)?,
+                    None,
+                )
             };
         let metadata = runtime.metadata.clone();
         let accounting = runtime.parked_credit_flush_parts();
@@ -231,6 +252,7 @@ impl LocalMutationRegistry {
         #[cfg(test)]
         let mut gate = state.publication_gate.take();
         let (sender, receipt) = oneshot::channel();
+        let library_queued_at = matches!(&request, JobRead::LibraryQuery(_)).then(Instant::now);
         Self::spawn_unit_reply(&mut state, lease, sender, move |capacity| {
             #[cfg(test)]
             if !matches!(request, JobRead::SelectExecution(_))
@@ -254,6 +276,11 @@ impl LocalMutationRegistry {
                 JobRead::Waiting(ids) => metadata.waiting_download_count(&ids).map(|value| {
                     JobReadResult::Waiting(RetainedRead::new(value, capacity.take_result()))
                 }),
+                JobRead::UploadFiles(hashes, _permit) => {
+                    metadata.upload_file_summaries(&hashes).map(|value| {
+                        JobReadResult::UploadFiles(RetainedRead::new(value, capacity.take_result()))
+                    })
+                }
                 JobRead::UploadFile(hash) => metadata.upload_file_summary(&hash).map(|value| {
                     JobReadResult::UploadFile(
                         value.map(|value| RetainedRead::new(value, capacity.take_result())),
@@ -290,7 +317,18 @@ impl LocalMutationRegistry {
                         })
                 }
                 JobRead::LibraryQuery(query) => {
-                    accounting.publish_file_statistics()?;
+                    let started = Instant::now();
+                    let queued_at = library_queued_at.expect("library read has an admission time");
+                    let published = accounting.publish_file_statistics();
+                    if queued_at.elapsed() >= Duration::from_secs(1) {
+                        tracing::warn!(
+                            worker_wait_ms = (started - queued_at).as_millis(),
+                            statistics_publish_ms = started.elapsed().as_millis(),
+                            succeeded = published.is_ok(),
+                            "slow library file page preparation"
+                        );
+                    }
+                    published?;
                     metadata
                         .library_file_page(&query, emulebb_metadata::LIBRARY_READ_MAX_BYTES)
                         .map(|page| {
@@ -471,17 +509,25 @@ impl LocalMutationRegistry {
                         JobReadResult::Page(RetainedRead::new(value, capacity.take_result()))
                     }),
                 JobRead::LiveSourceScarcity(query, size, available, observed) => {
-                    if observed.elapsed() > std::time::Duration::from_secs(30) {
-                        Ok(JobReadResult::SourceScarcity(false))
+                    if observed.elapsed() > transfer::ED2K_RARE_PART_EVIDENCE_MAX_AGE {
+                        Ok(JobReadResult::LiveSourceRarePart(None))
                     } else {
                         metadata
-                            .download_job_live_source_has_rare_part(query, size, &available)
-                            .map(JobReadResult::SourceScarcity)
+                            .download_job_live_source_rare_part(query, size, &available)
+                            .map(JobReadResult::LiveSourceRarePart)
                     }
                 }
                 JobRead::SourceScarcity(query) => metadata
                     .download_job_has_rare_source_part(query)
                     .map(JobReadResult::SourceScarcity),
+                JobRead::UsefulSources(tokens, session) => metadata
+                    .download_useful_source_counts(
+                        &tokens,
+                        session,
+                        chrono::Utc::now().timestamp().max(0),
+                        30,
+                    )
+                    .map(JobReadResult::UsefulSources),
                 JobRead::SourceAvailability(query) => metadata
                     .download_job_source_availability(query)
                     .map(|value| {
@@ -634,6 +680,21 @@ impl transfer::Ed2kTransferRuntime {
             unreachable!()
         };
         Ok(page)
+    }
+
+    /// Read the admitted caption prefix under the caller's list request.
+    pub async fn upload_file_summaries(
+        &self,
+        hashes: Vec<[u8; 16]>,
+        permit: Arc<super::capacity::UploadReadPermit>,
+    ) -> Result<RetainedRead<emulebb_metadata::MetadataUploadFileBatch>> {
+        let JobReadResult::UploadFiles(summaries) = self
+            .read_job_metadata(JobRead::UploadFiles(hashes, permit))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(summaries)
     }
 
     /// Cached upload captions through the existing bounded metadata worker.
@@ -804,17 +865,21 @@ impl transfer::Ed2kTransferRuntime {
         Ok(rare)
     }
 
-    /// Borrow listener-owned availability through the retained read. This never
+    /// Borrow prepared-socket availability through the retained read. This never
     /// stores an inbound socket address as an outbound source hint. Observer
     /// cancellation leaves its shared backing charged until the worker settles.
-    pub async fn download_live_source_has_rare_part(
+    pub async fn download_live_source_rare_opportunity(
         &self,
         token: emulebb_metadata::JobToken,
         file_size: u64,
+        peer: std::net::SocketAddr,
         user_hash: [u8; 16],
         available: Arc<Vec<bool>>,
         observed: std::time::Instant,
-    ) -> Result<bool> {
+    ) -> Result<Option<transfer::Ed2kRarePartOpportunity>> {
+        if user_hash == [0; 16] {
+            return Ok(None);
+        }
         ensure!(
             available.len() <= 65534 && available.capacity() <= 65536,
             "unsupported live source geometry"
@@ -827,7 +892,7 @@ impl transfer::Ed2kTransferRuntime {
             observed_until_s: now,
             user_hash,
         };
-        let JobReadResult::SourceScarcity(rare) = self
+        let JobReadResult::LiveSourceRarePart(part) = self
             .read_job_metadata(JobRead::LiveSourceScarcity(
                 query, file_size, available, observed,
             ))
@@ -836,7 +901,32 @@ impl transfer::Ed2kTransferRuntime {
             unreachable!()
         };
         // Database contention must not renew a captured network observation.
-        Ok(rare && observed.elapsed() <= std::time::Duration::from_secs(30))
+        Ok(part
+            .filter(|_| observed.elapsed() <= transfer::ED2K_RARE_PART_EVIDENCE_MAX_AGE)
+            .map(|part_index| transfer::Ed2kRarePartOpportunity {
+                prepared_token: token,
+                peer,
+                user_hash,
+                part_index,
+                observed_at: observed,
+            }))
+    }
+
+    /// Saturating counts of distinct peers that recently offered missing data.
+    pub async fn download_useful_source_counts(
+        &self,
+        tokens: Vec<emulebb_metadata::JobToken>,
+    ) -> Result<Vec<u8>> {
+        let JobReadResult::UsefulSources(counts) = self
+            .read_job_metadata(JobRead::UsefulSources(
+                tokens,
+                self.source_discovery_session,
+            ))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(counts)
     }
 
     /// Current runtime/session observations only. Caller supplies an explicit

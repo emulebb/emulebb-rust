@@ -1,10 +1,7 @@
 use std::{
     fmt,
     net::{Ipv4Addr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,6 +9,7 @@ use tokio::{
     sync::{Mutex, RwLock, mpsc},
     task::JoinSet,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use emulebb_kad_dht::DhtNode;
@@ -146,7 +144,7 @@ pub(in crate::ed2k_tcp) struct Ed2kCallbackSessionRuntime {
     pub callback_sessions: Ed2kCallbackSessionHandle,
     pub bind_ip: Ipv4Addr,
     pub egress_route: crate::networking::EgressRoute,
-    pub shutdown: Arc<AtomicBool>,
+    pub cancel: CancellationToken,
 }
 
 /// Drain callback commands while keeping both queued and active work bounded.
@@ -157,8 +155,13 @@ pub(in crate::ed2k_tcp) async fn run_callback_session_supervisor(
     let mut sessions = JoinSet::new();
     let mut inbox_open = true;
 
-    while !runtime.shutdown.load(Ordering::Relaxed) {
+    loop {
         tokio::select! {
+            biased;
+            () = runtime.cancel.cancelled() => break,
+            Some(joined) = sessions.join_next(), if !sessions.is_empty() => {
+                record_callback_result(joined);
+            }
             command = inbox.receiver.recv(),
                 if inbox_open && sessions.len() < CALLBACK_SESSION_CAPACITY =>
             {
@@ -172,19 +175,6 @@ pub(in crate::ed2k_tcp) async fn run_callback_session_supervisor(
                     None => inbox_open = false,
                 }
             }
-            completed = sessions.join_next(), if !sessions.is_empty() => {
-                match completed {
-                    Some(Ok(Ok(()))) => {}
-                    Some(Ok(Err(error))) => {
-                        debug!("ED2K callback session ended with error: {error:#}");
-                    }
-                    Some(Err(error)) => {
-                        debug!("ED2K callback session task failed: {error}");
-                    }
-                    None => {}
-                }
-            }
-            () = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
 
         if !inbox_open && sessions.is_empty() {
@@ -192,7 +182,18 @@ pub(in crate::ed2k_tcp) async fn run_callback_session_supervisor(
         }
     }
 
-    sessions.abort_all();
+    inbox.receiver.close();
+    while let Some(joined) = sessions.join_next().await {
+        record_callback_result(joined);
+    }
+}
+
+fn record_callback_result(joined: Result<anyhow::Result<()>, tokio::task::JoinError>) {
+    match joined {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => debug!("ED2K callback session ended with error: {error:#}"),
+        Err(error) => debug!("ED2K callback session task failed: {error}"),
+    }
 }
 
 async fn serve_callback_session(
@@ -210,16 +211,19 @@ async fn serve_callback_session(
         );
         return Ok(());
     }
-    let transport = Ed2kTransport::connect_outgoing(
-        "listener_callback",
-        crate::networking::EgressBinding::new(runtime.bind_ip, runtime.egress_route.clone()),
-        request.peer_addr,
-        runtime.hello_identity.connect_options,
-        request.expected_user_hash,
-        request.peer_connect_options,
-        request.timeout,
-    )
-    .await?;
+    let transport = tokio::select! {
+        biased;
+        () = runtime.cancel.cancelled() => return Ok(()),
+        result = Ed2kTransport::connect_outgoing(
+            "listener_callback",
+            crate::networking::EgressBinding::new(runtime.bind_ip, runtime.egress_route.clone()),
+            request.peer_addr,
+            runtime.hello_identity.connect_options,
+            request.expected_user_hash,
+            request.peer_connect_options,
+            request.timeout,
+        ) => result?,
+    };
     debug!(
         "ED2K {} callback connected peer={} transport={}",
         request.origin.as_str(),
@@ -244,6 +248,7 @@ async fn serve_callback_session(
             buddy_registry: &runtime.buddy_registry,
             port_test_registry: &runtime.port_test_registry,
             callback_sessions: runtime.callback_sessions,
+            cancel: &runtime.cancel,
         },
     )
     .await
@@ -336,7 +341,7 @@ mod tests {
             callback_sessions,
             bind_ip: Ipv4Addr::LOCALHOST,
             egress_route: crate::networking::EgressRoute::StrictInterface,
-            shutdown: Arc::new(AtomicBool::new(false)),
+            cancel: CancellationToken::new(),
         };
         (root, runtime)
     }
@@ -412,6 +417,48 @@ mod tests {
             callback_request_admission(&IpFilter::default(), &runtime, &request()),
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn revoked_supervisor_closes_connected_callback_and_denies_queued_work() {
+        use tokio::io::AsyncReadExt;
+
+        let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (_root, mut runtime) = session_runtime(IpFilter::default()).await;
+        runtime.egress_route = crate::networking::EgressRoute::DirectSystemRoute;
+        let (handle, inbox) = ed2k_callback_session_channel();
+        runtime.callback_sessions = handle.clone();
+        let cancel = runtime.cancel.clone();
+        let task = tokio::spawn(run_callback_session_supervisor(inbox, runtime));
+        let mut work = request();
+        work.peer_addr = peer.local_addr().unwrap();
+        handle.try_start(work).unwrap();
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(2), peer.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            handle.try_start(work),
+            Err(Ed2kCallbackDispatchError::Unavailable)
+        );
+
+        let mut buffer = Vec::new();
+        let closed = tokio::time::timeout(
+            Duration::from_secs(2),
+            stream.take(4096).read_to_end(&mut buffer),
+        )
+        .await
+        .expect("revoked callback socket must close");
+        match closed {
+            Ok(n) => assert!(n < 4096, "expected EOF, not the read cap"),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+        }
     }
 
     #[tokio::test]

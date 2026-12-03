@@ -30,11 +30,12 @@ pub(super) mod job_storage;
 mod publication;
 pub(super) mod read_result;
 
-pub(super) const MAX_UNITS: usize = 4;
-const MAX_BYTES: usize = 8 * 1024 * 1024;
+const FALLBACK_WORK_UNITS: usize = 4;
+pub(super) const RESIDENT_WORK_UNITS: usize = 4;
+const FALLBACK_TRANSIENT_BYTES: usize = 8 * 1024 * 1024;
 // Potentially slow filesystem work cannot occupy the final publication slot or
 // its byte headroom. These are sublimits of the existing registry, not new pools.
-const MAX_LONG_FS_UNITS: usize = MAX_UNITS - 1;
+
 const MAX_LONG_FS_BYTES: usize = 2 * 1024 * 1024;
 // Covers the live and persisted bounded partial projections, their conversion
 // buffers, and an exact complete entry plus its publication copy. Path backing
@@ -127,7 +128,16 @@ pub(super) struct LocalMutationRegistry {
 
 impl Default for LocalMutationRegistry {
     fn default() -> Self {
-        let state = State::default();
+        Self::new(capacity::TransferPersistenceLimits::default())
+    }
+}
+
+impl LocalMutationRegistry {
+    pub(super) fn new(limits: capacity::TransferPersistenceLimits) -> Self {
+        let state = State {
+            capacity: Arc::new(CapacityControl::new(limits)),
+            ..State::default()
+        };
         Self {
             residents: Arc::new(super::resident::ResidentControl::new(Arc::clone(
                 &state.capacity,
@@ -159,15 +169,29 @@ struct State {
 }
 
 impl LocalMutationRegistry {
+    pub(super) fn set_memory_pressure(&self, pressure: bool) {
+        if let Ok(state) = self.state.lock() {
+            state.capacity.set_memory_pressure(pressure);
+        }
+    }
+
     pub(super) fn resource_capacity(&self) -> (usize, usize, usize) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         Self::reap(&mut state);
         let free = if state.sealed || state.faulted || state.publication_failed {
             0
         } else {
-            MAX_UNITS.saturating_sub(state.tasks.len())
+            state
+                .capacity
+                .limits
+                .work_units()
+                .saturating_sub(state.tasks.len())
         };
-        (state.capacity.used_bytes(), MAX_BYTES, free)
+        (
+            state.capacity.used_bytes(),
+            state.capacity.limits.transient_bytes(),
+            free,
+        )
     }
     /// Reserve under the same admission mutex, before clones or spawning. A
     /// rejected long operation owns no slot; accepted charges survive until its
@@ -220,11 +244,40 @@ impl LocalMutationRegistry {
         eligible: bool,
         physical: bool,
     ) -> Result<CapacityLease> {
+        Self::reserve_task(state, bytes, eligible, physical, true)
+    }
+
+    fn reserve_task(
+        state: &mut State,
+        bytes: usize,
+        eligible: bool,
+        physical: bool,
+        resident: bool,
+    ) -> Result<CapacityLease> {
         ensure!(!state.sealed, LocalMutationError::Closing);
         ensure!(!state.faulted, LocalMutationError::Unknown);
-        ensure!(state.tasks.len() < MAX_UNITS, LocalMutationError::Busy);
-        state.capacity.reserve(bytes, eligible, physical)
+        if state.tasks.len() >= state.capacity.limits.work_units() {
+            state.capacity.refuse("admission", "worker_limit");
+            return Err(LocalMutationError::Busy.into());
+        }
+        state
+            .capacity
+            .reserve_task(bytes, eligible, physical, resident)
     }
+    fn reserve_upload_worker(
+        state: &mut State,
+        bytes: usize,
+        permit: Arc<capacity::UploadReadPermit>,
+    ) -> Result<CapacityLease> {
+        ensure!(!state.sealed, LocalMutationError::Closing);
+        ensure!(!state.faulted, LocalMutationError::Unknown);
+        if state.tasks.len() >= state.capacity.limits.work_units() {
+            state.capacity.refuse("admission", "worker_limit");
+            return Err(LocalMutationError::Busy.into());
+        }
+        state.capacity.reserve_upload(bytes, true, permit)
+    }
+
     fn reserve_long_fs(state: &mut State, bytes: usize) -> Result<CapacityLease> {
         Self::reserve_unit(state, bytes, true, true)
     }
@@ -237,6 +290,23 @@ impl LocalMutationRegistry {
             .capacity
             .revision()
     }
+    async fn wait_for_durable_capacity(
+        &self,
+        observed: u64,
+        priority: &mut Option<capacity::DurableWaiter>,
+    ) -> Result<()> {
+        if priority.is_none() {
+            let capacity = self
+                .state
+                .lock()
+                .map_err(|_| LocalMutationError::Unknown)?
+                .capacity
+                .clone();
+            *priority = Some(capacity.durable_waiter()?);
+        }
+        self.wait_for_completion(observed).await
+    }
+
     pub(super) async fn wait_for_completion(&self, observed: u64) -> Result<()> {
         let capacity = Arc::clone(
             &self
@@ -590,6 +660,7 @@ impl LocalMutationRegistry {
                     std::task::Poll::Ready(Some(Err(_))) => state.faulted = true,
                     std::task::Poll::Ready(None) => {
                         let failed = state.faulted || state.publication_failed;
+                        state.capacity.report();
                         state.drain_outcome = Some(failed);
                         return std::task::Poll::Ready(if failed {
                             Err(anyhow!("local mutation drain failed"))
@@ -608,6 +679,46 @@ impl LocalMutationRegistry {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn adaptive_registry_tracks_eight_workers_without_expanding_resident_slots() {
+        let limits = capacity::TransferPersistenceLimits::for_resources(1024 * 1024 * 1024, 5);
+        let registry = LocalMutationRegistry::new(limits);
+        let release = Arc::new(std::sync::Barrier::new(9));
+        {
+            let mut state = registry.state.lock().unwrap();
+            for index in 0..8 {
+                if index == RESIDENT_WORK_UNITS {
+                    assert!(
+                        LocalMutationRegistry::reserve_unit(&mut state, 1024, false, false)
+                            .is_err()
+                    );
+                }
+                let lease = LocalMutationRegistry::reserve_task(
+                    &mut state,
+                    1024,
+                    false,
+                    false,
+                    index < RESIDENT_WORK_UNITS,
+                )
+                .unwrap();
+                let release = Arc::clone(&release);
+                LocalMutationRegistry::spawn_unit(&mut state, lease, move |_| {
+                    release.wait();
+                    0
+                });
+            }
+            assert!(
+                LocalMutationRegistry::reserve_task(&mut state, 1024, false, false, false).is_err()
+            );
+        }
+        assert_eq!(registry.resource_capacity(), (8192, 16 * 1024 * 1024, 0));
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        registry.seal_and_drain().await.unwrap();
+        assert_eq!(registry.resource_capacity().0, 0);
+    }
 
     #[cfg(windows)]
     #[test]
@@ -655,8 +766,8 @@ mod tests {
         let (published, publication) = oneshot::channel();
         {
             let mut state = registry.state.lock().unwrap();
-            assert!(state.capacity.usage().bytes + ordinary <= MAX_BYTES);
-            assert!(state.tasks.len() < MAX_UNITS);
+            assert!(state.capacity.usage().bytes + ordinary <= FALLBACK_TRANSIENT_BYTES);
+            assert!(state.tasks.len() < FALLBACK_WORK_UNITS);
             let lease =
                 LocalMutationRegistry::reserve_unit(&mut state, ordinary, false, false).unwrap();
             state.tasks.spawn_blocking(move || {
@@ -1001,9 +1112,13 @@ mod tests {
         // receipt promises is no longer needed, without a retry or sleep.
         {
             let mut state = registry.state.lock().unwrap();
-            let next =
-                LocalMutationRegistry::reserve_unit(&mut state, MAX_BYTES - 512, false, false)
-                    .unwrap();
+            let next = LocalMutationRegistry::reserve_unit(
+                &mut state,
+                FALLBACK_TRANSIENT_BYTES - 512,
+                false,
+                false,
+            )
+            .unwrap();
             drop(next);
         }
         drop(result_lease);

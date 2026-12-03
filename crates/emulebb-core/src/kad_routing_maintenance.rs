@@ -25,9 +25,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use emulebb_ed2k::{ed2k_server::Ed2kServerState, kad_firewall::KadFirewallState};
+use emulebb_ed2k::{
+    ed2k_server::Ed2kServerState, kad_firewall::KadFirewallState,
+    reachability::ExternalReachability,
+};
 use emulebb_kad_dht::{DhtNode, RpcWorkClass};
-use emulebb_kad_proto::{KadPacket, NodeId};
+use emulebb_kad_proto::{KadPacket, NodeId, constants::KADEMLIA_VERSION2_47A};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock};
 
@@ -226,6 +229,7 @@ pub(crate) async fn run_kad_routing_maintenance_loop(
     ed2k_listener: Arc<TcpListener>,
     server_state: Arc<RwLock<Ed2kServerState>>,
     kad_firewall: Arc<Mutex<KadFirewallState>>,
+    reachability: ExternalReachability,
     shutdown: Arc<AtomicBool>,
 ) {
     let big_timer = Duration::from_secs(BIG_TIMER_SECS);
@@ -264,6 +268,7 @@ pub(crate) async fn run_kad_routing_maintenance_loop(
                 &ed2k_listener,
                 &server_state,
                 &kad_firewall,
+                &reachability,
                 &mut probe_scheduler,
             )
             .await;
@@ -344,6 +349,7 @@ async fn run_small_timer_sweep(
     ed2k_listener: &TcpListener,
     server_state: &Arc<RwLock<Ed2kServerState>>,
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
+    reachability: &ExternalReachability,
     probe_scheduler: &mut ProbeScheduler,
 ) {
     // Sweep the inbound flood tracker on the same minute cadence: its per-(IP,
@@ -391,8 +397,7 @@ async fn run_small_timer_sweep(
             ed2k_listener,
             server_state,
             kad_firewall,
-            // Request an ACK so a successful re-probe can re-verify the contact.
-            true,
+            reachability,
             // The contact's version gates the KADMISCOPTIONS tag (v8+ only).
             probe.kad_version,
         )
@@ -476,7 +481,7 @@ async fn revalidate_probe(
     let addr = SocketAddr::new(IpAddr::V4(contact.ip), contact.udp_port);
     if contact.is_dead()
         || !contact.is_expired_at(now)
-        || contact.kad_version < 2
+        || contact.kad_version < KADEMLIA_VERSION2_47A
         || local_ip == Some(addr.ip())
     {
         return None;

@@ -12,6 +12,61 @@ fn request(hash: u8, size: Option<u64>) -> DownloadJobRequest {
 }
 
 #[test]
+fn explicit_cancellation_survives_job_retirement_and_allows_readding() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.db");
+    let store = MetadataStore::open(&path).unwrap();
+    let wanted = request(0x62, Some(100));
+    let first = store.admit_download_job(&wanted).unwrap().job.token.job_id;
+    assert!(store.remove_download_job(first).unwrap());
+    assert!(!store.remove_download_job(first).unwrap());
+    assert!(store.request_transfer_deletion(first).unwrap());
+    let cleanup = store
+        .removed_download_cleanup_snapshot(first)
+        .unwrap()
+        .unwrap();
+    assert!(store.finalize_transfer_retirement(first).unwrap());
+    assert!(store.finalize_removed_download_job(cleanup.token).unwrap());
+    drop(store);
+
+    let store = MetadataStore::open(&path).unwrap();
+    let second = store.admit_download_job(&wanted).unwrap().job.token.job_id;
+    assert_ne!(first, second);
+    assert!(
+        store
+            .download_content_verification_by_hash(&wanted.file_hash)
+            .unwrap()
+            .is_none()
+    );
+    let conn = store.connection().unwrap();
+    let cancellation = conn
+        .query_row(
+            "SELECT job_id,lower(hex(ed2k_hash)),outcome_at_s FROM download_job_outcomes
+             WHERE outcome='cancelled'",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, JobId>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(cancellation.0, first);
+    assert_eq!(cancellation.1, wanted.file_hash);
+    assert!(cancellation.2 > 0);
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM download_job_outcomes", [], |row| row
+            .get::<_, u32>(
+            0
+        ))
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn download_size_is_bounded_at_admission_and_metadata_discovery() {
     let store = MetadataStore::in_memory().unwrap();
     let rejected = request(0x61, Some(ED2K_MAX_FILE_SIZE + 1));
@@ -649,23 +704,6 @@ fn nullable_sizes_are_distinct_from_zero_and_pages_are_bounded() {
             .all(|job| job.expected_size_bytes.is_none() && job.accepted_size_bytes.is_none())
     );
     assert!(store.download_jobs_after(None, 257, false).is_err());
-    // Storage can express future real zero-byte facts without calling them unknown.
-    store
-        .connection()
-        .unwrap()
-        .execute(
-            "UPDATE download_jobs SET expected_size_bytes=0 WHERE id=?1",
-            [first[0].token.job_id],
-        )
-        .unwrap();
-    assert_eq!(
-        store
-            .download_job(first[0].token.job_id)
-            .unwrap()
-            .unwrap()
-            .expected_size_bytes,
-        Some(0)
-    );
 }
 
 #[test]
@@ -826,7 +864,7 @@ fn stop_preserves_internal_data_but_remove_reserves_only_its_exact_internal_reti
     );
     assert!(store.remove_download_job(first.token.job_id).unwrap());
     let removed = store.download_job(first.token.job_id).unwrap().unwrap();
-    assert!(removed.completed_at_s.is_none());
+    assert!(removed.finalized_at_s.is_none());
     assert!(removed.removed_at_s.is_some());
     assert!(
         !store
@@ -1070,8 +1108,14 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
         .admit_download_job(&request(130, Some(16)))
         .unwrap()
         .job;
-    store.connection().unwrap().execute(
-        "UPDATE download_jobs SET completed=1,visible_state='completed',final_rehash_pending=0 WHERE id=?1", [job.token.job_id]).unwrap();
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE download_jobs SET payload_complete=1,final_rehash_pending=0 WHERE id=?1",
+            [job.token.job_id],
+        )
+        .unwrap();
     assert_eq!(
         store.pending_delivery_jobs_after(None, 256).unwrap(),
         vec![job.token.job_id]
@@ -1118,7 +1162,7 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
         let tx = conn.transaction().unwrap();
         let path =
             upsert_local_path(&tx, &std::env::temp_dir().join("sample-completed.bin")).unwrap();
-        tx.execute("UPDATE download_jobs SET delivery_state='delivered',delivery_ownership='unowned',delivered_path_id=?2,terminal_completed_at_s=124 WHERE id=?1", params![job.token.job_id,path]).unwrap();
+        tx.execute("UPDATE download_jobs SET delivery_state='delivered',delivery_ownership='unowned',delivered_path_id=?2,finalized_at_s=124 WHERE id=?1", params![job.token.job_id,path]).unwrap();
         tx.commit().unwrap();
     }
     let terminal = store.download_job(job.token.job_id).unwrap().unwrap();

@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use emulebb_kad_proto::Ed2kHash;
 
+use crate::ed2k_tcp::obfuscation::should_obfuscate_client_udp;
+
 use super::{DownloadSessionState, Ed2kPeerDownloadOutcome};
 
 #[cfg(feature = "packet-diagnostics")]
@@ -46,7 +48,7 @@ pub(super) fn incomplete_or_detached_queued_source(
     job_token: emulebb_metadata::JobToken,
     file_hash: Ed2kHash,
     session_state: &DownloadSessionState,
-    should_crypt: bool,
+    local_connect_options: u8,
 ) -> Ed2kPeerDownloadOutcome {
     // WHY: MFC keeps the TCP queue session usable while it is connected; UDP
     // reask is only used when the socket is gone. Detach queued sources only on
@@ -59,7 +61,7 @@ pub(super) fn incomplete_or_detached_queued_source(
             job_token,
             file_hash,
             session_state,
-            should_crypt,
+            local_connect_options,
         )
     {
         Ed2kPeerDownloadOutcome::QueuedDetachedForUdpReask
@@ -76,7 +78,7 @@ fn try_detach_queued_source_for_reask(
     job_token: emulebb_metadata::JobToken,
     file_hash: Ed2kHash,
     session_state: &DownloadSessionState,
-    should_crypt: bool,
+    local_connect_options: u8,
 ) -> bool {
     let Some(handle) = reask_register else {
         return false;
@@ -84,22 +86,16 @@ fn try_detach_queued_source_for_reask(
     let SocketAddr::V4(v4) = peer_addr else {
         return false;
     };
-    const DEFAULT_PEER_UDP_VERSION: u8 = 4;
-    let effective_udp_version = if session_state.peer_udp_version != 0 {
-        session_state.peer_udp_version
-    } else {
-        DEFAULT_PEER_UDP_VERSION
-    };
     let eligible = crate::ed2k_client_udp::udp_reask_eligible(
         session_state.peer_udp_port,
-        effective_udp_version,
+        session_state.peer_udp_version,
         true,
         false,
         false,
         false,
     );
     tracing::debug!(
-        "reask detach check for {peer_addr}: peer_udp_port={} peer_udp_version={} (effective={effective_udp_version}) low_id={} eligible={eligible}",
+        "reask detach check for {peer_addr}: peer_udp_port={} peer_udp_version={} low_id={} eligible={eligible}",
         session_state.peer_udp_port,
         session_state.peer_udp_version,
         session_state.peer_identity.is_low_id(),
@@ -118,6 +114,10 @@ fn try_detach_queued_source_for_reask(
         );
         return false;
     }
+    // Stock chooses UDP encryption from HELLO capabilities. The UDP worker
+    // checks the current public IP and nonzero peer hash when it sends.
+    let peer_connect_options = session_state.peer_connect_options.unwrap_or_default();
+    let should_crypt = should_obfuscate_client_udp(local_connect_options, peer_connect_options);
     handle.detach(crate::ed2k_client_udp::ReaskDetachArgs {
         job_token,
         file_hash,
@@ -126,7 +126,7 @@ fn try_detach_queued_source_for_reask(
         // source under (source_endpoint_key), carried so the loop's release
         // events address the lease core actually holds.
         tcp_port: v4.port(),
-        udp_version: effective_udp_version,
+        udp_version: session_state.peer_udp_version,
         // WHY: MFC stamps SetLastAskedTime() when the TCP file request is sent,
         // so a queued source is not immediately reasked over UDP after the TCP
         // queue-rank response detaches the socket.
@@ -146,6 +146,7 @@ mod tests {
     use crate::ed2k_client_udp::{ReaskCommand, reask_command_channel};
     use crate::ed2k_tcp::download::session::DownloadSessionState;
     use crate::ed2k_tcp::established_peer::EstablishedPeerIdentity;
+    use crate::ed2k_tcp::{EMULE_CRYPT_REQUESTS, EMULE_CRYPT_SUPPORTS};
     use std::net::Ipv4Addr;
     use tokio::time::Instant;
 
@@ -155,6 +156,7 @@ mod tests {
         state.queued_until = Some(Instant::now());
         state.peer_udp_port = 4672;
         state.peer_udp_version = 4;
+        state.peer_connect_options = Some(EMULE_CRYPT_SUPPORTS | EMULE_CRYPT_REQUESTS);
         state.peer_identity = EstablishedPeerIdentity {
             client_id: Some(if low_id { 1 } else { 0x0100_0000 }),
             server_endpoint: None,
@@ -178,7 +180,7 @@ mod tests {
             job_token,
             file_hash,
             &state,
-            true,
+            EMULE_CRYPT_SUPPORTS,
         ));
 
         match rx.try_recv().expect("register command") {
@@ -222,9 +224,54 @@ mod tests {
             job_token,
             file_hash,
             &state,
-            false,
+            0,
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn udp_reask_requires_the_advertised_version_and_preserves_wire_shape() {
+        use crate::ed2k_client_udp::{OutboundReaskTarget, build_reask_file_ping_datagram};
+
+        let hash = Ed2kHash::from_bytes([0x51; 16]);
+        let (_store, token) = crate::ed2k_transfer::test_support::admit_protocol_job(hash);
+        let address = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 30), 4662));
+        for (version, expected_len) in [(0, 0), (1, 18), (2, 18), (3, 20), (4, 23)] {
+            let mut state = session_state(false);
+            state.peer_udp_version = version;
+            let (handle, mut requests) = reask_command_channel();
+            let outcome = incomplete_or_detached_queued_source(
+                &Some(handle),
+                address,
+                token,
+                hash,
+                &state,
+                0,
+            );
+            if version == 0 {
+                assert_eq!(outcome, Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
+                assert!(requests.try_recv().is_err());
+                continue;
+            }
+            assert_eq!(outcome, Ed2kPeerDownloadOutcome::QueuedDetachedForUdpReask);
+            let ReaskCommand::Register(request) = requests.try_recv().unwrap() else {
+                panic!("expected a UDP reask registration");
+            };
+            assert_eq!(request.udp_version, version);
+            assert!(!request.should_crypt);
+            let bytes = build_reask_file_ping_datagram(
+                &hash,
+                Some(&[true]),
+                3,
+                request.udp_version,
+                &OutboundReaskTarget {
+                    dest_user_hash: request.user_hash.unwrap(),
+                    our_public_ip: [192, 0, 2, 31],
+                    obfuscate: request.should_crypt,
+                },
+            );
+            assert_eq!(bytes.len(), expected_len);
+        }
     }
 
     #[test]

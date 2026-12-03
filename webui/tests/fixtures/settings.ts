@@ -1,4 +1,4 @@
-import defaults from "./settings-defaults.json" with { type: "json" };
+import defaults from "../../../crates/emulebb-settings/tests/fixtures/default-settings.json" with { type: "json" };
 import {
   savedSetting, settingAt, setSetting,
   type SavedSettings, type SettingField, type SettingRule, type SettingsPatch, type SettingsSnapshot, type SettingsSurface, type SettingsValue, type SettingsValues

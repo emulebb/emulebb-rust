@@ -1,5 +1,5 @@
 use super::*;
-use crate::search_store::tests::{event, fields, name_vote, sample_search};
+use crate::search_store::tests::{event, fields, lifecycle, name_vote, sample_search};
 use crate::{
     MetadataObservationOrigin as Origin, MetadataSearchNameVote, MetadataSearchProjection,
     MetadataSearchPublication, MetadataStore,
@@ -252,7 +252,9 @@ fn votes_are_scoped_to_session_and_size_claim_and_terminal_membership_stays_froz
     assert_ne!(zero.claim_id, alpha.claim_id);
     let mut terminal = sample_search();
     terminal.status = "completed".into();
-    store.transition_search(first, &terminal, &[]).unwrap();
+    store
+        .transition_search(first, &lifecycle(&terminal), &[])
+        .unwrap();
     assert!(
         store
             .ingest_search_observations(

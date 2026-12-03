@@ -1,7 +1,9 @@
 //! Independent bounded session metadata and materialized result resources.
+
 use super::super::resource;
 use super::super::resource::identity;
 use super::*;
+use crate::ErrorCode;
 use axum::response::Response;
 use emulebb_metadata::{
     MetadataSearchResultSort as Sort, MetadataSearchResultsQuery, MetadataSearchSortOrder as Order,
@@ -32,7 +34,7 @@ impl Paging {
 fn missing() -> Response {
     api_error(
         StatusCode::NOT_FOUND,
-        "NOT_FOUND",
+        ErrorCode::NotFound,
         "search resource not found",
     )
     .into_response()

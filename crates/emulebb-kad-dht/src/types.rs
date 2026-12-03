@@ -4,7 +4,7 @@ use emulebb_kad_proto::{
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// Highest plausible Kad keyword availability accepted by stock eMule.
-/// Larger values are treated as poisoned observations and reset to zero.
+/// Larger values are discarded as invalid availability evidence.
 const MAX_KAD_KEYWORD_AVAILABILITY: u32 = 65_500;
 
 /// Why a Kad keyword/source/notes search could not start a traversal.
@@ -196,7 +196,7 @@ pub struct SearchResult {
     pub names: Vec<String>,
     pub size: Option<u64>,
     pub file_type: Option<String>,
-    /// Remote availability parsed from the oracle `TAG_SOURCES` tag.
+    /// Valid remote availability from `TAG_SOURCES`, including explicit zero.
     pub source_count: Option<u32>,
     pub media_artist: Option<String>,
     pub media_album: Option<String>,
@@ -213,7 +213,7 @@ impl SearchResult {
         let mut names = Vec::new();
         let mut size: Option<u64> = None;
         let mut size_low: Option<u32> = None;
-        let mut size_high: Option<u32> = None;
+        let mut size_high = Some(0);
         let mut file_type = None;
         let mut source_count: Option<u32> = None;
         let mut media_artist = None;
@@ -231,30 +231,31 @@ impl SearchResult {
                     }
                 }
                 TagName::Short(n) if *n == tag_name::FILESIZE => match &tag.value {
-                    TagValue::UInt(v) => size = Some(*v),
                     TagValue::U64(v) => size = Some(*v),
-                    TagValue::U32(v) => size_low = Some(*v),
-                    TagValue::U16(v) => size_low = Some((*v).into()),
-                    TagValue::U8(v) => size_low = Some((*v).into()),
-                    _ => {}
+                    TagValue::UInt(v) if *v > u64::from(u32::MAX) => size = Some(*v),
+                    TagValue::SmallBlob(bytes) => {
+                        // Stock accepts an exact 64-bit little-endian BSOB size.
+                        if let Ok(bytes) = bytes.as_slice().try_into() {
+                            size = Some(u64::from_le_bytes(bytes));
+                        }
+                    }
+                    value => {
+                        if let Some(low) = unsigned_u32(value) {
+                            size_low = Some(low);
+                        }
+                    }
                 },
-                TagName::Short(n) if *n == tag_name::FILESIZE_HI => match &tag.value {
-                    TagValue::UInt(v) => size_high = Some(*v as u32),
-                    TagValue::U32(v) => size_high = Some(*v),
-                    TagValue::U16(v) => size_high = Some((*v).into()),
-                    TagValue::U8(v) => size_high = Some((*v).into()),
-                    _ => {}
-                },
+                TagName::Short(n) if *n == tag_name::FILESIZE_HI => {
+                    size_high = unsigned_u32(&tag.value);
+                }
                 TagName::Short(n) if *n == tag_name::FILETYPE && file_type.is_none() => {
                     file_type = nonempty_string(&tag.value);
                 }
                 TagName::Short(n) if *n == tag_name::SOURCES => {
-                    if let Some(value) = unsigned_u32(&tag.value) {
-                        source_count = Some(if value > MAX_KAD_KEYWORD_AVAILABILITY {
-                            0
-                        } else {
-                            value
-                        });
+                    if let Some(value) = unsigned_u32(&tag.value)
+                        .filter(|value| *value <= MAX_KAD_KEYWORD_AVAILABILITY)
+                    {
+                        source_count = Some(value);
                     }
                 }
                 TagName::Short(n) if *n == tag_name::MEDIA_ARTIST && media_artist.is_none() => {
@@ -283,12 +284,12 @@ impl SearchResult {
             }
         }
 
-        if size.is_none()
-            && let Some(low) = size_low
-        {
-            let high = size_high.unwrap_or(0);
-            size = Some(((high as u64) << 32) | low as u64);
-        }
+        // WHY: Zero is the default only when no high word appeared. A
+        // malformed high word must not promote the low word into an exact size.
+        let size = size.or_else(|| {
+            let (low, high) = (size_low?, size_high?);
+            Some((u64::from(high) << 32) | u64::from(low))
+        });
 
         SearchResult {
             hash,
@@ -374,11 +375,15 @@ fn kad_aich_candidate(
 }
 
 fn unsigned_u32(value: &TagValue) -> Option<u32> {
+    u32::try_from(unsigned_u64(value)?).ok()
+}
+
+fn unsigned_u64(value: &TagValue) -> Option<u64> {
     match value {
-        TagValue::U8(value) => Some(u32::from(*value)),
-        TagValue::U16(value) => Some(u32::from(*value)),
-        TagValue::U32(value) => Some(*value),
-        TagValue::UInt(value) => u32::try_from(*value).ok(),
+        TagValue::U8(value) => Some(u64::from(*value)),
+        TagValue::U16(value) => Some(u64::from(*value)),
+        TagValue::U32(value) => Some(u64::from(*value)),
+        TagValue::UInt(value) | TagValue::U64(value) => Some(*value),
         _ => None,
     }
 }
@@ -459,55 +464,51 @@ impl SourceResult {
         let mut tcp_port: u16 = 0;
         let mut udp_port: u16 = 0;
         let mut obfuscation_options = None;
-        let mut source_type: u8 = 0;
+        let mut source_type = None;
         let mut buddy_id: Option<[u8; 16]> = None;
         let mut buddy_ip: Option<Ipv4Addr> = None;
         let mut buddy_port: u16 = 0;
 
         for tag in &tags {
             match &tag.name {
-                TagName::Short(n) if *n == tag_name::SOURCEIP => match &tag.value {
-                    TagValue::UInt(v) if u32::try_from(*v).is_ok() => {
-                        ip = Some(Ipv4Addr::from((*v as u32).to_be_bytes()));
+                TagName::Short(tag_name::SOURCEIP) => {
+                    // A second address makes the route ambiguous even if both values agree.
+                    if ip.is_some() {
+                        return None;
                     }
-                    TagValue::U32(v) => ip = Some(Ipv4Addr::from(v.to_be_bytes())),
-                    _ => {}
-                },
-                TagName::Short(n) if *n == tag_name::SOURCEPORT => match &tag.value {
-                    TagValue::UInt(v) => tcp_port = *v as u16,
-                    TagValue::U16(v) => tcp_port = *v,
-                    TagValue::U32(v) => tcp_port = *v as u16,
-                    TagValue::U8(v) => tcp_port = (*v).into(),
-                    _ => {}
-                },
-                TagName::Short(n) if *n == tag_name::SOURCEUPORT && udp_port == 0 => {
-                    udp_port = match tag.value {
-                        TagValue::UInt(v) | TagValue::U64(v) => u16::try_from(v).ok(),
-                        TagValue::U32(v) => u16::try_from(v).ok(),
-                        TagValue::U16(v) => Some(v),
-                        TagValue::U8(v) => Some(u16::from(v)),
-                        _ => None,
-                    }
-                    .unwrap_or_default();
+                    let value = match tag.value {
+                        TagValue::UInt(value) => u32::try_from(value).ok()?,
+                        TagValue::U32(value) => value,
+                        _ => return None,
+                    };
+                    ip = Some(Ipv4Addr::from(value.to_be_bytes()));
                 }
-                TagName::Short(n) if *n == tag_name::ENCRYPTION => match &tag.value {
-                    TagValue::UInt(v) if u8::try_from(*v).is_ok() => {
-                        obfuscation_options = Some(*v as u8)
+                TagName::Short(tag_name::SOURCEPORT) if tcp_port == 0 => {
+                    tcp_port = source_tag_port(&tag.value).unwrap_or_default();
+                }
+                TagName::Short(tag_name::SOURCEUPORT) if udp_port == 0 => {
+                    udp_port = source_tag_port(&tag.value).unwrap_or_default();
+                }
+                TagName::Short(tag_name::ENCRYPTION) if obfuscation_options.is_none() => {
+                    match &tag.value {
+                        TagValue::UInt(v) if u8::try_from(*v).is_ok() => {
+                            obfuscation_options = Some(*v as u8)
+                        }
+                        TagValue::U32(v) if u8::try_from(*v).is_ok() => {
+                            obfuscation_options = Some(*v as u8)
+                        }
+                        TagValue::U16(v) if u8::try_from(*v).is_ok() => {
+                            obfuscation_options = Some(*v as u8)
+                        }
+                        TagValue::U8(v) => obfuscation_options = Some(*v),
+                        _ => {}
                     }
-                    TagValue::U32(v) if u8::try_from(*v).is_ok() => {
-                        obfuscation_options = Some(*v as u8)
-                    }
-                    TagValue::U16(v) if u8::try_from(*v).is_ok() => {
-                        obfuscation_options = Some(*v as u8)
-                    }
-                    TagValue::U8(v) => obfuscation_options = Some(*v),
-                    _ => {}
-                },
-                TagName::Short(n) if *n == tag_name::SOURCETYPE => match &tag.value {
-                    TagValue::UInt(v) if u8::try_from(*v).is_ok() => source_type = *v as u8,
-                    TagValue::U32(v) if u8::try_from(*v).is_ok() => source_type = *v as u8,
-                    TagValue::U16(v) if u8::try_from(*v).is_ok() => source_type = *v as u8,
-                    TagValue::U8(v) => source_type = *v,
+                }
+                TagName::Short(tag_name::SOURCETYPE) if source_type.is_none() => match &tag.value {
+                    TagValue::UInt(v) if u8::try_from(*v).is_ok() => source_type = Some(*v as u8),
+                    TagValue::U32(v) if u8::try_from(*v).is_ok() => source_type = Some(*v as u8),
+                    TagValue::U16(v) if u8::try_from(*v).is_ok() => source_type = Some(*v as u8),
+                    TagValue::U8(v) => source_type = Some(*v),
                     _ => {}
                 },
                 // For a firewalled buddy source (types 3/5) the buddy relay
@@ -518,25 +519,22 @@ impl SourceResult {
                 // in_addr DWORD verbatim (first octet in the low byte): the
                 // oracle feeds it straight to `ipstr`/`IsFiltered` with no
                 // byte swap (DownloadQueue.cpp KademliaSearchFile).
-                TagName::Short(n) if *n == tag_name::SERVERIP => match &tag.value {
+                TagName::Short(tag_name::SERVERIP) if buddy_ip.is_none() => match &tag.value {
                     TagValue::UInt(v) if u32::try_from(*v).is_ok() => {
                         buddy_ip = Some(Ipv4Addr::from((*v as u32).to_le_bytes()));
                     }
                     TagValue::U32(v) => buddy_ip = Some(Ipv4Addr::from(v.to_le_bytes())),
                     _ => {}
                 },
-                TagName::Short(n) if *n == tag_name::SERVERPORT => match &tag.value {
-                    TagValue::UInt(v) => buddy_port = *v as u16,
-                    TagValue::U16(v) => buddy_port = *v,
-                    TagValue::U32(v) => buddy_port = *v as u16,
-                    TagValue::U8(v) => buddy_port = (*v).into(),
-                    _ => {}
-                },
+                TagName::Short(tag_name::SERVERPORT) if buddy_port == 0 => {
+                    buddy_port = source_tag_port(&tag.value).unwrap_or_default();
+                }
                 // FT_BUDDYHASH is a 32-char hex MD4 string (oracle strmd4).
-                TagName::Short(n) if *n == tag_name::BUDDYHASH => {
-                    if let TagValue::String(s) = &tag.value {
-                        buddy_id = parse_buddy_hash(s);
-                    }
+                TagName::Short(tag_name::BUDDYHASH)
+                    if buddy_id.is_none()
+                        && let TagValue::String(s) = &tag.value =>
+                {
+                    buddy_id = parse_buddy_hash(s);
                 }
                 _ => {}
             }
@@ -558,7 +556,7 @@ impl SourceResult {
             tcp_port,
             udp_port,
             obfuscation_options,
-            source_type,
+            source_type: source_type.unwrap_or_default(),
             buddy_id,
             buddy_ip,
             buddy_port,
@@ -566,48 +564,92 @@ impl SourceResult {
     }
 }
 
+fn source_tag_port(value: &TagValue) -> Option<u16> {
+    match *value {
+        TagValue::UInt(value) | TagValue::U64(value) => u16::try_from(value).ok(),
+        TagValue::U32(value) => u16::try_from(value).ok(),
+        TagValue::U16(value) => Some(value),
+        TagValue::U8(value) => Some(value.into()),
+        _ => None,
+    }
+    .filter(|port| *port != 0)
+}
+
+const KAD_NOTE_BLOCKED_SUBSTRINGS: [&str; 5] = ["http://", "https://", "ftp://", "www.", "ftp."];
+const KAD_NOTE_DESCRIPTION_MAX_UTF16_UNITS: usize = 128;
+const KAD_NOTE_MAX_RATING: u8 = 5;
+
 /// A note/rating for a file (from notes search).
 #[derive(Debug, Clone)]
 pub struct NoteResult {
     pub file_hash: Ed2kHash,
-    /// Oracle-style note/source identity from the `SEARCH_RES` entry ID slot.
-    pub source_id: Ed2kHash,
+    /// Claimed publisher from the `SEARCH_RES` entry ID slot.
+    pub publisher_id: Ed2kHash,
+    /// The queried peer that returned the note, which can differ from its publisher.
+    pub reporter_endpoint: SocketAddrV4,
+    pub reported_file_name: Option<String>,
+    /// Size from the note's own tag. The requested size only filters replies.
+    pub reported_size_bytes: Option<u64>,
     pub rating: Option<u8>,
     pub comment: Option<String>,
-    pub source_tags: Vec<Tag>,
 }
 
 impl NoteResult {
-    pub fn from_tags(file_hash: Ed2kHash, source_id: Ed2kHash, tags: Vec<Tag>) -> Option<Self> {
+    pub(crate) fn from_tags(
+        file_hash: Ed2kHash,
+        publisher_id: Ed2kHash,
+        reporter_endpoint: SocketAddrV4,
+        tags: &[Tag],
+    ) -> Option<Self> {
+        let mut reported_file_name = None;
+        let mut reported_size_bytes = None;
         let mut rating = None;
         let mut comment = None;
 
-        for tag in &tags {
-            match &tag.name {
-                TagName::Short(n) if *n == tag_name::FILERATING => match &tag.value {
-                    TagValue::UInt(v) => rating = Some(*v as u8),
-                    TagValue::U8(v) => rating = Some(*v),
-                    TagValue::U32(v) => rating = Some(*v as u8),
-                    TagValue::U16(v) => rating = Some(*v as u8),
-                    _ => {}
-                },
-                TagName::Short(n) if *n == tag_name::DESCRIPTION => {
-                    if let TagValue::String(s) = &tag.value {
-                        comment = Some(s.clone());
+        for tag in tags {
+            match (&tag.name, &tag.value) {
+                (TagName::Short(name), TagValue::String(text))
+                    if matches!(*name, tag_name::FILENAME | tag_name::DESCRIPTION) =>
+                {
+                    // WHY: stock checks every original tag before truncation, even
+                    // when another tag supplied the name or a rating is present.
+                    let folded = text.to_ascii_lowercase();
+                    if KAD_NOTE_BLOCKED_SUBSTRINGS
+                        .iter()
+                        .any(|part| folded.contains(*part))
+                    {
+                        return None;
+                    }
+                    if *name == tag_name::FILENAME {
+                        reported_file_name.get_or_insert(text.as_str());
+                    } else {
+                        comment = Some(text.as_str());
+                    }
+                }
+                (TagName::Short(name), value) if *name == tag_name::FILERATING => {
+                    if let Some(value) = unsigned_u64(value)
+                        .and_then(|value| u8::try_from(value).ok())
+                        .filter(|value| *value <= KAD_NOTE_MAX_RATING)
+                    {
+                        rating.get_or_insert(value);
+                    }
+                }
+                (TagName::Short(name), value) if *name == tag_name::FILESIZE => {
+                    // Contradictory size tags cannot identify one exact content claim.
+                    if let Some(size) = unsigned_u64(value).filter(|size| *size > 0)
+                        && *reported_size_bytes.get_or_insert(size) != size
+                    {
+                        return None;
                     }
                 }
                 _ => {}
             }
         }
 
-        let comment = comment.and_then(|text| {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        });
+        let comment = comment
+            .map(truncate_note_description)
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
 
         // eMule notes are only meaningful if they carry a non-empty comment or
         // a rating. Empty payloads are ignored. Reference:
@@ -618,12 +660,26 @@ impl NoteResult {
 
         Some(NoteResult {
             file_hash,
-            source_id,
+            publisher_id,
+            reporter_endpoint,
+            reported_file_name: reported_file_name.map(str::to_owned),
+            reported_size_bytes,
             rating,
-            comment,
-            source_tags: tags,
+            comment: comment.map(str::to_owned),
         })
     }
+}
+
+fn truncate_note_description(text: &str) -> &str {
+    let mut units = 0;
+    for (index, character) in text.char_indices() {
+        units += character.len_utf16();
+        if units > KAD_NOTE_DESCRIPTION_MAX_UTF16_UNITS {
+            // UTF-8 text cannot retain a lone surrogate from a split pair.
+            return &text[..index];
+        }
+    }
+    text
 }
 
 #[cfg(test)]
@@ -729,7 +785,18 @@ mod tests {
                 TagValue::U32(MAX_KAD_KEYWORD_AVAILABILITY + 1),
             )],
         );
-        assert_eq!(poisoned.source_count, Some(0));
+        assert_eq!(poisoned.source_count, None);
+        assert_eq!(SearchResult::from_tags(hash, Vec::new()).source_count, None);
+
+        for (value, expected) in [
+            (TagValue::U64(0), Some(0)),
+            (TagValue::U64(u64::from(u32::MAX) + 1), None),
+            (TagValue::String("0".into()), None),
+        ] {
+            let result =
+                SearchResult::from_tags(hash, vec![Tag::new_short(tag_name::SOURCES, value)]);
+            assert_eq!(result.source_count, expected);
+        }
     }
 
     #[test]
@@ -750,6 +817,25 @@ mod tests {
         ];
         let result = SearchResult::from_tags(hash, tags);
         assert_eq!(result.size, Some((2u64 << 32) | 1));
+    }
+
+    #[test]
+    fn test_search_result_overwide_high_word_does_not_make_an_exact_size() {
+        let hash = Ed2kHash::from_bytes([4; 16]);
+        let overwide = u64::from(u32::MAX) + 1;
+        for invalid in [TagValue::UInt(overwide), TagValue::U64(overwide)] {
+            let high = Tag::new_short(tag_name::FILESIZE_HI, invalid);
+            let omitted_low = SearchResult::from_tags(hash, vec![high.clone()]);
+            assert_eq!(omitted_low.size, None);
+            let split = SearchResult::from_tags(
+                hash,
+                vec![Tag::filesize(7), high.clone(), Tag::filename("Sample.bin")],
+            );
+            assert_eq!(split.size, None);
+            assert_eq!(split.names, ["Sample.bin"]);
+            let full = SearchResult::from_tags(hash, vec![Tag::filesize(u64::MAX), high]);
+            assert_eq!(full.size, Some(u64::MAX));
+        }
     }
 
     #[test]
@@ -924,6 +1010,24 @@ mod tests {
     }
 
     #[test]
+    fn source_result_rejects_duplicate_ipv4_tags() {
+        let file = Ed2kHash([1; 16]);
+        let peer = Ed2kHash([2; 16]);
+        for duplicate in [
+            TagValue::U32(0xc000_0201),
+            TagValue::U32(0xc000_0202),
+            TagValue::U8(1),
+        ] {
+            let tags = vec![
+                Tag::new_short(tag_name::SOURCEIP, TagValue::U32(0xc000_0201)),
+                Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(4662)),
+                Tag::new_short(tag_name::SOURCEIP, duplicate),
+            ];
+            assert!(SourceResult::from_tags(file, peer, tags).is_none());
+        }
+    }
+
+    #[test]
     fn test_source_result_parses_firewalled_buddy_fields() {
         // A master-shaped firewalled LowID source entry (CSearch::ProcessResultFile
         // type 3): FT_SOURCETYPE + buddy id (FT_BUDDYHASH) + buddy relay endpoint
@@ -933,10 +1037,15 @@ mod tests {
         let source_id = Ed2kHash::from_bytes([10u8; 16]);
         let tags = vec![
             Tag::new_short(tag_name::SOURCEIP, TagValue::U32(0x0A0B0C0D)),
+            Tag::new_short(tag_name::SOURCEPORT, TagValue::U32(65537)),
             Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(4662)),
+            Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(4663)),
             Tag::new_short(tag_name::SOURCETYPE, TagValue::U8(3)),
             Tag::new_short(tag_name::SERVERIP, TagValue::U32(0x886433C6)),
-            Tag::new_short(tag_name::SERVERPORT, TagValue::U16(5000)),
+            Tag::new_short(tag_name::SERVERIP, TagValue::U32(0x896433C6)),
+            Tag::new_short(tag_name::SERVERPORT, TagValue::U32(65537)),
+            Tag::new_short(tag_name::SERVERPORT, TagValue::U64(5000)),
+            Tag::new_short(tag_name::SERVERPORT, TagValue::U16(5001)),
             Tag::new_short(
                 tag_name::BUDDYHASH,
                 TagValue::String("0123456789abcdef0123456789abcdef".to_string()),
@@ -955,6 +1064,7 @@ mod tests {
         assert_eq!(result.buddy_ip, Some(Ipv4Addr::new(198, 51, 100, 136)));
         assert_eq!(result.buddy_port, 5000);
         assert_eq!(result.ip, Ipv4Addr::new(10, 11, 12, 13));
+        assert_eq!(result.tcp_port, 4662);
     }
 
     #[test]
@@ -972,17 +1082,28 @@ mod tests {
         assert_eq!(result.obfuscation_options, None);
     }
 
+    const NOTE_REPORTER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 4665);
+
     #[test]
     fn test_note_result_from_emule_note_tags() {
         let file_hash = Ed2kHash::from_bytes([5u8; 16]);
-        let source_id = Ed2kHash::from_bytes([6u8; 16]);
+        let publisher_id = Ed2kHash::from_bytes([6u8; 16]);
         let tags = vec![
-            Tag::new_short(tag_name::DESCRIPTION, TagValue::String("nice".to_string())),
+            Tag::filename("  Sample.bin  "),
+            Tag::filesize(u64::from(u32::MAX) + 4096),
+            Tag::new_short(
+                tag_name::DESCRIPTION,
+                TagValue::String("  nice  ".to_string()),
+            ),
             Tag::new_short(tag_name::FILERATING, TagValue::U8(4)),
         ];
-        let result = NoteResult::from_tags(file_hash, source_id, tags).expect("note result");
+        let result = NoteResult::from_tags(file_hash, publisher_id, NOTE_REPORTER, &tags)
+            .expect("note result");
         assert_eq!(result.file_hash, file_hash);
-        assert_eq!(result.source_id, source_id);
+        assert_eq!(result.publisher_id, publisher_id);
+        assert_eq!(result.reporter_endpoint, NOTE_REPORTER);
+        assert_eq!(result.reported_file_name.as_deref(), Some("  Sample.bin  "));
+        assert_eq!(result.reported_size_bytes, Some(u64::from(u32::MAX) + 4096));
         assert_eq!(result.rating, Some(4));
         assert_eq!(result.comment.as_deref(), Some("nice"));
     }
@@ -990,11 +1111,95 @@ mod tests {
     #[test]
     fn test_note_result_rejects_empty_payload() {
         let file_hash = Ed2kHash::from_bytes([8u8; 16]);
-        let source_id = Ed2kHash::from_bytes([9u8; 16]);
+        let publisher_id = Ed2kHash::from_bytes([9u8; 16]);
         let tags = vec![Tag::new_short(
             tag_name::DESCRIPTION,
             TagValue::String("   ".to_string()),
         )];
-        assert!(NoteResult::from_tags(file_hash, source_id, tags).is_none());
+        assert!(NoteResult::from_tags(file_hash, publisher_id, NOTE_REPORTER, &tags).is_none());
+    }
+
+    #[test]
+    fn test_note_result_filters_every_original_tag_before_the_description_cap() {
+        let hash = Ed2kHash::from_bytes([5; 16]);
+        let publisher = Ed2kHash::from_bytes([6; 16]);
+        for token in ["HTTP://", "HTTPS://", "FTP://", "WWW.", "FTP."] {
+            for field in [tag_name::FILENAME, tag_name::DESCRIPTION] {
+                let tags = vec![
+                    Tag::filename("Sample.bin"),
+                    Tag::new_short(tag_name::DESCRIPTION, TagValue::String("Clean note".into())),
+                    Tag::new_short(tag_name::FILERATING, TagValue::U8(4)),
+                    Tag::new_short(
+                        field,
+                        TagValue::String(format!("{}{token}sample", "a".repeat(129))),
+                    ),
+                ];
+                assert!(NoteResult::from_tags(hash, publisher, NOTE_REPORTER, &tags).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_note_result_caps_utf16_without_splitting_supplementary_characters() {
+        let hash = Ed2kHash::from_bytes([5; 16]);
+        let publisher = Ed2kHash::from_bytes([6; 16]);
+        for (prefix_len, keep_symbol) in [(126, true), (127, false)] {
+            let prefix = "a".repeat(prefix_len);
+            let tags = vec![Tag::new_short(
+                tag_name::DESCRIPTION,
+                TagValue::String(format!("{prefix}🛰tail")),
+            )];
+            let note = NoteResult::from_tags(hash, publisher, NOTE_REPORTER, &tags).unwrap();
+            let expected = if keep_symbol {
+                format!("{prefix}🛰")
+            } else {
+                prefix
+            };
+            assert_eq!(note.comment.as_deref(), Some(expected.as_str()));
+        }
+    }
+
+    #[test]
+    fn test_note_result_keeps_valid_zero_rating_and_ignores_malformed_numbers() {
+        let hash = Ed2kHash::from_bytes([5; 16]);
+        let publisher = Ed2kHash::from_bytes([6; 16]);
+        for invalid in [
+            TagValue::U8(6),
+            TagValue::U16(260),
+            TagValue::U32(261),
+            TagValue::U64(u64::MAX),
+            TagValue::UInt(256),
+            TagValue::Float(4.0),
+        ] {
+            let tags = vec![
+                Tag::new_short(tag_name::FILERATING, invalid),
+                Tag::new_short(tag_name::FILESIZE, TagValue::String("4096".into())),
+                Tag::filesize(0),
+                Tag::new_short(tag_name::DESCRIPTION, TagValue::String("Note".into())),
+            ];
+            let note = NoteResult::from_tags(hash, publisher, NOTE_REPORTER, &tags).unwrap();
+            assert_eq!((note.rating, note.reported_size_bytes), (None, None));
+        }
+        let rating = Tag::new_short(tag_name::FILERATING, TagValue::U64(0));
+        assert_eq!(
+            NoteResult::from_tags(
+                hash,
+                publisher,
+                NOTE_REPORTER,
+                std::slice::from_ref(&rating)
+            )
+            .unwrap()
+            .rating,
+            Some(0)
+        );
+        assert!(
+            NoteResult::from_tags(
+                hash,
+                publisher,
+                NOTE_REPORTER,
+                &[rating, Tag::filesize(4096), Tag::filesize(8192)]
+            )
+            .is_none()
+        );
     }
 }

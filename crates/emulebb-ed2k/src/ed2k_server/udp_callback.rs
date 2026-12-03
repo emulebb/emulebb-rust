@@ -53,7 +53,9 @@ pub async fn request_callback_via_udp_server(
         "ED2K global callback target must be a LowID client"
     );
 
-    let mut server = resolve_callback_server_entry(options.config, options.server_endpoint).await?;
+    let mut server =
+        resolve_callback_server_entry(options.config, options.bind_ip, options.server_endpoint)
+            .await?;
     if !server
         .entry
         .udp_key_is_valid_for(Some(options.requester_public_ip))

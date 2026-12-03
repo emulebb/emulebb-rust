@@ -228,7 +228,117 @@ async fn network_enable_changes_require_restart_before_runtime_admission() {
 }
 
 #[tokio::test]
-async fn vpn_guard_allows_kad_start_until_public_ip_disproves_allowed_cidr() {
+async fn vpn_guard_revokes_standalone_global_search_without_an_installed_runtime() {
+    let root = unique_runtime_dir("emulebb-global-search-guard");
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.vpn_guard = VpnGuardConfig {
+        mode: emulebb_settings::product::VpnMode::Block,
+        allowed_public_ip_cidrs: vec!["8.8.8.0/24".parse().unwrap()],
+    };
+    network.vpn_interface_bound_runtime = Some(Arc::new(AtomicBool::new(true)));
+    let core = EmulebbCore::new_with_network(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        root.join("transfers"),
+        Some(network),
+    )
+    .unwrap();
+    let purpose = "Global eD2k search";
+
+    assert_eq!(
+        core.standalone_p2p_egress(purpose).unwrap_err(),
+        "vpn-guard-blocked"
+    );
+    let report = |ip| {
+        let probe = emulebb_ed2k::public_ip_probe::BoundProbeResult {
+            attempted: true,
+            succeeded: true,
+            public_ip: Some(ip),
+            ..Default::default()
+        };
+        vpn_guard::EgressProbeReport {
+            stun: probe.clone(),
+            http: probe,
+        }
+    };
+    let allowed = Ipv4Addr::new(8, 8, 8, 8);
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(ticket, report(allowed));
+    let (startup, permit) = core.standalone_p2p_egress(purpose).unwrap();
+    assert_eq!(startup.bind_ip, Ipv4Addr::LOCALHOST);
+    assert!(core.ed2k_runtime.lock().await.is_none());
+
+    let owner = Arc::new(());
+    let operation_owner = owner.clone();
+    let mut active = std::pin::pin!(crate::search_queue_runtime::until_vpn_guard_revokes(
+        &permit,
+        async move {
+            let _operation_owner = operation_owner;
+            std::future::pending::<()>().await;
+        },
+    ));
+    assert!(futures_util::poll!(active.as_mut()).is_pending());
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(ticket, report(Ipv4Addr::new(1, 1, 1, 1)));
+    assert!(permit.is_cancelled());
+    assert!(active.await.is_none());
+    assert_eq!(Arc::strong_count(&owner), 1);
+    assert_eq!(
+        core.standalone_p2p_egress(purpose).unwrap_err(),
+        "vpn-guard-blocked"
+    );
+
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(ticket, report(allowed));
+    let (_, new_permit) = core.standalone_p2p_egress(purpose).unwrap();
+    assert!(!new_permit.is_cancelled());
+    assert!(permit.is_cancelled());
+
+    core.publish_p2p_binding(None, None, false);
+    assert!(new_permit.is_cancelled());
+    assert!(!core.p2p_search_dispatch_ready());
+    assert_eq!(
+        core.standalone_p2p_egress(purpose).unwrap_err(),
+        "p2p-route-unavailable"
+    );
+
+    let routing_id = emulebb_ed2k::detect_interfaces()
+        .unwrap()
+        .into_iter()
+        .find(|interface| interface.owns_ipv4(Ipv4Addr::LOCALHOST))
+        .unwrap()
+        .routing_id
+        .unwrap();
+    let selected = emulebb_ed2k::networking::EgressRoute::AdmittedInterface(routing_id);
+    core.publish_p2p_binding(
+        Some(emulebb_ed2k::networking::EgressBinding::new(
+            Ipv4Addr::LOCALHOST,
+            selected.clone(),
+        )),
+        None,
+        true,
+    );
+    assert_eq!(
+        core.standalone_p2p_egress(purpose).unwrap_err(),
+        "vpn-guard-blocked"
+    );
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(ticket, report(allowed));
+    let (recovered, recovered_permit) = core.standalone_p2p_egress(purpose).unwrap();
+    assert_eq!(recovered.egress_route, selected);
+    assert_ne!(recovered.egress_route, startup.egress_route);
+    assert!(core.p2p_search_dispatch_ready());
+    core.update_vpn_guard_binding(false);
+    assert!(recovered_permit.is_cancelled());
+}
+
+#[tokio::test]
+async fn vpn_guard_waits_for_verified_public_egress_and_rejects_stale_probes() {
     let transfer_root = unique_runtime_dir("emulebb-core-vpn-guard-kad-start");
     let mut network = test_network_config_with_store(
         &transfer_root,
@@ -239,11 +349,11 @@ async fn vpn_guard_allows_kad_start_until_public_ip_disproves_allowed_cidr() {
     network.kad_bind_addr.set_ip(Ipv4Addr::LOCALHOST.into());
     network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
     network.vpn_guard = VpnGuardConfig {
-        enabled: true,
-        mode: "block".to_string(),
-        allowed_public_ip_cidrs: "8.8.8.0/24".to_string(),
+        mode: emulebb_settings::product::VpnMode::Block,
+        allowed_public_ip_cidrs: vec!["8.8.8.0/24".parse().unwrap()],
     };
     network.vpn_interface_bound = true;
+    network.vpn_interface_bound_runtime = Some(Arc::new(AtomicBool::new(true)));
     let core = EmulebbCore::new_with_network(
         "test",
         FileIndex::open(transfer_root.join("metadata.sqlite")).unwrap(),
@@ -252,10 +362,53 @@ async fn vpn_guard_allows_kad_start_until_public_ip_disproves_allowed_cidr() {
     )
     .unwrap();
 
-    assert!(
-        core.start_kad().await.is_ok(),
-        "valid VPN-bound public-CIDR mode should not block before any public IP is observed"
+    let mut startup = std::pin::pin!(core.wait_for_vpn_guard_startup());
+    assert!(futures_util::poll!(startup.as_mut()).is_pending());
+    assert!(core.start_kad().await.is_err());
+    assert!(core.connect_ed2k().await.is_err());
+
+    let failed = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(
+        failed,
+        vpn_guard::EgressProbeReport {
+            stun: emulebb_ed2k::public_ip_probe::BoundProbeResult {
+                attempted: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
     );
+    assert!(futures_util::poll!(startup.as_mut()).is_pending());
+
+    let allowed = || vpn_guard::EgressProbeReport {
+        stun: emulebb_ed2k::public_ip_probe::BoundProbeResult {
+            attempted: true,
+            succeeded: true,
+            public_ip: Some(Ipv4Addr::new(8, 8, 8, 8)),
+            ..Default::default()
+        },
+        http: emulebb_ed2k::public_ip_probe::BoundProbeResult {
+            attempted: true,
+            succeeded: true,
+            public_ip: Some(Ipv4Addr::new(8, 8, 8, 9)),
+            ..Default::default()
+        },
+    };
+    let previous_binding = core.begin_vpn_guard_probe().unwrap();
+    core.update_vpn_guard_binding(false);
+    assert!(core.begin_vpn_guard_probe().is_none());
+    core.update_vpn_guard_binding(true);
+    core.finish_vpn_guard_probe(previous_binding, allowed());
+    assert!(futures_util::poll!(startup.as_mut()).is_pending());
+
+    let earlier_probe = core.begin_vpn_guard_probe().unwrap();
+    let recovery = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(earlier_probe, allowed());
+    assert!(futures_util::poll!(startup.as_mut()).is_pending());
+    core.finish_vpn_guard_probe(recovery, allowed());
+    assert!(futures_util::poll!(startup.as_mut()).is_ready());
+    assert!(core.vpn_guard_status().egress_verified);
+    assert!(core.start_kad().await.is_ok());
     core.set_kad_running(false).await;
 
     let reachability = core.ed2k_reachability_authority.begin_runtime();
@@ -369,7 +522,8 @@ async fn network_config_initializes_kad_local_store() {
 #[tokio::test]
 async fn network_config_hydrates_kad_publish_cache() {
     let transfer_root = unique_runtime_dir("emulebb-core-kad-publish-cache-hydrate");
-    let metadata_store = MetadataStore::in_memory().unwrap();
+    let metadata_path = transfer_root.join("metadata.sqlite");
+    let metadata_store = MetadataStore::open(&metadata_path).unwrap();
     let target = NodeId::from_bytes([1; 16]);
     let file_hash = Ed2kHash::from_bytes([2; 16]);
     let allowed_relay = Ipv4Addr::new(198, 51, 100, 136);
@@ -388,7 +542,7 @@ async fn network_config_hydrates_kad_publish_cache() {
                 source_tcp_port: 41001,
                 source_udp_port: 41000,
                 tags: build_source_publish_tags(
-                    41000,
+                    Some(41000),
                     SourcePublishSettings {
                         tcp_port: 41001,
                         obfuscation_enabled: false,
@@ -414,14 +568,24 @@ async fn network_config_hydrates_kad_publish_cache() {
                 Tag::filesize(123),
             ],
             load: None,
-            publisher_names: Vec::new(),
+            publisher_observations: vec![emulebb_index::KadKeywordPublisherObservation {
+                publisher: Ipv4Addr::new(192, 0, 2, 1),
+                name: Some(Arc::from("Sample Publish Cache.bin")),
+                first_seen: Utc::now(),
+                last_seen: Utc::now(),
+                aich_root: Some([0xAB; 20]),
+            }],
         }],
         source_publishes,
         note_publishes: Vec::new(),
     };
     metadata_store
-        .replace_kad_publish_cache(&metadata_from_publish_snapshot(&snapshot).unwrap())
+        .replace_kad_publish_cache(
+            &emulebb_index::metadata_from_publish_snapshot(&snapshot).unwrap(),
+        )
         .unwrap();
+    drop(metadata_store);
+    let metadata_store = MetadataStore::open(&metadata_path).unwrap();
 
     let mut network = test_network_config_with_store(
         &transfer_root,
@@ -446,6 +610,10 @@ async fn network_config_hydrates_kad_publish_cache() {
     let hydrated = core.kad_publish_cache_snapshot_for_tests().await.unwrap();
     assert_eq!(hydrated.keyword_publishes.len(), 1);
     assert_eq!(hydrated.keyword_publishes[0].file_hash, file_hash);
+    assert_eq!(
+        hydrated.keyword_publishes[0].publisher_observations,
+        snapshot.keyword_publishes[0].publisher_observations
+    );
     assert_eq!(hydrated.source_publishes.len(), 1);
     assert_eq!(
         hydrated.source_publishes[0].publisher_id,
@@ -546,16 +714,20 @@ async fn status_reports_live_dht_runtime_kad_contacts() {
 
     let kad_firewall = Arc::new(Mutex::new(KadFirewallState::default()));
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state,
         server_control,
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::clone(&kad_firewall),
-        reachability,
+        reachability: Arc::new(parking_lot::Mutex::new(reachability)),
         nat: Arc::new(NatManager::default()),
         shutdown: Arc::clone(&shutdown),
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task,
         kad_firewall_recheck: None,
@@ -623,7 +795,10 @@ async fn status_reports_live_dht_runtime_kad_contacts() {
     let fallback_ip = Ipv4Addr::new(198, 51, 100, 4);
     reachability_writer.set_fallback_public_ip(fallback_ip);
     server_reachability_writer.set_server_public_ip(Ipv4Addr::new(203, 0, 113, 9));
-    reachability_writer.set_nat_mapped_ports(Some(45000), Some(46000));
+    reachability_writer.set_nat_mapped_ports(
+        emulebb_ed2k::reachability::NatPortGrant::new(45000, None),
+        emulebb_ed2k::reachability::NatPortGrant::new(46000, None),
+    );
     reachability_writer.set_peer_confirmed_udp_port(51000);
     {
         let runtime = core.ed2k_runtime.lock().await;
@@ -700,16 +875,20 @@ async fn server_disconnect_waits_for_supervisor_retirement_ack() {
     });
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::clone(&server_state),
         server_control,
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability,
+        reachability: Arc::new(parking_lot::Mutex::new(reachability)),
         nat: Arc::new(NatManager::default()),
         shutdown,
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task,
         kad_firewall_recheck: None,
@@ -768,16 +947,22 @@ async fn full_disconnect_waits_for_server_supervisor_retirement() {
         allow_exit_rx.await.unwrap();
     });
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
         server_control: test_server_control_handle(),
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability_authority.begin_runtime(),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
         nat: Arc::new(NatManager::default()),
         shutdown,
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task,
         kad_firewall_recheck: None,
@@ -883,11 +1068,15 @@ async fn rejected_discovery_url_documents_leave_servers_and_nodes_bytes_unchange
     use super::discovery_fixture::{Reply, server};
 
     let temporary = unique_runtime_dir("bounded-discovery-import");
-    let network = test_network_config_with_store(
+    let mut network = test_network_config_with_store(
         &temporary,
         KadLocalStoreConfig::default(),
         SnoopQueueConfig::default(),
     );
+    network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.p2p_bind_ip = None;
     let core = EmulebbCore::new_with_network(
         "test",
         FileIndex::in_memory().unwrap(),
@@ -914,10 +1103,12 @@ async fn rejected_discovery_url_documents_leave_servers_and_nodes_bytes_unchange
         } else {
             assert!(result.is_err());
         }
-        assert!(!matches!(
-            core.import_kad_nodes_url(&source.url).await,
-            Ok(true)
-        ));
+        let result = core.import_kad_nodes_url(&source.url).await;
+        if oversized {
+            assert!(matches!(result, Ok(false)));
+        } else {
+            assert!(result.is_err());
+        }
         assert_eq!(
             serde_json::to_value(core.servers().await).unwrap(),
             original_servers
@@ -1013,6 +1204,73 @@ async fn shutdown_cancels_unadmitted_slow_kad_url_fetch() {
     core.drain_persistence().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn long_lived_hello_uses_local_ports_after_the_gateway_lease_expires() {
+    let temporary = unique_runtime_dir("hello-lease-expiry");
+    let network = test_network_config_with_store(
+        &temporary,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let lease = core.ed2k_reachability_authority.begin_runtime();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    lease.writer().set_nat_mapped_ports(
+        emulebb_ed2k::reachability::NatPortGrant::new(54_000, Some(deadline)),
+        emulebb_ed2k::reachability::NatPortGrant::new(54_001, Some(deadline)),
+    );
+    let identity = EmulebbCore::ed2k_local_hello_identity(&network);
+    let live = core.ed2k_hello_identity(&network);
+    assert_eq!((live.tcp_port, live.udp_port), (54_000, 54_001));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let expired = core
+        .ed2k_reachability
+        .snapshot()
+        .advertised_ports(identity.tcp_port, identity.udp_port);
+    assert_eq!(
+        (expired.tcp, expired.udp),
+        (network.listen_port, network.kad_bind_addr.port())
+    );
+}
+
+#[tokio::test]
+async fn conflicting_peer_socket_is_detected_before_nat_start() {
+    let occupied_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = unique_runtime_dir("nat-startup-bind-conflict");
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
+    network.listen_port = occupied_listener.local_addr().unwrap().port();
+    network.p2p_bind_ip = None;
+    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    network.nat_config.enabled = true;
+    network.nat_config.require_initial_mapping = true;
+    // Invalid backend selection marks an attempted NAT start without router I/O.
+    network.nat_config.backend_order.clear();
+    let core = EmulebbCore::new_with_network(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        &root,
+        Some(network),
+    )
+    .unwrap();
+
+    let error = core.connect_ed2k().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("failed to bind eD2k TCP listener")
+    );
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    core.drain_persistence().await.unwrap();
+}
+
 #[tokio::test]
 async fn cancelled_actual_startup_before_install_retires_owner_handoff() {
     let root = unique_runtime_dir("kad-startup-cancel");
@@ -1022,7 +1280,7 @@ async fn cancelled_actual_startup_before_install_retires_owner_handoff() {
         SnoopQueueConfig::default(),
     );
     network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
-    network.vpn_guard.mode = "off".into();
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
     network.bind_ip = Ipv4Addr::LOCALHOST;
     network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
     network.listen_port = 0;
@@ -1047,9 +1305,36 @@ async fn cancelled_actual_startup_before_install_retires_owner_handoff() {
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
         .await
         .unwrap();
+    let nat = tokio::time::timeout(Duration::from_secs(1), core.nat_status())
+        .await
+        .expect("NAT status must remain available during pending startup");
+    assert!(!nat.enabled);
+    let pending = core.status().await.ed2k;
+    assert!(pending.running);
+    assert_eq!(pending.operation_queued, Some(true));
     starting.abort();
     let _ = starting.await;
     assert!(core.ed2k_runtime.lock().await.is_none());
+    let gate = Arc::new(crate::network_api::KadStartupGate::default());
+    *core.kad_startup_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let starting = {
+        let core = Arc::clone(&core);
+        tokio::spawn(async move { core.connect_ed2k().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(1), core.disconnect_ed2k_server())
+        .await
+        .expect("disconnect must not wait for the pending startup")
+        .unwrap();
+    assert!(!status.running);
+    let error = tokio::time::timeout(Duration::from_secs(1), starting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("P2P startup cancelled"));
     *core.kad_startup_gate.lock().unwrap() = None;
     let owner = core
         .persistence_owner
@@ -1059,6 +1344,193 @@ async fn cancelled_actual_startup_before_install_retires_owner_handoff() {
     core.connect_ed2k().await.unwrap();
     assert!(core.ed2k_runtime.lock().await.is_some());
     core.disconnect_ed2k().await.unwrap();
+    core.drain_persistence().await.unwrap();
+}
+
+fn core_with_guarded_local_p2p(root: &std::path::Path, mapping_enabled: bool) -> EmulebbCore {
+    let mut network = test_network_config_with_store(
+        root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
+    network.listen_port = 0;
+    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Block;
+    network.vpn_interface_bound_runtime = Some(Arc::new(AtomicBool::new(true)));
+    network.nat_config.enabled = mapping_enabled;
+    network.ed2k.enable_udp_reask = false;
+    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    let index = test_index_with_settings(
+        FileIndex::in_memory().unwrap(),
+        serde_json::json!({"network": {"kadEnabled": false}}),
+    );
+    EmulebbCore::new_with_network("test", index, root, Some(network)).unwrap()
+}
+
+#[tokio::test]
+async fn kad_disconnect_retires_transport_when_publish_cache_flush_fails() {
+    let root = unique_runtime_dir("kad-disconnect-cache-failure");
+    let database = root.join("metadata.sqlite");
+    let index = FileIndex::from_metadata_store(MetadataStore::open(&database).unwrap());
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        SnoopQueueConfig::default(),
+    );
+    network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
+    network.listen_port = 0;
+    network.p2p_bind_ip = None;
+    network.nat_config.enabled = false;
+    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    let core = EmulebbCore::new_with_network("test", index, &root, Some(network)).unwrap();
+    core.connect_ed2k().await.unwrap();
+
+    let retired_dht = {
+        let runtime = core.ed2k_runtime.lock().await;
+        runtime.as_ref().unwrap().dht.clone()
+    };
+    let address = retired_dht.bind_addr().unwrap();
+    let file_hash = Ed2kHash::from_bytes([0x32; 16]);
+    {
+        let mut store = core.kad_local_store.as_ref().unwrap().lock().await;
+        store.record_keyword_publish_batch(
+            NodeId::from_bytes([0x31; 16]),
+            &[emulebb_kad_proto::PublishEntry {
+                hash: file_hash,
+                tags: vec![Tag::filename("Sample Title.bin"), Tag::filesize(2048)],
+            }],
+            Ipv4Addr::LOCALHOST,
+            Utc::now(),
+        );
+    }
+    let fault = rusqlite::Connection::open(&database).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER refuse_kad_cache BEFORE INSERT ON kad_keyword_publishes
+             BEGIN SELECT RAISE(ABORT, 'injected Kad cache failure'); END;",
+        )
+        .unwrap();
+
+    let error = core.disconnect_ed2k().await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<PersistenceError>(),
+        Some(PersistenceError::Storage(_))
+    ));
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    assert!(
+        retired_dht
+            .send_raw_datagram(address, b"retired")
+            .await
+            .is_err()
+    );
+    assert!(
+        core.metadata_store
+            .load_kad_publish_cache()
+            .unwrap()
+            .keyword_publishes
+            .is_empty()
+    );
+
+    fault
+        .execute_batch("DROP TRIGGER refuse_kad_cache;")
+        .unwrap();
+    drop(fault);
+    core.connect_ed2k().await.unwrap();
+    {
+        let runtime = core.ed2k_runtime.lock().await;
+        let checkpoint = runtime
+            .as_ref()
+            .unwrap()
+            .kad_publish_cache_checkpoint
+            .as_ref()
+            .unwrap();
+        assert!(checkpoint.accepts_publications());
+    }
+    core.disconnect_ed2k().await.unwrap();
+    let cache = core.metadata_store.load_kad_publish_cache().unwrap();
+    assert_eq!(cache.keyword_publishes.len(), 1);
+    assert_eq!(cache.keyword_publishes[0].file_hash, file_hash.to_string());
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
+async fn vpn_guard_cancels_startup_during_initial_nat_wait() {
+    let root = unique_runtime_dir("vpn-startup-nat-cancellation");
+    let core = Arc::new(core_with_guarded_local_p2p(&root, true));
+    let gate = Arc::new(crate::network_api::KadStartupGate {
+        pause_nat: true,
+        ..Default::default()
+    });
+    *core.kad_startup_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let starting = {
+        let core = Arc::clone(&core);
+        tokio::spawn(async move { core.connect_ed2k().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(core.status().await.ed2k.operation_queued, Some(true));
+    core.update_vpn_guard_binding(false);
+    let error = tokio::time::timeout(Duration::from_secs(1), starting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("P2P startup cancelled"));
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    assert_eq!(core.status().await.lifecycle.state, "running");
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
+async fn vpn_guard_revokes_peer_only_runtime_before_waiting_for_its_lock() {
+    let root = unique_runtime_dir("vpn-peer-only-revocation");
+    let core = Arc::new(core_with_guarded_local_p2p(&root, false));
+    core.connect_ed2k().await.unwrap();
+    core.disconnect_ed2k_server().await.unwrap();
+    let status = core.status().await;
+    assert!(!status.ed2k.connected);
+    assert!(!status.kad.running);
+
+    let watch = {
+        let core = Arc::clone(&core);
+        tokio::spawn(async move { core.run_vpn_guard_p2p_revocations().await })
+    };
+    let runtime = core.ed2k_runtime.lock().await;
+    let active = runtime.as_ref().unwrap();
+    let old_dht = active.dht.clone();
+    let addr = old_dht.bind_addr().unwrap();
+    let writer = active.reachability.lock().writer();
+    writer.set_fallback_public_ip(Ipv4Addr::new(8, 8, 8, 8));
+    assert_eq!(
+        core.ed2k_reachability.get(),
+        Some(Ipv4Addr::new(8, 8, 8, 8))
+    );
+
+    core.update_vpn_guard_binding(false);
+    let rebound = tokio::net::UdpSocket::bind(addr).await.unwrap();
+    assert_eq!(rebound.local_addr().unwrap(), addr);
+    assert!(old_dht.send_raw_datagram(addr, b"retired").await.is_err());
+    assert!(core.ed2k_reachability.get().is_none());
+    assert!(active.listener_task.as_ref().unwrap().0.is_cancelled());
+    core.update_vpn_guard_binding(true);
+    assert!(core.vpn_guard_status().startup_blocked);
+    drop(runtime);
+
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_vpn_guard_startup())
+        .await
+        .unwrap();
+    assert_eq!(core.status().await.lifecycle.state, "running");
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    watch.abort();
     core.drain_persistence().await.unwrap();
 }
 
@@ -1126,16 +1598,22 @@ async fn final_kad_capture_survives_timed_out_network_cleanup() {
     let (server_control, _rx) = ed2k_server_control_channel(true);
     let (search_handle, _search_rx) = new_ed2k_server_search_channel(1);
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
         server_control,
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: false,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability_authority.begin_runtime(),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
         nat: Arc::new(NatManager::default()),
         shutdown: Arc::new(AtomicBool::new(false)),
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task: tokio::spawn(std::future::pending()),
         kad_firewall_recheck: None,
@@ -1213,16 +1691,22 @@ async fn network_kademlia_disabled_reports_kad_stopped_even_with_ed2k_runtime() 
     let dht_task = dht.start();
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
         server_control: test_server_control_handle(),
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability_authority.begin_runtime(),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
         nat: Arc::new(NatManager::default()),
         shutdown: Arc::clone(&shutdown),
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task: test_server_task(),
         kad_firewall_recheck: None,

@@ -18,6 +18,7 @@ pub use ed2k_client_udp::{
     ReaskCommandReceiver, ReaskDetachArgs, ReaskEvent, ReaskEventReceiver, ReaskEventSender,
     ReaskSourceHandle, reask_command_channel, reask_event_channel, run_ed2k_udp_reask_loop,
 };
+pub mod bound_dns;
 #[expect(
     dead_code,
     reason = "public parity module retains staged and test-only server protocol seams"
@@ -33,6 +34,7 @@ pub mod ed2k_tcp;
     reason = "public parity module retains staged and cross-crate test transfer seams"
 )]
 pub mod ed2k_transfer;
+mod ed2k_wire;
 pub mod ipfilter;
 pub mod kad_firewall;
 pub mod long_path;
@@ -45,18 +47,17 @@ pub mod reachability;
 pub mod shared_publish_rank;
 pub mod stun;
 pub mod tcp_error_flood;
-pub mod tracked_client_identity;
 
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
 
 pub use file_name::normalize_ed2k_file_name;
 pub use nat::{
-    MappedEndpoint, MappingExposure, MappingSpec, MiniupnpcPortMappingProvider, NatCapableAgent,
-    NatConfig, NatManager, NatManagerBuilder, NatStatus, NatStatusSnapshot,
-    NoopReachabilityStrategy, PCP_NATPMP_BACKEND, PcpNatPmpPortMappingProvider,
-    PortMappingProvider, ReachabilityStrategy, SelectedGateway, TransportProtocol,
-    UPNP_MINIUPNPC_BACKEND, built_in_port_mapping_providers, default_nat_backend_order,
+    MappedEndpoint, MappedEndpointSnapshot, MappingExposure, MappingLease, MappingLeaseKind,
+    MappingSpec, MiniupnpcPortMappingProvider, NatBackend, NatCapableAgent, NatConfig, NatManager,
+    NatManagerBuilder, NatStatus, NatStatusSnapshot, NoopReachabilityStrategy,
+    PcpNatPmpPortMappingProvider, PortMappingProvider, ReachabilityStrategy, SelectedGateway,
+    TransportProtocol, built_in_port_mapping_providers, default_nat_backend_order,
 };
 pub use networking::{
     InterfaceAddressFamily, InterfaceBindingReport, InterfaceBindingSelection,

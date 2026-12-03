@@ -1,11 +1,13 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use crate::{
+    bound_dns::resolve_ipv4_endpoint,
+    config::{Ed2kRuntimeConfig, Ed2kServerEntry, parse_server_endpoint},
+    networking::EgressBinding,
+};
 use anyhow::{Context, Result};
-use tokio::net::lookup_host;
 
-use crate::config::{Ed2kRuntimeConfig, Ed2kServerEntry};
-
-use super::{SERVER_UDP_FLAG_TCPOBFUSCATION, SERVER_UDP_FLAG_UDPOBFUSCATION};
+use super::SERVER_UDP_FLAG_UDPOBFUSCATION;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ConfiguredServerEntry {
@@ -62,12 +64,11 @@ impl ConfiguredServerEntry {
     }
 
     pub(super) fn from_endpoint_text(endpoint_text: &str) -> Result<Self> {
-        let endpoint = endpoint_text
-            .parse::<SocketAddr>()
+        let (host, port) = parse_server_endpoint(endpoint_text)
             .with_context(|| format!("invalid ED2K server endpoint {endpoint_text}"))?;
         Ok(Self {
-            host: endpoint.ip().to_string(),
-            port: endpoint.port(),
+            host,
+            port,
             name: None,
             description: None,
             dynamic_host: None,
@@ -117,8 +118,6 @@ impl ConfiguredServerEntry {
 
     pub(super) fn supports_obfuscation_tcp(&self) -> bool {
         self.obfuscation_port_tcp != 0
-            && (self.udp_flags & (SERVER_UDP_FLAG_UDPOBFUSCATION | SERVER_UDP_FLAG_TCPOBFUSCATION))
-                != 0
     }
 
     pub(super) fn has_obfuscation_metadata(&self) -> bool {
@@ -147,6 +146,7 @@ impl ConfiguredServerEntry {
 pub(super) struct ResolvedServerEntry {
     pub(super) entry: ConfiguredServerEntry,
     pub(super) ip: Ipv4Addr,
+    pub(super) udp_obfuscation_enabled: bool,
 }
 
 impl ResolvedServerEntry {
@@ -232,29 +232,25 @@ pub(super) fn retain_live_servers(
 
 pub(super) async fn resolve_server_entry(
     entry: &ConfiguredServerEntry,
+    bind_ip: Ipv4Addr,
+    config: &Ed2kRuntimeConfig,
 ) -> Result<ResolvedServerEntry> {
-    let resolution_host = entry.dynamic_host.as_deref().unwrap_or(&entry.host);
-    let lookup = format!("{resolution_host}:{}", entry.port);
-    let ip = if let Ok(parsed_ip) = resolution_host.parse::<Ipv4Addr>() {
-        parsed_ip
-    } else {
-        lookup_host(&lookup)
-            .await
-            .with_context(|| format!("failed to resolve {lookup}"))?
-            .find_map(|endpoint| match endpoint {
-                SocketAddr::V4(endpoint) => Some(*endpoint.ip()),
-                SocketAddr::V6(_) => None,
-            })
-            .ok_or_else(|| anyhow::anyhow!("no IPv4 address resolved for {lookup}"))?
-    };
+    let host = entry.dynamic_host.as_deref().unwrap_or(&entry.host);
+    let binding = EgressBinding::new(bind_ip, config.egress_route.clone());
+    let endpoint = resolve_ipv4_endpoint(&binding, config.dns.as_ref(), host, entry.port)
+        .await
+        .with_context(|| format!("failed to resolve eD2K server {host}:{}", entry.port))?;
+    let ip = *endpoint.ip();
     Ok(ResolvedServerEntry {
         entry: entry.clone(),
         ip,
+        udp_obfuscation_enabled: config.obfuscation_enabled,
     })
 }
 
 pub(super) async fn resolve_callback_server_entry(
     config: &Ed2kRuntimeConfig,
+    bind_ip: Ipv4Addr,
     server_endpoint: SocketAddr,
 ) -> Result<ResolvedServerEntry> {
     let endpoint_v4 = match server_endpoint {
@@ -265,8 +261,9 @@ pub(super) async fn resolve_callback_server_entry(
     };
 
     for configured_server in configured_server_entries(config)? {
-        let resolved_server = resolve_server_entry(&configured_server).await?;
-        if resolved_server.base_endpoint() == SocketAddr::V4(endpoint_v4) {
+        if let Ok(resolved_server) = resolve_server_entry(&configured_server, bind_ip, config).await
+            && resolved_server.base_endpoint() == SocketAddr::V4(endpoint_v4)
+        {
             return Ok(resolved_server);
         }
     }
@@ -274,12 +271,26 @@ pub(super) async fn resolve_callback_server_entry(
     Ok(ResolvedServerEntry {
         entry: ConfiguredServerEntry::from_endpoint_text(&server_endpoint.to_string())?,
         ip: *endpoint_v4.ip(),
+        udp_obfuscation_enabled: config.obfuscation_enabled,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn literal_callback_endpoint_survives_an_unresolved_configured_hostname() {
+        let config = Ed2kRuntimeConfig {
+            server_endpoints: vec!["unresolved.invalid:4661".to_owned()],
+            ..Ed2kRuntimeConfig::default()
+        };
+        let endpoint = "192.0.2.66:4661".parse().unwrap();
+        let resolved = resolve_callback_server_entry(&config, Ipv4Addr::LOCALHOST, endpoint)
+            .await
+            .unwrap();
+        assert_eq!(resolved.base_endpoint(), endpoint);
+    }
 
     fn metadata_entry(host: &str, port: u16, name: &str) -> Ed2kServerEntry {
         Ed2kServerEntry {

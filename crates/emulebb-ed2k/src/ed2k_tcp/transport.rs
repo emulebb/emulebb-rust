@@ -46,6 +46,12 @@ pub struct EmuleTcpPacket {
     pub payload: Vec<u8>,
 }
 
+#[derive(Debug)]
+enum PeerTcpFrame {
+    Packet(EmuleTcpPacket),
+    DroppedPacked(anyhow::Error),
+}
+
 #[cfg(feature = "packet-diagnostics")]
 #[derive(Debug, Default)]
 struct Ed2kTcpReadCapture {
@@ -158,23 +164,28 @@ impl Drop for Ed2kTcpSendCapture<'_> {
     }
 }
 
-#[cfg(feature = "packet-diagnostics")]
 pub(super) struct Ed2kTcpDiagnosticFrameWriter<'transport, 'frame> {
     transport: &'transport mut Ed2kTransport,
+    clear_frame: &'frame [u8],
+    wire_written: usize,
+    #[cfg(feature = "packet-diagnostics")]
     capture: Ed2kTcpSendCapture<'frame>,
-    clear_written: usize,
 }
 
-#[cfg(feature = "packet-diagnostics")]
 impl Ed2kTcpDiagnosticFrameWriter<'_, '_> {
+    pub(super) fn wire_bytes_written(&self) -> usize {
+        self.wire_written
+    }
+
     pub(super) async fn write_chunk(&mut self, clear_chunk: &[u8]) -> Result<()> {
-        let clear_end = self.clear_written.saturating_add(clear_chunk.len());
-        if clear_end > self.capture.clear_frame.len()
-            || self.capture.clear_frame[self.clear_written..clear_end] != *clear_chunk
+        let clear_end = self.wire_written.saturating_add(clear_chunk.len());
+        if clear_end > self.clear_frame.len()
+            || self.clear_frame[self.wire_written..clear_end] != *clear_chunk
         {
             let error = anyhow::anyhow!(
                 "eD2k diagnostic frame chunk does not match the declared clear frame"
             );
+            #[cfg(feature = "packet-diagnostics")]
             self.capture.emit("send_failed", Some(error.to_string()));
             return Err(error);
         }
@@ -190,7 +201,7 @@ impl Ed2kTcpDiagnosticFrameWriter<'_, '_> {
         } else {
             clear_chunk
         };
-        let mut written = 0usize;
+        let mut written = 0;
         while written < wire_chunk.len() {
             match self.transport.stream.write(&wire_chunk[written..]).await {
                 Ok(0) => {
@@ -198,68 +209,42 @@ impl Ed2kTcpDiagnosticFrameWriter<'_, '_> {
                         io::ErrorKind::WriteZero,
                         "failed to write complete eD2k frame",
                     );
+                    #[cfg(feature = "packet-diagnostics")]
                     self.capture.emit("send_failed", Some(error.to_string()));
                     return Err(error.into());
                 }
                 Ok(count) => {
+                    #[cfg(feature = "packet-diagnostics")]
                     self.capture
                         .record_written(&wire_chunk[written..written + count]);
                     written += count;
+                    self.wire_written += count;
                 }
                 Err(error) => {
+                    #[cfg(feature = "packet-diagnostics")]
                     self.capture.emit("send_failed", Some(error.to_string()));
                     return Err(error.into());
                 }
             }
         }
-        self.clear_written = clear_end;
-        Ok(())
-    }
-
-    pub(super) fn finish(mut self) -> Result<()> {
-        if self.clear_written != self.capture.clear_frame.len() {
-            let error = anyhow::anyhow!(
-                "eD2k diagnostic frame ended after {} of {} clear bytes",
-                self.clear_written,
-                self.capture.clear_frame.len()
-            );
-            self.capture.emit("send_failed", Some(error.to_string()));
-            return Err(error);
-        }
-        self.capture.emit("send_succeeded", None);
-        Ok(())
-    }
-}
-
-#[cfg(not(feature = "packet-diagnostics"))]
-pub(super) struct Ed2kTcpDiagnosticFrameWriter<'transport, 'frame> {
-    transport: &'transport mut Ed2kTransport,
-    clear_frame: &'frame [u8],
-    clear_written: usize,
-}
-
-#[cfg(not(feature = "packet-diagnostics"))]
-impl Ed2kTcpDiagnosticFrameWriter<'_, '_> {
-    pub(super) async fn write_chunk(&mut self, clear_chunk: &[u8]) -> Result<()> {
-        let clear_end = self.clear_written.saturating_add(clear_chunk.len());
-        if clear_end > self.clear_frame.len()
-            || self.clear_frame[self.clear_written..clear_end] != *clear_chunk
-        {
-            anyhow::bail!("eD2k diagnostic frame chunk does not match the declared clear frame");
-        }
-        self.transport.write_all(clear_chunk).await?;
-        self.clear_written = clear_end;
         Ok(())
     }
 
     pub(super) fn finish(self) -> Result<()> {
-        if self.clear_written != self.clear_frame.len() {
-            anyhow::bail!(
+        #[cfg(feature = "packet-diagnostics")]
+        let mut capture = self.capture;
+        if self.wire_written != self.clear_frame.len() {
+            let error = anyhow::anyhow!(
                 "eD2k diagnostic frame ended after {} of {} clear bytes",
-                self.clear_written,
+                self.wire_written,
                 self.clear_frame.len()
             );
+            #[cfg(feature = "packet-diagnostics")]
+            capture.emit("send_failed", Some(error.to_string()));
+            return Err(error);
         }
+        #[cfg(feature = "packet-diagnostics")]
+        capture.emit("send_succeeded", None);
         Ok(())
     }
 }
@@ -311,8 +296,7 @@ impl Ed2kTransportMode {
         }
     }
 
-    /// Whether the session is obfuscated — a proxy for the peer supporting crypt,
-    /// used to decide whether UDP reasks to it should be obfuscated.
+    #[cfg(feature = "packet-diagnostics")]
     pub(crate) const fn is_obfuscated(self) -> bool {
         matches!(self, Self::Obfuscated)
     }
@@ -373,6 +357,11 @@ impl Ed2kTransport {
         peer_connect_options: Option<u8>,
         timeout: Duration,
     ) -> Result<Self> {
+        let obfuscated = should_enable_outgoing_obfuscation(
+            local_connect_options,
+            peer_user_hash,
+            peer_connect_options,
+        )?;
         let bind_ip = binding.address;
         let socket = match peer_addr {
             SocketAddr::V4(_) => {
@@ -403,11 +392,7 @@ impl Ed2kTransport {
             .set_nodelay(true)
             .with_context(|| format!("failed to enable TCP_NODELAY for peer {peer_addr}"))?;
 
-        if should_enable_outgoing_obfuscation(
-            local_connect_options,
-            peer_user_hash,
-            peer_connect_options,
-        )? {
+        if obfuscated {
             let peer_user_hash = peer_user_hash.expect("validated above");
             let (receive_cipher, send_cipher) = tokio::time::timeout(
                 timeout,
@@ -442,7 +427,10 @@ impl Ed2kTransport {
         .with_diagnostic_peer_hash(peer_user_hash))
     }
 
-    pub(super) async fn accept(mut stream: TcpStream, local_user_hash: [u8; 16]) -> Result<Self> {
+    pub(super) async fn accept(
+        mut stream: TcpStream,
+        obfuscation_user_hash: Option<[u8; 16]>,
+    ) -> Result<Self> {
         let peer_addr = stream
             .peer_addr()
             .context("failed to resolve incoming eD2K peer address")?;
@@ -473,6 +461,9 @@ impl Ed2kTransport {
             ));
         }
 
+        // WHY: Stock accepts only clear protocol markers when obfuscation is disabled.
+        let local_user_hash =
+            obfuscation_user_hash.context("inbound eD2K peer obfuscation disabled")?;
         let (receive_cipher, send_cipher) = accept_incoming_obfuscation_handshake(
             &mut stream,
             local_user_hash,
@@ -490,7 +481,7 @@ impl Ed2kTransport {
         ))
     }
 
-    pub(super) async fn read_packet(&mut self) -> Result<Option<EmuleTcpPacket>> {
+    async fn read_frame(&mut self) -> Result<Option<PeerTcpFrame>> {
         let Some(protocol) = self.read_u8().await? else {
             return Ok(None);
         };
@@ -519,12 +510,37 @@ impl Ed2kTransport {
         }
         let mut payload = vec![0u8; payload_len];
         self.read_exact(&mut payload).await?;
-        let (protocol, payload) = decode_peer_payload(protocol, payload)?;
-        Ok(Some(EmuleTcpPacket {
-            protocol,
-            opcode,
-            payload,
-        }))
+        // WHY: A complete bounded frame consumes exactly its on-wire length.
+        // Stock can discard a bad packed payload and resume at the next header.
+        let frame = match decode_peer_payload(protocol, payload) {
+            Ok((protocol, payload)) => PeerTcpFrame::Packet(EmuleTcpPacket {
+                protocol,
+                opcode,
+                payload,
+            }),
+            Err(error) if protocol == OP_PACKEDPROT => {
+                tracing::debug!(
+                    opcode,
+                    compressed_len = payload_len,
+                    %error,
+                    "discarding malformed packed eD2K peer frame"
+                );
+                PeerTcpFrame::DroppedPacked(error)
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Some(frame))
+    }
+
+    #[cfg(any(test, not(feature = "packet-diagnostics")))]
+    pub(super) async fn read_packet(&mut self) -> Result<Option<EmuleTcpPacket>> {
+        loop {
+            match self.read_frame().await? {
+                Some(PeerTcpFrame::Packet(packet)) => return Ok(Some(packet)),
+                Some(PeerTcpFrame::DroppedPacked(_error)) => {}
+                None => return Ok(None),
+            }
+        }
     }
 
     #[cfg(feature = "packet-diagnostics")]
@@ -534,34 +550,45 @@ impl Ed2kTransport {
         remote_addr: SocketAddr,
         phase: &str,
     ) -> Result<Option<EmuleTcpPacket>> {
-        let capture = Arc::new(Mutex::new(Ed2kTcpReadCapture::default()));
-        self.read_capture = Some(Arc::downgrade(&capture));
-        let mut guard = Ed2kTcpReadCaptureGuard {
-            flow,
-            remote_addr,
-            transport_mode: self.mode,
-            phase,
-            peer_hash: self.diagnostic_peer_hash,
-            capture,
-            completed: false,
-        };
-        let result = self.read_packet().await;
-        self.read_capture = None;
-        if let Ok(Some(packet)) = result.as_ref() {
-            if let Some(peer_hash) = diagnostic_remote_peer_hash(packet) {
-                self.diagnostic_peer_hash = Some(peer_hash);
-                guard.peer_hash = Some(peer_hash);
+        loop {
+            let capture = Arc::new(Mutex::new(Ed2kTcpReadCapture::default()));
+            self.read_capture = Some(Arc::downgrade(&capture));
+            let mut guard = Ed2kTcpReadCaptureGuard {
+                flow,
+                remote_addr,
+                transport_mode: self.mode,
+                phase,
+                peer_hash: self.diagnostic_peer_hash,
+                capture,
+                completed: false,
+            };
+            let result = self.read_frame().await;
+            self.read_capture = None;
+            match result {
+                Ok(Some(PeerTcpFrame::Packet(packet))) => {
+                    if let Some(peer_hash) = diagnostic_remote_peer_hash(&packet) {
+                        self.diagnostic_peer_hash = Some(peer_hash);
+                        guard.peer_hash = Some(peer_hash);
+                    }
+                    guard.emit_packet(&packet);
+                    return Ok(Some(packet));
+                }
+                Ok(Some(PeerTcpFrame::DroppedPacked(error))) => {
+                    guard.emit_terminal("dropped", format!("{error:#}"));
+                }
+                Ok(None) => {
+                    guard.emit_terminal(
+                        "recv_closed",
+                        "peer closed stream on a packet boundary".to_string(),
+                    );
+                    return Ok(None);
+                }
+                Err(error) => {
+                    guard.emit_terminal("dropped", format!("{error:#}"));
+                    return Err(error);
+                }
             }
-            guard.emit_packet(packet);
-        } else if let Ok(None) = result.as_ref() {
-            guard.emit_terminal(
-                "recv_closed",
-                "peer closed stream on a packet boundary".to_string(),
-            );
-        } else if let Err(error) = result.as_ref() {
-            guard.emit_terminal("dropped", format!("{error:#}"));
         }
-        result
     }
 
     #[cfg(not(feature = "packet-diagnostics"))]
@@ -574,6 +601,7 @@ impl Ed2kTransport {
         self.read_packet().await
     }
 
+    #[cfg(test)]
     pub(super) async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         if let Some(cipher) = self.send_cipher.as_mut() {
             self.write_buf.clear();
@@ -611,6 +639,8 @@ impl Ed2kTransport {
         let peer_hash = self.diagnostic_peer_hash;
         Ed2kTcpDiagnosticFrameWriter {
             transport: self,
+            clear_frame,
+            wire_written: 0,
             capture: Ed2kTcpSendCapture {
                 flow,
                 remote_addr,
@@ -622,7 +652,6 @@ impl Ed2kTransport {
                 attempted_len,
                 completed: false,
             },
-            clear_written: 0,
         }
     }
 
@@ -637,7 +666,7 @@ impl Ed2kTransport {
         Ed2kTcpDiagnosticFrameWriter {
             transport: self,
             clear_frame,
-            clear_written: 0,
+            wire_written: 0,
         }
     }
 
@@ -895,10 +924,9 @@ mod tests {
         server.write_all(&frame).await.unwrap();
 
         let capture = start_test_read_capture(&mut transport);
-        let error = transport
-            .read_packet()
-            .await
-            .expect_err("invalid packed payload must be rejected");
+        let Some(PeerTcpFrame::DroppedPacked(error)) = transport.read_frame().await.unwrap() else {
+            panic!("invalid packed payload must be discarded");
+        };
         transport.read_capture = None;
         let capture = capture.lock();
 

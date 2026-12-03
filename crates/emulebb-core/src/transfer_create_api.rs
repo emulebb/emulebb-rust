@@ -26,7 +26,7 @@ impl EmulebbCore {
                 (
                     parsed.file_hash,
                     parsed.name,
-                    Some(parsed.size_bytes),
+                    parsed.size_bytes,
                     parsed.aich_root.map(hex::encode),
                     parsed.sources,
                 )
@@ -125,7 +125,7 @@ impl EmulebbCore {
         self.admit_download(
             DownloadAdmissionInput {
                 hash: seed.file_hash,
-                name: seed.name,
+                name: emulebb_ed2k::normalize_ed2k_file_name(&seed.name),
                 size: seed.size_bytes,
                 aich: None,
                 peers: MetadataDownloadInitialPeers {
@@ -159,7 +159,7 @@ impl EmulebbCore {
         let hash = hash.parse::<Ed2kHash>()?.to_string();
         let request = DownloadJobRequest {
             file_hash: hash,
-            display_name: emulebb_ed2k::normalize_ed2k_file_name(&name),
+            display_name: name,
             expected_size_bytes: size,
             piece_size: ED2K_PART_SIZE,
             category_id: None,

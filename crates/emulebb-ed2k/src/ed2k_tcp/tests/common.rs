@@ -31,3 +31,54 @@ pub(super) async fn read_until_opcode(stream: &mut TcpStream, protocol: u8, opco
         }
     }
 }
+
+pub(super) fn advertise_secure_ident_v2_only(hello: &mut [u8]) {
+    let tag = [TAGTYPE_UINT32, 1, 0, CT_EMULE_MISCOPTIONS1];
+    let start = hello
+        .windows(tag.len())
+        .position(|bytes| bytes == tag)
+        .unwrap()
+        + tag.len();
+    // SecureIdent is the four-bit field at offset 16 in MiscOptions1.
+    hello[start + 2] = (hello[start + 2] & 0xf0) | 2;
+}
+
+pub(super) async fn challenge_high_id_v2_signature(stream: &mut TcpStream, assigned_ip: Ipv4Addr) {
+    use crate::ed2k_tcp::identity::{
+        CRYPT_CIP_LOCALCLIENT, decode_signature_payload, verify_inbound_signature,
+    };
+
+    let ident = Ed2kSecureIdent::generate().unwrap();
+    let challenge = 0x7135_9bdd;
+    stream
+        .write_all(&encode_packet(
+            OP_EMULEPROT,
+            OP_PUBLICKEY,
+            &ident.public_key_payload().unwrap(),
+        ))
+        .await
+        .unwrap();
+    stream
+        .write_all(&encode_secident_state(
+            ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED,
+            challenge,
+        ))
+        .await
+        .unwrap();
+    let key = read_until_opcode(stream, OP_EMULEPROT, OP_PUBLICKEY).await;
+    let key = decode_public_key_payload(&key[6..]).unwrap();
+    let signature = read_until_opcode(stream, OP_EMULEPROT, OP_SIGNATURE).await;
+    let signature = decode_signature_payload(&signature[6..]).unwrap();
+    assert_eq!(signature.challenge_ip_kind, Some(CRYPT_CIP_LOCALCLIENT));
+    assert!(
+        verify_inbound_signature(
+            ident.public_key_der(),
+            challenge,
+            &key,
+            &signature,
+            assigned_ip,
+            None,
+        )
+        .unwrap()
+    );
+}

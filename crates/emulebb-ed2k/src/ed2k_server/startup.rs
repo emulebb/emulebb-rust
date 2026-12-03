@@ -23,8 +23,8 @@ use crate::{
 
 use super::offer_policy::OFFER_FILES_CAPABILITY_VERSION;
 use super::tag_codec::{
-    push_named_int_tag, push_named_string_tag, push_named_u32_tag, push_short_int_tag,
-    push_short_string_tag, push_short_u8_tag, push_string_tag, push_u32_tag,
+    push_named_string_tag, push_named_u32_tag, push_short_int_tag, push_short_string_tag,
+    push_short_u8_tag, push_string_tag, push_u32_tag,
 };
 use super::{
     CT_EMULE_VERSION, CT_NAME, CT_SERVER_FLAGS, CT_SERVER_UDPSEARCH_FLAGS, CT_VERSION,
@@ -38,15 +38,14 @@ use super::{
     OP_GLOBGETSOURCES, OP_GLOBGETSOURCES2, OP_GLOBSEARCHREQ, OP_GLOBSEARCHREQ2, OP_GLOBSEARCHREQ3,
     OP_OFFERFILES, ResolvedServerEntry, SERVER_TCP_FLAG_COMPRESSION, SERVER_TCP_FLAG_LARGEFILES,
     SERVER_TCP_FLAG_NEWTAGS, SERVER_TCP_FLAG_TCPOBFUSCATION, SERVER_TCP_FLAG_TYPETAGINTEGER,
-    SERVER_TCP_FLAG_UNICODE, SERVER_UDP_FLAG_EXT_GETFILES, SERVER_UDP_FLAG_EXT_GETSOURCES,
-    SERVER_UDP_FLAG_EXT_GETSOURCES2, SERVER_UDP_FLAG_LARGEFILES, SRVCAP_LARGEFILES, SRVCAP_NEWTAGS,
-    SRVCAP_REQUESTCRYPT, SRVCAP_REQUIRECRYPT, SRVCAP_SUPPORTCRYPT, SRVCAP_UDP_NEWTAGS_LARGEFILES,
-    SRVCAP_UNICODE, SRVCAP_ZLIB, ServerSession, ServerSessionPhase, dump_ed2k_server_meta,
-    is_low_id,
+    SERVER_UDP_FLAG_EXT_GETFILES, SERVER_UDP_FLAG_EXT_GETSOURCES, SERVER_UDP_FLAG_EXT_GETSOURCES2,
+    SERVER_UDP_FLAG_LARGEFILES, SRVCAP_LARGEFILES, SRVCAP_NEWTAGS, SRVCAP_REQUESTCRYPT,
+    SRVCAP_REQUIRECRYPT, SRVCAP_SUPPORTCRYPT, SRVCAP_UDP_NEWTAGS_LARGEFILES, SRVCAP_UNICODE,
+    SRVCAP_ZLIB, ServerSession, ServerSessionPhase, dump_ed2k_server_meta, is_low_id,
 };
 
 const MAX_UDP_SOURCE_REQUEST_PAYLOAD_BYTES: usize = 510;
-const MAX_UDP_SOURCE_REQUESTS_PER_SERVER: usize = 35;
+pub(super) const MAX_UDP_SOURCE_REQUESTS_PER_SERVER: usize = 35;
 const MAX_OFFER_FILES_PER_ADVERTISEMENT: usize = 200;
 const UDP_SOURCE_REQUEST_G1_BYTES_PER_FILE: usize = 16;
 const UDP_SOURCE_REQUEST_G2_BYTES_PER_FILE: usize = 20;
@@ -165,9 +164,20 @@ fn encode_offered_files_catalog(
     let use_new_tags = server_flags.unwrap_or_default() & SERVER_TCP_FLAG_NEWTAGS != 0;
     let use_integer_media_length =
         server_flags.unwrap_or_default() & SERVER_TCP_FLAG_COMPRESSION != 0;
-    let string_encoding = Ed2kStringEncoding::from_unicode_support(
-        server_flags.unwrap_or_default() & SERVER_TCP_FLAG_UNICODE != 0,
-    );
+    // WHY: stock uses raw UTF-8 on server offers even without SRV_TCPFLG_UNICODE.
+    let string_encoding = Ed2kStringEncoding::Utf8;
+    let push_offer_string = if use_new_tags {
+        push_short_string_tag
+    } else {
+        push_string_tag
+    };
+    let push_offer_int = |payload: &mut Vec<u8>, name, value| {
+        if use_new_tags {
+            push_short_int_tag(payload, name, u64::from(value));
+        } else {
+            push_u32_tag(payload, name, value);
+        }
+    };
     for (file_hash, file_name, file_size, file_type, verified_complete, rating, media) in
         &offered_files.entries
     {
@@ -208,24 +218,22 @@ fn encode_offered_files_catalog(
         payload.extend_from_slice(&advertised_client_id.to_le_bytes());
         payload.extend_from_slice(&advertised_client_port.to_le_bytes());
         payload.extend_from_slice(&tag_count.to_le_bytes());
-        push_short_string_tag(&mut payload, FT_FILENAME, file_name, string_encoding);
-        // Stock down-sizes integer tags via WriteNewEd2kTag, so a small file's size
-        // is a u8/u16, not always u32.
-        push_short_int_tag(&mut payload, FT_FILESIZE, u64::from(lower_file_size));
+        push_offer_string(&mut payload, FT_FILENAME, file_name, string_encoding);
+        push_offer_int(&mut payload, FT_FILESIZE, lower_file_size);
         if has_high_size_tag {
-            push_short_int_tag(&mut payload, FT_FILESIZE_HI, u64::from(upper_file_size));
+            push_offer_int(&mut payload, FT_FILESIZE_HI, upper_file_size);
+        }
+        // eServer 17.6+ accepts the local 1..5 rating without a capability
+        // bit. Stock writes the rating ahead of the file type.
+        if *rating != 0 {
+            push_offer_int(&mut payload, FT_FILERATING, u32::from((*rating).min(5)));
         }
         if has_type_tag {
             if use_integer_type {
-                push_short_u8_tag(&mut payload, FT_FILETYPE, *file_type);
+                push_offer_int(&mut payload, FT_FILETYPE, u32::from(*file_type));
             } else if let Some(term) = ed2k_file_type_search_term(*file_type) {
-                push_short_string_tag(&mut payload, FT_FILETYPE, term, string_encoding);
+                push_offer_string(&mut payload, FT_FILETYPE, term, string_encoding);
             }
-        }
-        // eServer 17.6+ accepts the local 1..5 rating without a capability
-        // bit. Stock always publishes a non-zero rating to servers.
-        if *rating != 0 {
-            push_short_int_tag(&mut payload, FT_FILERATING, u64::from((*rating).min(5)));
         }
         // Stock server offers expose only the numeric duration/bitrate and codec
         // subset of the file's media metadata. Artist/album/title remain Kad-only.
@@ -238,7 +246,7 @@ fn encode_offered_files_catalog(
                         u64::from(media.length_seconds),
                     );
                 } else {
-                    push_named_int_tag(&mut payload, "length", u64::from(media.length_seconds));
+                    push_named_u32_tag(&mut payload, "length", media.length_seconds);
                 }
             } else {
                 push_named_string_tag(
@@ -246,6 +254,7 @@ fn encode_offered_files_catalog(
                     "length",
                     &format_media_length(media.length_seconds),
                     string_encoding,
+                    use_new_tags,
                 );
             }
         }
@@ -257,14 +266,14 @@ fn encode_offered_files_catalog(
                     u64::from(media.bitrate_kbps),
                 );
             } else {
-                push_named_int_tag(&mut payload, "bitrate", u64::from(media.bitrate_kbps));
+                push_named_u32_tag(&mut payload, "bitrate", media.bitrate_kbps);
             }
         }
         if !media.codec.is_empty() {
             if use_new_tags {
                 push_short_string_tag(&mut payload, FT_MEDIA_CODEC, &media.codec, string_encoding);
             } else {
-                push_named_string_tag(&mut payload, "codec", &media.codec, string_encoding);
+                push_named_string_tag(&mut payload, "codec", &media.codec, string_encoding, false);
             }
         }
     }
@@ -340,9 +349,15 @@ pub(super) fn encode_udp_source_request_batch(
     server: &ResolvedServerEntry,
     targets: &[Ed2kUdpSourceRequestTarget],
 ) -> Option<EncodedUdpSourceRequestBatch> {
-    let use_getsources2 = server.entry.udp_flags & SERVER_UDP_FLAG_EXT_GETSOURCES2 != 0;
-    let supports_legacy_batching = server.entry.udp_flags & SERVER_UDP_FLAG_EXT_GETSOURCES != 0;
+    let supports_sizes = server.entry.udp_flags & SERVER_UDP_FLAG_EXT_GETSOURCES2 != 0;
+    let supports_batching = server.entry.udp_flags & SERVER_UDP_FLAG_EXT_GETSOURCES != 0;
     let supports_large_files = server.entry.udp_flags & SERVER_UDP_FLAG_LARGEFILES != 0;
+    let mut targets = targets
+        .iter()
+        .filter(|target| supports_large_files || target.file_size <= ED2K_LEGACY_FILE_SIZE_MAX)
+        .peekable();
+    let first_target = targets.peek()?;
+    let use_getsources2 = supports_sizes && first_target.file_size != 0;
     let opcode = if use_getsources2 {
         OP_GLOBGETSOURCES2
     } else {
@@ -353,18 +368,20 @@ pub(super) fn encode_udp_source_request_batch(
     let mut included_large_files = 0usize;
 
     for target in targets {
+        // WHY: Every 0x94 record needs a size. Use 0x9A for the unknown-size
+        // run and leave the next run to the paced walk's next datagram.
+        if supports_sizes && (target.file_size != 0) != use_getsources2 {
+            break;
+        }
         if is_udp_source_request_batch_full(
             use_getsources2,
-            supports_legacy_batching,
+            supports_batching,
             included_hashes.len(),
             included_large_files,
         ) {
             break;
         }
         let is_large_file = target.file_size > ED2K_LEGACY_FILE_SIZE_MAX;
-        if is_large_file && !supports_large_files {
-            continue;
-        }
         if use_getsources2 {
             payload.extend_from_slice(&encode_source_request(target.file_hash, target.file_size));
             if is_large_file {
@@ -386,20 +403,15 @@ pub(super) fn encode_udp_source_request_batch(
 
 fn is_udp_source_request_batch_full(
     use_getsources2: bool,
-    supports_legacy_batching: bool,
+    supports_batching: bool,
     included_files: usize,
     included_large_files: usize,
 ) -> bool {
-    if included_files >= MAX_UDP_SOURCE_REQUESTS_PER_SERVER {
-        return true;
+    // EXT_GETSOURCES2 selects the sized format even for a single-hash datagram.
+    if !supports_batching {
+        return included_files >= 1;
     }
     if !use_getsources2 {
-        // WHY: legacy servers without SRV_UDPFLG_EXT_GETSOURCES define one
-        // hash per OP_GLOBGETSOURCES datagram. Appending more hashes changes
-        // the packet grammar and can make the request unusable.
-        if !supports_legacy_batching {
-            return included_files >= 1;
-        }
         return included_files * UDP_SOURCE_REQUEST_G1_BYTES_PER_FILE
             >= MAX_UDP_SOURCE_REQUEST_PAYLOAD_BYTES;
     }

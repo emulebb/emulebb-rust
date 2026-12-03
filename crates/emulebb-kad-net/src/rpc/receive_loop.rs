@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use emulebb_kad_proto::{KadPacket, NodeId};
@@ -26,6 +26,14 @@ impl RpcManager {
             loop {
                 match inner.transport.recv_raw().await {
                     Ok((data, from)) => {
+                        // WHY: A datagram from a blocked sender must not satisfy a
+                        // pending request, teach an obfuscation key or reach eD2K.
+                        if let IpAddr::V4(ip) = from.ip()
+                            && inner.ip_filter.get().is_some_and(|filter| filter(ip))
+                        {
+                            trace!(%from, "shared UDP datagram rejected by IP policy");
+                            continue;
+                        }
                         let peer_key_epoch = inner.obfuscation.peer_key_epoch();
                         let DecryptResult {
                             data: plain,
@@ -364,10 +372,18 @@ impl RpcManager {
                         if response_target.is_some() && pending_reply.is_none() {
                             continue;
                         }
-                        if let Some(peer_id) = inbound.peer_id {
+                        // HELLO identity and keys are published by the routing owner
+                        // after it accepts this packet's proposed contact update.
+                        let is_hello = matches!(
+                            packet,
+                            KadPacket::HelloReq(_)
+                                | KadPacket::HelloRes(_)
+                                | KadPacket::HelloResAck(_)
+                        );
+                        if !is_hello && let Some(peer_id) = inbound.peer_id {
                             inner.obfuscation.register_peer_identity(from, peer_id);
                         }
-                        if let Some(kad_version) = inbound.kad_version {
+                        if !is_hello && let Some(kad_version) = inbound.kad_version {
                             inner.obfuscation.register_peer_version(from, kad_version);
                         }
                         if should_learn_sender_verify_key(response_opcode)
@@ -551,6 +567,7 @@ impl RpcManager {
                             dump_kad_udp_packet("recv", from, &data, &plain, dump_summary);
                         }
                     }
+                    Err(NetError::ChannelClosed) => break,
                     Err(e) => {
                         if matches!(&e, NetError::Io(io_err) if io_err.raw_os_error() == Some(10054))
                         {
@@ -560,9 +577,6 @@ impl RpcManager {
                             );
                         } else {
                             error!("transport recv error: {}", e);
-                        }
-                        if matches!(e, NetError::ChannelClosed) {
-                            break;
                         }
                     }
                 }

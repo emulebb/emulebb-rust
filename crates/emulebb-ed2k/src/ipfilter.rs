@@ -24,14 +24,14 @@ struct IpRange {
     level: u32,
 }
 
-/// The mutable backing of an [`IpFilter`]: the sorted ranges + the level
-/// threshold. Held behind a shared `RwLock` so a reload swaps it in place for
+/// Held behind a shared `RwLock` so a reload swaps the index in place for
 /// every clone (mirroring `CIPFilter::Reload` re-reading `ipfilter.dat` on
 /// demand: the live filter changes without re-plumbing every consumer).
 #[derive(Debug, Default)]
 struct IpFilterInner {
-    ranges: Vec<IpRange>,
-    filter_level: u32,
+    // Active range starts paired with the furthest end at or before that start.
+    blocked_ranges: Vec<(u32, u32)>,
+    loaded_range_count: usize,
     source_sha256: Option<String>,
 }
 
@@ -67,12 +67,12 @@ impl IpFilter {
     /// Number of loaded ranges.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.read().ranges.len()
+        self.inner.read().loaded_range_count
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.inner.read().ranges.is_empty()
+        self.len() == 0
     }
 
     /// SHA-256 of the exact UTF-8 bytes used for the currently loaded filter.
@@ -86,30 +86,37 @@ impl IpFilter {
     #[must_use]
     pub fn is_filtered(&self, ip: Ipv4Addr) -> bool {
         let inner = self.inner.read();
-        if inner.ranges.is_empty() {
-            return false;
-        }
         let value = u32::from(ip);
-        inner
-            .ranges
-            .iter()
-            .filter(|range| range.start <= value && value <= range.end)
-            .any(|range| range.level < inner.filter_level)
+        let end = inner
+            .blocked_ranges
+            .partition_point(|&(start, _)| start <= value);
+        end != 0 && value <= inner.blocked_ranges[end - 1].1
     }
 }
 
 fn parse_inner(body: &str, filter_level: u32) -> IpFilterInner {
-    let mut ranges: Vec<IpRange> = body
+    let mut loaded_range_count = 0;
+    let mut blocked_ranges: Vec<_> = body
         .lines()
         .filter_map(parse_filter_line)
         .filter(|range| range.start <= range.end)
+        .filter_map(|range| {
+            loaded_range_count += 1;
+            (range.level < filter_level).then_some((range.start, range.end))
+        })
         .collect();
-    // Sort by range start so lookups can short-circuit; overlapping ranges
-    // are tolerated (the first containing range with a filtering level wins).
-    ranges.sort_by_key(|range| (range.start, range.end));
+    blocked_ranges.sort_unstable();
+    // WHY: Live UDP admission performs a lookup for each datagram. The
+    // cumulative endpoint lets binary search correctly handle overlapping
+    // ranges, including a shorter range nested inside an earlier one.
+    let mut furthest_end = 0;
+    for (_, end) in &mut blocked_ranges {
+        furthest_end = furthest_end.max(*end);
+        *end = furthest_end;
+    }
     IpFilterInner {
-        ranges,
-        filter_level,
+        blocked_ranges,
+        loaded_range_count,
         source_sha256: Some(hex::encode(Sha256::digest(body.as_bytes()))),
     }
 }
@@ -195,6 +202,23 @@ mod tests {
             DEFAULT_FILTER_LEVEL,
         );
         assert!(!filter.is_filtered(Ipv4Addr::new(10, 0, 0, 1)));
+    }
+
+    #[test]
+    fn indexed_ranges_preserve_overlap_threshold_and_closed_bounds() {
+        let filter = IpFilter::parse(
+            "0.0.0.0 - 0.0.0.0 , 0\n\
+             192.0.2.1 - 192.0.2.10 , 0\n\
+             192.0.2.3 - 192.0.2.4 , 0\n\
+             192.0.2.5 - 192.0.2.20 , 127\n\
+             255.255.255.255 - 255.255.255.255 , 0",
+            DEFAULT_FILTER_LEVEL,
+        );
+        assert_eq!(filter.len(), 5);
+        assert!(filter.is_filtered(Ipv4Addr::UNSPECIFIED));
+        assert!(filter.is_filtered(Ipv4Addr::new(192, 0, 2, 10)));
+        assert!(!filter.is_filtered(Ipv4Addr::new(192, 0, 2, 11)));
+        assert!(filter.is_filtered(Ipv4Addr::BROADCAST));
     }
 
     #[test]

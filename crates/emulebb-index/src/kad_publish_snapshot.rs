@@ -18,8 +18,10 @@ use emulebb_metadata::{
 // filesystem components on all supported targets and bounds cache expansion.
 pub(crate) const MAX_KEYWORD_PUBLISHERS: usize = 100;
 pub(crate) const MAX_KEYWORD_FILENAME_BYTES: usize = 1024;
-const MAX_PUBLISHER_NAMES_BYTES: usize =
-    1 + MAX_KEYWORD_PUBLISHERS * (22 + MAX_KEYWORD_FILENAME_BYTES);
+// Count, then IPv4, two timestamps, filename length and bytes, and a
+// presence byte plus at most one 20-byte AICH root per observation.
+const MAX_PUBLISHER_OBSERVATION_BYTES: usize =
+    1 + MAX_KEYWORD_PUBLISHERS * (43 + MAX_KEYWORD_FILENAME_BYTES);
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct KadPublishCacheSnapshot {
@@ -35,15 +37,16 @@ pub struct KadKeywordPublishSnapshot {
     pub file_hash: Ed2kHash,
     pub tags: Vec<Tag>,
     pub load: Option<u8>,
-    pub publisher_names: Vec<KadKeywordPublisherName>,
+    pub publisher_observations: Vec<KadKeywordPublisherObservation>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct KadKeywordPublisherName {
+pub struct KadKeywordPublisherObservation {
     pub publisher: Ipv4Addr,
-    pub name: Arc<str>,
+    pub name: Option<Arc<str>>,
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
+    pub aich_root: Option<[u8; 20]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,7 +115,7 @@ pub fn publish_snapshot_from_metadata(
     })
 }
 
-fn metadata_keyword_publish(
+pub(crate) fn metadata_keyword_publish(
     publish: &KadKeywordPublishSnapshot,
 ) -> Result<MetadataKadKeywordPublish> {
     Ok(MetadataKadKeywordPublish {
@@ -120,13 +123,15 @@ fn metadata_keyword_publish(
         target_node_id: publish.target.to_string(),
         file_hash: publish.file_hash.to_string(),
         raw_tags: encode_tags(&publish.tags)?,
-        publisher_names: encode_publisher_names(&publish.publisher_names)?,
+        publisher_observations: encode_publisher_observations(&publish.publisher_observations)?,
         load: publish.load,
         observed_at_s: publish.observed_at.timestamp(),
     })
 }
 
-fn metadata_source_publish(publish: &KadSourcePublishSnapshot) -> Result<MetadataKadSourcePublish> {
+pub(crate) fn metadata_source_publish(
+    publish: &KadSourcePublishSnapshot,
+) -> Result<MetadataKadSourcePublish> {
     Ok(MetadataKadSourcePublish {
         target_node_id: publish.target.to_string(),
         publisher_id: publish.publisher_id.to_string(),
@@ -140,7 +145,9 @@ fn metadata_source_publish(publish: &KadSourcePublishSnapshot) -> Result<Metadat
     })
 }
 
-fn metadata_note_publish(publish: &KadNotePublishSnapshot) -> Result<MetadataKadNotePublish> {
+pub(crate) fn metadata_note_publish(
+    publish: &KadNotePublishSnapshot,
+) -> Result<MetadataKadNotePublish> {
     Ok(MetadataKadNotePublish {
         target_node_id: publish.target.to_string(),
         publisher_id: publish.publisher_id.to_string(),
@@ -166,68 +173,75 @@ fn keyword_publish_from_metadata(
         file_hash: publish.file_hash.parse()?,
         tags,
         load: publish.load,
-        publisher_names: decode_publisher_names(&publish.publisher_names)?,
+        publisher_observations: decode_publisher_observations(&publish.publisher_observations)?,
     })
 }
 
-// Private SQLite cache encoding. The ordered list starts with a count, then
-// IPv4, first/last observation nanoseconds, and a length-prefixed UTF-8 name.
-fn encode_publisher_names(names: &[KadKeywordPublisherName]) -> Result<Vec<u8>> {
-    if names.is_empty() {
+fn encode_publisher_observations(
+    observations: &[KadKeywordPublisherObservation],
+) -> Result<Vec<u8>> {
+    if observations.is_empty() {
         return Ok(Vec::new());
     }
     ensure!(
-        names.len() <= MAX_KEYWORD_PUBLISHERS,
-        "too many cached Kad publisher names"
+        observations.len() <= MAX_KEYWORD_PUBLISHERS,
+        "too many cached Kad publisher observations"
     );
-    let mut publishers = HashSet::with_capacity(names.len());
-    let mut data = vec![u8::try_from(names.len())?];
-    for vote in names {
+    let mut publishers = HashSet::with_capacity(observations.len());
+    let mut data = vec![u8::try_from(observations.len())?];
+    for vote in observations {
         ensure!(
             publishers.insert(vote.publisher),
             "duplicate cached Kad publisher"
         );
         ensure!(
             vote.first_seen <= vote.last_seen,
-            "inverted Kad filename vote times"
+            "inverted Kad publisher observation times"
         );
         let first_seen = vote
             .first_seen
             .timestamp_nanos_opt()
-            .context("invalid Kad filename vote time")?;
+            .context("invalid Kad publisher observation time")?;
         let last_seen = vote
             .last_seen
             .timestamp_nanos_opt()
-            .context("invalid Kad filename vote time")?;
-        let name_bytes = vote.name.len();
-        ensure!(
-            (1..=MAX_KEYWORD_FILENAME_BYTES).contains(&name_bytes),
-            "invalid Kad filename vote length"
-        );
+            .context("invalid Kad publisher observation time")?;
         data.extend_from_slice(&vote.publisher.octets());
         data.extend_from_slice(&first_seen.to_le_bytes());
         data.extend_from_slice(&last_seen.to_le_bytes());
-        data.extend_from_slice(&u16::try_from(name_bytes)?.to_le_bytes());
-        data.extend_from_slice(vote.name.as_bytes());
+        if let Some(name) = &vote.name {
+            ensure!(
+                (1..=MAX_KEYWORD_FILENAME_BYTES).contains(&name.len()),
+                "invalid Kad filename vote length"
+            );
+            data.extend_from_slice(&u16::try_from(name.len())?.to_le_bytes());
+            data.extend_from_slice(name.as_bytes());
+        } else {
+            data.extend_from_slice(&0u16.to_le_bytes());
+        }
+        data.push(u8::from(vote.aich_root.is_some()));
+        if let Some(root) = &vote.aich_root {
+            data.extend_from_slice(root);
+        }
     }
-    Ok(data)
+    Ok(data.into_boxed_slice().into_vec())
 }
 
-fn decode_publisher_names(raw: &[u8]) -> Result<Vec<KadKeywordPublisherName>> {
+fn decode_publisher_observations(raw: &[u8]) -> Result<Vec<KadKeywordPublisherObservation>> {
     if raw.is_empty() {
         return Ok(Vec::new());
     }
     ensure!(
-        raw.len() <= MAX_PUBLISHER_NAMES_BYTES,
-        "cached Kad publisher name list too large"
+        raw.len() <= MAX_PUBLISHER_OBSERVATION_BYTES,
+        "cached Kad publisher observations too large"
     );
     let mut cursor = Cursor::new(raw);
     let count = usize::from(u8::read_le(&mut cursor)?);
     ensure!(
         (1..=MAX_KEYWORD_PUBLISHERS).contains(&count),
-        "invalid count of cached Kad publisher names"
+        "invalid count of cached Kad publisher observations"
     );
-    let mut names = Vec::with_capacity(count);
+    let mut observations = Vec::with_capacity(count);
     let mut publishers = HashSet::with_capacity(count);
     for _ in 0..count {
         let mut address = [0; 4];
@@ -239,10 +253,13 @@ fn decode_publisher_names(raw: &[u8]) -> Result<Vec<KadKeywordPublisherName>> {
         );
         let first_seen = DateTime::from_timestamp_nanos(i64::read_le(&mut cursor)?);
         let last_seen = DateTime::from_timestamp_nanos(i64::read_le(&mut cursor)?);
-        ensure!(first_seen <= last_seen, "inverted Kad filename vote times");
+        ensure!(
+            first_seen <= last_seen,
+            "inverted Kad publisher observation times"
+        );
         let len = usize::from(u16::read_le(&mut cursor)?);
         ensure!(
-            (1..=MAX_KEYWORD_FILENAME_BYTES).contains(&len),
+            len <= MAX_KEYWORD_FILENAME_BYTES,
             "invalid Kad filename vote length"
         );
         let start = usize::try_from(cursor.position())?;
@@ -250,18 +267,32 @@ fn decode_publisher_names(raw: &[u8]) -> Result<Vec<KadKeywordPublisherName>> {
             .get(start..start + len)
             .context("truncated Kad filename vote")?;
         cursor.set_position(u64::try_from(start + len)?);
-        names.push(KadKeywordPublisherName {
+        let aich_root = match u8::read_le(&mut cursor)? {
+            0 => None,
+            1 => {
+                let mut root = [0; 20];
+                cursor.read_exact(&mut root)?;
+                Some(root)
+            }
+            _ => anyhow::bail!("invalid Kad publisher AICH presence flag"),
+        };
+        observations.push(KadKeywordPublisherObservation {
             publisher,
-            name: Arc::from(std::str::from_utf8(name)?),
+            name: if name.is_empty() {
+                None
+            } else {
+                Some(Arc::from(std::str::from_utf8(name)?))
+            },
             first_seen,
             last_seen,
+            aich_root,
         });
     }
     ensure!(
         usize::try_from(cursor.position())? == raw.len(),
-        "trailing Kad filename vote bytes"
+        "trailing Kad publisher observation bytes"
     );
-    Ok(names)
+    Ok(observations)
 }
 
 fn source_publish_from_metadata(
@@ -300,7 +331,7 @@ fn encode_tags(tags: &[Tag]) -> Result<Vec<u8>> {
     for tag in tags {
         tag.write_le(&mut cursor)?;
     }
-    Ok(cursor.into_inner())
+    Ok(cursor.into_inner().into_boxed_slice().into_vec())
 }
 
 fn decode_tags(raw: &[u8]) -> Result<Vec<Tag>> {
@@ -337,25 +368,67 @@ mod tests {
     use crate::{KadLocalStore, KadLocalStoreConfig};
 
     #[test]
-    fn publisher_name_cache_rejects_bad_counts_duplicates_and_partial_records() {
+    fn publisher_observations_reject_bad_counts_duplicates_and_partial_records() {
         let now = DateTime::from_timestamp(100, 123).unwrap();
-        let vote = KadKeywordPublisherName {
+        let vote = KadKeywordPublisherObservation {
             publisher: Ipv4Addr::new(192, 0, 2, 1),
-            name: Arc::from("Release.iso"),
+            name: Some(Arc::from("Release.iso")),
             first_seen: now,
             last_seen: now,
+            aich_root: Some([0x44; 20]),
         };
-        let encoded = encode_publisher_names(std::slice::from_ref(&vote)).unwrap();
+        let encoded = encode_publisher_observations(std::slice::from_ref(&vote)).unwrap();
         assert_eq!(
-            decode_publisher_names(&encoded).unwrap(),
+            decode_publisher_observations(&encoded).unwrap(),
             vec![vote.clone()]
         );
-        assert!(decode_publisher_names(&[101]).is_err());
-        assert!(decode_publisher_names(&encoded[..encoded.len() - 1]).is_err());
-        assert!(encode_publisher_names(&[vote.clone(), vote]).is_err());
+        assert!(decode_publisher_observations(&[101]).is_err());
+        assert!(decode_publisher_observations(&encoded[..encoded.len() - 1]).is_err());
+        assert!(encode_publisher_observations(&[vote.clone(), vote.clone()]).is_err());
         let mut extra = encoded;
         extra.push(0);
-        assert!(decode_publisher_names(&extra).is_err());
+        assert!(decode_publisher_observations(&extra).is_err());
+        let unnamed = KadKeywordPublisherObservation { name: None, ..vote };
+        let encoded = encode_publisher_observations(std::slice::from_ref(&unnamed)).unwrap();
+        assert_eq!(decode_publisher_observations(&encoded).unwrap(), [unnamed]);
+    }
+
+    #[test]
+    fn large_keyword_row_retains_only_the_serialized_bytes() {
+        let now = DateTime::from_timestamp(100, 0).unwrap();
+        let name: Arc<str> = Arc::from("x".repeat(MAX_KEYWORD_FILENAME_BYTES));
+        let snapshot = KadKeywordPublishSnapshot {
+            observed_at: now,
+            target: "00112233445566778899aabbccddeeff".parse().unwrap(),
+            file_hash: "11112222333344445555666677778888".parse().unwrap(),
+            tags: vec![
+                Tag::filename("Sample.bin"),
+                Tag::new_short(
+                    tag_name::DESCRIPTION,
+                    TagValue::String("x".repeat(64 * 1024 - 128)),
+                ),
+            ],
+            load: None,
+            publisher_observations: (1..=100u8)
+                .map(|octet| KadKeywordPublisherObservation {
+                    publisher: Ipv4Addr::new(192, 0, 2, octet),
+                    name: Some(Arc::clone(&name)),
+                    first_seen: now,
+                    last_seen: now,
+                    aich_root: Some([octet; 20]),
+                })
+                .collect(),
+        };
+        let row = metadata_keyword_publish(&snapshot).unwrap();
+        assert_eq!(row.raw_tags.capacity(), row.raw_tags.len());
+        assert_eq!(
+            row.publisher_observations.capacity(),
+            row.publisher_observations.len()
+        );
+        assert!(
+            emulebb_metadata::MetadataKadPublishChange::UpsertKeyword(row).payload_bytes()
+                <= 256 * 1024
+        );
     }
 
     #[test]
@@ -366,7 +439,7 @@ mod tests {
             file_hash: "11112222333344445555666677778888".parse().unwrap(),
             tags: vec![Tag::filename("Sample.bin")],
             load: None,
-            publisher_names: Vec::new(),
+            publisher_observations: Vec::new(),
         };
         let stored = metadata_keyword_publish(&snapshot).unwrap();
         assert_eq!(stored.observed_at_s, 1);
@@ -391,7 +464,7 @@ mod tests {
                     Tag::new_short(tag_name::DESCRIPTION, TagValue::String("local note".into())),
                 ],
                 load: Some(1),
-                publisher_names: Vec::new(),
+                publisher_observations: Vec::new(),
             }],
             source_publishes: vec![KadSourcePublishSnapshot {
                 observed_at: Utc.timestamp_millis_opt(2_000).single().unwrap(),
@@ -431,7 +504,7 @@ mod tests {
                 file_hash: "11112222333344445555666677778888".to_string(),
                 raw_tags: vec![1, 0, 0xaa],
                 load: None,
-                publisher_names: Vec::new(),
+                publisher_observations: Vec::new(),
                 observed_at_s: 1,
             }],
             source_publishes: Vec::new(),
@@ -471,7 +544,7 @@ mod tests {
                         Tag::filesize(123),
                     ],
                     load: None,
-                    publisher_names: Vec::new(),
+                    publisher_observations: Vec::new(),
                 }],
                 source_publishes: Vec::new(),
                 note_publishes: Vec::new(),
@@ -572,7 +645,7 @@ mod tests {
                     file_hash: Ed2kHash::from_bytes([2; 16]),
                     tags: vec![Tag::filename("expired.bin"), Tag::filesize(123)],
                     load: None,
-                    publisher_names: Vec::new(),
+                    publisher_observations: Vec::new(),
                 }],
                 source_publishes: Vec::new(),
                 note_publishes: Vec::new(),

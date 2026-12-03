@@ -24,6 +24,108 @@ fn query(token: JobToken) -> MetadataDownloadAvailabilityQuery {
 }
 
 #[test]
+fn anonymous_peer_status_retains_endpoint_hints_without_counting_as_a_reporter() {
+    let store = MetadataStore::in_memory().unwrap();
+    let job = job(&store);
+    for (endpoint, user_hash) in [(1, Some("00".repeat(16))), (2, None)] {
+        let mut input = delta(endpoint);
+        let MetadataDownloadPeerDelta::Availability { source, .. } = &mut input else {
+            unreachable!()
+        };
+        source.user_hash = user_hash;
+        store.apply_download_peer_delta(job.token, &input).unwrap();
+    }
+    let sources = store.download_job_sources_after(job.token, 0, 2).unwrap();
+    assert_eq!(sources.len(), 2);
+    assert!(sources.iter().all(|entry| entry.source.user_hash.is_none()));
+    assert_eq!(
+        store
+            .download_useful_source_counts(&[job.token], [1; 16], 10, 30)
+            .unwrap(),
+        [0]
+    );
+    assert!(
+        store
+            .download_job_source_availability(query(job.token))
+            .unwrap()
+            .is_empty()
+    );
+    let scarcity = MetadataDownloadScarcityQuery {
+        token: job.token,
+        session_id: [1; 16],
+        observed_since_s: 0,
+        observed_until_s: 20,
+        user_hash: [0; 16],
+    };
+    assert_eq!(
+        store
+            .download_job_live_source_rare_part(scarcity, 16, &[true])
+            .unwrap(),
+        None
+    );
+    store
+        .apply_download_peer_delta(job.token, &delta(1))
+        .unwrap();
+    let mut again = delta(1);
+    let MetadataDownloadPeerDelta::Availability {
+        source,
+        available_parts,
+        ..
+    } = &mut again
+    else {
+        unreachable!()
+    };
+    source.user_hash = Some("00".repeat(16));
+    available_parts[0] = false;
+    store.apply_download_peer_delta(job.token, &again).unwrap();
+    let availability = store
+        .download_job_source_availability(query(job.token))
+        .unwrap();
+    assert_eq!(availability.len(), 1);
+    assert_eq!(availability[0].user_hash, [0x12; 16]);
+    assert!(availability[0].has_part(0));
+}
+
+#[test]
+fn another_peer_from_the_same_daemon_can_rule_out_a_rare_offer_after_slot_rotation() {
+    let store = MetadataStore::in_memory().unwrap();
+    let job = job(&store);
+    store
+        .apply_download_peer_delta(job.token, &delta(1))
+        .unwrap();
+    let next = store
+        .begin_download_job_execution(job.token, None)
+        .unwrap()
+        .unwrap();
+    let query = MetadataDownloadScarcityQuery {
+        token: next.token,
+        session_id: [1; 16],
+        observed_since_s: 0,
+        observed_until_s: 20,
+        user_hash: [0x34; 16],
+    };
+    assert_eq!(
+        store
+            .download_job_live_source_rare_part(query, 16, &[true])
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .download_job_live_source_rare_part(
+                MetadataDownloadScarcityQuery {
+                    session_id: [2; 16],
+                    ..query
+                },
+                16,
+                &[true]
+            )
+            .unwrap(),
+        Some(0)
+    );
+}
+
+#[test]
 fn live_callback_proof_needs_no_endpoint_and_supersedes_its_older_status() {
     let store = MetadataStore::in_memory().unwrap();
     let job = job(&store);
@@ -34,10 +136,11 @@ fn live_callback_proof_needs_no_endpoint_and_supersedes_its_older_status() {
         observed_until_s: 20,
         user_hash: [0x12; 16],
     };
-    assert!(
+    assert_eq!(
         store
-            .download_job_live_source_has_rare_part(q, 16, &[true])
-            .unwrap()
+            .download_job_live_source_rare_part(q, 16, &[true])
+            .unwrap(),
+        Some(0)
     );
     assert!(
         store
@@ -47,21 +150,22 @@ fn live_callback_proof_needs_no_endpoint_and_supersedes_its_older_status() {
     );
     assert!(
         store
-            .download_job_live_source_has_rare_part(q, 17, &[true])
+            .download_job_live_source_rare_part(q, 17, &[true])
             .is_err()
     );
     assert!(
         store
-            .download_job_live_source_has_rare_part(q, 16, &[true, true])
+            .download_job_live_source_rare_part(q, 16, &[true, true])
             .is_err()
     );
     store
         .apply_download_peer_delta(job.token, &delta(1))
         .unwrap();
     assert!(
-        !store
-            .download_job_live_source_has_rare_part(q, 16, &[false])
-            .unwrap(),
+        store
+            .download_job_live_source_rare_part(q, 16, &[false])
+            .unwrap()
+            .is_none(),
         "an older same-identity endpoint must not restore a part absent from the live reply"
     );
     let mut other = delta(2);
@@ -71,9 +175,10 @@ fn live_callback_proof_needs_no_endpoint_and_supersedes_its_older_status() {
     source.user_hash = Some("34".repeat(16));
     store.apply_download_peer_delta(job.token, &other).unwrap();
     assert!(
-        !store
-            .download_job_live_source_has_rare_part(q, 16, &[true])
+        store
+            .download_job_live_source_rare_part(q, 16, &[true])
             .unwrap()
+            .is_none()
     );
     let stale = MetadataDownloadScarcityQuery {
         token: JobToken {
@@ -83,9 +188,10 @@ fn live_callback_proof_needs_no_endpoint_and_supersedes_its_older_status() {
         ..q
     };
     assert!(
-        !store
-            .download_job_live_source_has_rare_part(stale, 16, &[true])
+        store
+            .download_job_live_source_rare_part(stale, 16, &[true])
             .unwrap()
+            .is_none()
     );
     store
         .connection()
@@ -96,9 +202,10 @@ fn live_callback_proof_needs_no_endpoint_and_supersedes_its_older_status() {
         )
         .unwrap();
     assert!(
-        !store
-            .download_job_live_source_has_rare_part(q, 16, &[true])
+        store
+            .download_job_live_source_rare_part(q, 16, &[true])
             .unwrap()
+            .is_none()
     );
 }
 
@@ -436,7 +543,8 @@ fn sparse_observations_seek_status_rows_among_one_hundred_thousand_hints() {
                 [1u8; 16].as_slice(),
                 0,
                 20,
-                256
+                256,
+                false
             ],
             |row| row.get::<_, String>(3),
         )

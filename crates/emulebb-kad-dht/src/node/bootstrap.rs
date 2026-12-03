@@ -1,17 +1,18 @@
 use super::{
     DhtNode,
-    contact_helpers::{addr_from_contact, bootstrap_ready_with_contacts},
+    contact_helpers::{add_referred_contact, addr_from_contact, bootstrap_ready_with_contacts},
 };
 use crate::bootstrap::{BootstrapContact, BootstrapOnlyNodes, parse_nodes_text};
 use crate::error::DhtError;
-use emulebb_kad_net::{NetError, RpcWorkClass};
+use crate::traversal::contact_endpoint_allowed;
+use emulebb_kad_net::{NetError, ReceivedKadPacket, RpcWorkClass};
 use emulebb_kad_proto::{KadPacket, KadUdpKey, NodeId, opcode};
 use emulebb_kad_routing::Contact;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 const BOOTSTRAP_ATTEMPTS_PER_ROUND: usize = 10;
 
@@ -273,13 +274,15 @@ impl DhtNode {
         generation: &CancellationToken,
     ) -> bool {
         let addr = SocketAddr::new(IpAddr::V4(bc.ip), bc.udp_port);
-        {
+        let binding = {
+            let _binding = self.inner.key_binding_gate.lock().await;
             let _sweep = self.bootstrap_sweep();
             if self.check_bootstrap_generation(generation).is_err() {
                 return false;
             }
             self.register_bootstrap_contact(addr, bc);
-        }
+            self.udp_probe_binding()
+        };
         debug!("bootstrap attempt to {}", addr);
 
         let may_dispatch = || !generation.is_cancelled();
@@ -294,16 +297,12 @@ impl DhtNode {
                 work_class,
                 &may_dispatch,
             )
-            => response.map(|response| response.packet),
+            => response,
         };
         match response {
-            Ok(KadPacket::BootstrapRes(res)) => {
-                self.add_bootstrap_response_contacts(bc, addr, res, generation)
+            Ok(response) => {
+                self.add_bootstrap_response_contacts(bc, response, generation, binding)
                     .await
-            }
-            Ok(_) => {
-                warn!("unexpected packet type during bootstrap from {}", addr);
-                false
             }
             Err(e) => {
                 debug!("bootstrap contact {} failed: {}", addr, e);
@@ -314,26 +313,56 @@ impl DhtNode {
 
     fn register_bootstrap_contact(&self, addr: SocketAddr, bc: &BootstrapContact) {
         if bc.node_id != NodeId::ZERO {
-            self.inner.rpc.register_peer_identity(addr, bc.node_id);
+            self.inner
+                .rpc
+                .register_peer_identity_if_absent(addr, bc.node_id);
         }
         if bc.version != 0 {
-            self.inner.rpc.register_peer_version(addr, bc.version);
+            self.inner
+                .rpc
+                .register_peer_version_if_higher(addr, bc.version);
         }
         if self.udp_key_matches_public_ip(bc.udp_key, bc.udp_key_ip) {
-            self.inner.rpc.register_peer_key(addr, bc.udp_key.value());
+            self.inner
+                .rpc
+                .register_peer_key_if_absent(addr, bc.udp_key.value());
         }
     }
 
     async fn add_bootstrap_response_contacts(
         &self,
         bc: &BootstrapContact,
-        addr: SocketAddr,
-        res: emulebb_kad_proto::packet::BootstrapRes,
+        response: ReceivedKadPacket,
         generation: &CancellationToken,
+        binding: (Option<std::net::Ipv4Addr>, u64),
     ) -> bool {
+        let KadPacket::BootstrapRes(res) = response.packet else {
+            return false;
+        };
+        let addr = response.from;
+        let filter = self.ip_filter();
+        if addr != SocketAddr::V4(endpoint_of(bc))
+            || res.sender_id == NodeId::ZERO
+            || res.sender_id == self.inner.own_id
+            || (bc.node_id != NodeId::ZERO && res.sender_id != bc.node_id)
+            || !contact_endpoint_allowed(bc.ip, bc.udp_port, res.sender_version, filter.as_ref())
+        {
+            return false;
+        }
+        let _binding = self.inner.key_binding_gate.lock().await;
         let mut rt = self.inner.routing_table.lock().await;
         let _sweep = self.bootstrap_sweep();
-        if self.check_bootstrap_generation(generation).is_err() {
+        if self.check_bootstrap_generation(generation).is_err()
+            || self.udp_probe_binding() != binding
+        {
+            return false;
+        }
+        let existing = rt.get(&res.sender_id);
+        if existing.is_some_and(|contact| {
+            contact.ip != bc.ip
+                || contact.udp_port != bc.udp_port
+                || contact.kad_version > res.sender_version
+        }) {
             return false;
         }
         let mut sender_contact = Contact::new(
@@ -348,26 +377,57 @@ impl DhtNode {
         // (Contact.cpp:293-294). The contacts it returns below are ordinary
         // learned peers, not bootstrap nodes, and stay unflagged.
         sender_contact.bootstrap = true;
-        if let Some(known_udp_key) = self.known_peer_key(addr) {
-            sender_contact.udp_key = known_udp_key;
-            sender_contact.udp_key_ip = self.public_ip_for_udp_keys();
+        sender_contact.verified = response.receiver_verify_key_valid;
+        if let (Some(key), Some(ip)) = (
+            response.sender_verify_key.filter(|key| *key != 0),
+            binding.0,
+        ) {
+            sender_contact.udp_key = KadUdpKey::new(key);
+            sender_contact.udp_key_ip = Some(ip);
         }
-        if rt.add_contact(sender_contact).is_ok() {
-            // kad_event bootstrap milestone bootstrap_contact_added (§3.3).
-            emulebb_kad_net::diag_event::kad_event_bootstrap_contact_added(SocketAddr::new(
-                IpAddr::V4(bc.ip),
-                bc.udp_port,
-            ));
+        if existing.is_none() || response.receiver_verify_key_valid {
+            if existing.is_some_and(|contact| {
+                contact.udp_key != KadUdpKey::ZERO
+                    && (sender_contact.udp_key == KadUdpKey::ZERO
+                        || (contact.udp_key_ip == sender_contact.udp_key_ip
+                            && contact.udp_key != sender_contact.udp_key))
+            }) {
+                return false;
+            }
+            let sender_key = sender_contact.udp_key;
+            if rt.add_contact(sender_contact).is_err() {
+                return false;
+            }
+            if response.receiver_verify_key_valid {
+                rt.verify_contact(&res.sender_id, bc.ip);
+            }
+            self.inner.rpc.register_peer_identity(addr, res.sender_id);
+            self.inner
+                .rpc
+                .register_peer_version_if_higher(addr, res.sender_version);
+            if sender_key != KadUdpKey::ZERO {
+                self.inner.rpc.register_peer_key(addr, sender_key.value());
+            }
+            emulebb_kad_net::diag_event::kad_event_bootstrap_contact_added(addr);
         }
-        for contact in res.contacts.into_iter().filter_map(bootstrap_contact_entry) {
+        for entry in res.contacts {
+            if !contact_endpoint_allowed(
+                entry.ip_addr(),
+                entry.udp_port,
+                entry.version,
+                filter.as_ref(),
+            ) {
+                continue;
+            }
+            let contact = Contact::new(
+                entry.node_id,
+                entry.ip_addr(),
+                entry.udp_port,
+                entry.tcp_port,
+                entry.version,
+            );
             let contact_addr = addr_from_contact(&contact);
-            self.inner
-                .rpc
-                .register_peer_identity(contact_addr, contact.id);
-            self.inner
-                .rpc
-                .register_peer_version(contact_addr, contact.kad_version);
-            if rt.add_contact(contact).is_ok() {
+            if add_referred_contact(&mut rt, &self.inner.rpc, contact) {
                 // kad_event bootstrap milestone bootstrap_contact_added (§3.3).
                 emulebb_kad_net::diag_event::kad_event_bootstrap_contact_added(contact_addr);
             }
@@ -381,31 +441,182 @@ impl DhtNode {
     }
 }
 
-fn bootstrap_contact_entry(entry: emulebb_kad_proto::packet::ContactEntry) -> Option<Contact> {
-    if entry.ip == 0 || entry.udp_port == 0 {
-        return None;
-    }
-    Some(Contact::new(
-        entry.node_id,
-        entry.ip_addr(),
-        entry.udp_port,
-        entry.tcp_port,
-        entry.version,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use crate::{DhtConfig, DhtError, DhtNode};
+    use emulebb_kad_net::{ObfuscationLayer, RpcWorkClass};
     use emulebb_kad_proto::{
         KadPacket, NodeId,
         constants::KADEMLIA_FIND_NODE,
-        packet::{BootstrapRes, Res as KadRes},
+        opcode,
+        packet::{BootstrapRes, ContactEntry, Res as KadRes},
     };
     use emulebb_kad_routing::Contact;
     use std::net::SocketAddr;
     use std::time::Duration;
     use tokio::net::UdpSocket;
+
+    #[tokio::test]
+    async fn bootstrap_preserves_direct_receiver_key_proof_and_admits_only_valid_referrals() {
+        let bind = (crate::test_bind_ip(), 0);
+        let responder = UdpSocket::bind(bind).await.unwrap();
+        let SocketAddr::V4(endpoint) = responder.local_addr().unwrap() else {
+            unreachable!("Kad test uses IPv4");
+        };
+        let node = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind.into()),
+            obfuscation_enabled: true,
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        node.set_public_ip_for_udp_keys(Some("198.51.100.10".parse().unwrap()))
+            .await;
+        assert!(node.set_ip_filter(std::sync::Arc::new(|ip| ip.octets()[3] == 3)));
+        let receive_loop = node.start();
+        let responder_id = NodeId::from_bytes([0x33; 16]);
+        let kept_id = NodeId::from_bytes([0x44; 16]);
+        let referral = |id: u8, host: u8, port, version| ContactEntry {
+            node_id: NodeId::from_bytes([id; 16]),
+            ip: u32::from_be_bytes([192, 0, 2, host]),
+            udp_port: port,
+            tcp_port: 4662,
+            version,
+        };
+        let mut existing = Contact::new(kept_id, "192.0.2.11".parse().unwrap(), 4672, 4662, 10);
+        existing.verified = true;
+        existing.mark_alive();
+        node.add_contact(existing.clone()).await.unwrap();
+        let generation = node.bootstrap_generation().unwrap();
+        let seed = super::bootstrap_contact_from_endpoint(endpoint);
+        let bootstrap = node.bootstrap_contact(&seed, RpcWorkClass::Interactive, &generation);
+        let reply = async {
+            let (request, target) = receive_kad_packet(&responder).await;
+            assert!(matches!(request, KadPacket::BootstrapReq));
+            let crypto = ObfuscationLayer::new(responder_id, 0x1020_3040, true);
+            crypto.register_peer_key(target, node.verify_key_for_ip(*endpoint.ip()));
+            let response = KadPacket::BootstrapRes(BootstrapRes {
+                sender_id: responder_id,
+                sender_tcp_port: 4662,
+                sender_version: 10,
+                contacts: vec![
+                    referral(0x44, 12, 4680, 9),
+                    referral(0x55, 5, 4672, 10),
+                    referral(0x66, 3, 4672, 10),
+                    referral(0x77, 7, 53, 5),
+                    referral(0x88, 8, 4672, 1),
+                ],
+            })
+            .encode()
+            .unwrap();
+            let encrypted = crypto.encrypt(target, opcode::BOOTSTRAP_RES, &response);
+            assert_ne!(encrypted, response);
+            responder.send_to(&encrypted, target).await.unwrap();
+        };
+        assert!(tokio::join!(bootstrap, reply).0);
+        let contacts = node.routing_contacts().await;
+        assert_eq!(contacts.len(), 3);
+        let sender = contacts.iter().find(|c| c.id == responder_id).unwrap();
+        assert!(sender.verified);
+        assert_ne!(sender.udp_key, emulebb_kad_proto::KadUdpKey::ZERO);
+        assert_eq!(sender.udp_key_ip, node.public_ip_for_udp_keys());
+        let kept = contacts.iter().find(|c| c.id == kept_id).unwrap();
+        assert_eq!(kept.ip, existing.ip);
+        assert_eq!(kept.udp_port, existing.udp_port);
+        assert_eq!(kept.last_seen, existing.last_seen);
+        assert!(kept.verified);
+        let learned = contacts.iter().find(|c| c.ip.octets()[3] == 5).unwrap();
+        assert!(!learned.verified);
+        receive_loop.abort();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_a_different_identity_for_a_known_seed() {
+        let bind = (crate::test_bind_ip(), 0);
+        let responder = UdpSocket::bind(bind).await.unwrap();
+        let SocketAddr::V4(endpoint) = responder.local_addr().unwrap() else {
+            unreachable!("Kad test uses IPv4");
+        };
+        let node = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind.into()),
+            obfuscation_enabled: false,
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let receive_loop = node.start();
+        let mut seed = super::bootstrap_contact_from_endpoint(endpoint);
+        seed.node_id = NodeId::from_bytes([0x11; 16]);
+        let generation = node.bootstrap_generation().unwrap();
+        let bootstrap = node.bootstrap_contact(&seed, RpcWorkClass::Interactive, &generation);
+        let reply = async {
+            let (_, target) = receive_kad_packet(&responder).await;
+            let response = KadPacket::BootstrapRes(BootstrapRes {
+                sender_id: NodeId::from_bytes([0x22; 16]),
+                sender_tcp_port: 4662,
+                sender_version: 10,
+                contacts: Vec::new(),
+            });
+            responder
+                .send_to(&response.encode().unwrap(), target)
+                .await
+                .unwrap();
+        };
+        assert!(!tokio::join!(bootstrap, reply).0);
+        assert!(node.routing_contacts().await.is_empty());
+        receive_loop.abort();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_older_or_moved_responders_for_a_warm_route() {
+        let bind = (crate::test_bind_ip(), 0);
+        let responder = UdpSocket::bind(bind).await.unwrap();
+        let other_socket = UdpSocket::bind(bind).await.unwrap();
+        let SocketAddr::V4(endpoint) = responder.local_addr().unwrap() else {
+            unreachable!("Kad test uses IPv4");
+        };
+        let node = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind.into()),
+            obfuscation_enabled: false,
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let responder_id = NodeId::from_bytes([0x33; 16]);
+        let existing = Contact::new(responder_id, *endpoint.ip(), endpoint.port(), 4662, 10);
+        node.add_contact(existing.clone()).await.unwrap();
+        let receive_loop = node.start();
+        let generation = node.bootstrap_generation().unwrap();
+
+        for (socket, version) in [(&responder, 9), (&other_socket, 10)] {
+            let SocketAddr::V4(candidate) = socket.local_addr().unwrap() else {
+                unreachable!("Kad test uses IPv4");
+            };
+            let seed = super::bootstrap_contact_from_endpoint(candidate);
+            let bootstrap = node.bootstrap_contact(&seed, RpcWorkClass::Interactive, &generation);
+            let reply = async {
+                let (_, target) = receive_kad_packet(socket).await;
+                let response = KadPacket::BootstrapRes(BootstrapRes {
+                    sender_id: responder_id,
+                    sender_tcp_port: 4690,
+                    sender_version: version,
+                    contacts: Vec::new(),
+                });
+                socket
+                    .send_to(&response.encode().unwrap(), target)
+                    .await
+                    .unwrap();
+            };
+            assert!(!tokio::join!(bootstrap, reply).0);
+        }
+        let contacts = node.routing_contacts().await;
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].udp_port, existing.udp_port);
+        assert_eq!(contacts[0].tcp_port, existing.tcp_port);
+        assert_eq!(contacts[0].kad_version, existing.kad_version);
+        assert_eq!(contacts[0].last_seen, existing.last_seen);
+        receive_loop.abort();
+    }
 
     #[test]
     fn bootstrap_sweep_keeps_pending_endpoints_across_reorder_and_replacement() {

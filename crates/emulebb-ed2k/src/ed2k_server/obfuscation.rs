@@ -5,6 +5,7 @@ use rand::Rng;
 
 use crate::ed2k_tcp::EMULE_CRYPT_REQUIRES;
 
+use super::server_entry::ConfiguredServerEntry;
 use super::{
     EMULE_TCP_CRYPT_DISCARD_LEN, OP_EDONKEYPROT, OP_EMULEPROT, OP_PACKEDPROT, ResolvedServerEntry,
 };
@@ -83,13 +84,20 @@ pub(super) fn should_use_server_obfuscation(
     connect_options: u8,
     server: &ResolvedServerEntry,
 ) -> bool {
-    connect_options != 0
-        && (connect_options & EMULE_CRYPT_REQUIRES != 0
-            || server.entry.supports_obfuscation_tcp()
-            || !server.entry.has_obfuscation_metadata())
+    eligible_for_obfuscated_pass(connect_options, &server.entry)
 }
 
-/// Returns the bounded transport order for one resolved server-session attempt.
+pub(super) fn eligible_for_obfuscated_pass(
+    connect_options: u8,
+    server: &ConfiguredServerEntry,
+) -> bool {
+    connect_options != 0
+        && (connect_options & EMULE_CRYPT_REQUIRES != 0
+            || server.supports_obfuscation_tcp()
+            || !server.has_obfuscation_metadata())
+}
+
+/// Returns the bounded transport order for a directed session.
 ///
 /// Stock first probes metadata-poor or crypt-capable servers with obfuscation,
 /// then falls back to their ordinary endpoint after that transport fails. A

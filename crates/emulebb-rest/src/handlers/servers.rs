@@ -49,7 +49,12 @@ struct Update {
     enabled: Option<bool>,
 }
 fn missing() -> Response {
-    api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "server not found").into_response()
+    api_error(
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+        "server not found",
+    )
+    .into_response()
 }
 
 use crate::handlers::prelude::*;
@@ -128,7 +133,7 @@ pub(crate) async fn create_server(State(state): State<RestState>, body: Bytes) -
             .into_response(),
         Err(error) if error.is::<ServerEndpointConflict>() => api_error(
             StatusCode::CONFLICT,
-            "SERVER_EXISTS",
+            ErrorCode::ServerExists,
             "server endpoint already exists",
         )
         .into_response(),
@@ -148,7 +153,7 @@ pub(crate) async fn servers_disconnect(State(state): State<RestState>) -> impl I
         Ok(_status) => connection_response(server_status_response(&state).await),
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "EMULE_ERROR",
+            ErrorCode::EmuleError,
             error.to_string(),
         )
         .into_response(),
@@ -168,7 +173,7 @@ pub(crate) async fn servers_import_met_url(
         Ok(true) => api_ok(json!({ "ok": true, "imported": true })).into_response(),
         Ok(false) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "EMULE_ERROR",
+            ErrorCode::EmuleError,
             "failed to update server.met from URL",
         )
         .into_response(),

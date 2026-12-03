@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -26,6 +28,7 @@ STALE_RELEASE_STAGE_ARTIFACTS = (
     "emulebb_rust_ui.pdb",
 )
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+SQLITE_RUNTIME_VERSION = re.compile(r"[1-9][0-9]{0,2}\.(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,2})")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -116,13 +119,15 @@ def runtime_stage_request(action: str, env: dict[str, str], description: dict | 
 def build_workspace(env: dict[str, str], target_dir: Path, stage_bin_dir: Path, args: argparse.Namespace) -> None:
     """Keep fresh compilation and companion staging identical for either destination."""
     output_root = require_path_env(env, "EMULEBB_WORKSPACE_OUTPUT_ROOT")
+    report_path = output_root / "reports" / "ci-environment" / "linked-runtime.json"
+    report_path.unlink(missing_ok=True)
     if args.force_rebuild:
         clean_target_dir(env)
     remove_profile_outputs(stage_bin_dir, RELEASE_BINARIES)
     remove_stale_release_stage_artifacts(stage_bin_dir)
 
     run(["cargo", "build", "--workspace", "--locked"], env)
-    verify_profile_outputs(target_dir / "debug", DEBUG_BINARIES)
+    debug_outputs = verify_profile_outputs(target_dir / "debug", DEBUG_BINARIES)
 
     run(["cargo", "build", "--release", "--workspace", "--locked"], env)
     run(
@@ -147,6 +152,42 @@ def build_workspace(env: dict[str, str], target_dir: Path, stage_bin_dir: Path, 
     else:
         from build_webui import stage_dist
         stage_dist(args.webui_dist, stage_bin_dir / "webui", output_root)
+
+    artifacts = [
+        linked_runtime_artifact("debug", debug_outputs["emulebb-rust"], env),
+        linked_runtime_artifact("release", release_outputs["emulebb-rust"], env),
+        linked_runtime_artifact("release", release_outputs["emulebb-rust-diagnostics"], env),
+    ]
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report = {"schema": "emulebb.rust.linked-runtime/1", "artifacts": artifacts}
+    pending_report = report_path.with_suffix(".json.tmp")
+    pending_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    pending_report.replace(report_path)
+
+
+def linked_runtime_artifact(profile: str, artifact: Path, env: dict[str, str]) -> dict[str, str]:
+    """Bind the linked SQLite version observed in a native executable to its bytes."""
+    with artifact.open("rb") as binary:
+        digest = hashlib.file_digest(binary, "sha256").hexdigest()
+    result = subprocess.run(
+        [str(artifact), "build-info"], cwd=ROOT, env=env, capture_output=True, check=True, timeout=20,
+    )
+    if len(result.stdout) > 128:
+        raise RuntimeError("SQLite build-info response exceeds the output limit")
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        raise RuntimeError("Invalid SQLite build-info response") from None
+    if not isinstance(data, dict) or set(data) != {"sqliteRuntimeVersion"}:
+        raise RuntimeError("Invalid SQLite build-info response")
+    version = data["sqliteRuntimeVersion"]
+    if not isinstance(version, str) or SQLITE_RUNTIME_VERSION.fullmatch(version) is None:
+        raise RuntimeError("Invalid linked SQLite version")
+    with artifact.open("rb") as binary:
+        # WHY: The digest must describe the bytes that actually ran.
+        if hashlib.file_digest(binary, "sha256").hexdigest() != digest:
+            raise RuntimeError("Executable changed during SQLite build-info probe")
+    return {"profile": profile, "artifact": artifact.name, "sha256": digest, "sqliteRuntimeVersion": version}
 
 
 def require_target_dir(env: dict[str, str]) -> Path:

@@ -90,10 +90,7 @@ pub(super) async fn process(
         }
     };
     let patch = MetadataDownloadPatch {
-        name: command
-            .update
-            .name
-            .map(|name| emulebb_ed2k::normalize_ed2k_file_name(&name)),
+        name: command.update.name,
         category_id,
         size_bytes: command.update.size_bytes,
     };

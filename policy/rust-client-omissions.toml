@@ -29,16 +29,16 @@ review_disposition_note = "RUST-PAR-019 round-19 re-audit (2026-07-08): CONFIRME
 [[omissions]]
 id = "ipv6-ed2k-kad"
 area = "ed2k-kad"
-stock_behavior = "Some modern clients may have protocol-adjacent IPv6 connectivity support."
-rust_behavior = "The Rust client is IPv4-only for eD2K, Kad, peer transfer, NAT, and bootstrap behavior."
-reason = "Rust client policy chooses IPv4-only scope for this line."
-compatibility = "Stock-compatible for IPv4 peers and servers; IPv6 is not advertised as supported."
-disposition = "protocol_drop_approved"
-owner = "operator"
-target = "ipv4-only beta line"
+stock_behavior = "Stock eMule uses IPv4. Official aMule supports IPv6 peer TCP with negotiated discovery and callbacks over IPv4."
+rust_behavior = "Beta 3 uses IPv4 for eD2K, Kad and peer transfer."
+reason = "Qualify the IPv4 client for Beta 3 before adding IPv6 peer TCP."
+compatibility = "Rust advertises IPv4 capabilities and uses stock IPv4 routes."
+disposition = "protocol_defer"
+owner = "core-protocol"
+target = "post-Beta 3"
 beta_blocker = false
-review_disposition = "permanent-drop"
-review_disposition_note = "RUST-PAR-019 round-19 re-audit (2026-07-08): CONFIRMED IPv4-only; no IPv6 capability bit is advertised on the eD2K/Kad hello (Ipv6 hits in-tree are incidental SocketAddr/UPnP types), so nothing is advertised-but-unimplemented. Standing IPv4-only operator direction. PERMANENT DROP."
+review_disposition = "defer"
+review_disposition_note = "RUST-FEAT-149 (#377) sequences opt-in IPv6 peer TCP through server source discovery, same-server callbacks and keyed discovery over IPv4 Kad. Advertise the local address only after verification. Native IPv6 server and Kad transports require separate qualification."
 
 [[omissions]]
 id = "peer-chat-messaging"
@@ -77,7 +77,7 @@ reason = "Deliberate be-gentle simplification: a public VPN'd node (the release 
 compatibility = "Does not affect eD2K or Kad wire compatibility; the exemption only relaxes local flood defense against LAN sources, which are absent on a public node. Non-LAN (public) sources are throttled/banned exactly as stock."
 disposition = "protocol_drop_approved"
 owner = "operator"
-target = "public VPN deployment posture"
+target = "public VPN and trusted LAN/NAS deployment posture"
 beta_blocker = false
 review_disposition = "permanent-drop"
-review_disposition_note = "RUST-PAR-018 round-18 LowID-lane re-audit (2026-07-08): confirmed. Implementing the oracle's LAN-mode-only conditional (PacketTracking.cpp:199) would require introducing a LAN-mode concept solely to REDUCE leniency toward LAN sources that do not exist in the VPN'd public deployment. No wire effect on public peers; strictly gentler local defense. PERMANENT DROP - added to excluded_surface_ids in rust-client.toml."
+review_disposition_note = "RUST-PAR-018 confirmed by the product scope review. Treat LAN and loopback sources as trusted for this Kad flood limiter, including LAN and NAS deployments. Public-source limits remain in force. The stock LAN-mode-only distinction remains an approved permanent omission."

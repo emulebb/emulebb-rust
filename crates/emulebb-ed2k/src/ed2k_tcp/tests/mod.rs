@@ -184,6 +184,7 @@ macro_rules! handle_connection_test {
             super::Ed2kSessionSource::Inbound($stream),
             $peer_addr,
             super::Ed2kConnectionContext {
+                cancel: &tokio_util::sync::CancellationToken::new(),
                 dht: $dht,
                 server_state: $server_state,
                 kad_firewall: $kad_firewall,

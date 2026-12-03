@@ -1,8 +1,16 @@
-use std::{net::Ipv4Addr, sync::atomic::Ordering};
+use std::{
+    net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use tokio_util::sync::CancellationToken;
 
 use emulebb_ed2k::NetworkInterface;
 use emulebb_ed2k::public_ip_probe::BoundProbeResult;
-use ipnet::Ipv4Net;
+use emulebb_settings::product::is_public_ipv4_range_only;
 
 use crate::{Ed2kNetworkConfig, VpnGuardConfig, VpnGuardProbeStatus, VpnGuardStatus};
 
@@ -13,6 +21,85 @@ use crate::{Ed2kNetworkConfig, VpnGuardConfig, VpnGuardProbeStatus, VpnGuardStat
 pub struct EgressProbeReport {
     pub stun: BoundProbeResult,
     pub http: BoundProbeResult,
+}
+
+/// A binding transition or newer probe invalidates outstanding probe tickets.
+#[derive(Default)]
+pub(crate) struct EgressProbeState {
+    generation: u64,
+    pub(crate) report: EgressProbeReport,
+    pub(crate) binding_cancel: CancellationToken,
+    pub(crate) dns_servers: Vec<std::net::SocketAddrV4>,
+    /// Revokes standalone sockets even when there is no shared P2P runtime.
+    pub(crate) standalone_p2p_cancel: CancellationToken,
+    pub(crate) p2p: Option<GuardedP2p>,
+    pub(crate) binding: crate::network_binding::CurrentP2pBinding,
+}
+
+pub(crate) struct GuardedP2p {
+    pub(crate) cancel: Arc<CancellationToken>,
+    pub(crate) io: Option<GuardedP2pIo>,
+}
+
+pub(crate) struct GuardedP2pIo {
+    pub(crate) dht: crate::DhtNode,
+    pub(crate) reachability: Arc<parking_lot::Mutex<crate::ReachabilityRuntimeLease>>,
+    pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) nat: Arc<emulebb_ed2k::NatManager>,
+    pub(crate) tasks: Vec<tokio::task::AbortHandle>,
+    pub(crate) downloads: Arc<crate::DownloadTaskSupervisor>,
+}
+
+impl GuardedP2p {
+    /// Cancel startup or installed I/O without waiting for the async runtime lock.
+    pub(crate) fn revoke(&self) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        self.cancel.cancel();
+        if let Some(io) = &self.io {
+            io.shutdown.store(true, Ordering::SeqCst);
+            io.nat.request_stop();
+            io.downloads.quiesce_now();
+            io.reachability.lock().retire();
+            io.dht.close_transport();
+            for task in &io.tasks {
+                task.abort();
+            }
+        }
+        true
+    }
+}
+
+impl EgressProbeState {
+    pub(crate) fn begin(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.begin();
+        self.report = EgressProbeReport::default();
+        self.binding_cancel.cancel();
+        self.binding_cancel = CancellationToken::new();
+        self.standalone_p2p_cancel.cancel();
+    }
+
+    pub(crate) fn finish(&mut self, ticket: u64, report: EgressProbeReport) -> bool {
+        if ticket != self.generation {
+            return false;
+        }
+        self.report = report;
+        true
+    }
+}
+
+pub(crate) fn interface_confirmed(network: &Ed2kNetworkConfig) -> bool {
+    network
+        .vpn_interface_bound_runtime
+        .as_ref()
+        .map(|runtime| runtime.load(Ordering::SeqCst))
+        .unwrap_or(network.vpn_interface_bound)
 }
 
 fn probe_status(probe: &BoundProbeResult) -> VpnGuardProbeStatus {
@@ -31,35 +118,27 @@ pub(crate) fn status(
     report: &EgressProbeReport,
 ) -> VpnGuardStatus {
     let guard = &network.vpn_guard;
-    let blocking = is_blocking_mode(guard);
-    let vpn_interface_bound = network
-        .vpn_interface_bound_runtime
-        .as_ref()
-        .map(|runtime| runtime.load(Ordering::SeqCst))
-        .unwrap_or(network.vpn_interface_bound);
-    let interface_block_reason = if blocking && !vpn_interface_bound {
+    let blocking = guard.mode.is_blocking();
+    let interface_block_reason = if blocking && !interface_confirmed(network) {
         Some("public P2P bind is not VPN-confirmed".to_string())
     } else {
         None
     };
-    // Active egress verdict: when blocking with a CIDR gate, at least one bound
-    // public IPv4 probe (STUN UDP or HTTP TCP) must resolve an allowlisted public
-    // IP. Any successful probe that resolves an out-of-range IP still fails closed.
+    // The two pinned probe legs independently check the UDP and TCP exits.
+    // Plain HTTP alone is not adequate evidence to authorize P2P.
     let egress_block = blocking
         .then(|| egress_probe_block_reason(guard, report))
         .flatten();
-    // The learned reachability IP (server OP_IDCHANGE / STUN fallback) still gates
-    // even before the active probes have run, so the guard is never open at startup.
+    // Reachability learned by the live runtime may disprove earlier probe evidence.
     let learned_block = blocking
         .then(|| public_ip_block_reason(guard, public_ip))
         .flatten();
-    let cidr_gate = !guard.allowed_public_ip_cidrs.trim().is_empty();
-    let egress_verified =
-        blocking && cidr_gate && egress_block.is_none() && egress_probe_verified(guard, report);
     let startup_block_reason = interface_block_reason
         .or(egress_block.clone())
         .or(learned_block)
         .unwrap_or_default();
+    let egress_verified =
+        blocking && !guard.allowed_public_ip_cidrs.is_empty() && startup_block_reason.is_empty();
     let probed_ip = report
         .http
         .public_ip
@@ -67,8 +146,7 @@ pub(crate) fn status(
         .or(public_ip)
         .map(|ip| ip.to_string());
     VpnGuardStatus {
-        enabled: guard.enabled,
-        mode: if blocking { "block" } else { "off" }.to_string(),
+        mode: guard.mode,
         allowed_public_ip_cidrs: guard.allowed_public_ip_cidrs.clone(),
         startup_blocked: !startup_block_reason.is_empty(),
         startup_block_reason,
@@ -81,59 +159,44 @@ pub(crate) fn status(
 }
 
 /// Bound egress verdict. With no CIDR gate there is nothing to verify (`None`).
-/// Unattempted probes are skipped. A successful out-of-range probe fails closed;
-/// otherwise one successful allowlisted probe is enough, so a transient STUN-only
-/// or HTTP-only provider outage does not sink the whole P2P startup.
+/// CIDR enforcement requires both pinned legs to report an allowlisted exit.
+/// The addresses may differ because TCP and UDP can use different allowed exits.
 pub(crate) fn egress_probe_block_reason(
     guard: &VpnGuardConfig,
     report: &EgressProbeReport,
 ) -> Option<String> {
-    if guard.allowed_public_ip_cidrs.trim().is_empty() {
+    if guard.allowed_public_ip_cidrs.is_empty() {
         return None;
     }
-    let mut attempted_failures = Vec::new();
-    let mut allowlisted_success = false;
+    if !report.stun.attempted && !report.http.attempted {
+        return Some("VPN Guard is waiting for bound public IPv4 verification".to_string());
+    }
+
+    let mut unavailable = Vec::new();
     for (label, probe) in [("STUN", &report.stun), ("HTTP", &report.http)] {
-        if !probe.attempted {
+        let Some(ip) = probe
+            .public_ip
+            .filter(|_| probe.attempted && probe.succeeded)
+        else {
+            let detail = if probe.attempted {
+                probe.error.as_deref().unwrap_or("no public IP resolved")
+            } else {
+                "not attempted"
+            };
+            unavailable.push(format!("{label}: {detail}"));
             continue;
-        }
-        if !probe.succeeded {
-            let detail = probe.error.as_deref().unwrap_or("no public IP resolved");
-            attempted_failures.push(format!("{label}: {detail}"));
-            continue;
-        }
-        if let Some(reason) = public_ip_block_reason(guard, probe.public_ip) {
+        };
+        if let Some(reason) = public_ip_block_reason(guard, Some(ip)) {
             return Some(format!("{label} egress {reason}"));
         }
-        allowlisted_success = true;
     }
-    if allowlisted_success {
-        return None;
-    }
-    if attempted_failures.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "VPN Guard bound public IPv4 probes failed: {}",
-            attempted_failures.join("; ")
-        ))
-    }
-}
 
-pub(crate) fn egress_probe_verified(guard: &VpnGuardConfig, report: &EgressProbeReport) -> bool {
-    if guard.allowed_public_ip_cidrs.trim().is_empty() {
-        return false;
-    }
-    [report.stun.public_ip, report.http.public_ip]
-        .into_iter()
-        .flatten()
-        .any(|ip| public_ip_block_reason(guard, Some(ip)).is_none())
-}
-
-fn is_blocking_mode(guard: &VpnGuardConfig) -> bool {
-    // Master parity (ParseModePreferenceText / GetVpnGuardModeRestToken): only
-    // the "Block" token enables guarding; every other text maps to "off".
-    guard.enabled && guard.mode.eq_ignore_ascii_case("block")
+    (!unavailable.is_empty()).then(|| {
+        format!(
+            "VPN Guard requires bound STUN and HTTP verification: {}",
+            unavailable.join("; ")
+        )
+    })
 }
 
 pub fn binding_confirmed(
@@ -150,88 +213,25 @@ pub(crate) fn public_ip_block_reason(
     guard: &VpnGuardConfig,
     public_ip: Option<Ipv4Addr>,
 ) -> Option<String> {
-    let cidrs = guard.allowed_public_ip_cidrs.trim();
+    let cidrs = &guard.allowed_public_ip_cidrs;
     if cidrs.is_empty() {
         return None;
     }
 
-    let mut networks = Vec::new();
-    for token in cidrs
-        .split(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
+    // Settings validate these ranges before saving. Keep the runtime guard
+    // fail-closed for callers that construct its typed configuration directly.
+    if let Some(network) = cidrs
+        .iter()
+        .find(|network| !is_public_ipv4_range_only(network))
     {
-        let Ok(network) = parse_allowed_public_ipv4_range(token) else {
-            return Some(format!("invalid VPN Guard allowed public IP CIDR: {token}"));
-        };
-        if !is_public_ipv4_range_only(&network) {
-            return Some(format!(
-                "VPN Guard allowed public IP CIDR is not public IPv4: {token}"
-            ));
-        }
-        networks.push(network);
+        return Some(format!(
+            "VPN Guard allowed public IP CIDR is not public IPv4: {network}"
+        ));
     }
 
     let public_ip = public_ip?;
-    if networks.iter().any(|network| network.contains(&public_ip)) {
-        return None;
-    }
-    (!networks.is_empty())
+    (!cidrs.iter().any(|network| network.contains(&public_ip)))
         .then(|| format!("public IP {public_ip} is outside VPN Guard allowed public IP CIDRs"))
-}
-
-fn parse_allowed_public_ipv4_range(token: &str) -> Result<Ipv4Net, ()> {
-    token
-        .parse::<Ipv4Net>()
-        .or_else(|_| {
-            token
-                .parse::<Ipv4Addr>()
-                .map_err(|_| ())
-                .and_then(|ip| Ipv4Net::new(ip, 32).map_err(|_| ()))
-        })
-        .map_err(|_| ())
-}
-
-fn is_public_ipv4_range_only(network: &Ipv4Net) -> bool {
-    let non_public = [
-        (0x0000_0000, 8),
-        (0x0a00_0000, 8),
-        (0x6440_0000, 10),
-        (0x7f00_0000, 8),
-        (0xa9fe_0000, 16),
-        (0xac10_0000, 12),
-        (0xc000_0000, 24),
-        (0xc000_0200, 24),
-        (0xc0a8_0000, 16),
-        (0xc612_0000, 15),
-        (0xc633_6400, 24),
-        (0xcb00_7100, 24),
-        (0xe000_0000, 4),
-        (0xffff_ffff, 32),
-    ];
-    non_public.iter().all(|(base, prefix)| {
-        !ipv4_ranges_overlap(
-            u32::from(network.network()),
-            network.prefix_len(),
-            *base,
-            *prefix,
-        )
-    })
-}
-
-fn ipv4_ranges_overlap(
-    first_base: u32,
-    first_prefix: u8,
-    second_base: u32,
-    second_prefix: u8,
-) -> bool {
-    let shared_prefix = first_prefix.min(second_prefix);
-    let mask = if shared_prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - u32::from(shared_prefix))
-    };
-    (first_base & mask) == (second_base & mask)
 }
 
 #[cfg(test)]
@@ -240,9 +240,11 @@ mod tests {
 
     fn guard(cidrs: &str) -> VpnGuardConfig {
         VpnGuardConfig {
-            enabled: true,
-            mode: "block".to_string(),
-            allowed_public_ip_cidrs: cidrs.to_string(),
+            mode: emulebb_settings::product::VpnMode::Block,
+            allowed_public_ip_cidrs: cidrs
+                .split_whitespace()
+                .map(|cidr| cidr.parse().unwrap())
+                .collect(),
         }
     }
 
@@ -271,13 +273,12 @@ mod tests {
         let guard = guard("176.10.104.0/22");
         let allowed = Ipv4Addr::new(176, 10, 104, 9);
         let leaked = Ipv4Addr::new(8, 8, 8, 8);
-        // Both probes resolve an allowlisted IP -> verified.
+        // TCP and UDP may use different allowlisted exits.
         let ok = EgressProbeReport {
             stun: probe(true, Some(allowed), true),
-            http: probe(true, Some(allowed), true),
+            http: probe(true, Some(Ipv4Addr::new(176, 10, 104, 10)), true),
         };
         assert!(egress_probe_block_reason(&guard, &ok).is_none());
-        assert!(egress_probe_verified(&guard, &ok));
         // HTTP probe resolves an out-of-allowlist IP → a leak is reported.
         let leak = EgressProbeReport {
             stun: probe(true, Some(allowed), true),
@@ -288,35 +289,50 @@ mod tests {
                 .unwrap()
                 .contains("HTTP egress")
         );
-        assert!(egress_probe_verified(&guard, &leak));
+        let leak = EgressProbeReport {
+            stun: probe(true, Some(leaked), true),
+            http: probe(true, Some(allowed), true),
+        };
+        assert!(
+            egress_probe_block_reason(&guard, &leak)
+                .unwrap()
+                .contains("STUN egress")
+        );
     }
 
     #[test]
-    fn egress_verdict_accepts_one_successful_probe_but_fails_when_all_attempts_fail() {
+    fn egress_verdict_requires_both_legs_even_during_an_outage() {
         let guard = guard("176.10.104.0/22");
         let allowed = Ipv4Addr::new(176, 10, 104, 9);
-        // STUN can be down while HTTP verifies the same bound IPv4 egress.
         let http_only = EgressProbeReport {
             stun: probe(false, None, true),
             http: probe(true, Some(allowed), true),
         };
-        assert!(egress_probe_block_reason(&guard, &http_only).is_none());
-        assert!(egress_probe_verified(&guard, &http_only));
-        // All attempted probes failing still fails closed.
-        let failed = EgressProbeReport {
-            stun: probe(false, None, true),
-            http: probe(false, None, true),
+        assert!(
+            egress_probe_block_reason(&guard, &http_only)
+                .unwrap()
+                .contains("STUN: unreachable")
+        );
+        let stun_only = EgressProbeReport {
+            stun: probe(true, Some(allowed), true),
+            http: probe(false, None, false),
         };
         assert!(
-            egress_probe_block_reason(&guard, &failed)
+            egress_probe_block_reason(&guard, &stun_only)
                 .unwrap()
-                .contains("bound public IPv4 probes failed")
+                .contains("HTTP: not attempted")
         );
-        assert!(!egress_probe_verified(&guard, &failed));
-        // A not-yet-attempted probe is skipped and is not verified.
-        let unattempted = EgressProbeReport::default();
-        assert!(egress_probe_block_reason(&guard, &unattempted).is_none());
-        assert!(!egress_probe_verified(&guard, &unattempted));
+    }
+
+    #[test]
+    fn egress_verdict_blocks_while_pending() {
+        let guard = guard("176.10.104.0/22");
+        let pending = EgressProbeReport::default();
+        assert!(
+            egress_probe_block_reason(&guard, &pending)
+                .unwrap()
+                .contains("waiting for bound public IPv4 verification")
+        );
     }
 
     #[test]
@@ -332,59 +348,19 @@ mod tests {
     }
 
     #[test]
-    fn mode_only_blocks_for_block_token() {
-        let mut guard = guard("");
-        guard.mode = "enforce".to_string();
-        assert!(!is_blocking_mode(&guard));
-
-        guard.mode = "Block".to_string();
-        assert!(is_blocking_mode(&guard));
-
-        guard.enabled = false;
-        assert!(!is_blocking_mode(&guard));
-    }
-
-    #[test]
-    fn public_ip_cidr_allows_host_address_without_prefix() {
-        let guard = guard("8.8.8.8");
-
-        assert!(public_ip_block_reason(&guard, Some(Ipv4Addr::new(8, 8, 8, 8))).is_none());
-        assert!(
-            public_ip_block_reason(&guard, Some(Ipv4Addr::new(8, 8, 8, 9)))
-                .unwrap()
-                .contains("outside VPN Guard allowed public IP CIDRs")
-        );
-    }
-
-    #[test]
-    fn public_ip_cidr_waits_for_public_ip_observation_and_reports_invalid_cidr() {
+    fn public_ip_cidr_waits_for_public_ip_observation() {
         assert!(public_ip_block_reason(&guard("8.8.8.0/24"), None).is_none());
-        assert!(
-            public_ip_block_reason(&guard("not-a-cidr"), Some(Ipv4Addr::new(203, 0, 113, 5)))
-                .unwrap()
-                .contains("invalid VPN Guard allowed public IP CIDR")
-        );
     }
 
     #[test]
-    fn public_ip_cidr_rejects_non_ipv4_and_non_public_ranges_before_matching() {
-        assert!(
-            public_ip_block_reason(&guard("2001:db8::/32"), Some(Ipv4Addr::new(8, 8, 8, 8)))
-                .unwrap()
-                .contains("invalid VPN Guard allowed public IP CIDR")
-        );
-        assert!(
-            public_ip_block_reason(&guard("10.0.0.0/8"), Some(Ipv4Addr::new(10, 1, 2, 3)))
-                .unwrap()
-                .contains("not public IPv4")
-        );
+    fn direct_runtime_caller_cannot_allow_a_non_public_range() {
         assert!(
             public_ip_block_reason(
-                &guard("8.8.8.0/24 not-a-cidr"),
+                &guard("8.8.8.0/24 10.0.0.0/8"),
                 Some(Ipv4Addr::new(8, 8, 8, 8))
             )
             .unwrap()
-            .contains("invalid VPN Guard allowed public IP CIDR")
+            .contains("not public IPv4")
         );
     }
 }

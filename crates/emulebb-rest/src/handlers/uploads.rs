@@ -25,13 +25,13 @@ fn upload_read_error(error: anyhow::Error) -> Response {
     match error.downcast_ref::<Ed2kUploadQueuePageError>() {
         Some(Ed2kUploadQueuePageError::CursorExpired) => api_error(
             StatusCode::CONFLICT,
-            "CONFLICT",
+            ErrorCode::CursorExpired,
             "upload cursor expired; refresh from the first page",
         )
         .into_response(),
         Some(Ed2kUploadQueuePageError::RowTooLarge) => api_error(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "PERSISTENCE_TOO_LARGE",
+            ErrorCode::PersistenceTooLarge,
             "upload row exceeds read allowance",
         )
         .into_response(),
@@ -61,7 +61,7 @@ async fn upload_page(state: RestState, raw: Option<String>, waiting: bool) -> Re
             .filter(|id| id.to_string() == value)
         {
             Some(id) => Some(id),
-            None => return super::resource::invalid("cursor is invalid for this collection"),
+            None => return super::resource::invalid_cursor(),
         },
         Ok(None) => None,
         Err(error) => return *error,
@@ -113,7 +113,7 @@ pub(crate) async fn upload_by_id(state: RestState, id: String, waiting_queue: bo
         }
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
-            "NOT_FOUND",
+            ErrorCode::NotFound,
             if waiting_queue {
                 "upload queue client not found"
             } else {
@@ -132,13 +132,13 @@ pub(crate) async fn upload_remove(
         Ok(Some(removed)) => api_ok(json!({"ok": true, "removed": removed})).into_response(),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
-            "NOT_FOUND",
+            ErrorCode::NotFound,
             "upload client not found",
         )
         .into_response(),
         Err(error) => api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             error.to_string(),
         )
         .into_response(),
@@ -153,13 +153,13 @@ pub(crate) async fn upload_release_slot(
         Ok(Some(())) => api_ok(json!({"ok": true})).into_response(),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
-            "NOT_FOUND",
+            ErrorCode::NotFound,
             "upload client not found",
         )
         .into_response(),
         Err(error) => api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             error.to_string(),
         )
         .into_response(),
@@ -174,7 +174,7 @@ pub(crate) async fn upload_add_friend(
         Ok(Some(friend)) => api_ok(friend).into_response(),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
-            "NOT_FOUND",
+            ErrorCode::NotFound,
             "upload client not found",
         )
         .into_response(),
@@ -188,9 +188,12 @@ pub(crate) async fn upload_remove_friend(
 ) -> impl IntoResponse {
     match state.core.remove_upload_client_friend(&id).await {
         Ok(Some(_friend)) => api_ok(json!({"ok": true})).into_response(),
-        Ok(None) => {
-            api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "friend not found").into_response()
-        }
+        Ok(None) => api_error(
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            "friend not found",
+        )
+        .into_response(),
         Err(error) => super::persistence::persistence_error(error),
     }
 }
@@ -203,13 +206,13 @@ pub(crate) async fn upload_ban(
         Ok(Some(banned)) => api_ok(json!({"ok": true, "banned": banned})).into_response(),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
-            "NOT_FOUND",
+            ErrorCode::NotFound,
             "upload client not found",
         )
         .into_response(),
         Err(error) => api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             error.to_string(),
         )
         .into_response(),
@@ -224,13 +227,13 @@ pub(crate) async fn upload_unban(
         Ok(Some(banned)) => api_ok(json!({"ok": true, "banned": banned})).into_response(),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
-            "NOT_FOUND",
+            ErrorCode::NotFound,
             "upload client not found",
         )
         .into_response(),
         Err(error) => api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             error.to_string(),
         )
         .into_response(),

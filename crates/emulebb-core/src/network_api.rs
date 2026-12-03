@@ -2,11 +2,41 @@ use super::*;
 
 /// Periodic expiry prune cadence for shared in-memory client state, mirroring
 /// eMule `CClientList::Process` `BAN_CLEANUP_TIME` = `MIN2MS(20)` (20 minutes).
-const ED2K_CLIENT_STATE_PRUNE_INTERVAL: Duration = Duration::from_secs(20 * 60);
+const ED2K_BAN_PRUNE_INTERVAL: Duration = Duration::from_secs(20 * 60);
+
+fn kad_ip_filter(
+    ip_filter: emulebb_ed2k::ipfilter::IpFilter,
+    bans: Arc<emulebb_ed2k::ban_store::BanStore>,
+) -> emulebb_kad_dht::traversal::KadIpFilter {
+    Arc::new(move |ip| ip_filter.is_filtered(ip) || bans.is_banned(Some(ip), None))
+}
 
 struct Ed2kStartupCandidate {
     nat: Option<Arc<NatManager>>,
     reachability: Option<ReachabilityRuntimeLease>,
+}
+
+pub(super) struct PendingEd2kStartup {
+    cancel: CancellationToken,
+    nat: Option<Arc<NatManager>>,
+}
+
+impl PendingEd2kStartup {
+    pub(super) fn is_active(&self) -> bool {
+        !self.cancel.is_cancelled()
+    }
+
+    pub(super) fn nat(&self) -> Option<Arc<NatManager>> {
+        self.is_active().then(|| self.nat.clone()).flatten()
+    }
+}
+
+struct StartupRegistration<'a>(&'a parking_lot::Mutex<Option<PendingEd2kStartup>>);
+
+impl Drop for StartupRegistration<'_> {
+    fn drop(&mut self) {
+        self.0.lock().take();
+    }
 }
 
 #[cfg(test)]
@@ -14,6 +44,35 @@ struct Ed2kStartupCandidate {
 pub(crate) struct KadStartupGate {
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
+    pub pause_nat: bool,
+}
+
+const P2P_LISTENER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A pending persistence handoff may retain a DHT clone after cancelled startup.
+struct PendingDhtTransport(Option<DhtNode>);
+
+impl Drop for PendingDhtTransport {
+    fn drop(&mut self) {
+        if let Some(dht) = self.0.take() {
+            dht.close_transport();
+        }
+    }
+}
+
+async fn drain_p2p_listener(listener: Option<(CancellationToken, JoinHandle<()>)>) {
+    let Some((cancel, mut task)) = listener else {
+        return;
+    };
+    cancel.cancel();
+    if tokio::time::timeout(P2P_LISTENER_DRAIN_TIMEOUT, &mut task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("eD2K listener exceeded its P2P shutdown deadline");
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 struct PendingNetworkTasks(Vec<JoinHandle<()>>);
@@ -47,10 +106,10 @@ impl Drop for PendingNetworkTasks {
 }
 
 impl Ed2kStartupCandidate {
-    fn new(nat: Arc<NatManager>, reachability: &ReachabilityRuntimeAuthority) -> Self {
+    fn new(nat: Arc<NatManager>, reachability: ReachabilityRuntimeLease) -> Self {
         Self {
             nat: Some(nat),
-            reachability: Some(reachability.begin_runtime()),
+            reachability: Some(reachability),
         }
     }
 
@@ -116,30 +175,18 @@ async fn retire_ed2k_server_task(mut server_task: JoinHandle<()>) {
     }
 }
 
-/// Prune expired ban and tracked-identity entries until shutdown.
-async fn run_ed2k_client_state_prune_loop(
+/// Prune expired bans until shutdown.
+async fn run_ed2k_ban_prune_loop(
     ban_store: Arc<emulebb_ed2k::ban_store::BanStore>,
-    tracked_client_identities: Arc<
-        emulebb_ed2k::tracked_client_identity::TrackedClientIdentityStore,
-    >,
     shutdown: Arc<AtomicBool>,
     interval: Duration,
 ) {
-    run_ed2k_client_state_prune_loop_with_clock(
-        ban_store,
-        tracked_client_identities,
-        shutdown,
-        interval,
-        std::time::Instant::now,
-    )
-    .await;
+    run_ed2k_ban_prune_loop_with_clock(ban_store, shutdown, interval, std::time::Instant::now)
+        .await;
 }
 
-async fn run_ed2k_client_state_prune_loop_with_clock(
+async fn run_ed2k_ban_prune_loop_with_clock(
     ban_store: Arc<emulebb_ed2k::ban_store::BanStore>,
-    tracked_client_identities: Arc<
-        emulebb_ed2k::tracked_client_identity::TrackedClientIdentityStore,
-    >,
     shutdown: Arc<AtomicBool>,
     interval: Duration,
     mut now: impl FnMut() -> std::time::Instant,
@@ -151,9 +198,7 @@ async fn run_ed2k_client_state_prune_loop_with_clock(
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        let now = now();
-        ban_store.prune_expired(now);
-        tracked_client_identities.prune_expired(now);
+        ban_store.prune_expired(now());
     }
 }
 
@@ -164,7 +209,7 @@ impl EmulebbCore {
         let fetched = tokio::select! {
             biased;
             _ = reservation.cancelled() => return Err(crate::PersistenceError::Closing.into()),
-            result = fetch_url_bytes(&url, crate::NODES_DAT_MAX_BYTES) => result,
+            result = self.fetch_p2p_discovery_bytes(&url, crate::NODES_DAT_MAX_BYTES, Duration::from_secs(30), crate::DiscoveryUrlPolicy::OperatorImport) => result,
         };
         match fetched {
             Ok(bytes) => {
@@ -215,14 +260,10 @@ impl EmulebbCore {
             return Ok(0);
         }
         let mut reservation = self.reserve_kad_import()?;
-        let client = crate::discovery_client_builder(crate::DiscoveryUrlPolicy::TrustedBootstrap)?
-            .user_agent(concat!("eMuleBB-Rust/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(10))
-            .build()?;
         let fetched = tokio::select! {
             biased;
             _ = reservation.cancelled() => return Err(crate::PersistenceError::Closing.into()),
-            result = crate::fetch_discovery_bytes(&client, url, crate::NODES_DAT_MAX_BYTES, Duration::from_secs(10), crate::DiscoveryUrlPolicy::TrustedBootstrap) => result,
+            result = self.fetch_p2p_discovery_bytes(url, crate::NODES_DAT_MAX_BYTES, Duration::from_secs(10), crate::DiscoveryUrlPolicy::TrustedBootstrap) => result,
         }?;
         reservation.finish_preparation()?;
         self.import_kad_nodes_owned(fetched, true, reservation)
@@ -242,6 +283,43 @@ impl EmulebbCore {
             .map_err(anyhow::Error::msg)
     }
 
+    /// Whether the server list has yet to be initialized for this profile.
+    pub fn server_discovery_pending(&self) -> Result<bool> {
+        use emulebb_metadata::{DiscoveryDomain, DiscoveryInitializationStatus};
+
+        Ok(self
+            .metadata_store
+            .discovery_initialization_status(DiscoveryDomain::Servers)?
+            == DiscoveryInitializationStatus::Pending)
+    }
+
+    /// Import one trusted first-run document through the live server-list owner.
+    /// Commit only while the domain is pending, including after a slow fetch.
+    pub async fn initialize_server_discovery(
+        &self,
+        fetch: impl std::future::Future<Output = Result<Vec<u8>>>,
+    ) -> Result<usize> {
+        let owner = self
+            .persistence_owner
+            .owner(&self.metadata_store, &self.state)?;
+        let mut reservation = owner.reserve_discovery_ingress(crate::SERVER_MET_MAX_BYTES)?;
+        let bytes = tokio::select! {
+            biased;
+            _ = reservation.cancelled() => return Err(crate::PersistenceError::Closing.into()),
+            result = fetch => result,
+        }?;
+        reservation.finish_preparation()?;
+        owner
+            .import_server_met_owned(
+                bytes,
+                true,
+                reservation,
+                crate::server_list::ServerPlanPublisher::new(self),
+            )
+            .await?
+            .map_err(anyhow::Error::msg)
+    }
+
     pub async fn import_server_met_url(&self, url: &str) -> Result<bool> {
         let url = validate_url_import(url)?;
         let owner = self
@@ -251,7 +329,7 @@ impl EmulebbCore {
         let fetched = tokio::select! {
             biased;
             _ = reservation.cancelled() => return Err(crate::PersistenceError::Closing.into()),
-            result = fetch_url_bytes(&url, crate::SERVER_MET_MAX_BYTES) => result,
+            result = self.fetch_p2p_discovery_bytes(&url, crate::SERVER_MET_MAX_BYTES, Duration::from_secs(30), crate::DiscoveryUrlPolicy::OperatorImport) => result,
         };
         match fetched {
             Ok(bytes) => {
@@ -259,6 +337,7 @@ impl EmulebbCore {
                 owner
                     .import_server_met_owned(
                         bytes,
+                        false,
                         reservation,
                         crate::server_list::ServerPlanPublisher::new(self),
                     )
@@ -288,6 +367,7 @@ impl EmulebbCore {
         owner
             .import_server_met_owned(
                 bytes,
+                false,
                 reservation,
                 crate::server_list::ServerPlanPublisher::new(self),
             )
@@ -318,14 +398,15 @@ impl EmulebbCore {
     }
 
     pub async fn connect_ed2k(&self) -> Result<NetworkStatus> {
-        self.connect_ed2k_to_server(None, false).await
+        self.connect_ed2k_to_server(None, false, None).await
     }
 
     /// Start the application auto-connect lane. This is distinct from the
     /// operator-facing generic connect action because stock applies its
     /// static-server-only preference only to automatic connection attempts.
-    pub async fn auto_connect_ed2k(&self) -> Result<NetworkStatus> {
-        self.connect_ed2k_to_server(None, true).await
+    pub async fn auto_connect_ed2k(&self, stop_generation: u64) -> Result<NetworkStatus> {
+        self.connect_ed2k_to_server(None, true, Some(stop_generation))
+            .await
     }
 
     pub async fn connect_ed2k_server(&self, endpoint: &str) -> Result<Option<NetworkStatus>> {
@@ -335,7 +416,7 @@ impl EmulebbCore {
         if !server.enabled {
             return Ok(None);
         }
-        self.connect_ed2k_to_server(Some(endpoint), false)
+        self.connect_ed2k_to_server(Some(endpoint), false, None)
             .await
             .map(Some)
     }
@@ -344,7 +425,13 @@ impl EmulebbCore {
         &self,
         endpoint: Option<&str>,
         automatic_connection: bool,
+        initial_generation: Option<u64>,
     ) -> Result<NetworkStatus> {
+        let stop_generation = initial_generation.unwrap_or_else(|| self.initial_p2p_generation());
+        ensure!(
+            self.initial_p2p_generation() == stop_generation,
+            "P2P startup cancelled"
+        );
         tracing::info!(
             endpoint = endpoint.unwrap_or("auto"),
             "ED2K connect requested"
@@ -365,16 +452,22 @@ impl EmulebbCore {
             );
             anyhow::bail!("blocked by VPN guard: {}", guard.startup_block_reason);
         }
-        let Some(network) = self.ed2k_network.as_deref().cloned() else {
-            anyhow::bail!("ED2K network is not configured");
+        ensure!(
+            self.ed2k_network.is_some(),
+            "ED2K network is not configured"
+        );
+        let Some(network) = self.admitted_ed2k_network() else {
+            anyhow::bail!("P2P has no admitted local route");
         };
+        let network = network.as_ref().clone();
         network
             .egress_route
             .interface_index(network.bind_ip, "P2P startup")?;
         if let Some(endpoint) = endpoint {
             let _ = parse_server_endpoint(endpoint)?;
         }
-        let config = self.effective_ed2k_config(&network.ed2k).await?;
+        let mut config = self.effective_ed2k_config(&network.ed2k).await?;
+        config.egress_route = network.egress_route.clone();
         if config.server_entries.is_empty() && config.server_endpoints.is_empty() {
             anyhow::bail!("ED2K connect requires at least one configured server");
         }
@@ -385,8 +478,19 @@ impl EmulebbCore {
         };
         let next_connect_plan = Ed2kServerConnectPlan::new(config.clone(), connect_mode);
 
-        let mut runtime_guard = self.ed2k_runtime.lock().await;
+        // WHY: router I/O can take seconds. Serialize competing starts here
+        // and keep runtime status and disconnect independent of the wait.
+        let _start_serial = self.ed2k_startup_serial.lock().await;
+        let runtime_guard = self.ed2k_runtime.lock().await;
+        ensure!(
+            self.ed2k_stop_generation.load(Ordering::Acquire) == stop_generation,
+            "P2P startup cancelled"
+        );
         if let Some(runtime) = runtime_guard.as_ref() {
+            ensure!(
+                !self.vpn_guard_status().startup_blocked,
+                "P2P startup blocked by VPN Guard"
+            );
             runtime.server_control.enable();
             let same_live_endpoint = if let Some(endpoint) = endpoint {
                 let requested_endpoint = endpoint.parse::<SocketAddr>().ok();
@@ -424,6 +528,39 @@ impl EmulebbCore {
             return Ok(status);
         }
 
+        if initial_generation.is_some() && kad_network_enabled {
+            self.state.lock().await.kad_running = true;
+        }
+        let cancel = Arc::new(CancellationToken::new());
+        let vpn_registration = self.register_guarded_p2p(&network, &cancel)?;
+        *self.ed2k_startup.lock() = Some(PendingEd2kStartup {
+            cancel: (*cancel).clone(),
+            nat: None,
+        });
+        let _registration = StartupRegistration(&self.ed2k_startup);
+        drop(runtime_guard);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => anyhow::bail!("P2P startup cancelled"),
+            result = self.start_ed2k_runtime(
+                network, config, next_connect_plan, kad_network_enabled, &cancel, vpn_registration,
+            ) => result,
+        }
+    }
+
+    async fn start_ed2k_runtime(
+        &self,
+        network: Ed2kNetworkConfig,
+        config: emulebb_ed2k::config::Ed2kRuntimeConfig,
+        next_connect_plan: Ed2kServerConnectPlan,
+        kad_network_enabled: bool,
+        cancel: &CancellationToken,
+        vpn_registration: Option<network_binding::VpnP2pRegistration>,
+    ) -> Result<NetworkStatus> {
+        ensure!(
+            !self.vpn_guard_status().startup_blocked,
+            "P2P startup blocked by VPN Guard"
+        );
         let client_udp_version = configure_local_client_udp_version()
             .context("failed to configure the local eD2K client-UDP version")?;
         tracing::info!(client_udp_version, "configured eD2K client-UDP capability");
@@ -448,40 +585,104 @@ impl EmulebbCore {
             Arc::new(std::sync::Mutex::new(None));
         let buddy_manager_wake = Arc::new(tokio::sync::Notify::new());
         let shutdown = Arc::new(AtomicBool::new(false));
+        let reachability_lease = self.ed2k_reachability_authority.begin_runtime();
         let startup_candidate = Ed2kStartupCandidate::new(
             Arc::new(
                 NatManagerBuilder::new(network.nat_config.clone())
                     .with_mappings(ed2k_nat_mappings(&network))
                     .with_providers(built_in_port_mapping_providers())
-                    .build(),
-            ),
-            &self.ed2k_reachability_authority,
-        );
-        let reachability_writer = startup_candidate.reachability_writer();
-        // Connection ordering (VPN guard -> NAT await -> P2P sockets -> connect):
-        // the eD2k server login must announce an already-forwarded listen port to
-        // win HighID on the FIRST connect, and when UPnP is active the public P2P
-        // sockets should not exist before the mapping gate completes. NAT mapping
-        // only needs the intended ports, so await the background task's initial
-        // reconcile (bounded) and
-        // copy the gateway-granted external ports into reachability before binding
-        // Kad UDP or the eD2K TCP listener. Profiles that intentionally run
-        // best-effort can set nat.requireInitialMapping=false.
-        if network.nat_config.enabled {
-            let initial_reconcile = tokio::time::timeout(
-                ED2K_NAT_INITIAL_RECONCILE_TIMEOUT,
-                startup_candidate.nat().start(),
-            )
-            .await;
-            match initial_reconcile {
-                Ok(Ok(())) => {
-                    let status = startup_candidate.nat().status().await;
-                    crate::ed2k_net_drivers::sync_advertised_ports_from_nat(
-                        &status,
-                        &reachability_writer,
+                    .with_reachability(Arc::new(emulebb_ed2k::nat::NatPortPublisher::new(
+                        reachability_lease.writer(),
                         network.listen_port,
                         network.kad_bind_addr.port(),
-                    );
+                    )))
+                    .build(),
+            ),
+            reachability_lease,
+        );
+        let reachability_writer = startup_candidate.reachability_writer();
+        // WHY: reserve both local endpoints before asking the router to expose them.
+        // A failed bind must not forward traffic to a different process. Incoming
+        // TCP and the Kad receive loop start only after the initial mapping gate.
+        let mut pending_dht = PendingDhtTransport(None);
+        let bound_sockets = async {
+            let persistence = self
+                .persistence_owner
+                .owner(&self.metadata_store, &self.state)?;
+            let kad_node_id = persistence.load_or_create_kad_node_id().await?;
+            let configured_bootstrap_endpoints_text =
+                configured_kad_bootstrap_endpoints_text(&network.kad_bootstrap_endpoints);
+            let kad_bind_if_index = network
+                .egress_route
+                .interface_index(network.bind_ip, "Kad UDP")?;
+            let dht = DhtNode::new(DhtConfig {
+                bind_addr: Some(network.kad_bind_addr),
+                node_id: emulebb_kad_proto::NodeId::from_bytes(*kad_node_id.as_bytes()),
+                obfuscation_enabled: network.ed2k.obfuscation_enabled,
+                bootstrap_min_routing_contacts: network.kad_bootstrap_min_routing_contacts.max(1),
+                max_concurrent_searches: KAD_SHARED_FILE_PUBLISH_DHT_SEARCH_CAP,
+                nodes_text: configured_bootstrap_endpoints_text,
+                class_budgets: kad_rpc_class_budgets(),
+                // Pin Kad UDP egress to the VPN bind interface (IP_UNICAST_IF).
+                bind_if_index: kad_bind_if_index,
+                ..DhtConfig::default()
+            })
+            .await
+            .context("failed to initialize Kad runtime for ED2K listener")?;
+            pending_dht.0 = Some(dht.clone());
+            // Stock checks the IP policy at UDP ingress and again for referrals
+            // carried inside a reply. Both use the live filter and shared bans.
+            dht.set_ip_filter(kad_ip_filter(
+                network.ip_filter.clone(),
+                self.ed2k_transfers.ban_store(),
+            ));
+            // Seed `CKadUDPKey` binding state before any bootstrap packet can use a
+            // restored key. This may be unknown at startup; the sync task below
+            // applies server/STUN changes as reachability learns or clears it.
+            dht.set_public_ip_for_udp_keys(self.ed2k_reachability.get())
+                .await;
+            let ed2k_bind_addr = SocketAddr::new(IpAddr::V4(network.bind_ip), network.listen_port);
+            let listener_index = network
+                .egress_route
+                .interface_index(network.bind_ip, "eD2K TCP listener")?;
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            #[cfg(not(windows))]
+            socket.set_reuseaddr(true)?;
+            socket
+                .bind(ed2k_bind_addr)
+                .with_context(|| format!("failed to bind eD2k TCP listener on {ed2k_bind_addr}"))?;
+            // The listening socket also sends traffic before accept returns.
+            emulebb_kad_dht::socket_opts::pin_egress_to_interface(
+                socket2::SockRef::from(&socket),
+                listener_index,
+            )?;
+            Ok::<_, anyhow::Error>((dht, socket, persistence))
+        }
+        .await;
+        let (dht, socket, persistence) = match bound_sockets {
+            Ok(bound_sockets) => bound_sockets,
+            Err(error) => return Err(startup_candidate.rollback(error).await),
+        };
+        if let Some(startup) = self.ed2k_startup.lock().as_mut() {
+            startup.nat = Some(Arc::clone(startup_candidate.nat()));
+        }
+        // Publish gateway-granted ports before the first login can advertise them.
+        if network.nat_config.enabled {
+            let initial_reconcile =
+                tokio::time::timeout(ED2K_NAT_INITIAL_RECONCILE_TIMEOUT, async {
+                    #[cfg(test)]
+                    {
+                        let gate = self.kad_startup_gate.lock().unwrap().clone();
+                        if let Some(gate) = gate.filter(|gate| gate.pause_nat) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                    }
+                    startup_candidate.nat().start().await
+                })
+                .await;
+            match initial_reconcile {
+                Ok(Ok(())) => {
                     let ports = self
                         .ed2k_reachability
                         .snapshot()
@@ -523,77 +724,50 @@ impl EmulebbCore {
             }
         }
         let prerequisites = async {
-            let persistence = self
-                .persistence_owner
-                .owner(&self.metadata_store, &self.state)?;
-            let kad_node_id = persistence.load_or_create_kad_node_id().await?;
-            let configured_bootstrap_endpoints_text =
-                configured_kad_bootstrap_endpoints_text(&network.kad_bootstrap_endpoints);
-            let kad_bind_if_index = network
-                .egress_route
-                .interface_index(network.bind_ip, "Kad UDP")?;
-            let dht = DhtNode::new(DhtConfig {
-                bind_addr: Some(network.kad_bind_addr),
-                node_id: emulebb_kad_proto::NodeId::from_bytes(*kad_node_id.as_bytes()),
-                obfuscation_enabled: network.ed2k.obfuscation_enabled,
-                bootstrap_min_routing_contacts: network.kad_bootstrap_min_routing_contacts.max(1),
-                max_concurrent_searches: KAD_SHARED_FILE_PUBLISH_DHT_SEARCH_CAP,
-                nodes_text: configured_bootstrap_endpoints_text,
-                class_budgets: kad_rpc_class_budgets(),
-                // Pin Kad UDP egress to the VPN bind interface (IP_UNICAST_IF).
-                bind_if_index: kad_bind_if_index,
-                ..DhtConfig::default()
-            })
-            .await
-            .context("failed to initialize Kad runtime for ED2K listener")?;
-            // Bridge the live ed2k IpFilter into the Kad traversal layer so per-RES
-            // contacts from filtered/banned IPs are dropped (oracle
-            // KademliaUDPListener.cpp:830-857). The IpFilter lives in emulebb-ed2k
-            // which depends on emulebb-kad-dht, so core (depending on both) bridges it
-            // via a closure hook rather than moving the filter across the boundary.
-            {
-                let kad_ip_filter = network.ip_filter.clone();
-                dht.set_ip_filter(std::sync::Arc::new(move |ip| kad_ip_filter.is_filtered(ip)));
-            }
-            // Seed `CKadUDPKey` binding state before any bootstrap packet can use a
-            // restored key. This may be unknown at startup; the sync task below
-            // applies server/STUN changes as reachability learns or clears it.
-            dht.set_public_ip_for_udp_keys(self.ed2k_reachability.get())
-                .await;
-            let ed2k_bind_addr = SocketAddr::new(IpAddr::V4(network.bind_ip), network.listen_port);
-            let listener_index = network
-                .egress_route
-                .interface_index(network.bind_ip, "eD2K TCP listener")?;
-            let socket = tokio::net::TcpSocket::new_v4()?;
-            #[cfg(not(windows))]
-            socket.set_reuseaddr(true)?;
-            socket
-                .bind(ed2k_bind_addr)
-                .with_context(|| format!("failed to bind eD2k TCP listener on {ed2k_bind_addr}"))?;
-            // The listening socket also sends traffic before accept returns.
-            emulebb_kad_dht::socket_opts::pin_egress_to_interface(
-                socket2::SockRef::from(&socket),
-                listener_index,
-            )?;
+            ensure!(
+                !self.vpn_guard_status().startup_blocked,
+                "P2P startup blocked by VPN Guard"
+            );
             let ed2k_listener = Arc::new(socket.listen(1024)?);
+            let local_endpoints = network_diagnostics::NetworkLocalEndpoints {
+                ed2k_peer_tcp: ed2k_listener
+                    .local_addr()
+                    .context("read eD2K TCP bound address")?,
+                kad_udp: dht.bind_addr().context("read Kad UDP bound address")?,
+            };
             let handoff = persistence.attach_kad(&dht).await?;
             #[cfg(test)]
             {
                 let gate = self.kad_startup_gate.lock().unwrap().clone();
-                if let Some(gate) = gate {
+                if let Some(gate) = gate.filter(|gate| !gate.pause_nat) {
                     gate.entered.notify_one();
                     gate.release.notified().await;
                 }
             }
-            Ok::<_, anyhow::Error>((dht, ed2k_listener, handoff))
+            Ok::<_, anyhow::Error>((dht, ed2k_listener, local_endpoints, handoff))
         }
         .await;
-        let (dht, ed2k_listener, kad_handoff) = match prerequisites {
+        let (dht, ed2k_listener, local_endpoints, kad_handoff) = match prerequisites {
             Ok(prerequisites) => prerequisites,
             Err(error) => return Err(startup_candidate.rollback(error).await),
         };
+        let mut runtime_guard = self.ed2k_runtime.lock().await;
+        let kad_running = self.state.lock().await.kad_running;
+        if cancel.is_cancelled() || self.vpn_guard_status().startup_blocked {
+            drop(runtime_guard);
+            return Err(startup_candidate
+                .rollback(anyhow::anyhow!("P2P startup no longer admitted"))
+                .await);
+        }
         let (nat, reachability) = startup_candidate.install();
-        let hello_identity = self.ed2k_hello_identity(&network);
+        let reachability = Arc::new(parking_lot::Mutex::new(reachability));
+        // Long-lived listeners and server sessions resolve grants at send time.
+        // Keep their fallback tied to the ports actually bound by this runtime.
+        let hello_identity = Ed2kHelloIdentity {
+            tcp_port: local_endpoints.ed2k_peer_tcp.port(),
+            udp_port: local_endpoints.kad_udp.port(),
+            ..Self::ed2k_local_hello_identity(&network)
+        };
         let (callback_sessions, callback_session_inbox) = ed2k_callback_session_channel();
         let mut tasks = PendingNetworkTasks(Vec::new());
         {
@@ -621,7 +795,7 @@ impl EmulebbCore {
         // loop stays active even when Kad routing itself is disabled so
         // OP_PORTTEST and other client-UDP traffic remain reachable.
         tasks.push(dht.clone().start());
-        dht.set_running(self.state.lock().await.kad_running);
+        dht.set_running(kad_running);
         {
             tasks.push(tokio::spawn(run_kad_udp_key_public_ip_sync(
                 dht.clone(),
@@ -633,31 +807,23 @@ impl EmulebbCore {
             self.clone(),
             Arc::clone(&shutdown),
         )));
-        // Reclaim expired ban and reconnect-identity entries on the master's
-        // shared client-list maintenance cadence (RUST-BUG-115/116).
-        tasks.push(tokio::spawn(run_ed2k_client_state_prune_loop(
+        tasks.push(tokio::spawn(run_ed2k_ban_prune_loop(
             self.ed2k_transfers.ban_store(),
-            self.ed2k_transfers.tracked_client_identities(),
             Arc::clone(&shutdown),
-            ED2K_CLIENT_STATE_PRUNE_INTERVAL,
+            ED2K_BAN_PRUNE_INTERVAL,
         )));
-        // "Reconnect now" signal: the advertised-ports sync fires it when the
+        // "Reconnect now" signal: the NAT watcher fires it when the
         // external port changes (UPnP ready / remapped) so the server loop re-logs
         // in with the new HighID callback port instead of waiting for a reconnect.
         let (server_control, server_control_rx) = ed2k_server_control_channel(true);
         let (server_connect_plan, server_connect_plan_rx) =
             tokio::sync::watch::channel(next_connect_plan);
-        // Keep the advertised external eD2k TCP + UDP ports in sync with the NAT
-        // mappings so peers/servers can reach us (incoming TCP + HighID callback)
-        // and locate us for UDP source-reask by (ip, udp_port) even when the
-        // gateway remaps the external ports.
-        tasks.push(tokio::spawn(run_advertised_ports_sync(
-            Arc::clone(&nat),
+        // NAT publishes directly after each grant. Only server re-login remains
+        // on its separate, rate-limited schedule.
+        tasks.push(tokio::spawn(run_ed2k_nat_relogin(
             self.ed2k_reachability.clone(),
-            reachability_writer.clone(),
             server_control.clone(),
             network.listen_port,
-            network.kad_bind_addr.port(),
             Arc::clone(&shutdown),
         )));
         // Always drive the bootstrap self-lookup, not only when explicit bootstrap
@@ -677,6 +843,7 @@ impl EmulebbCore {
             tasks.push(tokio::spawn(run_kad_shared_file_publish_loop(
                 KadPublishLoopRuntime {
                     dht: dht.clone(),
+                    reachability: self.ed2k_reachability.clone(),
                     transfer_runtime: Arc::clone(&self.ed2k_transfers),
                     metadata_store: self.metadata_store.clone(),
                     diagnostics: Arc::clone(&self.kad_publish_diagnostics),
@@ -701,19 +868,35 @@ impl EmulebbCore {
                     Arc::clone(&ed2k_listener),
                     Arc::clone(&server_state),
                     Arc::clone(&kad_firewall),
+                    self.ed2k_reachability.clone(),
                     Arc::clone(&shutdown),
                 ),
             ));
         }
+        let mut kad_publish_cache_checkpoint = None;
         if kad_network_enabled
             && let Some(kad_local_store) = self.kad_local_store.as_ref().map(Arc::clone)
         {
             let kad_snoop_queue = self.kad_snoop_queue.as_ref().map(Arc::clone);
+            let checkpoint = Arc::new(kad_publish_cache::KadPublishCacheCheckpoint::new(
+                Arc::clone(&self.kad_publish_cache_writer),
+            ));
+            if network.kad_local_store.enabled {
+                tasks.push(tokio::spawn(
+                    Arc::clone(&checkpoint).run(
+                        Arc::clone(&kad_local_store),
+                        self.persistence_owner
+                            .owner(&self.metadata_store, &self.state)?,
+                        Arc::clone(&shutdown),
+                    ),
+                ));
+                kad_publish_cache_checkpoint = Some(Arc::clone(&checkpoint));
+            }
             tasks.push(tokio::spawn(run_kad_local_store_loop(
                 KadLocalStoreRuntime {
                     dht: dht.clone(),
                     local_store: kad_local_store,
-                    metadata_store: self.metadata_store.clone(),
+                    publish_cache_checkpoint: checkpoint,
                     snoop_queue: kad_snoop_queue.as_ref().map(Arc::clone),
                     ed2k_listener: Arc::clone(&ed2k_listener),
                     server_state: Arc::clone(&server_state),
@@ -761,6 +944,7 @@ impl EmulebbCore {
             tasks.push(tokio::spawn(run_kad_buddy_loop(
                 KadBuddyRuntime {
                     dht: dht.clone(),
+                    reachability: self.ed2k_reachability.clone(),
                     ed2k_listener: Arc::clone(&ed2k_listener),
                     server_state: Arc::clone(&server_state),
                     kad_firewall: Arc::clone(&kad_firewall),
@@ -774,7 +958,8 @@ impl EmulebbCore {
             )));
         }
         let port_test_registry = PortTestRegistry::new();
-        tasks.push(tokio::spawn(run_ed2k_listener(Ed2kListenerOptions {
+        let listener_task = tokio::spawn(run_ed2k_listener(Ed2kListenerOptions {
+            cancel: cancel.clone(),
             egress_route: network.egress_route.clone(),
             listener: Arc::clone(&ed2k_listener),
             dht: dht.clone(),
@@ -784,7 +969,6 @@ impl EmulebbCore {
             secure_ident: Arc::clone(&network.secure_ident),
             transfer_runtime: Arc::clone(&self.ed2k_transfers),
             hello_identity: hello_identity.clone(),
-            shutdown: Arc::clone(&shutdown),
             ip_filter: network.ip_filter.clone(),
             reachability: self.ed2k_reachability.clone(),
             buddy_registry: buddy_registry.clone(),
@@ -797,7 +981,7 @@ impl EmulebbCore {
                 u64::from(network.ed2k.tcp_error_flooder_interval_minutes).saturating_mul(60),
             ),
             tcp_error_flooder_threshold: network.ed2k.tcp_error_flooder_threshold,
-        })));
+        }));
         // Learned public-IP cell (eMule theApp public IP), shared by the server
         // loop (sets it from OP_IDCHANGE) and the UDP reask loop (obfuscation key).
         let ed2k_public_ip = self.ed2k_reachability.clone();
@@ -883,29 +1067,29 @@ impl EmulebbCore {
             // Public-IP fallback (H2): the reask obfuscation key is our public IP
             // (eMule EncryptSendClient). It is normally learned from the server
             // (OP_IDCHANGE), but in Kad-only / pre-connect / LowID it is unknown,
-            // which would block obfuscated reasks. STUN-probe the data-plane egress
-            // and fill it only when still unknown (set_if_unset), so the server
-            // path keeps precedence (eMule GetPublicIP order: server, then Kad/STUN).
+            // which would block obfuscated reasks. Refresh the expiring STUN
+            // observation independently so live server evidence keeps precedence.
             if enable_udp_reask || kad_network_enabled {
                 tasks.push(tokio::spawn(run_ed2k_public_ip_probe(
                     emulebb_ed2k::networking::EgressBinding::new(
                         network.bind_ip,
                         network.egress_route.clone(),
                     ),
+                    self.vpn_guard_egress.subscribe(),
                     ed2k_public_ip.clone(),
                     reachability_writer.clone(),
                     Arc::clone(&shutdown),
                 )));
             }
-            // One-shot NAT-type health signal (STUN mapping-behavior): logs whether
-            // our advertised UDP port will match what peers observe (cone) or is
-            // fragile (symmetric). Informational; reask degrades to TCP either way.
+            // Sample the outbound UDP endpoint seen by two STUN destinations.
+            // The ephemeral socket does not establish reachability for a listener.
             if enable_udp_reask {
-                tasks.push(tokio::spawn(run_ed2k_nat_type_probe(
+                tasks.push(tokio::spawn(run_ed2k_stun_mapping_sample(
                     emulebb_ed2k::networking::EgressBinding::new(
                         network.bind_ip,
                         network.egress_route.clone(),
                     ),
+                    network.ed2k.dns.clone(),
                     Arc::clone(&shutdown),
                 )));
             }
@@ -946,30 +1130,56 @@ impl EmulebbCore {
                         dht: dht.clone(),
                         ed2k_listener: Arc::clone(&ed2k_listener),
                         kad_firewall: Arc::clone(&kad_firewall),
+                        reachability: self.ed2k_reachability.clone(),
                         network: network.clone(),
                         shutdown: Arc::clone(&shutdown),
                     },
                 ),
             ));
         }
+        if let Some(registration) = &vpn_registration {
+            let mut abort_handles = Vec::with_capacity(tasks.len() + 1);
+            abort_handles.push(server_task.abort_handle());
+            abort_handles.extend(tasks.iter().map(|task| task.abort_handle()));
+            let installed = registration.install_io(vpn_guard::GuardedP2pIo {
+                dht: dht.clone(),
+                shutdown: Arc::clone(&shutdown),
+                tasks: abort_handles,
+                reachability: Arc::clone(&reachability),
+                nat: Arc::clone(&nat),
+                downloads: Arc::clone(&self.ed2k_download_tasks),
+            });
+            if !installed {
+                listener_task.abort();
+                server_task.abort();
+                anyhow::bail!("P2P startup no longer admitted");
+            }
+        } else {
+            self.ed2k_download_tasks.start();
+        }
+        pending_dht.0.take();
         *runtime_guard = Some(Ed2kRuntime {
+            local_endpoints: Some(local_endpoints),
             search_handle,
             server_state,
             server_control,
             dht,
             callback_sessions,
             kad_persistence_finished: false,
+            kad_publish_cache_checkpoint,
             kad_firewall: Arc::clone(&kad_firewall),
             reachability,
             nat,
             shutdown,
+            listener_task: Some((cancel.clone(), listener_task)),
+            vpn_registration,
             server_connect_plan,
             server_task,
             kad_firewall_recheck,
             tasks: std::mem::take(&mut tasks.0),
         });
+        self.ed2k_startup.lock().take();
         kad_handoff.commit();
-        self.ed2k_download_tasks.start();
         drop(runtime_guard);
         self.start_download_scheduler();
         self.queue_ed2k_shared_catalog_publish();
@@ -996,8 +1206,82 @@ impl EmulebbCore {
             .context("timed out waiting for ED2K server session retirement")?
             .context("failed to retire ED2K server session")?;
         }
+        self.cancel_p2p_startup();
         drop(runtime_guard);
         Ok(self.ed2k_status().await)
+    }
+
+    fn cancel_p2p_startup(&self) {
+        self.ed2k_stop_generation.fetch_add(1, Ordering::Release);
+        self.vpn_guard_egress.send_modify(|_| {});
+        if let Some(startup) = self.ed2k_startup.lock().as_ref() {
+            startup.cancel.cancel();
+        }
+    }
+
+    /// Drain the exact retired generation after its socket and task fence has closed.
+    pub(crate) async fn retire_vpn_guard_runtime(&self, cancel: &Arc<CancellationToken>) {
+        let _startup = self.ed2k_startup_serial.lock().await;
+        let mut runtime = {
+            let mut slot = self.ed2k_runtime.lock().await;
+            if !slot.as_ref().is_some_and(|runtime| {
+                runtime
+                    .vpn_registration
+                    .as_ref()
+                    .is_some_and(|guard| guard.owns(cancel))
+            }) {
+                return;
+            }
+            slot.take().expect("verified the retiring runtime")
+        };
+        let _abort_listener = AbortNetworkOnDrop(
+            runtime
+                .listener_task
+                .iter()
+                .map(|(_, task)| task.abort_handle())
+                .collect(),
+        );
+        *self.ed2k_reask_handle.lock().unwrap() = None;
+        self.state.lock().await.kad_running = false;
+        tracing::warn!("VPN Guard retired the shared P2P runtime");
+
+        drain_p2p_listener(runtime.listener_task.take()).await;
+        let _ = (&mut runtime.server_task).await;
+        for task in std::mem::take(&mut runtime.tasks) {
+            let _ = task.await;
+        }
+
+        // Snapshot after senders have stopped while the retired DHT still owns
+        // routing data. A failed snapshot must not skip NAT or task cleanup.
+        if !runtime.kad_persistence_finished
+            && let Err(error) = self.finish_runtime_kad_persistence(&runtime).await
+        {
+            tracing::warn!(%error, "failed to persist Kad during VPN Guard retirement");
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), runtime.nat.stop()).await;
+        self.finish_disconnected_download_tasks().await;
+    }
+
+    async fn finish_runtime_kad_persistence(&self, runtime: &Ed2kRuntime) -> Result<()> {
+        let persistence = self
+            .persistence_owner
+            .owner(&self.metadata_store, &self.state)?;
+        let publish_result = if let (Some(checkpoint), Some(local_store)) =
+            (&runtime.kad_publish_cache_checkpoint, &self.kad_local_store)
+        {
+            checkpoint.finish(local_store, &persistence).await
+        } else {
+            Ok(())
+        };
+        // WHY: A publish-cache failure must leave routing its own final save attempt.
+        let routing_result = persistence.finish_kad(&runtime.dht).await;
+        if let Err(error) = routing_result {
+            if let Err(cache_error) = publish_result {
+                tracing::warn!(%cache_error, "Kad publish cache final checkpoint failed");
+            }
+            return Err(error.into());
+        }
+        publish_result
     }
 
     /// Finish the final Kad snapshot while its source runtime is still owned.
@@ -1006,18 +1290,22 @@ impl EmulebbCore {
         if let Some(runtime) = runtime.as_mut()
             && !runtime.kad_persistence_finished
         {
-            let persistence = self
-                .persistence_owner
-                .owner(&self.metadata_store, &self.state)?;
-            persistence.finish_kad(&runtime.dht).await?;
+            self.finish_runtime_kad_persistence(runtime).await?;
             runtime.kad_persistence_finished = true;
         }
         Ok(())
     }
 
     pub async fn disconnect_ed2k(&self) -> Result<NetworkStatus> {
-        self.finish_kad_persistence().await?;
-        self.disconnect_ed2k_after_persistence().await
+        let core = self.clone();
+        // WHY: Once final persistence seals admission, the runtime must retire
+        // even if the save fails or the caller stops waiting.
+        tokio::spawn(async move {
+            let persisted = core.finish_kad_persistence().await;
+            let disconnected = core.disconnect_ed2k_after_persistence().await;
+            persisted.and(disconnected)
+        })
+        .await?
     }
 
     /// Stop network tasks during daemon exit even if the final snapshot failed.
@@ -1025,29 +1313,55 @@ impl EmulebbCore {
         // Drop the reask detach handle so post-disconnect downloads stay on TCP
         // and the closed command channel lets the (aborted) loop wind down.
         *self.ed2k_reask_handle.lock().unwrap() = None;
-        if let Some(mut runtime) = self.ed2k_runtime.lock().await.take() {
-            let mut handles = Vec::with_capacity(runtime.tasks.len() + 1);
+        let runtime = {
+            let mut slot = self.ed2k_runtime.lock().await;
+            self.cancel_p2p_startup();
+            slot.take()
+        };
+        if let Some(runtime) = runtime {
+            let mut handles = Vec::with_capacity(runtime.tasks.len() + 2);
             handles.push(runtime.server_task.abort_handle());
             handles.extend(runtime.tasks.iter().map(|task| task.abort_handle()));
+            handles.extend(
+                runtime
+                    .listener_task
+                    .iter()
+                    .map(|(_, task)| task.abort_handle()),
+            );
             let _abort_on_drop = AbortNetworkOnDrop(handles);
-            runtime.reachability.retire();
+            runtime.reachability.lock().retire();
             runtime.shutdown.store(true, Ordering::SeqCst);
+            self.ed2k_download_tasks.quiesce_now();
+            runtime.dht.close_transport();
+            if let Some((cancel, _)) = &runtime.listener_task {
+                cancel.cancel();
+            }
             runtime.server_control.wake_supervisor();
             let Ed2kRuntime {
                 server_task,
                 tasks,
+                listener_task,
+                vpn_registration: _vpn_registration,
                 nat,
                 ..
             } = runtime;
+            for task in &tasks {
+                task.abort();
+            }
+            drain_p2p_listener(listener_task).await;
             retire_ed2k_server_task(server_task).await;
             for task in tasks {
-                task.abort();
                 let _ = task.await;
             }
             // WHY: REST disconnect must not hang behind network cleanup after a failed
             // server dial; the runtime has already been removed and tasks aborted.
             let _ = tokio::time::timeout(Duration::from_secs(2), nat.stop()).await;
         }
+        self.finish_disconnected_download_tasks().await;
+        Ok(self.ed2k_status().await)
+    }
+
+    async fn finish_disconnected_download_tasks(&self) {
         self.ed2k_download_tasks
             .stop_and_drain(self.ed2k_transfers.checkpoint_dirty_download_progress())
             .await;
@@ -1060,7 +1374,6 @@ impl EmulebbCore {
                 state.active_download_peer_endpoints.remove(&endpoint);
             }
         }
-        Ok(self.ed2k_status().await)
     }
 }
 
@@ -1093,8 +1406,8 @@ mod ed2k_startup_candidate_tests {
     };
 
     use emulebb_ed2k::{
-        MappedEndpoint, MappingExposure, MappingSpec, NatConfig, NatStatus, PCP_NATPMP_BACKEND,
-        PortMappingProvider, TransportProtocol,
+        MappedEndpoint, MappingExposure, MappingLease, MappingSpec, NatBackend, NatConfig,
+        NatStatus, PortMappingProvider, TransportProtocol,
     };
 
     use super::*;
@@ -1112,8 +1425,8 @@ mod ed2k_startup_candidate_tests {
     }
 
     impl PortMappingProvider for StartupProvider {
-        fn name(&self) -> &'static str {
-            PCP_NATPMP_BACKEND
+        fn backend(&self) -> NatBackend {
+            NatBackend::PcpNatpmp
         }
 
         fn reconcile<'life0, 'life1, 'life2, 'async_trait>(
@@ -1131,7 +1444,7 @@ mod ed2k_startup_candidate_tests {
             Box::pin(async move {
                 let mut status = status.write().await;
                 status.enabled = true;
-                status.backend = Some(PCP_NATPMP_BACKEND.to_string());
+                status.backend = Some(NatBackend::PcpNatpmp);
                 status.mappings = mappings
                     .iter()
                     .map(|mapping| MappedEndpoint {
@@ -1139,24 +1452,23 @@ mod ed2k_startup_candidate_tests {
                         protocol: mapping.protocol,
                         local_addr: mapping.local_addr,
                         external_addr: mapping.local_addr,
-                        lease_expires_in_secs: config.lease_duration_secs,
-                        backend: PCP_NATPMP_BACKEND.to_string(),
+                        lease: MappingLease::finite(Duration::from_secs(
+                            config.lease_duration_secs.into(),
+                        )),
+                        backend: NatBackend::PcpNatpmp,
                     })
                     .collect();
                 Ok(())
             })
         }
 
-        fn release<'life0, 'life1, 'life2, 'async_trait>(
+        fn release<'life0, 'life1, 'async_trait>(
             &'life0 self,
             _config: &'life1 NatConfig,
-            _mappings: &'life2 [MappedEndpoint],
-            _status: Arc<RwLock<NatStatus>>,
         ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'async_trait>>
         where
             'life0: 'async_trait,
             'life1: 'async_trait,
-            'life2: 'async_trait,
             Self: 'async_trait,
         {
             Box::pin(async move {
@@ -1174,7 +1486,7 @@ mod ed2k_startup_candidate_tests {
         let nat = Arc::new(
             NatManagerBuilder::new(NatConfig {
                 enabled: true,
-                backend_order: vec![PCP_NATPMP_BACKEND.to_string()],
+                backend_order: vec![NatBackend::PcpNatpmp],
                 lease_duration_secs: 3_600,
                 ..NatConfig::default()
             })
@@ -1190,11 +1502,14 @@ mod ed2k_startup_candidate_tests {
         );
         let reachability_authority = ReachabilityRuntimeAuthority::new();
         let reachability = reachability_authority.reader();
-        let candidate = Ed2kStartupCandidate::new(nat, &reachability_authority);
+        let candidate = Ed2kStartupCandidate::new(nat, reachability_authority.begin_runtime());
         let reachability_writer = candidate.reachability_writer();
         candidate.nat().start().await.unwrap();
         reachability_writer.set_fallback_public_ip(Ipv4Addr::new(203, 0, 113, 10));
-        reachability_writer.set_nat_mapped_ports(Some(46_620), Some(46_630));
+        reachability_writer.set_nat_mapped_ports(
+            emulebb_ed2k::reachability::NatPortGrant::new(46_620, None),
+            emulebb_ed2k::reachability::NatPortGrant::new(46_630, None),
+        );
         reachability_writer.set_peer_confirmed_udp_port(46_640);
 
         let error = candidate
@@ -1218,8 +1533,10 @@ mod ed2k_startup_candidate_tests {
         let reachability_authority = ReachabilityRuntimeAuthority::new();
         let reachability = reachability_authority.reader();
 
-        let first =
-            Ed2kStartupCandidate::new(Arc::new(NatManager::default()), &reachability_authority);
+        let first = Ed2kStartupCandidate::new(
+            Arc::new(NatManager::default()),
+            reachability_authority.begin_runtime(),
+        );
         let first_writer = first.reachability_writer();
         first_writer.set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 10));
         let (_first_nat, first_lease) = first.install();
@@ -1230,8 +1547,10 @@ mod ed2k_startup_candidate_tests {
             first_writer.set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 11))
         });
 
-        let second =
-            Ed2kStartupCandidate::new(Arc::new(NatManager::default()), &reachability_authority);
+        let second = Ed2kStartupCandidate::new(
+            Arc::new(NatManager::default()),
+            reachability_authority.begin_runtime(),
+        );
         let second_writer = second.reachability_writer();
         second_writer.set_fallback_public_ip(Ipv4Addr::new(198, 51, 100, 20));
         let (_second_nat, _second_lease) = second.install();
@@ -1265,20 +1584,35 @@ mod ed2k_startup_candidate_tests {
 }
 
 #[cfg(test)]
-mod client_state_prune_tests {
+mod ban_prune_tests {
     use super::*;
     use emulebb_ed2k::ban_store::{BanStore, BanStoreRetainedCounts, CLIENT_BAN_TIME};
-    use emulebb_ed2k::tracked_client_identity::{
-        TrackedClientIdentityObservation, TrackedClientIdentityStore,
-    };
+
+    #[test]
+    fn kad_ip_policy_observes_filter_reload_and_shared_bans() {
+        let filters = emulebb_ed2k::ipfilter::IpFilter::default();
+        let bans = Arc::new(BanStore::new());
+        let policy = kad_ip_filter(filters.clone(), Arc::clone(&bans));
+        let ip = Ipv4Addr::new(192, 0, 2, 10);
+        assert!(!policy(ip));
+
+        filters.reload_from("192.0.2.10 - 192.0.2.10 , 0 , Example", 127);
+        assert!(policy(ip));
+        filters.reload_from("", 127);
+        assert!(!policy(ip));
+
+        bans.ban(Some(ip), None);
+        assert!(policy(ip));
+        bans.unban(Some(ip), None);
+        assert!(!policy(ip));
+    }
 
     #[tokio::test]
-    async fn client_state_prune_loop_reclaims_expired_entries_and_honors_shutdown() {
+    async fn ban_prune_loop_reclaims_expired_entries_and_honors_shutdown() {
         const EXPIRED_HASH: [u8; 16] = [1; 16];
         const FRESH_HASH: [u8; 16] = [2; 16];
 
         let ban_store = Arc::new(BanStore::new());
-        let tracked_client_identities = Arc::new(TrackedClientIdentityStore::new());
         let start = std::time::Instant::now();
         let expired_ip = Ipv4Addr::new(192, 0, 2, 10);
         let fresh_ip = Ipv4Addr::new(192, 0, 2, 11);
@@ -1289,32 +1623,17 @@ mod client_state_prune_tests {
             start + CLIENT_BAN_TIME - Duration::from_secs(10),
         );
         assert_eq!(
-            tracked_client_identities.observe_at(expired_ip, 4_662, EXPIRED_HASH, start),
-            TrackedClientIdentityObservation::FirstSeen
-        );
-        assert_eq!(
-            tracked_client_identities.observe_at(
-                fresh_ip,
-                4_662,
-                FRESH_HASH,
-                start + CLIENT_BAN_TIME - Duration::from_secs(10),
-            ),
-            TrackedClientIdentityObservation::FirstSeen
-        );
-        assert_eq!(
             ban_store.retained_entry_counts(),
             BanStoreRetainedCounts {
                 ip: 2,
                 user_hash: 2,
             }
         );
-        assert_eq!(tracked_client_identities.retained_entry_count(), 2);
 
         let prune_at = start + CLIENT_BAN_TIME + Duration::from_secs(1);
         let shutdown = Arc::new(AtomicBool::new(false));
-        let handle = tokio::spawn(run_ed2k_client_state_prune_loop_with_clock(
+        let handle = tokio::spawn(run_ed2k_ban_prune_loop_with_clock(
             Arc::clone(&ban_store),
-            Arc::clone(&tracked_client_identities),
             Arc::clone(&shutdown),
             Duration::from_millis(5),
             move || prune_at,
@@ -1327,7 +1646,6 @@ mod client_state_prune_tests {
                         ip: 1,
                         user_hash: 1,
                     })
-                    && tracked_client_identities.retained_entry_count() == 1
                 {
                     break;
                 }
@@ -1335,23 +1653,15 @@ mod client_state_prune_tests {
             }
         })
         .await
-        .expect("client-state prune loop did not reclaim expired entries");
+        .expect("ban prune loop did not reclaim expired entries");
 
         assert!(!ban_store.is_banned_at(Some(expired_ip), Some(&EXPIRED_HASH), prune_at));
         assert!(ban_store.is_banned_at(Some(fresh_ip), Some(&FRESH_HASH), prune_at));
-        assert_eq!(
-            tracked_client_identities.observe_at(fresh_ip, 4_662, EXPIRED_HASH, prune_at),
-            TrackedClientIdentityObservation::Changed
-        );
-        assert_eq!(
-            tracked_client_identities.observe_at(expired_ip, 4_662, FRESH_HASH, prune_at),
-            TrackedClientIdentityObservation::FirstSeen
-        );
         assert!(!handle.is_finished());
         shutdown.store(true, Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
-            .expect("client-state prune loop did not stop on shutdown")
-            .expect("client-state prune loop panicked");
+            .expect("ban prune loop did not stop on shutdown")
+            .expect("ban prune loop panicked");
     }
 }

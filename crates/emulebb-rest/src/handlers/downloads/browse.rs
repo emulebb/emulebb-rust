@@ -1,4 +1,5 @@
 use super::*;
+use crate::ErrorCode;
 use axum::extract::RawQuery;
 use emulebb_core::{DownloadJobQuery, DownloadJobView};
 
@@ -37,10 +38,21 @@ pub(crate) async fn downloads(State(state): State<RestState>, RawQuery(raw): Raw
     {
         return invalid("category must be a valid category name");
     }
-    let scope = format!(
-        "downloads:{view_name}:{}",
-        query.category.as_deref().unwrap_or("").to_ascii_lowercase()
-    );
+    let category_id = match query.category {
+        None => None,
+        Some(name) => match state.core.category_by_name(&name).await {
+            Ok(Some(category)) => Some(category.id),
+            Ok(None) if paging.cursor.is_some() => return invalid_cursor(),
+            Ok(None) => return page(Vec::<emulebb_core::DownloadSummary>::new(), None, false),
+            Err(error) => return super::super::persistence::persistence_error(error),
+        },
+    };
+    // Category names can be reused after deletion. Bind a continuation to
+    // the ID of the saved category it was issued for.
+    let scope = match category_id {
+        Some(id) => format!("downloads:{view_name}:category:{id}"),
+        None => format!("downloads:{view_name}:"),
+    };
     let before = match paging.boundary(&scope) {
         Ok(None) => None,
         Ok(Some(value)) => match i64::try_from(value)
@@ -48,17 +60,9 @@ pub(crate) async fn downloads(State(state): State<RestState>, RawQuery(raw): Raw
             .and_then(|value| JobId::new(value).ok())
         {
             Some(id) => Some(id),
-            None => return invalid("cursor is invalid for this collection"),
+            None => return invalid_cursor(),
         },
         Err(error) => return *error,
-    };
-    let category_id = match query.category {
-        None => None,
-        Some(name) => match state.core.category_by_name(&name).await {
-            Ok(Some(category)) => Some(category.id),
-            Ok(None) => return page(Vec::<emulebb_core::DownloadSummary>::new(), None, false),
-            Err(error) => return super::super::persistence::persistence_error(error),
-        },
     };
     match state
         .core
@@ -107,7 +111,7 @@ async fn evidence(
     if kind == "parts" {
         let after = match after.map(u32::try_from).transpose() {
             Ok(value) => value,
-            Err(_) => return invalid("cursor is invalid for this collection"),
+            Err(_) => return invalid_cursor(),
         };
         return match state.core.download_parts_page(id, after, limit).await {
             Ok(Some(value)) => page(
@@ -123,7 +127,7 @@ async fn evidence(
     }
     let after = match i64::try_from(after.unwrap_or(0)) {
         Ok(value) => value,
-        Err(_) => return invalid("cursor is invalid for this collection"),
+        Err(_) => return invalid_cursor(),
     };
     if kind == "sources" {
         return match state.core.download_sources_page(id, after, limit).await {
@@ -183,7 +187,7 @@ pub(crate) async fn download_source(
         Ok(Some(value)) => item(StatusCode::OK, &*value),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
-            "NOT_FOUND",
+            ErrorCode::NotFound,
             "download source not found",
         )
         .into_response(),

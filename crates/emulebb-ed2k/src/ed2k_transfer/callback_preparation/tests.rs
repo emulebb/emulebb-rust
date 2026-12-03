@@ -156,7 +156,8 @@ async fn one_shot_admission_releases_preparation_capacity_and_waits_for_completi
                 peer: "192.0.2.10:4662".parse().unwrap(),
                 user_hash: [0x49; 16],
                 file_name: None,
-                available_parts: vec![true],
+                available_parts: Arc::new(vec![true]),
+                observed_at: std::time::Instant::now(),
             },
         ))
         .unwrap();
@@ -166,17 +167,20 @@ async fn one_shot_admission_releases_preparation_capacity_and_waits_for_completi
     ));
     assert!(
         owner
-            .start(JobToken {
-                job_id: emulebb_metadata::JobId::new(99).unwrap(),
-                ..download.job_token
-            })
+            .start(
+                JobToken {
+                    job_id: emulebb_metadata::JobId::new(99).unwrap(),
+                    ..download.job_token
+                },
+                None
+            )
             .is_err()
     );
-    owner.start(download.job_token).unwrap();
-    assert!(owner.start(download.job_token).is_err());
+    owner.start(download.job_token, None).unwrap();
+    assert!(owner.start(download.job_token, None).is_err());
     assert_eq!(
         session.admit(&runtime).await.unwrap(),
-        Some(download.job_token)
+        Some((download.job_token, None))
     );
     let first = runtime
         .prepare_callback_download(download.clone(), Duration::from_secs(3))

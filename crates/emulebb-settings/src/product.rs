@@ -60,6 +60,12 @@ impl<T: Clone + Eq> SavedValue<T> {
         };
         self.value = value;
     }
+    fn custom_override(&self) -> PartialValue<T> {
+        match self.mode {
+            ValueMode::Default => PartialValue::Unchanged,
+            ValueMode::Custom => PartialValue::Set(self.value.clone()),
+        }
+    }
     fn resolve(&mut self, default: &T) {
         if self.mode == ValueMode::Default {
             self.value.clone_from(default);
@@ -94,17 +100,66 @@ impl<T: Serialize> Serialize for PartialValue<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NatBackend {
     PcpNatpmp,
     Upnp,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+
+impl NatBackend {
+    const ALL: [Self; 2] = [Self::PcpNatpmp, Self::Upnp];
+    pub const DEFAULT_ORDER: [Self; 2] = [Self::Upnp, Self::PcpNatpmp];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PcpNatpmp => "pcp-natpmp",
+            Self::Upnp => "upnp",
+        }
+    }
+}
+
+impl fmt::Display for NatBackend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for NatBackend {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|backend| backend.as_str() == value)
+            .ok_or("invalid NAT backend")
+    }
+}
+
+impl Serialize for NatBackend {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for NatBackend {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VpnMode {
+    #[default]
     Off,
     Block,
+}
+
+impl VpnMode {
+    pub const fn is_blocking(self) -> bool {
+        matches!(self, Self::Block)
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -164,7 +219,7 @@ pub enum Rule {
 impl Rule {
     fn list_bounds(self) -> Option<(usize, usize)> {
         match self {
-            Self::NatBackends => Some((1, 2)),
+            Self::NatBackends => Some((1, NatBackend::ALL.len())),
             Self::DnsServers => Some((0, 8)),
             Self::Ipv4Cidrs => Some((0, 256)),
             _ => None,
@@ -253,17 +308,49 @@ impl<'de> Deserialize<'de> for SettingKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationCode {
+    InvalidType,
+    InvalidValue,
+    Dependency,
+    Required,
+}
+
+impl ValidationCode {
+    const ALL: [Self; 4] = [
+        Self::InvalidType,
+        Self::InvalidValue,
+        Self::Dependency,
+        Self::Required,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidType => "invalid-type",
+            Self::InvalidValue => "invalid-value",
+            Self::Dependency => "dependency",
+            Self::Required => "required",
+        }
+    }
+}
+
+impl Serialize for ValidationCode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ValidationIssue {
-    pub key: &'static str,
-    pub code: &'static str,
+    pub key: SettingKey,
+    pub code: ValidationCode,
     pub message: &'static str,
 }
 fn issue(
     issues: &mut Vec<ValidationIssue>,
-    key: &'static str,
-    code: &'static str,
+    key: SettingKey,
+    code: ValidationCode,
     message: &'static str,
 ) {
     if !issues.iter().any(|issue| issue.key == key) {
@@ -273,9 +360,52 @@ fn issue(
 fn unicast(ip: Ipv4Addr) -> bool {
     !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
 }
+/// Validate that every address in a configured VPN allowlist range is public IPv4.
+pub fn is_public_ipv4_range_only(network: &Ipv4Net) -> bool {
+    let non_public = [
+        (0x0000_0000, 8),
+        (0x0a00_0000, 8),
+        (0x6440_0000, 10),
+        (0x7f00_0000, 8),
+        (0xa9fe_0000, 16),
+        (0xac10_0000, 12),
+        (0xc000_0000, 24),
+        (0xc000_0200, 24),
+        (0xc0a8_0000, 16),
+        (0xc612_0000, 15),
+        (0xc633_6400, 24),
+        (0xcb00_7100, 24),
+        (0xe000_0000, 4),
+        (0xffff_ffff, 32),
+    ];
+    non_public.iter().all(|(base, prefix)| {
+        !ipv4_ranges_overlap(
+            u32::from(network.network()),
+            network.prefix_len(),
+            *base,
+            *prefix,
+        )
+    })
+}
+
+fn ipv4_ranges_overlap(
+    first_base: u32,
+    first_prefix: u8,
+    second_base: u32,
+    second_prefix: u8,
+) -> bool {
+    let shared_prefix = first_prefix.min(second_prefix);
+    let mask = if shared_prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(shared_prefix))
+    };
+    (first_base & mask) == (second_base & mask)
+}
+
 fn validate_field<T: SettingType>(
     value: &T,
-    key: &'static str,
+    key: SettingKey,
     rule: Rule,
     issues: &mut Vec<ValidationIssue>,
 ) {
@@ -283,7 +413,7 @@ fn validate_field<T: SettingType>(
         issue(
             issues,
             key,
-            "invalid-value",
+            ValidationCode::InvalidValue,
             "Value cannot be represented as UTF-8 JSON.",
         );
         return;
@@ -315,7 +445,12 @@ fn validate_field<T: SettingType>(
             .is_some_and(unicast),
         Rule::DnsServers | Rule::NatBackends | Rule::Ipv4Cidrs => {
             let Some(items) = value.as_array() else {
-                issue(issues, key, "invalid-value", "Expected a typed list.");
+                issue(
+                    issues,
+                    key,
+                    ValidationCode::InvalidValue,
+                    "Expected a typed list.",
+                );
                 return;
             };
             let (min, max) = rule.list_bounds().expect("list rule has bounds");
@@ -331,9 +466,9 @@ fn validate_field<T: SettingType>(
                             Rule::DnsServers => item
                                 .parse::<SocketAddrV4>()
                                 .is_ok_and(|addr| unicast(*addr.ip()) && addr.port() != 0),
-                            Rule::Ipv4Cidrs => item
-                                .parse::<Ipv4Net>()
-                                .is_ok_and(|net| net.addr() == net.network()),
+                            Rule::Ipv4Cidrs => item.parse::<Ipv4Net>().is_ok_and(|net| {
+                                net.addr() == net.network() && is_public_ipv4_range_only(&net)
+                            }),
                             _ => true,
                         }
                 })
@@ -343,7 +478,7 @@ fn validate_field<T: SettingType>(
         issue(
             issues,
             key,
-            "invalid-value",
+            ValidationCode::InvalidValue,
             match rule {
                 Rule::Integer { .. } => "Value is outside the supported integer range or step.",
                 Rule::Text { .. } => {
@@ -355,7 +490,7 @@ fn validate_field<T: SettingType>(
                     "Use at most eight distinct unicast IPv4 resolvers with nonzero ports."
                 }
                 Rule::NatBackends => "Select one or two distinct supported NAT backends.",
-                Rule::Ipv4Cidrs => "Use at most 256 distinct canonical IPv4 CIDRs.",
+                Rule::Ipv4Cidrs => "Use at most 256 distinct canonical public IPv4 CIDRs.",
                 _ => "Value is invalid.",
             },
         );
@@ -386,7 +521,13 @@ impl fmt::Display for SettingsError {
             Self::Validation(issues) => {
                 f.write_str("Settings validation failed:")?;
                 for issue in issues {
-                    write!(f, "\n{} [{}]: {}", issue.key, issue.code, issue.message)?;
+                    write!(
+                        f,
+                        "\n{} [{}]: {}",
+                        issue.key.as_str(),
+                        issue.code.as_str(),
+                        issue.message
+                    )?;
                 }
                 return Ok(());
             }
@@ -409,25 +550,28 @@ impl SettingsValues {
         let mut issues = Vec::new();
         self.validate_fields(&mut issues);
         let cap = self.network.connections.max_connections;
+        let cap_valid = !issues
+            .iter()
+            .any(|issue| issue.key == NetworkConnectionsValues::MAX_CONNECTIONS);
         for (key, value) in [
             (
-                "network.connections.maxHalfOpenConnections",
+                NetworkConnectionsValues::MAX_HALF_OPEN_CONNECTIONS,
                 self.network.connections.max_half_open_connections,
             ),
             (
-                "transfers.maxParallelDownloadPeers",
+                TransfersValues::MAX_PARALLEL_DOWNLOAD_PEERS,
                 self.transfers.max_parallel_download_peers,
             ),
             (
-                "transfers.upload.baseSlots",
+                TransfersUploadValues::BASE_SLOTS,
                 self.transfers.upload.base_slots,
             ),
         ] {
-            if cap > 0 && cap <= i32::MAX as u32 && value > cap {
+            if cap_valid && value > cap {
                 issue(
                     &mut issues,
                     key,
-                    "dependency",
+                    ValidationCode::Dependency,
                     "Value must not exceed the connection cap.",
                 );
             }
@@ -437,8 +581,8 @@ impl SettingsValues {
         {
             issue(
                 &mut issues,
-                "network.hostnameLookup.dnsServers",
-                "required",
+                NetworkHostnameLookupValues::DNS_SERVERS,
+                ValidationCode::Required,
                 "Hostname lookup requires a configured resolver.",
             );
         }
@@ -448,16 +592,16 @@ impl SettingsValues {
         {
             issue(
                 &mut issues,
-                "security.vpnGuard.mode",
-                "dependency",
+                SecurityVpnGuardValues::MODE,
+                ValidationCode::Dependency,
                 "Blocking VPN guard requires an explicit bind address or interface.",
             );
         }
         if self.security.ip_filter.enabled && self.security.ip_filter.file_path.is_none() {
             issue(
                 &mut issues,
-                "security.ipFilter.filePath",
-                "required",
+                SecurityIpFilterValues::FILE_PATH,
+                ValidationCode::Required,
                 "Enabled IP filtering requires a source path.",
             );
         }
@@ -522,32 +666,43 @@ impl SavedSettings {
         candidate.check()?;
         Ok(candidate)
     }
-    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, SettingsError> {
-        Self::decode(bytes)?.resolved()
-    }
-    /// Decode only the current complete typed shape. Explicit edit callers must
-    /// validate their resulting candidate, so they can fix a combination made
-    /// invalid by default resolution. Runtime readers use from_json_bytes.
-    pub fn decode(bytes: &[u8]) -> Result<Self, SettingsError> {
+    /// Read typed custom overrides and derive the complete saved view.
+    /// Explicit edits validate the resulting candidate so they can restore a
+    /// combination that became invalid when a compiled default changed.
+    pub fn decode_overrides(bytes: &[u8]) -> Result<Self, SettingsError> {
         if bytes.len() > MAX_SAVED_BYTES {
             return Err(SettingsError::DocumentTooLarge);
         }
-        serde_json::from_slice(bytes).map_err(|_| SettingsError::InvalidDocument)
+        let overrides: SettingsPartial =
+            serde_json::from_slice(bytes).map_err(|_| SettingsError::InvalidDocument)?;
+        let mut saved = Self::default();
+        saved.apply_overrides(overrides);
+        Ok(saved)
     }
+
+    /// Encode the durable document, omitting default leaves and empty groups.
+    pub fn to_overrides_json_bytes(&self) -> Result<Vec<u8>, SettingsError> {
+        encode_settings_document(&self.custom_overrides())
+    }
+
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, SettingsError> {
-        let mut writer = LimitedJson {
-            bytes: Vec::new(),
-            exceeded: false,
-        };
-        if serde_json::to_writer(&mut writer, self).is_err() {
-            return Err(if writer.exceeded {
-                SettingsError::DocumentTooLarge
-            } else {
-                SettingsError::InvalidDocument
-            });
-        }
-        Ok(writer.bytes)
+        encode_settings_document(self)
     }
+}
+
+fn encode_settings_document(document: &impl Serialize) -> Result<Vec<u8>, SettingsError> {
+    let mut writer = LimitedJson {
+        bytes: Vec::new(),
+        exceeded: false,
+    };
+    if serde_json::to_writer(&mut writer, document).is_err() {
+        return Err(if writer.exceeded {
+            SettingsError::DocumentTooLarge
+        } else {
+            SettingsError::InvalidDocument
+        });
+    }
+    Ok(writer.bytes)
 }
 struct LimitedJson {
     bytes: Vec<u8>,

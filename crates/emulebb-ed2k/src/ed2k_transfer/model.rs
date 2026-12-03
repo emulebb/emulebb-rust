@@ -7,6 +7,7 @@ use std::{
 };
 
 use emulebb_kad_proto::Ed2kHash;
+use emulebb_metadata::Ed2kAichRootOrigin;
 use emulebb_metadata::{
     DownloadIntent, JobToken, NativeFileFingerprint, NativeFileIdentity, NativeFileTimestamp,
     NativePath,
@@ -452,37 +453,6 @@ impl From<&Ed2kResumeManifest> for Ed2kFileServingView {
                 } else {
                     download.md4_hashset_acquired && !download.verified_ranges.is_empty()
                 },
-        }
-    }
-}
-
-/// Provenance of an accepted AICH master, separate from acquired part hashes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Ed2kAichRootOrigin {
-    LocalComputed,
-    OperatorLink,
-    StockImport,
-    NetworkConsensus,
-}
-
-impl Ed2kAichRootOrigin {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::LocalComputed => "local_computed",
-            Self::OperatorLink => "operator_link",
-            Self::StockImport => "stock_import",
-            Self::NetworkConsensus => "network_consensus",
-        }
-    }
-
-    pub(super) fn parse(value: &str) -> anyhow::Result<Self> {
-        match value {
-            "local_computed" => Ok(Self::LocalComputed),
-            "operator_link" => Ok(Self::OperatorLink),
-            "stock_import" => Ok(Self::StockImport),
-            "network_consensus" => Ok(Self::NetworkConsensus),
-            _ => anyhow::bail!("invalid accepted AICH origin {value:?}"),
         }
     }
 }

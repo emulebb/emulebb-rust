@@ -236,18 +236,20 @@ async fn run_kad_udp_firewall_check_round(
             sender_udp_key: dht.verify_key_for_ip(helper.ip),
         };
         let helper_addr = SocketAddr::new(helper_ip, helper.tcp_port);
-        let request_send = request_udp_firewall_check(
-            Some(dht.clone()),
-            emulebb_ed2k::networking::EgressBinding::new(
-                network.bind_ip,
-                network.egress_route.clone(),
-            ),
-            helper_addr,
-            hello_identity.clone(),
-            Arc::clone(&network.secure_ident),
-            request,
-            tcp_timeout,
-        );
+        let request_send =
+            request_udp_firewall_check(emulebb_ed2k::ed2k_tcp::UdpFirewallCheckOptions {
+                dht: Some(dht.clone()),
+                binding: emulebb_ed2k::networking::EgressBinding::new(
+                    network.bind_ip,
+                    network.egress_route.clone(),
+                ),
+                helper_addr,
+                hello_identity: hello_identity.clone(),
+                secure_ident: Arc::clone(&network.secure_ident),
+                server_state: Some(Arc::clone(server_state)),
+                request,
+                timeout: tcp_timeout,
+            });
         let result = tokio::select! {
             result = request_send => result,
             () = wait_for_udp_check_binding_change(&binding_is_current) => break,
@@ -495,7 +497,10 @@ mod tests {
         let reachability_lease = reachability_authority.begin_runtime();
         let reachability_writer = reachability_lease.writer();
         // A prior UPnP guess that must be overridden by the peer-confirmed result.
-        reachability_writer.set_nat_mapped_ports(None, Some(45000));
+        reachability_writer.set_nat_mapped_ports(
+            None,
+            emulebb_ed2k::reachability::NatPortGrant::new(45000, None),
+        );
 
         apply_kad_udp_firewall_check_result(
             &firewall,
@@ -507,7 +512,10 @@ mod tests {
         assert!(reachability.udp_port_is_peer_confirmed());
         assert_eq!(reachability.advertised_udp_port(4672), 53000);
         // The UPnP sync can no longer clobber it.
-        reachability_writer.set_nat_mapped_ports(None, Some(46000));
+        reachability_writer.set_nat_mapped_ports(
+            None,
+            emulebb_ed2k::reachability::NatPortGrant::new(46000, None),
+        );
         assert_eq!(reachability.advertised_udp_port(4672), 53000);
     }
 
@@ -518,7 +526,10 @@ mod tests {
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
         let reachability_writer = reachability_lease.writer();
-        reachability_writer.set_nat_mapped_ports(None, Some(45000));
+        reachability_writer.set_nat_mapped_ports(
+            None,
+            emulebb_ed2k::reachability::NatPortGrant::new(45000, None),
+        );
         reachability_writer.set_peer_confirmed_udp_port(53000);
 
         apply_kad_udp_firewall_check_result(
@@ -539,7 +550,10 @@ mod tests {
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
         let reachability_writer = reachability_lease.writer();
-        reachability_writer.set_nat_mapped_ports(None, Some(45000));
+        reachability_writer.set_nat_mapped_ports(
+            None,
+            emulebb_ed2k::reachability::NatPortGrant::new(45000, None),
+        );
         reachability_writer.set_peer_confirmed_udp_port(53000);
 
         apply_kad_udp_firewall_check_result(
@@ -567,7 +581,10 @@ mod tests {
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
         let reachability_writer = reachability_lease.writer();
-        reachability_writer.set_nat_mapped_ports(None, Some(45000));
+        reachability_writer.set_nat_mapped_ports(
+            None,
+            emulebb_ed2k::reachability::NatPortGrant::new(45000, None),
+        );
         reachability_writer.set_peer_confirmed_udp_port(53000);
 
         apply_kad_udp_firewall_check_result(&firewall, &reachability_writer, None).await;

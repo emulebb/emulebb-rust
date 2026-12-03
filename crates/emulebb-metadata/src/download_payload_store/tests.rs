@@ -152,7 +152,7 @@ fn payload_page_advances_over_ineligible_ids_and_short_byte_pages() {
         .connection()
         .unwrap()
         .execute(
-            "UPDATE download_jobs SET completed=0,visible_state='queued',payload_fingerprint=NULL",
+            "UPDATE download_jobs SET payload_complete=0,payload_fingerprint=NULL",
             [],
         )
         .unwrap();
@@ -364,11 +364,21 @@ fn payload_marker_nul_suffix_is_rejected_before_owned_uuid_conversion() {
         // First assignment respects immutable storage authority. This raw SQL
         // proves the current schema accepts a NUL suffix without disabling any
         // CHECK or trigger, while the bounded reader must reject its bytes.
-        tx.execute("UPDATE download_jobs SET selected_temp_path_id=?2,storage_path_id=?3,
+        tx.execute(
+            "UPDATE download_jobs SET selected_temp_path_id=?2,storage_path_id=?3,
             storage_directory_marker_id=?4,storage_directory_identity=?5,
-            completed=1,visible_state='completed',md4_hashset_acquired=1,part_count=1,payload_fingerprint=?6
-            WHERE id=?1",params![job.token.job_id,temp_id,path_id,marker,
-                original.storage.identity.unwrap().storage_bytes(),original.fingerprint.storage_bytes()]).unwrap();
+            payload_complete=1,md4_hashset_acquired=1,part_count=1,payload_fingerprint=?6
+            WHERE id=?1",
+            params![
+                job.token.job_id,
+                temp_id,
+                path_id,
+                marker,
+                original.storage.identity.unwrap().storage_bytes(),
+                original.fingerprint.storage_bytes()
+            ],
+        )
+        .unwrap();
         let lengths:(i64,i64)=tx.query_row("SELECT length(storage_directory_marker_id),length(CAST(storage_directory_marker_id AS BLOB))
             FROM download_jobs WHERE id=?1",[job.token.job_id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
         assert_eq!(lengths.0, 36);

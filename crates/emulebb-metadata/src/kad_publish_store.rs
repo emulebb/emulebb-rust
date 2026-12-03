@@ -1,14 +1,27 @@
-use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     kad_publish_model::{
-        MetadataKadKeywordPublish, MetadataKadNotePublish, MetadataKadOutboundPublish,
-        MetadataKadOutboundPublishKind, MetadataKadOutboundPublishSchedule,
-        MetadataKadPublishCache, MetadataKadSourcePublish,
+        KAD_KEYWORD_LOAD_DEFERRAL_LIMIT, MetadataKadKeywordLoadDeferral, MetadataKadKeywordPublish,
+        MetadataKadNotePublish, MetadataKadOutboundPublish, MetadataKadOutboundPublishKey,
+        MetadataKadOutboundPublishSchedule, MetadataKadPublishCache, MetadataKadPublishChange,
+        MetadataKadPublishFamily, MetadataKadPublishKey, MetadataKadSourcePublish,
     },
     store::decode_fixed_hex,
 };
+
+const KAD_PUBLISH_RECONCILIATION_PAGE_ROWS: usize = 64;
+
+impl MetadataKadPublishFamily {
+    fn reconciliation_parts(self) -> (&'static str, i64) {
+        match self {
+            Self::Keyword => ("kad_keyword_publishes", 0),
+            Self::Source => ("kad_source_publishes", 1),
+            Self::Note => ("kad_note_publishes", 2),
+        }
+    }
+}
 
 impl super::MetadataStore {
     pub fn replace_kad_publish_cache(&self, cache: &MetadataKadPublishCache) -> Result<()> {
@@ -43,7 +56,7 @@ impl super::MetadataStore {
             tx.execute(
                 r#"
                 INSERT INTO temp.incoming_kad_keyword_publishes(
-                    target_node_id, ed2k_hash, known_file_id, raw_tags, load, valid, observed_at_s, size_bytes, publisher_names
+                    target_node_id, ed2k_hash, known_file_id, raw_tags, load, valid, observed_at_s, size_bytes, publisher_observations
                 )
                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)
                 "#,
@@ -55,7 +68,7 @@ impl super::MetadataStore {
                     publish.load.map(i64::from),
                     publish.observed_at_s,
                     publish.size_bytes.to_be_bytes().as_slice(),
-                    publish.publisher_names,
+                    publish.publisher_observations,
                 ],
             )?;
         }
@@ -112,6 +125,170 @@ impl super::MetadataStore {
         Ok(())
     }
 
+    /// Apply the changes in order in one transaction. A rolled-back batch can be retried.
+    pub fn apply_kad_publish_cache_delta(
+        &self,
+        changes: &[MetadataKadPublishChange],
+    ) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        for change in changes {
+            match change {
+                MetadataKadPublishChange::UpsertKeyword(publish) => {
+                    upsert_kad_keyword_publish(&tx, publish)?;
+                }
+                MetadataKadPublishChange::UpsertSource(publish) => {
+                    upsert_kad_source_publish(&tx, publish)?;
+                }
+                MetadataKadPublishChange::UpsertNote(publish) => {
+                    upsert_kad_note_publish(&tx, publish)?;
+                }
+                MetadataKadPublishChange::Delete(key) => {
+                    delete_kad_publish(&tx, key)?;
+                }
+                MetadataKadPublishChange::ReplaceSource { previous, publish } => {
+                    let MetadataKadPublishKey::Source {
+                        target_node_id,
+                        source_ip,
+                        source_tcp_port,
+                        source_udp_port,
+                    } = previous
+                    else {
+                        anyhow::bail!("source replacement requires a source publication key");
+                    };
+                    if !target_node_id
+                        .trim()
+                        .eq_ignore_ascii_case(publish.target_node_id.trim())
+                        || source_ip != &publish.source_ip
+                        || *source_tcp_port != publish.source_tcp_port
+                        || *source_udp_port != publish.source_udp_port
+                    {
+                        delete_kad_publish(&tx, previous)?;
+                    }
+                    upsert_kad_source_publish(&tx, publish)?;
+                }
+                MetadataKadPublishChange::ReplaceNote { previous, publish } => {
+                    let MetadataKadPublishKey::Note {
+                        target_node_id,
+                        publisher_id,
+                        publisher_ip,
+                    } = previous
+                    else {
+                        anyhow::bail!("note replacement requires a note publication key");
+                    };
+                    if !target_node_id
+                        .trim()
+                        .eq_ignore_ascii_case(publish.target_node_id.trim())
+                        || !publisher_id
+                            .trim()
+                            .eq_ignore_ascii_case(publish.publisher_id.trim())
+                        || publisher_ip != &publish.publisher_ip
+                    {
+                        delete_kad_publish(&tx, previous)?;
+                    }
+                    upsert_kad_note_publish(&tx, publish)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Start or restart reconciliation on this store's SQLite connection.
+    pub fn begin_kad_publish_reconciliation(&self) -> Result<()> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS kad_publish_reconciliation_seen (
+                family INTEGER NOT NULL,
+                row_id INTEGER NOT NULL,
+                PRIMARY KEY (family, row_id)
+             ) STRICT, WITHOUT ROWID;
+             DELETE FROM temp.kad_publish_reconciliation_seen;
+             INSERT INTO temp.kad_publish_reconciliation_seen (family, row_id) VALUES (-1, 0);",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Upsert a page and mark the resulting rows in the same transaction.
+    pub fn write_kad_publish_reconciliation_page(
+        &self,
+        changes: &[MetadataKadPublishChange],
+    ) -> Result<()> {
+        anyhow::ensure!(
+            changes.len() <= KAD_PUBLISH_RECONCILIATION_PAGE_ROWS,
+            "Kad publish reconciliation page exceeds {KAD_PUBLISH_RECONCILIATION_PAGE_ROWS} rows"
+        );
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        ensure_kad_publish_reconciliation_active(&tx)?;
+        {
+            let mut mark = tx.prepare_cached(
+                "INSERT INTO temp.kad_publish_reconciliation_seen (family, row_id)
+                 VALUES (?1, ?2) ON CONFLICT(family, row_id) DO NOTHING",
+            )?;
+            for change in changes {
+                let (family, row_id) = upsert_kad_publish_reconciliation_row(&tx, change)?;
+                let (_, family_id) = family.reconciliation_parts();
+                mark.execute(params![family_id, row_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Prune one row-ID page. Start at `i64::MIN` and continue while a cursor is returned.
+    pub fn prune_kad_publish_reconciliation_page(
+        &self,
+        family: MetadataKadPublishFamily,
+        after_id: i64,
+    ) -> Result<Option<i64>> {
+        let (table, family_id) = family.reconciliation_parts();
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        ensure_kad_publish_reconciliation_active(&tx)?;
+        let (count, last_id) = {
+            let mut select = tx.prepare_cached(&format!(
+                "SELECT id FROM main.{table} WHERE id > ?1 ORDER BY id LIMIT ?2"
+            ))?;
+            let mut rows = select.query(params![
+                after_id,
+                i64::try_from(KAD_PUBLISH_RECONCILIATION_PAGE_ROWS)?,
+            ])?;
+            let mut count = 0;
+            let mut last_id = after_id;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                last_id = row.get(0)?;
+            }
+            (count, last_id)
+        };
+        tx.prepare_cached(&format!(
+            "DELETE FROM main.{table} WHERE id > ?1 AND id <= ?2
+             AND NOT EXISTS (
+                SELECT 1 FROM temp.kad_publish_reconciliation_seen
+                WHERE family = ?3 AND row_id = {table}.id
+             )"
+        ))?
+        .execute(params![after_id, last_id, family_id])?;
+        tx.commit()?;
+        Ok((count == KAD_PUBLISH_RECONCILIATION_PAGE_ROWS).then_some(last_id))
+    }
+
+    /// Discard the marks after reconciliation finishes.
+    pub fn finish_kad_publish_reconciliation(&self) -> Result<()> {
+        self.connection()?
+            .execute("DELETE FROM temp.kad_publish_reconciliation_seen", [])?;
+        Ok(())
+    }
+
     pub fn load_kad_publish_cache(&self) -> Result<MetadataKadPublishCache> {
         let conn = self.connection()?;
         Ok(MetadataKadPublishCache {
@@ -127,6 +304,7 @@ impl super::MetadataStore {
         updated_at_s: i64,
     ) -> Result<()> {
         let file_hash = decode_fixed_hex(&publish.file_hash, 16, "Kad outbound file hash")?;
+        let (kind, keyword) = publish.key.storage_parts();
         self.connection()?.execute(
             r#"
             INSERT INTO kad_outbound_publish_schedule(
@@ -139,8 +317,8 @@ impl super::MetadataStore {
             "#,
             params![
                 file_hash,
-                publish.publish_kind.as_str(),
-                publish.keyword,
+                kind,
+                keyword,
                 publish.published_at_s,
                 updated_at_s,
             ],
@@ -148,24 +326,15 @@ impl super::MetadataStore {
         Ok(())
     }
 
-    /// Clear the persisted outbound-publish rows of one kind for a file, so a
-    /// restart cannot restore a stale (re)publish clock. Used when a user edit
-    /// invalidates a prior publish (e.g. a comment/rating change resets the Kad
-    /// notes clock, oracle `SetLastPublishTimeKadNotes(0)`).
+    /// Clear one persisted publication clock without changing sibling keys.
     pub fn delete_kad_outbound_publish(
         &self,
         file_hash: &str,
-        publish_kind: MetadataKadOutboundPublishKind,
+        key: &MetadataKadOutboundPublishKey,
     ) -> Result<()> {
         let file_hash = decode_fixed_hex(file_hash, 16, "Kad outbound file hash")?;
-        self.connection()?.execute(
-            r#"
-            DELETE FROM kad_outbound_publish_schedule
-            WHERE ed2k_hash = ?1 AND publish_kind = ?2
-            "#,
-            params![file_hash, publish_kind.as_str()],
-        )?;
-        Ok(())
+        let conn = self.connection()?;
+        delete_kad_outbound_publish_in(&conn, &file_hash, key)
     }
 
     pub fn load_kad_outbound_publish_schedule(&self) -> Result<MetadataKadOutboundPublishSchedule> {
@@ -177,27 +346,390 @@ impl super::MetadataStore {
             ORDER BY ed2k_hash, publish_kind, keyword
             "#,
         )?;
-        let rows = stmt.query_map([], |row| {
-            let kind_text: String = row.get(1)?;
-            let publish_kind =
-                MetadataKadOutboundPublishKind::from_str(&kind_text).ok_or_else(|| {
-                    rusqlite::Error::InvalidColumnType(
-                        1,
-                        "publish_kind".to_string(),
-                        rusqlite::types::Type::Text,
-                    )
-                })?;
-            Ok(MetadataKadOutboundPublish {
+        let mut rows = stmt.query([])?;
+        let mut publishes = Vec::new();
+        while let Some(row) = rows.next()? {
+            let key = MetadataKadOutboundPublishKey::from_storage_parts(
+                row.get_ref(1)?.as_str()?,
+                row.get(2)?,
+            )
+            .context("invalid Kad outbound publish key")?;
+            publishes.push(MetadataKadOutboundPublish {
                 file_hash: row.get(0)?,
-                publish_kind,
-                keyword: row.get(2)?,
+                key,
                 published_at_s: row.get(3)?,
-            })
-        })?;
-        Ok(MetadataKadOutboundPublishSchedule {
-            publishes: rows.collect::<std::result::Result<Vec<_>, _>>()?,
-        })
+            });
+        }
+        Ok(MetadataKadOutboundPublishSchedule { publishes })
     }
+
+    /// Record a live keyword target deadline and retain the later deadline on a collision.
+    pub fn record_kad_keyword_load_deferral(
+        &self,
+        deferral: MetadataKadKeywordLoadDeferral,
+        now_s: i64,
+    ) -> Result<()> {
+        self.record_kad_keyword_load_deferral_bounded(
+            deferral,
+            now_s,
+            KAD_KEYWORD_LOAD_DEFERRAL_LIMIT,
+        )
+    }
+
+    fn record_kad_keyword_load_deferral_bounded(
+        &self,
+        deferral: MetadataKadKeywordLoadDeferral,
+        now_s: i64,
+        limit: usize,
+    ) -> Result<()> {
+        if deferral.deferred_until_s <= now_s {
+            return Ok(());
+        }
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        prune_kad_keyword_load_deferrals_in(&tx, now_s)?;
+        let target = &deferral.target_node_id[..];
+        let until = deferral.deferred_until_s;
+        if tx.execute(
+            "UPDATE kad_keyword_load_deferrals SET deferred_until_s = max(deferred_until_s, ?2)
+             WHERE target_node_id = ?1",
+            params![target, until],
+        )? != 0
+        {
+            return tx.commit().map_err(Into::into);
+        }
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM kad_keyword_load_deferrals",
+            [],
+            |row| row.get(0),
+        )?;
+        if count >= i64::try_from(limit)? {
+            let evicted = tx.execute(
+                "DELETE FROM kad_keyword_load_deferrals WHERE target_node_id = (
+                     SELECT target_node_id FROM kad_keyword_load_deferrals
+                     WHERE (deferred_until_s, target_node_id) < (?2, ?1)
+                     ORDER BY deferred_until_s, target_node_id LIMIT 1
+                 )",
+                params![target, until],
+            )?;
+            if evicted == 0 {
+                return tx.commit().map_err(Into::into);
+            }
+        }
+        tx.execute(
+            "INSERT INTO kad_keyword_load_deferrals(target_node_id, deferred_until_s)
+             VALUES (?1, ?2)",
+            params![target, until],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Restore only live deadlines, removing expired rows before returning.
+    pub fn load_kad_keyword_load_deferrals(
+        &self,
+        now_s: i64,
+    ) -> Result<Vec<MetadataKadKeywordLoadDeferral>> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        prune_kad_keyword_load_deferrals_in(&tx, now_s)?;
+        let deferrals = {
+            let mut stmt = tx.prepare(
+                "SELECT target_node_id, deferred_until_s FROM kad_keyword_load_deferrals
+                 ORDER BY deferred_until_s DESC, target_node_id DESC LIMIT ?1",
+            )?;
+            let rows =
+                stmt.query_map([i64::try_from(KAD_KEYWORD_LOAD_DEFERRAL_LIMIT)?], |row| {
+                    Ok(MetadataKadKeywordLoadDeferral {
+                        target_node_id: row.get(0)?,
+                        deferred_until_s: row.get(1)?,
+                    })
+                })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok(deferrals)
+    }
+
+    pub fn prune_kad_keyword_load_deferrals(&self, now_s: i64) -> Result<()> {
+        let conn = self.connection()?;
+        prune_kad_keyword_load_deferrals_in(&conn, now_s)
+    }
+}
+
+fn prune_kad_keyword_load_deferrals_in(conn: &Connection, now_s: i64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM kad_keyword_load_deferrals WHERE deferred_until_s <= ?1",
+        [now_s],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_kad_outbound_publish_in(
+    conn: &Connection,
+    file_hash: &[u8],
+    key: &MetadataKadOutboundPublishKey,
+) -> Result<()> {
+    let (kind, keyword) = key.storage_parts();
+    conn.execute(
+        "DELETE FROM kad_outbound_publish_schedule
+         WHERE ed2k_hash = ?1 AND publish_kind = ?2 AND keyword = ?3",
+        params![file_hash, kind, keyword],
+    )?;
+    Ok(())
+}
+
+fn ensure_kad_publish_reconciliation_active(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    // WHY: An unstarted or finished pass must not prune against an empty set.
+    let active = tx
+        .prepare_cached(
+            "SELECT EXISTS (
+                SELECT 1 FROM temp.kad_publish_reconciliation_seen WHERE family = -1 AND row_id = 0
+             )",
+        )?
+        .query_row([], |row| row.get::<_, bool>(0))?;
+    anyhow::ensure!(active, "Kad publish reconciliation is not active");
+    Ok(())
+}
+
+fn upsert_kad_publish_reconciliation_row(
+    tx: &rusqlite::Transaction<'_>,
+    change: &MetadataKadPublishChange,
+) -> Result<(MetadataKadPublishFamily, i64)> {
+    // WHY: An unchanged upsert need not write anything. Look up its real row ID
+    // by the same physical key so it is still marked for this reconciliation.
+    let (family, id) = match change {
+        MetadataKadPublishChange::UpsertKeyword(publish) => {
+            upsert_kad_keyword_publish(tx, publish)?;
+            let id = tx
+                .prepare_cached(
+                    "SELECT id FROM kad_keyword_publishes
+                     WHERE target_node_id = ?1 AND ed2k_hash = ?2 AND size_bytes = ?3",
+                )?
+                .query_row(
+                    params![
+                        decode_fixed_hex(
+                            &publish.target_node_id,
+                            16,
+                            "Kad keyword target node ID"
+                        )?,
+                        decode_fixed_hex(&publish.file_hash, 16, "Kad keyword file hash")?,
+                        publish.size_bytes.to_be_bytes().as_slice(),
+                    ],
+                    |row| row.get(0),
+                )?;
+            (MetadataKadPublishFamily::Keyword, id)
+        }
+        MetadataKadPublishChange::UpsertSource(publish) => {
+            upsert_kad_source_publish(tx, publish)?;
+            let id = tx
+                .prepare_cached(
+                    "SELECT id FROM kad_source_publishes
+                     WHERE target_node_id = ?1 AND source_ip = ?2
+                       AND source_tcp_port = ?3 AND source_udp_port = ?4",
+                )?
+                .query_row(
+                    params![
+                        decode_fixed_hex(&publish.target_node_id, 16, "Kad source target node ID")?,
+                        publish.source_ip,
+                        i64::from(publish.source_tcp_port),
+                        i64::from(publish.source_udp_port),
+                    ],
+                    |row| row.get(0),
+                )?;
+            (MetadataKadPublishFamily::Source, id)
+        }
+        MetadataKadPublishChange::UpsertNote(publish) => {
+            upsert_kad_note_publish(tx, publish)?;
+            let id = tx
+                .prepare_cached(
+                    "SELECT id FROM kad_note_publishes
+                     WHERE target_node_id = ?1 AND publisher_id = ?2 AND publisher_ip = ?3",
+                )?
+                .query_row(
+                    params![
+                        decode_fixed_hex(&publish.target_node_id, 16, "Kad note target node ID")?,
+                        decode_fixed_hex(&publish.publisher_id, 16, "Kad note publisher ID")?,
+                        publish.publisher_ip,
+                    ],
+                    |row| row.get(0),
+                )?;
+            (MetadataKadPublishFamily::Note, id)
+        }
+        _ => anyhow::bail!("Kad publish reconciliation pages only accept upserts"),
+    };
+    Ok((family, id))
+}
+
+fn upsert_kad_keyword_publish(
+    tx: &rusqlite::Transaction<'_>,
+    publish: &MetadataKadKeywordPublish,
+) -> Result<()> {
+    let file_hash = decode_fixed_hex(&publish.file_hash, 16, "Kad keyword file hash")?;
+    let known_file_id = known_file_id_by_hash(tx, &file_hash)?;
+    tx.prepare_cached(
+        r#"
+        INSERT INTO kad_keyword_publishes(
+            target_node_id, ed2k_hash, known_file_id, raw_tags, load, valid,
+            observed_at_s, size_bytes, publisher_observations
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)
+        ON CONFLICT(target_node_id, ed2k_hash, size_bytes) DO UPDATE SET
+            known_file_id = excluded.known_file_id,
+            raw_tags = excluded.raw_tags,
+            load = excluded.load,
+            valid = excluded.valid,
+            observed_at_s = excluded.observed_at_s,
+            publisher_observations = excluded.publisher_observations
+        WHERE known_file_id IS NOT excluded.known_file_id
+           OR raw_tags IS NOT excluded.raw_tags
+           OR load IS NOT excluded.load
+           OR valid IS NOT excluded.valid
+           OR observed_at_s IS NOT excluded.observed_at_s
+           OR publisher_observations IS NOT excluded.publisher_observations
+        "#,
+    )?
+    .execute(params![
+        decode_fixed_hex(&publish.target_node_id, 16, "Kad keyword target node ID")?,
+        file_hash,
+        known_file_id,
+        publish.raw_tags,
+        publish.load.map(i64::from),
+        publish.observed_at_s,
+        publish.size_bytes.to_be_bytes().as_slice(),
+        publish.publisher_observations,
+    ])?;
+    Ok(())
+}
+
+fn upsert_kad_source_publish(
+    tx: &rusqlite::Transaction<'_>,
+    publish: &MetadataKadSourcePublish,
+) -> Result<()> {
+    tx.prepare_cached(
+        r#"
+        INSERT INTO kad_source_publishes(
+            target_node_id, publisher_id, ed2k_hash, source_ip, source_tcp_port,
+            source_udp_port, raw_tags, load, valid, observed_at_s
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)
+        ON CONFLICT(target_node_id, source_ip, source_tcp_port, source_udp_port) DO UPDATE SET
+            publisher_id = excluded.publisher_id,
+            ed2k_hash = excluded.ed2k_hash,
+            raw_tags = excluded.raw_tags,
+            load = excluded.load,
+            valid = excluded.valid,
+            observed_at_s = excluded.observed_at_s
+        WHERE publisher_id IS NOT excluded.publisher_id
+           OR ed2k_hash IS NOT excluded.ed2k_hash
+           OR raw_tags IS NOT excluded.raw_tags
+           OR load IS NOT excluded.load
+           OR valid IS NOT excluded.valid
+           OR observed_at_s IS NOT excluded.observed_at_s
+        "#,
+    )?
+    .execute(params![
+        decode_fixed_hex(&publish.target_node_id, 16, "Kad source target node ID")?,
+        decode_fixed_hex(&publish.publisher_id, 16, "Kad source publisher ID")?,
+        decode_fixed_hex(&publish.file_hash, 16, "Kad source file hash")?,
+        publish.source_ip,
+        i64::from(publish.source_tcp_port),
+        i64::from(publish.source_udp_port),
+        publish.raw_tags,
+        publish.load.map(i64::from),
+        publish.observed_at_s,
+    ])?;
+    Ok(())
+}
+
+fn upsert_kad_note_publish(
+    tx: &rusqlite::Transaction<'_>,
+    publish: &MetadataKadNotePublish,
+) -> Result<()> {
+    tx.prepare_cached(
+        r#"
+        INSERT INTO kad_note_publishes(
+            target_node_id, publisher_id, publisher_ip, ed2k_hash, raw_tags, load, valid,
+            observed_at_s
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)
+        ON CONFLICT(target_node_id, publisher_id, publisher_ip) DO UPDATE SET
+            ed2k_hash = excluded.ed2k_hash,
+            raw_tags = excluded.raw_tags,
+            load = excluded.load,
+            valid = excluded.valid,
+            observed_at_s = excluded.observed_at_s
+        WHERE ed2k_hash IS NOT excluded.ed2k_hash
+           OR raw_tags IS NOT excluded.raw_tags
+           OR load IS NOT excluded.load
+           OR valid IS NOT excluded.valid
+           OR observed_at_s IS NOT excluded.observed_at_s
+        "#,
+    )?
+    .execute(params![
+        decode_fixed_hex(&publish.target_node_id, 16, "Kad note target node ID")?,
+        decode_fixed_hex(&publish.publisher_id, 16, "Kad note publisher ID")?,
+        publish.publisher_ip,
+        optional_fixed_hex(publish.file_hash.as_deref(), 16, "Kad note file hash")?,
+        publish.raw_tags,
+        publish.load.map(i64::from),
+        publish.observed_at_s,
+    ])?;
+    Ok(())
+}
+
+fn delete_kad_publish(tx: &rusqlite::Transaction<'_>, key: &MetadataKadPublishKey) -> Result<()> {
+    match key {
+        MetadataKadPublishKey::Keyword {
+            target_node_id,
+            file_hash,
+            size_bytes,
+        } => {
+            tx.prepare_cached(
+                "DELETE FROM kad_keyword_publishes
+                 WHERE target_node_id = ?1 AND ed2k_hash = ?2 AND size_bytes = ?3",
+            )?
+            .execute(params![
+                decode_fixed_hex(target_node_id, 16, "Kad keyword target node ID")?,
+                decode_fixed_hex(file_hash, 16, "Kad keyword file hash")?,
+                size_bytes.to_be_bytes().as_slice(),
+            ])?;
+        }
+        MetadataKadPublishKey::Source {
+            target_node_id,
+            source_ip,
+            source_tcp_port,
+            source_udp_port,
+        } => {
+            tx.prepare_cached(
+                "DELETE FROM kad_source_publishes
+                 WHERE target_node_id = ?1 AND source_ip = ?2
+                   AND source_tcp_port = ?3 AND source_udp_port = ?4",
+            )?
+            .execute(params![
+                decode_fixed_hex(target_node_id, 16, "Kad source target node ID")?,
+                source_ip,
+                i64::from(*source_tcp_port),
+                i64::from(*source_udp_port),
+            ])?;
+        }
+        MetadataKadPublishKey::Note {
+            target_node_id,
+            publisher_id,
+            publisher_ip,
+        } => {
+            tx.prepare_cached(
+                "DELETE FROM kad_note_publishes
+                 WHERE target_node_id = ?1 AND publisher_id = ?2 AND publisher_ip = ?3",
+            )?
+            .execute(params![
+                decode_fixed_hex(target_node_id, 16, "Kad note target node ID")?,
+                decode_fixed_hex(publisher_id, 16, "Kad note publisher ID")?,
+                publisher_ip,
+            ])?;
+        }
+    }
+    Ok(())
 }
 
 fn known_file_id_by_hash(tx: &rusqlite::Transaction<'_>, file_hash: &[u8]) -> Result<Option<i64>> {
@@ -213,7 +745,7 @@ fn known_file_id_by_hash(tx: &rusqlite::Transaction<'_>, file_hash: &[u8]) -> Re
 fn load_keyword_publishes(conn: &rusqlite::Connection) -> Result<Vec<MetadataKadKeywordPublish>> {
     let mut stmt = conn.prepare(
         r#"
-        SELECT lower(hex(target_node_id)), lower(hex(ed2k_hash)), raw_tags, load, observed_at_s, size_bytes, publisher_names
+        SELECT lower(hex(target_node_id)), lower(hex(ed2k_hash)), raw_tags, load, observed_at_s, size_bytes, publisher_observations
         FROM kad_keyword_publishes
         WHERE valid = 1
         ORDER BY observed_at_s, id
@@ -227,7 +759,7 @@ fn load_keyword_publishes(conn: &rusqlite::Connection) -> Result<Vec<MetadataKad
             raw_tags: row.get(2)?,
             load: row.get::<_, Option<u8>>(3)?,
             observed_at_s: row.get(4)?,
-            publisher_names: row.get(6)?,
+            publisher_observations: row.get(6)?,
         })
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -299,9 +831,12 @@ fn optional_fixed_hex(
 }
 
 #[cfg(test)]
+mod delta_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MetadataStore;
+    use crate::{MetadataKadOutboundKeyword, MetadataStore};
 
     #[test]
     fn kad_publish_cache_roundtrips_all_families() {
@@ -312,7 +847,7 @@ mod tests {
                 target_node_id: "00112233445566778899aabbccddeeff".to_string(),
                 file_hash: "11112222333344445555666677778888".to_string(),
                 raw_tags: b"keyword-tags".to_vec(),
-                publisher_names: vec![1, 2, 3],
+                publisher_observations: vec![1, 2, 3],
                 load: Some(2),
                 observed_at_s: 10,
             }],
@@ -360,7 +895,7 @@ mod tests {
                     target_node_id: "00112233445566778899aabbccddeeff".to_string(),
                     file_hash: "11112222333344445555666677778888".to_string(),
                     raw_tags: Vec::new(),
-                    publisher_names: Vec::new(),
+                    publisher_observations: Vec::new(),
                     load: None,
                     observed_at_s: 1,
                 }],
@@ -378,12 +913,14 @@ mod tests {
     #[test]
     fn kad_outbound_publish_schedule_upserts_and_loads() {
         let store = MetadataStore::in_memory().unwrap();
+        let keyword = MetadataKadOutboundPublishKey::Keyword(
+            MetadataKadOutboundKeyword::new("ubuntu").unwrap(),
+        );
         store
             .upsert_kad_outbound_publish(
                 &MetadataKadOutboundPublish {
                     file_hash: "11112222333344445555666677778888".to_string(),
-                    publish_kind: MetadataKadOutboundPublishKind::Keyword,
-                    keyword: "ubuntu".to_string(),
+                    key: keyword.clone(),
                     published_at_s: 10,
                 },
                 11,
@@ -393,8 +930,7 @@ mod tests {
             .upsert_kad_outbound_publish(
                 &MetadataKadOutboundPublish {
                     file_hash: "11112222333344445555666677778888".to_string(),
-                    publish_kind: MetadataKadOutboundPublishKind::Keyword,
-                    keyword: "ubuntu".to_string(),
+                    key: keyword.clone(),
                     published_at_s: 20,
                 },
                 21,
@@ -404,8 +940,7 @@ mod tests {
             .upsert_kad_outbound_publish(
                 &MetadataKadOutboundPublish {
                     file_hash: "99992222333344445555666677778888".to_string(),
-                    publish_kind: MetadataKadOutboundPublishKind::Source,
-                    keyword: String::new(),
+                    key: MetadataKadOutboundPublishKey::Source,
                     published_at_s: 30,
                 },
                 31,
@@ -418,18 +953,125 @@ mod tests {
                 publishes: vec![
                     MetadataKadOutboundPublish {
                         file_hash: "11112222333344445555666677778888".to_string(),
-                        publish_kind: MetadataKadOutboundPublishKind::Keyword,
-                        keyword: "ubuntu".to_string(),
+                        key: keyword,
                         published_at_s: 20,
                     },
                     MetadataKadOutboundPublish {
                         file_hash: "99992222333344445555666677778888".to_string(),
-                        publish_kind: MetadataKadOutboundPublishKind::Source,
-                        keyword: String::new(),
+                        key: MetadataKadOutboundPublishKey::Source,
                         published_at_s: 30,
                     },
                 ],
             }
         );
+    }
+
+    #[test]
+    fn kad_outbound_publish_schedule_sql_and_rust_agree_on_key_shape() {
+        let store = MetadataStore::in_memory().unwrap();
+        let connection = store.connection().unwrap();
+        let hash = [0x32_u8; 16];
+        for text in ["", " ", "\0", "\0edge", "café"] {
+            let keyword = MetadataKadOutboundKeyword::new(text);
+            assert_eq!(
+                keyword.as_ref().map(MetadataKadOutboundKeyword::as_str),
+                (!text.is_empty()).then_some(text)
+            );
+            for (kind, accepted) in [
+                ("keyword", keyword.is_some()),
+                ("source", text.is_empty()),
+                ("notes", text.is_empty()),
+                ("invalid", false),
+            ] {
+                let result = connection.execute(
+                    "INSERT INTO kad_outbound_publish_schedule
+                     (ed2k_hash, publish_kind, keyword, published_at_s, updated_at_s)
+                     VALUES (?1, ?2, ?3, 10, 10)",
+                    params![&hash[..], kind, text],
+                );
+                if accepted {
+                    assert_eq!(result.unwrap(), 1, "{kind} with {text:?}");
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(rusqlite::Error::SqliteFailure(error, _))
+                                if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+                        ),
+                        "{kind} with {text:?}"
+                    );
+                }
+            }
+        }
+        drop(connection);
+        let persisted = store.load_kad_outbound_publish_schedule().unwrap();
+        let keywords: Vec<_> = persisted
+            .publishes
+            .iter()
+            .filter_map(|publish| match &publish.key {
+                MetadataKadOutboundPublishKey::Keyword(keyword) => Some(keyword.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keywords, ["\0", "\0edge", " ", "café"]);
+        assert_eq!(persisted.publishes.len(), 6);
+    }
+
+    #[test]
+    fn kad_keyword_load_deferrals_keep_the_longest_deadlines_within_capacity() {
+        let store = MetadataStore::in_memory().unwrap();
+        let deadline = |target, ends| MetadataKadKeywordLoadDeferral {
+            target_node_id: [target; 16],
+            deferred_until_s: ends,
+        };
+        let write = |target, ends| {
+            store
+                .record_kad_keyword_load_deferral_bounded(deadline(target, ends), 10, 2)
+                .unwrap();
+        };
+        write(1, 20);
+        write(2, 30);
+        write(3, 15);
+        assert_eq!(
+            store.load_kad_keyword_load_deferrals(10).unwrap(),
+            [deadline(2, 30), deadline(1, 20)],
+        );
+        write(3, 20);
+        write(3, 25);
+        write(3, 11);
+        write(4, 10); // equality has already expired
+        assert_eq!(
+            store.load_kad_keyword_load_deferrals(10).unwrap(),
+            [deadline(2, 30), deadline(3, 25)],
+        );
+        store.prune_kad_keyword_load_deferrals(25).unwrap();
+        assert_eq!(
+            store.load_kad_keyword_load_deferrals(10).unwrap(),
+            [deadline(2, 30)]
+        );
+        assert!(
+            store
+                .load_kad_keyword_load_deferrals(30)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .load_kad_keyword_load_deferrals(10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn kad_keyword_load_deferrals_sql_requires_canonical_target_and_expiry() {
+        let store = MetadataStore::in_memory().unwrap();
+        let connection = store.connection().unwrap();
+        for (target, expiry) in [(&[0_u8; 15][..], 100), (&[0_u8; 16][..], 0)] {
+            assert!(connection.execute(
+                "INSERT INTO kad_keyword_load_deferrals(target_node_id, deferred_until_s) VALUES (?1, ?2)",
+                params![target, expiry],
+            ).is_err());
+        }
     }
 }

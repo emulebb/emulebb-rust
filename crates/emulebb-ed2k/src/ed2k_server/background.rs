@@ -15,6 +15,7 @@ use tracing::{debug, warn};
 
 use emulebb_kad_proto::Ed2kHash;
 
+use super::packet_handler::CallbackRefusal;
 use super::{
     Ed2kFoundSource, Ed2kSearchFile, Ed2kServerSearchObservation, Ed2kServerState,
     Ed2kServerUdpStatusEvidence, OP_CALLBACKREQUEST, OP_GLOBFOUNDSOURCES, OP_GLOBSEARCHRES,
@@ -159,56 +160,99 @@ pub enum Ed2kBackgroundCallbackDispatchOutcome {
     NotSent { reason: String },
 }
 
-/// Correlates stock's untagged `OP_CALLBACK_FAIL` on one physical session.
+/// Bound refusal correlation without limiting callback dispatch. At capacity
+/// callers continue to use their ordinary peer connect-back deadlines.
+const MAX_TRACKED_CALLBACKS: usize = 64;
+
+/// Correlates `OP_CALLBACK_FAIL` on one physical session.
 #[derive(Debug, Default)]
-pub(super) enum BackgroundCallbackRequests {
-    #[default]
-    Idle,
-    One {
-        deadline: TokioInstant,
-        refusal: oneshot::Sender<()>,
-    },
-    Ambiguous {
-        deadline: TokioInstant,
-    },
+pub(super) struct BackgroundCallbackRequests {
+    pending: Vec<PendingCallbackRefusal>,
+    untagged_ambiguous_until: Option<TokioInstant>,
+    saturated_until: Option<TokioInstant>,
+}
+
+#[derive(Debug)]
+struct PendingCallbackRefusal {
+    client_id: u32,
+    deadline: TokioInstant,
+    refusal: Option<oneshot::Sender<()>>,
 }
 
 impl BackgroundCallbackRequests {
     fn expire(&mut self, now: TokioInstant) {
-        match self {
-            Self::One { deadline, .. } | Self::Ambiguous { deadline } if *deadline <= now => {
-                *self = Self::Idle;
-            }
-            _ => {}
+        self.pending.retain(|entry| entry.deadline > now);
+        if self
+            .untagged_ambiguous_until
+            .is_some_and(|until| until <= now)
+        {
+            self.untagged_ambiguous_until = None;
+        }
+        if self.saturated_until.is_some_and(|until| until <= now) {
+            self.saturated_until = None;
         }
     }
 
-    fn record(&mut self, deadline: TokioInstant, refusal: oneshot::Sender<()>, now: TokioInstant) {
+    fn record(
+        &mut self,
+        client_id: u32,
+        deadline: TokioInstant,
+        refusal: oneshot::Sender<()>,
+        now: TokioInstant,
+    ) {
         self.expire(now);
-        *self = match self {
-            Self::Idle => Self::One { deadline, refusal },
-            Self::One {
-                deadline: existing, ..
+        if let Some(until) = &mut self.saturated_until {
+            *until = (*until).max(deadline);
+            return;
+        }
+
+        // WHY: an empty reply can belong to either overlapping request, even
+        // after one deadline passes or a caller stops waiting.
+        let pending_until = self.pending.iter().map(|entry| entry.deadline).max();
+        if let Some(until) = pending_until.max(self.untagged_ambiguous_until) {
+            self.untagged_ambiguous_until = Some(until.max(deadline));
+        }
+        if let Some(existing) = self
+            .pending
+            .iter_mut()
+            .find(|entry| entry.client_id == client_id)
+        {
+            // A target ID alone cannot separate two attempts to the same peer.
+            existing.deadline = existing.deadline.max(deadline);
+            existing.refusal = None;
+            return;
+        }
+        if self.pending.len() == MAX_TRACKED_CALLBACKS {
+            // WHY: a refusal for an untracked request could collide with a
+            // later request. Resume attribution after this whole window.
+            self.saturated_until = self.untagged_ambiguous_until;
+            self.pending.clear();
+            return;
+        }
+        self.pending.push(PendingCallbackRefusal {
+            client_id,
+            deadline,
+            refusal: Some(refusal),
+        });
+    }
+
+    pub(super) fn refuse(&mut self, refusal: CallbackRefusal, now: TokioInstant) -> bool {
+        self.expire(now);
+        let sender = match refusal {
+            CallbackRefusal::Untagged
+                if self.untagged_ambiguous_until.is_none() && self.pending.len() == 1 =>
+            {
+                self.pending.pop().and_then(|entry| entry.refusal)
             }
-            | Self::Ambiguous { deadline: existing } => {
-                // WHY: an untagged response could still belong to either
-                // request, even after one caller cancels or its deadline passes.
-                Self::Ambiguous {
-                    deadline: (*existing).max(deadline),
-                }
-            }
+            CallbackRefusal::Untagged => None,
+            CallbackRefusal::Target(client_id) => self
+                .pending
+                .iter_mut()
+                .find(|entry| entry.client_id == client_id)
+                // Keep the target through its deadline to guard an early retry.
+                .and_then(|entry| entry.refusal.take()),
         };
-    }
-
-    pub(super) fn refuse(&mut self, now: TokioInstant) -> bool {
-        self.expire(now);
-        match std::mem::take(self) {
-            Self::One { refusal, .. } => refusal.send(()).is_ok(),
-            other => {
-                *self = other;
-                false
-            }
-        }
+        sender.is_some_and(|sender| sender.send(()).is_ok())
     }
 }
 
@@ -732,7 +776,9 @@ pub(super) async fn handle_background_udp_packet(
             server.entry.udp_flags = status.udp_flags;
             server.entry.udp_key = status.udp_key;
             server.entry.udp_key_ip = udp_key_ip;
-            server.entry.obfuscation_port_tcp = status.obfuscation_port_tcp;
+            if let Some(port) = status.obfuscation_port_tcp {
+                server.entry.obfuscation_port_tcp = port;
+            }
             server.entry.obfuscation_port_udp = status.obfuscation_port_udp;
             if let Ok(mut guard) = state.try_write() {
                 guard.server_users = Some(status.users);
@@ -743,8 +789,9 @@ pub(super) async fn handle_background_udp_packet(
                 guard.server_soft_files = Some(status.soft_files);
                 guard.server_hard_files = Some(status.hard_files);
                 guard.server_udp_flags = Some(status.udp_flags);
-                guard.server_obfuscation_port_tcp =
-                    (status.obfuscation_port_tcp != 0).then_some(status.obfuscation_port_tcp);
+                if let Some(port) = status.obfuscation_port_tcp {
+                    guard.server_obfuscation_port_tcp = (port != 0).then_some(port);
+                }
                 guard.server_obfuscation_port_udp =
                     (status.obfuscation_port_udp != 0).then_some(status.obfuscation_port_udp);
                 guard.server_udp_key = (status.udp_key != 0).then_some(status.udp_key);
@@ -779,7 +826,7 @@ pub(super) async fn handle_background_udp_packet(
                 status.udp_flags,
                 status.udp_key != 0,
                 udp_key_ip,
-                status.obfuscation_port_tcp,
+                status.obfuscation_port_tcp.unwrap_or_default(),
                 status.obfuscation_port_udp,
             );
         }
@@ -1062,7 +1109,7 @@ pub(super) async fn start_background_server_search(
             let (refuse, refusal) = oneshot::channel();
             session
                 .callback_requests
-                .record(deadline, refuse, TokioInstant::now());
+                .record(client_id, deadline, refuse, TokioInstant::now());
             let _ = response.send(Ok(refusal));
             Ok(None)
         }
@@ -1282,18 +1329,63 @@ mod callback_dispatch_tests {
         let mut requests = BackgroundCallbackRequests::default();
         let (refuse_first, mut first) = oneshot::channel();
         let (refuse_second, mut second) = oneshot::channel();
-        requests.record(early, refuse_first, now);
-        requests.record(late, refuse_second, now);
+        requests.record(7, early, refuse_first, now);
+        requests.record(8, late, refuse_second, now);
 
-        assert!(!requests.refuse(now));
-        assert!(!requests.refuse(early));
+        assert!(!requests.refuse(CallbackRefusal::Untagged, now));
+        assert!(!requests.refuse(CallbackRefusal::Untagged, early));
+        assert!(!requests.refuse(CallbackRefusal::Target(7), early));
         assert_eq!(first.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-        assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert!(requests.refuse(CallbackRefusal::Target(8), early));
+        assert_eq!(second.try_recv(), Ok(()));
 
         let (refuse_third, mut third) = oneshot::channel();
-        requests.record(late + Duration::from_secs(1), refuse_third, late);
-        assert!(requests.refuse(late));
+        requests.record(9, late + Duration::from_secs(1), refuse_third, late);
+        assert!(requests.refuse(CallbackRefusal::Untagged, late));
         assert_eq!(third.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn background_callback_named_refusal_does_not_end_another_live_request() {
+        let now = TokioInstant::now();
+        let deadline = now + Duration::from_secs(1);
+        let mut requests = BackgroundCallbackRequests::default();
+        let (refuse_first, mut first) = oneshot::channel();
+        let (refuse_second, mut second) = oneshot::channel();
+        requests.record(7, deadline, refuse_first, now);
+        requests.record(8, deadline, refuse_second, now);
+
+        assert!(requests.refuse(CallbackRefusal::Target(7), now));
+        assert_eq!(first.try_recv(), Ok(()));
+        assert!(!requests.refuse(CallbackRefusal::Target(7), now));
+        assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        let (refuse_retry, mut retry) = oneshot::channel();
+        requests.record(7, deadline, refuse_retry, now);
+        assert!(!requests.refuse(CallbackRefusal::Target(7), now));
+        assert_eq!(retry.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert!(requests.refuse(CallbackRefusal::Target(8), now));
+        assert_eq!(second.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn background_callback_saturation_preserves_dispatch_and_expires() {
+        let now = TokioInstant::now();
+        let deadline = now + Duration::from_secs(1);
+        let later = deadline + Duration::from_secs(1);
+        let mut requests = BackgroundCallbackRequests::default();
+        for client_id in 1..=MAX_TRACKED_CALLBACKS as u32 + 1 {
+            requests.record(client_id, deadline, oneshot::channel().0, now);
+        }
+        requests.record(1, later, oneshot::channel().0, now);
+        assert!(!requests.refuse(CallbackRefusal::Target(1), deadline));
+        assert!(!requests.refuse(CallbackRefusal::Untagged, deadline));
+
+        let (refuse, mut reply) = oneshot::channel();
+        requests.record(1, later + Duration::from_secs(1), refuse, later);
+        assert!(requests.refuse(CallbackRefusal::Target(1), later));
+        assert_eq!(reply.try_recv(), Ok(()));
     }
 
     #[tokio::test]

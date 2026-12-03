@@ -84,9 +84,6 @@ excluded_surface_ids = [
     # Kad flood exemption would only reduce leniency toward LAN sources absent on
     # a public VPN'd node; permanent drop. See the entry's review_disposition.
     "kad-flood-lan-exemption",
-    # RUST-PAR-019 round-19 permanent-drop disposition (2026-07-08): IPv4-only
-    # beta line with no advertised IPv6 support.
-    "ipv6-ed2k-kad",
     # RUST-REF-004 beta disposition (2026-07-13): no untrusted media-decoding
     # preview surface; Rust does not advertise peer media-preview support.
     "ed2k-preview",
