@@ -113,3 +113,107 @@ pub struct MetadataKadNotePublish {
     pub load: Option<u8>,
     pub observed_at_s: i64,
 }
+
+/// Exact SQLite row identity for an inbound Kad publication.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MetadataKadPublishKey {
+    Keyword {
+        target_node_id: String,
+        file_hash: String,
+        size_bytes: u64,
+    },
+    Source {
+        target_node_id: String,
+        source_ip: String,
+        source_tcp_port: u16,
+        source_udp_port: u16,
+    },
+    Note {
+        target_node_id: String,
+        publisher_id: String,
+        publisher_ip: String,
+    },
+}
+
+impl MetadataKadPublishKey {
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Keyword {
+                target_node_id,
+                file_hash,
+                ..
+            } => target_node_id.capacity() + file_hash.capacity(),
+            Self::Source {
+                target_node_id,
+                source_ip,
+                ..
+            } => target_node_id.capacity() + source_ip.capacity(),
+            Self::Note {
+                target_node_id,
+                publisher_id,
+                publisher_ip,
+            } => target_node_id.capacity() + publisher_id.capacity() + publisher_ip.capacity(),
+        }
+    }
+}
+
+/// An ordered cache mutation, including the prior physical key of a replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataKadPublishChange {
+    UpsertKeyword(MetadataKadKeywordPublish),
+    UpsertSource(MetadataKadSourcePublish),
+    UpsertNote(MetadataKadNotePublish),
+    Delete(MetadataKadPublishKey),
+    ReplaceSource {
+        previous: MetadataKadPublishKey,
+        publish: MetadataKadSourcePublish,
+    },
+    ReplaceNote {
+        previous: MetadataKadPublishKey,
+        publish: MetadataKadNotePublish,
+    },
+}
+
+impl MetadataKadPublishChange {
+    /// Retained bytes for this change, including its inline size and owned capacity.
+    pub fn payload_bytes(&self) -> usize {
+        let allocated = match self {
+            Self::UpsertKeyword(publish) => {
+                publish.target_node_id.capacity()
+                    + publish.file_hash.capacity()
+                    + publish.raw_tags.capacity()
+                    + publish.publisher_observations.capacity()
+            }
+            Self::UpsertSource(publish) => publish.allocated_bytes(),
+            Self::UpsertNote(publish) => publish.allocated_bytes(),
+            Self::Delete(key) => key.allocated_bytes(),
+            Self::ReplaceSource { previous, publish } => {
+                previous.allocated_bytes() + publish.allocated_bytes()
+            }
+            Self::ReplaceNote { previous, publish } => {
+                previous.allocated_bytes() + publish.allocated_bytes()
+            }
+        };
+        std::mem::size_of::<Self>() + allocated
+    }
+}
+
+impl MetadataKadSourcePublish {
+    fn allocated_bytes(&self) -> usize {
+        self.target_node_id.capacity()
+            + self.publisher_id.capacity()
+            + self.file_hash.capacity()
+            + self.source_ip.capacity()
+            + self.raw_tags.capacity()
+    }
+}
+
+impl MetadataKadNotePublish {
+    fn allocated_bytes(&self) -> usize {
+        self.target_node_id.capacity()
+            + self.publisher_id.capacity()
+            + self.publisher_ip.capacity()
+            + self.file_hash.as_ref().map_or(0, String::capacity)
+            + self.raw_tags.capacity()
+    }
+}

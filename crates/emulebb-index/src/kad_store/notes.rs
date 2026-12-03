@@ -52,17 +52,40 @@ pub(super) fn notes_result_tags(entry: &StoredNotesPublish) -> Vec<Tag> {
     tags
 }
 
+pub(super) fn persisted_key(entry: &StoredNotesPublish) -> emulebb_metadata::MetadataKadPublishKey {
+    emulebb_metadata::MetadataKadPublishKey::Note {
+        target_node_id: entry.target.to_string(),
+        publisher_id: entry.publisher_id.to_string(),
+        publisher_ip: entry.publisher_ip.to_string(),
+    }
+}
+
+impl From<&StoredNotesPublish> for crate::KadNotePublishSnapshot {
+    fn from(entry: &StoredNotesPublish) -> Self {
+        Self {
+            observed_at: entry.observed_at,
+            target: entry.target,
+            publisher_id: entry.publisher_id,
+            publisher_ip: entry.publisher_ip,
+            tags: entry.tags.clone(),
+            load: None,
+        }
+    }
+}
+
 pub(super) fn upsert_notes_entry(
     entries: &mut Vec<StoredNotesPublish>,
     per_file_capacity: usize,
     capacity: usize,
     entry: StoredNotesPublish,
+    on_change: impl FnOnce(Option<&StoredNotesPublish>, &StoredNotesPublish),
 ) -> AdmissionDisposition {
     if let Some(existing) = entries.iter_mut().find(|candidate| {
         candidate.target == entry.target
             && (candidate.publisher_ip == entry.publisher_ip
                 || candidate.publisher_id == entry.publisher_id)
     }) {
+        on_change(Some(existing), &entry);
         *existing = entry;
         return AdmissionDisposition::Refreshed;
     }
@@ -76,6 +99,7 @@ pub(super) fn upsert_notes_entry(
         > per_file_capacity
         && let Some(oldest_index) = oldest_target_entry_index(entries, entry.target)
     {
+        on_change(Some(&entries[oldest_index]), &entry);
         entries.remove(oldest_index);
         entries.push(entry);
         return AdmissionDisposition::Recycled;
@@ -86,6 +110,7 @@ pub(super) fn upsert_notes_entry(
     if entries.len() >= capacity {
         return AdmissionDisposition::RejectedGlobalCapacity;
     }
+    on_change(None, &entry);
     entries.push(entry);
     AdmissionDisposition::Inserted
 }

@@ -882,11 +882,15 @@ impl EmulebbCore {
                 Arc::clone(&self.kad_publish_cache_writer),
             ));
             if network.kad_local_store.enabled {
-                tasks.push(tokio::spawn(Arc::clone(&checkpoint).run(
-                    Arc::clone(&kad_local_store),
-                    self.metadata_store.clone(),
-                    Arc::clone(&shutdown),
-                )));
+                tasks.push(tokio::spawn(
+                    Arc::clone(&checkpoint).run(
+                        Arc::clone(&kad_local_store),
+                        self.metadata_store.clone(),
+                        self.persistence_owner
+                            .owner(&self.metadata_store, &self.state)?,
+                        Arc::clone(&shutdown),
+                    ),
+                ));
                 kad_publish_cache_checkpoint = Some(Arc::clone(&checkpoint));
             }
             tasks.push(tokio::spawn(run_kad_local_store_loop(
@@ -1260,19 +1264,20 @@ impl EmulebbCore {
     }
 
     async fn finish_runtime_kad_persistence(&self, runtime: &Ed2kRuntime) -> Result<()> {
+        let persistence = self
+            .persistence_owner
+            .owner(&self.metadata_store, &self.state)?;
         let publish_result = if let (Some(checkpoint), Some(local_store)) =
             (&runtime.kad_publish_cache_checkpoint, &self.kad_local_store)
         {
-            checkpoint.finish(local_store, &self.metadata_store).await
+            checkpoint
+                .finish(local_store, &self.metadata_store, &persistence)
+                .await
         } else {
             Ok(())
         };
         // WHY: A publish-cache failure must leave routing its own final save attempt.
-        let routing_result = self
-            .persistence_owner
-            .owner(&self.metadata_store, &self.state)?
-            .finish_kad(&runtime.dht)
-            .await;
+        let routing_result = persistence.finish_kad(&runtime.dht).await;
         if let Err(error) = routing_result {
             if let Err(cache_error) = publish_result {
                 tracing::warn!(%cache_error, "Kad publish cache final checkpoint failed");
@@ -1295,11 +1300,15 @@ impl EmulebbCore {
     }
 
     pub async fn disconnect_ed2k(&self) -> Result<NetworkStatus> {
-        // WHY: Final persistence can seal Kad admission before SQLite fails.
-        // Always retire that runtime so a later connect can resume publishing.
-        let persisted = self.finish_kad_persistence().await;
-        let disconnected = self.disconnect_ed2k_after_persistence().await;
-        persisted.and(disconnected)
+        let core = self.clone();
+        // WHY: Once final persistence seals admission, the runtime must retire
+        // even if the save fails or the caller stops waiting.
+        tokio::spawn(async move {
+            let persisted = core.finish_kad_persistence().await;
+            let disconnected = core.disconnect_ed2k_after_persistence().await;
+            persisted.and(disconnected)
+        })
+        .await?
     }
 
     /// Stop network tasks during daemon exit even if the final snapshot failed.

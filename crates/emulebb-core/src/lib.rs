@@ -6263,6 +6263,9 @@ async fn handle_kad_local_store_packet(
             }
             let response = {
                 let mut store = local_store.lock().await;
+                if !runtime.publish_cache_checkpoint.accepts_publications() {
+                    return Ok(());
+                }
                 store.keyword_search_response(
                     dht.own_id(),
                     &req,
@@ -6279,6 +6282,9 @@ async fn handle_kad_local_store_packet(
             }
             let response = {
                 let mut store = local_store.lock().await;
+                if !runtime.publish_cache_checkpoint.accepts_publications() {
+                    return Ok(());
+                }
                 store.source_search_response(
                     dht.own_id(),
                     &req,
@@ -6295,6 +6301,9 @@ async fn handle_kad_local_store_packet(
             }
             let response = {
                 let mut store = local_store.lock().await;
+                if !runtime.publish_cache_checkpoint.accepts_publications() {
+                    return Ok(());
+                }
                 store.notes_search_response(
                     dht.own_id(),
                     &req,
@@ -6330,16 +6339,12 @@ async fn handle_kad_local_store_packet(
                     IpAddr::V4(ip) => ip,
                     IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
                 };
-                let load = store.record_keyword_publish_batch(
+                store.record_keyword_publish_batch(
                     req.target,
                     &req.entries,
                     publisher_ip,
                     Utc::now(),
-                );
-                if network.kad_local_store.enabled {
-                    runtime.publish_cache_checkpoint.mark_dirty();
-                }
-                load
+                )
             };
             let _ = dht
                 .send_reply(
@@ -6379,18 +6384,14 @@ async fn handle_kad_local_store_packet(
                 if !runtime.publish_cache_checkpoint.accepts_publications() {
                     return Ok(());
                 }
-                let load = store.record_source_publish(
+                store.record_source_publish(
                     req.target,
                     req.publisher_id,
                     source_ip,
                     from.port(),
                     &req.tags,
                     Utc::now(),
-                );
-                if load.is_some() {
-                    runtime.publish_cache_checkpoint.mark_dirty();
-                }
-                load
+                )
             } else {
                 None
             };
@@ -6425,17 +6426,13 @@ async fn handle_kad_local_store_packet(
                 if !runtime.publish_cache_checkpoint.accepts_publications() {
                     return Ok(());
                 }
-                let load = store.record_notes_publish(
+                store.record_notes_publish(
                     req.target,
                     req.publisher_id,
                     publisher_ip,
                     &req.tags,
                     Utc::now(),
-                );
-                if load.is_some() {
-                    runtime.publish_cache_checkpoint.mark_dirty();
-                }
-                load
+                )
             } else {
                 None
             };

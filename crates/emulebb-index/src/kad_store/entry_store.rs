@@ -30,11 +30,21 @@ impl AdmissionDisposition {
     }
 }
 
-pub(super) fn purge_expired<T>(entries: &mut Vec<T>, ttl: Duration, now: DateTime<Utc>)
-where
+pub(super) fn purge_expired<T>(
+    entries: &mut Vec<T>,
+    ttl: Duration,
+    now: DateTime<Utc>,
+    mut on_expired: impl FnMut(&T),
+) where
     T: TimedEntry,
 {
-    entries.retain(|entry| entry.observed_at() + ttl > now);
+    entries.retain(|entry| {
+        if entry.observed_at() + ttl > now {
+            return true;
+        }
+        on_expired(entry);
+        false
+    });
 }
 
 pub(super) fn oldest_target_entry_index<T>(entries: &[T], target: NodeId) -> Option<usize>

@@ -115,7 +115,7 @@ pub fn publish_snapshot_from_metadata(
     })
 }
 
-fn metadata_keyword_publish(
+pub(crate) fn metadata_keyword_publish(
     publish: &KadKeywordPublishSnapshot,
 ) -> Result<MetadataKadKeywordPublish> {
     Ok(MetadataKadKeywordPublish {
@@ -129,7 +129,9 @@ fn metadata_keyword_publish(
     })
 }
 
-fn metadata_source_publish(publish: &KadSourcePublishSnapshot) -> Result<MetadataKadSourcePublish> {
+pub(crate) fn metadata_source_publish(
+    publish: &KadSourcePublishSnapshot,
+) -> Result<MetadataKadSourcePublish> {
     Ok(MetadataKadSourcePublish {
         target_node_id: publish.target.to_string(),
         publisher_id: publish.publisher_id.to_string(),
@@ -143,7 +145,9 @@ fn metadata_source_publish(publish: &KadSourcePublishSnapshot) -> Result<Metadat
     })
 }
 
-fn metadata_note_publish(publish: &KadNotePublishSnapshot) -> Result<MetadataKadNotePublish> {
+pub(crate) fn metadata_note_publish(
+    publish: &KadNotePublishSnapshot,
+) -> Result<MetadataKadNotePublish> {
     Ok(MetadataKadNotePublish {
         target_node_id: publish.target.to_string(),
         publisher_id: publish.publisher_id.to_string(),

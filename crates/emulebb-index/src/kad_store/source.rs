@@ -157,11 +157,38 @@ pub(super) fn source_entry_id(publisher_id: NodeId) -> Ed2kHash {
     Ed2kHash::from_bytes(publisher_id.to_be_bytes())
 }
 
+pub(super) fn persisted_key(
+    entry: &StoredSourcePublish,
+) -> emulebb_metadata::MetadataKadPublishKey {
+    emulebb_metadata::MetadataKadPublishKey::Source {
+        target_node_id: entry.target.to_string(),
+        source_ip: entry.source_ip.to_string(),
+        source_tcp_port: entry.source_tcp_port,
+        source_udp_port: entry.source_udp_port,
+    }
+}
+
+impl From<&StoredSourcePublish> for crate::KadSourcePublishSnapshot {
+    fn from(entry: &StoredSourcePublish) -> Self {
+        Self {
+            observed_at: entry.observed_at,
+            target: entry.target,
+            publisher_id: entry.publisher_id,
+            source_ip: entry.source_ip,
+            source_tcp_port: entry.source_tcp_port,
+            source_udp_port: entry.source_udp_port,
+            tags: entry.tags.clone(),
+            load: None,
+        }
+    }
+}
+
 pub(super) fn upsert_source_entry(
     entries: &mut Vec<StoredSourcePublish>,
     per_file_capacity: usize,
     capacity: usize,
     entry: StoredSourcePublish,
+    on_change: impl FnOnce(Option<&StoredSourcePublish>, &StoredSourcePublish),
 ) -> AdmissionDisposition {
     if let Some(existing) = entries.iter_mut().find(|candidate| {
         candidate.target == entry.target
@@ -169,6 +196,7 @@ pub(super) fn upsert_source_entry(
             && (candidate.source_tcp_port == entry.source_tcp_port
                 || candidate.source_udp_port == entry.source_udp_port)
     }) {
+        on_change(Some(existing), &entry);
         *existing = entry;
         return AdmissionDisposition::Refreshed;
     }
@@ -182,6 +210,7 @@ pub(super) fn upsert_source_entry(
         > per_file_capacity
         && let Some(oldest_index) = oldest_target_entry_index(entries, entry.target)
     {
+        on_change(Some(&entries[oldest_index]), &entry);
         entries.remove(oldest_index);
         entries.push(entry);
         return AdmissionDisposition::Recycled;
@@ -192,6 +221,7 @@ pub(super) fn upsert_source_entry(
     if entries.len() >= capacity {
         return AdmissionDisposition::RejectedGlobalCapacity;
     }
+    on_change(None, &entry);
     entries.push(entry);
     AdmissionDisposition::Inserted
 }

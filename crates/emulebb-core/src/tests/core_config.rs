@@ -1393,13 +1393,9 @@ async fn kad_disconnect_retires_transport_when_publish_cache_flush_fails() {
     let core = EmulebbCore::new_with_network("test", index, &root, Some(network)).unwrap();
     core.connect_ed2k().await.unwrap();
 
-    let (retired_dht, checkpoint) = {
+    let retired_dht = {
         let runtime = core.ed2k_runtime.lock().await;
-        let runtime = runtime.as_ref().unwrap();
-        (
-            runtime.dht.clone(),
-            Arc::clone(runtime.kad_publish_cache_checkpoint.as_ref().unwrap()),
-        )
+        runtime.as_ref().unwrap().dht.clone()
     };
     let address = retired_dht.bind_addr().unwrap();
     let file_hash = Ed2kHash::from_bytes([0x32; 16]);
@@ -1414,7 +1410,6 @@ async fn kad_disconnect_retires_transport_when_publish_cache_flush_fails() {
             Ipv4Addr::LOCALHOST,
             Utc::now(),
         );
-        checkpoint.mark_dirty();
     }
     let fault = rusqlite::Connection::open(&database).unwrap();
     fault
@@ -1425,7 +1420,10 @@ async fn kad_disconnect_retires_transport_when_publish_cache_flush_fails() {
         .unwrap();
 
     let error = core.disconnect_ed2k().await.unwrap_err();
-    assert!(format!("{error:#}").contains("injected Kad cache failure"));
+    assert!(matches!(
+        error.downcast_ref::<PersistenceError>(),
+        Some(PersistenceError::Storage(_))
+    ));
     assert!(core.ed2k_runtime.lock().await.is_none());
     assert!(
         retired_dht

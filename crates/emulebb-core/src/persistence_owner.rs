@@ -140,6 +140,7 @@ enum Command {
         dht: DhtNode,
         final_snapshot: bool,
     },
+    KadPublishDelta(Arc<[emulebb_metadata::MetadataKadPublishChange]>),
     KadImport {
         input: KadInput,
         pending_only: bool,
@@ -178,6 +179,7 @@ enum Response {
     KadIdentity(KadNodeId),
     KadAttached(KadAttachGuard),
     KadCheckpointed,
+    KadPublishDeltaApplied,
     KadImported(Result<usize, String>),
 }
 
@@ -369,6 +371,7 @@ enum DbCommand {
         expected_revision: i64,
         contacts: Vec<KadRoutingContact>,
     },
+    KadPublishDelta(Arc<[emulebb_metadata::MetadataKadPublishChange]>),
     KadMerge {
         input: KadInput,
         seed: Vec<RoutingSnapshotContact>,
@@ -406,6 +409,7 @@ enum DbResponse {
     KadLoaded(KadRoutingSnapshot),
     KadIdentity(KadNodeId),
     KadReplaced(Option<i64>),
+    KadPublishDeltaApplied,
     KadMerged(KadMergeOutcome),
 }
 pub(crate) struct DbRequest {
@@ -442,18 +446,7 @@ impl PersistenceSlot {
     pub(crate) fn check_coherent_state(&self) -> Result<(), PersistenceError> {
         let slot = self.inner.lock().map_err(|_| PersistenceError::Worker)?;
         if let Some(owner) = &slot.owner {
-            let admission = owner
-                .admission
-                .lock()
-                .map_err(|_| PersistenceError::Worker)?;
-            if admission
-                .quota
-                .lock()
-                .map_err(|_| PersistenceError::Worker)?
-                .faulted
-            {
-                return Err(PersistenceError::CommitUnknown);
-            }
+            owner.check_coherent_state()?;
         }
         Ok(())
     }
@@ -520,6 +513,22 @@ struct DrainState {
 }
 
 impl PersistenceOwner {
+    pub(crate) fn check_coherent_state(&self) -> Result<(), PersistenceError> {
+        let admission = self
+            .admission
+            .lock()
+            .map_err(|_| PersistenceError::Worker)?;
+        if admission
+            .quota
+            .lock()
+            .map_err(|_| PersistenceError::Worker)?
+            .faulted
+        {
+            return Err(PersistenceError::CommitUnknown);
+        }
+        Ok(())
+    }
+
     pub(crate) fn start(
         store: MetadataStore,
         state: Arc<Mutex<CoreState>>,
@@ -766,10 +775,11 @@ impl PersistenceOwner {
                     if matches!(
                         &request.command,
                         DbCommand::KadLoad | DbCommand::KadIdentity | DbCommand::KadReplace { .. }
+                            | DbCommand::KadPublishDelta(_)
                     ) {
                         let writing = matches!(
                             &request.command,
-                            DbCommand::KadIdentity | DbCommand::KadReplace { .. }
+                            DbCommand::KadIdentity | DbCommand::KadReplace { .. } | DbCommand::KadPublishDelta(_)
                         );
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                             || match &request.command {
@@ -785,6 +795,9 @@ impl PersistenceOwner {
                                 } => store
                                     .checkpoint_kad_routing_snapshot(*expected_revision, contacts)
                                     .map(DbResponse::KadReplaced),
+                                DbCommand::KadPublishDelta(changes) => store
+                                    .apply_kad_publish_cache_delta(changes)
+                                    .map(|()| DbResponse::KadPublishDeltaApplied),
                                 _ => unreachable!(),
                             },
                         ));
@@ -833,6 +846,7 @@ impl PersistenceOwner {
                             | DbCommand::KadLoad
                             | DbCommand::KadIdentity
                             | DbCommand::KadReplace { .. }
+                            | DbCommand::KadPublishDelta(_)
                             | DbCommand::KadMerge { .. } => unreachable!(),
                         };
                         #[cfg(test)]
@@ -891,6 +905,7 @@ impl PersistenceOwner {
                                 | DbCommand::KadLoad
                                 | DbCommand::KadIdentity
                                 | DbCommand::KadReplace { .. }
+                                | DbCommand::KadPublishDelta(_)
                                 | DbCommand::KadMerge { .. } => {
                                     unreachable!()
                                 }
@@ -924,6 +939,7 @@ impl PersistenceOwner {
                             | DbCommand::KadLoad
                             | DbCommand::KadIdentity
                             | DbCommand::KadReplace { .. }
+                            | DbCommand::KadPublishDelta(_)
                             | DbCommand::KadMerge { .. } => unreachable!(),
                         };
                         DbResponse::Friend(friend, recovered)
@@ -1198,6 +1214,7 @@ impl PersistenceOwner {
             | Command::KadIdentity
             | Command::KadAttach(_)
             | Command::KadCheckpoint { .. }
+            | Command::KadPublishDelta(_)
             | Command::KadImport { .. } => {
                 unreachable!()
             }
@@ -1441,10 +1458,14 @@ async fn process(
     ) {
         return kad::process_runtime(db, request, kad_runtime).await;
     }
-    if matches!(&request.command, Command::KadLoad | Command::KadIdentity) {
+    if matches!(
+        &request.command,
+        Command::KadLoad | Command::KadIdentity | Command::KadPublishDelta(_)
+    ) {
         let command = match std::mem::replace(&mut request.command, Command::KadLoad) {
             Command::KadLoad => DbCommand::KadLoad,
             Command::KadIdentity => DbCommand::KadIdentity,
+            Command::KadPublishDelta(changes) => DbCommand::KadPublishDelta(changes),
             _ => unreachable!(),
         };
         let (response, receive) = oneshot::channel();
@@ -1467,6 +1488,7 @@ async fn process(
                 }))
             }
             DbResponse::KadIdentity(id) => Ok(Response::KadIdentity(id)),
+            DbResponse::KadPublishDeltaApplied => Ok(Response::KadPublishDeltaApplied),
             DbResponse::KadReplaced(_) => Err(PersistenceError::Worker),
             DbResponse::KadMerged(_) => Err(PersistenceError::Worker),
             DbResponse::Settings(_)
@@ -1535,6 +1557,7 @@ async fn process(
             | Command::KadIdentity
             | Command::KadAttach(_)
             | Command::KadCheckpoint { .. }
+            | Command::KadPublishDelta(_)
             | Command::KadImport { .. } => {
                 unreachable!()
             }

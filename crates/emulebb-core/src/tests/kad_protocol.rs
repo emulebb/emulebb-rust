@@ -566,7 +566,11 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                 core.metadata_store.load_kad_publish_cache().unwrap(),
                 emulebb_metadata::MetadataKadPublishCache::default()
             );
-            checkpoint.finish(&local_store, &core.metadata_store).await.unwrap();
+            let persistence = core
+                .persistence_owner
+                .owner(&core.metadata_store, &core.state)
+                .unwrap();
+            checkpoint.finish(&local_store, &core.metadata_store, &persistence).await.unwrap();
             let cache = core.metadata_store.load_kad_publish_cache().unwrap();
             assert_eq!(cache.keyword_publishes.len(), 1);
             assert_eq!(cache.note_publishes.len(), 1);

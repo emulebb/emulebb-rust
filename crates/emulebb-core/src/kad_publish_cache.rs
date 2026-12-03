@@ -6,17 +6,19 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::Utc;
-use emulebb_index::{KadLocalStore, metadata_from_publish_snapshot};
+use emulebb_index::{KadLocalStore, KadPublishCacheWrite, metadata_from_publish_snapshot};
 use emulebb_metadata::MetadataStore;
 use tokio::sync::Mutex;
 
-const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+use crate::persistence_owner::PersistenceOwner;
 
-/// Cache dirtiness and write ordering survive network runtime replacement.
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_BATCHES_PER_CHECKPOINT: usize = 8;
+
+/// Cache writes remain serialized across network runtime replacement.
 #[derive(Default)]
 pub(super) struct KadPublishCacheWriter {
-    dirty: AtomicBool,
-    gate: parking_lot::Mutex<()>,
+    gate: Mutex<()>,
 }
 
 /// Fences cache admission for one network runtime.
@@ -34,20 +36,17 @@ impl KadPublishCacheCheckpoint {
         }
     }
 
-    // Packet handlers check and mark admission while holding the local store
+    // Packet handlers check admission while holding the local store
     // lock. The final checkpoint seals admission under that same lock.
     pub(super) fn accepts_publications(&self) -> bool {
         !self.sealed.load(Ordering::Acquire)
-    }
-
-    pub(super) fn mark_dirty(&self) {
-        self.writer.dirty.store(true, Ordering::Release);
     }
 
     pub(super) async fn run(
         self: Arc<Self>,
         local_store: Arc<Mutex<KadLocalStore>>,
         metadata_store: MetadataStore,
+        persistence: Arc<PersistenceOwner>,
         shutdown: Arc<AtomicBool>,
     ) {
         let mut interval = tokio::time::interval(CHECKPOINT_INTERVAL);
@@ -58,8 +57,9 @@ impl KadPublishCacheCheckpoint {
             if shutdown.load(Ordering::Acquire) || !self.accepts_publications() {
                 return;
             }
-            if self.writer.dirty.load(Ordering::Acquire)
-                && let Err(error) = self.flush(&local_store, &metadata_store, false).await
+            if let Err(error) = self
+                .flush(&local_store, &metadata_store, &persistence, false)
+                .await
             {
                 tracing::warn!(%error, "Kad publish cache checkpoint failed");
             }
@@ -70,39 +70,71 @@ impl KadPublishCacheCheckpoint {
         self: &Arc<Self>,
         local_store: &Arc<Mutex<KadLocalStore>>,
         metadata_store: &MetadataStore,
+        persistence: &Arc<PersistenceOwner>,
     ) -> Result<()> {
-        self.flush(local_store, metadata_store, true).await
+        self.flush(local_store, metadata_store, persistence, true)
+            .await
     }
 
     async fn flush(
         self: &Arc<Self>,
         local_store: &Arc<Mutex<KadLocalStore>>,
         metadata_store: &MetadataStore,
+        persistence: &Arc<PersistenceOwner>,
         seal: bool,
     ) -> Result<()> {
         let checkpoint = Arc::clone(self);
         let local_store = Arc::clone(local_store);
         let metadata_store = metadata_store.clone();
-        tokio::task::spawn_blocking(move || {
-            // WHY: An aborted network task may leave its blocking write running.
-            // Serialize through the write itself so a final flush cannot overtake it.
-            let _writer = checkpoint.writer.gate.lock();
-            let snapshot = {
-                let mut store = local_store.blocking_lock();
-                if seal {
-                    checkpoint.sealed.store(true, Ordering::Release);
-                }
-                if !checkpoint.writer.dirty.swap(false, Ordering::AcqRel) {
-                    return Ok(());
-                }
-                store.publish_snapshot(Utc::now())
-            };
-            let result = metadata_from_publish_snapshot(&snapshot)
-                .and_then(|cache| metadata_store.replace_kad_publish_cache(&cache));
-            if result.is_err() {
-                checkpoint.mark_dirty();
+        let persistence = Arc::clone(persistence);
+        // WHY: A retired network task can be aborted while SQLite still owns its
+        // batch. Keep serialization and retry ownership in this task until it resolves.
+        tokio::spawn(async move {
+            let _writer = checkpoint.writer.gate.lock().await;
+            persistence.check_coherent_state()?;
+            if seal {
+                let mut store = local_store.lock().await;
+                checkpoint.sealed.store(true, Ordering::Release);
+                store.expire_publish_cache_at(Utc::now());
             }
-            result
+            let mut written = 0;
+            while seal || written < MAX_BATCHES_PER_CHECKPOINT {
+                let write = local_store
+                    .lock()
+                    .await
+                    .take_publish_cache_write(Utc::now());
+                let Some(write) = write else {
+                    return Ok(());
+                };
+                match write {
+                    KadPublishCacheWrite::Delta(batch) => {
+                        if let Err(error) =
+                            persistence.persist_kad_publish_delta(&batch, seal).await
+                        {
+                            local_store.lock().await.retry_publish_cache_delta(&batch);
+                            return Err(error.into());
+                        }
+                    }
+                    KadPublishCacheWrite::Reconcile(snapshot) => {
+                        let metadata_store = metadata_store.clone();
+                        let persistence = Arc::clone(&persistence);
+                        let result = tokio::task::spawn_blocking(move || {
+                            let cache = metadata_from_publish_snapshot(&snapshot)?;
+                            persistence.check_coherent_state()?;
+                            metadata_store.replace_kad_publish_cache(&cache)
+                        })
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result);
+                        if let Err(error) = result {
+                            local_store.lock().await.reconcile_publish_cache();
+                            return Err(error);
+                        }
+                    }
+                }
+                written += 1;
+            }
+            Ok(())
         })
         .await?
     }

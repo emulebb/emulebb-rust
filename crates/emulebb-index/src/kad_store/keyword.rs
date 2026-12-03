@@ -258,7 +258,12 @@ impl KeywordPublishTracker {
     /// Expire individual publishers even when another publisher refreshed the
     /// enclosing stored file entry. This prevents stale AICH roots and
     /// `PUBLISHINFO` counts surviving for the full lifetime of a newer publish.
-    pub(super) fn prune_expired(&mut self, ttl: Duration, now: DateTime<Utc>) {
+    pub(super) fn prune_expired(
+        &mut self,
+        ttl: Duration,
+        now: DateTime<Utc>,
+        mut on_change: impl FnMut(KeywordPublishKey, &Self),
+    ) {
         let mut changed = HashSet::new();
         while let Some(&expiry) = self.by_age.first() {
             if !ttl_expired(expiry.last_seen, ttl, now) {
@@ -278,6 +283,7 @@ impl KeywordPublishTracker {
             } else {
                 entry.refresh_names();
             }
+            on_change(key, self);
         }
     }
 

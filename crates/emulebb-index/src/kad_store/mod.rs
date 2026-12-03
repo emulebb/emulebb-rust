@@ -4,23 +4,25 @@
 //! keyword publishes are indexed by keyword target, source publishes by publisher
 //! identity and IP, and notes publishes by publisher identity plus note tags.
 
-use std::{net::Ipv4Addr, time::Duration};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use emulebb_kad_proto::{
     Ed2kHash, NodeId, PublishEntry, SearchKeyReq, SearchNotesReq, SearchRes, SearchResultEntry,
     SearchSourceReq, Tag,
 };
+use emulebb_metadata::{MetadataKadPublishChange, MetadataKadPublishKey};
 
-use crate::{
-    KadKeywordPublishSnapshot, KadNotePublishSnapshot, KadPublishCacheSnapshot,
-    KadSourcePublishSnapshot,
+use crate::kad_publish_snapshot::{
+    metadata_keyword_publish, metadata_note_publish, metadata_source_publish,
 };
+use crate::{KadKeywordPublishSnapshot, KadPublishCacheSnapshot};
 
 mod entry_store;
 mod keyword;
 mod keyword_entries;
 mod notes;
+mod publish_journal;
 mod restrictive_search;
 mod size_tags;
 mod source;
@@ -36,6 +38,7 @@ use notes::{
     StoredNotesPublish, has_stock_note_tags, notes_result_tags, stock_notes_publish_load,
     upsert_notes_entry,
 };
+use publish_journal::PublishJournal;
 use restrictive_search::{
     DEFAULT_RESTRICTIVE_SEARCH_LIMITS, RestrictiveSearch, RestrictiveSearchBudget,
     RestrictiveSearchLimits, RestrictiveSearchStopReason,
@@ -121,6 +124,43 @@ pub struct KadLocalStore {
     /// Live per-keyword-entry publish diversity feeding the `FT_PUBLISHINFO`
     /// search-result tag. Rebuilt from the stored per-publisher observations.
     keyword_tracker: KeywordPublishTracker,
+    publish_journal: PublishJournal,
+}
+
+/// One captured cache write. The caller performs SQLite work outside the store lock.
+pub enum KadPublishCacheWrite {
+    Delta(Arc<[MetadataKadPublishChange]>),
+    Reconcile(KadPublishCacheSnapshot),
+}
+
+fn keyword_snapshot(
+    entry: &StoredKeywordPublish,
+    tracker: &KeywordPublishTracker,
+) -> KadKeywordPublishSnapshot {
+    KadKeywordPublishSnapshot {
+        observed_at: entry.observed_at,
+        target: entry.target,
+        file_hash: entry.file_hash,
+        tags: entry.tags.clone(),
+        load: None,
+        publisher_observations: tracker.snapshot_observations(entry.key()),
+    }
+}
+
+fn keyword_upsert(
+    entry: &StoredKeywordPublish,
+    tracker: &KeywordPublishTracker,
+) -> anyhow::Result<MetadataKadPublishChange> {
+    metadata_keyword_publish(&keyword_snapshot(entry, tracker))
+        .map(MetadataKadPublishChange::UpsertKeyword)
+}
+
+fn keyword_deletion((target, hash, size_bytes): KeywordPublishKey) -> MetadataKadPublishChange {
+    MetadataKadPublishChange::Delete(MetadataKadPublishKey::Keyword {
+        target_node_id: target.to_string(),
+        file_hash: hash.to_string(),
+        size_bytes,
+    })
 }
 
 impl KadLocalStore {
@@ -132,6 +172,7 @@ impl KadLocalStore {
             source_entries: Vec::new(),
             notes_entries: Vec::new(),
             keyword_tracker: KeywordPublishTracker::default(),
+            publish_journal: PublishJournal::default(),
         }
     }
 
@@ -154,10 +195,10 @@ impl KadLocalStore {
         let mut removed_keys = Vec::new();
         self.keyword_entries
             .purge_expired(self.config.keyword_ttl, observed_at, |key| {
-                removed_keys.push(key)
+                removed_keys.push(key);
+                self.publish_journal.record(|| Ok(keyword_deletion(key)));
             });
-        self.keyword_tracker
-            .prune_expired(self.config.keyword_ttl, observed_at);
+        self.prune_expired_keyword_publishers(observed_at, true);
         for entry in entries {
             let Some(size) = stock_keyword_file_size(&entry.tags) else {
                 continue;
@@ -171,7 +212,8 @@ impl KadLocalStore {
             if !should_store {
                 continue;
             }
-            removed_keys.extend(self.keyword_entries.upsert(
+            let key = (target, entry.hash, size);
+            if let Some(removed) = self.keyword_entries.upsert(
                 self.config.keyword_capacity,
                 StoredKeywordPublish {
                     observed_at,
@@ -180,16 +222,24 @@ impl KadLocalStore {
                     size,
                     tags: stock_stored_keyword_publish_tags(&entry.tags),
                 },
-            ));
+            ) {
+                removed_keys.push(removed);
+                self.publish_journal
+                    .record(|| Ok(keyword_deletion(removed)));
+            }
             // Track this publisher IP + filename for the FT_PUBLISHINFO tag
             // (oracle CKeyEntry publish tracking).
             self.keyword_tracker.record(
-                (target, entry.hash, size),
+                key,
                 publisher_ip,
                 stock_first_filename(&entry.tags),
                 stock_aich_publish_hash(&entry.tags),
                 observed_at,
             );
+            self.publish_journal.record(|| {
+                let entry = self.keyword_entries.get(key).unwrap();
+                keyword_upsert(entry, &self.keyword_tracker)
+            });
         }
         self.remove_evicted_keyword_tracking(removed_keys);
         load
@@ -204,11 +254,26 @@ impl KadLocalStore {
         }
     }
 
-    fn purge_expired_keywords(&mut self, now: DateTime<Utc>) {
+    fn purge_expired_keywords(&mut self, now: DateTime<Utc>, record_changes: bool) {
         let tracker = &mut self.keyword_tracker;
         self.keyword_entries
-            .purge_expired(self.config.keyword_ttl, now, |key| tracker.remove(key));
-        tracker.prune_expired(self.config.keyword_ttl, now);
+            .purge_expired(self.config.keyword_ttl, now, |key| {
+                tracker.remove(key);
+                if record_changes {
+                    self.publish_journal.record(|| Ok(keyword_deletion(key)));
+                }
+            });
+        self.prune_expired_keyword_publishers(now, record_changes);
+    }
+
+    fn prune_expired_keyword_publishers(&mut self, now: DateTime<Utc>, record_changes: bool) {
+        self.keyword_tracker
+            .prune_expired(self.config.keyword_ttl, now, |key, tracker| {
+                if record_changes && let Some(entry) = self.keyword_entries.get(key) {
+                    self.publish_journal
+                        .record(|| keyword_upsert(entry, tracker));
+                }
+            });
     }
 
     pub fn record_source_publish(
@@ -231,11 +296,7 @@ impl KadLocalStore {
             return None;
         }
         let source_tcp_port = stock_source_tcp_port(tags)?;
-        purge_expired(
-            &mut self.source_entries,
-            self.config.source_ttl,
-            observed_at,
-        );
+        self.purge_expired_sources(observed_at);
         let load = stock_source_publish_load(
             &self.source_entries,
             target,
@@ -257,6 +318,17 @@ impl KadLocalStore {
                 source_udp_port,
                 tags: stock_stored_source_publish_tags(tags),
             },
+            |previous, entry| {
+                self.publish_journal.record(|| {
+                    metadata_source_publish(&entry.into()).map(|publish| match previous {
+                        Some(previous) => MetadataKadPublishChange::ReplaceSource {
+                            previous: source::persisted_key(previous),
+                            publish,
+                        },
+                        None => MetadataKadPublishChange::UpsertSource(publish),
+                    })
+                });
+            },
         );
         Some(disposition.publish_load(load))
     }
@@ -275,7 +347,7 @@ impl KadLocalStore {
         if publisher_ip.octets() == [0, 0, 0, 0] || !has_stock_note_tags(tags) {
             return None;
         }
-        purge_expired(&mut self.notes_entries, self.config.notes_ttl, observed_at);
+        self.purge_expired_notes(observed_at);
         let load = stock_notes_publish_load(
             &self.notes_entries,
             target,
@@ -294,8 +366,73 @@ impl KadLocalStore {
                 publisher_ip,
                 tags: stock_stored_publish_tags(tags),
             },
+            |previous, entry| {
+                self.publish_journal.record(|| {
+                    metadata_note_publish(&entry.into()).map(|publish| match previous {
+                        Some(previous) => MetadataKadPublishChange::ReplaceNote {
+                            previous: notes::persisted_key(previous),
+                            publish,
+                        },
+                        None => MetadataKadPublishChange::UpsertNote(publish),
+                    })
+                });
+            },
         );
         Some(disposition.publish_load(load))
+    }
+
+    fn purge_expired_sources(&mut self, now: DateTime<Utc>) {
+        purge_expired(
+            &mut self.source_entries,
+            self.config.source_ttl,
+            now,
+            |entry| {
+                self.publish_journal.record(|| {
+                    Ok(MetadataKadPublishChange::Delete(source::persisted_key(
+                        entry,
+                    )))
+                });
+            },
+        );
+    }
+
+    fn purge_expired_notes(&mut self, now: DateTime<Utc>) {
+        purge_expired(
+            &mut self.notes_entries,
+            self.config.notes_ttl,
+            now,
+            |entry| {
+                self.publish_journal.record(|| {
+                    Ok(MetadataKadPublishChange::Delete(notes::persisted_key(
+                        entry,
+                    )))
+                });
+            },
+        );
+    }
+
+    pub fn take_publish_cache_write(&mut self, now: DateTime<Utc>) -> Option<KadPublishCacheWrite> {
+        if self.publish_journal.take_reconciliation_request() {
+            return Some(KadPublishCacheWrite::Reconcile(self.publish_snapshot(now)));
+        }
+        self.publish_journal
+            .take_batch()
+            .map(KadPublishCacheWrite::Delta)
+    }
+
+    pub fn retry_publish_cache_delta(&mut self, batch: &[MetadataKadPublishChange]) {
+        self.publish_journal.restore_batch(batch);
+    }
+
+    pub fn reconcile_publish_cache(&mut self) {
+        self.publish_journal.request_reconciliation();
+    }
+
+    /// Capture expiry at the same cutoff as final cache admission.
+    pub fn expire_publish_cache_at(&mut self, now: DateTime<Utc>) {
+        self.purge_expired_keywords(now, true);
+        self.purge_expired_sources(now);
+        self.purge_expired_notes(now);
     }
 
     pub fn keyword_search_response(
@@ -342,7 +479,7 @@ impl KadLocalStore {
         } else {
             None
         };
-        self.purge_expired_keywords(now);
+        self.purge_expired_keywords(now, true);
         let offset = usize::from(request.start_position & 0x7FFF);
         let tracker = &self.keyword_tracker;
         let Some(restrictive_search) = restrictive_search else {
@@ -431,7 +568,7 @@ impl KadLocalStore {
             return None;
         }
 
-        purge_expired(&mut self.source_entries, self.config.source_ttl, now);
+        self.purge_expired_sources(now);
         let offset = usize::from(request.start_position & 0x7FFF);
         let results = self
             .source_entries
@@ -460,7 +597,7 @@ impl KadLocalStore {
             return None;
         }
 
-        purge_expired(&mut self.notes_entries, self.config.notes_ttl, now);
+        self.purge_expired_notes(now);
         let results = self
             .notes_entries
             .iter()
@@ -480,48 +617,22 @@ impl KadLocalStore {
         if !self.config.enabled {
             return KadPublishCacheSnapshot::default();
         }
-        self.purge_expired_keywords(now);
-        purge_expired(&mut self.source_entries, self.config.source_ttl, now);
-        purge_expired(&mut self.notes_entries, self.config.notes_ttl, now);
+        self.purge_expired_keywords(now, false);
+        purge_expired(
+            &mut self.source_entries,
+            self.config.source_ttl,
+            now,
+            |_| {},
+        );
+        purge_expired(&mut self.notes_entries, self.config.notes_ttl, now, |_| {});
         KadPublishCacheSnapshot {
             keyword_publishes: self
                 .keyword_entries
                 .in_insertion_order()
-                .map(|entry| KadKeywordPublishSnapshot {
-                    observed_at: entry.observed_at,
-                    target: entry.target,
-                    file_hash: entry.file_hash,
-                    tags: entry.tags.clone(),
-                    load: None,
-                    publisher_observations: self.keyword_tracker.snapshot_observations(entry.key()),
-                })
+                .map(|entry| keyword_snapshot(entry, &self.keyword_tracker))
                 .collect(),
-            source_publishes: self
-                .source_entries
-                .iter()
-                .map(|entry| KadSourcePublishSnapshot {
-                    observed_at: entry.observed_at,
-                    target: entry.target,
-                    publisher_id: entry.publisher_id,
-                    source_ip: entry.source_ip,
-                    source_tcp_port: entry.source_tcp_port,
-                    source_udp_port: entry.source_udp_port,
-                    tags: entry.tags.clone(),
-                    load: None,
-                })
-                .collect(),
-            note_publishes: self
-                .notes_entries
-                .iter()
-                .map(|entry| KadNotePublishSnapshot {
-                    observed_at: entry.observed_at,
-                    target: entry.target,
-                    publisher_id: entry.publisher_id,
-                    publisher_ip: entry.publisher_ip,
-                    tags: entry.tags.clone(),
-                    load: None,
-                })
-                .collect(),
+            source_publishes: self.source_entries.iter().map(Into::into).collect(),
+            note_publishes: self.notes_entries.iter().map(Into::into).collect(),
         }
     }
 
@@ -533,6 +644,11 @@ impl KadLocalStore {
         if !self.config.enabled {
             return;
         }
+        let input_counts = (
+            snapshot.keyword_publishes.len(),
+            snapshot.source_publishes.len(),
+            snapshot.note_publishes.len(),
+        );
         let mut removed_keys = Vec::new();
         for entry in snapshot.keyword_publishes {
             if entry.observed_at + self.config.keyword_ttl <= now {
@@ -541,6 +657,13 @@ impl KadLocalStore {
             let Some(size) = stock_keyword_file_size(&entry.tags) else {
                 continue;
             };
+            if entry
+                .publisher_observations
+                .iter()
+                .any(|publisher| publisher.last_seen + self.config.keyword_ttl <= now)
+            {
+                self.publish_journal.request_reconciliation();
+            }
             removed_keys.extend(self.keyword_entries.upsert(
                 self.config.keyword_capacity,
                 StoredKeywordPublish {
@@ -581,6 +704,7 @@ impl KadLocalStore {
                     source_udp_port,
                     tags: entry.tags,
                 },
+                |_, _| {},
             );
         }
         for entry in snapshot.note_publishes {
@@ -600,7 +724,18 @@ impl KadLocalStore {
                     publisher_ip: entry.publisher_ip,
                     tags: entry.tags,
                 },
+                |_, _| {},
             );
+        }
+        // WHY: A row dropped during hydration has no live entry to expire later.
+        if input_counts
+            != (
+                self.keyword_entries.len(),
+                self.source_entries.len(),
+                self.notes_entries.len(),
+            )
+        {
+            self.publish_journal.request_reconciliation();
         }
     }
 

@@ -44,6 +44,11 @@ impl KeywordEntries {
         self.positions.contains_key(key)
     }
 
+    pub(super) fn get(&self, key: KeywordPublishKey) -> Option<&StoredKeywordPublish> {
+        let position = self.positions.get(&key)?;
+        self.buckets.get(&(key.0.0, *position))
+    }
+
     pub(super) fn upsert(
         &mut self,
         capacity: usize,

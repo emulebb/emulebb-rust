@@ -148,7 +148,7 @@ pub use kad_publish_model::{
     KAD_KEYWORD_LOAD_DEFERRAL_LIMIT, MetadataKadKeywordLoadDeferral, MetadataKadKeywordPublish,
     MetadataKadNotePublish, MetadataKadOutboundKeyword, MetadataKadOutboundPublish,
     MetadataKadOutboundPublishKey, MetadataKadOutboundPublishSchedule, MetadataKadPublishCache,
-    MetadataKadSourcePublish,
+    MetadataKadPublishChange, MetadataKadPublishKey, MetadataKadSourcePublish,
 };
 pub use kad_routing_store::{
     KAD_ROUTING_MAX_CONTACTS, KadRoutingContact, KadRoutingContactType, KadRoutingSnapshot,
