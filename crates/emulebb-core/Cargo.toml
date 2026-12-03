@@ -20,6 +20,7 @@ packet-diagnostics = [
 # (tests/vpn_leak_egress.rs) can observe P2P socket bind/pin. Never enabled in the
 # daemon/release build (guarded by tools/check_rust_client_policy.py).
 egress-audit = ["emulebb-ed2k/egress-audit", "emulebb-kad-dht/egress-audit"]
+persistence-qualification = ["emulebb-ed2k/persistence-qualification"]
 
 [dependencies]
 anyhow.workspace = true

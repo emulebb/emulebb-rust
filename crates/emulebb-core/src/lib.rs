@@ -124,6 +124,9 @@ mod discovery_fetch;
 mod discovery_fetch_bound;
 mod disk_guard;
 mod download_admission;
+#[cfg(feature = "persistence-qualification")]
+#[doc(hidden)]
+pub use download_admission::PersistenceQualification;
 mod download_attempts;
 mod download_callback;
 mod download_controls;
@@ -623,7 +626,7 @@ impl EmulebbCore {
         transfer_root: impl AsRef<Path>,
         ed2k_network: Option<Ed2kNetworkConfig>,
     ) -> Result<Self> {
-        Self::new_with_network_catalog_mode(version, index, transfer_root, ed2k_network, false)
+        Self::new_with_network_catalog_mode(version, index, transfer_root, ed2k_network, None)
     }
 
     /// Construct the daemon-facing core without exposing persisted completed
@@ -635,7 +638,31 @@ impl EmulebbCore {
         transfer_root: impl AsRef<Path>,
         ed2k_network: Option<Ed2kNetworkConfig>,
     ) -> Result<Self> {
-        Self::new_with_network_catalog_mode(version, index, transfer_root, ed2k_network, true)
+        Self::new_with_network_catalog_mode(
+            version,
+            index,
+            transfer_root,
+            ed2k_network,
+            Some(download_admission::PersistenceQualification::Adaptive),
+        )
+    }
+
+    #[cfg(feature = "persistence-qualification")]
+    #[doc(hidden)]
+    pub fn new_with_network_persistence_qualification(
+        version: impl Into<String>,
+        index: FileIndex,
+        transfer_root: impl AsRef<Path>,
+        ed2k_network: Option<Ed2kNetworkConfig>,
+        policy: PersistenceQualification,
+    ) -> Result<Self> {
+        Self::new_with_network_catalog_mode(
+            version,
+            index,
+            transfer_root,
+            ed2k_network,
+            Some(policy),
+        )
     }
 
     fn new_with_network_catalog_mode(
@@ -643,7 +670,7 @@ impl EmulebbCore {
         index: FileIndex,
         transfer_root: impl AsRef<Path>,
         ed2k_network: Option<Ed2kNetworkConfig>,
-        progressive_catalog: bool,
+        progressive_policy: Option<download_admission::PersistenceQualification>,
     ) -> Result<Self> {
         if let Some(network) = ed2k_network.as_ref()
             && network.egress_route == emulebb_ed2k::networking::EgressRoute::DirectSystemRoute
@@ -694,15 +721,13 @@ impl EmulebbCore {
             .download_limit_bytes_per_second;
         let transfer_config = Ed2kRuntimeConfig {
             upload_queue: upload_queue_policy,
-            persistence_limits: if progressive_catalog {
-                download_admission::persistence_limits()
-            } else {
-                Default::default()
-            },
+            persistence_limits: progressive_policy
+                .map(download_admission::persistence_limits)
+                .unwrap_or_default(),
             download_limit_bytes_per_sec,
             ..Ed2kRuntimeConfig::default()
         };
-        let ed2k_transfers = if progressive_catalog {
+        let ed2k_transfers = if progressive_policy.is_some() {
             Ed2kTransferRuntime::load_or_create_with_metadata_and_config_progressive_catalog(
                 &transfer_root,
                 metadata_store.clone(),

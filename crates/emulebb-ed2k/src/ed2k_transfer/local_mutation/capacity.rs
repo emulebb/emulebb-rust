@@ -23,12 +23,22 @@ impl Default for TransferPersistenceLimits {
 
 impl TransferPersistenceLimits {
     pub fn for_resources(memory_bytes: u64, cpus: usize) -> Self {
+        Self::for_resource_ceiling(memory_bytes, cpus, 12)
+    }
+
+    #[cfg(feature = "persistence-qualification")]
+    #[doc(hidden)]
+    pub fn for_eight_worker_qualification(memory_bytes: u64, cpus: usize) -> Self {
+        Self::for_resource_ceiling(memory_bytes, cpus, 8)
+    }
+
+    fn for_resource_ceiling(memory_bytes: u64, cpus: usize, work_ceiling: usize) -> Self {
         if memory_bytes == 0 || cpus == 0 {
             return Self::default();
         }
         let bytes =
             (memory_bytes / 64).clamp(FALLBACK_TRANSIENT_BYTES as u64, 64 * 1024 * 1024) as usize;
-        let work_units = 12
+        let work_units = work_ceiling
             .min(FALLBACK_WORK_UNITS.saturating_add(cpus - 1))
             .min(bytes / MAX_LONG_FS_BYTES);
         Self { bytes, work_units }

@@ -2,9 +2,13 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+#[cfg(not(feature = "persistence-qualification"))]
+use emulebb_daemon::run;
 use emulebb_daemon::{
-    BUILD_VERSION, DaemonProfile, apply_profile_import, build_version_description, logging, run,
+    BUILD_VERSION, DaemonProfile, apply_profile_import, build_version_description, logging,
 };
+#[cfg(feature = "persistence-qualification")]
+use emulebb_daemon::{PersistenceQualification, run_with_persistence_qualification};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -105,17 +109,34 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&summary)?);
         return Ok(());
     }
+    #[cfg(feature = "persistence-qualification")]
+    let persistence_qualification = persistence_qualification_from_environment()?;
     let profile = DaemonProfile::load(cli.profile)?;
     // Keep profile ownership until the final diagnostic writer has drained too.
     let profile_lease = profile.profile_lease.clone();
     let logging_guard = logging::init(profile.profile_io_dir())?;
+    #[cfg(not(feature = "persistence-qualification"))]
     let result = run(profile).await;
+    #[cfg(feature = "persistence-qualification")]
+    let result = run_with_persistence_qualification(profile, persistence_qualification).await;
     if let Err(error) = result.as_ref() {
         tracing::error!(error = ?error, "daemon terminated with an error");
     }
     logging_guard.shutdown().await;
     drop(profile_lease);
     result
+}
+
+#[cfg(feature = "persistence-qualification")]
+fn persistence_qualification_from_environment() -> Result<PersistenceQualification> {
+    const SELECTOR: &str = "EMULEBB_PERSISTENCE_QUALIFICATION";
+    match std::env::var(SELECTOR) {
+        Ok(value) => value
+            .parse()
+            .map_err(|error| anyhow::anyhow!("invalid {SELECTOR}: {error}")),
+        Err(std::env::VarError::NotPresent) => Ok(PersistenceQualification::Adaptive),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("{SELECTOR} must be valid Unicode"),
+    }
 }
 
 #[cfg(test)]

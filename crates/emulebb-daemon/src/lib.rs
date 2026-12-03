@@ -42,6 +42,9 @@ mod shutdown;
 pub mod support_diagnostics;
 mod vpn_guard_monitor;
 
+#[cfg(feature = "persistence-qualification")]
+#[doc(hidden)]
+pub use emulebb_core::PersistenceQualification;
 pub use profile_import::{ProfileImportApplySummary, apply_profile_import};
 pub use profile_ownership::ProfileLease;
 pub use shutdown::{ShutdownRequest, ShutdownSignal};
@@ -635,6 +638,31 @@ pub async fn run(profile: DaemonProfile) -> Result<()> {
         None,
         detect_interfaces,
         vpn_guard_monitor::BINDING_INTERVAL,
+        EmulebbCore::new_with_network_progressive_catalog,
+    )
+    .await
+}
+
+#[cfg(feature = "persistence-qualification")]
+#[doc(hidden)]
+pub async fn run_with_persistence_qualification(
+    profile: DaemonProfile,
+    policy: PersistenceQualification,
+) -> Result<()> {
+    run_inner(
+        profile,
+        None,
+        detect_interfaces,
+        vpn_guard_monitor::BINDING_INTERVAL,
+        |version, index, transfer_root, network| {
+            EmulebbCore::new_with_network_persistence_qualification(
+                version,
+                index,
+                transfer_root,
+                network,
+                policy,
+            )
+        },
     )
     .await
 }
@@ -654,6 +682,7 @@ pub async fn run_hosted(
         Some(HostedLifecycle { shutdown, ready }),
         detect_interfaces,
         vpn_guard_monitor::BINDING_INTERVAL,
+        EmulebbCore::new_with_network_progressive_catalog,
     )
     .await
 }
@@ -680,6 +709,12 @@ async fn run_inner(
     host: Option<HostedLifecycle>,
     inventory: impl Fn() -> Result<Vec<emulebb_ed2k::NetworkInterface>> + Send + Sync + 'static,
     binding_interval: std::time::Duration,
+    start_core: impl FnOnce(
+        &'static str,
+        FileIndex,
+        PathBuf,
+        Option<Ed2kNetworkConfig>,
+    ) -> Result<EmulebbCore>,
 ) -> Result<()> {
     if let Some(host) = &host {
         if host.shutdown.is_requested() {
@@ -722,14 +757,9 @@ async fn run_inner(
     fs::create_dir_all(&incoming_dir)
         .with_context(|| format!("failed to create incoming dir {}", incoming_dir.display()))?;
     let core = Arc::new(
-        EmulebbCore::new_with_network_progressive_catalog(
-            BUILD_VERSION,
-            index,
-            profile.transfer_root(),
-            ed2k_network,
-        )?
-        .with_profile_dir(profile.profile_io_dir().to_path_buf())
-        .with_incoming_dir(incoming_dir),
+        start_core(BUILD_VERSION, index, profile.transfer_root(), ed2k_network)?
+            .with_profile_dir(profile.profile_io_dir().to_path_buf())
+            .with_incoming_dir(incoming_dir),
     );
     let initial_generation = core.initial_p2p_generation();
     let shutdown_error = Arc::new(std::sync::Mutex::new(None));

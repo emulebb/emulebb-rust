@@ -971,6 +971,7 @@ async fn check_hosted_selected_binding_recovery(mode: emulebb_settings::product:
         }),
         inventory,
         Duration::from_millis(10),
+        EmulebbCore::new_with_network_progressive_catalog,
     ));
     let ready = tokio::time::timeout(Duration::from_secs(5), received)
         .await
@@ -1059,6 +1060,7 @@ async fn hosted_default_route_recovers_without_restarting_rest_or_overriding_dis
         }),
         inventory,
         Duration::from_millis(10),
+        EmulebbCore::new_with_network_progressive_catalog,
     ));
     let ready = tokio::time::timeout(Duration::from_secs(5), received)
         .await

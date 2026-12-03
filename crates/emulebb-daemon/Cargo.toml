@@ -40,6 +40,8 @@ packet-diagnostics = [
     "emulebb-ed2k/packet-diagnostics",
     "emulebb-rest/packet-diagnostics",
 ]
+# Off by default. Enables the startup selector for controlled resource campaigns.
+persistence-qualification = ["emulebb-core/persistence-qualification"]
 
 [dependencies]
 anyhow.workspace = true

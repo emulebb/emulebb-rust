@@ -1,21 +1,96 @@
 //! Coarse adaptive admission; actual producers retain their existing budgets.
-use emulebb_ed2k::ed2k_transfer::DownloadResourceSnapshot;
+use emulebb_ed2k::ed2k_transfer::{DownloadResourceSnapshot, TransferPersistenceLimits};
 
 mod effective_resources;
 
-pub(crate) fn persistence_limits() -> emulebb_ed2k::ed2k_transfer::TransferPersistenceLimits {
-    use emulebb_ed2k::ed2k_transfer::TransferPersistenceLimits;
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PersistenceQualification {
+    #[default]
+    Adaptive,
+    #[cfg(feature = "persistence-qualification")]
+    Fixed,
+    #[cfg(feature = "persistence-qualification")]
+    ScaledBytes,
+    #[cfg(feature = "persistence-qualification")]
+    CandidateEight,
+}
 
-    let resources = sysinfo::System::new().ok().and_then(|mut system| {
-        system.refresh_memory();
-        effective_resources::detect(&system)
-    });
-    let limits = resources.map_or_else(TransferPersistenceLimits::default, |resources| {
-        TransferPersistenceLimits::for_resources(resources.memory_bytes, resources.cpus)
-    });
+impl PersistenceQualification {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Adaptive => "adaptive",
+            #[cfg(feature = "persistence-qualification")]
+            Self::Fixed => "fixed",
+            #[cfg(feature = "persistence-qualification")]
+            Self::ScaledBytes => "scaled-bytes",
+            #[cfg(feature = "persistence-qualification")]
+            Self::CandidateEight => "candidate-eight",
+        }
+    }
+
+    fn limits(
+        self,
+        resources: Option<effective_resources::Resources>,
+    ) -> TransferPersistenceLimits {
+        let Some(resources) = resources else {
+            return TransferPersistenceLimits::default();
+        };
+        let effective_resources::Resources {
+            memory_bytes, cpus, ..
+        } = resources;
+        match self {
+            Self::Adaptive => TransferPersistenceLimits::for_resources(memory_bytes, cpus),
+            #[cfg(feature = "persistence-qualification")]
+            Self::Fixed => TransferPersistenceLimits::default(),
+            #[cfg(feature = "persistence-qualification")]
+            Self::ScaledBytes => TransferPersistenceLimits::for_resources(memory_bytes, 1),
+            #[cfg(feature = "persistence-qualification")]
+            Self::CandidateEight => {
+                TransferPersistenceLimits::for_eight_worker_qualification(memory_bytes, cpus)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "persistence-qualification")]
+impl std::str::FromStr for PersistenceQualification {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "adaptive" => Ok(Self::Adaptive),
+            "fixed" => Ok(Self::Fixed),
+            "scaled-bytes" => Ok(Self::ScaledBytes),
+            "candidate-eight" => Ok(Self::CandidateEight),
+            _ => Err("expected adaptive, fixed, scaled-bytes, or candidate-eight"),
+        }
+    }
+}
+
+pub(crate) fn persistence_limits(policy: PersistenceQualification) -> TransferPersistenceLimits {
+    #[cfg(feature = "persistence-qualification")]
+    let detect_resources = policy != PersistenceQualification::Fixed;
+    #[cfg(not(feature = "persistence-qualification"))]
+    let detect_resources = true;
+    let resources = if detect_resources {
+        sysinfo::System::new().ok().and_then(|mut system| {
+            system.refresh_memory();
+            effective_resources::detect(&system)
+        })
+    } else {
+        None
+    };
+    let limits = policy.limits(resources);
+    let unresolved_source = if detect_resources {
+        "fallback"
+    } else {
+        "fixed"
+    };
     tracing::info!(
         target: "transfer_persistence",
-        source = resources.map_or("fallback", |resources| resources.source),
+        policy = policy.name(),
+        source = resources.map_or(unresolved_source, |resources| resources.source),
         memory_bytes = resources.map(|resources| resources.memory_bytes),
         effective_cpus = resources.map(|resources| resources.cpus),
         transient_bytes = limits.transient_bytes(),
