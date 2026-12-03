@@ -84,20 +84,14 @@ jobs:
       release_version: ${{ steps.identity.outputs.version }}
       source_sha: ${{ steps.source.outputs.sha }}
       apk_version_code: ${{ steps.android-code.outputs.apk_version_code }}
-      optional_builder_ref: ${{ steps.optional-refs.outputs.builder }}
-      optional_harness_ref: ${{ steps.optional-refs.outputs.harness }}
-      optional_tooling_ref: ${{ steps.optional-refs.outputs.tooling }}
     steps:
       - name: Scope optional distribution rehearsals to unpublished builds
         if: ${{ inputs.rehearse_optional_distributions }}
-        id: optional-refs
         env:
           REQUESTED_PUBLISH: ${{ inputs.publish || false }}
         run: |
           test "$REQUESTED_PUBLISH" = false
           test "$GITHUB_EVENT_NAME" != push
-          printf 'builder=%s\nharness=%s\ntooling=%s\n' "$EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF" \
-            "$EMULEBB_BUILD_TESTS_REF" "$EMULEBB_TOOLING_REF" >> "$GITHUB_OUTPUT"
       - name: Require main for Nightly publication
         if: ${{ inputs.channel == 'nightly' && inputs.publish }}
         run: |
@@ -1198,10 +1192,6 @@ jobs:
     with:
       version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ inputs.channel || 'candidate' }}
-      source_sha: ${{ needs.prepare.outputs.source_sha }}
-      builder_ref: ${{ needs.prepare.outputs.optional_builder_ref }}
-      harness_ref: ${{ needs.prepare.outputs.optional_harness_ref }}
-      tooling_ref: ${{ needs.prepare.outputs.optional_tooling_ref }}
 
   assemble-candidate:
     name: Assemble verified application, native and container candidate

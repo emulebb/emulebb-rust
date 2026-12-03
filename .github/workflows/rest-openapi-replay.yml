@@ -61,15 +61,19 @@ jobs:
       - name: Checkout the replay workflow source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Checkout the exact producer source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.source_sha }}
-          path: repos/emulebb-rust
-          persist-credentials: false
+      # WHY: resolve a producer only from the dispatched revision's history
+      # before materializing any requested source for the replay.
+      - name: Materialize the exact producer from trusted workflow history
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
+          git worktree add --detach -- repos/emulebb-rust "$SOURCE_SHA"
 
       - name: Set up pinned Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
