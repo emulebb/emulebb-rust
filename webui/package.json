@@ -15,7 +15,7 @@
   "dependencies": {
     "@preact/signals": "^2.11.4",
     "@tabler/core": "^1.7.5",
-    "lucide-preact": "^1.81.0",
+    "lucide-preact": "^1.82.0",
     "preact": "^11.2.0"
   },
   "devDependencies": {
