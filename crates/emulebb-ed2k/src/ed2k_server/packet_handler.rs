@@ -175,6 +175,7 @@ pub(super) async fn handle_server_packet(
             context
                 .last_client_id
                 .store(id_change.client_id, std::sync::atomic::Ordering::Relaxed);
+            context.smart_id.record_assignment(id_change.client_id);
             // eMule `CServerList::ServerStats`: a successful connect resets the
             // server's fail-count. Report the login so the core clears it.
             if connected_transition && let Some(sender) = context.server_list_events.as_ref() {

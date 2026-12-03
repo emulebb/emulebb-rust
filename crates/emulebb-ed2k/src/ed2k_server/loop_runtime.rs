@@ -108,6 +108,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         hello_identity: hello_identity.clone(),
         nickname: initial_config.server_nickname(),
         last_client_id: Arc::new(AtomicU32::new(hello_identity.client_id)),
+        smart_id: Arc::default(),
         probe_search_term: initial_config.probe_search_term.clone(),
         shared_catalog,
         state: Arc::clone(&state),
@@ -196,7 +197,8 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         if target_endpoint.is_none()
             && !selected_servers.is_empty()
             && (session_context.hello_identity.connect_options != 0
-                || (max_attempts > 1 && selected_servers.len() > 1))
+                || (selected_servers.len() > 1
+                    && (max_attempts > 1 || session_context.smart_id.prefers_high_id())))
         {
             let config = plan.config();
             let outcome = run_parallel_server_cycle(
@@ -661,9 +663,25 @@ struct ParallelServerAttempt {
     task: AbortOnDropTask<Result<ServerSessionExit, Error>>,
 }
 
+impl ParallelServerAttempt {
+    fn request_retirement(&mut self) {
+        self.reachability.retire();
+        self.activation.retire();
+        self.cancel.cancel();
+    }
+
+    async fn join_retired(&mut self) {
+        if let Err(error) = self.task.join().await
+            && !error.is_cancelled()
+        {
+            warn!("ED2K parallel server task failed during retirement: {error}");
+        }
+    }
+}
+
 /// An unpinned sweep keeps one attempt with Safe Connect and up to two otherwise.
 /// Each attempt gets private state so a losing socket cannot overwrite the
-/// selected session; only the first logged-in attempt is mirrored publicly.
+/// selected session. Smart ID may defer a LowID before choosing a winner.
 async fn run_parallel_server_cycle<Fut>(
     configured_servers: Vec<ConfiguredServerEntry>,
     context: &ServerSessionContext,
@@ -701,6 +719,9 @@ where
         .cloned()
         .collect();
     let mut active = Vec::<ParallelServerAttempt>::new();
+    let mut deferred_low_ids = VecDeque::new();
+    let mut after_low_id_fallback = VecDeque::new();
+    let mut allow_low_id_deferral = true;
     let mut resolving = std::pin::pin!(None);
 
     loop {
@@ -736,14 +757,43 @@ where
             }
         }
 
-        let mut winner_index = None;
+        let prefer_high_id = allow_low_id_deferral && context.smart_id.prefers_high_id();
+        let mut candidate = None;
         for (index, attempt) in active.iter().enumerate() {
-            if attempt.state.read().await.connected {
-                winner_index = Some(index);
+            let state = attempt.state.read().await;
+            let Some(client_id) = state.client_id.filter(|_| state.connected) else {
+                continue;
+            };
+            let low_id = super::is_low_id(client_id);
+            if !prefer_high_id || !low_id {
+                candidate = Some((index, low_id));
                 break;
             }
+            candidate.get_or_insert((index, low_id));
         }
-        if let Some(winner_index) = winner_index {
+        if let Some((winner_index, low_id)) = candidate {
+            if low_id
+                && prefer_high_id
+                && (active.len() > 1 || !pending.is_empty() || resolving.is_some())
+                && context.smart_id.defer_low_id()
+            {
+                let mut deferred = active.swap_remove(winner_index);
+                if deferred_low_ids.is_empty() {
+                    // Count sockets and DNS already in flight toward the
+                    // alternative budget, including attempts that may fail.
+                    let in_flight = active.len() + usize::from(resolving.is_some());
+                    let limit = usize::from(super::types::SMART_ID_MAX_ALTERNATIVES)
+                        .saturating_sub(in_flight);
+                    if pending.len() > limit {
+                        after_low_id_fallback = pending.split_off(limit);
+                    }
+                }
+                tracing::debug!(endpoint = %deferred.server.base_endpoint(), "Smart ID deferred a LowID assignment");
+                deferred_low_ids.push_back(deferred.configured.clone());
+                deferred.request_retirement();
+                deferred.join_retired().await;
+                continue;
+            }
             // The losing DNS future owns no session state. Drop it before
             // retiring any sockets or activating the selected attempt.
             resolving.set(None);
@@ -798,6 +848,19 @@ where
             resolving.set(Some(resolve(configured)));
         }
         if active.is_empty() && pending.is_empty() && resolving.is_none() {
+            if !deferred_low_ids.is_empty() {
+                // Keep Safe Connect's socket limit even when all alternatives
+                // fail. Retry the proven LowID routes before changing transport.
+                pending.append(&mut deferred_low_ids);
+                allow_low_id_deferral = false;
+                continue;
+            }
+            if !after_low_id_fallback.is_empty() {
+                // The proven routes failed on retry. Continue the ordinary
+                // server sweep with the entries outside the Smart ID budget.
+                pending.append(&mut after_low_id_fallback);
+                continue;
+            }
             // WHY: Stock finishes the entire encrypted pass, including pending
             // logins and DNS, before opening any plaintext connection.
             if can_fall_back {
@@ -901,16 +964,10 @@ where
 
 async fn retire_parallel_attempts(attempts: &mut Vec<ParallelServerAttempt>) {
     for attempt in attempts.iter_mut() {
-        attempt.reachability.retire();
-        attempt.activation.retire();
-        attempt.cancel.cancel();
+        attempt.request_retirement();
     }
     for attempt in attempts.iter_mut() {
-        if let Err(error) = attempt.task.join().await
-            && !error.is_cancelled()
-        {
-            warn!("ED2K parallel server task failed during retirement: {error}");
-        }
+        attempt.join_retired().await;
     }
     attempts.clear();
 }
@@ -1477,6 +1534,133 @@ mod tests {
             .unwrap();
     }
 
+    async fn seed_smart_id() -> (TestServerLoop, TcpStream) {
+        let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            test_config(vec![endpoint.to_string()], true),
+            Ed2kServerConnectMode::Directed(endpoint.to_string()),
+        ));
+        let mut peer = accept_login(listener).await;
+        establish_login(&mut peer).await;
+        timeout(Duration::from_secs(2), async {
+            while !runtime.reachability.is_known() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        (runtime, peer)
+    }
+
+    async fn expect_deferred_smart_id_login(listener: &TcpListener, client_id: u32) {
+        let mut peer = accept_login_on(listener).await;
+        establish_login_with_id(&mut peer, client_id).await;
+        let mut byte = [0];
+        let read = timeout(Duration::from_secs(2), peer.read(&mut byte))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&read, Ok(0))
+                || read
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
+            "deferred session must close before startup: {read:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn smart_id_tries_two_alternatives_with_and_without_safe_connect() {
+        for safe_connect in [true, false] {
+            let (runtime, _seed) = seed_smart_id().await;
+            let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let third = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let fourth = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let third_endpoint = third.local_addr().unwrap();
+            let endpoints = [&first, &second, &third, &fourth]
+                .map(|listener| listener.local_addr().unwrap().to_string());
+            runtime.plan.send_replace(Ed2kServerConnectPlan::new(
+                test_config(endpoints.to_vec(), safe_connect),
+                Ed2kServerConnectMode::Automatic,
+            ));
+            expect_deferred_smart_id_login(&first, 1).await;
+            expect_deferred_smart_id_login(&second, 2).await;
+            let mut winner = accept_login_on(&third).await;
+            establish_login_with_id(&mut winner, 3).await;
+            wait_for_connected_endpoint(&runtime.state, third_endpoint).await;
+            assert_eq!(runtime.state.read().await.client_id, Some(3));
+            stop_test_server_loop(runtime).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn smart_id_retries_a_deferred_low_id_when_no_alternative_logs_in() {
+        let (runtime, _seed) = seed_smart_id().await;
+        let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let third = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let outside_budget = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let first_endpoint = first.local_addr().unwrap();
+        let config = Ed2kRuntimeConfig {
+            reconnect_enabled: false,
+            ..test_config(
+                [&first, &second, &third, &outside_budget]
+                    .map(|listener| listener.local_addr().unwrap().to_string())
+                    .to_vec(),
+                true,
+            )
+        };
+        runtime.plan.send_replace(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Automatic,
+        ));
+        expect_deferred_smart_id_login(&first, 1).await;
+        drop(accept_login(second).await);
+        drop(accept_login(third).await);
+        let mut fallback = accept_login_on(&first).await;
+        establish_login_with_id(&mut fallback, 7).await;
+        wait_for_connected_endpoint(&runtime.state, first_endpoint).await;
+        assert_eq!(runtime.state.read().await.client_id, Some(7));
+        assert!(
+            timeout(Duration::from_millis(100), outside_budget.accept())
+                .await
+                .is_err()
+        );
+        stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
+    async fn smart_id_selects_a_high_id_alternative_then_honors_a_directed_low_id() {
+        let (runtime, _seed) = seed_smart_id().await;
+        let low = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let high = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let low_endpoint = low.local_addr().unwrap();
+        let high_endpoint = high.local_addr().unwrap();
+        let config = test_config(
+            vec![low_endpoint.to_string(), high_endpoint.to_string()],
+            true,
+        );
+        runtime.plan.send_replace(Ed2kServerConnectPlan::new(
+            config.clone(),
+            Ed2kServerConnectMode::Manual,
+        ));
+        expect_deferred_smart_id_login(&low, 1).await;
+        let mut winner = accept_login(high).await;
+        establish_login(&mut winner).await;
+        wait_for_connected_endpoint(&runtime.state, high_endpoint).await;
+
+        runtime.plan.send_replace(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Directed(low_endpoint.to_string()),
+        ));
+        let mut directed = accept_login_on(&low).await;
+        establish_login_with_id(&mut directed, 9).await;
+        wait_for_connected_endpoint(&runtime.state, low_endpoint).await;
+        assert_eq!(runtime.state.read().await.client_id, Some(9));
+        stop_test_server_loop(runtime).await;
+    }
+
     async fn read_client_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
         let mut header = [0u8; 6];
         stream.read_exact(&mut header).await.unwrap();
@@ -1909,6 +2093,7 @@ mod tests {
             },
             nickname: config.server_nickname(),
             last_client_id: Arc::new(AtomicU32::new(0)),
+            smart_id: Arc::default(),
             probe_search_term: None,
             shared_catalog: Arc::new(RwLock::new(IndexedSharedCatalog::default())),
             state: Arc::clone(&state),

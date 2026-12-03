@@ -1072,6 +1072,7 @@ fn background_test_context(
         },
         nickname: HELLO_NICKNAME.to_string(),
         last_client_id: Arc::new(AtomicU32::new(0)),
+        smart_id: Arc::default(),
         probe_search_term: None,
         shared_catalog: Arc::new(RwLock::new(IndexedSharedCatalog::default())),
         state,

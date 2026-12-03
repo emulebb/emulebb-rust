@@ -331,6 +331,7 @@ async fn connected_id_change_fixture() -> (
         },
         nickname: "test".to_string(),
         last_client_id: Arc::new(AtomicU32::new(0)),
+        smart_id: Arc::default(),
         probe_search_term: None,
         shared_catalog: Arc::new(RwLock::new(shared_catalog)),
         state: Arc::new(RwLock::new(Ed2kServerState::default())),

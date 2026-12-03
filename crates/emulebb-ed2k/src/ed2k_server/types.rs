@@ -3,7 +3,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU32},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -294,6 +294,39 @@ impl Ed2kServerState {
     }
 }
 
+pub(super) const SMART_ID_MAX_ALTERNATIVES: u8 = 2;
+
+/// Stock prefers a different server up to twice after a successful HighID.
+/// Private login candidates share the allowance but only an active session
+/// records a successful assignment.
+#[derive(Default)]
+pub(super) struct SmartServerId(AtomicU8);
+
+impl SmartServerId {
+    pub(super) fn record_assignment(&self, client_id: u32) {
+        self.0.store(
+            if is_low_id(client_id) {
+                0
+            } else {
+                SMART_ID_MAX_ALTERNATIVES
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(super) fn prefers_high_id(&self) -> bool {
+        self.0.load(Ordering::Relaxed) != 0
+    }
+
+    pub(super) fn defer_low_id(&self) -> bool {
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ServerSessionContext {
     pub(super) bind_ip: Ipv4Addr,
@@ -304,6 +337,7 @@ pub(super) struct ServerSessionContext {
     /// Last ID assigned by any successful server login. Stock reuses this
     /// process-wide value in subsequent OP_LOGINREQUEST packets.
     pub(super) last_client_id: Arc<AtomicU32>,
+    pub(super) smart_id: Arc<SmartServerId>,
     pub(super) probe_search_term: Option<String>,
     pub(super) shared_catalog: Ed2kSharedCatalog,
     pub(super) state: Arc<RwLock<Ed2kServerState>>,
