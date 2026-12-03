@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The universal eMule daemon</strong><br />
-  Search eD2K and Kad, manage transfers in your browser, keep your library seeding, and automate through the authenticated REST API. Run the headless eD2K/Kad client on small ARM systems, desktops, servers, and Android.
+  A headless eD2K/Kad client built for resource-efficient sharing, large libraries, and unattended operation. Manage it through its embedded WebUI or authenticated REST API.
 </p>
 
 <p align="center">
@@ -28,6 +28,10 @@
 
 **Active beta.** Dated nightly prereleases are the current public testing
 channel. Prebuilt packages need no Rust toolchain.
+
+The [roadmap](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/#roadmap)
+starts with Client qualification, then adds a persistent eD2K/Kad indexer
+and focused Arr integration.
 
 ## What you can do
 
