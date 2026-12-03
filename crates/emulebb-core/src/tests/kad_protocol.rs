@@ -819,8 +819,8 @@ fn kad_hello_tags_omit_misc_options_toward_pre_v8_contacts() {
     // it is IP-verified via a PING / legacy challenge instead.
     let port = Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(41000));
     assert_eq!(
-        build_kad_hello_request_tags(Some(41000), true, true, 7),
-        [port.clone()]
+        build_kad_hello_request_tags(Some(41000), true, true, 7).as_slice(),
+        std::slice::from_ref(&port)
     );
     assert_eq!(
         build_kad_hello_response_tags(Some(41000), true, true, true, 7),

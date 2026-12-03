@@ -155,7 +155,10 @@ fn kad_publish_delta_keeps_existing_row_ids_and_deletes_exact_keys() {
     assert_eq!(row_ids(), original_ids);
     let cache = store.load_kad_publish_cache().unwrap();
     assert_eq!(cache.keyword_publishes, [refreshed_keyword]);
-    assert_eq!(cache.note_publishes, [refreshed_note.clone()]);
+    assert_eq!(
+        cache.note_publishes.as_slice(),
+        std::slice::from_ref(&refreshed_note)
+    );
 
     store
         .connection()
