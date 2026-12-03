@@ -17,6 +17,7 @@ use crate::{
 };
 
 use super::super::browse::{BrowseIdentity, BrowsePeer, PeerOrBrowse, read_peer_or_browse};
+use super::super::codec::SourceExchangeAnswerError;
 use super::super::established_peer::{
     handle_established_kad_callback, record_established_kad_firewall_ack,
     tolerates_unknown_established_opcode,
@@ -1453,7 +1454,14 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     // treat it as the startup gate that oracle-like peers rely on.
                 }
                 (OP_EMULEPROT, OP_ANSWERSOURCES2) => {
-                    let (answer_hash, sources) = decode_answer_sources2_payload(&packet.payload)?;
+                    let (answer_hash, sources) = match decode_answer_sources2_payload(&packet.payload) {
+                        Ok(answer) => answer,
+                        Err(SourceExchangeAnswerError::Rejected(error)) => {
+                            tracing::debug!(%peer_addr, %error, "ignoring rejected eD2k source exchange answer");
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                     remember_source_exchange_sources(
                         transfer_runtime,
                         file_hash,
