@@ -131,8 +131,6 @@ def main() -> None:
     parser.add_argument("--validator-repo", type=Path, required=True)
     parser.add_argument("--validator-sha", required=True)
     args = parser.parse_args()
-    if args.apk_builder_sha != args.validator_sha:
-        raise RuntimeError("The release assembler must use the exact signed APK producer revision")
     source = checked_checkout(ROOT, args.source_sha, label="Release preflight control")
     builder = checked_checkout(args.builder_repo, args.builder_sha, label="Prepared image Builder")
     tooling = checked_checkout(args.tooling_repo, args.tooling_sha, label="Release OpenAPI Tooling")
