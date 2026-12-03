@@ -90,7 +90,7 @@ pub(super) struct RpcWorkClassCounters {
 #[derive(Debug, Default)]
 pub(super) struct RpcObservabilityState {
     decode_failures: u64,
-    tracker_buckets: HashMap<PacketTrackerBucket, RpcTrackerBucketCounters>,
+    tracker_buckets: HashMap<&'static str, RpcTrackerBucketCounters>,
     response_opcodes: HashMap<u8, RpcResponseCounters>,
     work_classes: HashMap<RpcWorkClass, RpcWorkClassCounters>,
 }
@@ -105,7 +105,8 @@ impl RpcObservabilityState {
         bucket: PacketTrackerBucket,
         action: PacketTrackerAction,
     ) {
-        let counters = self.tracker_buckets.entry(bucket).or_default();
+        // The public search_req counters aggregate all three wire budgets.
+        let counters = self.tracker_buckets.entry(bucket.label()).or_default();
         match action {
             PacketTrackerAction::Allow => counters.accepted_requests += 1,
             PacketTrackerAction::Drop | PacketTrackerAction::CapacityDrop => {
@@ -162,7 +163,7 @@ impl RpcObservabilityState {
             .tracker_buckets
             .iter()
             .map(|(bucket, counters)| RpcTrackerBucketSnapshot {
-                bucket: bucket.label(),
+                bucket,
                 accepted_requests: counters.accepted_requests,
                 tracker_drops: counters.tracker_drops,
                 tracker_massive_drops: counters.tracker_massive_drops,
