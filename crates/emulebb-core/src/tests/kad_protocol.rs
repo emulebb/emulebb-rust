@@ -466,12 +466,32 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
     let file_hash = Ed2kHash::from_bytes(target.to_be_bytes());
     let checkpoint = Arc::clone(&runtime.publish_cache_checkpoint);
     let local_store = Arc::clone(&runtime.local_store);
+    let persistence = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap();
     // Poll the production store loop first so it has subscribed before the
     // socket sends the first publication.
     tokio::join!(
         biased;
         run_kad_local_store_loop(runtime, Arc::clone(&shutdown)),
         async {
+            let (entered, release) = persistence.hold_kad_publish_cache_worker();
+            let writing = tokio::spawn({
+                let persistence = Arc::clone(&persistence);
+                async move {
+                    persistence
+                        .persist_kad_publish_cache(
+                            &crate::persistence_owner::KadPublishCacheWork::BeginReconciliation,
+                            false,
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(3), entered)
+                .await
+                .expect("the SQLite worker must reach the cache write")
+                .unwrap();
             let tags = vec![
                 Tag::new_short(tag_name::FILENAME, TagValue::String("Sample Title".into())),
                 Tag::new_short(tag_name::FILESIZE, TagValue::U32(file_size as u32)),
@@ -562,6 +582,15 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
             };
             assert_eq!(reply.target, target);
             assert_eq!(reply.results.len(), 3);
+            // All publication families acknowledged and the search completed
+            // while the cache write still occupied the SQLite worker.
+            assert!(!writing.is_finished());
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), writing)
+                .await
+                .expect("the cache write must finish after releasing the worker")
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 core.metadata_store.load_kad_publish_cache().unwrap(),
                 emulebb_metadata::MetadataKadPublishCache::default()
@@ -581,10 +610,6 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                 .replace_kad_publish_cache(
                     &emulebb_index::metadata_from_publish_snapshot(&stale_cache).unwrap(),
                 )
-                .unwrap();
-            let persistence = core
-                .persistence_owner
-                .owner(&core.metadata_store, &core.state)
                 .unwrap();
             checkpoint.finish(&local_store, &persistence).await.unwrap();
             let cache = core.metadata_store.load_kad_publish_cache().unwrap();

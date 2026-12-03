@@ -498,6 +498,8 @@ pub(crate) struct PersistenceOwner {
     #[cfg(test)]
     category_page_gate: crate::TestWorkerGate,
     #[cfg(test)]
+    kad_publish_cache_gate: crate::TestWorkerGate,
+    #[cfg(test)]
     final_quota_wait: Arc<tokio::sync::Notify>,
 }
 
@@ -553,6 +555,10 @@ impl PersistenceOwner {
         ));
         #[cfg(test)]
         let worker_page_gate = Arc::clone(&category_page_gate);
+        #[cfg(test)]
+        let kad_publish_cache_gate: crate::TestWorkerGate = Arc::default();
+        #[cfg(test)]
+        let worker_kad_publish_cache_gate = Arc::clone(&kad_publish_cache_gate);
         #[cfg(test)]
         let final_quota_wait = Arc::new(tokio::sync::Notify::new());
         let worker = std::thread::Builder::new()
@@ -796,9 +802,17 @@ impl PersistenceOwner {
                                 } => store
                                     .checkpoint_kad_routing_snapshot(*expected_revision, contacts)
                                     .map(DbResponse::KadReplaced),
-                                DbCommand::KadPublishCache(work) => work
-                                    .apply(&store)
-                                    .map(DbResponse::KadPublishCacheWritten),
+                                DbCommand::KadPublishCache(work) => {
+                                    #[cfg(test)]
+                                    {
+                                        let gate = worker_kad_publish_cache_gate.lock().unwrap().take();
+                                        if let Some((entered, release)) = gate {
+                                            let _ = entered.send(());
+                                            let _ = release.recv();
+                                        }
+                                    }
+                                    work.apply(&store).map(DbResponse::KadPublishCacheWritten)
+                                }
                                 _ => unreachable!(),
                             },
                         ));
@@ -1164,8 +1178,25 @@ impl PersistenceOwner {
             #[cfg(test)]
             category_page_gate,
             #[cfg(test)]
+            kad_publish_cache_gate,
+            #[cfg(test)]
             final_quota_wait,
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_kad_publish_cache_worker(
+        &self,
+    ) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, entered_rx) = oneshot::channel();
+        let (release, release_rx) = mpsc::channel();
+        let previous = self
+            .kad_publish_cache_gate
+            .lock()
+            .unwrap()
+            .replace((entered, release_rx));
+        assert!(previous.is_none());
+        (entered_rx, release)
     }
 
     #[cfg(test)]
