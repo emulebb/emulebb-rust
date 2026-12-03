@@ -74,7 +74,7 @@ CREATE TABLE friends (
 
 CREATE TABLE known_peers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_hash BLOB NOT NULL CHECK(length(user_hash) = 16),
+    user_hash BLOB NOT NULL CHECK(length(user_hash) = 16 AND user_hash <> zeroblob(16)),
     endpoint TEXT NOT NULL,
     direct_route INTEGER NOT NULL CHECK(direct_route IN (0, 1)),
     last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0),
@@ -878,7 +878,7 @@ CREATE UNIQUE INDEX servers_live_endpoint_idx ON servers(address,port) WHERE del
 CREATE INDEX servers_live_id_idx ON servers(id) WHERE deleted_at_s IS NULL;
 
 CREATE TABLE peer_credits (
-    user_hash BLOB PRIMARY KEY NOT NULL CHECK(length(user_hash) = 16),
+    user_hash BLOB PRIMARY KEY NOT NULL CHECK(length(user_hash) = 16 AND user_hash <> zeroblob(16)),
     -- The first successfully verified secure-ident key is pinned to the credit account.
     secure_ident_pubkey BLOB CHECK(secure_ident_pubkey IS NULL OR length(secure_ident_pubkey) BETWEEN 1 AND 80),
     uploaded_bytes INTEGER NOT NULL DEFAULT 0 CHECK(uploaded_bytes >= 0),

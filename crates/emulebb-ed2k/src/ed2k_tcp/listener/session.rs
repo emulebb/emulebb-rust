@@ -1731,7 +1731,7 @@ fn upload_peer_identity_from_hello(
         // peers, but it is not guaranteed to follow every HELLO exchange.
         udp_version: profile.misc_options1.udp_version,
         should_crypt: false,
-        user_hash: Some(remote_hello.user_hash),
+        user_hash: (remote_hello.user_hash != [0; 16]).then_some(remote_hello.user_hash),
         client_id: Some(remote_hello.client_id),
         server_endpoint: remote_hello.server_endpoint,
         friend_slot: false,

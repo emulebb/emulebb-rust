@@ -72,7 +72,10 @@ struct Peer {
 
 impl Peer {
     fn matches(self, hash: Option<[u8; 16]>, endpoint: SocketAddr) -> bool {
-        self.endpoint == endpoint && hash.is_none_or(|hash| Some(hash) == self.hash)
+        self.endpoint == endpoint
+            && hash
+                .filter(|hash| *hash != [0; 16])
+                .is_none_or(|hash| Some(hash) == self.hash)
     }
 }
 
@@ -328,7 +331,7 @@ impl PeerBrowseRegistry {
             id,
             Connection {
                 peer: Peer {
-                    hash: Some(user_hash),
+                    hash: (user_hash != [0; 16]).then_some(user_hash),
                     endpoint,
                 },
                 commands: tx,
@@ -383,6 +386,7 @@ impl PeerBrowseRegistry {
         endpoint: SocketAddr,
         can_dial: bool,
     ) -> Result<(PeerBrowseStart, Option<PeerBrowseDial>)> {
+        let user_hash = user_hash.filter(|hash| *hash != [0; 16]);
         let mut state = self
             .state
             .lock()

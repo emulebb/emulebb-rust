@@ -227,6 +227,49 @@ async fn accepted_connection_verifies_secure_ident_v2_against_its_local_address(
 }
 
 #[tokio::test]
+async fn zero_hash_peers_can_request_uploads_without_a_durable_secure_ident() {
+    let mut runtime = ListenerTestRuntime::new(
+        "secure-ident-zero-hash-listener",
+        listener_hello_identity(),
+        [0x42; 16],
+        0x1234,
+    )
+    .await;
+    let file = runtime
+        .seed_verified_upload_file("example.bin", vec![0x42; 64])
+        .await;
+    let listener = runtime.spawn_listener_connections(2);
+    let first_key = Ed2kSecureIdent::generate().unwrap();
+    let second_key = Ed2kSecureIdent::generate().unwrap();
+    assert_ne!(first_key.public_key_der(), second_key.public_key_der());
+    for (port, key) in [(4662, &first_key), (4663, &second_key)] {
+        let mut peer = peer_hello_identity();
+        peer.user_hash = [0; 16];
+        peer.tcp_port = port;
+        let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer).await;
+        complete_peer_secure_ident_with_listener(&mut stream, key, None).await;
+        request_upload_file(&mut stream, &file.file_hash).await;
+        wait_for_upload_accept_timeout(&mut stream).await;
+        close_hello_session(stream).await;
+    }
+    listener.await.unwrap();
+    assert!(
+        runtime
+            .transfer_runtime
+            .pinned_secure_ident_public_key([0; 16])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        runtime
+            .transfer_runtime
+            .peer_credit_by_hash([0; 16])
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn authenticated_peer_retains_old_credits_without_a_transfer() {
     use crate::ed2k_tcp::ED2K_SECURE_IDENT_SIGNATURE_NEEDED;
     use emulebb_metadata::MetadataStore;

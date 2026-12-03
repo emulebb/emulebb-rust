@@ -412,6 +412,23 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_user_hash_cannot_own_a_durable_peer_identity() {
+        let store = MetadataStore::in_memory().unwrap();
+        let hash = hex::encode([0u8; 16]);
+        for key in [[1u8; 80], [2u8; 80]] {
+            assert!(store.pin_verified_secure_ident(&hash, &key).is_err());
+        }
+        assert!(store.add_peer_credit_delta(&hash, 1, 1).is_err());
+        assert!(store.peer_credit_by_hash(&hash).unwrap().is_none());
+        assert!(store.peer_secure_ident_public_key(&hash).unwrap().is_none());
+        assert!(
+            store
+                .observe_browse_peer([0; 16], "192.0.2.1:4662".parse().unwrap(), true, 1)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn peer_credit_roundtrips_by_user_hash() {
         let store = MetadataStore::in_memory().unwrap();
         let credit = MetadataPeerCredit {

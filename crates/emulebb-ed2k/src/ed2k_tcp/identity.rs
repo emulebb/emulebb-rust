@@ -566,7 +566,7 @@ pub(super) fn begin_persisted_secure_ident_probe(
     transfer_runtime: &Ed2kTransferRuntime,
     user_hash: Option<[u8; 16]>,
 ) -> Vec<u8> {
-    if let Some(user_hash) = user_hash {
+    if let Some(user_hash) = user_hash.filter(|hash| *hash != [0; 16]) {
         match transfer_runtime.pinned_secure_ident_public_key(user_hash) {
             Ok(pinned_key) => peer_state.pinned_public_key = pinned_key,
             Err(error) => tracing::debug!(

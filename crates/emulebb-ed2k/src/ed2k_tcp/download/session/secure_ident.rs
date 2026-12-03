@@ -119,7 +119,10 @@ pub(super) async fn handle_signature(
 ) {
     match decode_signature_payload(payload) {
         Ok(signature) => {
-            if let Some(user_hash) = session_state.peer_user_hash {
+            // A valid signature on an anonymous connection proves key
+            // ownership only. It cannot bind the placeholder to that key.
+            let user_hash = session_state.peer_user_hash.filter(|hash| *hash != [0; 16]);
+            if let Some(user_hash) = user_hash {
                 match transfer_runtime.pinned_secure_ident_public_key(user_hash) {
                     Ok(pinned_public_key) => {
                         session_state.peer_secure_ident.pinned_public_key = pinned_public_key;
@@ -148,7 +151,7 @@ pub(super) async fn handle_signature(
             let mut verified = verification.verified();
             if verification.newly_verified()
                 && let (Some(user_hash), Some(public_key)) = (
-                    session_state.peer_user_hash,
+                    user_hash,
                     session_state.peer_secure_ident.peer_public_key.as_deref(),
                 )
             {
@@ -170,7 +173,7 @@ pub(super) async fn handle_signature(
                 }
             }
             if verified && verification.newly_verified() {
-                session_state.peer_secure_ident.verified_user_hash = session_state.peer_user_hash;
+                session_state.peer_secure_ident.verified_user_hash = user_hash;
             }
             dump_ed2k_tcp_download_meta(
                 peer_addr,

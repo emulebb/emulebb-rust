@@ -30,8 +30,9 @@ pub struct PeerBrowseDialOptions<'a> {
 /// download job or entering the peer's upload queue.
 pub async fn browse_disconnected_peer(
     mut dial: PeerBrowseDial,
-    options: PeerBrowseDialOptions<'_>,
+    mut options: PeerBrowseDialOptions<'_>,
 ) {
+    options.expected_hash = options.expected_hash.filter(|hash| *hash != [0; 16]);
     if options
         .runtime
         .is_client_banned(Some(*options.endpoint.ip()), options.expected_hash.as_ref())
@@ -469,20 +470,26 @@ mod tests {
 
     #[tokio::test]
     async fn disconnected_browse_keeps_one_pending_id_and_lists_the_exact_canary() {
+        for hash in [PUBLISHER_HASH, [0; 16]] {
+            browse_exact_canary_from_endpoint(Some(hash)).await;
+        }
+    }
+
+    async fn browse_exact_canary_from_endpoint(expected_hash: Option<[u8; 16]>) {
         let (listener, endpoint) = listener().await;
         let root = tempfile::tempdir().unwrap();
         let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
         let secure_ident = Ed2kSecureIdent::generate().unwrap();
         let registry = runtime.peer_browse_registry();
         let (start, dial) = registry
-            .start_or_dial(Some(PUBLISHER_HASH), endpoint.into(), true)
+            .start_or_dial(expected_hash, endpoint.into(), true)
             .unwrap();
         assert_eq!(
-            registry.peer_state(Some(PUBLISHER_HASH), endpoint.into()),
+            registry.peer_state(expected_hash, endpoint.into()),
             (false, true)
         );
         let (duplicate, second_dial) = registry
-            .start_or_dial(Some(PUBLISHER_HASH), endpoint.into(), true)
+            .start_or_dial(expected_hash, endpoint.into(), true)
             .unwrap();
         assert!(duplicate.already_pending && second_dial.is_none());
         assert_eq!(duplicate.search_id, start.search_id);
@@ -491,27 +498,23 @@ mod tests {
             file_hash: Ed2kHash([0x67; 16]),
             file_size: 4096,
         };
+        let mut options = options(endpoint, &runtime, &secure_ident);
+        options.expected_hash = expected_hash;
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
-                browse_disconnected_peer(dial.unwrap(), options(endpoint, &runtime, &secure_ident)),
+                browse_disconnected_peer(dial.unwrap(), options),
                 fixture_publisher(listener, PUBLISHER_HASH, Some(vec![canary.clone()])),
             );
         })
         .await
         .unwrap();
         let page = registry
-            .page_for_peer(
-                Some(PUBLISHER_HASH),
-                endpoint.into(),
-                start.search_id,
-                0,
-                10,
-            )
+            .page_for_peer(expected_hash, endpoint.into(), start.search_id, 0, 10)
             .unwrap();
         assert_eq!(page.status, PeerBrowseStatus::Complete);
         assert_eq!(page.total, 1);
         assert_eq!(page.files[0].file, canary);
-        assert!(!registry.peer_state(Some(PUBLISHER_HASH), endpoint.into()).1);
+        assert!(!registry.peer_state(expected_hash, endpoint.into()).1);
     }
 
     #[tokio::test]

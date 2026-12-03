@@ -748,6 +748,10 @@ impl Ed2kTransferRuntime {
         user_hash: [u8; 16],
         public_key: &[u8],
     ) -> anyhow::Result<Ed2kSecureIdentBindOutcome> {
+        anyhow::ensure!(
+            user_hash != [0; 16],
+            "SecureIdent binding requires a peer user hash"
+        );
         if let Some(pinned_public_key) = self.pinned_secure_ident_public_key(user_hash)?
             && pinned_public_key != public_key
         {
