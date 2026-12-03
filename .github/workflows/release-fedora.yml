@@ -9,18 +9,6 @@ on:
       channel:
         required: true
         type: string
-      source_sha:
-        required: true
-        type: string
-      builder_ref:
-        required: true
-        type: string
-      harness_ref:
-        required: true
-        type: string
-      tooling_ref:
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -44,7 +32,7 @@ jobs:
     env:
       RELEASE_VERSION: ${{ inputs.version }}
       RELEASE_CHANNEL: ${{ inputs.channel }}
-      EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
+      EXPECTED_SOURCE_SHA: ${{ github.workflow_sha }}
       MACHINE: ${{ matrix.machine }}
       ARCH: ${{ matrix.arch }}
       FEDORA_IMAGE: fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
@@ -52,28 +40,28 @@ jobs:
       - name: Checkout exact Rust source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ github.workflow_sha }}
           path: rust
           persist-credentials: false
       - name: Checkout pinned Builder
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ inputs.builder_ref }}
+          ref: e80f23dc347bdcf1070f9b74e83be53ea21e95f2
           path: builder
           persist-credentials: false
       - name: Checkout pinned package harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ inputs.harness_ref }}
+          ref: 1c7518b771d8447d29ce190b2c552ee0dd36857d
           path: harness
           persist-credentials: false
       - name: Checkout pinned API contract
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
-          ref: ${{ inputs.tooling_ref }}
+          ref: 6a5bc2e484f4faab08d0bd32d7b5949d534f5868
           path: tooling
           persist-credentials: false
       - name: Download the source-bound GNU payload

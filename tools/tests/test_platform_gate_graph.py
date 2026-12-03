@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -25,6 +26,66 @@ def jobs(name):
 
 
 class TestPlatformGraph(unittest.TestCase):
+    def test_fedora_rehearsal_uses_the_release_control_source_and_pins(self):
+        release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        job = jobs("release-fedora.yml")["installed-rpm"]
+        self.assertEqual(release["jobs"]["optional-fedora"]["with"], {
+            "version": "${{ needs.prepare.outputs.release_version }}",
+            "channel": "${{ inputs.channel || 'candidate' }}",
+        })
+        self.assertEqual(job["env"]["EXPECTED_SOURCE_SHA"], "${{ github.workflow_sha }}")
+        checkouts = {step["with"]["path"]: step["with"] for step in job["steps"]
+                     if step.get("uses", "").startswith("actions/checkout@")}
+        self.assertEqual(checkouts["rust"], {
+            "path": "rust", "ref": "${{ github.workflow_sha }}", "persist-credentials": False,
+        })
+        for path, repo, pin in (
+            ("builder", "emulebb-build", "EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF"),
+            ("harness", "emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF"),
+            ("tooling", "emulebb-tooling", "EMULEBB_TOOLING_REF"),
+        ):
+            with self.subTest(path=path):
+                self.assertRegex(release["env"][pin], r"^[0-9a-f]{40}$")
+                self.assertEqual(checkouts[path], {
+                    "path": path, "repository": f"emulebb/{repo}",
+                    "ref": release["env"][pin], "persist-credentials": False,
+                })
+
+    @unittest.skipUnless(BASH and shutil.which("git"), "Git and Bash are required")
+    def test_rest_replay_materializes_only_an_ancestor_of_the_event_checkout(self):
+        steps = jobs("rest-openapi-replay.yml")["replay"]["steps"]
+        step = next(step for step in steps if "git worktree add" in step.get("run", ""))
+        with tempfile.TemporaryDirectory() as path:
+            repo = Path(path)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                     "-c", "commit.gpgsign=false", *args], cwd=repo, text=True, timeout=30,
+                ).strip()
+
+            git("init", "-q")
+            git("commit", "-qm", "producer", "--allow-empty")
+            ancestor = git("rev-parse", "HEAD")
+            git("commit", "-qm", "workflow", "--allow-empty")
+            head = git("rev-parse", "HEAD")
+            outside = git("commit-tree", git("rev-parse", "HEAD^{tree}"), "-m", "unrelated history")
+            worktree = repo / "repos/emulebb-rust"
+
+            def materialize(event_sha, producer_sha):
+                return subprocess.run(
+                    [BASH, "-c", step["run"]], cwd=repo, capture_output=True, text=True, timeout=30,
+                    env={**os.environ, "GITHUB_SHA": event_sha, "SOURCE_SHA": producer_sha},
+                )
+
+            for event_sha, producer_sha in ((ancestor, ancestor), (head, outside)):
+                with self.subTest(event_sha=event_sha, producer_sha=producer_sha):
+                    self.assertNotEqual(materialize(event_sha, producer_sha).returncode, 0)
+                    self.assertFalse(worktree.exists())
+            accepted = materialize(head, ancestor)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(git("-C", str(worktree), "rev-parse", "HEAD"), ancestor)
+
     def test_selected_package_and_smoke_graphs_share_the_actual_profile_matrix(self):
         release = jobs("release.yml")
         selected_matrix = "${{ fromJSON(needs.prepare.outputs.native_matrix) }}"
