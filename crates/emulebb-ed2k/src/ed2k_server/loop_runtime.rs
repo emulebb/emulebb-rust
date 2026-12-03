@@ -1527,9 +1527,9 @@ mod tests {
         establish_login_with_id(stream, u32::from_le_bytes([0x10, 0x20, 0x30, 0x40])).await;
     }
 
-    async fn establish_login_with_id(stream: &mut TcpStream, high_id: u32) {
+    async fn establish_login_with_id(stream: &mut TcpStream, client_id: u32) {
         stream
-            .write_all(&encode_packet(OP_IDCHANGE, &high_id.to_le_bytes(), false).unwrap())
+            .write_all(&encode_packet(OP_IDCHANGE, &client_id.to_le_bytes(), false).unwrap())
             .await
             .unwrap();
     }
@@ -1553,9 +1553,11 @@ mod tests {
         (runtime, peer)
     }
 
-    async fn expect_deferred_smart_id_login(listener: &TcpListener, client_id: u32) {
+    async fn expect_deferred_smart_id_login(listener: &TcpListener, assignments: &[u32]) {
         let mut peer = accept_login_on(listener).await;
-        establish_login_with_id(&mut peer, client_id).await;
+        for &client_id in assignments {
+            establish_login_with_id(&mut peer, client_id).await;
+        }
         let mut byte = [0];
         let read = timeout(Duration::from_secs(2), peer.read(&mut byte))
             .await
@@ -1571,7 +1573,14 @@ mod tests {
 
     #[tokio::test]
     async fn smart_id_tries_two_alternatives_with_and_without_safe_connect() {
-        for safe_connect in [true, false] {
+        for (safe_connect, first_assignments) in [
+            (true, [1].as_slice()),
+            (false, [1].as_slice()),
+            (true, [0, 1].as_slice()),
+            (false, [0, 1].as_slice()),
+        ] {
+            // A zero assignment on the first socket leaves it pending and
+            // does not spend either of the two nonzero LowID deferrals.
             let (runtime, _seed) = seed_smart_id().await;
             let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
             let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
@@ -1584,8 +1593,8 @@ mod tests {
                 test_config(endpoints.to_vec(), safe_connect),
                 Ed2kServerConnectMode::Automatic,
             ));
-            expect_deferred_smart_id_login(&first, 1).await;
-            expect_deferred_smart_id_login(&second, 2).await;
+            expect_deferred_smart_id_login(&first, first_assignments).await;
+            expect_deferred_smart_id_login(&second, &[2]).await;
             let mut winner = accept_login_on(&third).await;
             establish_login_with_id(&mut winner, 3).await;
             wait_for_connected_endpoint(&runtime.state, third_endpoint).await;
@@ -1615,7 +1624,7 @@ mod tests {
             config,
             Ed2kServerConnectMode::Automatic,
         ));
-        expect_deferred_smart_id_login(&first, 1).await;
+        expect_deferred_smart_id_login(&first, &[1]).await;
         drop(accept_login(second).await);
         drop(accept_login(third).await);
         let mut fallback = accept_login_on(&first).await;
@@ -1645,7 +1654,7 @@ mod tests {
             config.clone(),
             Ed2kServerConnectMode::Manual,
         ));
-        expect_deferred_smart_id_login(&low, 1).await;
+        expect_deferred_smart_id_login(&low, &[1]).await;
         let mut winner = accept_login(high).await;
         establish_login(&mut winner).await;
         wait_for_connected_endpoint(&runtime.state, high_endpoint).await;
