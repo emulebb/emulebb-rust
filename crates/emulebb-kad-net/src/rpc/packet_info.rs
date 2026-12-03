@@ -68,9 +68,9 @@ fn tracker_bucket_for_opcode(opcode_value: u8) -> Option<PacketTrackerBucket> {
         opcode::BOOTSTRAP_REQ => Some(PacketTrackerBucket::BootstrapReq),
         opcode::HELLO_REQ => Some(PacketTrackerBucket::HelloReq),
         opcode::REQ => Some(PacketTrackerBucket::FindNodeReq),
-        opcode::SEARCH_KEY_REQ | opcode::SEARCH_SOURCE_REQ | opcode::SEARCH_NOTES_REQ => {
-            Some(PacketTrackerBucket::SearchReq)
-        }
+        opcode::SEARCH_KEY_REQ => Some(PacketTrackerBucket::SearchKeyReq),
+        opcode::SEARCH_SOURCE_REQ => Some(PacketTrackerBucket::SearchSourceReq),
+        opcode::SEARCH_NOTES_REQ => Some(PacketTrackerBucket::SearchNotesReq),
         opcode::PUBLISH_KEY_REQ => Some(PacketTrackerBucket::PublishKeyReq),
         opcode::PUBLISH_SOURCE_REQ => Some(PacketTrackerBucket::PublishSourceReq),
         opcode::PUBLISH_NOTES_REQ => Some(PacketTrackerBucket::PublishNotesReq),

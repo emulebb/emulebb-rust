@@ -58,8 +58,12 @@ pub enum PacketTrackerBucket {
     HelloReq,
     /// `KADEMLIA2_REQ`.
     FindNodeReq,
-    /// Search request families share the oracle 3/min budget.
-    SearchReq,
+    /// Keyword search requests use the oracle 3/min budget.
+    SearchKeyReq,
+    /// Source search requests use the oracle 3/min budget.
+    SearchSourceReq,
+    /// Notes search requests use the oracle 3/min budget.
+    SearchNotesReq,
     /// Keyword publish requests use the eMule 4/min budget.
     PublishKeyReq,
     /// Source publish requests use the eMule 3/min budget.
@@ -88,7 +92,7 @@ impl PacketTrackerBucket {
             Self::BootstrapReq => "bootstrap_req",
             Self::HelloReq => "hello_req",
             Self::FindNodeReq => "find_node_req",
-            Self::SearchReq => "search_req",
+            Self::SearchKeyReq | Self::SearchSourceReq | Self::SearchNotesReq => "search_req",
             Self::PublishKeyReq => "publish_key_req",
             Self::PublishSourceReq => "publish_source_req",
             Self::PublishNotesReq => "publish_notes_req",
@@ -186,7 +190,15 @@ impl PacketTracker {
                 PacketTrackerLimit::new(10, request_window),
             ),
             (
-                PacketTrackerBucket::SearchReq,
+                PacketTrackerBucket::SearchKeyReq,
+                PacketTrackerLimit::new(3, request_window),
+            ),
+            (
+                PacketTrackerBucket::SearchSourceReq,
+                PacketTrackerLimit::new(3, request_window),
+            ),
+            (
+                PacketTrackerBucket::SearchNotesReq,
                 PacketTrackerLimit::new(3, request_window),
             ),
             (
@@ -463,7 +475,9 @@ mod tests {
             (BootstrapReq, 2),
             (HelloReq, 3),
             (FindNodeReq, 10),
-            (SearchReq, 3),
+            (SearchKeyReq, 3),
+            (SearchSourceReq, 3),
+            (SearchNotesReq, 3),
             (PublishKeyReq, 4),
             (PublishSourceReq, 3),
             (PublishNotesReq, 2),
@@ -554,18 +568,21 @@ mod tests {
     }
 
     #[test]
-    fn test_search_requests_use_oracle_minute_budget() {
-        let mut tracker =
-            PacketTracker::new(20, 50, Duration::from_secs(1), Duration::from_secs(1));
-        let search_key = key("1.2.3.4", PacketTrackerBucket::SearchReq);
+    fn test_search_request_buckets_use_oracle_minute_budget() {
+        use PacketTrackerBucket::*;
+        for bucket in [SearchKeyReq, SearchSourceReq, SearchNotesReq] {
+            let mut tracker =
+                PacketTracker::new(20, 50, Duration::from_secs(1), Duration::from_secs(1));
+            let search = key("1.2.3.4", bucket);
 
-        for _ in 0..3 {
-            assert!(tracker.record_and_check(search_key).allowed);
+            for _ in 0..3 {
+                assert!(tracker.record_and_check(search).allowed);
+            }
+            let decision = tracker.record_and_check(search);
+            assert!(!decision.allowed);
+            assert_eq!(decision.max_packets, 3);
+            assert_eq!(decision.window, Duration::from_secs(1));
         }
-        let decision = tracker.record_and_check(search_key);
-        assert!(!decision.allowed);
-        assert_eq!(decision.max_packets, 3);
-        assert_eq!(decision.window, Duration::from_secs(1));
     }
 
     #[test]

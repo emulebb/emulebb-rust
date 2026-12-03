@@ -151,6 +151,73 @@ async fn test_massive_flood_invokes_handler_and_counts_tracker_actions() {
 }
 
 #[tokio::test]
+async fn search_request_budgets_are_independent_per_opcode_and_sender_ip() {
+    let transport = MockTransport::new(make_local_addr());
+    let inject_tx = transport.injector();
+    let rpc = RpcManager::new(
+        transport,
+        ObfuscationLayer::new(emulebb_kad_proto::NodeId::ZERO, 0, false),
+        RpcConfig {
+            request_tracking_window: Duration::from_secs(60),
+            ..Default::default()
+        },
+    );
+    let mut subscriber = rpc.subscribe();
+    let _handle = rpc.start();
+
+    let peer_addr: SocketAddr = "1.2.3.4:9999".parse().unwrap();
+    let packets = [
+        KadPacket::SearchKeyReq(emulebb_kad_proto::SearchKeyReq {
+            target: NodeId::from_bytes([0x11; 16]),
+            start_position: 0,
+            restrictive_payload: Vec::new(),
+        }),
+        KadPacket::SearchSourceReq(emulebb_kad_proto::SearchSourceReq {
+            target: NodeId::from_bytes([0x22; 16]),
+            start_position: 0,
+            size: 0,
+        }),
+        KadPacket::SearchNotesReq(emulebb_kad_proto::SearchNotesReq {
+            target: NodeId::from_bytes([0x33; 16]),
+            size: 0,
+        }),
+    ];
+
+    // 3 keyword + 3 source + 3 notes from the SAME IP. Under a shared budget the
+    // 4th packet would already be dropped; independent budgets admit all nine.
+    for packet in &packets {
+        let encoded = packet.encode().unwrap();
+        for _ in 0..3 {
+            let _ = inject_tx.send((encoded.clone(), peer_addr)).await;
+        }
+    }
+
+    let mut received = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, subscriber.recv()).await {
+            Ok(Ok(_)) => received += 1,
+            _ => break,
+        }
+    }
+    assert_eq!(received, 9, "all three search families must be admitted");
+
+    let snapshot = rpc.observability();
+    let search_bucket = snapshot
+        .tracker_buckets
+        .iter()
+        .find(|bucket| bucket.bucket == "search_req")
+        .expect("aggregated search_req bucket present");
+    assert_eq!(search_bucket.accepted_requests, 9);
+    assert_eq!(search_bucket.tracker_drops, 0);
+    assert_eq!(search_bucket.tracker_massive_drops, 0);
+}
+
+#[tokio::test]
 async fn test_observability_tracks_outbound_work_classes() {
     let transport = MockTransport::new(make_local_addr());
     let rpc = make_rpc_with_transport(transport);
