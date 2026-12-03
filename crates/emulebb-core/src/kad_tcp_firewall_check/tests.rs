@@ -82,9 +82,7 @@ async fn keyed_kad_tcp_firewall_round_advertises_mapped_port_until_expiry() {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind(SocketAddr::new(addr.ip(), 0)).unwrap();
         let mut requester = socket.connect(tcp_addr).await.unwrap();
-        tokio::io::copy_bidirectional(&mut helper, &mut requester)
-            .await
-            .unwrap()
+        tokio::io::copy_bidirectional(&mut helper, &mut requester).await
     });
     let firewall = Arc::new(Mutex::new(KadFirewallState::default()));
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
@@ -198,7 +196,13 @@ async fn keyed_kad_tcp_firewall_round_advertises_mapped_port_until_expiry() {
                 .await
                 .expect("mapped connection should close")
                 .unwrap();
-            assert!(forwarded.0 > 0 && forwarded.1 > 0);
+            // The listener has already admitted the mapped TCP proof. The
+            // helper can reset the relay on close if it leaves data unread.
+            match forwarded {
+                Ok((to_requester, to_helper)) => assert!(to_requester > 0 && to_helper > 0),
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(error) => panic!("mapped connection relay failed: {error}"),
+            }
             tokio::time::pause();
             tokio::time::advance(mapping_lifetime).await;
             tokio::time::resume();

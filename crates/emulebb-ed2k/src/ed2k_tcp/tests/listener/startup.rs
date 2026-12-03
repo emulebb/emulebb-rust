@@ -110,6 +110,7 @@ async fn listener_applies_obfuscation_setting_before_peer_handshake() {
                     .await
                     .unwrap();
                 read_transport_until_opcode(&mut transport, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+                close_hello_session(transport.stream).await;
             } else {
                 match stream.read(&mut [0; 1]).await {
                     Ok(0) => {}
