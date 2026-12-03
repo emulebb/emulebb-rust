@@ -45,7 +45,7 @@ use super::{
 };
 
 const MAX_UDP_SOURCE_REQUEST_PAYLOAD_BYTES: usize = 510;
-const MAX_UDP_SOURCE_REQUESTS_PER_SERVER: usize = 35;
+pub(super) const MAX_UDP_SOURCE_REQUESTS_PER_SERVER: usize = 35;
 const MAX_OFFER_FILES_PER_ADVERTISEMENT: usize = 200;
 const UDP_SOURCE_REQUEST_G1_BYTES_PER_FILE: usize = 16;
 const UDP_SOURCE_REQUEST_G2_BYTES_PER_FILE: usize = 20;
@@ -350,7 +350,7 @@ pub(super) fn encode_udp_source_request_batch(
     targets: &[Ed2kUdpSourceRequestTarget],
 ) -> Option<EncodedUdpSourceRequestBatch> {
     let use_getsources2 = server.entry.udp_flags & SERVER_UDP_FLAG_EXT_GETSOURCES2 != 0;
-    let supports_legacy_batching = server.entry.udp_flags & SERVER_UDP_FLAG_EXT_GETSOURCES != 0;
+    let supports_batching = server.entry.udp_flags & SERVER_UDP_FLAG_EXT_GETSOURCES != 0;
     let supports_large_files = server.entry.udp_flags & SERVER_UDP_FLAG_LARGEFILES != 0;
     let opcode = if use_getsources2 {
         OP_GLOBGETSOURCES2
@@ -364,7 +364,7 @@ pub(super) fn encode_udp_source_request_batch(
     for target in targets {
         if is_udp_source_request_batch_full(
             use_getsources2,
-            supports_legacy_batching,
+            supports_batching,
             included_hashes.len(),
             included_large_files,
         ) {
@@ -395,20 +395,15 @@ pub(super) fn encode_udp_source_request_batch(
 
 fn is_udp_source_request_batch_full(
     use_getsources2: bool,
-    supports_legacy_batching: bool,
+    supports_batching: bool,
     included_files: usize,
     included_large_files: usize,
 ) -> bool {
-    if included_files >= MAX_UDP_SOURCE_REQUESTS_PER_SERVER {
-        return true;
+    // EXT_GETSOURCES2 selects the sized format even for a single-hash datagram.
+    if !supports_batching {
+        return included_files >= 1;
     }
     if !use_getsources2 {
-        // WHY: legacy servers without SRV_UDPFLG_EXT_GETSOURCES define one
-        // hash per OP_GLOBGETSOURCES datagram. Appending more hashes changes
-        // the packet grammar and can make the request unusable.
-        if !supports_legacy_batching {
-            return included_files >= 1;
-        }
         return included_files * UDP_SOURCE_REQUEST_G1_BYTES_PER_FILE
             >= MAX_UDP_SOURCE_REQUEST_PAYLOAD_BYTES;
     }

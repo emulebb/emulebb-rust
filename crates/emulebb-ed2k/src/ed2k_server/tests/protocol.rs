@@ -104,7 +104,6 @@ fn udp_source_request_batch_encodes_legacy_hashes() {
 
 #[test]
 fn udp_source_request_without_legacy_extension_encodes_exactly_one_hash() {
-    let server = test_server(0, 0);
     let targets = [
         Ed2kUdpSourceRequestTarget {
             file_hash: Ed2kHash::from_bytes([0x11; 16]),
@@ -116,19 +115,30 @@ fn udp_source_request_without_legacy_extension_encodes_exactly_one_hash() {
         },
     ];
 
-    let encoded = encode_udp_source_request_batch(&server, &targets).expect("encode source batch");
-
-    assert_eq!(encoded.opcode, OP_GLOBGETSOURCES);
-    assert_eq!(encoded.included_hashes.len(), 1);
-    assert_eq!(encoded.included_large_files, 0);
-    assert_eq!(encoded.payload, vec![0x11; 16]);
+    for (flags, opcode, payload_len) in [
+        (0, OP_GLOBGETSOURCES, 16),
+        (SERVER_UDP_FLAG_EXT_GETSOURCES2, OP_GLOBGETSOURCES2, 20),
+    ] {
+        let server = test_server(0, flags);
+        let encoded = encode_udp_source_request_batch(&server, &targets).unwrap();
+        assert_eq!(encoded.opcode, opcode);
+        assert_eq!(encoded.included_hashes, [targets[0].file_hash]);
+        assert_eq!(encoded.included_large_files, 0);
+        assert_eq!(encoded.payload.len(), payload_len);
+        assert_eq!(&encoded.payload[..16], &[0x11; 16]);
+        if opcode == OP_GLOBGETSOURCES2 {
+            assert_eq!(&encoded.payload[16..], &1234u32.to_le_bytes());
+        }
+    }
 }
 
 #[test]
 fn udp_source_request_batch_encodes_getsources2_sizes() {
     let server = test_server(
         0,
-        SERVER_UDP_FLAG_EXT_GETSOURCES2 | SERVER_UDP_FLAG_LARGEFILES,
+        SERVER_UDP_FLAG_EXT_GETSOURCES
+            | SERVER_UDP_FLAG_EXT_GETSOURCES2
+            | SERVER_UDP_FLAG_LARGEFILES,
     );
     let large_size = crate::ed2k_transfer::ED2K_LEGACY_FILE_SIZE_MAX + 1;
     let targets = [

@@ -263,7 +263,8 @@ use ed2k_net_drivers::{
 };
 pub use ed2k_publish_diagnostics::Ed2kPublishDiagnostics;
 use ed2k_source_batch::{
-    claim_connected_server_source_batch, claim_ed2k_udp_source_batch, claim_kad_source_refresh,
+    Ed2kUdpSourceWalk, claim_connected_server_source_batch, claim_kad_source_refresh,
+    select_ed2k_udp_source_batch,
 };
 use ed2k_sources::{
     Ed2kServerCallbackRoute, OwnSourceIdentity, cancel_ed2k_direct_callback_request,
@@ -493,6 +494,8 @@ pub struct EmulebbCore {
     kad_snoop_queue: Option<Arc<Mutex<SnoopQueue>>>,
     ed2k_runtime: Arc<Mutex<Option<Ed2kRuntime>>>,
     ed2k_startup_serial: Arc<Mutex<()>>,
+    // One walk owns the pacing and charges its successful sends before it can be cancelled.
+    ed2k_udp_source_walk: Arc<Mutex<Ed2kUdpSourceWalk>>,
     ed2k_stop_generation: Arc<std::sync::atomic::AtomicU64>,
     ed2k_startup: Arc<parking_lot::Mutex<Option<network_api::PendingEd2kStartup>>>,
     /// Handle for detaching queued download sources onto the UDP reask loop.
@@ -812,6 +815,7 @@ impl EmulebbCore {
             kad_snoop_queue,
             ed2k_runtime: Arc::new(Mutex::new(None)),
             ed2k_startup_serial: Arc::new(Mutex::new(())),
+            ed2k_udp_source_walk: Arc::new(Mutex::new(Ed2kUdpSourceWalk::default())),
             ed2k_stop_generation: Arc::default(),
             ed2k_startup: Arc::new(parking_lot::Mutex::new(None)),
             ed2k_reask_handle: Arc::new(std::sync::Mutex::new(None)),
@@ -2559,11 +2563,13 @@ impl EmulebbCore {
                 sources.len(),
                 config.max_source_per_file_udp(),
             )
+            && let Ok(mut walk) = self.ed2k_udp_source_walk.try_lock()
         {
-            let claimed_batch = {
-                let mut state = self.state.lock().await;
-                claim_ed2k_udp_source_batch(
-                    &mut state,
+            let batch = {
+                let state = self.state.lock().await;
+                select_ed2k_udp_source_batch(
+                    &mut walk,
+                    &state,
                     transfer,
                     file_hash,
                     sources.len(),
@@ -2571,11 +2577,10 @@ impl EmulebbCore {
                     Instant::now(),
                 )
             };
-            if !claimed_batch.targets.is_empty() {
+            if !batch.targets.is_empty() {
                 let dead_server_endpoints = self
                     .ed2k_dead_server_endpoints(config.dead_server_retries)
                     .await;
-                let mut capability_skipped = Vec::new();
                 let result = search_source_udp_server_batches(
                     Ed2kUdpSourceBatchSearchOptions {
                         bind_ip: network.bind_ip,
@@ -2587,17 +2592,15 @@ impl EmulebbCore {
                         ),
                         dead_server_endpoints: &dead_server_endpoints,
                         max_attempts: global_udp_source_batch_server_attempts(&config),
-                        targets: &claimed_batch.targets,
+                        targets: &batch.targets,
+                        last_sent_at: walk.last_sent_at,
                         timeout: Duration::from_secs(config.connect_timeout_secs.max(15)),
                         cancel: &cancel,
                     },
-                    &mut capability_skipped,
+                    |hashes, sent_at| walk.record_send(hashes, sent_at),
                 )
                 .await;
-                if !capability_skipped.is_empty() {
-                    let mut state = self.state.lock().await;
-                    claimed_batch.release_capability_skips(&mut state, &capability_skipped);
-                }
+                drop(walk);
                 match result {
                     Ok(results_by_hash) => {
                         for (result_hash, results) in results_by_hash {
@@ -2612,9 +2615,7 @@ impl EmulebbCore {
                                 result.sources.retain(|source| {
                                     !ban_store.is_banned(Some(source.ip), source.user_hash.as_ref())
                                 });
-                                if let Some(batch_transfer) =
-                                    claimed_batch.transfers.get(&result_hash)
-                                {
+                                if let Some(batch_transfer) = batch.transfers.get(&result_hash) {
                                     // WHY: retain the accepted UDP packet's receive
                                     // trace through the exact registry mutation. A
                                     // later aggregate count could include TCP/Kad
@@ -2650,7 +2651,7 @@ impl EmulebbCore {
                     Err(error) => tracing::warn!(
                         "ED2K UDP source batch search failed file_hash={} target_count={} error={error}",
                         file_hash,
-                        claimed_batch.targets.len()
+                        batch.targets.len()
                     ),
                 }
             }
