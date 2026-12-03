@@ -189,11 +189,20 @@ impl Contact {
     /// and a fresh liveness window opens, so a contact that answers a probe or
     /// HELLO is no longer a replacement candidate.
     pub fn mark_alive(&mut self) {
-        let now = SystemTime::now();
+        self.mark_alive_at(SystemTime::now());
+    }
+
+    fn mark_alive_at(&mut self, now: SystemTime) {
         self.contact_type = ContactType::Active;
         self.last_seen = now;
         self.probe_type = self.oracle_type_at(now);
-        self.expires_at = Some(now + Duration::from_secs(2 * 3600));
+        // WHY: Stock rechecks younger contacts sooner even after a valid refresh.
+        let lifetime_minutes = match self.probe_type {
+            0 => 120,
+            1 => 90,
+            _ => 60,
+        };
+        self.expires_at = Some(now + Duration::from_secs(lifetime_minutes * 60));
     }
 
     /// Mark the contact as dead.
@@ -391,6 +400,40 @@ mod tests {
         c.mark_dead();
         assert_eq!(c.contact_type, ContactType::Dead);
         assert!(c.is_dead());
+    }
+
+    #[test]
+    fn refresh_lifetime_matches_stock_at_grade_boundaries() {
+        let mut contact = Contact::new(
+            NodeId::from_bytes([2; 16]),
+            Ipv4Addr::new(192, 0, 2, 1),
+            4672,
+            4662,
+            9,
+        );
+        contact.created_at = std::time::UNIX_EPOCH;
+
+        for (age_secs, grade, lifetime_secs) in [
+            (0, 2, 3600),
+            (3599, 2, 3600),
+            (3600, 1, 5400),
+            (7199, 1, 5400),
+            (7200, 0, 7200),
+        ] {
+            let now = contact.created_at + Duration::from_secs(age_secs);
+            let deadline = now + Duration::from_secs(lifetime_secs);
+            contact.mark_alive_at(now);
+
+            assert_eq!(contact.last_seen, now);
+            assert_eq!(contact.probe_type, grade, "contact age {age_secs}s");
+            assert_eq!(
+                contact.expires_at,
+                Some(deadline),
+                "contact age {age_secs}s"
+            );
+            assert!(!contact.is_expired_at(deadline - Duration::from_secs(1)));
+            assert!(contact.is_expired_at(deadline));
+        }
     }
 
     #[test]

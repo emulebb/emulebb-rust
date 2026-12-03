@@ -280,6 +280,10 @@ fn routing_reply_withholds_probed_contact_until_accepted_hello() {
     assert_eq!(eligible.len(), 1);
     assert_eq!(eligible[0].id, peer.id);
     assert_eq!(eligible[0].probe_type, 2);
+    assert_eq!(
+        eligible[0].expires_at,
+        Some(eligible[0].last_seen + Duration::from_secs(3600))
+    );
 }
 
 #[test]
