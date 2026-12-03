@@ -466,6 +466,7 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
     let file_hash = Ed2kHash::from_bytes(target.to_be_bytes());
     let checkpoint = Arc::clone(&runtime.publish_cache_checkpoint);
     let local_store = Arc::clone(&runtime.local_store);
+    let runtime_dht = runtime.dht.clone();
     let persistence = core
         .persistence_owner
         .owner(&core.metadata_store, &core.state)
@@ -568,17 +569,57 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                 }
             }
 
+            // The v2 source lookup reuses 0x30. A current responder ignores it
+            // even for an indexed target. Observe the request before presenting
+            // the same endpoint as a v4 peer, keeping both replies on one queue.
+            let mut lookup_peer = emulebb_kad_routing::Contact::new(
+                NodeId::from_bytes([0x24; 16]),
+                Ipv4Addr::LOCALHOST,
+                observed_addr.port(),
+                4662,
+                KADEMLIA_VERSION2_47A,
+            );
+            lookup_peer.verified = true;
+            runtime_dht.add_contact(lookup_peer.clone()).await.unwrap();
+            let mut legacy = vec![0xE4, 0x30];
+            legacy.extend_from_slice(&target.0);
+            legacy.push(1); // File/source lookup without a size field.
+            peer.send_to(&legacy, dht_addr).await.unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+                .await
+                .expect("expected the v2 source request to reach Kad dispatch")
+                .unwrap();
+            assert_eq!(received.from, observed_addr);
+            assert_eq!(received.packet.opcode(), 0x30);
+
+            // PONG is a barrier on the serial store loop, so v2 is still the
+            // recorded version when 0x30 is handled. Neither the legacy lookup
+            // nor a refused publication can have replied before this barrier.
+            peer.send_to(&[0xE4, 0x60], dht_addr).await.unwrap();
+            assert!(matches!(
+                receive_kad_response(&peer, dht_addr).await,
+                KadPacket::Pong(pong) if pong.udp_port == observed_addr.port()
+            ));
+
+            lookup_peer.kad_version = emulebb_kad_proto::constants::KADEMLIA_VERSION4_47C;
+            let lookup_peer_id = lookup_peer.id;
+            runtime_dht.add_contact(lookup_peer).await.unwrap();
+            assert!(runtime_dht.routing_contacts().await.iter().any(|contact| {
+                contact.id == lookup_peer_id
+                    && contact.udp_port == observed_addr.port()
+                    && contact.kad_version == emulebb_kad_proto::constants::KADEMLIA_VERSION4_47C
+            }));
             let search = KadPacket::SearchSourceReq(SearchSourceReq {
                 target,
                 start_position: 0,
                 size: file_size,
-            });
-            peer.send_to(&search.encode().unwrap(), dht_addr).await.unwrap();
-            // The store loop processes these packets in order. Any acknowledgment
-            // for either refused publication would precede the search response,
-            // even when the relay is advertised before the source type.
-            let KadPacket::SearchRes(reply) = receive_kad_response(&peer, dht_addr).await else {
-                panic!("refused relay publications must be silent before the search response");
+            }).encode().unwrap();
+            assert_eq!(search[..2], [0xE4, 0x34]);
+            peer.send_to(&search, dht_addr).await.unwrap();
+            let response = receive_kad_response(&peer, dht_addr).await;
+            assert_eq!(response.opcode(), 0x3B, "expected the v4 source lookup reply");
+            let KadPacket::SearchRes(reply) = response else {
+                panic!("expected the v4 source lookup results");
             };
             assert_eq!(reply.target, target);
             assert_eq!(reply.results.len(), 3);
