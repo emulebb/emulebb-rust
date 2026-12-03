@@ -53,7 +53,7 @@ fn native_upnp_release_deletes_only_a_current_owned_grant() {
         },
         MARKER,
     );
-    stop.send(()).unwrap();
+    drop(stop);
     let requests = server.join().unwrap();
     result.unwrap();
     assert_eq!(
@@ -67,6 +67,7 @@ fn native_upnp_release_deletes_only_a_current_owned_grant() {
 }
 
 fn serve_request(mut stream: TcpStream, requests: &mut Vec<(String, u16)>) {
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
