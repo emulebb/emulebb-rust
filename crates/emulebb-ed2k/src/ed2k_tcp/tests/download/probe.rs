@@ -405,6 +405,7 @@ fn options<'request>(
         egress_route: crate::networking::EgressRoute::StrictInterface,
         peer: source,
         hello_identity: peer_hello_identity(),
+        server_state: None,
         secure_ident: Arc::clone(secure),
         transfer_runtime: Arc::clone(runtime),
         job_token: None,
@@ -412,6 +413,41 @@ fn options<'request>(
         verified_parts: &[],
         timeout: Duration::from_secs(3),
     }
+}
+
+#[tokio::test]
+async fn outbound_probe_signs_secure_ident_v2_with_the_server_assignment() {
+    let root = unique_test_dir("secure-ident-v2-outbound-probe");
+    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let secure = test_peer_secure_ident();
+    let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let source = source(addr);
+    let assigned_ip = Ipv4Addr::new(203, 0, 113, 9);
+    let server_state = Arc::new(RwLock::new(Ed2kServerState {
+        connected: true,
+        client_id: Some(u32::from_le_bytes(assigned_ip.octets())),
+        ..Default::default()
+    }));
+    let mut options = options(&runtime, &source, &secure);
+    options.server_state = Some(server_state);
+    let peer = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLO).await;
+        let mut hello = test_peer_hello(addr);
+        super::super::common::advertise_secure_ident_v2_only(&mut hello);
+        stream.write_all(&hello).await.unwrap();
+        super::super::common::challenge_high_id_v2_signature(&mut stream, assigned_ip).await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(probe_file_from_peer(options), peer)
+    })
+    .await
+    .unwrap();
+    assert!(
+        result.is_err(),
+        "peer closes before returning file availability"
+    );
 }
 
 #[tokio::test]

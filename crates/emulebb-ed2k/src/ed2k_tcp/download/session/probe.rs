@@ -23,6 +23,8 @@ pub struct Ed2kPeerProbeOptions<'request> {
     pub egress_route: crate::networking::EgressRoute,
     pub peer: &'request Ed2kFoundSource,
     pub hello_identity: Ed2kHelloIdentity,
+    pub server_state:
+        Option<std::sync::Arc<tokio::sync::RwLock<crate::ed2k_server::Ed2kServerState>>>,
     pub secure_ident: std::sync::Arc<Ed2kSecureIdent>,
     pub transfer_runtime: std::sync::Arc<Ed2kTransferRuntime>,
     /// Exact job authority for the optional complete-source observation.
@@ -351,7 +353,7 @@ async fn run_probe(
             ),
         )
         .await?;
-    let state = DownloadSessionState::new(
+    let mut state = DownloadSessionState::new(
         false,
         false,
         false,
@@ -359,6 +361,7 @@ async fn run_probe(
         options.peer.obfuscation_options,
         None,
     );
+    state.peer_secure_ident.server_state = options.server_state;
     let observed = exchange_probe(
         &mut transport,
         ProbeExchangeOptions {

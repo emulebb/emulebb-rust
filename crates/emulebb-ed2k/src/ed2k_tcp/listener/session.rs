@@ -315,6 +315,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         });
     }
     let mut peer_secure_ident = Ed2kPeerSecureIdentState::default();
+    peer_secure_ident.server_state = Some(Arc::clone(server_state));
     let mut browse_peer = None;
     let mut requested_file_hash: Option<Ed2kHash> = None;
     let mut source_exchange_throttle = SourceExchangeResponseThrottle::default();
@@ -678,9 +679,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     }
                     Ed2kUploadCallbackClaim::NotMatched => false,
                 };
-                // SUI level + our HighID IP for V1/V2 outbound signature selection.
                 peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
-                peer_secure_ident.our_external_ip = reachability.get();
                 if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
                     let request = begin_persisted_secure_ident_probe(
                         &mut peer_secure_ident, transfer_runtime, peer_upload_identity.user_hash,
@@ -890,7 +889,6 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     break Ok(());
                 }
                 peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
-                peer_secure_ident.our_external_ip = reachability.get();
                 if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
                     let request = begin_persisted_secure_ident_probe(
                         &mut peer_secure_ident, transfer_runtime, peer_upload_identity.user_hash,

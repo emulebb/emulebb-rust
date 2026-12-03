@@ -340,6 +340,10 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
             std::collections::VecDeque::new(),
         )
     };
+    if let Some(context) = established_context {
+        session_state.peer_secure_ident.server_state =
+            Some(std::sync::Arc::clone(&context.server_state));
+    }
     let mut aich_source = transfer_runtime.open_aich_recovery_source(&manifest);
     if session_state.hello_complete
         && let (Some(peer), Some(hash)) = (session_state.browse_peer, session_state.peer_user_hash)

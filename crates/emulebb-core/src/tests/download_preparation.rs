@@ -187,6 +187,7 @@ async fn native_probe_capacity_refusal_releases_only_its_exact_core_reservation(
         egress_route: network.egress_route.clone(),
         peer: &source,
         hello_identity: core.ed2k_hello_identity(&network),
+        server_state: None,
         secure_ident: Arc::clone(&network.secure_ident),
         transfer_runtime: Arc::clone(&core.ed2k_transfers),
         job_token: Some(owner.token()),

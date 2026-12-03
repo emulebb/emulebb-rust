@@ -2,6 +2,7 @@ use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result};
@@ -17,7 +18,9 @@ use rsa::{
     signature::{RandomizedSigner, SignatureEncoding, Verifier},
 };
 use sha1::Sha1;
+use tokio::sync::RwLock;
 
+use crate::ed2k_server::Ed2kServerState;
 use crate::ed2k_transfer::Ed2kTransferRuntime;
 
 use super::{
@@ -192,10 +195,9 @@ pub(super) struct Ed2kPeerSecureIdentState {
     /// V1 otherwise (the common case, e.g. 3). Defaults to 0; a 0 value keeps the
     /// V1 path since we only ever sign after a peer that supports SUI probed us.
     pub(super) peer_sec_ident: u8,
-    /// Our own learned public IPv4 (HighID), captured when the state is created so
-    /// the V2 signature can fold in the correct challenge IP without re-plumbing
-    /// reachability through every signature call site. `None` = LowID / unknown.
-    pub(super) our_external_ip: Option<Ipv4Addr>,
+    /// Live server assignment used to choose the V2 signing address. Public
+    /// discovery and Kad can supply an address without an eD2k HighID.
+    pub(super) server_state: Option<Arc<RwLock<Ed2kServerState>>>,
     signature_verification_attempt: Option<SecureIdentVerificationAttempt>,
 }
 
@@ -562,16 +564,25 @@ pub(super) fn begin_persisted_secure_ident_probe(
 /// HighID/LowID state: HighID signs with our own public IP (CRYPT_CIP_LOCALCLIENT,
 /// `GetClientID()`); LowID cannot prove its own IP and folds in the remote peer's
 /// IP instead (CRYPT_CIP_REMOTECLIENT, `GetIP()`).
-fn select_outbound_challenge_ip(
+async fn select_outbound_challenge_ip(
     peer_sec_ident: u8,
-    our_external_ip: Option<Ipv4Addr>,
+    server_state: Option<&RwLock<Ed2kServerState>>,
     peer_ip: Option<Ipv4Addr>,
 ) -> Option<(u8, Ipv4Addr)> {
     let use_v2 = peer_sec_ident != 0 && (peer_sec_ident & 1) == 0;
     if !use_v2 {
         return None;
     }
-    match our_external_ip {
+    let high_id_ip = if let Some(server_state) = server_state {
+        let state = server_state.read().await;
+        state
+            .client_id
+            .filter(|_| state.connected && state.tcp_firewalled() == Some(false))
+            .map(|id| Ipv4Addr::from(id.to_le_bytes()))
+    } else {
+        None
+    };
+    match high_id_ip {
         Some(our_ip) => Some((CRYPT_CIP_LOCALCLIENT, our_ip)),
         // LowID / IP unknown: fall back to V1 if we also lack a usable peer IP.
         None => peer_ip.map(|ip| (CRYPT_CIP_REMOTECLIENT, ip)),
@@ -608,9 +619,10 @@ pub(super) async fn try_send_secure_ident_signature(
     };
     let challenge_ip = select_outbound_challenge_ip(
         peer_state.peer_sec_ident,
-        peer_state.our_external_ip,
+        peer_state.server_state.as_deref(),
         peer_ip,
-    );
+    )
+    .await;
     let signature = encode_packet(
         OP_EMULEPROT,
         OP_SIGNATURE,

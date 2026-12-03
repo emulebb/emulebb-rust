@@ -143,6 +143,43 @@ async fn listener_applies_obfuscation_setting_before_peer_handshake() {
 }
 
 #[tokio::test]
+async fn listener_signs_secure_ident_v2_with_a_new_server_assignment() {
+    let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let root = unique_test_dir("secure-ident-v2-listener-signing");
+    let transfer = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let server_state = Arc::new(RwLock::new(Ed2kServerState {
+        connected: true,
+        client_id: Some(42),
+        ..Default::default()
+    }));
+    let server = spawn_single_listener_connection(
+        listener,
+        test_dht().await,
+        Arc::clone(&server_state),
+        Arc::new(Mutex::new(KadFirewallState::default())),
+        listener_secure_ident(),
+        transfer,
+        listener_hello_identity(),
+    );
+    let mut stream = TcpStream::connect(endpoint).await.unwrap();
+    let mut hello = encode_hello_request(&peer_hello_identity());
+    super::super::common::advertise_secure_ident_v2_only(&mut hello);
+    stream.write_all(&hello).await.unwrap();
+    read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+    let assigned_ip = Ipv4Addr::new(203, 0, 113, 9);
+    server_state.write().await.client_id = Some(u32::from_le_bytes(assigned_ip.octets()));
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        super::super::common::challenge_high_id_v2_signature(&mut stream, assigned_ip),
+    )
+    .await
+    .unwrap();
+    close_hello_session(stream).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn accepted_connection_verifies_secure_ident_v2_against_its_local_address() {
     use crate::ed2k_tcp::identity::CRYPT_CIP_REMOTECLIENT;
 

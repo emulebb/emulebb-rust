@@ -174,6 +174,12 @@ impl EmulebbCore {
             return Ok(DownloadPreparation::Waiting);
         }
         let reachability = self.ed2k_reachability.snapshot();
+        let server_state = self
+            .ed2k_runtime
+            .lock()
+            .await
+            .as_ref()
+            .map(|runtime| std::sync::Arc::clone(&runtime.server_state));
         let mut endpoints = vec![(network.bind_ip, network.listen_port)];
         if let Some(ip) = reachability.public_ip() {
             endpoints.push((ip, reachability.advertised_tcp_port(network.listen_port)));
@@ -247,6 +253,7 @@ impl EmulebbCore {
                         result = probe_file_from_peer(Ed2kPeerProbeOptions {
                             bind_ip: network.bind_ip, egress_route: network.egress_route.clone(),
                             peer: source, hello_identity: self.ed2k_hello_identity(network),
+                            server_state: server_state.clone(),
                             secure_ident: std::sync::Arc::clone(&network.secure_ident),
                             transfer_runtime: std::sync::Arc::clone(&self.ed2k_transfers),
                             job_token: Some(guard.token()),
