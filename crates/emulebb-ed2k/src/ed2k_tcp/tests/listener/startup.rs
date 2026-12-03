@@ -142,6 +142,90 @@ async fn accepted_connection_verifies_secure_ident_v2_against_its_local_address(
 }
 
 #[tokio::test]
+async fn authenticated_peer_retains_old_credits_without_a_transfer() {
+    use emulebb_metadata::MetadataStore;
+
+    let root = unique_test_dir("reauthenticated-peer-credit-retention");
+    let database = root.join("metadata.sqlite");
+    let store = MetadataStore::open(&database).unwrap();
+    let transfer =
+        Arc::new(Ed2kTransferRuntime::load_or_create_with_metadata(&root, store.clone()).unwrap());
+    let peer = peer_hello_identity();
+    let ident = Ed2kSecureIdent::generate().unwrap();
+    let pinned_key = ident.public_key_der();
+    let mismatched_hash = [0x72; 16];
+    let untouched_hash = [0x73; 16];
+    for hash in [peer.user_hash, mismatched_hash, untouched_hash] {
+        let hash = hex::encode(hash);
+        assert!(
+            store
+                .pin_verified_secure_ident(&hash, pinned_key)
+                .unwrap()
+                .0
+        );
+        store.add_peer_credit_delta(&hash, 1_000, 2_000).unwrap();
+    }
+    let old = chrono::Utc::now().timestamp() - chrono::Duration::days(200).num_seconds();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE peer_credits SET first_seen_at_s = ?1, last_seen_at_s = ?1",
+            [old],
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let server = spawn_single_listener_connection(
+        listener,
+        test_dht().await,
+        Arc::new(RwLock::new(Ed2kServerState::default())),
+        Arc::new(Mutex::new(KadFirewallState::default())),
+        listener_secure_ident(),
+        transfer,
+        listener_hello_identity(),
+    );
+    let mut stream = connect_peer_and_exchange_hello(endpoint, peer.clone()).await;
+    complete_peer_secure_ident_with_listener(&mut stream, &ident, None).await;
+    close_hello_session(stream).await;
+    server.await.unwrap();
+
+    // A different key cannot refresh the credit row even if it reaches the
+    // persistence boundary during a concurrent first bind.
+    let wrong_key = Ed2kSecureIdent::generate().unwrap();
+    assert_eq!(
+        store
+            .pin_verified_secure_ident(&hex::encode(mismatched_hash), wrong_key.public_key_der())
+            .unwrap(),
+        (false, false, pinned_key.to_vec()),
+    );
+    drop(store);
+    let reopened = MetadataStore::open(&database).unwrap();
+    assert_eq!(reopened.prune_aged_peers().unwrap(), 2);
+    let hash = hex::encode(peer.user_hash);
+    assert_eq!(
+        reopened
+            .peer_secure_ident_public_key(&hash)
+            .unwrap()
+            .as_deref(),
+        Some(pinned_key),
+    );
+    let credit = reopened.peer_credit_by_hash(&hash).unwrap().unwrap();
+    assert_eq!(
+        (credit.uploaded_bytes, credit.downloaded_bytes),
+        (1_000, 2_000)
+    );
+    for expired in [mismatched_hash, untouched_hash] {
+        assert!(
+            reopened
+                .peer_credit_by_hash(&hex::encode(expired))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn accepted_inbound_tcp_connection_records_kad_firewall_ack() {
     let mut runtime = ListenerTestRuntime::new(
         "ed2k-listener-kad-firewall-ack",

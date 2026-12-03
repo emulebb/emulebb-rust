@@ -258,7 +258,7 @@ impl super::MetadataStore {
     ///   userhash that accrued credit via an unsecured peer and then claim it by
     ///   verifying with their own key. A fresh slot (no prior credit) keeps its
     ///   zero totals â€” there is nothing to wipe;
-    /// - stored key == `public_key`: no change (the normal repeat verify);
+    /// - stored key == `public_key`: refresh last seen and preserve credits;
     /// - stored key != `public_key`: retain the first verified key and all
     ///   credit totals. The caller must reject the mismatched identity.
     ///
@@ -292,6 +292,18 @@ impl super::MetadataStore {
             .filter(|key| !key.is_empty());
 
         let outcome = match bound_key {
+            Some(stored) if stored == public_key => {
+                // A successful signature refreshes retention even when the
+                // session ends without transferring file data.
+                tx.execute(
+                    r#"
+                    UPDATE peer_credits SET last_seen_at_s = ?2
+                    WHERE user_hash = ?1 AND last_seen_at_s < ?2
+                    "#,
+                    params![user_hash_bytes, now],
+                )?;
+                (false, false, stored)
+            }
             Some(stored) => (false, false, stored),
             None if prior_downloaded > 0 => {
                 // First key bound to a slot that already accrued credit while
