@@ -701,6 +701,63 @@ async fn listener_distinguishes_unknown_filename_and_empty_partial_status() {
 }
 
 #[tokio::test]
+async fn listener_revalidates_filename_after_share_eligibility_recovers() {
+    let root = tempfile::tempdir().unwrap();
+    let payload = b"verified file under an independent share";
+    let file_name = "verified.bin";
+    let path = root.path().join(file_name);
+    std::fs::write(&path, payload).unwrap();
+
+    let mut runtime = ListenerTestRuntime::new(
+        "filename-eligibility-retry",
+        listener_hello_identity(),
+        [0x3c; 16],
+        0x1122_3344,
+    )
+    .await;
+    let transfer = &runtime.transfer_runtime;
+    transfer.ingest_local_file(&path, file_name).await.unwrap();
+    crate::ed2k_transfer::test_support::admit_local_share(transfer, root.path(), &path).await;
+    let hash = Ed2kHash::from_bytes(Md4::digest(payload).into());
+    let root_mutation = transfer.begin_category_root_mutation().await.unwrap();
+    let waiting = transfer.signal_file_request_eligibility_wait();
+
+    let server = runtime.spawn_listener_connections(1);
+    let mut stream =
+        connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
+    stream
+        .write_all(&super::encode_request_filename(
+            &hash,
+            payload.len() as u64,
+            FILENAME_EXTENSION_V2,
+            std::iter::once(true),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("filename request should defer while eligibility is unresolved")
+        .unwrap();
+    drop(root_mutation);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let reply = read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_REQFILENAMEANSWER).await;
+        assert_eq!(&reply[6..22], &hash.0);
+        request_upload_file(&mut stream, &hash).await;
+        read_until_opcode(&mut stream, OP_EDONKEYPROT, super::OP_ACCEPTUPLOADREQ).await;
+        request_upload_parts(&mut stream, &hash, &[(0, payload.len() as u64)]).await;
+        assert_eq!(
+            read_upload_bytes(&mut stream, &hash, 0, payload.len() as u64).await,
+            payload
+        );
+    })
+    .await
+    .expect("the same connection should serve the filename and verified bytes");
+    drop(stream);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn listener_serves_standalone_aich_only_for_shareable_files() {
     let mut runtime = ListenerTestRuntime::new(
         "standalone-aich-share-gate",

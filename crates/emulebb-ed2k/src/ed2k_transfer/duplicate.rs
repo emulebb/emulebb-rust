@@ -484,6 +484,7 @@ mod tests {
             .authorize_serving_view_unlocked(&shared.file_hash, Some(job.token), Some(local))
             .await
             .unwrap()
+            .into_resolved()
             .unwrap();
         assert!(
             !admitted.completed,

@@ -364,6 +364,8 @@ pub struct Ed2kTransferRuntime {
     category_root_dirty: Arc<AtomicBool>,
     share_publication_failed: Arc<AtomicBool>,
     category_root_epoch_ready: Arc<Notify>,
+    #[cfg(test)]
+    file_request_eligibility_waiting: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Per-transfer lifecycle serialization for delivery, row removal, and
     /// destructive deletion. Unlike the manifest IO lock this may be held
     /// across slow filesystem work without delaying unrelated manifest reads.
@@ -964,6 +966,8 @@ impl Ed2kTransferRuntime {
             category_root_dirty,
             share_publication_failed,
             category_root_epoch_ready: Arc::new(Notify::new()),
+            #[cfg(test)]
+            file_request_eligibility_waiting: StdMutex::new(None),
             lifecycle_locks: Arc::new(StdMutex::new(HashMap::new())),
             manifest_cache,
             manifest_checkpoint_state: checkpoint_state,

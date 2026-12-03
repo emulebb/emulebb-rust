@@ -25,6 +25,20 @@ const ED2K_RESUME_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 // persists every piece touched since the last durable store.
 const ED2K_RESUME_CHECKPOINT_BYTES: u64 = 8 * ED2K_EMBLOCK_SIZE;
 
+pub(super) enum ServingView {
+    Resolved(Option<super::Ed2kFileServingView>),
+    EligibilityPending,
+}
+
+impl ServingView {
+    pub(super) fn into_resolved(self) -> Option<super::Ed2kFileServingView> {
+        match self {
+            Self::Resolved(view) => view,
+            Self::EligibilityPending => None,
+        }
+    }
+}
+
 impl Ed2kTransferRuntime {
     /// Flush and persist every cache-only download progress update.
     ///
@@ -177,6 +191,7 @@ impl Ed2kTransferRuntime {
     ) -> Result<Option<super::Ed2kFileServingView>> {
         self.load_serving_view_with_progress_unlocked(file_hash, token, false)
             .await
+            .map(ServingView::into_resolved)
     }
 
     pub(super) async fn load_serving_view_with_progress_unlocked(
@@ -184,7 +199,7 @@ impl Ed2kTransferRuntime {
         file_hash: &str,
         token: Option<JobToken>,
         include_request_progress: bool,
-    ) -> Result<Option<super::Ed2kFileServingView>> {
+    ) -> Result<ServingView> {
         // WHY: SQLite remembers verified bytes, but an offline replacement
         // can leave the selected path stale. Resolve a live sibling path or
         // fall through to an independently verified download payload.
@@ -270,22 +285,22 @@ impl Ed2kTransferRuntime {
         file_hash: &str,
         token: Option<JobToken>,
         view: Option<super::Ed2kFileServingView>,
-    ) -> Result<Option<super::Ed2kFileServingView>> {
+    ) -> Result<ServingView> {
         if view.is_none() {
-            return Ok(None);
+            return Ok(ServingView::Resolved(None));
         }
         let hash = file_hash.parse::<Ed2kHash>()?;
         let complete_only = view.as_ref().is_some_and(|value| value.completed);
         // Metadata and callback ownership for an unfinished job do not require
         // verified upload parts. Payload admission checks servability separately.
         if !complete_only {
-            return Ok(view);
+            return Ok(ServingView::Resolved(view));
         }
         let Some(allowed) = self.admit_shared_hashes(&[hash.0], complete_only).await? else {
-            return Ok(None);
+            return Ok(ServingView::EligibilityPending);
         };
         if allowed[0] {
-            return Ok(view);
+            return Ok(ServingView::Resolved(view));
         }
         if complete_only
             && let Some(token) = token
@@ -295,14 +310,14 @@ impl Ed2kTransferRuntime {
                 super::Ed2kFileServingView::from(&*self.load_aich_manifest_unlocked(token).await?);
             if !partial.completed && partial.has_payload_authority {
                 let Some(allowed) = self.admit_shared_hashes(&[hash.0], false).await? else {
-                    return Ok(None);
+                    return Ok(ServingView::EligibilityPending);
                 };
                 if allowed[0] {
-                    return Ok(Some(partial));
+                    return Ok(ServingView::Resolved(Some(partial)));
                 }
             }
         }
-        Ok(None)
+        Ok(ServingView::Resolved(None))
     }
 
     pub(super) async fn load_manifest_unlocked(
