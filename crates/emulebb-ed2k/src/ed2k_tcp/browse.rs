@@ -21,10 +21,12 @@ use super::{
             split_browse_directory,
         },
     },
-    hello::DecodedHelloProfile,
+    hello::{DecodedEmuleInfoProfile, DecodedHelloProfile},
     identity::Ed2kPeerSecureIdentState,
 };
 use requests::PeerBrowseSession;
+
+const LEGACY_BROWSE_INFO_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct BrowsePeer {
@@ -33,6 +35,8 @@ pub(super) struct BrowsePeer {
     listen_port: u16,
     high_id: Option<std::net::Ipv4Addr>,
     pub(super) requires_obfuscation: bool,
+    mldonkey: bool,
+    expects_legacy_info: bool,
     encoding: PeerBrowseEncoding,
 }
 
@@ -40,13 +44,19 @@ impl BrowsePeer {
     pub(super) fn from_hello(hello: &DecodedHelloProfile) -> Self {
         let emule_version = hello.emule_version_tag.filter(|tag| tag >> 24 == 0);
         let compact_tags = emule_version.is_some_and(|version| version >= ((42 << 10) | (7 << 7)));
+        let supports_dirs = hello.is_mule_hello || hello.stock_software.is_hybrid();
+        let mldonkey = hello.stock_software.has_mldonkey_trailer();
         Self {
             allows_browse: !hello.misc_options1.no_view_shared_files,
-            supports_dirs: hello.is_mule_hello,
+            supports_dirs,
             listen_port: hello.identity.tcp_port,
             high_id: (!crate::ed2k_transfer::is_low_id_client_id(hello.identity.client_id))
                 .then(|| std::net::Ipv4Addr::from(hello.identity.client_id.to_le_bytes())),
             requires_obfuscation: hello.connect_options & super::EMULE_CRYPT_REQUIRES != 0,
+            mldonkey,
+            expects_legacy_info: !supports_dirs
+                && !mldonkey
+                && hello.stock_software.has_emule_hash(),
             encoding: PeerBrowseEncoding {
                 strings: Ed2kStringEncoding::from_unicode_support(
                     hello.misc_options1.unicode_support,
@@ -114,6 +124,48 @@ impl BrowsePeer {
 pub(super) struct BrowseConnection {
     pub(super) session: Option<PeerBrowseSession>,
     pub(super) serving: BrowseServing,
+    pub(super) legacy_info_deadline: Option<Instant>,
+    legacy_info_dirs: Option<bool>,
+}
+
+impl BrowseConnection {
+    pub(super) fn negotiate_hello(&mut self, hello: &DecodedHelloProfile) -> BrowsePeer {
+        self.apply_legacy_info(BrowsePeer::from_hello(hello))
+    }
+
+    pub(super) fn apply_legacy_info(&mut self, mut peer: BrowsePeer) -> BrowsePeer {
+        if let Some(supports_dirs) = self.legacy_info_dirs {
+            peer.supports_dirs |= supports_dirs && !peer.mldonkey;
+        } else if peer.expects_legacy_info {
+            // WHY: A browse may already be queued when HELLOANSWER arrives.
+            // Give older eMule peers one bounded interval to follow it with INFO.
+            self.legacy_info_deadline
+                .get_or_insert_with(|| Instant::now() + LEGACY_BROWSE_INFO_GRACE);
+        } else {
+            self.legacy_info_deadline = None;
+        }
+        peer
+    }
+
+    pub(super) fn observe_emule_info(
+        &mut self,
+        info: &DecodedEmuleInfoProfile,
+        peer: Option<&mut BrowsePeer>,
+    ) {
+        if !info.supported_protocol {
+            return;
+        }
+        self.legacy_info_deadline = None;
+        // The decoder has already normalized stock's special 0x2B version.
+        self.legacy_info_dirs =
+            Some(self.legacy_info_dirs == Some(true) || info.emule_version >= 0x28);
+        if let Some(peer) = peer {
+            *peer = self.apply_legacy_info(*peer);
+            if let Some(session) = &self.session {
+                peer.update(session);
+            }
+        }
+    }
 }
 
 #[derive(Default)]

@@ -144,6 +144,7 @@ pub(super) async fn exchange_probe(
                     Some(&connection),
                 );
                 state.extended_requests = extended_requests;
+                state.browse_peer = Some(transport.browse.negotiate_hello(&profile));
                 if profile.supports_secure_ident && state.peer_secure_ident.challenge_for.is_none()
                 {
                     let challenge = begin_persisted_secure_ident_probe(
@@ -197,7 +198,11 @@ pub(super) async fn exchange_probe(
                 .await
             }
             (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
-                apply_emule_info_profile(&mut state, decode_emule_info_profile(&packet.payload)?);
+                let profile = decode_emule_info_profile(&packet.payload)?;
+                transport
+                    .browse
+                    .observe_emule_info(&profile, state.browse_peer.as_mut());
+                apply_emule_info_profile(&mut state, profile);
                 if packet.opcode == OP_EMULEINFO {
                     transport
                         .write_all_diagnostic(

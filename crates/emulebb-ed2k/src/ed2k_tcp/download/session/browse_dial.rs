@@ -186,7 +186,7 @@ async fn drive_browse(
                 session.peer_secure_ident.peer_sec_ident = profile.misc_options1.secure_ident;
                 session.remote_supports_secure_ident = profile.supports_secure_ident;
                 session.hello_complete = true;
-                let peer = BrowsePeer::from_hello(&profile);
+                let peer = dispatcher.browse.negotiate_hello(&profile);
                 if let Some(browse) = &dispatcher.browse.session {
                     peer.update(browse);
                 } else {
@@ -203,7 +203,11 @@ async fn drive_browse(
                 session.browse_peer = Some(peer);
             }
             (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
-                apply_emule_info_profile(&mut session, decode_emule_info_profile(&packet.payload)?);
+                let profile = decode_emule_info_profile(&packet.payload)?;
+                dispatcher
+                    .browse
+                    .observe_emule_info(&profile, session.browse_peer.as_mut());
+                apply_emule_info_profile(&mut session, profile);
                 if packet.opcode == OP_EMULEINFO {
                     let reply = encode_emule_info_answer(options.hello.udp_port);
                     dispatcher
@@ -515,6 +519,171 @@ mod tests {
         assert_eq!(page.total, 1);
         assert_eq!(page.files[0].file, canary);
         assert!(!registry.peer_state(expected_hash, endpoint.into()).1);
+    }
+
+    #[tokio::test]
+    async fn legacy_browse_uses_directories_and_preserves_raw_labels_and_denial() {
+        use crate::ed2k_tcp::EMULE_PROTOCOL_VERSION;
+        use emulebb_settings::product::SharedFilesVisibility;
+
+        for hybrid in [false, true] {
+            for denied in [false, true] {
+                let mut peer_hash = PUBLISHER_HASH;
+                if !hybrid {
+                    // Stock hash markers identify a legacy eMule peer whose
+                    // HELLO has no modern version tag.
+                    peer_hash[5] = 14;
+                    peer_hash[14] = 111;
+                }
+                let (listener, endpoint) = listener().await;
+                let root = tempfile::tempdir().unwrap();
+                let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+                if denied {
+                    runtime.set_shared_files_visibility(SharedFilesVisibility::Off);
+                }
+                let secure_ident = Ed2kSecureIdent::generate().unwrap();
+                let registry = runtime.peer_browse_registry();
+                let (start, dial) = registry
+                    .start_or_dial(Some(peer_hash), endpoint.into(), true)
+                    .unwrap();
+                let canary = PeerBrowseFile {
+                    display_name: "Legacy.bin".into(),
+                    file_hash: Ed2kHash([0x17; 16]),
+                    file_size: 4096,
+                };
+                let peer = async {
+                    let (socket, remote) = listener.accept().await.unwrap();
+                    let mut transport = Ed2kTransport::accept(socket, Some(peer_hash))
+                        .await
+                        .unwrap();
+                    let request = transport
+                        .read_packet_diagnostic(FLOW, remote, "fixture")
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        (request.protocol, request.opcode),
+                        (OP_EDONKEYPROT, OP_HELLO)
+                    );
+                    let mut answer = peer_hash.to_vec();
+                    answer.extend_from_slice(&0u32.to_le_bytes());
+                    answer.extend_from_slice(&4662u16.to_le_bytes());
+                    answer.extend_from_slice(&0u32.to_le_bytes());
+                    answer.extend_from_slice(&[0; 6]);
+                    if hybrid {
+                        answer.extend_from_slice(&[0; 4]);
+                    }
+                    let mut hello = encode_packet(OP_EDONKEYPROT, OP_HELLOANSWER, &answer);
+                    if !hybrid {
+                        hello.extend(encode_packet(OP_EMULEPROT, OP_PUBLICIP_REQ, &[]));
+                    }
+                    if denied {
+                        hello.extend(encode_packet(OP_EDONKEYPROT, OP_ASKSHAREDDIRS, &[]));
+                    }
+                    transport
+                        .write_all_diagnostic(FLOW, remote, "fixture", &hello)
+                        .await
+                        .unwrap();
+                    let label = b"Shared \xe9";
+                    let mut requested_dirs = false;
+                    let mut reverse_denial = false;
+                    let mut info_sent = false;
+                    loop {
+                        let request = transport
+                            .read_packet_diagnostic(FLOW, remote, "fixture")
+                            .await
+                            .unwrap()
+                            .expect("legacy session should finish the browse");
+                        let reply = match (request.protocol, request.opcode) {
+                            (OP_EMULEPROT, OP_PUBLICIP_ANSWER) if !hybrid => {
+                                assert!(!requested_dirs);
+                                info_sent = true;
+                                Some(encode_packet(
+                                    OP_EMULEPROT,
+                                    OP_EMULEINFO,
+                                    &[0x28, EMULE_PROTOCOL_VERSION, 0, 0, 0, 0],
+                                ))
+                            }
+                            (
+                                OP_EMULEPROT,
+                                OP_EMULEINFO | OP_EMULEINFOANSWER | OP_SECIDENTSTATE,
+                            ) => None,
+                            (OP_EDONKEYPROT, OP_ASKSHAREDDENIEDANS) if denied => {
+                                assert!(request.payload.is_empty());
+                                reverse_denial = true;
+                                None
+                            }
+                            (OP_EDONKEYPROT, OP_ASKSHAREDDIRS) => {
+                                assert!(hybrid || info_sent);
+                                assert!(!requested_dirs && request.payload.is_empty());
+                                requested_dirs = true;
+                                (!denied).then(|| encode_browse_dirs(&[label.to_vec()]).unwrap())
+                            }
+                            (OP_EDONKEYPROT, OP_ASKSHAREDFILESDIR) if !denied => {
+                                assert!(requested_dirs);
+                                let (asked, _) =
+                                    crate::ed2k_tcp::codec::shared_browse::split_browse_directory(
+                                        &request.payload,
+                                    )
+                                    .unwrap();
+                                assert_eq!(asked, label);
+                                let encoding = PeerBrowseEncoding {
+                                    strings: Ed2kStringEncoding::Utf8,
+                                    compact_tags: false,
+                                    emule_family: false,
+                                    supports_large_files: false,
+                                    local_endpoint: None,
+                                };
+                                let files = encode_browse_files(
+                                    std::slice::from_ref(&canary),
+                                    Some(label),
+                                    encoding,
+                                )
+                                .unwrap();
+                                transport
+                                    .write_all_diagnostic(FLOW, remote, "fixture", &files)
+                                    .await
+                                    .unwrap();
+                                return;
+                            }
+                            other => panic!("unexpected legacy browse request {other:?}"),
+                        };
+                        if let Some(reply) = reply {
+                            transport
+                                .write_all_diagnostic(FLOW, remote, "fixture", &reply)
+                                .await
+                                .unwrap();
+                        }
+                        if denied && requested_dirs && reverse_denial {
+                            let denial = encode_packet(OP_EDONKEYPROT, OP_ASKSHAREDDENIEDANS, &[]);
+                            transport
+                                .write_all_diagnostic(FLOW, remote, "fixture", &denial)
+                                .await
+                                .unwrap();
+                            return;
+                        }
+                    }
+                };
+                let mut options = options(endpoint, &runtime, &secure_ident);
+                options.expected_hash = Some(peer_hash);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(browse_disconnected_peer(dial.unwrap(), options), peer,);
+                })
+                .await
+                .unwrap();
+                let page = registry
+                    .page_for_peer(Some(peer_hash), endpoint.into(), start.search_id, 0, 10)
+                    .unwrap();
+                if denied {
+                    assert_eq!(page.status, PeerBrowseStatus::Denied);
+                    assert_eq!(page.total, 0);
+                } else {
+                    assert_eq!(page.status, PeerBrowseStatus::Complete);
+                    assert_eq!(page.total, 1);
+                    assert_eq!(page.files[0].file, canary);
+                }
+            }
+        }
     }
 
     #[tokio::test]

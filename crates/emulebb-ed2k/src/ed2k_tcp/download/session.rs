@@ -16,7 +16,7 @@ use crate::{
     },
 };
 
-use super::super::browse::{BrowseIdentity, BrowsePeer, PeerOrBrowse, read_peer_or_browse};
+use super::super::browse::{BrowseIdentity, PeerOrBrowse, read_peer_or_browse};
 use super::super::codec::SourceExchangeAnswerError;
 use super::super::established_peer::{
     handle_established_kad_callback, record_established_kad_firewall_ack,
@@ -349,6 +349,8 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
     if session_state.hello_complete
         && let (Some(peer), Some(hash)) = (session_state.browse_peer, session_state.peer_user_hash)
     {
+        let peer = transport.browse.apply_legacy_info(peer);
+        session_state.browse_peer = Some(peer);
         peer.bind(
             transfer_runtime,
             hash,
@@ -750,7 +752,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     }
                     session_state.hello_complete = true;
                     session_state.peer_user_hash = Some(hello_profile.identity.user_hash);
-                    let peer = BrowsePeer::from_hello(&hello_profile);
+                    let peer = transport.browse.negotiate_hello(&hello_profile);
                     peer.bind(transfer_runtime, hello_profile.identity.user_hash, peer_addr, &mut transport.browse.session);
                     session_state.browse_peer = Some(peer);
                     // WHY: server search/source rows may not carry a user hash.
@@ -830,7 +832,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     }
                     session_state.hello_complete = true;
                     session_state.peer_user_hash = Some(hello_profile.identity.user_hash);
-                    let peer = BrowsePeer::from_hello(&hello_profile);
+                    let peer = transport.browse.negotiate_hello(&hello_profile);
                     peer.bind(transfer_runtime, hello_profile.identity.user_hash, peer_addr, &mut transport.browse.session);
                     session_state.browse_peer = Some(peer);
                     // WHY: server search/source rows may not carry a user hash.
@@ -947,6 +949,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                 }
                 (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
                     let profile = decode_emule_info_profile(&packet.payload)?;
+                    transport.browse.observe_emule_info(&profile, session_state.browse_peer.as_mut());
                     apply_emule_info_profile(&mut session_state, profile);
                     if let Some(upload_facet) = upload_facet.as_deref_mut() {
                         upload_facet

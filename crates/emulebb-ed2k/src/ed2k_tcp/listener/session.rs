@@ -27,7 +27,7 @@ use crate::{
     port_test::{PortTestRegistration, PortTestRegistry},
 };
 
-use super::super::browse::{BrowseIdentity, BrowsePeer, read_ready_packet};
+use super::super::browse::{BrowseIdentity, read_ready_packet};
 use super::super::codec::{
     decode_aich_recovery_answer_payload, decode_aich_recovery_request_payload,
     decode_exact_file_hash_payload, decode_optional_file_hash_payload, encode_aich_recovery_answer,
@@ -570,7 +570,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     break Ok(());
                 }
                 peer_identity = EstablishedPeerIdentity::from_hello(&hello_profile);
-                let peer = BrowsePeer::from_hello(&hello_profile);
+                let peer = transport.browse.negotiate_hello(&hello_profile);
                 peer.bind(transfer_runtime, hello_profile.identity.user_hash, peer_addr, &mut transport.browse.session);
                 browse_peer = Some(peer);
                 session_phase = PeerSessionPhase::Established;
@@ -867,7 +867,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     break Ok(());
                 }
                 peer_identity = EstablishedPeerIdentity::from_hello(&hello_profile);
-                let peer = BrowsePeer::from_hello(&hello_profile);
+                let peer = transport.browse.negotiate_hello(&hello_profile);
                 peer.bind(transfer_runtime, hello_profile.identity.user_hash, peer_addr, &mut transport.browse.session);
                 browse_peer = Some(peer);
                 session_phase = PeerSessionPhase::Established;
@@ -1191,6 +1191,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             }
             (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
                 if let Ok(profile) = decode_emule_info_profile(&packet.payload) {
+                    transport.browse.observe_emule_info(&profile, browse_peer.as_mut());
                     peer_extended_requests.apply_info(&profile);
                     profile.apply_upload_info(
                         &mut peer_upload_identity,
