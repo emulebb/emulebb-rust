@@ -10,24 +10,26 @@
 </p>
 
 <p align="center">
-  <a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/"><strong>Use eMuleBB Rust</strong></a> &nbsp;&middot;&nbsp;
-  <a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-CONTRIBUTING/"><strong>Develop with eMuleBB Rust</strong></a>
+  <a href="https://github.com/emulebb/emulebb-rust/releases"><strong>Nightly downloads</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/"><strong>First launch</strong></a>
 </p>
 <p align="center">
-  <a href="https://github.com/emulebb/emulebb-rust/releases">Nightly downloads</a> &middot;
   <a href="#downloads-and-platforms">Platforms</a> &middot;
+  <a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-CONTRIBUTING/">Contribute</a> &middot;
   <a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/">REST API</a> &middot;
   <a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/#roadmap">Roadmap</a> &middot;
   <a href="#help-and-security">Help</a>
 </p>
 <p align="center">
+  <a href="https://github.com/emulebb/emulebb-rust/releases"><img src="https://img.shields.io/github/v/release/emulebb/emulebb-rust?include_prereleases&amp;label=nightly" alt="Latest nightly" /></a>
   <a href="https://github.com/emulebb/emulebb-rust/actions/workflows/ci.yml"><img src="https://github.com/emulebb/emulebb-rust/actions/workflows/ci.yml/badge.svg?branch=main" alt="Rust CI" /></a>
   <a href="https://github.com/emulebb/emulebb-rust/actions/workflows/codeql.yml"><img src="https://github.com/emulebb/emulebb-rust/actions/workflows/codeql.yml/badge.svg?branch=main" alt="CodeQL workflow" /></a>
-  <a href="LICENSE">GPL-2.0-only</a>
+  <a href="https://github.com/emulebb/emulebb-rust/releases"><img src="https://img.shields.io/github/downloads/emulebb/emulebb-rust/total?label=release%20asset%20downloads" alt="Release asset downloads" /></a>
 </p>
 
 **Active beta.** Dated nightly prereleases are the current public testing
 channel. Prebuilt packages need no Rust toolchain.
+[GPL-2.0-only](LICENSE)
 
 The [roadmap](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/#roadmap)
 starts with Client qualification, then adds a persistent eD2K/Kad indexer
