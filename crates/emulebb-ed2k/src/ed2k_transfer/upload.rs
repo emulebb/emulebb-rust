@@ -865,8 +865,9 @@ impl Ed2kTransferRuntime {
     }
 
     fn peer_credit_score_permille(&self, peer: &Ed2kUploadPeerIdentity) -> i128 {
-        // Credit system off (eMule !thePrefs.GetCreditSystem()): everyone gets the
-        // neutral 1.0 ratio, so stored bytes never weight the queue order.
+        // Award queue credit only to verified identities. Stock eMule also
+        // weights peers in IS_NOTAVAILABLE, whose hash claim is unauthenticated.
+        // With the credit system off, every peer gets the neutral 1.0 ratio.
         if !peer.ident_verified || !self.credit_system_enabled.load(Ordering::Relaxed) {
             return DEFAULT_CREDIT_SCORE_PERMILLE;
         }
