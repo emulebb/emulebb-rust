@@ -439,8 +439,8 @@ fn oversized_restored_pin_cannot_replace_an_admitted_wire_key() {
     );
 }
 
-#[test]
-fn secure_ident_v2_requires_negotiation_and_a_real_receiver_address() {
+#[tokio::test]
+async fn secure_ident_v2_requires_negotiation_and_a_real_receiver_address() {
     let us = ident();
     let peer = ident();
     let challenge = 0x1234_5678;
@@ -448,30 +448,24 @@ fn secure_ident_v2_requires_negotiation_and_a_real_receiver_address() {
     let local: SocketAddr = "192.0.2.12:4662".parse().unwrap();
     let local_ip: Ipv4Addr = "192.0.2.12".parse().unwrap();
     let high_id_ip: Ipv4Addr = "203.0.113.80".parse().unwrap();
-    let mut identity = Ed2kHelloIdentity {
-        advertisement: Default::default(),
-        user_hash: [0x11; 16],
-        client_id: 42,
-        tcp_port: 4662,
-        udp_port: 4672,
-        server_ip: u32::from_le_bytes([192, 0, 2, 40]),
-        server_port: 4661,
-        connect_options: 0,
-        direct_udp_callback: false,
-    };
+    let server = RwLock::new(Ed2kServerState {
+        connected: true,
+        client_id: Some(42),
+        ..Default::default()
+    });
     assert_eq!(
-        secure_ident_receiver_ipv4(&identity, Some(local)),
+        secure_ident_receiver_ipv4(Some(&server), Some(local)).await,
         Some(local_ip)
     );
-    assert_eq!(secure_ident_receiver_ipv4(&identity, None), None);
-    identity.client_id = u32::from_le_bytes(high_id_ip.octets());
+    assert_eq!(secure_ident_receiver_ipv4(Some(&server), None).await, None);
+    server.write().await.client_id = Some(u32::from_le_bytes(high_id_ip.octets()));
     assert_eq!(
-        secure_ident_receiver_ipv4(&identity, Some(local)),
+        secure_ident_receiver_ipv4(Some(&server), Some(local)).await,
         Some(high_id_ip)
     );
-    identity.server_port = 0;
+    server.write().await.connected = false;
     assert_eq!(
-        secure_ident_receiver_ipv4(&identity, Some(local)),
+        secure_ident_receiver_ipv4(Some(&server), Some(local)).await,
         Some(local_ip)
     );
 

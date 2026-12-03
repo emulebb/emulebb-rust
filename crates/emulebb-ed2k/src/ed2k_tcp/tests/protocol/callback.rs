@@ -1207,6 +1207,7 @@ async fn callback_connect_stays_plaintext_when_local_obfuscation_is_disabled() {
 async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let helper_addr = listener.local_addr().unwrap();
+    let assigned_ip = Ipv4Addr::new(203, 0, 113, 9);
 
     let server = tokio::spawn(async move {
         let (mut stream, peer_addr) = listener.accept().await.unwrap();
@@ -1216,7 +1217,7 @@ async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
         assert_eq!(hello[0], OP_EDONKEYPROT);
         assert_eq!(hello[5], OP_HELLO);
 
-        let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
+        let mut hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
             advertisement: Default::default(),
             user_hash: [0x10; 16],
             client_id: 0x521B_5895,
@@ -1227,10 +1228,10 @@ async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
             connect_options: emule_connect_options(false),
             direct_udp_callback: false,
         });
-        stream.write_all(&hello_answer).await.unwrap();
-
+        super::super::common::advertise_secure_ident_v2_only(&mut hello_answer);
         let emule_info = encode_emule_info_request(46673);
         stream.write_all(&emule_info).await.unwrap();
+        stream.write_all(&hello_answer).await.unwrap();
 
         let mut saw_emule_info_answer = false;
         let mut saw_secure_ident_probe = false;
@@ -1252,17 +1253,18 @@ async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
             }
         }
         assert!(saw_emule_info_answer || saw_secure_ident_probe);
+        super::super::common::challenge_high_id_v2_signature(&mut stream, assigned_ip).await;
         fwcheck.expect("expected OP_FWCHECKUDPREQ after hello exchange")
     });
 
-    let disposition = request_udp_firewall_check(
-        None,
-        crate::networking::EgressBinding::new(
+    let disposition = request_udp_firewall_check(crate::ed2k_tcp::UdpFirewallCheckOptions {
+        dht: None,
+        binding: crate::networking::EgressBinding::new(
             test_bind_ip(),
             crate::networking::EgressRoute::StrictInterface,
         ),
         helper_addr,
-        Ed2kHelloIdentity {
+        hello_identity: Ed2kHelloIdentity {
             advertisement: Default::default(),
             user_hash: [0x77; 16],
             client_id: 0x1234_5678,
@@ -1273,17 +1275,22 @@ async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
             connect_options: emule_connect_options(false),
             direct_udp_callback: false,
         },
-        Arc::new(
+        secure_ident: Arc::new(
             Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap())
                 .unwrap(),
         ),
-        FirewallCheckUdpRequest {
+        server_state: Some(Arc::new(RwLock::new(Ed2kServerState {
+            connected: true,
+            client_id: Some(u32::from_le_bytes(assigned_ip.octets())),
+            ..Default::default()
+        }))),
+        request: FirewallCheckUdpRequest {
             internal_udp_port: 41000,
             external_udp_port: 41000,
             sender_udp_key: 0xAABB_CCDD,
         },
-        Duration::from_secs(3),
-    )
+        timeout: Duration::from_secs(3),
+    })
     .await
     .unwrap();
 
@@ -1332,14 +1339,14 @@ async fn udp_firewall_check_request_skips_silent_helper_before_request() {
         }
     });
 
-    let error = request_udp_firewall_check(
-        None,
-        crate::networking::EgressBinding::new(
+    let error = request_udp_firewall_check(crate::ed2k_tcp::UdpFirewallCheckOptions {
+        dht: None,
+        binding: crate::networking::EgressBinding::new(
             test_bind_ip(),
             crate::networking::EgressRoute::StrictInterface,
         ),
         helper_addr,
-        Ed2kHelloIdentity {
+        hello_identity: Ed2kHelloIdentity {
             advertisement: Default::default(),
             user_hash: [0x77; 16],
             client_id: 0x1234_5678,
@@ -1350,17 +1357,18 @@ async fn udp_firewall_check_request_skips_silent_helper_before_request() {
             connect_options: emule_connect_options(false),
             direct_udp_callback: false,
         },
-        Arc::new(
+        secure_ident: Arc::new(
             Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap())
                 .unwrap(),
         ),
-        FirewallCheckUdpRequest {
+        server_state: None,
+        request: FirewallCheckUdpRequest {
             internal_udp_port: 41000,
             external_udp_port: 41000,
             sender_udp_key: 0xAABB_CCDD,
         },
-        Duration::from_millis(300),
-    )
+        timeout: Duration::from_millis(300),
+    })
     .await
     .expect_err("silent helper must not receive firewall request");
     assert!(

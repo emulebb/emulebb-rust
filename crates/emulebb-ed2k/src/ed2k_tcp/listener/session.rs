@@ -1245,12 +1245,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     &mut peer_secure_ident,
                     &mut peer_upload_identity,
                     transfer_runtime,
-                    super::super::identity::secure_ident_receiver_ipv4(
-                        &response_identity,
-                        transport.stream.local_addr().ok(),
-                    ),
                     &packet.payload,
-                );
+                ).await;
                 let _ = upload_queue
                     .refresh_peer_state(transfer_runtime, &peer_upload_identity)
                     .await;

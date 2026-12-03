@@ -185,15 +185,17 @@ pub(super) async fn exchange_probe(
                 )
                 .await?
             }
-            (OP_EMULEPROT, OP_SIGNATURE) => secure_ident::handle_signature(
-                &*transport,
-                peer_addr,
-                options.secure_ident,
-                &mut state,
-                runtime,
-                &options.hello_identity,
-                &packet.payload,
-            ),
+            (OP_EMULEPROT, OP_SIGNATURE) => {
+                secure_ident::handle_signature(
+                    &*transport,
+                    peer_addr,
+                    options.secure_ident,
+                    &mut state,
+                    runtime,
+                    &packet.payload,
+                )
+                .await
+            }
             (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
                 apply_emule_info_profile(&mut state, decode_emule_info_profile(&packet.payload)?);
                 if packet.opcode == OP_EMULEINFO {

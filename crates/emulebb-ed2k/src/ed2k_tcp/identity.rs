@@ -25,8 +25,8 @@ use crate::ed2k_transfer::Ed2kTransferRuntime;
 
 use super::{
     ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_KEY_BITS,
-    ED2K_SECURE_IDENT_SIGNATURE_NEEDED, Ed2kHelloIdentity, Ed2kTransport, OP_EMULEPROT,
-    OP_SECIDENTSTATE, OP_SIGNATURE, encode_packet,
+    ED2K_SECURE_IDENT_SIGNATURE_NEEDED, Ed2kTransport, OP_EMULEPROT, OP_SECIDENTSTATE,
+    OP_SIGNATURE, encode_packet,
 };
 
 /// Stock eMule `MAXPUBKEYSIZE` (`ClientCredits.h`): the secure-ident public-key
@@ -389,20 +389,43 @@ fn challenge_ip_bytes(
     }
 }
 
+async fn live_server_high_id_ipv4(
+    server_state: Option<&RwLock<Ed2kServerState>>,
+) -> Option<Ipv4Addr> {
+    let state = server_state?.read().await;
+    state
+        .client_id
+        .filter(|_| state.connected && state.tcp_firewalled() == Some(false))
+        .map(|id| Ipv4Addr::from(id.to_le_bytes()))
+}
+
 /// Select the address a V2 REMOTECLIENT signature should cover.
-pub(super) fn secure_ident_receiver_ipv4(
-    identity: &Ed2kHelloIdentity,
+async fn secure_ident_receiver_ipv4(
+    server_state: Option<&RwLock<Ed2kServerState>>,
     local_addr: Option<SocketAddr>,
 ) -> Option<Ipv4Addr> {
     // WHY: stock uses the assigned HighID while connected to a server. A
     // LowID or serverless session uses the actual local route's address.
-    if identity.server_ip != 0 && identity.server_port != 0 && identity.client_id >= 0x0100_0000 {
-        return Some(Ipv4Addr::from(identity.client_id.to_le_bytes()));
+    if let Some(ip) = live_server_high_id_ipv4(server_state).await {
+        return Some(ip);
     }
     let SocketAddr::V4(addr) = local_addr? else {
         return None;
     };
     (!addr.ip().is_unspecified()).then_some(*addr.ip())
+}
+
+impl Ed2kPeerSecureIdentState {
+    pub(super) async fn signature_receiver_ipv4(
+        &self,
+        signature: &SecureIdentSignature,
+        local_addr: Option<SocketAddr>,
+    ) -> Option<Ipv4Addr> {
+        if signature.challenge_ip_kind != Some(CRYPT_CIP_REMOTECLIENT) {
+            return None;
+        }
+        secure_ident_receiver_ipv4(self.server_state.as_deref(), local_addr).await
+    }
 }
 
 /// RSA-verify an inbound secure-ident signature (`CClientCreditsList::VerifyIdent`,
@@ -573,16 +596,7 @@ async fn select_outbound_challenge_ip(
     if !use_v2 {
         return None;
     }
-    let high_id_ip = if let Some(server_state) = server_state {
-        let state = server_state.read().await;
-        state
-            .client_id
-            .filter(|_| state.connected && state.tcp_firewalled() == Some(false))
-            .map(|id| Ipv4Addr::from(id.to_le_bytes()))
-    } else {
-        None
-    };
-    match high_id_ip {
+    match live_server_high_id_ipv4(server_state).await {
         Some(our_ip) => Some((CRYPT_CIP_LOCALCLIENT, our_ip)),
         // LowID / IP unknown: fall back to V1 if we also lack a usable peer IP.
         None => peer_ip.map(|ip| (CRYPT_CIP_REMOTECLIENT, ip)),

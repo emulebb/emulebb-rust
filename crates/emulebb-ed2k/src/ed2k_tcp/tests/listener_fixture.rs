@@ -70,7 +70,7 @@ pub(super) struct VerifiedUploadFile {
 pub(super) struct ListenerTestRuntime {
     listener: Option<TcpListener>,
     dht: DhtNode,
-    server_state: Arc<RwLock<Ed2kServerState>>,
+    pub(super) server_state: Arc<RwLock<Ed2kServerState>>,
     server_search: crate::ed2k_server::Ed2kServerSearchHandle,
     _server_search_inbox: crate::ed2k_server::Ed2kServerSearchInbox,
     pub(super) kad_firewall: Arc<Mutex<KadFirewallState>>,

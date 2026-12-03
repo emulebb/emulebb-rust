@@ -994,9 +994,8 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         secure_ident,
                         &mut session_state,
                         transfer_runtime,
-                        &hello_identity,
                         &packet.payload,
-                    );
+                    ).await;
                 }
                 (OP_EMULEPROT, OP_PUBLICIP_REQ) => {
                     if let std::net::IpAddr::V4(peer_ip) = peer_addr.ip() {

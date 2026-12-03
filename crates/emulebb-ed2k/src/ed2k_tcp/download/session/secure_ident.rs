@@ -7,13 +7,13 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 
-use crate::ed2k_tcp::identity::{PeerSecureIdentVerificationOutcome, secure_ident_receiver_ipv4};
+use crate::ed2k_tcp::identity::PeerSecureIdentVerificationOutcome;
 use crate::ed2k_tcp::{
     ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_SIGNATURE_NEEDED,
-    Ed2kHelloIdentity, Ed2kSecureIdent, Ed2kTransport, OP_EMULEPROT, OP_PUBLICKEY,
-    begin_persisted_secure_ident_probe, decode_public_key_payload, decode_secident_state,
-    decode_signature_payload, dump_ed2k_tcp_download_meta, encode_packet,
-    try_send_secure_ident_signature, verify_peer_secure_ident_signature,
+    Ed2kSecureIdent, Ed2kTransport, OP_EMULEPROT, OP_PUBLICKEY, begin_persisted_secure_ident_probe,
+    decode_public_key_payload, decode_secident_state, decode_signature_payload,
+    dump_ed2k_tcp_download_meta, encode_packet, try_send_secure_ident_signature,
+    verify_peer_secure_ident_signature,
 };
 
 use crate::ed2k_transfer::Ed2kTransferRuntime;
@@ -109,13 +109,12 @@ pub(super) async fn handle_public_key(
 
 /// OP_SIGNATURE: RSA-verify the uploader's signature against the challenge we
 /// issued and record the verified/unverified verdict in the diagnostic dump.
-pub(super) fn handle_signature(
+pub(super) async fn handle_signature(
     transport: &Ed2kTransport,
     peer_addr: SocketAddr,
     secure_ident: &Ed2kSecureIdent,
     session_state: &mut DownloadSessionState,
     transfer_runtime: &Ed2kTransferRuntime,
-    hello_identity: &Ed2kHelloIdentity,
     payload: &[u8],
 ) {
     match decode_signature_payload(payload) {
@@ -132,12 +131,16 @@ pub(super) fn handle_signature(
                     }
                 }
             }
+            let receiver_ip = session_state
+                .peer_secure_ident
+                .signature_receiver_ipv4(&signature, transport.stream.local_addr().ok())
+                .await;
             let verification = verify_peer_secure_ident_signature(
                 secure_ident,
                 &mut session_state.peer_secure_ident,
                 &signature,
                 peer_addr,
-                secure_ident_receiver_ipv4(hello_identity, transport.stream.local_addr().ok()),
+                receiver_ip,
             );
             if verification == PeerSecureIdentVerificationOutcome::Ignored {
                 return;

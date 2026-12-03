@@ -10,11 +10,15 @@ use tracing::debug;
 
 use emulebb_kad_dht::DhtNode;
 
+use crate::ed2k_server::Ed2kServerState;
 use crate::ed2k_transfer::Ed2kTransferRuntime;
 
 use super::codec::{KadCallbackRequest, decode_kad_callback_payload};
 use super::dump::dump_ed2k_tcp_helper_meta;
-use super::hello::{decode_hello_answer_profile, decode_hello_profile, encode_hello_answer};
+use super::hello::{
+    decode_emule_info_profile, decode_hello_answer_profile, decode_hello_profile,
+    encode_hello_answer,
+};
 use super::{
     ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_SIGNATURE_NEEDED,
     EMULE_CRYPT_REQUESTS, EMULE_CRYPT_SUPPORTS, Ed2kHelloIdentity, Ed2kPeerConnectMode,
@@ -125,6 +129,7 @@ async fn handle_firewall_helper_packet(
     match (packet.protocol, packet.opcode) {
         (OP_EDONKEYPROT, OP_HELLO) => {
             let hello_profile = decode_hello_profile(&packet.payload)?;
+            peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
             *kad_capable =
                 Some(hello_profile.kad_version >= 6 && hello_profile.identity.kad_port != 0);
             let reply = encode_hello_answer(context.hello_identity);
@@ -159,6 +164,7 @@ async fn handle_firewall_helper_packet(
             // "both info packets received" gate, so the helper immediately
             // starts secure-ident before it sends OP_FWCHECKUDPREQ.
             let hello_profile = decode_hello_answer_profile(&packet.payload)?;
+            peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
             *kad_capable =
                 Some(hello_profile.kad_version >= 6 && hello_profile.identity.kad_port != 0);
             if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
@@ -176,7 +182,15 @@ async fn handle_firewall_helper_packet(
                     })?;
             }
         }
-        (OP_EMULEPROT, OP_EMULEINFO) => {
+        (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
+            if let Ok(profile) = decode_emule_info_profile(&packet.payload)
+                && let Some(level) = profile.secure_ident
+            {
+                peer_secure_ident.peer_sec_ident = level;
+            }
+            if packet.opcode == OP_EMULEINFOANSWER {
+                return Ok(true);
+            }
             let reply = encode_emule_info_answer(context.kad_udp_port);
             transport
                 .write_all_diagnostic(
@@ -193,7 +207,6 @@ async fn handle_firewall_helper_packet(
                     )
                 })?;
         }
-        (OP_EMULEPROT, OP_EMULEINFOANSWER) => {}
         (OP_EMULEPROT, OP_SECIDENTSTATE) => {
             let (state, challenge) = decode_secident_state(&packet.payload)?;
             peer_secure_ident.peer_challenge_from = Some(challenge);
@@ -295,16 +308,31 @@ pub enum UdpFirewallHelperOutcome {
     PeerDisconnected,
 }
 
+pub struct UdpFirewallCheckOptions {
+    pub dht: Option<DhtNode>,
+    pub binding: crate::networking::EgressBinding,
+    pub helper_addr: SocketAddr,
+    pub hello_identity: Ed2kHelloIdentity,
+    pub secure_ident: Arc<Ed2kSecureIdent>,
+    pub server_state: Option<Arc<tokio::sync::RwLock<Ed2kServerState>>>,
+    pub request: FirewallCheckUdpRequest,
+    pub timeout: Duration,
+}
+
 /// Send one `OP_FWCHECKUDPREQ` to a helper peer over eD2k TCP.
 pub async fn request_udp_firewall_check(
-    dht: Option<DhtNode>,
-    binding: crate::networking::EgressBinding,
-    helper_addr: SocketAddr,
-    hello_identity: Ed2kHelloIdentity,
-    secure_ident: Arc<Ed2kSecureIdent>,
-    request: FirewallCheckUdpRequest,
-    timeout: Duration,
+    options: UdpFirewallCheckOptions,
 ) -> Result<UdpFirewallHelperOutcome> {
+    let UdpFirewallCheckOptions {
+        dht,
+        binding,
+        helper_addr,
+        hello_identity,
+        secure_ident,
+        server_state,
+        request,
+        timeout,
+    } = options;
     let mut transport = match Ed2kTransport::connect_outgoing(
         "udp_firewall_check",
         binding,
@@ -339,6 +367,7 @@ pub async fn request_udp_firewall_check(
         dht: dht.as_ref(),
     };
     let mut peer_secure_ident = Ed2kPeerSecureIdentState::default();
+    peer_secure_ident.server_state = server_state;
     let kad_capable = drive_firewall_helper_hello_exchange(
         &mut transport,
         helper_context,

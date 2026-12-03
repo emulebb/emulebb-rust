@@ -123,7 +123,9 @@ pub use established_peer::Ed2kEstablishedPeerContext;
 pub use firewall_helper::emule_connect_options;
 pub(crate) use firewall_helper::is_connection_shutdown_error;
 pub use firewall_helper::send_kad_firewall_tcp_ack;
-pub use firewall_helper::{UdpFirewallHelperOutcome, request_udp_firewall_check};
+pub use firewall_helper::{
+    UdpFirewallCheckOptions, UdpFirewallHelperOutcome, request_udp_firewall_check,
+};
 pub(in crate::ed2k_tcp) use hello::{
     DecodedEmuleInfoProfile, build_hello_responses_with_share_policy, decode_emule_info_profile,
     decode_hello_answer_profile, decode_hello_profile, encode_emule_info_answer,

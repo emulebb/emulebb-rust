@@ -236,18 +236,20 @@ async fn run_kad_udp_firewall_check_round(
             sender_udp_key: dht.verify_key_for_ip(helper.ip),
         };
         let helper_addr = SocketAddr::new(helper_ip, helper.tcp_port);
-        let request_send = request_udp_firewall_check(
-            Some(dht.clone()),
-            emulebb_ed2k::networking::EgressBinding::new(
-                network.bind_ip,
-                network.egress_route.clone(),
-            ),
-            helper_addr,
-            hello_identity.clone(),
-            Arc::clone(&network.secure_ident),
-            request,
-            tcp_timeout,
-        );
+        let request_send =
+            request_udp_firewall_check(emulebb_ed2k::ed2k_tcp::UdpFirewallCheckOptions {
+                dht: Some(dht.clone()),
+                binding: emulebb_ed2k::networking::EgressBinding::new(
+                    network.bind_ip,
+                    network.egress_route.clone(),
+                ),
+                helper_addr,
+                hello_identity: hello_identity.clone(),
+                secure_ident: Arc::clone(&network.secure_ident),
+                server_state: Some(Arc::clone(server_state)),
+                request,
+                timeout: tcp_timeout,
+            });
         let result = tokio::select! {
             result = request_send => result,
             () = wait_for_udp_check_binding_change(&binding_is_current) => break,

@@ -19,6 +19,8 @@ pub struct PeerBrowseDialOptions<'a> {
     pub expected_hash: Option<[u8; 16]>,
     pub peer_connect_options: Option<u8>,
     pub hello: Ed2kHelloIdentity,
+    pub server_state:
+        Option<std::sync::Arc<tokio::sync::RwLock<crate::ed2k_server::Ed2kServerState>>>,
     pub secure_ident: &'a Ed2kSecureIdent,
     pub runtime: &'a Ed2kTransferRuntime,
     pub connect_timeout: Duration,
@@ -108,6 +110,7 @@ async fn drive_browse(
         options.peer_connect_options,
         None,
     );
+    session.peer_secure_ident.server_state = options.server_state.clone();
     while dial.pending() {
         let remaining = if session.hello_complete {
             IDLE_TIMEOUT
@@ -241,9 +244,9 @@ async fn drive_browse(
                     options.secure_ident,
                     &mut session,
                     runtime,
-                    &options.hello,
                     &packet.payload,
-                );
+                )
+                .await;
             }
             (OP_EDONKEYPROT, OP_ASKSHAREDFILES | OP_ASKSHAREDDIRS | OP_ASKSHAREDFILESDIR) => {
                 if let Some(peer) = session.browse_peer {
@@ -357,6 +360,7 @@ mod tests {
             expected_hash: Some(PUBLISHER_HASH),
             peer_connect_options: None,
             hello: hello(REQUESTER_HASH),
+            server_state: None,
             secure_ident,
             runtime,
             connect_timeout: Duration::from_secs(3),

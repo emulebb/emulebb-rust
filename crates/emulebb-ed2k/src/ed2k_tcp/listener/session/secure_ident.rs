@@ -5,7 +5,7 @@
 //! syncing the verdict onto the upload identity so credit attribution and the
 //! IS_IDBADGUY penalty follow the verification result.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -123,18 +123,13 @@ pub(super) async fn handle_public_key(
 /// IS_IDBADGUY (its upload score is zeroed, not merely denied the credit).
 /// Returns whether the frame decoded so malformed signatures cannot renew a
 /// held buddy's receive lease.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat protocol or runtime boundary"
-)]
-pub(super) fn handle_signature(
+pub(super) async fn handle_signature(
     transport: &Ed2kTransport,
     peer_addr: SocketAddr,
     secure_ident: &Arc<Ed2kSecureIdent>,
     peer_secure_ident: &mut Ed2kPeerSecureIdentState,
     peer_upload_identity: &mut Ed2kUploadPeerIdentity,
     transfer_runtime: &Ed2kTransferRuntime,
-    external_ip: Option<Ipv4Addr>,
     payload: &[u8],
 ) -> bool {
     match decode_signature_payload(payload) {
@@ -153,12 +148,15 @@ pub(super) fn handle_signature(
                     }
                 }
             }
+            let receiver_ip = peer_secure_ident
+                .signature_receiver_ipv4(&signature, transport.stream.local_addr().ok())
+                .await;
             let verification = verify_peer_secure_ident_signature(
                 secure_ident,
                 peer_secure_ident,
                 &signature,
                 peer_addr,
-                external_ip,
+                receiver_ip,
             );
             if verification
                 == crate::ed2k_tcp::identity::PeerSecureIdentVerificationOutcome::Ignored

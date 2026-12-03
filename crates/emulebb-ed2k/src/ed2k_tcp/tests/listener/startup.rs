@@ -195,8 +195,15 @@ async fn accepted_connection_verifies_secure_ident_v2_against_its_local_address(
     let SocketAddr::V4(local) = runtime.peer_addr else {
         unreachable!()
     };
+    {
+        let mut state = runtime.server_state.write().await;
+        state.connected = true;
+        state.endpoint = Some(SocketAddr::from(([192, 0, 2, 40], 4661)));
+        state.client_id = Some(u32::from_le_bytes([203, 0, 113, 9]));
+    }
     let server = runtime.spawn_listener_connections(1);
     let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer.clone()).await;
+    runtime.server_state.write().await.client_id = Some(42);
     stream
         .write_all(&encode_packet(OP_EMULEPROT, super::OP_SIGNATURE, &[0]))
         .await
