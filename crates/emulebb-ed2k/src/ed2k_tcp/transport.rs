@@ -46,6 +46,12 @@ pub struct EmuleTcpPacket {
     pub payload: Vec<u8>,
 }
 
+#[derive(Debug)]
+enum PeerTcpFrame {
+    Packet(EmuleTcpPacket),
+    DroppedPacked(anyhow::Error),
+}
+
 #[cfg(feature = "packet-diagnostics")]
 #[derive(Debug, Default)]
 struct Ed2kTcpReadCapture {
@@ -497,7 +503,7 @@ impl Ed2kTransport {
         ))
     }
 
-    pub(super) async fn read_packet(&mut self) -> Result<Option<EmuleTcpPacket>> {
+    async fn read_frame(&mut self) -> Result<Option<PeerTcpFrame>> {
         let Some(protocol) = self.read_u8().await? else {
             return Ok(None);
         };
@@ -526,12 +532,37 @@ impl Ed2kTransport {
         }
         let mut payload = vec![0u8; payload_len];
         self.read_exact(&mut payload).await?;
-        let (protocol, payload) = decode_peer_payload(protocol, payload)?;
-        Ok(Some(EmuleTcpPacket {
-            protocol,
-            opcode,
-            payload,
-        }))
+        // WHY: A complete bounded frame consumes exactly its on-wire length.
+        // Stock can discard a bad packed payload and resume at the next header.
+        let frame = match decode_peer_payload(protocol, payload) {
+            Ok((protocol, payload)) => PeerTcpFrame::Packet(EmuleTcpPacket {
+                protocol,
+                opcode,
+                payload,
+            }),
+            Err(error) if protocol == OP_PACKEDPROT => {
+                tracing::debug!(
+                    opcode,
+                    compressed_len = payload_len,
+                    %error,
+                    "discarding malformed packed eD2K peer frame"
+                );
+                PeerTcpFrame::DroppedPacked(error)
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Some(frame))
+    }
+
+    #[cfg(any(test, not(feature = "packet-diagnostics")))]
+    pub(super) async fn read_packet(&mut self) -> Result<Option<EmuleTcpPacket>> {
+        loop {
+            match self.read_frame().await? {
+                Some(PeerTcpFrame::Packet(packet)) => return Ok(Some(packet)),
+                Some(PeerTcpFrame::DroppedPacked(_error)) => {}
+                None => return Ok(None),
+            }
+        }
     }
 
     #[cfg(feature = "packet-diagnostics")]
@@ -541,34 +572,45 @@ impl Ed2kTransport {
         remote_addr: SocketAddr,
         phase: &str,
     ) -> Result<Option<EmuleTcpPacket>> {
-        let capture = Arc::new(Mutex::new(Ed2kTcpReadCapture::default()));
-        self.read_capture = Some(Arc::downgrade(&capture));
-        let mut guard = Ed2kTcpReadCaptureGuard {
-            flow,
-            remote_addr,
-            transport_mode: self.mode,
-            phase,
-            peer_hash: self.diagnostic_peer_hash,
-            capture,
-            completed: false,
-        };
-        let result = self.read_packet().await;
-        self.read_capture = None;
-        if let Ok(Some(packet)) = result.as_ref() {
-            if let Some(peer_hash) = diagnostic_remote_peer_hash(packet) {
-                self.diagnostic_peer_hash = Some(peer_hash);
-                guard.peer_hash = Some(peer_hash);
+        loop {
+            let capture = Arc::new(Mutex::new(Ed2kTcpReadCapture::default()));
+            self.read_capture = Some(Arc::downgrade(&capture));
+            let mut guard = Ed2kTcpReadCaptureGuard {
+                flow,
+                remote_addr,
+                transport_mode: self.mode,
+                phase,
+                peer_hash: self.diagnostic_peer_hash,
+                capture,
+                completed: false,
+            };
+            let result = self.read_frame().await;
+            self.read_capture = None;
+            match result {
+                Ok(Some(PeerTcpFrame::Packet(packet))) => {
+                    if let Some(peer_hash) = diagnostic_remote_peer_hash(&packet) {
+                        self.diagnostic_peer_hash = Some(peer_hash);
+                        guard.peer_hash = Some(peer_hash);
+                    }
+                    guard.emit_packet(&packet);
+                    return Ok(Some(packet));
+                }
+                Ok(Some(PeerTcpFrame::DroppedPacked(error))) => {
+                    guard.emit_terminal("dropped", format!("{error:#}"));
+                }
+                Ok(None) => {
+                    guard.emit_terminal(
+                        "recv_closed",
+                        "peer closed stream on a packet boundary".to_string(),
+                    );
+                    return Ok(None);
+                }
+                Err(error) => {
+                    guard.emit_terminal("dropped", format!("{error:#}"));
+                    return Err(error);
+                }
             }
-            guard.emit_packet(packet);
-        } else if let Ok(None) = result.as_ref() {
-            guard.emit_terminal(
-                "recv_closed",
-                "peer closed stream on a packet boundary".to_string(),
-            );
-        } else if let Err(error) = result.as_ref() {
-            guard.emit_terminal("dropped", format!("{error:#}"));
         }
-        result
     }
 
     #[cfg(not(feature = "packet-diagnostics"))]
@@ -902,10 +944,9 @@ mod tests {
         server.write_all(&frame).await.unwrap();
 
         let capture = start_test_read_capture(&mut transport);
-        let error = transport
-            .read_packet()
-            .await
-            .expect_err("invalid packed payload must be rejected");
+        let Some(PeerTcpFrame::DroppedPacked(error)) = transport.read_frame().await.unwrap() else {
+            panic!("invalid packed payload must be discarded");
+        };
         transport.read_capture = None;
         let capture = capture.lock();
 

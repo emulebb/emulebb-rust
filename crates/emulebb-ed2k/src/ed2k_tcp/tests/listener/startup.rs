@@ -18,6 +18,47 @@ async fn close_hello_session(mut stream: TcpStream) {
 }
 
 #[tokio::test]
+async fn listener_keeps_clear_and_obfuscated_sessions_after_a_bad_packed_frame() {
+    let mut identity = listener_hello_identity();
+    identity.connect_options = emule_connect_options(true);
+    let listener_hash = identity.user_hash;
+    let mut runtime =
+        ListenerTestRuntime::new("ed2k-listener-packed-frame", identity, [0x42; 16], 0x1234).await;
+    let listener = runtime.spawn_listener_connections(2);
+    for obfuscated in [false, true] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut peer = Ed2kTransport::connect_outgoing(
+                "test",
+                crate::networking::EgressBinding::new(
+                    test_bind_ip(),
+                    crate::networking::EgressRoute::StrictInterface,
+                ),
+                runtime.peer_addr,
+                emule_connect_options(obfuscated),
+                Some(listener_hash),
+                Some(emule_connect_options(true)),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            assert_eq!(peer.mode == Ed2kTransportMode::Obfuscated, obfuscated);
+            peer.write_all(&encode_hello_request(&peer_hello_identity()))
+                .await
+                .unwrap();
+            read_transport_until_opcode(&mut peer, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+
+            let mut burst = encode_packet(OP_PACKEDPROT, OP_EMULEINFO, &[1, 2, 3]);
+            burst.extend(crate::ed2k_tcp::encode_emule_info_request(4672));
+            peer.write_all(&burst).await.unwrap();
+            read_transport_until_opcode(&mut peer, OP_EMULEPROT, OP_EMULEINFOANSWER).await;
+        })
+        .await
+        .expect("peer session did not process the valid frame that followed the packed frame");
+    }
+    listener.await.unwrap();
+}
+
+#[tokio::test]
 async fn listener_applies_obfuscation_setting_before_peer_handshake() {
     for enabled in [false, true] {
         let mut identity = listener_hello_identity();
