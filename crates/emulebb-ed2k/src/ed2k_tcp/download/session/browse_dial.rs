@@ -364,7 +364,7 @@ mod tests {
         files: Option<Vec<PeerBrowseFile>>,
     ) {
         let (socket, remote) = listener.accept().await.unwrap();
-        let mut transport = Ed2kTransport::accept(socket, hash).await.unwrap();
+        let mut transport = Ed2kTransport::accept(socket, Some(hash)).await.unwrap();
         let request = transport
             .read_packet_diagnostic(FLOW, remote, "fixture")
             .await

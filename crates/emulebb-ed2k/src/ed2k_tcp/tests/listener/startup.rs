@@ -18,6 +18,90 @@ async fn close_hello_session(mut stream: TcpStream) {
 }
 
 #[tokio::test]
+async fn listener_applies_obfuscation_setting_before_peer_handshake() {
+    for enabled in [false, true] {
+        let mut identity = listener_hello_identity();
+        identity.connect_options = emule_connect_options(enabled);
+        let user_hash = identity.user_hash;
+        let mut runtime = ListenerTestRuntime::new(
+            "inbound-peer-obfuscation-policy",
+            identity,
+            [0x42; 16],
+            0x1234,
+        )
+        .await;
+        let listener = runtime.spawn_listener_results(2);
+        let mut stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
+
+        let nonce = [0x11, 0x22, 0x33, 0x44];
+        let mut send = derive_obfuscation_key(user_hash, EMULE_TCP_CRYPT_MAGIC_REQUESTER, nonce);
+        let mut receive = derive_obfuscation_key(user_hash, EMULE_TCP_CRYPT_MAGIC_SERVER, nonce);
+        let mut request = vec![0x11];
+        request.extend_from_slice(&nonce);
+        request.extend_from_slice(&EMULE_TCP_CRYPT_MAGIC_SYNC.to_le_bytes());
+        request.extend_from_slice(&[
+            EMULE_ENCRYPTION_METHOD_OBFUSCATION,
+            EMULE_ENCRYPTION_METHOD_OBFUSCATION,
+            0,
+        ]);
+        send.apply(&mut request[5..]);
+        stream.write_all(&request).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            if enabled {
+                let mut response = [0; 6];
+                stream.read_exact(&mut response).await.unwrap();
+                receive.apply(&mut response);
+                assert_eq!(&response[..4], &EMULE_TCP_CRYPT_MAGIC_SYNC.to_le_bytes());
+                assert_eq!(response[4], EMULE_ENCRYPTION_METHOD_OBFUSCATION);
+                let mut padding = vec![0; usize::from(response[5])];
+                stream.read_exact(&mut padding).await.unwrap();
+                receive.apply(&mut padding);
+                let mut transport = Ed2kTransport::from_parts(
+                    stream,
+                    Default::default(),
+                    Some(receive),
+                    Some(send),
+                    Ed2kTransportMode::Obfuscated,
+                );
+                transport
+                    .write_all(&encode_hello_request(&peer_hello_identity()))
+                    .await
+                    .unwrap();
+                read_transport_until_opcode(&mut transport, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+            } else {
+                match stream.read(&mut [0; 1]).await {
+                    Ok(0) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) => {}
+                    other => panic!("disabled obfuscation must close without reply: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("listener should either close or finish the negotiation promptly");
+
+        let clear = connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
+        close_hello_session(clear).await;
+        let mut results = listener.await.unwrap().into_iter();
+        let attempted = results.next().unwrap();
+        if enabled {
+            attempted.unwrap();
+        } else {
+            assert!(
+                format!("{:#}", attempted.unwrap_err())
+                    .contains("inbound eD2K peer obfuscation disabled")
+            );
+        }
+        results.next().unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn accepted_connection_verifies_secure_ident_v2_against_its_local_address() {
     use crate::ed2k_tcp::identity::CRYPT_CIP_REMOTECLIENT;
 

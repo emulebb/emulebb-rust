@@ -537,7 +537,9 @@ async fn obfuscated_queued_peer_waits_for_late_accept_upload() {
     let payload_for_server = payload.clone();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let mut transport = Ed2kTransport::accept(stream, peer_user_hash).await.unwrap();
+        let mut transport = Ed2kTransport::accept(stream, Some(peer_user_hash))
+            .await
+            .unwrap();
         assert_eq!(transport.mode, Ed2kTransportMode::Obfuscated);
 
         let hello = transport.read_packet().await.unwrap().unwrap();

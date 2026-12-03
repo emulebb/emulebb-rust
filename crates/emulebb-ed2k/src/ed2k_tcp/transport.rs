@@ -443,7 +443,10 @@ impl Ed2kTransport {
         .with_diagnostic_peer_hash(peer_user_hash))
     }
 
-    pub(super) async fn accept(mut stream: TcpStream, local_user_hash: [u8; 16]) -> Result<Self> {
+    pub(super) async fn accept(
+        mut stream: TcpStream,
+        obfuscation_user_hash: Option<[u8; 16]>,
+    ) -> Result<Self> {
         let peer_addr = stream
             .peer_addr()
             .context("failed to resolve incoming eD2K peer address")?;
@@ -474,6 +477,9 @@ impl Ed2kTransport {
             ));
         }
 
+        // WHY: Stock accepts only clear protocol markers when obfuscation is disabled.
+        let local_user_hash =
+            obfuscation_user_hash.context("inbound eD2K peer obfuscation disabled")?;
         let (receive_cipher, send_cipher) = accept_incoming_obfuscation_handshake(
             &mut stream,
             local_user_hash,
