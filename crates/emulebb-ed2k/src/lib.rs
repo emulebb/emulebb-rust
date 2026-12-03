@@ -47,7 +47,6 @@ pub mod reachability;
 pub mod shared_publish_rank;
 pub mod stun;
 pub mod tcp_error_flood;
-pub mod tracked_client_identity;
 
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;

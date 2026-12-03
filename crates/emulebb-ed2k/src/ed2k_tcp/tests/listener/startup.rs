@@ -269,60 +269,68 @@ async fn accepted_inbound_tcp_connection_records_kad_firewall_ack() {
 }
 
 #[tokio::test]
-async fn listener_tracks_a_never_seen_endpoint_identity() {
+async fn listener_keeps_shared_nat_peers_and_their_credits_distinct() {
     let mut runtime = ListenerTestRuntime::new(
-        "ed2k-listener-tracked-identity-new",
-        listener_hello_identity(),
-        [0x41; 16],
-        0x1122_3344,
-    )
-    .await;
-    let server = runtime.spawn_listener_connections(1);
-    let stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
-    close_hello_session(stream).await;
-
-    assert_eq!(
-        runtime
-            .transfer_runtime
-            .tracked_client_identities()
-            .retained_entry_count(),
-        1
-    );
-    tokio::time::timeout(Duration::from_secs(3), server)
-        .await
-        .unwrap()
-        .unwrap();
-}
-
-#[tokio::test]
-async fn listener_accepts_the_same_identity_after_reconnect() {
-    let mut runtime = ListenerTestRuntime::new(
-        "ed2k-listener-tracked-identity-same",
+        "ed2k-listener-shared-nat",
         listener_hello_identity(),
         [0x42; 16],
         0x2233_4455,
     )
     .await;
-    let peer_identity = peer_hello_identity();
-    let server = runtime.spawn_listener_connections(2);
+    let first_identity = peer_hello_identity();
+    let mut second_identity = first_identity.clone();
+    second_identity.user_hash = [0x88; 16];
+    let first_ident = Ed2kSecureIdent::generate().unwrap();
+    let second_ident = Ed2kSecureIdent::generate().unwrap();
+    let server = runtime.spawn_listener_connections(3);
 
-    let first = connect_peer_and_exchange_hello(runtime.peer_addr, peer_identity.clone()).await;
+    let mut first =
+        connect_peer_and_exchange_hello(runtime.peer_addr, first_identity.clone()).await;
+    let mut second =
+        connect_peer_and_exchange_hello(runtime.peer_addr, second_identity.clone()).await;
+    for (stream, ident) in [(&mut first, &first_ident), (&mut second, &second_ident)] {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            complete_peer_secure_ident_with_listener(stream, ident, None).await;
+            stream
+                .write_all(&crate::ed2k_tcp::encode_emule_info_request(4672))
+                .await
+                .unwrap();
+            read_until_opcode(stream, OP_EMULEPROT, OP_EMULEINFOANSWER).await;
+        })
+        .await
+        .expect("shared NAT peer did not complete Secure Ident");
+    }
+
+    let transfers = &runtime.transfer_runtime;
+    let first_hash = first_identity.user_hash;
+    let second_hash = second_identity.user_hash;
+    for (hash, ident, uploaded, downloaded) in [
+        (first_hash, &first_ident, 100, 200),
+        (second_hash, &second_ident, 300, 400),
+    ] {
+        assert_eq!(
+            transfers
+                .pinned_secure_ident_public_key(hash)
+                .unwrap()
+                .as_deref(),
+            Some(ident.public_key_der())
+        );
+        transfers
+            .record_peer_credit_totals(hash, uploaded, downloaded)
+            .unwrap();
+    }
+
     close_hello_session(first).await;
-    let second = connect_peer_and_exchange_hello(runtime.peer_addr, peer_identity.clone()).await;
     close_hello_session(second).await;
+    let reconnected = connect_peer_and_exchange_hello(runtime.peer_addr, first_identity).await;
+    close_hello_session(reconnected).await;
 
-    assert!(
-        !runtime
-            .transfer_runtime
-            .is_client_banned(Some(test_bind_ip()), Some(&peer_identity.user_hash),)
-    );
-    assert_eq!(
-        runtime
-            .transfer_runtime
-            .tracked_client_identities()
-            .retained_entry_count(),
-        1
-    );
+    assert!(!transfers.is_client_banned(Some(test_bind_ip()), None));
+    for (hash, expected) in [(first_hash, (100, 200)), (second_hash, (300, 400))] {
+        assert!(!transfers.is_client_banned(None, Some(&hash)));
+        let credit = transfers.peer_credit_by_hash(hash).unwrap().unwrap();
+        assert_eq!((credit.uploaded_bytes, credit.downloaded_bytes), expected);
+    }
     tokio::time::timeout(Duration::from_secs(3), server)
         .await
         .unwrap()
@@ -330,9 +338,9 @@ async fn listener_accepts_the_same_identity_after_reconnect() {
 }
 
 #[tokio::test]
-async fn listener_bans_a_changed_identity_after_reconnect() {
+async fn listener_still_bans_a_user_hash_change_on_the_same_socket() {
     let mut runtime = ListenerTestRuntime::new(
-        "ed2k-listener-tracked-identity-changed",
+        "ed2k-listener-same-socket-identity-change",
         listener_hello_identity(),
         [0x43; 16],
         0x3344_5566,
@@ -341,27 +349,28 @@ async fn listener_bans_a_changed_identity_after_reconnect() {
     let first_identity = peer_hello_identity();
     let mut changed_identity = first_identity.clone();
     changed_identity.user_hash = [0x88; 16];
-    let server = runtime.spawn_listener_connections(2);
+    let server = runtime.spawn_listener_connections(1);
 
-    let first = connect_peer_and_exchange_hello(runtime.peer_addr, first_identity).await;
-    close_hello_session(first).await;
-    let mut changed_stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
-    changed_stream
+    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, first_identity).await;
+    stream
         .write_all(&encode_hello_request(&changed_identity))
         .await
         .unwrap();
-    let mut byte = [0_u8; 1];
-    let read = tokio::time::timeout(Duration::from_secs(3), changed_stream.read(&mut byte))
-        .await
-        .expect("changed tracked identity connection did not close")
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match try_read_packet(&mut stream).await {
+                Ok(packet) => assert_ne!((packet[0], packet[5]), (OP_EDONKEYPROT, OP_HELLOANSWER)),
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => panic!("failed to read peer response: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("changed socket identity was not disconnected");
 
-    assert_eq!(read, 0, "changed tracked identity received a HELLO reply");
-    assert!(
-        runtime
-            .transfer_runtime
-            .is_client_banned(Some(test_bind_ip()), Some(&changed_identity.user_hash),)
-    );
+    let transfers = &runtime.transfer_runtime;
+    assert!(transfers.is_client_banned(Some(test_bind_ip()), None));
+    assert!(transfers.is_client_banned(None, Some(&changed_identity.user_hash)));
     tokio::time::timeout(Duration::from_secs(3), server)
         .await
         .unwrap()

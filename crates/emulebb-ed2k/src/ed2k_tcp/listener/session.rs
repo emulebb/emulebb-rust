@@ -1839,25 +1839,7 @@ pub(in crate::ed2k_tcp) fn apply_peer_hello_profile(
         return false;
     }
 
-    if let Some(peer_ip) = peer_ban_ip
-        && transfer_runtime.tracked_client_identities().observe(
-            peer_ip,
-            profile.identity.tcp_port,
-            profile.identity.user_hash,
-        ) == crate::tracked_client_identity::TrackedClientIdentityObservation::Changed
-    {
-        transfer_runtime.ban_client(Some(peer_ip), Some(profile.identity.user_hash));
-        crate::ed2k_transfer::diag_bad_peer::identity_userhash_changed_tracked(
-            &peer_addr.to_string(),
-            Some(profile.identity.user_hash),
-        );
-        debug!(
-            "banning {peer_addr}: user hash changed across reconnect for advertised TCP port {}",
-            profile.identity.tcp_port
-        );
-        return false;
-    }
-
+    // WHY: Distinct peers behind NAT may share an observed IP and advertised port.
     *state.bound_user_hash = Some(profile.identity.user_hash);
     *state.supports_aich = profile.supports_aich;
     *state.supports_secure_ident = profile.supports_secure_ident;
