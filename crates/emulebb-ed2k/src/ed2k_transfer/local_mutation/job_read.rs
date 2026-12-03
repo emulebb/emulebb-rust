@@ -1,4 +1,6 @@
 //! Retained metadata reads, with execution hydration admitted explicitly.
+use std::time::{Duration, Instant};
+
 use super::read_result::RetainedRead;
 use super::*;
 use crate::ed2k_transfer as transfer;
@@ -250,6 +252,7 @@ impl LocalMutationRegistry {
         #[cfg(test)]
         let mut gate = state.publication_gate.take();
         let (sender, receipt) = oneshot::channel();
+        let library_queued_at = matches!(&request, JobRead::LibraryQuery(_)).then(Instant::now);
         Self::spawn_unit_reply(&mut state, lease, sender, move |capacity| {
             #[cfg(test)]
             if !matches!(request, JobRead::SelectExecution(_))
@@ -314,7 +317,18 @@ impl LocalMutationRegistry {
                         })
                 }
                 JobRead::LibraryQuery(query) => {
-                    accounting.publish_file_statistics()?;
+                    let started = Instant::now();
+                    let queued_at = library_queued_at.expect("library read has an admission time");
+                    let published = accounting.publish_file_statistics();
+                    if queued_at.elapsed() >= Duration::from_secs(1) {
+                        tracing::warn!(
+                            worker_wait_ms = (started - queued_at).as_millis(),
+                            statistics_publish_ms = started.elapsed().as_millis(),
+                            succeeded = published.is_ok(),
+                            "slow library file page preparation"
+                        );
+                    }
+                    published?;
                     metadata
                         .library_file_page(&query, emulebb_metadata::LIBRARY_READ_MAX_BYTES)
                         .map(|page| {

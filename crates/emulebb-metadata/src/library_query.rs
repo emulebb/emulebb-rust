@@ -1,5 +1,7 @@
 //! Bounded hash-level library pages over indexed, process-local read projections.
 
+use std::time::{Duration, Instant};
+
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, Row, params_from_iter, types::Value};
 
@@ -367,7 +369,9 @@ impl MetadataStore {
             "library query exceeds allowance"
         );
         let search = crate::normalize_library_search(query.search.as_deref())?;
+        let started = Instant::now();
         let mut conn = self.connection()?;
+        let acquired = Instant::now();
         let tx = conn.transaction()?;
         // WHY: reject a missing anchor before cold projection work; rolling
         // back a fully warmed index would repeat that work on the next request.
@@ -381,8 +385,11 @@ impl MetadataStore {
                 MetadataLibraryCursorExpired
             );
         }
+        let refresh_started = Instant::now();
         crate::library_projection::refresh(&tx)?;
+        let presence_ready = Instant::now();
         crate::library_projection::refresh_names(&tx)?;
+        let names_ready = Instant::now();
         let (source, mut values) = source_and_filters(query, search.as_deref());
         let total = if query.count_total {
             Some(tx.query_row(
@@ -393,6 +400,7 @@ impl MetadataStore {
         } else {
             None
         };
+        let count_ready = Instant::now();
         let sql = page_sql(query, &source, &mut values);
         let mut statement = tx.prepare_cached(&sql)?;
         let mut rows = statement.query(params_from_iter(values.iter()))?;
@@ -422,6 +430,24 @@ impl MetadataStore {
         drop(rows);
         drop(statement);
         tx.commit()?;
+        drop(conn);
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            tracing::warn!(
+                view = ?query.view,
+                sort = ?query.sort,
+                limit = query.limit,
+                count_total = query.count_total,
+                elapsed_ms = elapsed.as_millis(),
+                connection_wait_ms = (acquired - started).as_millis(),
+                transaction_setup_ms = (refresh_started - acquired).as_millis(),
+                presence_refresh_ms = (presence_ready - refresh_started).as_millis(),
+                name_refresh_ms = (names_ready - presence_ready).as_millis(),
+                count_ms = (count_ready - names_ready).as_millis(),
+                page_and_commit_ms = count_ready.elapsed().as_millis(),
+                "slow library file page"
+            );
+        }
         Ok(MetadataLibraryFilePage {
             files,
             next_after: if has_more { last } else { None },
