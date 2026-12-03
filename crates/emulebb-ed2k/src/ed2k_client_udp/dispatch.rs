@@ -90,8 +90,19 @@ pub(crate) fn classify_inbound_reask_datagram(
     datagram: &[u8],
     sender_ip: [u8; 4],
     our_user_hash: &[u8; 16],
-    our_udp_version: u8,
+    udp_version: u8,
 ) -> Result<InboundReaskMessage, InboundReaskParseError> {
+    decode_client_udp_frame(datagram, sender_ip, our_user_hash)?.decode(udp_version)
+}
+
+pub(super) struct ClientUdpFrame<'a>(Cow<'a, [u8]>);
+
+/// Unwrap the frame before deciding which version governs its body.
+pub(super) fn decode_client_udp_frame<'a>(
+    datagram: &'a [u8],
+    sender_ip: [u8; 4],
+    our_user_hash: &[u8; 16],
+) -> Result<ClientUdpFrame<'a>, InboundReaskParseError> {
     let frame: Cow<'_, [u8]> = if datagram.first() == Some(&OP_EMULEPROT) {
         Cow::Borrowed(datagram)
     } else {
@@ -107,41 +118,54 @@ pub(crate) fn classify_inbound_reask_datagram(
             detail: "missing OP_EMULEPROT marker or opcode".to_string(),
         });
     }
-    let opcode = frame[1];
-    let body = &frame[2..];
-    match opcode {
-        OP_REASKFILEPING => decode_reask_file_ping(body, our_udp_version)
-            .map(InboundReaskMessage::FilePing)
-            .map_err(|error| InboundReaskParseError::Malformed {
+    Ok(ClientUdpFrame(frame))
+}
+
+impl ClientUdpFrame<'_> {
+    pub(super) fn is_reask_reply(&self) -> bool {
+        matches!(self.0[1], OP_REASKACK | OP_QUEUEFULL | OP_FILENOTFOUND)
+    }
+
+    pub(super) fn decode(
+        &self,
+        udp_version: u8,
+    ) -> Result<InboundReaskMessage, InboundReaskParseError> {
+        let opcode = self.0[1];
+        let body = &self.0[2..];
+        match opcode {
+            OP_REASKFILEPING => decode_reask_file_ping(body, udp_version)
+                .map(InboundReaskMessage::FilePing)
+                .map_err(|error| InboundReaskParseError::Malformed {
+                    opcode: Some(opcode),
+                    detail: error.to_string(),
+                }),
+            OP_REASKACK => decode_reask_ack(body, udp_version)
+                .map(InboundReaskMessage::Ack)
+                .map_err(|error| InboundReaskParseError::Malformed {
+                    opcode: Some(opcode),
+                    detail: error.to_string(),
+                }),
+            OP_QUEUEFULL => Ok(InboundReaskMessage::QueueFull),
+            OP_FILENOTFOUND => Ok(InboundReaskMessage::FileNotFound),
+            OP_REASKCALLBACKUDP => decode_reask_callback_udp(body)
+                .map(InboundReaskMessage::CallbackUdp)
+                .map_err(|error| InboundReaskParseError::Malformed {
+                    opcode: Some(opcode),
+                    detail: error.to_string(),
+                }),
+            OP_DIRECTCALLBACKREQ => decode_direct_callback_req(body)
+                .map(InboundReaskMessage::DirectCallbackReq)
+                .map_err(|error| InboundReaskParseError::Malformed {
+                    opcode: Some(opcode),
+                    detail: error.to_string(),
+                }),
+            OP_PORTTEST if body == [0x12] => Ok(InboundReaskMessage::PortTest),
+            OP_PORTTEST => Err(InboundReaskParseError::Malformed {
                 opcode: Some(opcode),
-                detail: error.to_string(),
+                detail: "OP_PORTTEST body must be exactly 0x12".to_string(),
             }),
-        OP_REASKACK => decode_reask_ack(body, our_udp_version)
-            .map(InboundReaskMessage::Ack)
-            .map_err(|error| InboundReaskParseError::Malformed {
-                opcode: Some(opcode),
-                detail: error.to_string(),
-            }),
-        OP_QUEUEFULL => Ok(InboundReaskMessage::QueueFull),
-        OP_FILENOTFOUND => Ok(InboundReaskMessage::FileNotFound),
-        OP_REASKCALLBACKUDP => decode_reask_callback_udp(body)
-            .map(InboundReaskMessage::CallbackUdp)
-            .map_err(|error| InboundReaskParseError::Malformed {
-                opcode: Some(opcode),
-                detail: error.to_string(),
-            }),
-        OP_DIRECTCALLBACKREQ => decode_direct_callback_req(body)
-            .map(InboundReaskMessage::DirectCallbackReq)
-            .map_err(|error| InboundReaskParseError::Malformed {
-                opcode: Some(opcode),
-                detail: error.to_string(),
-            }),
-        OP_PORTTEST if body == [0x12] => Ok(InboundReaskMessage::PortTest),
-        OP_PORTTEST => Err(InboundReaskParseError::Malformed {
-            opcode: Some(opcode),
-            detail: "OP_PORTTEST body must be exactly 0x12".to_string(),
-        }),
-        _ => Err(InboundReaskParseError::UnknownOpcode { opcode }),
+            _ => Err(InboundReaskParseError::UnknownOpcode { opcode }),
+        }
     }
 }
 
@@ -153,15 +177,14 @@ pub(crate) fn classify_inbound_reask_datagram(
 ///   deobfuscation, and must match the IP the sender used as its public IP.
 /// - `our_user_hash`: our 16-byte user hash (the obfuscation key for packets
 ///   addressed to us).
-/// - `our_udp_version`: our advertised eD2k UDP version (gates the optional
-///   partstatus/complete-count tails in the decoders).
+/// - `udp_version`: the version governing the body of the datagram.
 pub(crate) fn parse_inbound_reask_datagram(
     datagram: &[u8],
     sender_ip: [u8; 4],
     our_user_hash: &[u8; 16],
-    our_udp_version: u8,
+    udp_version: u8,
 ) -> Option<InboundReaskMessage> {
-    classify_inbound_reask_datagram(datagram, sender_ip, our_user_hash, our_udp_version).ok()
+    classify_inbound_reask_datagram(datagram, sender_ip, our_user_hash, udp_version).ok()
 }
 
 #[cfg(test)]

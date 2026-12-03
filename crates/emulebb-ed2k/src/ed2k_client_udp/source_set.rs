@@ -188,9 +188,14 @@ impl ReaskSourceSet {
         let Some(source) = self.sources.get(&(ip, udp_port)) else {
             return false;
         };
-        let file_hash = source.file_hash;
-        self.pending
-            .mark_sent(ip, udp_port, file_hash, request_part_status, now);
+        self.pending.mark_sent(
+            ip,
+            udp_port,
+            source.file_hash,
+            source.udp_version,
+            request_part_status,
+            now,
+        );
         true
     }
 
@@ -199,14 +204,12 @@ impl ReaskSourceSet {
         self.pending.is_pending(ip, udp_port)
     }
 
-    pub(crate) fn pending_request_part_status(
+    pub(crate) fn pending_reask(
         &self,
         ip: Ipv4Addr,
         udp_port: u16,
-    ) -> Option<Option<&[bool]>> {
-        self.pending
-            .get(ip, udp_port)
-            .map(|pending| pending.request_part_status.as_deref())
+    ) -> Option<&super::registry::PendingReask> {
+        self.pending.get(ip, udp_port)
     }
 
     /// Apply a *received* reply (`Ack`/`QueueFull`/`FileNotFound`) to the source,

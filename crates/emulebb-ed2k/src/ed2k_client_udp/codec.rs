@@ -277,11 +277,10 @@ pub(crate) fn encode_reask_ack(
     body
 }
 
-/// Decodes an `OP_REASKACK` body. `our_udp_version` is our advertised version
-/// (the source gated the leading partstatus on it).
-pub(crate) fn decode_reask_ack(body: &[u8], our_udp_version: u8) -> Result<ReaskAck> {
+/// Decodes an `OP_REASKACK` body using the replying peer's UDP version.
+pub(crate) fn decode_reask_ack(body: &[u8], peer_udp_version: u8) -> Result<ReaskAck> {
     let mut rest = body;
-    let part_status = if our_udp_version > 3 {
+    let part_status = if peer_udp_version > 3 {
         let (bitmap, tail, compact) = decode_part_status(rest, size_of::<u16>())?;
         rest = tail;
         match bitmap {

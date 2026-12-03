@@ -188,6 +188,58 @@ fn tick_routes_the_ack_only_after_the_send_is_confirmed() {
 }
 
 #[test]
+fn rank_only_ack_uses_the_version_of_the_pending_source() {
+    use crate::ed2k_wire::OP_EMULEPROT;
+
+    let (_job_store, job_token) = admitted_job();
+    let now = Instant::now();
+    for version in 1..=3 {
+        let (mut svc, _reachability) = service();
+        svc.register_source(
+            file_hash(),
+            ReaskSource::new(job_token, peer_v4(), file_hash(), version, now),
+        );
+        assert!(svc.mark_reask_sent(peer_v4(), None, now));
+
+        // A fresh advertisement at this endpoint must not reinterpret the
+        // already sent request as v4.
+        svc.register_source(
+            file_hash(),
+            ReaskSource::new(job_token, peer_v4(), file_hash(), 4, now),
+        );
+        let short_ack = [OP_EMULEPROT, super::super::codec::OP_REASKACK, 12];
+        assert!(matches!(
+            svc.handle_inbound(&short_ack, peer_addr(), now),
+            ReaskInboundOutcome::Ignored(ReaskIgnoredReason::Parse(
+                InboundReaskParseError::Malformed { .. }
+            ))
+        ));
+        let ack = build_reask_ack_datagram(
+            None,
+            12,
+            version,
+            &OutboundReaskTarget {
+                dest_user_hash: OUR_HASH,
+                our_public_ip: peer_v4().0.octets(),
+                obfuscate: true,
+            },
+        );
+        assert!(matches!(
+            svc.handle_inbound(&ack, peer_addr(), now),
+            ReaskInboundOutcome::RoutedReply {
+                ack_part_status: Some(ReaskAckPartStatus::NotIncluded),
+                action: ReaskAction::UpdatedRank(12),
+                ..
+            }
+        ));
+        assert_eq!(
+            svc.handle_inbound(&ack, peer_addr(), now),
+            ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnsolicitedReply)
+        );
+    }
+}
+
+#[test]
 fn v4_ack_rejects_a_nonzero_part_count_mismatch_without_consuming_pending() {
     let now = Instant::now();
     let (mut svc, _reachability) = service();

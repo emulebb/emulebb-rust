@@ -11,6 +11,8 @@ use emulebb_kad_proto::Ed2kHash;
 pub(crate) struct PendingReask {
     pub file_hash: Ed2kHash,
     pub sent_at: Instant,
+    /// Negotiated source version at send time, which determines the ACK shape.
+    pub peer_udp_version: u8,
     /// Our part-status snapshot from the exact request. It supplies both the
     /// expected V4 ACK part count and the local side of the usefulness verdict.
     pub request_part_status: Option<Vec<bool>>,
@@ -39,6 +41,7 @@ impl ReaskPendingRegistry {
         ip: Ipv4Addr,
         udp_port: u16,
         file_hash: Ed2kHash,
+        peer_udp_version: u8,
         request_part_status: Option<Vec<bool>>,
         now: Instant,
     ) {
@@ -47,6 +50,7 @@ impl ReaskPendingRegistry {
             PendingReask {
                 file_hash,
                 sent_at: now,
+                peer_udp_version,
                 request_part_status,
             },
         );
@@ -113,7 +117,7 @@ mod tests {
         // Unsolicited reply (no pending reask) -> dropped.
         assert!(registry.take_reply(ip, 4672).is_none());
         // After marking a reask outstanding, the matching reply is accepted once.
-        registry.mark_sent(ip, 4672, hash(), Some(vec![true, false, true]), now);
+        registry.mark_sent(ip, 4672, hash(), 4, Some(vec![true, false, true]), now);
         assert!(registry.is_pending(ip, 4672));
         let accepted = registry.take_reply(ip, 4672).expect("pending reply");
         assert_eq!(accepted.file_hash, hash());
@@ -128,7 +132,7 @@ mod tests {
         let mut registry = ReaskPendingRegistry::new();
         let ip = Ipv4Addr::new(203, 0, 113, 8);
         let start = Instant::now();
-        registry.mark_sent(ip, 5000, hash(), None, start);
+        registry.mark_sent(ip, 5000, hash(), 4, None, start);
         // Not yet timed out.
         assert!(
             registry

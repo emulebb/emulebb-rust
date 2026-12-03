@@ -17,9 +17,7 @@ use std::time::{Duration, Instant};
 use emulebb_kad_proto::Ed2kHash;
 
 use super::codec::ReaskAckPartStatus;
-use super::dispatch::{
-    InboundReaskMessage, InboundReaskParseError, classify_inbound_reask_datagram,
-};
+use super::dispatch::{InboundReaskMessage, InboundReaskParseError, decode_client_udp_frame};
 use super::outbound::ReaskSend;
 use super::source_set::ReaskSourceSet;
 #[cfg(feature = "packet-diagnostics")]
@@ -371,12 +369,33 @@ impl ReaskService {
         };
         let ip = *v4.ip();
         let port = v4.port();
-        let msg = match classify_inbound_reask_datagram(
-            datagram,
-            ip.octets(),
-            &self.our_user_hash,
-            self.our_udp_version,
-        ) {
+        let frame = match decode_client_udp_frame(datagram, ip.octets(), &self.our_user_hash) {
+            Ok(frame) => frame,
+            Err(error) => return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::Parse(error)),
+        };
+        let reply_route = if frame.is_reask_reply() {
+            let Some(file_hash) = self.endpoint_index.get(&(ip, port)).copied() else {
+                return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnregisteredEndpoint);
+            };
+            let Some(set) = self.per_file.get_mut(&file_hash) else {
+                return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::MissingSourceSet);
+            };
+            Some((file_hash, set))
+        } else {
+            None
+        };
+        let pending = if let Some((_, set)) = &reply_route {
+            let Some(pending) = set.pending_reask(ip, port) else {
+                return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnsolicitedReply);
+            };
+            Some(pending)
+        } else {
+            None
+        };
+        // Stock reads the ACK under the source's version. The local version
+        // cannot distinguish a legacy rank-only ACK from a short v4 ACK.
+        let udp_version = pending.map_or(self.our_udp_version, |pending| pending.peer_udp_version);
+        let msg = match frame.decode(udp_version) {
             Ok(msg) => msg,
             Err(error) => {
                 return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::Parse(error));
@@ -412,19 +431,8 @@ impl ReaskService {
             }
         };
 
-        // Correlate the reply to a source by endpoint, then by its file.
-        let Some(file_hash) = self.endpoint_index.get(&(ip, port)).copied() else {
-            return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnregisteredEndpoint);
-        };
-        let Some(set) = self.per_file.get_mut(&file_hash) else {
-            return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::MissingSourceSet);
-        };
-        // Correlate validation to the exact successfully sent request. Reading
-        // current transfer state here could race a manifest update after send.
-        let Some(request_part_status) = set.pending_request_part_status(ip, port) else {
-            return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnsolicitedReply);
-        };
-        let request_part_status = request_part_status.map(<[bool]>::to_vec);
+        let request_part_status = pending.and_then(|pending| pending.request_part_status.clone());
+        let (file_hash, set) = reply_route.expect("decoded reask reply has a route");
         if let Some(part_status) = ack_part_status.as_ref()
             && let (Some(expected), Some(actual)) = (
                 request_part_status.as_deref().map(<[bool]>::len),
