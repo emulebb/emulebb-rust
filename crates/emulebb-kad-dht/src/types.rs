@@ -464,55 +464,51 @@ impl SourceResult {
         let mut tcp_port: u16 = 0;
         let mut udp_port: u16 = 0;
         let mut obfuscation_options = None;
-        let mut source_type: u8 = 0;
+        let mut source_type = None;
         let mut buddy_id: Option<[u8; 16]> = None;
         let mut buddy_ip: Option<Ipv4Addr> = None;
         let mut buddy_port: u16 = 0;
 
         for tag in &tags {
             match &tag.name {
-                TagName::Short(n) if *n == tag_name::SOURCEIP => match &tag.value {
-                    TagValue::UInt(v) if u32::try_from(*v).is_ok() => {
-                        ip = Some(Ipv4Addr::from((*v as u32).to_be_bytes()));
+                TagName::Short(tag_name::SOURCEIP) => {
+                    // A second address makes the route ambiguous even if both values agree.
+                    if ip.is_some() {
+                        return None;
                     }
-                    TagValue::U32(v) => ip = Some(Ipv4Addr::from(v.to_be_bytes())),
-                    _ => {}
-                },
-                TagName::Short(n) if *n == tag_name::SOURCEPORT => match &tag.value {
-                    TagValue::UInt(v) => tcp_port = *v as u16,
-                    TagValue::U16(v) => tcp_port = *v,
-                    TagValue::U32(v) => tcp_port = *v as u16,
-                    TagValue::U8(v) => tcp_port = (*v).into(),
-                    _ => {}
-                },
-                TagName::Short(n) if *n == tag_name::SOURCEUPORT && udp_port == 0 => {
-                    udp_port = match tag.value {
-                        TagValue::UInt(v) | TagValue::U64(v) => u16::try_from(v).ok(),
-                        TagValue::U32(v) => u16::try_from(v).ok(),
-                        TagValue::U16(v) => Some(v),
-                        TagValue::U8(v) => Some(u16::from(v)),
-                        _ => None,
-                    }
-                    .unwrap_or_default();
+                    let value = match tag.value {
+                        TagValue::UInt(value) => u32::try_from(value).ok()?,
+                        TagValue::U32(value) => value,
+                        _ => return None,
+                    };
+                    ip = Some(Ipv4Addr::from(value.to_be_bytes()));
                 }
-                TagName::Short(n) if *n == tag_name::ENCRYPTION => match &tag.value {
-                    TagValue::UInt(v) if u8::try_from(*v).is_ok() => {
-                        obfuscation_options = Some(*v as u8)
+                TagName::Short(tag_name::SOURCEPORT) if tcp_port == 0 => {
+                    tcp_port = source_tag_port(&tag.value).unwrap_or_default();
+                }
+                TagName::Short(tag_name::SOURCEUPORT) if udp_port == 0 => {
+                    udp_port = source_tag_port(&tag.value).unwrap_or_default();
+                }
+                TagName::Short(tag_name::ENCRYPTION) if obfuscation_options.is_none() => {
+                    match &tag.value {
+                        TagValue::UInt(v) if u8::try_from(*v).is_ok() => {
+                            obfuscation_options = Some(*v as u8)
+                        }
+                        TagValue::U32(v) if u8::try_from(*v).is_ok() => {
+                            obfuscation_options = Some(*v as u8)
+                        }
+                        TagValue::U16(v) if u8::try_from(*v).is_ok() => {
+                            obfuscation_options = Some(*v as u8)
+                        }
+                        TagValue::U8(v) => obfuscation_options = Some(*v),
+                        _ => {}
                     }
-                    TagValue::U32(v) if u8::try_from(*v).is_ok() => {
-                        obfuscation_options = Some(*v as u8)
-                    }
-                    TagValue::U16(v) if u8::try_from(*v).is_ok() => {
-                        obfuscation_options = Some(*v as u8)
-                    }
-                    TagValue::U8(v) => obfuscation_options = Some(*v),
-                    _ => {}
-                },
-                TagName::Short(n) if *n == tag_name::SOURCETYPE => match &tag.value {
-                    TagValue::UInt(v) if u8::try_from(*v).is_ok() => source_type = *v as u8,
-                    TagValue::U32(v) if u8::try_from(*v).is_ok() => source_type = *v as u8,
-                    TagValue::U16(v) if u8::try_from(*v).is_ok() => source_type = *v as u8,
-                    TagValue::U8(v) => source_type = *v,
+                }
+                TagName::Short(tag_name::SOURCETYPE) if source_type.is_none() => match &tag.value {
+                    TagValue::UInt(v) if u8::try_from(*v).is_ok() => source_type = Some(*v as u8),
+                    TagValue::U32(v) if u8::try_from(*v).is_ok() => source_type = Some(*v as u8),
+                    TagValue::U16(v) if u8::try_from(*v).is_ok() => source_type = Some(*v as u8),
+                    TagValue::U8(v) => source_type = Some(*v),
                     _ => {}
                 },
                 // For a firewalled buddy source (types 3/5) the buddy relay
@@ -523,25 +519,22 @@ impl SourceResult {
                 // in_addr DWORD verbatim (first octet in the low byte): the
                 // oracle feeds it straight to `ipstr`/`IsFiltered` with no
                 // byte swap (DownloadQueue.cpp KademliaSearchFile).
-                TagName::Short(n) if *n == tag_name::SERVERIP => match &tag.value {
+                TagName::Short(tag_name::SERVERIP) if buddy_ip.is_none() => match &tag.value {
                     TagValue::UInt(v) if u32::try_from(*v).is_ok() => {
                         buddy_ip = Some(Ipv4Addr::from((*v as u32).to_le_bytes()));
                     }
                     TagValue::U32(v) => buddy_ip = Some(Ipv4Addr::from(v.to_le_bytes())),
                     _ => {}
                 },
-                TagName::Short(n) if *n == tag_name::SERVERPORT => match &tag.value {
-                    TagValue::UInt(v) => buddy_port = *v as u16,
-                    TagValue::U16(v) => buddy_port = *v,
-                    TagValue::U32(v) => buddy_port = *v as u16,
-                    TagValue::U8(v) => buddy_port = (*v).into(),
-                    _ => {}
-                },
+                TagName::Short(tag_name::SERVERPORT) if buddy_port == 0 => {
+                    buddy_port = source_tag_port(&tag.value).unwrap_or_default();
+                }
                 // FT_BUDDYHASH is a 32-char hex MD4 string (oracle strmd4).
-                TagName::Short(n) if *n == tag_name::BUDDYHASH => {
-                    if let TagValue::String(s) = &tag.value {
-                        buddy_id = parse_buddy_hash(s);
-                    }
+                TagName::Short(tag_name::BUDDYHASH)
+                    if buddy_id.is_none()
+                        && let TagValue::String(s) = &tag.value =>
+                {
+                    buddy_id = parse_buddy_hash(s);
                 }
                 _ => {}
             }
@@ -563,12 +556,23 @@ impl SourceResult {
             tcp_port,
             udp_port,
             obfuscation_options,
-            source_type,
+            source_type: source_type.unwrap_or_default(),
             buddy_id,
             buddy_ip,
             buddy_port,
         })
     }
+}
+
+fn source_tag_port(value: &TagValue) -> Option<u16> {
+    match *value {
+        TagValue::UInt(value) | TagValue::U64(value) => u16::try_from(value).ok(),
+        TagValue::U32(value) => u16::try_from(value).ok(),
+        TagValue::U16(value) => Some(value),
+        TagValue::U8(value) => Some(value.into()),
+        _ => None,
+    }
+    .filter(|port| *port != 0)
 }
 
 const KAD_NOTE_BLOCKED_SUBSTRINGS: [&str; 5] = ["http://", "https://", "ftp://", "www.", "ftp."];
@@ -1006,6 +1010,24 @@ mod tests {
     }
 
     #[test]
+    fn source_result_rejects_duplicate_ipv4_tags() {
+        let file = Ed2kHash([1; 16]);
+        let peer = Ed2kHash([2; 16]);
+        for duplicate in [
+            TagValue::U32(0xc000_0201),
+            TagValue::U32(0xc000_0202),
+            TagValue::U8(1),
+        ] {
+            let tags = vec![
+                Tag::new_short(tag_name::SOURCEIP, TagValue::U32(0xc000_0201)),
+                Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(4662)),
+                Tag::new_short(tag_name::SOURCEIP, duplicate),
+            ];
+            assert!(SourceResult::from_tags(file, peer, tags).is_none());
+        }
+    }
+
+    #[test]
     fn test_source_result_parses_firewalled_buddy_fields() {
         // A master-shaped firewalled LowID source entry (CSearch::ProcessResultFile
         // type 3): FT_SOURCETYPE + buddy id (FT_BUDDYHASH) + buddy relay endpoint
@@ -1015,10 +1037,15 @@ mod tests {
         let source_id = Ed2kHash::from_bytes([10u8; 16]);
         let tags = vec![
             Tag::new_short(tag_name::SOURCEIP, TagValue::U32(0x0A0B0C0D)),
+            Tag::new_short(tag_name::SOURCEPORT, TagValue::U32(65537)),
             Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(4662)),
+            Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(4663)),
             Tag::new_short(tag_name::SOURCETYPE, TagValue::U8(3)),
             Tag::new_short(tag_name::SERVERIP, TagValue::U32(0x886433C6)),
-            Tag::new_short(tag_name::SERVERPORT, TagValue::U16(5000)),
+            Tag::new_short(tag_name::SERVERIP, TagValue::U32(0x896433C6)),
+            Tag::new_short(tag_name::SERVERPORT, TagValue::U32(65537)),
+            Tag::new_short(tag_name::SERVERPORT, TagValue::U64(5000)),
+            Tag::new_short(tag_name::SERVERPORT, TagValue::U16(5001)),
             Tag::new_short(
                 tag_name::BUDDYHASH,
                 TagValue::String("0123456789abcdef0123456789abcdef".to_string()),
@@ -1037,6 +1064,7 @@ mod tests {
         assert_eq!(result.buddy_ip, Some(Ipv4Addr::new(198, 51, 100, 136)));
         assert_eq!(result.buddy_port, 5000);
         assert_eq!(result.ip, Ipv4Addr::new(10, 11, 12, 13));
+        assert_eq!(result.tcp_port, 4662);
     }
 
     #[test]

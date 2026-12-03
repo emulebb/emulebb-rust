@@ -1099,6 +1099,7 @@ fn source_search_materializes_stock_source_tag_shape() {
     let publisher = NodeId::from_bytes([4; 16]);
     let tags = vec![
         Tag::new_short(tag_name::SOURCETYPE, TagValue::UInt(1)),
+        Tag::new_short(tag_name::SOURCEPORT, TagValue::U32(65537)),
         Tag::new_short(tag_name::SOURCEPORT, TagValue::UInt(4662)),
         Tag::new_short(tag_name::SOURCEIP, TagValue::U32(0x0202_0202)),
         Tag::new_short(tag_name::SOURCEUPORT, TagValue::U32(0)),
@@ -1120,19 +1121,28 @@ fn source_search_materializes_stock_source_tag_shape() {
         ),
         Some(1)
     );
+    let mut snapshot = store.publish_snapshot(ts(1));
+    assert!(!short_tag_names(&snapshot.source_publishes[0].tags).contains(&tag_name::SOURCEIP));
+    snapshot.source_publishes[0].tags.push(Tag::new_short(
+        tag_name::SOURCEIP,
+        TagValue::U32(0x0202_0202),
+    ));
+    let mut restored = KadLocalStore::new(config());
+    restored.merge_publish_snapshot(snapshot, ts(1));
+    let request = SearchSourceReq {
+        target,
+        start_position: 0,
+        size: 456,
+    };
+    let requester = NodeId::from_bytes([9; 16]);
     let response = store
-        .source_search_response(
-            NodeId::from_bytes([9; 16]),
-            &SearchSourceReq {
-                target,
-                start_position: 0,
-                size: 456,
-            },
-            10,
-            ts(1),
-        )
+        .source_search_response(requester, &request, 10, ts(1))
         .expect("source response");
+    let restored_response = restored
+        .source_search_response(requester, &request, 10, ts(1))
+        .expect("restored source response");
     let result_tags = &response.results[0].tags;
+    assert_eq!(&restored_response.results[0].tags, result_tags);
     assert_eq!(
         short_tag_names(result_tags),
         vec![
@@ -1140,7 +1150,6 @@ fn source_search_materializes_stock_source_tag_shape() {
             tag_name::SOURCEIP,
             tag_name::SOURCETYPE,
             tag_name::SOURCEPORT,
-            tag_name::SOURCEIP,
             tag_name::SOURCEUPORT,
         ]
     );
@@ -1154,10 +1163,6 @@ fn source_search_materializes_stock_source_tag_shape() {
     ));
     assert!(matches!(
         result_tags[4].value,
-        TagValue::U32(value) if value == 0x0202_0202
-    ));
-    assert!(matches!(
-        result_tags[5].value,
         TagValue::U32(value) if value == 4672
     ));
 }

@@ -45,8 +45,10 @@ pub(super) fn stock_stored_source_publish_tags(tags: &[Tag]) -> Vec<Tag> {
         .filter(|tag| {
             !matches!(
                 (&tag.name, &tag.value),
-                (TagName::Short(name), value)
-                    if *name == tag_name::SERVERIP && !is_integer_tag_value(value)
+                (TagName::Short(tag_name::SOURCEIP), _)
+            ) && !matches!(
+                (&tag.name, &tag.value),
+                (TagName::Short(tag_name::SERVERIP), value) if !is_integer_tag_value(value)
             )
         })
         .collect()
@@ -62,14 +64,7 @@ pub(super) fn stock_source_tcp_port(tags: &[Tag]) -> Option<u16> {
         if !matches!(tag.name, TagName::Short(tag_name::SOURCEPORT)) {
             return None;
         }
-        match tag.value {
-            TagValue::UInt(value) => u16::try_from(value).ok().filter(|port| *port > 0),
-            TagValue::U64(value) => u16::try_from(value).ok().filter(|port| *port > 0),
-            TagValue::U32(value) => u16::try_from(value).ok().filter(|port| *port > 0),
-            TagValue::U16(value) => (value > 0).then_some(value),
-            TagValue::U8(value) => (value > 0).then_some(u16::from(value)),
-            _ => None,
-        }
+        source_port_tag_value(&tag.value)
     })
 }
 
@@ -97,9 +92,10 @@ pub(super) fn source_result_tags(entry: &StoredSourcePublish) -> Vec<Tag> {
                     saw_source_type = true;
                 }
             }
-            TagName::Short(name) if name == tag_name::FILESIZE => {}
+            // Only the observed address owns SOURCEIP, including for replayed records.
+            TagName::Short(tag_name::FILESIZE | tag_name::SOURCEIP) => {}
             TagName::Short(name) if name == tag_name::SOURCEPORT => {
-                if !saw_source_tcp_port {
+                if !saw_source_tcp_port && source_port_tag_value(&tag.value).is_some() {
                     tags.push(normalized_source_port_tag(tag));
                     saw_source_tcp_port = true;
                 }
@@ -143,11 +139,15 @@ fn source_udp_port_tag_value(tag: &Tag) -> Option<u16> {
     if tag.name != TagName::Short(tag_name::SOURCEUPORT) {
         return None;
     }
-    let value = match tag.value {
-        TagValue::UInt(value) | TagValue::U64(value) => value,
-        TagValue::U32(value) => u64::from(value),
-        TagValue::U16(value) => u64::from(value),
-        TagValue::U8(value) => u64::from(value),
+    source_port_tag_value(&tag.value)
+}
+
+fn source_port_tag_value(value: &TagValue) -> Option<u16> {
+    let value = match value {
+        TagValue::UInt(value) | TagValue::U64(value) => *value,
+        TagValue::U32(value) => u64::from(*value),
+        TagValue::U16(value) => u64::from(*value),
+        TagValue::U8(value) => u64::from(*value),
         _ => return None,
     };
     // Do not turn an out-of-range advertised value into a different endpoint.
