@@ -1370,6 +1370,100 @@ fn core_with_guarded_local_p2p(root: &std::path::Path, mapping_enabled: bool) ->
 }
 
 #[tokio::test]
+async fn kad_disconnect_retires_transport_when_publish_cache_flush_fails() {
+    let root = unique_runtime_dir("kad-disconnect-cache-failure");
+    let database = root.join("metadata.sqlite");
+    let index = FileIndex::from_metadata_store(MetadataStore::open(&database).unwrap());
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        SnoopQueueConfig::default(),
+    );
+    network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
+    network.listen_port = 0;
+    network.p2p_bind_ip = None;
+    network.nat_config.enabled = false;
+    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    let core = EmulebbCore::new_with_network("test", index, &root, Some(network)).unwrap();
+    core.connect_ed2k().await.unwrap();
+
+    let (retired_dht, checkpoint) = {
+        let runtime = core.ed2k_runtime.lock().await;
+        let runtime = runtime.as_ref().unwrap();
+        (
+            runtime.dht.clone(),
+            Arc::clone(runtime.kad_publish_cache_checkpoint.as_ref().unwrap()),
+        )
+    };
+    let address = retired_dht.bind_addr().unwrap();
+    let file_hash = Ed2kHash::from_bytes([0x32; 16]);
+    {
+        let mut store = core.kad_local_store.as_ref().unwrap().lock().await;
+        store.record_keyword_publish_batch(
+            NodeId::from_bytes([0x31; 16]),
+            &[emulebb_kad_proto::PublishEntry {
+                hash: file_hash,
+                tags: vec![Tag::filename("Sample Title.bin"), Tag::filesize(2048)],
+            }],
+            Ipv4Addr::LOCALHOST,
+            Utc::now(),
+        );
+        checkpoint.mark_dirty();
+    }
+    let fault = rusqlite::Connection::open(&database).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER refuse_kad_cache BEFORE INSERT ON kad_keyword_publishes
+             BEGIN SELECT RAISE(ABORT, 'injected Kad cache failure'); END;",
+        )
+        .unwrap();
+
+    let error = core.disconnect_ed2k().await.unwrap_err();
+    assert!(format!("{error:#}").contains("injected Kad cache failure"));
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    assert!(
+        retired_dht
+            .send_raw_datagram(address, b"retired")
+            .await
+            .is_err()
+    );
+    assert!(
+        core.metadata_store
+            .load_kad_publish_cache()
+            .unwrap()
+            .keyword_publishes
+            .is_empty()
+    );
+
+    fault
+        .execute_batch("DROP TRIGGER refuse_kad_cache;")
+        .unwrap();
+    drop(fault);
+    core.connect_ed2k().await.unwrap();
+    {
+        let runtime = core.ed2k_runtime.lock().await;
+        let checkpoint = runtime
+            .as_ref()
+            .unwrap()
+            .kad_publish_cache_checkpoint
+            .as_ref()
+            .unwrap();
+        assert!(checkpoint.accepts_publications());
+    }
+    core.disconnect_ed2k().await.unwrap();
+    let cache = core.metadata_store.load_kad_publish_cache().unwrap();
+    assert_eq!(cache.keyword_publishes.len(), 1);
+    assert_eq!(cache.keyword_publishes[0].file_hash, file_hash.to_string());
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn vpn_guard_cancels_startup_during_initial_nat_wait() {
     let root = unique_runtime_dir("vpn-startup-nat-cancellation");
     let core = Arc::new(core_with_guarded_local_p2p(&root, true));

@@ -1295,8 +1295,11 @@ impl EmulebbCore {
     }
 
     pub async fn disconnect_ed2k(&self) -> Result<NetworkStatus> {
-        self.finish_kad_persistence().await?;
-        self.disconnect_ed2k_after_persistence().await
+        // WHY: Final persistence can seal Kad admission before SQLite fails.
+        // Always retire that runtime so a later connect can resume publishing.
+        let persisted = self.finish_kad_persistence().await;
+        let disconnected = self.disconnect_ed2k_after_persistence().await;
+        persisted.and(disconnected)
     }
 
     /// Stop network tasks during daemon exit even if the final snapshot failed.
