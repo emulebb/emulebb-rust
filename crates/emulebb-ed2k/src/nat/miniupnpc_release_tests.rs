@@ -18,7 +18,7 @@ fn native_upnp_release_deletes_only_a_current_owned_grant() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let (stop, stopped) = mpsc::channel();
+    let (stop, stopped) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
         let mut requests = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(15);
