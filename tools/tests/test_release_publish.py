@@ -543,6 +543,19 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertIn("| Packages | GitHub Actions downloads |", rendered)
         self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
 
+    def test_qualified_extra_packages_are_direct_release_downloads(self) -> None:
+        suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "scoop.json")
+        data = self.inventory(suffixes)
+        data.update(channel="nightly", optionalDistributions={"fedora": {}, "scoop": {}})
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        self.assertIn("### Additional packages", rendered)
+        for suffix in suffixes:
+            self.assertEqual(rendered.count(f"/emulebb-rust-v{self.version}-{suffix})"), 1)
+        self.assertNotIn("nas-compose.zip", rendered)
+        data["artifacts"].pop()
+        with self.assertRaisesRegex(RuntimeError, "missing its download"):
+            PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+
     def test_unpublished_candidate_uses_exact_local_urls_without_hosted_provenance(self) -> None:
         data = self.inventory(("windows-x64.zip", "android-universal.apk", "ubuntu-multiarch.oci.tar"))
         data.update(origin="local-development", workflow=None, publicationEligible=False, channel="nightly")

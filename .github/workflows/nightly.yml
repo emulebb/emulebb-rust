@@ -18,6 +18,10 @@ on:
         required: false
         type: boolean
         default: true
+      rehearse_optional_distributions:
+        description: "Qualify optional distributions on an unpublished Nightly run"
+        type: boolean
+        default: false
       diagnostic_run_id:
         description: "Optional original Nightly run for read-only APK replay"
         required: false
@@ -138,6 +142,7 @@ jobs:
       previous_ref: ${{ needs.prepare.outputs.previous_ref }}
       channel: nightly
       publish: ${{ github.event_name == 'schedule' || inputs.publish }}
+      rehearse_optional_distributions: ${{ inputs.rehearse_optional_distributions || false }}
     secrets: inherit
 
   distribution-candidates:

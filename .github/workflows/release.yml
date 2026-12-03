@@ -15,6 +15,10 @@ on:
       ref:
         description: "Optional exact source SHA assertion; must match the selected workflow revision"
         required: false
+      rehearse_optional_distributions:
+        description: "Qualify optional distributions on this unpublished run"
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       platform_profile:
@@ -44,6 +48,10 @@ on:
         required: false
         type: boolean
         default: false
+      rehearse_optional_distributions:
+        description: "Qualify optional distributions on this unpublished run"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -58,6 +66,7 @@ env:
   EMULEBB_TOOLING_REF: 9e607eed05f67c663c655cb6c0e0b075a099342a
   # The release assembler uses the signed APK producer to bind its runtime proofs.
   EMULEBB_RELEASE_VALIDATOR_REF: 55e972b473eeeb91214c03d4c22a055f60aa8ea8
+  EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF: e80f23dc347bdcf1070f9b74e83be53ea21e95f2
   EMULEBB_APK_BUILD_REF: 55e972b473eeeb91214c03d4c22a055f60aa8ea8
   EMULEBB_APK_BUILD_TESTS_REF: 973e38a120e1013f828429bdf1cbed01d81454af
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
@@ -75,7 +84,20 @@ jobs:
       release_version: ${{ steps.identity.outputs.version }}
       source_sha: ${{ steps.source.outputs.sha }}
       apk_version_code: ${{ steps.android-code.outputs.apk_version_code }}
+      optional_builder_ref: ${{ steps.optional-refs.outputs.builder }}
+      optional_harness_ref: ${{ steps.optional-refs.outputs.harness }}
+      optional_tooling_ref: ${{ steps.optional-refs.outputs.tooling }}
     steps:
+      - name: Scope optional distribution rehearsals to unpublished builds
+        if: ${{ inputs.rehearse_optional_distributions }}
+        id: optional-refs
+        env:
+          REQUESTED_PUBLISH: ${{ inputs.publish || false }}
+        run: |
+          test "$REQUESTED_PUBLISH" = false
+          test "$GITHUB_EVENT_NAME" != push
+          printf 'builder=%s\nharness=%s\ntooling=%s\n' "$EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF" \
+            "$EMULEBB_BUILD_TESTS_REF" "$EMULEBB_TOOLING_REF" >> "$GITHUB_OUTPUT"
       - name: Require main for Nightly publication
         if: ${{ inputs.channel == 'nightly' && inputs.publish }}
         run: |
@@ -1165,6 +1187,22 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  optional-fedora:
+    name: Rehearse independently qualified Fedora RPMs
+    if: ${{ inputs.rehearse_optional_distributions && !inputs.publish && github.event_name != 'push' }}
+    needs: [prepare, native-package]
+    uses: ./.github/workflows/release-fedora.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      version: ${{ needs.prepare.outputs.release_version }}
+      channel: ${{ inputs.channel || 'candidate' }}
+      source_sha: ${{ needs.prepare.outputs.source_sha }}
+      builder_ref: ${{ needs.prepare.outputs.optional_builder_ref }}
+      harness_ref: ${{ needs.prepare.outputs.optional_harness_ref }}
+      tooling_ref: ${{ needs.prepare.outputs.optional_tooling_ref }}
+
   assemble-candidate:
     name: Assemble verified application, native and container candidate
     if: >-
@@ -1180,7 +1218,7 @@ jobs:
            (inputs.channel != 'nightly' && needs.android-apk-admission.result == 'skipped')) &&
           (needs.android-apk-qualification.result == 'success' ||
            (inputs.channel != 'nightly' && needs.android-apk-qualification.result == 'skipped')) }}
-    needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]
+    needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, optional-fedora]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -1208,6 +1246,14 @@ jobs:
           repository: emulebb/emulebb-build
           ref: ${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}
           path: emulebb-build
+          persist-credentials: false
+      - name: Checkout the unpublished optional distribution reader
+        if: ${{ inputs.rehearse_optional_distributions }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ env.EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF }}
+          path: optional-release-reader
           persist-credentials: false
       - &release-producer-checkout
         name: Checkout the pinned producer for release evidence
@@ -1351,18 +1397,36 @@ jobs:
         run: >-
           python -B -m emule_workspace assemble-emulebb-rust-release-ci
           --release-version "$RELEASE_VERSION" --assets-dir "$RELEASE_DIR" --platform-profile "$RELEASE_PLATFORM_PROFILE"
+      - name: Download any independently qualified Fedora artifacts
+        if: ${{ inputs.rehearse_optional_distributions && needs.optional-fedora.result == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: emulebb-rust-qualified-fedora-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/emulebb-rust-out/qualified-distributions/fedora
       - name: Verify exact source pins, native proofs and candidate bytes
         id: candidate
         env:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
           RELEASE_DIR: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
-        run: >-
-          python -B emulebb-rust/tools/release_publish.py candidate-manifest
-          --release-dir "$RELEASE_DIR"
-          --output "$RELEASE_DIR/emulebb-rust-v$RELEASE_VERSION-candidate-manifest.json"
-          --archives-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/artifacts"
-          --build-repo emulebb-build --producer-build-repo emulebb-image-build --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests
-          --github-output "$GITHUB_OUTPUT"
+          REHEARSE_OPTIONAL: ${{ inputs.rehearse_optional_distributions || false }}
+        run: |
+          reader=emulebb-build
+          options=()
+          if [[ "$REHEARSE_OPTIONAL" == true ]]; then
+            reader=optional-release-reader
+            proofs="$EMULEBB_WORKSPACE_OUTPUT_ROOT/qualified-distributions"
+            mkdir -p "$proofs"
+            options+=(--release-validator-build-ref "$EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF" --qualified-distributions-dir "$proofs")
+          fi
+          python -B emulebb-rust/tools/release_publish.py candidate-manifest \
+            --release-dir "$RELEASE_DIR" \
+            --output "$RELEASE_DIR/emulebb-rust-v$RELEASE_VERSION-candidate-manifest.json" \
+            --archives-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/artifacts" \
+            --build-repo "$reader" --producer-build-repo emulebb-image-build \
+            --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests \
+            --github-output "$GITHUB_OUTPUT" "${options[@]}"
       - name: Retain the exact public release candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

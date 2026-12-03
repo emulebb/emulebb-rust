@@ -377,6 +377,21 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         groups["Android native shell archives"] = [(abi, link(name)) for abi, name in android]
         payloads.update(name for _, name in android)
 
+    distributions = data.get("optionalDistributions", {})
+    optional_downloads = {
+        "fedora": (("Fedora x86_64", stem + "linux-x86_64.rpm"),
+                   ("Fedora aarch64", stem + "linux-aarch64.rpm")),
+        "nas": (("NAS · Docker Compose", stem + "nas-compose.zip"),),
+        "scoop": (("Windows · Scoop", stem + "scoop.json"),),
+    }
+    for lane, downloads in optional_downloads.items():
+        if lane in distributions:
+            for label, name in downloads:
+                if name not in names:
+                    raise RuntimeError(f"Verified optional distribution is missing its download: {name}")
+                groups.setdefault("Additional packages", []).append((label, link(name)))
+                payloads.add(name)
+
     lines = ["<!-- emulebb-release-downloads:start -->", "## Downloads", ""]
     if local:
         lines.extend(("Unpublished release candidate.", ""))
@@ -477,9 +492,18 @@ def release_finalization_lock(release_dir: Path):
             release()
 
 
-def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity) -> None:
+def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
+                               qualified_distributions_dir: Path | None = None) -> None:
     """Serialize validation, final public-byte changes, candidate creation and recovery."""
     with release_finalization_lock(release_dir):
+        if qualified_distributions_dir is not None:
+            if owner.candidate_path(release_dir, context).exists():
+                raise RuntimeError("Candidate manifest already exists and cannot be rewritten")
+            if not qualified_distributions_dir.is_dir() or qualified_distributions_dir.is_relative_to(release_dir):
+                raise RuntimeError("Qualified distributions need a separate staged evidence directory")
+            print(json.dumps({"optionalDistributions": owner.admit_optional_distributions(
+                release_dir, qualified_distributions_dir, context,
+            )}, sort_keys=True))
         _finalize_release_candidate(
             owner, release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity,
         )
@@ -759,6 +783,7 @@ def build_parser() -> argparse.ArgumentParser:
             candidate.add_argument("--verified-candidate-sha256", required=True)
         if command == "candidate-manifest":
             candidate.add_argument("--output", required=True, type=Path)
+            candidate.add_argument("--qualified-distributions-dir", type=Path)
         if command == "publish-images":
             candidate.add_argument("--assembled-candidate-sha256", required=True)
         if command == "release-assets":
@@ -828,6 +853,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.command == "candidate-manifest":
                 if args.output.resolve() != path.resolve():
                     raise RuntimeError("Candidate output must use its canonical release filename")
+                if args.qualified_distributions_dir is not None:
+                    common["qualified_distributions_dir"] = args.qualified_distributions_dir.resolve()
                 finalize_release_candidate(owner, **common)
                 data = json.loads(path.read_text(encoding="utf-8"))
             else:

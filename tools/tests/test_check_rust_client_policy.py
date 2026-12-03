@@ -710,7 +710,10 @@ class TestReleaseImagePromotion(unittest.TestCase):
     def test_rejects_fatal_post_publication_cleanup(self) -> None:
         workflow = (CHECKER.ROOT / ".github" / "workflows" / "release.yml").read_text(
             encoding="utf-8"
-        ).replace("        continue-on-error: true\n", "        continue-on-error: false\n", 1)
+        ).replace(
+            "      - name: Prune superseded nightly releases\n        continue-on-error: true",
+            "      - name: Prune superseded nightly releases\n        continue-on-error: false",
+        )
 
         errors = CHECKER.check_release_image_promotion(workflow)
 
@@ -923,7 +926,7 @@ package-emulebb-rust-ci --release-version 0.1.0-beta.2 --target-os ${{ matrix.os
 validate-emulebb-rust-image-ci
 path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v0.1.0-beta.2
 assemble-emulebb-rust-release-ci
-needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]
+needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, optional-fedora]
 assemble-candidate:
 ref: ${{ github.workflow_sha }}
 candidate-manifest

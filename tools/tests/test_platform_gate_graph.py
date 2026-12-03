@@ -38,8 +38,11 @@ class TestPlatformGraph(unittest.TestCase):
         })
         self.assertEqual(set(release["assemble-candidate"]["needs"]), {
             "prepare", "native-package-smoke", "musl-package", "image-native-validation", "android-package",
-            "android-apk-package", "android-apk-admission", "android-apk-qualification",
+            "android-apk-package", "android-apk-admission", "android-apk-qualification", "optional-fedora",
         })
+        self.assertNotIn("needs.optional-fedora.result", release["assemble-candidate"]["if"])
+        self.assertIn("!inputs.publish", release["optional-fedora"]["if"])
+        self.assertIn("github.event_name != 'push'", release["optional-fedora"]["if"])
         self.assertEqual(set(release["image-candidate"]["needs"]), {"prepare", "native-package", "musl-package"})
         self.assertEqual(release["native-package-smoke"]["needs"], ["prepare", "native-package"])
         for name in ("optional-macos-package", "optional-macos-smoke"):

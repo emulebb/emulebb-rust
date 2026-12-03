@@ -1706,7 +1706,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     if any("continue-on-error" in step for step in steps):
         errors.append("Android developer packaging steps must not waive failures")
     expected_needs = ["prepare", "native-package-smoke", "musl-package", "image-native-validation", "android-package",
-                      "android-apk-package", "android-apk-admission", "android-apk-qualification"]
+                      "android-apk-package", "android-apk-admission", "android-apk-qualification", "optional-fedora"]
     if assemble.get("needs") != expected_needs:
         errors.append("Candidate assembly must retain every native/image/Android prerequisite")
     expected_condition = """${{ !cancelled() && needs.prepare.result == 'success' &&
@@ -1850,7 +1850,7 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "${{ runner.temp }}/emulebb-rust-out/release/": "external release assets",
         "assemble-emulebb-rust-release-ci": "verified release assembly",
         "native-package-smoke:": "isolated package lifecycle job",
-        "needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]": "candidate dependency on all native lifecycle and nightly Android evidence",
+        "needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, optional-fedora]": "candidate dependency on native lifecycle, nightly Android evidence, and terminal optional Fedora result",
         "assemble-candidate:": "non-publishing candidate assembly job",
         "ref: ${{ github.workflow_sha }}": "trusted release-control checkout",
         "candidate-manifest": "candidate revision and evidence manifest",
