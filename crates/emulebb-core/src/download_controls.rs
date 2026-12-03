@@ -197,7 +197,7 @@ impl DownloadControlContext {
         if job.removed_at_s.is_some() {
             return Ok(DownloadChange::NotFound);
         }
-        if job.completed_at_s.is_some() {
+        if job.finalized_at_s.is_some() {
             return Err(DownloadControlError::Completed.into());
         }
         let token = job.token;
@@ -256,7 +256,7 @@ impl DownloadControlContext {
         }
         guard.rebind(job.token);
         let token = job.token;
-        if job.completed_at_s.is_some() {
+        if job.finalized_at_s.is_some() {
             drop(job);
             return match self.runtime.verify_completed_output(token).await? {
                 None => Ok(DownloadChange::NotFound),
@@ -301,7 +301,7 @@ impl DownloadControlContext {
         if job.removed_at_s.is_some() {
             return Ok(DownloadChange::NotFound);
         }
-        if job.completed_at_s.is_some() || job.intent == DownloadIntent::Stopped {
+        if job.finalized_at_s.is_some() || job.intent == DownloadIntent::Stopped {
             return Ok(DownloadChange::Unchanged);
         }
         let token = job.token;

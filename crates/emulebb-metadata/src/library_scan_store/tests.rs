@@ -23,6 +23,33 @@ fn finish(store: &MetadataStore, path: &Path, watermark: &MetadataRootScanWaterm
 }
 
 #[test]
+fn watched_root_recovery_refuses_a_newer_loss_before_changing_the_scan_revision() {
+    let store = MetadataStore::in_memory().unwrap();
+    let path = std::env::temp_dir().join("watch-recovery-newer-loss");
+    let root = store
+        .create_library_root(&path, true, true)
+        .unwrap()
+        .unwrap();
+    let before = store.shared_root_scan_completion(&path).unwrap();
+    assert!(store.mark_library_root_scan_required(root.id).unwrap());
+    let captured = store
+        .watched_root_recovery_watermark(root.id, &path)
+        .unwrap();
+    assert!(store.mark_library_root_scan_required(root.id).unwrap());
+    assert!(
+        store
+            .recover_watched_root_memberships(
+                &path,
+                &captured,
+                std::iter::empty::<(PathBuf, PathBuf, NativeFileFingerprint)>(),
+            )
+            .is_err()
+    );
+    assert_eq!(store.shared_root_scan_completion(&path).unwrap(), before);
+    assert_eq!(loss_state(&store, root.id), (true, 2));
+}
+
+#[test]
 fn a_scan_cannot_acknowledge_losses_that_arrive_after_its_watermark() {
     let store = MetadataStore::in_memory().unwrap();
     let path = std::env::temp_dir().join("scan-loss-watermark");

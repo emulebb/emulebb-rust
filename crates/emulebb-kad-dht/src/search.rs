@@ -10,7 +10,7 @@ use emulebb_kad_proto::{
     Ed2kHash, NodeId, SearchKeyReq, SearchSourceReq, matches_restrictive_keyword_payload,
 };
 use std::collections::HashSet;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -373,7 +373,7 @@ pub(crate) fn search_notes(
 
         let traversal = tokio::spawn(async move { run_traversal(&rpc, initial, config).await });
 
-        let mut seen_sources = HashSet::new();
+        let mut seen_notes = HashSet::new();
         let mut raw_result_count = 0usize;
         loop {
             let next = tokio::select! {
@@ -384,18 +384,14 @@ pub(crate) fn search_notes(
                 break;
             };
             raw_result_count += 1;
-            if seen_sources.len() >= result_cap {
+            if seen_notes.len() >= result_cap {
                 break;
             }
 
-            let Some(note) =
-                NoteResult::from_tags(request.file_hash, observation.entry_id, observation.tags)
+            let Some(note) = admit_note_search_result(&request, observation, &mut seen_notes)
             else {
                 continue;
             };
-            if !seen_sources.insert(note.source_id) {
-                continue;
-            }
             if tx.send(note).await.is_err() {
                 break;
             }
@@ -406,11 +402,40 @@ pub(crate) fn search_notes(
             let _ = completion_tx.send(completion_from_traversal(
                 traversal,
                 raw_result_count,
-                seen_sources.len(),
+                seen_notes.len(),
             ));
         }
     });
     KadSearchStream::new(rx, completion_rx)
+}
+
+fn admit_note_search_result(
+    request: &NotesSearchRequest,
+    observation: SearchResultObservation,
+    seen: &mut HashSet<(Option<u64>, Ed2kHash)>,
+) -> Option<NoteResult> {
+    let SocketAddr::V4(reporter_endpoint) = observation.responder_addr else {
+        return None;
+    };
+    let note = NoteResult::from_tags(
+        request.file_hash,
+        observation.entry_id,
+        reporter_endpoint,
+        &observation.tags,
+    )?;
+    if request.file_size != 0
+        && note
+            .reported_size_bytes
+            .is_some_and(|size| size != request.file_size)
+    {
+        return None;
+    }
+    // WHY: a filtered or conflicting note must not consume a publisher slot.
+    // The same publisher's unresolved claim must not suppress an exact claim.
+    if !seen.insert((note.reported_size_bytes, note.publisher_id)) {
+        return None;
+    }
+    Some(note)
 }
 
 fn retain_matching_keyword_names(
@@ -513,18 +538,66 @@ mod tests {
     }
 
     #[test]
-    fn notes_parsing_keeps_description_and_rating_only() {
-        let note = NoteResult::from_tags(
-            Ed2kHash::from_bytes([5; 16]),
-            Ed2kHash::from_bytes([6; 16]),
-            vec![
-                Tag::new_short(tag_name::DESCRIPTION, TagValue::String("good".into())),
+    fn note_search_deduplicates_only_admitted_publishers_for_each_claim() {
+        let request = NotesSearchRequest {
+            file_hash: Ed2kHash::from_bytes([5; 16]),
+            file_size: 4096,
+            requester_id: NodeId::from_be_bytes([7; 16]),
+        };
+        let publisher = Ed2kHash::from_bytes([6; 16]);
+        let responder = "192.0.2.10:4665".parse().unwrap();
+        let response = |size, description: &str| {
+            let mut tags = vec![
+                Tag::new_short(tag_name::DESCRIPTION, TagValue::String(description.into())),
                 Tag::new_short(tag_name::FILERATING, TagValue::U8(4)),
-            ],
+            ];
+            if let Some(size) = size {
+                tags.push(Tag::filesize(size));
+            }
+            SearchResultObservation {
+                entry_id: publisher,
+                tags,
+                responder_addr: responder,
+                responder_version: 9,
+            }
+        };
+        let mut seen = HashSet::new();
+        assert!(
+            admit_note_search_result(&request, response(Some(4096), "WWW.sample"), &mut seen)
+                .is_none()
+        );
+        assert!(
+            admit_note_search_result(&request, response(Some(8192), "Wrong claim"), &mut seen)
+                .is_none()
+        );
+        assert!(seen.is_empty());
+
+        let unresolved =
+            admit_note_search_result(&request, response(None, "No size"), &mut seen).unwrap();
+        assert_eq!(unresolved.reported_size_bytes, None);
+        let exact =
+            admit_note_search_result(&request, response(Some(4096), "Exact claim"), &mut seen)
+                .unwrap();
+        assert_eq!(exact.file_hash, request.file_hash);
+        assert_eq!(exact.publisher_id, publisher);
+        assert_eq!(exact.reported_size_bytes, Some(4096));
+        assert_eq!(SocketAddr::V4(exact.reporter_endpoint), responder);
+        let mut relayed = response(Some(4096), "Changed text");
+        relayed.responder_addr = "192.0.2.11:4665".parse().unwrap();
+        assert!(admit_note_search_result(&request, relayed, &mut seen).is_none());
+        assert_eq!(seen.len(), 2);
+
+        let unknown_request = NotesSearchRequest {
+            file_size: 0,
+            ..request
+        };
+        let alternate = admit_note_search_result(
+            &unknown_request,
+            response(Some(8192), "Another claim"),
+            &mut seen,
         )
-        .expect("note");
-        assert_eq!(note.comment.as_deref(), Some("good"));
-        assert_eq!(note.rating, Some(4));
+        .unwrap();
+        assert_eq!(alternate.reported_size_bytes, Some(8192));
     }
 
     #[test]

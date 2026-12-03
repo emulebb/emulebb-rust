@@ -150,23 +150,47 @@ pub(in crate::ed2k_tcp) fn decode_request_sources_payload(
     }
 }
 
+#[derive(Debug)]
+pub(in crate::ed2k_tcp) enum SourceExchangeAnswerError {
+    Truncated(usize),
+    Rejected(anyhow::Error),
+}
+
+impl std::fmt::Display for SourceExchangeAnswerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Truncated(length) => {
+                write!(formatter, "short OP_ANSWERSOURCES2 payload {length}")
+            }
+            Self::Rejected(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for SourceExchangeAnswerError {}
+
 pub(in crate::ed2k_tcp) fn decode_answer_sources2_payload(
     payload: &[u8],
-) -> Result<(Ed2kHash, Vec<SourceExchangePeer>)> {
-    if payload.len() < 1 + 16 + 2 {
-        anyhow::bail!("short OP_ANSWERSOURCES2 payload {}", payload.len());
-    }
-    let version = payload[0];
+) -> Result<(Ed2kHash, Vec<SourceExchangePeer>), SourceExchangeAnswerError> {
+    let Some((&[version, hash @ ..], source_list)) = payload.split_first_chunk::<17>() else {
+        return Err(SourceExchangeAnswerError::Truncated(payload.len()));
+    };
+    // WHY: Stock ignores unknown versions after reading the file hash. Only
+    // supported versions require a source count and a matching record layout.
     if !(1..=ED2K_SOURCE_EXCHANGE2_VERSION).contains(&version) {
-        anyhow::bail!("unsupported OP_ANSWERSOURCES2 version {version}");
+        return Err(SourceExchangeAnswerError::Rejected(anyhow::anyhow!(
+            "unsupported OP_ANSWERSOURCES2 version {version}"
+        )));
     }
 
-    let file_hash = Ed2kHash(payload[1..17].try_into().unwrap());
-    let count = usize::from(u16::from_le_bytes([payload[17], payload[18]]));
-    let sources =
-        decode_source_exchange_entries(version, count, &payload[19..], "OP_ANSWERSOURCES2")?;
+    let Some((count, entries)) = source_list.split_first_chunk::<2>() else {
+        return Err(SourceExchangeAnswerError::Truncated(payload.len()));
+    };
+    let count = usize::from(u16::from_le_bytes(*count));
+    let sources = decode_source_exchange_entries(version, count, entries, "OP_ANSWERSOURCES2")
+        .map_err(SourceExchangeAnswerError::Rejected)?;
 
-    Ok((file_hash, sources))
+    Ok((Ed2kHash(hash), sources))
 }
 
 pub(in crate::ed2k_tcp) fn decode_answer_sources_payload(

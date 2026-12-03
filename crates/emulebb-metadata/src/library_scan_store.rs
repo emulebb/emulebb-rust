@@ -13,6 +13,7 @@ use crate::{MetadataStore, NativePath};
 pub struct MetadataRootScanWatermark {
     pub(crate) root_id: i64,
     pub(crate) watch_loss_revision: i64,
+    pub(crate) scan_revision: i64,
 }
 
 #[cfg(test)]
@@ -39,7 +40,7 @@ impl MetadataStore {
     pub fn shared_root_scan_watermark(&self, root: &Path) -> Result<MetadataRootScanWatermark> {
         let native = NativePath::from(root);
         Ok(self.connection()?.query_row(
-            "SELECT r.id,r.watch_loss_revision FROM shared_directory_roots r
+            "SELECT r.id,r.watch_loss_revision,r.scan_revision FROM shared_directory_roots r
              JOIN local_paths p ON p.id=r.path_id
              WHERE p.platform=?1 AND p.native_path=?2 AND r.enabled=1 AND r.deleted_at_s IS NULL",
             params![NativePath::platform(), native.storage_bytes()],
@@ -47,9 +48,20 @@ impl MetadataStore {
                 Ok(MetadataRootScanWatermark {
                     root_id: row.get(0)?,
                     watch_loss_revision: row.get(1)?,
+                    scan_revision: row.get(2)?,
                 })
             },
         )?)
+    }
+
+    /// Capture only an active, enabled watch whose durable loss needs repair.
+    pub fn watched_root_recovery_watermark(
+        &self,
+        id: i64,
+        root: &Path,
+    ) -> Result<MetadataRootScanWatermark> {
+        let conn = self.connection()?;
+        watched_root_recovery_watermark_on_connection(&conn, id, root)
     }
 
     /// Record one coalesced loss episode for an active immutable root ID.
@@ -63,4 +75,28 @@ impl MetadataStore {
             [id],
         )? == 1)
     }
+}
+
+pub(crate) fn watched_root_recovery_watermark_on_connection(
+    conn: &rusqlite::Connection,
+    id: i64,
+    root: &Path,
+) -> Result<MetadataRootScanWatermark> {
+    let native = NativePath::from(root);
+    conn.query_row(
+        "SELECT r.watch_loss_revision,r.scan_revision FROM shared_directory_roots r
+         JOIN local_paths p ON p.id=r.path_id
+         WHERE r.id=?1 AND p.platform=?2 AND p.native_path=?3
+           AND r.enabled=1 AND r.deleted_at_s IS NULL AND r.watch_enabled=1
+           AND r.scan_required=1 AND r.watch_loss_revision<9223372036854775807",
+        params![id, NativePath::platform(), native.storage_bytes()],
+        |row| {
+            Ok(MetadataRootScanWatermark {
+                root_id: id,
+                watch_loss_revision: row.get(0)?,
+                scan_revision: row.get(1)?,
+            })
+        },
+    )
+    .map_err(Into::into)
 }

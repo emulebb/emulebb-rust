@@ -37,12 +37,15 @@ mod aich_recovery;
 mod aich_request;
 pub use aich_cache::validate_aich_recovery_set;
 pub(crate) use aich_request::AichRecoveryPermit;
+pub use emulebb_metadata::Ed2kAichRootOrigin;
 pub(crate) use hashset::expected_md4_hash_count;
 pub use hashset::{validate_aich_part_hashes, validate_md4_hashset};
 mod aich_tree;
 mod aich_trust;
 mod block_bitmap;
 mod block_lease;
+pub use block_lease::Ed2kRarePartOpportunity;
+pub(crate) use block_lease::{DownloadPiecePreference, ED2K_RARE_PART_EVIDENCE_MAX_AGE};
 mod callback;
 mod catalog;
 mod category_cache;
@@ -55,6 +58,7 @@ mod completion_rehash;
 pub use completed_verification::CompletedOutputVerification;
 mod corruption_blackbox;
 mod credit_ledger;
+pub(crate) use credit_ledger::PeerCreditIdentity;
 mod file_accounting;
 mod file_statistics_publication;
 pub use file_accounting::Ed2kFileUploadStatistics;
@@ -78,6 +82,7 @@ mod inbound_admission;
 mod ingest;
 mod local_mutation;
 pub use local_mutation::StorageSpaceReservation;
+pub use local_mutation::capacity::{TransferPersistenceLimits, UploadReadPermit};
 pub use local_mutation::{LocalMutationError, read_result::RetainedRead};
 mod manifest;
 mod media_metadata;
@@ -122,7 +127,7 @@ pub use catalog::{
 pub(crate) use completion_rehash::mark_final_rehash_pending;
 pub use deliver::Ed2kDeliveryOutcome;
 use download_activity::{Ed2kDownloadActivity, Ed2kSourceActivity};
-pub use download_activity::{Ed2kLiveSource, Ed2kLiveSourceStats};
+pub use download_activity::{Ed2kLiveSource, Ed2kLiveSourceStats, Ed2kObservedSourceCounts};
 use download_coordinator::{
     DEFAULT_CONNECTION_WINDOW, DEFAULT_REASK_PACING_INTERVAL, Ed2kDownloadCoordinator,
 };
@@ -148,11 +153,11 @@ use manifest::Ed2kManifestCheckpointState;
 pub(crate) use manifest::expected_piece_length;
 pub use manifest::new_transfer_job;
 pub use model::{
-    ED2K_CALLBACK_TICKET_MAX_LIFETIME, Ed2kAichRootOrigin, Ed2kCallbackDispatchOutcome,
-    Ed2kCallbackDispatchPermit, Ed2kCallbackDownload, Ed2kCallbackReservation, Ed2kCallbackRoute,
-    Ed2kCallbackTicketError, Ed2kCallbackTicketId, Ed2kCallbackTicketRequest,
-    Ed2kDeliveryOwnership, Ed2kDeliveryState, Ed2kFileServingView, Ed2kLocalIngestSummary,
-    Ed2kPieceState, Ed2kResumeManifest, Ed2kSourceHint, Ed2kTransferJob, Ed2kTransferState,
+    ED2K_CALLBACK_TICKET_MAX_LIFETIME, Ed2kCallbackDispatchOutcome, Ed2kCallbackDispatchPermit,
+    Ed2kCallbackDownload, Ed2kCallbackReservation, Ed2kCallbackRoute, Ed2kCallbackTicketError,
+    Ed2kCallbackTicketId, Ed2kCallbackTicketRequest, Ed2kDeliveryOwnership, Ed2kDeliveryState,
+    Ed2kFileServingView, Ed2kLocalIngestSummary, Ed2kPieceState, Ed2kResumeManifest,
+    Ed2kSourceHint, Ed2kTransferJob, Ed2kTransferState,
 };
 pub(crate) use model::{
     Ed2kAichHashset, Ed2kCallbackClaim, Ed2kCallbackClaimError, Ed2kCallbackClaimToken,
@@ -359,6 +364,8 @@ pub struct Ed2kTransferRuntime {
     category_root_dirty: Arc<AtomicBool>,
     share_publication_failed: Arc<AtomicBool>,
     category_root_epoch_ready: Arc<Notify>,
+    #[cfg(test)]
+    file_request_eligibility_waiting: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Per-transfer lifecycle serialization for delivery, row removal, and
     /// destructive deletion. Unlike the manifest IO lock this may be held
     /// across slow filesystem work without delaying unrelated manifest reads.
@@ -374,6 +381,8 @@ pub struct Ed2kTransferRuntime {
     aich_requests: aich_request::AichRequestRegistry,
     /// Each salvage worker owns up to one full eD2K part of retained bytes.
     aich_salvage_workers: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    aich_salvage_worker_gate: StdMutex<Option<salvage::SalvageWorkerGate>>,
     next_download_block_lease_id: Arc<AtomicU64>,
     /// Cached read+write payload handles, one per transfer with active piece
     /// writes, so the per-block download path does not re-open the piece
@@ -475,16 +484,12 @@ pub struct Ed2kTransferRuntime {
     ich_enabled: AtomicBool,
     /// Per-runtime test probe, incremented before attempting to open a raw part.
     #[cfg(test)]
-    raw_part_read_attempts: AtomicUsize,
+    raw_part_read_attempts: Arc<AtomicUsize>,
     /// In-memory client ban store (eMule `CClientList` ban lists), keyed by IP +
     /// user hash with a 4h `CLIENTBANTIME` TTL. Shared with the inbound listener,
     /// the download driver, the UDP reask runtime, and core via this runtime's
     /// `Arc`. Not persisted across restart, matching the master.
     ban_store: Arc<crate::ban_store::BanStore>,
-    /// Cross-reconnect `(IPv4, advertised TCP port) -> user hash` history with
-    /// the master's two-hour `KEEPTRACK_TIME` lifetime. Listener sessions share
-    /// this process-local store so reconnecting cannot reset identity history.
-    tracked_client_identities: Arc<crate::tracked_client_identity::TrackedClientIdentityStore>,
     /// Per-transfer corruption blackbox (eMule `CCorruptionBlackBox`), keyed by
     /// file hash: which sender IP wrote which byte ranges, credited/debited by
     /// AICH block verdicts, evaluated for the 32%-corrupt-share ban. In-memory
@@ -828,7 +833,10 @@ impl Ed2kTransferRuntime {
             metadata,
             upload_queue_config_from_policy(&config.upload_queue),
             config.download_limit_bytes_per_sec,
-            download_coordinator_config_from_policy(config),
+            (
+                download_coordinator_config_from_policy(config),
+                config.persistence_limits,
+            ),
             defer_completed_catalog,
         )
     }
@@ -864,7 +872,7 @@ impl Ed2kTransferRuntime {
             metadata,
             upload_queue_config,
             download_limit_bytes_per_sec,
-            coordinator_config,
+            (coordinator_config, TransferPersistenceLimits::default()),
             false,
         )
     }
@@ -874,7 +882,10 @@ impl Ed2kTransferRuntime {
         metadata: MetadataStore,
         upload_queue_config: Ed2kUploadQueueConfig,
         download_limit_bytes_per_sec: u64,
-        coordinator_config: Ed2kDownloadCoordinatorConfig,
+        (coordinator_config, persistence_limits): (
+            Ed2kDownloadCoordinatorConfig,
+            TransferPersistenceLimits,
+        ),
         defer_completed_catalog: bool,
     ) -> Result<Self> {
         fs::create_dir_all(root_dir).with_context(|| {
@@ -893,7 +904,9 @@ impl Ed2kTransferRuntime {
         let category_root_dirty = Arc::new(AtomicBool::new(false));
         let share_publication_failed = Arc::new(AtomicBool::new(false));
         let stripes = Arc::new(std::sync::Mutex::new(catalog::ShareStripes::default()));
-        let local_mutations = Arc::new(local_mutation::LocalMutationRegistry::default());
+        let local_mutations = Arc::new(local_mutation::LocalMutationRegistry::new(
+            persistence_limits,
+        ));
         let manifest_cache = Arc::new(Mutex::new(resident_table::ResidentCache::new(Arc::clone(
             &local_mutations.residents,
         ))?));
@@ -922,9 +935,11 @@ impl Ed2kTransferRuntime {
         // hand a no-request repeat-offender straight to the shared ban list
         // (RUST-PAR-020 U-GAP3, mirroring `client->Ban(...)`, UploadQueue.cpp:1640).
         let ban_store = Arc::new(crate::ban_store::BanStore::new());
-        let tracked_client_identities =
-            Arc::new(crate::tracked_client_identity::TrackedClientIdentityStore::new());
         let mut upload_queue_state = Ed2kUploadQueueState::new(upload_queue_config);
+        let peer_browse = crate::ed2k_tcp::PeerBrowseRegistry::with_store(
+            metadata.clone(),
+            Arc::clone(&ban_store),
+        );
         upload_queue_state.set_ban_store(Arc::clone(&ban_store));
         upload_queue_state.set_shared_catalog(&shared_catalog);
         let runtime = Self {
@@ -951,12 +966,16 @@ impl Ed2kTransferRuntime {
             category_root_dirty,
             share_publication_failed,
             category_root_epoch_ready: Arc::new(Notify::new()),
+            #[cfg(test)]
+            file_request_eligibility_waiting: StdMutex::new(None),
             lifecycle_locks: Arc::new(StdMutex::new(HashMap::new())),
             manifest_cache,
             manifest_checkpoint_state: checkpoint_state,
             download_block_leases: block_lease::DownloadBlockLeaseRegistry::default(),
             aich_requests: aich_request::AichRequestRegistry::default(),
             aich_salvage_workers: Arc::new(tokio::sync::Semaphore::new(2)),
+            #[cfg(test)]
+            aich_salvage_worker_gate: StdMutex::new(None),
             next_download_block_lease_id: Arc::new(AtomicU64::new(1)),
             payload_handles: Arc::new(StdMutex::new(HashMap::new())),
             source_exchange: SourceExchangeState::default(),
@@ -992,14 +1011,13 @@ impl Ed2kTransferRuntime {
             shared_source_invalidations: Ed2kSharedSourceInvalidationSignal::default(),
             credit_system_enabled: AtomicBool::new(true),
             shared_files_visibility: AtomicU8::new(SharedFilesVisibility::Everyone as u8),
-            peer_browse: crate::ed2k_tcp::PeerBrowseRegistry::default(),
+            peer_browse,
             known_server_ports: parking_lot::RwLock::default(),
             browse_catalog_reads: tokio::sync::Semaphore::new(2),
             ich_enabled: AtomicBool::new(true),
             #[cfg(test)]
-            raw_part_read_attempts: AtomicUsize::new(0),
+            raw_part_read_attempts: Arc::new(AtomicUsize::new(0)),
             ban_store,
-            tracked_client_identities,
             corruption_blackbox: Arc::new(StdMutex::new(HashMap::new())),
         };
         // Credit aging on startup: drop peer credit rows last seen > 150 days ago
@@ -1017,15 +1035,6 @@ impl Ed2kTransferRuntime {
     #[must_use]
     pub fn ban_store(&self) -> Arc<crate::ban_store::BanStore> {
         Arc::clone(&self.ban_store)
-    }
-
-    /// Shared cross-reconnect client identity history used by the ED2K listener
-    /// and the core maintenance loop.
-    #[must_use]
-    pub fn tracked_client_identities(
-        &self,
-    ) -> Arc<crate::tracked_client_identity::TrackedClientIdentityStore> {
-        Arc::clone(&self.tracked_client_identities)
     }
 
     /// Hold one live ED2K peer connection in the per-IP registry. The returned

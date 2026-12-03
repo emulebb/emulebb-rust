@@ -1,0 +1,38 @@
+//! Machine-readable native REST error vocabulary.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    InvalidArgument,
+    Unauthorized,
+    MethodNotAllowed,
+    NotFound,
+    InvalidState,
+    Conflict,
+    DownloadConflict,
+    LocalContentChoiceRequired,
+    RootConflict,
+    RootManaged,
+    InternalError,
+    CategoryNameConflict,
+    TagNameConflict,
+    ServiceBusy,
+    EmuleUnavailable,
+    EmuleError,
+    PersistenceBusy,
+    PersistenceClosing,
+    PersistenceTooLarge,
+    PersistenceFailed,
+    PersistenceUnavailable,
+    PersistenceCommitted,
+    SettingsConflict,
+    SettingsRevisionExhausted,
+    PayloadTooLarge,
+    ServerExists,
+    CursorExpired,
+    DownloadCompleted,
+    DownloadUnavailable,
+    DownloadFailed,
+    OutputMissing,
+    OutputDamaged,
+}

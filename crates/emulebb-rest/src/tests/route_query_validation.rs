@@ -1,5 +1,75 @@
 use crate::rest_test_support::*;
 
+#[tokio::test]
+async fn known_peer_cursor_keeps_id_order_and_normalizes_the_filter() {
+    let index = FileIndex::in_memory().unwrap();
+    let metadata = index.metadata_store();
+    let now = chrono::Utc::now().timestamp();
+    let hash = [0xab; 16];
+    let remember = |hash, port, at| {
+        metadata
+            .observe_browse_peer(
+                hash,
+                std::net::SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), port),
+                true,
+                at,
+            )
+            .unwrap()
+    };
+    let first = remember(hash, 4661, now);
+    let second = remember(hash, 4662, now);
+    remember([1; 16], 4663, now);
+    let app = router(
+        Arc::new(EmulebbCore::new_in_memory("test", index).unwrap()),
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let (_, page) = request(
+        &app,
+        "GET",
+        &format!("/api/v1/peers?limit=1&userHash={}", hex::encode_upper(hash)),
+        None,
+    )
+    .await;
+    assert_eq!(page["data"][0]["id"], second.to_string());
+    assert_eq!(page["meta"]["hasMore"], true);
+    let cursor = page["meta"]["nextCursor"].as_str().unwrap();
+    assert_eq!(remember(hash, 4661, now + 1), first);
+    remember(hash, 4664, now + 2);
+    let (_, continued) = request(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/peers?limit=1&userHash={}&cursor={cursor}",
+            hex::encode(hash)
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(continued["data"][0]["id"], first.to_string());
+    assert_eq!(continued["meta"]["nextCursor"], Value::Null);
+    assert_eq!(continued["meta"]["hasMore"], false);
+    assert_eq!(
+        request(&app, "GET", &format!("/api/v1/peers?cursor={cursor}"), None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let browse = format!("/api/v1/peers/{second}/browse-snapshot");
+    assert_eq!(
+        request(&app, "GET", &format!("{browse}?offset=100000"), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, error) = request(&app, "GET", &format!("{browse}?offset=100001"), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["details"]["constraint"], "0..100000");
+}
+
 async fn query_error_value(uri: &str) -> (StatusCode, Value) {
     let response = test_router()
         .oneshot(

@@ -27,7 +27,7 @@ use crate::{
     port_test::{PortTestRegistration, PortTestRegistry},
 };
 
-use super::super::browse::{BrowseIdentity, BrowsePeer, read_ready_packet};
+use super::super::browse::{BrowseIdentity, read_ready_packet};
 use super::super::codec::{
     decode_aich_recovery_answer_payload, decode_aich_recovery_request_payload,
     decode_exact_file_hash_payload, decode_optional_file_hash_payload, encode_aich_recovery_answer,
@@ -50,20 +50,22 @@ use super::super::hello::{
     decode_emule_info_profile, decode_hello_answer_profile, decode_hello_profile,
     encode_emule_info_answer, encode_hello_request_with_share_policy,
 };
-use super::super::identity::{Ed2kPeerSecureIdentState, begin_secure_ident_probe};
+use super::super::identity::{Ed2kPeerSecureIdentState, begin_persisted_secure_ident_probe};
+use super::super::obfuscation::should_obfuscate_client_udp;
 use super::super::{
-    ED2K_CONNECTION_IDLE_TIMEOUT, Ed2kHelloIdentity, Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher,
-    Ed2kSecureIdent, Ed2kTransport, FirewallCheckUdpRequest, KadHelloIdentityState, OP_AICHANSWER,
-    OP_AICHFILEHASHREQ, OP_AICHREQUEST, OP_ASKSHAREDDENIEDANS, OP_ASKSHAREDDIRS,
-    OP_ASKSHAREDDIRSANS, OP_ASKSHAREDFILES, OP_ASKSHAREDFILESANSWER, OP_ASKSHAREDFILESDIR,
-    OP_ASKSHAREDFILESDIRANS, OP_BUDDYPING, OP_BUDDYPONG, OP_CALLBACK, OP_CANCELTRANSFER,
-    OP_CHANGE_CLIENT_ID, OP_CHANGE_SLOT, OP_CHATCAPTCHAREQ, OP_CHATCAPTCHARES, OP_EDONKEYPROT,
-    OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_END_OF_DOWNLOAD, OP_FILEDESC,
-    OP_FWCHECKUDPREQ, OP_HASHSETREQUEST, OP_HASHSETREQUEST2, OP_HELLO, OP_HELLOANSWER,
-    OP_KAD_FWTCPCHECK_ACK, OP_MESSAGE, OP_MULTIPACKET, OP_MULTIPACKET_EXT, OP_MULTIPACKET_EXT2,
-    OP_OUTOFPARTREQS, OP_PEERCACHE_ACK, OP_PEERCACHE_ANSWER, OP_PEERCACHE_QUERY, OP_PORTTEST,
-    OP_PREVIEWANSWER, OP_PUBLICIP_ANSWER, OP_PUBLICIP_REQ, OP_PUBLICKEY, OP_QUEUERANK,
-    OP_QUEUERANKING, OP_REASKCALLBACKTCP, OP_REQUESTFILENAME, OP_REQUESTPARTS, OP_REQUESTPARTS_I64,
+    ED2K_CONNECTION_IDLE_TIMEOUT, EMULE_CRYPT_SUPPORTS, Ed2kHelloIdentity,
+    Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher, Ed2kSecureIdent, Ed2kTransport,
+    FirewallCheckUdpRequest, KadHelloIdentityState, OP_AICHANSWER, OP_AICHFILEHASHREQ,
+    OP_AICHREQUEST, OP_ASKSHAREDDENIEDANS, OP_ASKSHAREDDIRS, OP_ASKSHAREDDIRSANS,
+    OP_ASKSHAREDFILES, OP_ASKSHAREDFILESANSWER, OP_ASKSHAREDFILESDIR, OP_ASKSHAREDFILESDIRANS,
+    OP_BUDDYPING, OP_BUDDYPONG, OP_CALLBACK, OP_CANCELTRANSFER, OP_CHANGE_CLIENT_ID,
+    OP_CHANGE_SLOT, OP_CHATCAPTCHAREQ, OP_CHATCAPTCHARES, OP_EDONKEYPROT, OP_EMULEINFO,
+    OP_EMULEINFOANSWER, OP_EMULEPROT, OP_END_OF_DOWNLOAD, OP_FILEDESC, OP_FWCHECKUDPREQ,
+    OP_HASHSETREQUEST, OP_HASHSETREQUEST2, OP_HELLO, OP_HELLOANSWER, OP_KAD_FWTCPCHECK_ACK,
+    OP_MESSAGE, OP_MULTIPACKET, OP_MULTIPACKET_EXT, OP_MULTIPACKET_EXT2, OP_OUTOFPARTREQS,
+    OP_PEERCACHE_ACK, OP_PEERCACHE_ANSWER, OP_PEERCACHE_QUERY, OP_PORTTEST, OP_PREVIEWANSWER,
+    OP_PUBLICIP_ANSWER, OP_PUBLICIP_REQ, OP_PUBLICKEY, OP_QUEUERANK, OP_QUEUERANKING,
+    OP_REASKCALLBACKTCP, OP_REQUESTFILENAME, OP_REQUESTPARTS, OP_REQUESTPARTS_I64,
     OP_REQUESTPREVIEW, OP_REQUESTSOURCES, OP_REQUESTSOURCES2, OP_SECIDENTSTATE, OP_SETREQFILEID,
     OP_SIGNATURE, OP_STARTUPLOADREQ, enrich_hello_identity,
 };
@@ -75,10 +77,10 @@ pub(in crate::ed2k_tcp) mod upload_payload;
 pub(in crate::ed2k_tcp) mod upload_queue;
 
 use shared_file::{
-    PeerFileRequestCapabilities, SourceExchangeResponseThrottle, handle_aich_file_hash_request,
-    handle_hashset_request, handle_hashset_request2, handle_multipacket_ext2_request,
-    handle_multipacket_request, handle_request_filename, handle_set_req_file_id,
-    handle_source_request,
+    PeerFileRequestCapabilities, SourceExchangeRequester, SourceExchangeResponseThrottle,
+    handle_aich_file_hash_request, handle_hashset_request, handle_hashset_request2,
+    handle_multipacket_ext2_request, handle_multipacket_request, handle_request_filename,
+    handle_set_req_file_id, handle_source_request,
 };
 use upload_payload::{UploadPayloadOutcome, UploadPayloadRequest, serve_upload_payload};
 use upload_queue::{ListenerQueuePoll, ListenerUploadQueue};
@@ -155,6 +157,7 @@ pub(in crate::ed2k_tcp) struct Ed2kConnectionContext<'a> {
     pub(in crate::ed2k_tcp) port_test_registry: &'a PortTestRegistry,
     /// Dispatcher used when this peer relays an authorized Kad callback.
     pub(in crate::ed2k_tcp) callback_sessions: super::Ed2kCallbackSessionHandle,
+    pub(in crate::ed2k_tcp) cancel: &'a tokio_util::sync::CancellationToken,
 }
 
 pub(in crate::ed2k_tcp) async fn handle_connection(
@@ -173,6 +176,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         buddy_registry,
         port_test_registry,
         callback_sessions,
+        cancel,
     } = context;
     let kad_udp_port = dht
         .bind_addr()
@@ -190,17 +194,20 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         tcp_port: ports.tcp,
         ..hello_identity
     };
-    let response_identity = enrich_hello_identity(
-        response_identity,
-        server_state,
-        kad_firewall,
-        KadHelloIdentityState {
-            running: dht.is_running(),
-            connected: dht.has_had_contact(),
-            public_ip: dht.public_ip_for_udp_keys(),
-        },
-    )
-    .await;
+    let response_identity = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(()),
+        identity = enrich_hello_identity(
+            response_identity,
+            server_state,
+            kad_firewall,
+            KadHelloIdentityState {
+                running: dht.is_running(),
+                connected: dht.has_had_contact(),
+                public_ip: dht.public_ip_for_udp_keys(),
+            },
+        ) => identity,
+    };
     let established_context = Ed2kEstablishedPeerContext {
         dht: dht.clone(),
         kad_firewall: Arc::clone(kad_firewall),
@@ -217,12 +224,18 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             dump_ed2k_tcp_listener_meta(peer_addr, None, "tcp_accept", || {
                 format!("local_addr={local_addr}")
             });
-            let transport = match tokio::time::timeout(
-                ED2K_CONNECTION_IDLE_TIMEOUT,
-                Ed2kTransport::accept(stream, hello_identity.user_hash),
-            )
-            .await
-            {
+            let obfuscation_user_hash = (hello_identity.connect_options & EMULE_CRYPT_SUPPORTS
+                != 0)
+                .then_some(hello_identity.user_hash);
+            let handshake = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(()),
+                result = tokio::time::timeout(
+                    ED2K_CONNECTION_IDLE_TIMEOUT,
+                    Ed2kTransport::accept(stream, obfuscation_user_hash),
+                ) => result,
+            };
+            let transport = match handshake {
                 Ok(Ok(transport)) => transport,
                 Ok(Err(error)) => {
                     dump_ed2k_tcp_listener_meta(peer_addr, None, "accept_failed", || {
@@ -302,6 +315,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         });
     }
     let mut peer_secure_ident = Ed2kPeerSecureIdentState::default();
+    peer_secure_ident.server_state = Some(Arc::clone(server_state));
     let mut browse_peer = None;
     let mut requested_file_hash: Option<Ed2kHash> = None;
     let mut source_exchange_throttle = SourceExchangeResponseThrottle::default();
@@ -343,7 +357,6 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     // later changed HELLO on an already-bound session.
     if let Some(grant) = pending_promoted_grant.as_ref() {
         peer_upload_identity = grant.peer.clone();
-        peer_upload_identity.should_crypt = transport.mode.is_obfuscated();
     }
 
     // Every outbound peer session announces itself before entering the shared
@@ -354,14 +367,20 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             &response_identity,
             !transfer_runtime.advertises_shared_files(),
         );
-        if let Err(error) = transport
-            .write_all_diagnostic("listener", peer_addr, "hello_request", &hello_packet)
-            .await
-        {
+        let hello = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            result = transport.write_all_diagnostic(
+                "listener", peer_addr, "hello_request", &hello_packet,
+            ) => Some(result),
+        };
+        if !matches!(hello, Some(Ok(()))) {
+            drop(transport);
             if let Some(grant) = pending_promoted_grant.take() {
                 transfer_runtime.release_upload_session(&grant.handle).await;
             }
-            return Err(error)
+            return hello
+                .unwrap_or(Ok(()))
                 .with_context(|| format!("failed to send OP_HELLO to outbound peer {peer_addr}"));
         }
     }
@@ -382,7 +401,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     let handshake_deadline = last_packet_at + ED2K_CONNECTION_IDLE_TIMEOUT;
     let mut pre_establishment_frames = 0_usize;
     let mut pre_establishment_bytes = 0_usize;
-    let result: Result<()> = async {
+    let result: Result<()> = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ok(()),
+        result = async {
         loop {
         let now = tokio::time::Instant::now();
         if buddy_hold.as_ref().is_some_and(|hold| hold.liveness.receive_deadline() <= now) {
@@ -542,13 +564,13 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     },
                     transfer_runtime,
                     peer_addr,
-                    transport.mode.is_obfuscated(),
+                    response_identity.connect_options,
                     &hello_profile,
                 ) {
                     break Ok(());
                 }
                 peer_identity = EstablishedPeerIdentity::from_hello(&hello_profile);
-                let peer = BrowsePeer::from_hello(&hello_profile);
+                let peer = transport.browse.negotiate_hello(&hello_profile);
                 peer.bind(transfer_runtime, hello_profile.identity.user_hash, peer_addr, &mut transport.browse.session);
                 browse_peer = Some(peer);
                 session_phase = PeerSessionPhase::Established;
@@ -657,11 +679,11 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     }
                     Ed2kUploadCallbackClaim::NotMatched => false,
                 };
-                // SUI level + our HighID IP for V1/V2 outbound signature selection.
                 peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
-                peer_secure_ident.our_external_ip = reachability.get();
-                if hello_profile.supports_secure_ident && !peer_secure_ident.requested_peer_key {
-                    let request = begin_secure_ident_probe(&mut peer_secure_ident);
+                if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
+                    let request = begin_persisted_secure_ident_probe(
+                        &mut peer_secure_ident, transfer_runtime, peer_upload_identity.user_hash,
+                    );
                     transport
                         .write_all_diagnostic(
                             "listener",
@@ -693,7 +715,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     let mut connection_state = DownloadConnectionState::from_inbound_hello(
                         &hello_profile,
                         &peer_secure_ident,
-                        peer_secure_ident.requested_peer_key,
+                        peer_secure_ident.challenge_for.is_some(),
                     );
                     let mut file_index = 0_usize;
                     while let Some(download) = callback_session.current().map_err(|error| {
@@ -740,20 +762,20 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                                 Ed2kPeerDownloadOutcome::FileNotFound
                             }
                             AcceptedFileProbeOutcome::Available(prepared) => {
-                                let execution_token = if let Some(owner) = pending.as_mut() {
+                                let (execution_token, opportunity) = if let Some(owner) = pending.as_mut() {
                                     owner.publish(crate::ed2k_transfer::Ed2kCallbackPreparationOutcome::Available(prepared.availability().clone()))?;
                                     match owner.admit(transfer_runtime).await? {
-                                        Some(token) => token,
+                                        Some(admission) => admission,
                                         None => {
-                                            let (_, connection) = prepared.into_session(false);
+                                            let (_, connection) = prepared.into_session(false, None);
                                             connection_state = connection;
                                             return Ok(Some(Ed2kPeerDownloadOutcome::NoNeededParts));
                                         }
                                     }
-                                } else { download.job_token };
+                                } else { (download.job_token, None) };
                                 debug!(peer = %peer_addr, parts = prepared.availability().available_parts.len(),
                                     "prepared ticketed callback availability");
-                                let (prepared_state, connection) = prepared.into_session(true);
+                                let (prepared_state, connection) = prepared.into_session(true, opportunity);
                                 connection_state = connection;
                             drive_download_session(DownloadSessionOptions {
                             dispatcher: &mut transport,
@@ -768,7 +790,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             send_initial_requests: true,
                             source_exchange_allowed: true,
                             initial_hello_complete: true,
-                            initial_secure_ident_started: peer_secure_ident.requested_peer_key,
+                            initial_secure_ident_started: peer_secure_ident.challenge_for.is_some(),
                             peer_user_hash: Some(hello_profile.identity.user_hash),
                             peer_connect_options: Some(hello_profile.connect_options),
                             connection_state: Some(&mut connection_state),
@@ -839,13 +861,13 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     },
                     transfer_runtime,
                     peer_addr,
-                    transport.mode.is_obfuscated(),
+                    response_identity.connect_options,
                     &hello_profile,
                 ) {
                     break Ok(());
                 }
                 peer_identity = EstablishedPeerIdentity::from_hello(&hello_profile);
-                let peer = BrowsePeer::from_hello(&hello_profile);
+                let peer = transport.browse.negotiate_hello(&hello_profile);
                 peer.bind(transfer_runtime, hello_profile.identity.user_hash, peer_addr, &mut transport.browse.session);
                 browse_peer = Some(peer);
                 session_phase = PeerSessionPhase::Established;
@@ -867,9 +889,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     break Ok(());
                 }
                 peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
-                peer_secure_ident.our_external_ip = reachability.get();
-                if hello_profile.supports_secure_ident && !peer_secure_ident.requested_peer_key {
-                    let request = begin_secure_ident_probe(&mut peer_secure_ident);
+                if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
+                    let request = begin_persisted_secure_ident_probe(
+                        &mut peer_secure_ident, transfer_runtime, peer_upload_identity.user_hash,
+                    );
                     transport
                         .write_all_diagnostic(
                             "listener",
@@ -887,7 +910,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 if let Some(requested) = handle_multipacket_request(
                     transfer_runtime,
                     &mut transport,
-                    peer_addr,
+                    SourceExchangeRequester::new(peer_addr, &peer_upload_identity),
                     packet.opcode,
                     &packet.payload,
                     peer_supports_aich,
@@ -906,7 +929,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 if let Some(requested) = handle_multipacket_ext2_request(
                     transfer_runtime,
                     &mut transport,
-                    peer_addr,
+                    SourceExchangeRequester::new(peer_addr, &peer_upload_identity),
                     &packet.payload,
                     file_request_capabilities,
                     &mut upload_queue.requester_file_state,
@@ -1119,7 +1142,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 requested_file_hash = handle_source_request(
                     transfer_runtime,
                     &mut transport,
-                    peer_addr,
+                    SourceExchangeRequester::new(peer_addr, &peer_upload_identity),
                     packet.opcode,
                     &packet.payload,
                     upload_queue.requester_file_state.as_ref(),
@@ -1128,7 +1151,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 .await?;
             }
             (OP_EMULEPROT, OP_AICHFILEHASHREQ) => {
-                requested_file_hash = handle_aich_file_hash_request(
+                handle_aich_file_hash_request(
                     transfer_runtime,
                     &mut transport,
                     peer_addr,
@@ -1166,31 +1189,18 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     }
                 }
             }
-            (OP_EMULEPROT, OP_EMULEINFO) => {
-                debug!(
-                    "received eMule OP_EMULEINFO from {peer_addr} transport={}",
-                    transport.mode.as_str()
-                );
-                // Capture the peer's advertised eD2k UDP version + port so a later
-                // UDP reask reply (OP_REASKACK) can gate its leading partstatus on
-                // the peer's udp_version, mirroring eMule's GetUDPVersion() > 3.
+            (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
                 if let Ok(profile) = decode_emule_info_profile(&packet.payload) {
+                    transport.browse.observe_emule_info(&profile, browse_peer.as_mut());
                     peer_extended_requests.apply_info(&profile);
+                    profile.apply_upload_info(
+                        &mut peer_upload_identity,
+                        peer_extended_requests,
+                        &mut peer_accept_comment_version,
+                    );
                     if let Some(secure_ident) = profile.secure_ident {
                         peer_secure_ident.peer_sec_ident = secure_ident;
                         peer_supports_secure_ident = secure_ident != 0;
-                    }
-                    peer_upload_identity.udp_version = profile.udp_version;
-                    if peer_upload_identity.udp_port.is_none() && profile.udp_port != 0 {
-                        peer_upload_identity.udp_port = Some(profile.udp_port);
-                    }
-                    profile.apply_upload_version(&mut peer_upload_identity);
-                    peer_upload_identity.is_emule_client = true;
-                    // OP_EMULEINFO can also advertise comment acceptance (oracle
-                    // BaseClient.cpp ProcessMuleInfoPacket m_byAcceptCommentVer);
-                    // honour it without downgrading a higher hello-advertised one.
-                    if profile.accepts_comments && peer_accept_comment_version == 0 {
-                        peer_accept_comment_version = 1;
                     }
                 } else {
                     valid_buddy_activity = false;
@@ -1198,29 +1208,12 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 let _ = upload_queue
                     .refresh_peer_state(transfer_runtime, &peer_upload_identity)
                     .await;
-                let reply = encode_emule_info_answer(reachability.advertised_udp_port(kad_udp_port));
-                transport
-                    .write_all_diagnostic("listener", peer_addr, "emule_info_answer", &reply)
-                    .await
-                    .with_context(|| format!("failed to send OP_EMULEINFOANSWER to {peer_addr}"))?;
-            }
-            (OP_EMULEPROT, OP_EMULEINFOANSWER) => {
-                debug!(
-                    "received eMule OP_EMULEINFOANSWER from {peer_addr} transport={}",
-                    transport.mode.as_str()
-                );
-                if let Ok(profile) = decode_emule_info_profile(&packet.payload) {
-                    peer_extended_requests.apply_info(&profile);
-                    if let Some(secure_ident) = profile.secure_ident {
-                        peer_secure_ident.peer_sec_ident = secure_ident;
-                        peer_supports_secure_ident = secure_ident != 0;
-                    }
-                    profile.apply_upload_version(&mut peer_upload_identity);
-                    let _ = upload_queue
-                        .refresh_peer_state(transfer_runtime, &peer_upload_identity)
-                        .await;
-                } else {
-                    valid_buddy_activity = false;
+                if packet.opcode == OP_EMULEINFO {
+                    let reply = encode_emule_info_answer(reachability.advertised_udp_port(kad_udp_port));
+                    transport
+                        .write_all_diagnostic("listener", peer_addr, "emule_info_answer", &reply)
+                        .await
+                        .with_context(|| format!("failed to send OP_EMULEINFOANSWER to {peer_addr}"))?;
                 }
             }
             (OP_EMULEPROT, OP_SECIDENTSTATE) => {
@@ -1229,6 +1222,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     peer_addr,
                     secure_ident,
                     &mut peer_secure_ident,
+                    transfer_runtime,
+                    peer_upload_identity.user_hash,
                     &packet.payload,
                 )
                 .await?;
@@ -1251,12 +1246,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     &mut peer_secure_ident,
                     &mut peer_upload_identity,
                     transfer_runtime,
-                    super::super::identity::secure_ident_receiver_ipv4(
-                        &response_identity,
-                        transport.stream.local_addr().ok(),
-                    ),
                     &packet.payload,
-                );
+                ).await;
                 let _ = upload_queue
                     .refresh_peer_state(transfer_runtime, &peer_upload_identity)
                     .await;
@@ -1535,9 +1526,11 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             hold.liveness.record_received(last_packet_at);
         }
         }
-    }
-    .await;
+    } => result,
+    };
 
+    // Close the P2P transport before awaiting local upload/buddy bookkeeping.
+    drop(transport);
     if let Some(grant) = pending_promoted_grant.take() {
         transfer_runtime.release_upload_session(&grant.handle).await;
     }
@@ -1739,7 +1732,7 @@ fn upload_peer_identity_from_hello(
         // peers, but it is not guaranteed to follow every HELLO exchange.
         udp_version: profile.misc_options1.udp_version,
         should_crypt: false,
-        user_hash: Some(remote_hello.user_hash),
+        user_hash: (remote_hello.user_hash != [0; 16]).then_some(remote_hello.user_hash),
         client_id: Some(remote_hello.client_id),
         server_endpoint: remote_hello.server_endpoint,
         friend_slot: false,
@@ -1788,7 +1781,7 @@ pub(in crate::ed2k_tcp) fn apply_peer_hello_profile(
     state: PeerHelloStateRefs<'_>,
     transfer_runtime: &Ed2kTransferRuntime,
     peer_addr: SocketAddr,
-    should_crypt: bool,
+    local_connect_options: u8,
     profile: &DecodedHelloProfile,
 ) -> bool {
     let peer_ban_ip = match peer_addr {
@@ -1816,25 +1809,7 @@ pub(in crate::ed2k_tcp) fn apply_peer_hello_profile(
         return false;
     }
 
-    if let Some(peer_ip) = peer_ban_ip
-        && transfer_runtime.tracked_client_identities().observe(
-            peer_ip,
-            profile.identity.tcp_port,
-            profile.identity.user_hash,
-        ) == crate::tracked_client_identity::TrackedClientIdentityObservation::Changed
-    {
-        transfer_runtime.ban_client(Some(peer_ip), Some(profile.identity.user_hash));
-        crate::ed2k_transfer::diag_bad_peer::identity_userhash_changed_tracked(
-            &peer_addr.to_string(),
-            Some(profile.identity.user_hash),
-        );
-        debug!(
-            "banning {peer_addr}: user hash changed across reconnect for advertised TCP port {}",
-            profile.identity.tcp_port
-        );
-        return false;
-    }
-
+    // WHY: Distinct peers behind NAT may share an observed IP and advertised port.
     *state.bound_user_hash = Some(profile.identity.user_hash);
     *state.supports_aich = profile.supports_aich;
     *state.supports_secure_ident = profile.supports_secure_ident;
@@ -1866,8 +1841,8 @@ pub(in crate::ed2k_tcp) fn apply_peer_hello_profile(
         .stock_software
         .retain_negotiated_info(previous_identity.stock_software);
     state.upload_identity.firewall_context = previous_identity.firewall_context;
-    // Obfuscate UDP reasks to peers whose TCP session is obfuscated.
-    state.upload_identity.should_crypt = should_crypt;
+    state.upload_identity.should_crypt =
+        should_obfuscate_client_udp(local_connect_options, profile.connect_options);
     state.upload_identity.banned = false;
     true
 }

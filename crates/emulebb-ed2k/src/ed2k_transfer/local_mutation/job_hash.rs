@@ -118,6 +118,7 @@ impl transfer::Ed2kTransferRuntime {
         hashes: Vec<[u8; 16]>,
     ) -> Result<()> {
         let mut input = Some(hashes);
+        let mut priority = None;
         loop {
             let capacity_revision = self.local_mutations.capacity_revision();
             let submitted = self.local_mutations.submit_md4_hashes(
@@ -127,7 +128,10 @@ impl transfer::Ed2kTransferRuntime {
                 self.lock_manifest(token).await,
             );
             match submitted {
-                Ok(receipt) => return receipt.await.map_err(|_| LocalMutationError::Unknown)?,
+                Ok(receipt) => {
+                    drop(priority.take());
+                    return receipt.await.map_err(|_| LocalMutationError::Unknown)?;
+                }
                 Err(error)
                     if matches!(
                         error.downcast_ref::<LocalMutationError>(),
@@ -135,7 +139,7 @@ impl transfer::Ed2kTransferRuntime {
                     ) =>
                 {
                     self.local_mutations
-                        .wait_for_completion(capacity_revision)
+                        .wait_for_durable_capacity(capacity_revision, &mut priority)
                         .await?
                 }
                 Err(error) => return Err(error),

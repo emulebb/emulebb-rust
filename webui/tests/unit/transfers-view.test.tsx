@@ -1,14 +1,94 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/preact";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { RestClient, RestError, type DownloadSummary } from "../../src/api";
-import { DownloadsView } from "../../src/views";
+import { DownloadsView, FriendsView } from "../../src/views";
 
 afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
+it("reads and filters an offline peer's stored browse before queueing a file", async () => {
+  const client = new RestClient();
+  const hash = "11".repeat(16);
+  const peer = { id: "3", userHash: hash, endpoint: "192.0.2.20:4662", friendName: null,
+    connected: false, browseAvailable: false, lastSeenAt: 100, lastAttemptAt: 150,
+    lastAttemptStatus: "timeout", lastSuccessfulAt: 120 };
+  const file = { fileHash: hash, displayName: "Canary.bin", sizeBytes: 12, directory: "Samples" };
+  const get = vi.spyOn(client, "get").mockResolvedValue({ files: [file], total: 1, offset: 0, savedAt: 120 });
+  const getPage = vi.spyOn(client, "getPage").mockImplementation(async (path) => {
+    const continued = path.includes("cursor=");
+    return {
+      data: [continued ? { ...peer, id: "2", endpoint: "192.0.2.21:4662" } : peer],
+      meta: { apiVersion: "v1", nextCursor: continued ? null : "next-page", hasMore: !continued },
+    };
+  });
+  const post = vi.spyOn(client, "post").mockResolvedValue({});
+  render(<FriendsView client={client} friends={[]} run={async (operation) => { await operation(); }} />);
+  await screen.findByRole("row", { name: /192\.0\.2\.20:4662/ });
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  await screen.findByRole("row", { name: /192\.0\.2\.21:4662/ });
+  expect(getPage).toHaveBeenLastCalledWith("peers?limit=50&cursor=next-page", expect.any(AbortSignal));
+  fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+  await screen.findByRole("row", { name: /192\.0\.2\.20:4662/ });
+  expect(getPage).toHaveBeenLastCalledWith("peers?limit=50", expect.any(AbortSignal));
+  fireEvent.click(await screen.findByRole("button", { name: "View saved files" }));
+  expect(await screen.findByText("Canary.bin")).toBeVisible();
+  expect(post).not.toHaveBeenCalled();
+  fireEvent.input(screen.getByRole("textbox", { name: "Filter shared files" }), { target: { value: "canary" } });
+  await waitFor(() => expect(get).toHaveBeenCalledWith("peers/3/browse-snapshot?offset=0&limit=100&filter=canary"));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select Canary.bin" }));
+  fireEvent.click(screen.getByRole("button", { name: "Queue selected (1)" }));
+  await waitFor(() => expect(post).toHaveBeenCalledWith("downloads", {
+    source: { type: "content", hash, name: "Canary.bin", sizeBytes: 12 },
+    intent: "started", redownload: false,
+  }));
+});
+
 describe("DownloadsView", () => {
+  it("distinguishes unknown source counts from an observed zero", async () => {
+    const client = new RestClient();
+    vi.spyOn(client, "getPage").mockResolvedValue({
+      data: [job("1", "Unknown.bin"), { ...job("2", "Empty.bin"),
+        observedSourceCounts: { completeSources: 0, partialSources: 0 } }],
+      meta: { apiVersion: "v1", nextCursor: null, hasMore: false },
+    });
+    render(<DownloadsView categories={[]} client={client} refreshGeneration={0} run={async (operation) => { await operation(); }} />);
+    expect(await screen.findByText("Unknown source counts")).toBeInTheDocument();
+    expect(screen.getByText("0 seeds, 0 peers")).toBeInTheDocument();
+    expect(screen.getByText("0 / 0")).toBeVisible();
+  });
+
+  it("browses a remembered direct source without an active transfer session", async () => {
+    const client = new RestClient();
+    const download = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped" };
+    const sources = [
+      { clientId: "direct", userName: "Direct source", downloadState: "remembered", port: 4662, lowId: false, viewSharedFiles: false },
+      { clientId: "lowid", userName: "LowID source", downloadState: "remembered", port: 4662, lowId: true, viewSharedFiles: false },
+    ];
+    vi.spyOn(client, "getPage").mockImplementation(async (path) => ({
+      data: path.startsWith("downloads?") ? [download] : sources,
+      meta: { apiVersion: "v1", nextCursor: null, hasMore: false },
+    }));
+    vi.spyOn(client, "get").mockImplementation(async (path) => path === "downloads/1" ? download : {
+      status: "complete", searchId: "7", total: 1, offset: 0,
+      files: [{ displayName: "Canary.bin", sizeBytes: 8, fileHash: download.hash, directory: null }],
+    });
+    const post = vi.spyOn(client, "post").mockResolvedValue({ ok: true, alreadyPending: false, searchId: "7" });
+    render(<DownloadsView categories={[]} client={client} refreshGeneration={0} run={async (operation) => { await operation(); }} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sample.bin" }));
+    const disclosure = screen.getByText("Sources").closest("details")!;
+    disclosure.open = true;
+    fireEvent(disclosure, new Event("toggle"));
+
+    const direct = await screen.findByRole("row", { name: /Direct source/ });
+    const lowId = screen.getByRole("row", { name: /LowID source/ });
+    expect(within(lowId).getByRole("button", { name: "Shared-file browsing unavailable" })).toBeDisabled();
+    fireEvent.click(within(direct).getByRole("button", { name: "Browse shared files" }));
+    expect(await screen.findByText("Canary.bin")).toBeVisible();
+    expect(post).toHaveBeenCalledWith("downloads/1/sources/direct/operations/browse");
+  });
+
   it.each([
     ["network", "Waiting for network"],
     ["sources", "Waiting for useful sources"],
@@ -114,8 +194,12 @@ describe("DownloadsView", () => {
     await waitFor(() => expect(patch).toHaveBeenLastCalledWith("downloads/1", { category: null }));
   });
 
-  it("prefills an encoded external link, waits for submission and consumes the fragment", async () => {
-    const link = "ed2k://|file|Sample%20%26%20Guide.bin|42|00112233445566778899aabbccddeeff|/";
+  it.each([
+    ["42", "Sample%20%26%20Guide.bin"],
+    ["", "Sample%20%26%20Guide.bin"],
+    ["", "漢".repeat(1000)],
+  ])("prefills an encoded external link with size %j and submits only on confirmation", async (size, name) => {
+    const link = `ed2k://|file|${name}|${size}|00112233445566778899aabbccddeeff|/`;
     window.history.replaceState(null, "", `/downloads#ed2k=${encodeURIComponent(link)}`);
     const client = new RestClient();
     vi.spyOn(client, "getPage").mockResolvedValue({ data: [{ id: "1", hash: "00112233445566778899aabbccddeeff", name: "Sample.bin", category: "Sample-Category", progress: 0, state: "stopped", intent: "stopped" }], meta: { apiVersion: "2.0.0", nextCursor: null, hasMore: false } });
@@ -187,6 +271,6 @@ describe("DownloadsView", () => {
 
 function job(id: string, name: string): DownloadSummary {
   return { id, name, hash: "00112233445566778899aabbccddeeff", sizeBytes: 1, progress: 0,
-    downloadRateBytesPerSecond: 0, intent: "started", state: "queued", waitingReason: "sources",
+    downloadRateBytesPerSecond: 0, observedSourceCounts: null, intent: "started", state: "queued", waitingReason: "sources",
     category: null, createdAt: 1, updatedAt: 1, completedAt: null };
 }

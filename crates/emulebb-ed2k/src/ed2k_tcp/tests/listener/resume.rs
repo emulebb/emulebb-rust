@@ -98,7 +98,7 @@ async fn listener_obfuscated_upload_peer_can_resume_partial_download_after_recon
     )
     .await;
     request_transport_upload_parts(&mut first_transport, &file.file_hash, &[(0, first_end)]).await;
-    let (first_bytes, _) =
+    let (first_bytes, _, _) =
         read_transport_upload_bytes(&mut first_transport, &file.file_hash, 0, first_end).await;
     assert_eq!(
         first_bytes,
@@ -119,7 +119,7 @@ async fn listener_obfuscated_upload_peer_can_resume_partial_download_after_recon
         &[(second_start, second_end)],
     )
     .await;
-    let (resumed_bytes, _) = read_transport_upload_bytes(
+    let (resumed_bytes, _, _) = read_transport_upload_bytes(
         &mut resumed_transport,
         &file.file_hash,
         second_start,

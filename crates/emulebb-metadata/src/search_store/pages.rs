@@ -1,4 +1,5 @@
 //! Indexed search browsing with independent row and owned-byte bounds.
+mod local_evidence;
 mod sorted;
 use super::*;
 use crate::{MetadataSearchHeader, MetadataSearchPage, MetadataSearchResultHeader};
@@ -194,6 +195,7 @@ impl super::super::MetadataStore {
             "invalid search result page identity"
         );
         let conn = self.connection()?;
+        let conn = conn.unchecked_transaction()?;
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM search_sessions WHERE id=?1)",
             [session_id],
@@ -204,13 +206,15 @@ impl super::super::MetadataStore {
         }
         let mut statement = conn.prepare(&result_sql(true))?;
         let mut rows = statement.query(params![session_id, after, count])?;
-        Ok(Some(collect_page(
+        let mut page = collect_page(
             &mut rows,
             limit,
             &[3, 8, 9, 10, 11, 14, 18],
             SUMMARY_BOUNDS,
             result_from_row,
-        )?))
+        )?;
+        attach_evidence(&conn, session_id, &mut page.items)?;
+        Ok(Some(page))
     }
     pub fn search_result_header(
         &self,
@@ -222,12 +226,15 @@ impl super::super::MetadataStore {
             "invalid search result identity"
         );
         let conn = self.connection()?;
+        let conn = conn.unchecked_transaction()?;
         let mut statement = conn.prepare(&result_sql(false))?;
         let mut rows = statement.query(params![session_id, claim_id])?;
         rows.next()?
             .map(|row| {
                 row_bytes(row, &[3, 8, 9, 10, 11, 14, 18], SUMMARY_BOUNDS.0)?;
-                result_from_row(row)
+                let mut result = result_from_row(row)?;
+                attach_evidence(&conn, session_id, std::slice::from_mut(&mut result))?;
+                Ok(result)
             })
             .transpose()
     }
@@ -304,12 +311,51 @@ fn header_from_row(row: &Row<'_>) -> Result<MetadataSearchHeader> {
         },
     })
 }
+fn attach_evidence(
+    conn: &rusqlite::Connection,
+    session_id: i64,
+    results: &mut [MetadataSearchResultHeader],
+) -> Result<()> {
+    use crate::search_model::MetadataSearchReportedSourceCounts;
+    use rusqlite::OptionalExtension;
+    const OBSERVATION_LIMIT: i64 = 32;
+    if results.is_empty() {
+        return Ok(());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT o.source_count,o.complete_source_count
+         FROM (SELECT observation_id,last_seen_at_s FROM search_result_observations
+               WHERE session_id=?1 AND claim_id=?2 ORDER BY observation_id DESC LIMIT ?3) recent
+         JOIN content_claim_observations o ON o.id=recent.observation_id
+         WHERE o.complete_source_count BETWEEN 0 AND o.source_count
+         ORDER BY recent.last_seen_at_s DESC,recent.observation_id DESC LIMIT 1",
+    )?;
+    for result in results.iter_mut() {
+        result.reported_source_counts = statement
+            .query_row(
+                params![session_id, result.claim_id, OBSERVATION_LIMIT],
+                |row| {
+                    let total: u32 = row.get(0)?;
+                    let complete: u32 = row.get(1)?;
+                    Ok(MetadataSearchReportedSourceCounts {
+                        complete_sources: complete,
+                        partial_sources: total - complete,
+                    })
+                },
+            )
+            .optional()?;
+    }
+    local_evidence::attach(conn, results)
+}
+
 fn result_from_row(row: &Row<'_>) -> Result<MetadataSearchResultHeader> {
     let root: Option<Vec<u8>> = row.get(16)?;
     Ok(MetadataSearchResultHeader {
         claim_id: row.get(0)?,
         file_hash: hex::encode(row.get::<_, Vec<u8>>(1)?),
         size_bytes: decode_optional_u64(row.get(2)?, 2)?,
+        local: Default::default(),
+        reported_source_counts: None,
         summary: MetadataSearchResultSummary {
             name: row.get(3)?,
             source_count: row.get(4)?,

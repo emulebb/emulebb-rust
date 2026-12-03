@@ -12,12 +12,10 @@ pub(super) struct InboundKadPacketInfo {
 }
 
 pub(super) fn inspect_inbound_packet(packet: &KadPacket) -> InboundKadPacketInfo {
+    // WHY: Bootstrap replies have to match the selected seed identity and
+    // routing state before their identity, version or key can be installed.
+    // The DHT performs those checks using the correlated packet metadata.
     match packet {
-        KadPacket::BootstrapRes(res) => InboundKadPacketInfo {
-            tracker_bucket: None,
-            peer_id: Some(res.sender_id),
-            kad_version: Some(res.sender_version),
-        },
         KadPacket::HelloReq(req) => InboundKadPacketInfo {
             tracker_bucket: Some(PacketTrackerBucket::HelloReq),
             peer_id: Some(req.node_id),
@@ -68,9 +66,9 @@ fn tracker_bucket_for_opcode(opcode_value: u8) -> Option<PacketTrackerBucket> {
         opcode::BOOTSTRAP_REQ => Some(PacketTrackerBucket::BootstrapReq),
         opcode::HELLO_REQ => Some(PacketTrackerBucket::HelloReq),
         opcode::REQ => Some(PacketTrackerBucket::FindNodeReq),
-        opcode::SEARCH_KEY_REQ | opcode::SEARCH_SOURCE_REQ | opcode::SEARCH_NOTES_REQ => {
-            Some(PacketTrackerBucket::SearchReq)
-        }
+        opcode::SEARCH_KEY_REQ => Some(PacketTrackerBucket::SearchKeyReq),
+        opcode::SEARCH_SOURCE_REQ => Some(PacketTrackerBucket::SearchSourceReq),
+        opcode::SEARCH_NOTES_REQ => Some(PacketTrackerBucket::SearchNotesReq),
         opcode::PUBLISH_KEY_REQ => Some(PacketTrackerBucket::PublishKeyReq),
         opcode::PUBLISH_SOURCE_REQ => Some(PacketTrackerBucket::PublishSourceReq),
         opcode::PUBLISH_NOTES_REQ => Some(PacketTrackerBucket::PublishNotesReq),
@@ -105,10 +103,6 @@ pub(super) fn should_learn_sender_verify_key(opcode_value: u8) -> bool {
     matches!(
         opcode_value,
         opcode::BOOTSTRAP_REQ
-            | opcode::BOOTSTRAP_RES
-            | opcode::HELLO_REQ
-            | opcode::HELLO_RES
-            | opcode::HELLO_RES_ACK
             | opcode::REQ
             | opcode::SEARCH_KEY_REQ
             | opcode::SEARCH_SOURCE_REQ

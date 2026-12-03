@@ -21,7 +21,7 @@ pub use discovery_fetch::{
 use emulebb_ed2k::config::Ed2kUploadQueueRuntimeConfig;
 #[cfg(test)]
 use emulebb_ed2k::ed2k_server::Ed2kSearchFile;
-pub use emulebb_ed2k::ed2k_tcp::PeerBrowseStatus;
+pub use emulebb_ed2k::ed2k_tcp::{PeerBrowsePage, PeerBrowseQuery, PeerBrowseStatus};
 pub use emulebb_ed2k::ed2k_transfer::LocalMutationError;
 pub use emulebb_ed2k::ed2k_transfer::RetainedRead;
 pub use emulebb_ed2k::long_path::{long_path, normal_path_display};
@@ -30,7 +30,7 @@ use emulebb_ed2k::{
     NatManagerBuilder, PortTestRegistry, ReaskSourceHandle,
     buddy_socket::{BuddySocketRegistry, ExpectedInboundBuddy},
     built_in_port_mapping_providers,
-    config::Ed2kRuntimeConfig,
+    config::{Ed2kRuntimeConfig, parse_server_endpoint},
     configure_local_client_udp_version,
     ed2k_server::{
         Ed2kBackgroundCallbackDispatchOutcome, Ed2kBackgroundKeywordSearchOutcome,
@@ -72,29 +72,28 @@ use emulebb_ed2k::{
 #[cfg(test)]
 use emulebb_ed2k::{MappingExposure, TransportProtocol};
 use emulebb_index::{
-    FileIndex, IndexedFile, KadLocalStore, SnoopEntry, SnoopQueue, metadata_from_publish_snapshot,
-    publish_snapshot_from_metadata,
+    FileIndex, IndexedFile, KadLocalStore, SnoopEntry, SnoopQueue, publish_snapshot_from_metadata,
 };
 #[cfg(test)]
 use emulebb_index::{KadLocalStoreConfig, SnoopQueueConfig, SnoopQueueFamilyCounts};
 use emulebb_kad_dht::{
-    DhtConfig, DhtError, DhtNode, HelloRoutingMutation, KeywordPublishEntry, PublishAttemptStats,
-    ReceivedKadPacket, RpcClassBudgetConfig, RpcWorkClass,
+    DhtConfig, DhtError, DhtNode, HelloRoutingMutation, KadReplyTarget, KeywordPublishEntry,
+    PublishAttemptStats, ReceivedKadPacket, RpcClassBudgetConfig, RpcWorkClass,
 };
 #[cfg(test)]
 use emulebb_kad_dht::{SearchResult as KadSearchResult, SourceResult};
 use emulebb_kad_proto::tag_name;
 use emulebb_kad_proto::{
-    CallbackReq, Ed2kHash, FindBuddyReq, FindBuddyRes, HelloResAck, KAD_VERSION, KadPacket,
-    PublishRes, Tag, TagValue, packet::ContactEntry,
+    CallbackReq, Ed2kHash, FindBuddyReq, FindBuddyRes, HelloResAck, KAD_VERSION, KadPacket, NodeId,
+    PublishRes, Tag, TagValue, constants::KADEMLIA_VERSION2_47A, packet::ContactEntry,
 };
 #[cfg(test)]
 use emulebb_kad_proto::{
     SearchKeyReq, SearchNotesReq, SearchRes, SearchResultEntry, SearchSourceReq,
 };
 use emulebb_metadata::{
-    MetadataKadOutboundPublish, MetadataKadOutboundPublishKind, MetadataLocalShareEntry,
-    MetadataStore, MetadataTransferPublishEntry,
+    MetadataKadOutboundKeyword, MetadataKadOutboundPublish, MetadataKadOutboundPublishKey,
+    MetadataLocalShareEntry, MetadataStore, MetadataTransferPublishEntry,
 };
 pub use http_client::http_client_builder;
 pub use persistence_owner::PersistenceError;
@@ -122,8 +121,12 @@ mod diag_sched;
 mod diagnostic_protocol_fixture;
 mod direct_download_runtime;
 mod discovery_fetch;
+mod discovery_fetch_bound;
 mod disk_guard;
 mod download_admission;
+#[cfg(feature = "persistence-qualification")]
+#[doc(hidden)]
+pub use download_admission::PersistenceQualification;
 mod download_attempts;
 mod download_callback;
 mod download_controls;
@@ -138,7 +141,7 @@ mod library_policy;
 pub use library_locations::{LIBRARY_LOCATION_PAGE_BYTES, LibraryLocation, LibraryLocationPage};
 mod library_roots;
 pub use library_policy::LibraryReply;
-pub use library_roots::{LibraryRoot, LibraryRootPage, LibraryScan};
+pub use library_roots::{LibraryRoot, LibraryRootPage, LibraryRootWatchState, LibraryScan};
 mod library_sharing;
 pub use library_sharing::{LibraryFileChange, LibrarySharingOutcome, LibrarySharingRequest};
 mod library_tags;
@@ -191,6 +194,7 @@ mod kad_hello;
 mod kad_passive_replay;
 mod kad_persistence;
 mod kad_public_search;
+mod kad_publish_cache;
 mod kad_publish_diagnostics;
 mod kad_publish_schedule;
 mod kad_routing_maintenance;
@@ -201,6 +205,7 @@ mod lifecycle;
 mod local_search_response;
 mod network_api;
 mod network_binding;
+mod network_diagnostics;
 mod persistence_owner;
 pub use emulebb_metadata::{LibraryTagError, valid_category_name};
 pub use persistence_owner::CategoryNameConflict;
@@ -216,6 +221,7 @@ mod server_api;
 mod server_list;
 mod server_read;
 pub use server_read::{ServerConnectionSummary, ServerResource, ServerResourcePage};
+mod peer_browse_api;
 mod shared_catalog_publisher;
 mod shared_dir_monitor;
 mod shared_directories;
@@ -223,6 +229,9 @@ mod shared_file_api;
 mod shared_file_publication;
 mod source_publish;
 mod transfer_control_api;
+pub use peer_browse_api::{
+    KnownPeerView, PEER_BROWSE_MAX_OFFSET, SavedBrowseFile, SavedBrowsePage,
+};
 mod transfer_create_api;
 mod transfer_state_api;
 mod upload_api;
@@ -242,7 +251,7 @@ pub use diagnostic_protocol_fixture::{
     QueuedLowIdSourceFixtureErrorKind, QueuedSourceReaskControl, QueuedSourceReaskControlError,
     QueuedSourceReaskControlErrorKind,
 };
-use direct_download_runtime::{parse_server_endpoint, run_ed2k_direct_downloads};
+use direct_download_runtime::run_ed2k_direct_downloads;
 
 use download_source_registry::DownloadSourceCandidate;
 use ed2k_buddy_reask::detach_kad_buddy_sources_for_reask;
@@ -252,12 +261,13 @@ use ed2k_direct_download_types::{
 };
 use ed2k_file_type::ed2k_file_type_search_term;
 use ed2k_net_drivers::{
-    ed2k_nat_mappings, fetch_url_bytes, run_advertised_ports_sync, run_ed2k_nat_type_probe,
-    run_ed2k_public_ip_probe, run_ed2k_reask_reengage, run_ed2k_server_list_events,
+    ed2k_nat_mappings, run_ed2k_nat_relogin, run_ed2k_public_ip_probe, run_ed2k_reask_reengage,
+    run_ed2k_server_list_events, run_ed2k_stun_mapping_sample,
 };
 pub use ed2k_publish_diagnostics::Ed2kPublishDiagnostics;
 use ed2k_source_batch::{
-    claim_connected_server_source_batch, claim_ed2k_udp_source_batch, claim_kad_source_refresh,
+    Ed2kUdpSourceWalk, claim_connected_server_source_batch, claim_kad_source_refresh,
+    select_ed2k_udp_source_batch,
 };
 use ed2k_sources::{
     Ed2kServerCallbackRoute, OwnSourceIdentity, cancel_ed2k_direct_callback_request,
@@ -306,6 +316,11 @@ use local_search_response::send_local_search_response;
 #[cfg(test)]
 use local_search_response::split_stock_search_responses;
 pub use network_binding::NetworkBindingStatus;
+pub use network_diagnostics::{
+    Ed2kServerVerdict, EndpointDiagnostics, EndpointRole, GatewayGrantDiagnostics,
+    InboundDiagnostics, NetworkDiagnostics, NetworkEgressDiagnostics, NetworkReadiness,
+    PublicIpObservation, PublicIpObservationSource,
+};
 use network_status_defaults::{ed2k_starting_status, ed2k_stopped_status, kad_starting_status};
 use search_query::{SearchNetworkMethod, search_criteria_from_request};
 use search_queue::{SearchQueue, SearchQueueLane};
@@ -345,12 +360,13 @@ pub use rest_model::{
     DownloadResidentMemory, DownloadResources, DownloadSource, DownloadSourceMetrics,
     DownloadUpdate, Ed2kNetworkConfig, Friend, FriendCreate, HostNameResolution, IndexingStatus,
     IpFilterStatus, KadNode, LibraryFileUpdate, LocalShare, LocalShareCreate, NetworkStatus,
-    NullableStringField, Search, SearchCreate, SearchProgress, SearchResult,
-    SearchResultDownloadCreate, SearchResultMedia, SearchResultObservation, SearchSpec, ServerInfo,
-    SharedFileKadKeywordPublish, SharedFilePublicationStatus, SharedFilePublishLane,
-    SharedFilePublishState, Status, Transfer, TransferComment, TransferStats,
-    TransferThroughputStats, Upload, UploadPolicyMetrics, UploadScoreBreakdown, VpnGuardConfig,
-    VpnGuardProbeStatus, VpnGuardStatus,
+    NullableStringField, SEARCH_SIZE_VALUE_DESCRIPTION, Search, SearchCreate, SearchProgress,
+    SearchResult, SearchResultDownloadCreate, SearchResultMedia, SearchResultObservation,
+    SearchSpec, ServerInfo, SharedFileKadKeywordPublish, SharedFilePublicationStatus,
+    SharedFilePublishLane, SharedFilePublishState, Status, Transfer, TransferComment,
+    TransferStats, TransferThroughputStats, Upload, UploadPolicyMetrics, UploadScoreBreakdown,
+    VpnGuardConfig, VpnGuardProbeStatus, VpnGuardStatus, normalize_search_input, parse_search_size,
+    validate_normalized_search_query,
 };
 use views::{
     ServerLiveDetails, apply_download_source_stats, download_source_from_record,
@@ -377,6 +393,7 @@ const ED2K_NAT_INITIAL_RECONCILE_TIMEOUT: Duration = Duration::from_secs(20);
 const ED2K_SERVER_RETIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Ed2kRuntime {
+    local_endpoints: Option<network_diagnostics::NetworkLocalEndpoints>,
     search_handle: Ed2kServerSearchHandle,
     server_state: Arc<RwLock<Ed2kServerState>>,
     /// Operator-facing server connection gate. This is deliberately separate
@@ -386,14 +403,17 @@ struct Ed2kRuntime {
     callback_sessions: Ed2kCallbackSessionHandle,
     /// Final Kad snapshot has completed before network teardown.
     kad_persistence_finished: bool,
+    kad_publish_cache_checkpoint: Option<Arc<kad_publish_cache::KadPublishCacheCheckpoint>>,
     /// Shared Kad firewall verification state, read by `kad_status` to report the
     /// real UDP-firewall verdict (oracle `CUDPFirewallTester::IsFirewalledUDP`).
     kad_firewall: Arc<Mutex<KadFirewallState>>,
     /// Exclusive ownership of reachability facts published by this runtime.
     /// Retired before shutdown begins so late task writes are generation-fenced.
-    reachability: ReachabilityRuntimeLease,
+    reachability: Arc<parking_lot::Mutex<ReachabilityRuntimeLease>>,
     nat: Arc<NatManager>,
     shutdown: Arc<AtomicBool>,
+    listener_task: Option<(CancellationToken, JoinHandle<()>)>,
+    vpn_registration: Option<network_binding::VpnP2pRegistration>,
     server_connect_plan: tokio::sync::watch::Sender<Ed2kServerConnectPlan>,
     /// Top-level server supervisor. It owns and drains all description/session
     /// descendants before completing.
@@ -475,8 +495,14 @@ pub struct EmulebbCore {
     server_mutation_gate: Arc<Mutex<()>>,
     ed2k_network: Option<Arc<Ed2kNetworkConfig>>,
     kad_local_store: Option<Arc<Mutex<KadLocalStore>>>,
+    kad_publish_cache_writer: Arc<kad_publish_cache::KadPublishCacheWriter>,
     kad_snoop_queue: Option<Arc<Mutex<SnoopQueue>>>,
     ed2k_runtime: Arc<Mutex<Option<Ed2kRuntime>>>,
+    ed2k_startup_serial: Arc<Mutex<()>>,
+    // One walk owns the pacing and charges its successful sends before it can be cancelled.
+    ed2k_udp_source_walk: Arc<Mutex<Ed2kUdpSourceWalk>>,
+    ed2k_stop_generation: Arc<std::sync::atomic::AtomicU64>,
+    ed2k_startup: Arc<parking_lot::Mutex<Option<network_api::PendingEd2kStartup>>>,
     /// Handle for detaching queued download sources onto the UDP reask loop.
     /// `Some` only while connected with `enable_udp_reask`; read by the direct
     /// download driver to detach queued sources. `std::sync::Mutex` so the
@@ -489,10 +515,8 @@ pub struct EmulebbCore {
     /// Sole capability for replacing the active runtime reachability generation.
     /// Kept private to core lifecycle code; consumers receive readers or writers.
     ed2k_reachability_authority: Arc<ReachabilityRuntimeAuthority>,
-    /// Latest bound dual-plane egress-probe report (STUN UDP + HTTP TCP) that the
-    /// VPN Guard monitor runs to verify the public egress (eMuleBB PublicIpProbe).
-    /// Read by `vpn_guard_status`; refreshed by `run_vpn_guard_egress_probe`.
-    vpn_guard_egress: Arc<std::sync::Mutex<vpn_guard::EgressProbeReport>>,
+    /// Latest route-bound probe evidence and the generation that may publish it.
+    vpn_guard_egress: tokio::sync::watch::Sender<vpn_guard::EgressProbeState>,
     /// Tracks the detached per-transfer background download tasks for the current
     /// connected session, so `disconnect_ed2k` can abort them (they are otherwise
     /// untracked detached tasks that survive disconnect and orphan on shutdown).
@@ -602,7 +626,7 @@ impl EmulebbCore {
         transfer_root: impl AsRef<Path>,
         ed2k_network: Option<Ed2kNetworkConfig>,
     ) -> Result<Self> {
-        Self::new_with_network_catalog_mode(version, index, transfer_root, ed2k_network, false)
+        Self::new_with_network_catalog_mode(version, index, transfer_root, ed2k_network, None)
     }
 
     /// Construct the daemon-facing core without exposing persisted completed
@@ -614,7 +638,31 @@ impl EmulebbCore {
         transfer_root: impl AsRef<Path>,
         ed2k_network: Option<Ed2kNetworkConfig>,
     ) -> Result<Self> {
-        Self::new_with_network_catalog_mode(version, index, transfer_root, ed2k_network, true)
+        Self::new_with_network_catalog_mode(
+            version,
+            index,
+            transfer_root,
+            ed2k_network,
+            Some(download_admission::PersistenceQualification::Adaptive),
+        )
+    }
+
+    #[cfg(feature = "persistence-qualification")]
+    #[doc(hidden)]
+    pub fn new_with_network_persistence_qualification(
+        version: impl Into<String>,
+        index: FileIndex,
+        transfer_root: impl AsRef<Path>,
+        ed2k_network: Option<Ed2kNetworkConfig>,
+        policy: PersistenceQualification,
+    ) -> Result<Self> {
+        Self::new_with_network_catalog_mode(
+            version,
+            index,
+            transfer_root,
+            ed2k_network,
+            Some(policy),
+        )
     }
 
     fn new_with_network_catalog_mode(
@@ -622,7 +670,7 @@ impl EmulebbCore {
         index: FileIndex,
         transfer_root: impl AsRef<Path>,
         ed2k_network: Option<Ed2kNetworkConfig>,
-        progressive_catalog: bool,
+        progressive_policy: Option<download_admission::PersistenceQualification>,
     ) -> Result<Self> {
         if let Some(network) = ed2k_network.as_ref()
             && network.egress_route == emulebb_ed2k::networking::EgressRoute::DirectSystemRoute
@@ -631,8 +679,7 @@ impl EmulebbCore {
             // alongside an explicit interface or VPN guard. The bind IP here may
             // be auto-resolved, so only the original profile can classify it.
             anyhow::ensure!(
-                !network.vpn_guard.enabled
-                    && network.vpn_guard.mode.eq_ignore_ascii_case("off")
+                !network.vpn_guard.mode.is_blocking()
                     && network
                         .p2p_bind_interface
                         .as_deref()
@@ -674,10 +721,13 @@ impl EmulebbCore {
             .download_limit_bytes_per_second;
         let transfer_config = Ed2kRuntimeConfig {
             upload_queue: upload_queue_policy,
+            persistence_limits: progressive_policy
+                .map(download_admission::persistence_limits)
+                .unwrap_or_default(),
             download_limit_bytes_per_sec,
             ..Ed2kRuntimeConfig::default()
         };
-        let ed2k_transfers = if progressive_catalog {
+        let ed2k_transfers = if progressive_policy.is_some() {
             Ed2kTransferRuntime::load_or_create_with_metadata_and_config_progressive_catalog(
                 &transfer_root,
                 metadata_store.clone(),
@@ -718,6 +768,11 @@ impl EmulebbCore {
                 .upload
                 .shared_files_visibility,
         );
+        let peer_browsing = &core_state.settings.values().network.peer_browsing;
+        ed2k_transfers.peer_browse_registry().set_auto_browse(
+            peer_browsing.auto_browse_enabled,
+            peer_browsing.auto_browse_interval_days,
+        );
         let kad_local_store = ed2k_network.as_ref().map(|network| {
             let mut store = KadLocalStore::new(network.kad_local_store);
             match metadata_store
@@ -727,10 +782,14 @@ impl EmulebbCore {
                 Ok(mut snapshot) => {
                     // WHY: persisted offers were admitted under an earlier
                     // filter. Apply the current policy before serving them.
+                    let loaded_source_count = snapshot.source_publishes.len();
                     snapshot.source_publishes.retain(|source| {
                         !kad_buddy::source_publish_buddy_ips(&source.tags)
                             .any(|ip| network.ip_filter.is_filtered(ip))
                     });
+                    if snapshot.source_publishes.len() != loaded_source_count {
+                        store.reconcile_publish_cache();
+                    }
                     store.merge_publish_snapshot(snapshot, Utc::now());
                 }
                 Err(error) => {
@@ -756,6 +815,16 @@ impl EmulebbCore {
             .unwrap_or_else(|| transfer_root.clone());
         let ed2k_reachability_authority = Arc::new(ReachabilityRuntimeAuthority::new());
         let ed2k_reachability = ed2k_reachability_authority.reader();
+        let egress_state = vpn_guard::EgressProbeState::with_forward_dns(
+            ed2k_network.as_ref(),
+            core_state
+                .settings
+                .values()
+                .network
+                .hostname_lookup
+                .dns_servers
+                .clone(),
+        );
         Ok(Self {
             started_at: Instant::now(),
             instance_id: uuid::Uuid::new_v4().simple().to_string().into(),
@@ -774,14 +843,17 @@ impl EmulebbCore {
             server_mutation_gate: Arc::new(Mutex::new(())),
             ed2k_network: ed2k_network.map(Arc::new),
             kad_local_store,
+            kad_publish_cache_writer: Arc::default(),
             kad_snoop_queue,
             ed2k_runtime: Arc::new(Mutex::new(None)),
+            ed2k_startup_serial: Arc::new(Mutex::new(())),
+            ed2k_udp_source_walk: Arc::new(Mutex::new(Ed2kUdpSourceWalk::default())),
+            ed2k_stop_generation: Arc::default(),
+            ed2k_startup: Arc::new(parking_lot::Mutex::new(None)),
             ed2k_reask_handle: Arc::new(std::sync::Mutex::new(None)),
             ed2k_reachability,
             ed2k_reachability_authority,
-            vpn_guard_egress: Arc::new(std::sync::Mutex::new(
-                vpn_guard::EgressProbeReport::default(),
-            )),
+            vpn_guard_egress: tokio::sync::watch::Sender::new(egress_state),
             ed2k_download_tasks: Arc::new(DownloadTaskSupervisor::new()),
             shared_dir_monitor: Arc::new(Mutex::new(None)),
             shared_source_reconcile_worker: Arc::new(Mutex::new(None)),
@@ -899,13 +971,22 @@ impl EmulebbCore {
     }
 
     pub async fn nat_status(&self) -> NatStatusSnapshot {
-        if let Some(runtime) = self.ed2k_runtime.lock().await.as_ref() {
-            return runtime.nat.status().await.snapshot();
+        let nat = self.running_nat_manager().await.or_else(|| {
+            self.ed2k_startup
+                .lock()
+                .as_ref()
+                .and_then(network_api::PendingEd2kStartup::nat)
+        });
+        if let Some(nat) = nat {
+            return nat.status().await.snapshot();
         }
         let mut status = emulebb_ed2k::NatStatus::default();
         if let Some(network) = self.ed2k_network.as_ref() {
             status.enabled = network.nat_config.enabled;
-            status.bind_ip = network.nat_config.bind_ip.clone();
+            status.bind_ip = self
+                .admitted_ed2k_network()
+                .and_then(|network| network.nat_config.bind_ip.clone());
+            status.pcp_server_ip = network.nat_config.pcp_server_ip.clone();
             status.igd_ip = network.nat_config.igd_ip.clone();
             status.minissdpd_socket = network.nat_config.minissdpd_socket.clone();
             status.ssdp_local_port = network.nat_config.ssdp_local_port;
@@ -914,10 +995,19 @@ impl EmulebbCore {
         status.snapshot()
     }
 
+    async fn running_nat_manager(&self) -> Option<Arc<NatManager>> {
+        self.ed2k_runtime
+            .lock()
+            .await
+            .as_ref()
+            .map(|runtime| Arc::clone(&runtime.nat))
+    }
+
     pub async fn refresh_nat_status(&self) -> NatStatusSnapshot {
-        if let Some(runtime) = self.ed2k_runtime.lock().await.as_ref() {
-            return runtime.nat.refresh_now().await.snapshot();
-        }
+        let Some(nat) = self.running_nat_manager().await else {
+            return self.nat_status().await;
+        };
+        nat.refresh_now().await;
         self.nat_status().await
     }
 
@@ -931,16 +1021,33 @@ impl EmulebbCore {
             &tokio::sync::mpsc::Sender<search_queue_runtime::SearchLiveUpdate>,
         >,
     ) -> Result<Ed2kServerSearchOutcome> {
+        const GLOBAL_SEARCH_PURPOSE: &str = "Global eD2k search";
         if !matches!(
             network_method,
             Some(SearchNetworkMethod::Ed2kServer | SearchNetworkMethod::Ed2kGlobal)
         ) {
             return Ok(Ed2kServerSearchOutcome::Unavailable);
         }
-        let Some(network) = self.ed2k_network.as_ref() else {
+        if self.ed2k_network.is_none() {
             return Ok(Ed2kServerSearchOutcome::Unavailable);
-        };
-        let config = self.effective_ed2k_config(&network.ed2k).await?;
+        }
+        let (network, global_egress) =
+            if matches!(network_method, Some(SearchNetworkMethod::Ed2kGlobal)) {
+                match self.standalone_p2p_egress(GLOBAL_SEARCH_PURPOSE) {
+                    Ok((network, egress)) => (network, Some(egress)),
+                    Err(reason) => return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(reason)),
+                }
+            } else {
+                let Some(network) = self.admitted_ed2k_network() else {
+                    return Ok(Ed2kServerSearchOutcome::Unavailable);
+                };
+                (network, None)
+            };
+        let mut config = self.effective_ed2k_config(&network.ed2k).await?;
+        if global_egress.is_some() {
+            // Keep the route coupled to its source and verdict as server data loads.
+            config.egress_route = network.egress_route.clone();
+        }
         if config.server_entries.is_empty() && config.server_endpoints.is_empty() {
             return Ok(Ed2kServerSearchOutcome::Unavailable);
         }
@@ -955,6 +1062,14 @@ impl EmulebbCore {
             return Ok(Ed2kServerSearchOutcome::NotConnected);
         };
         let connected_server_endpoint = self.connected_ed2k_server_endpoint().await;
+        if global_egress
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
+                "p2p-egress-interrupted",
+            ));
+        }
         let timeout = connected_server_keyword_search_timeout(&config);
         let criteria = search_criteria_from_request(request);
         let mut status_reason = None;
@@ -1012,7 +1127,7 @@ impl EmulebbCore {
                 SearchProgress::new("connected-server", 1, Some(1), "servers"),
             ));
         }
-        if matches!(network_method, Some(SearchNetworkMethod::Ed2kGlobal)) {
+        if let Some(egress) = global_egress {
             let (global_result_sink, raw_rx) = tokio::sync::mpsc::channel(16);
             let global_progress_sink = |completed: usize, total: usize| {
                 if let Some(incremental_results) = incremental_results {
@@ -1042,21 +1157,40 @@ impl EmulebbCore {
                     .then_some(&global_progress_sink),
                 cancel,
             });
-            match search_observations::forward_ed2k(
-                search_id,
-                request,
-                emulebb_metadata::MetadataObservationOrigin::Global,
-                incremental_results,
-                raw_rx,
-                operation,
+            match search_queue_runtime::until_vpn_guard_revokes(
+                &egress,
+                search_observations::forward_ed2k(
+                    search_id,
+                    request,
+                    emulebb_metadata::MetadataObservationOrigin::Global,
+                    incremental_results,
+                    raw_rx,
+                    operation,
+                ),
             )
             .await
             {
-                Ok(_) => {}
-                Err(error) => tracing::warn!(
-                    "ED2K global UDP keyword search failed query={:?} error={error}",
-                    request.query
-                ),
+                None => {
+                    return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
+                        "p2p-egress-interrupted",
+                    ));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    if network
+                        .egress_route
+                        .interface_index(network.bind_ip, GLOBAL_SEARCH_PURPOSE)
+                        .is_err()
+                    {
+                        return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
+                            "p2p-route-unavailable",
+                        ));
+                    }
+                    tracing::warn!(
+                        "ED2K global UDP keyword search failed query={:?} error={error}",
+                        request.query
+                    );
+                }
             }
         }
         Ok(Ed2kServerSearchOutcome::Completed { status_reason })
@@ -1120,7 +1254,8 @@ impl EmulebbCore {
                 "downloading"
             }));
         }
-        let Some(network) = self.ed2k_network.as_ref() else {
+        let admitted = self.admitted_ed2k_network();
+        let Some(network) = admitted.as_deref() else {
             return Ok(Some("queued"));
         };
         let config = self.effective_ed2k_config(&network.ed2k).await?;
@@ -2460,11 +2595,13 @@ impl EmulebbCore {
                 sources.len(),
                 config.max_source_per_file_udp(),
             )
+            && let Ok(mut walk) = self.ed2k_udp_source_walk.try_lock()
         {
-            let claimed_batch = {
-                let mut state = self.state.lock().await;
-                claim_ed2k_udp_source_batch(
-                    &mut state,
+            let batch = {
+                let state = self.state.lock().await;
+                select_ed2k_udp_source_batch(
+                    &mut walk,
+                    &state,
                     transfer,
                     file_hash,
                     sources.len(),
@@ -2472,11 +2609,10 @@ impl EmulebbCore {
                     Instant::now(),
                 )
             };
-            if !claimed_batch.targets.is_empty() {
+            if !batch.targets.is_empty() {
                 let dead_server_endpoints = self
                     .ed2k_dead_server_endpoints(config.dead_server_retries)
                     .await;
-                let mut capability_skipped = Vec::new();
                 let result = search_source_udp_server_batches(
                     Ed2kUdpSourceBatchSearchOptions {
                         bind_ip: network.bind_ip,
@@ -2488,17 +2624,15 @@ impl EmulebbCore {
                         ),
                         dead_server_endpoints: &dead_server_endpoints,
                         max_attempts: global_udp_source_batch_server_attempts(&config),
-                        targets: &claimed_batch.targets,
+                        targets: &batch.targets,
+                        last_sent_at: walk.last_sent_at,
                         timeout: Duration::from_secs(config.connect_timeout_secs.max(15)),
                         cancel: &cancel,
                     },
-                    &mut capability_skipped,
+                    |hashes, sent_at| walk.record_send(hashes, sent_at),
                 )
                 .await;
-                if !capability_skipped.is_empty() {
-                    let mut state = self.state.lock().await;
-                    claimed_batch.release_capability_skips(&mut state, &capability_skipped);
-                }
+                drop(walk);
                 match result {
                     Ok(results_by_hash) => {
                         for (result_hash, results) in results_by_hash {
@@ -2513,9 +2647,7 @@ impl EmulebbCore {
                                 result.sources.retain(|source| {
                                     !ban_store.is_banned(Some(source.ip), source.user_hash.as_ref())
                                 });
-                                if let Some(batch_transfer) =
-                                    claimed_batch.transfers.get(&result_hash)
-                                {
+                                if let Some(batch_transfer) = batch.transfers.get(&result_hash) {
                                     // WHY: retain the accepted UDP packet's receive
                                     // trace through the exact registry mutation. A
                                     // later aggregate count could include TCP/Kad
@@ -2551,7 +2683,7 @@ impl EmulebbCore {
                     Err(error) => tracing::warn!(
                         "ED2K UDP source batch search failed file_hash={} target_count={} error={error}",
                         file_hash,
-                        claimed_batch.targets.len()
+                        batch.targets.len()
                     ),
                 }
             }
@@ -2679,16 +2811,19 @@ impl EmulebbCore {
             .snapshot()
             .advertised_ports(network.listen_port, network.kad_bind_addr.port());
         Ed2kHelloIdentity {
+            tcp_port: ports.tcp,
+            udp_port: ports.udp,
+            ..Self::ed2k_local_hello_identity(network)
+        }
+    }
+
+    fn ed2k_local_hello_identity(network: &Ed2kNetworkConfig) -> Ed2kHelloIdentity {
+        Ed2kHelloIdentity {
             advertisement: Arc::clone(&network.ed2k.advertisement),
             user_hash: network.user_hash,
             client_id: 0,
-            // Advertise the externally-reachable ports (UPnP-mapped when known,
-            // else the internal port), like eMule: peers/servers reach us for
-            // incoming connections + HighID callback on tcp_port, and locate us for
-            // UDP source-reask by the (ip, udp_port) we advertise; the gateway can
-            // remap either external port (see advertised_ports).
-            tcp_port: ports.tcp,
-            udp_port: ports.udp,
+            tcp_port: network.listen_port,
+            udp_port: network.kad_bind_addr.port(),
             server_ip: 0,
             server_port: 0,
             connect_options: emule_connect_options(network.ed2k.obfuscation_enabled),
@@ -3097,13 +3232,24 @@ impl EmulebbCore {
         (connected, connecting, live)
     }
 
+    fn p2p_start_is_pending(&self) -> bool {
+        self.ed2k_startup
+            .lock()
+            .as_ref()
+            .is_some_and(network_api::PendingEd2kStartup::is_active)
+    }
+
     async fn ed2k_status(&self) -> NetworkStatus {
         let server_state = {
             let Ok(runtime_guard) = self.ed2k_runtime.try_lock() else {
                 return ed2k_starting_status();
             };
             let Some(runtime) = runtime_guard.as_ref() else {
-                return ed2k_stopped_status();
+                return if self.p2p_start_is_pending() {
+                    ed2k_starting_status()
+                } else {
+                    ed2k_stopped_status()
+                };
             };
             if !runtime.server_control.is_enabled() {
                 return ed2k_stopped_status();
@@ -3153,7 +3299,11 @@ impl EmulebbCore {
                 .map(|runtime| (runtime.dht.clone(), Arc::clone(&runtime.kad_firewall)))
         };
         let Some((dht, kad_firewall)) = runtime_snapshot else {
-            return kad_status_from_running(manual_running);
+            return if self.p2p_start_is_pending() {
+                kad_starting_status(manual_running)
+            } else {
+                kad_status_from_running(manual_running)
+            };
         };
         let contact_count = dht.routing_table_size() as u32;
         let connected = dht.is_bootstrapped();
@@ -3283,6 +3433,7 @@ async fn run_configured_kad_bootstrap(dht: DhtNode, shutdown: Arc<AtomicBool>) {
 /// `CSharedFileList::Publish` gate (see [`kad_publish_schedule::kad_publish_allowed`]).
 struct KadPublishLoopRuntime {
     dht: DhtNode,
+    reachability: ExternalReachability,
     transfer_runtime: Arc<Ed2kTransferRuntime>,
     metadata_store: MetadataStore,
     diagnostics: kad_publish_diagnostics::SharedKadPublishDiagnostics,
@@ -3309,6 +3460,7 @@ const KAD_SHARED_FILE_PUBLISH_TICK_SECS: u64 = 2;
 /// Cadence of the periodic `kad_publish_snapshot` diag_event (A5), kept well above
 /// the fast publish tick so the log time-series is sampled, not flooded.
 const KAD_PUBLISH_SNAPSHOT_INTERVAL_SECS: u64 = 30;
+const KAD_KEYWORD_LOAD_DEFERRAL_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 /// Upper bound on files inspected in one Kad publish cycle. A large library may
 /// need several rounds to drain; this keeps each async loop slice bounded while
 /// the rotating cursor prevents first-file starvation.
@@ -3368,9 +3520,8 @@ impl KadSharedPublishKind {
 struct KadSharedPublishOutcome {
     kind: KadSharedPublishKind,
     file_hashes: Vec<String>,
-    /// The published keyword (`Keyword` kind only), so the drain can apply the
-    /// oracle load deferral to it.
-    keyword: Option<String>,
+    /// Keyword term and the canonical target used by the completed store request.
+    keyword: Option<(String, NodeId)>,
     started_at: Instant,
     result: Result<PublishAttemptStats, KadSharedPublishError>,
 }
@@ -3462,10 +3613,29 @@ async fn run_kad_shared_file_publish_loop(
 ) {
     let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
     hydrate_kad_outbound_publish_schedule(&runtime.metadata_store, &mut schedule);
+    if let Err(error) = restore_kad_keyword_load_deferrals(
+        &runtime.metadata_store,
+        &mut schedule,
+        Instant::now(),
+        Utc::now().timestamp(),
+    ) {
+        tracing::warn!("failed to restore Kad keyword load deferrals: {error:#}");
+    }
     let mut publish_tasks = JoinSet::new();
     let mut active_counts = KadSharedPublishActiveCounts::default();
     let mut last_publish_snapshot = std::time::Instant::now();
+    let mut last_load_deferral_prune = Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
+        if last_load_deferral_prune.elapsed() >= KAD_KEYWORD_LOAD_DEFERRAL_PRUNE_INTERVAL {
+            last_load_deferral_prune = Instant::now();
+            schedule.prune_keyword_load_deferrals(last_load_deferral_prune);
+            if let Err(error) = runtime
+                .metadata_store
+                .prune_kad_keyword_load_deferrals(Utc::now().timestamp())
+            {
+                tracing::warn!("failed to prune Kad keyword load deferrals: {error:#}");
+            }
+        }
         if !runtime.dht.is_bootstrapped() {
             let in_flight_budget = kad_shared_file_publish_in_flight_budget(&runtime);
             let available_search_permits = runtime.dht.available_search_permits();
@@ -3562,51 +3732,61 @@ fn hydrate_kad_outbound_publish_schedule(
         }
     };
     for publish in persisted.publishes {
-        let at = instant_from_persisted_wall_s(publish.published_at_s, wall_now_s, instant_now);
-        match publish.publish_kind {
-            MetadataKadOutboundPublishKind::Keyword => {
-                schedule.hydrate_keyword_published(&publish.file_hash, &publish.keyword, at);
-            }
-            MetadataKadOutboundPublishKind::Source => {
-                schedule.hydrate_source_published(&publish.file_hash, at);
-            }
-            MetadataKadOutboundPublishKind::Notes => {
-                schedule.hydrate_notes_published(&publish.file_hash, at);
-            }
-        }
+        schedule.hydrate_published(publish, wall_now_s, instant_now);
     }
 }
 
-fn instant_from_persisted_wall_s(
-    persisted_s: i64,
+fn restore_kad_keyword_load_deferrals(
+    store: &MetadataStore,
+    schedule: &mut kad_publish_schedule::KadPublishSchedule,
+    now: Instant,
     wall_now_s: i64,
-    instant_now: Instant,
-) -> Instant {
-    let elapsed_s = wall_now_s.saturating_sub(persisted_s).max(0);
-    instant_now
-        .checked_sub(Duration::from_secs(elapsed_s as u64))
-        .unwrap_or(instant_now)
+) -> Result<()> {
+    for deferral in store.load_kad_keyword_load_deferrals(wall_now_s)? {
+        schedule.hydrate_keyword_load_deferral(deferral, now, wall_now_s);
+    }
+    Ok(())
+}
+
+fn apply_kad_keyword_load_feedback(
+    store: &MetadataStore,
+    schedule: &mut kad_publish_schedule::KadPublishSchedule,
+    target: NodeId,
+    stats: PublishAttemptStats,
+    now: Instant,
+    wall_now_s: i64,
+) -> Result<bool> {
+    // Load samples count individual valid STORE replies. The contact total
+    // rounds down partial multi-packet keyword stores.
+    if stats.load_responses == 0 {
+        return Ok(false);
+    }
+    let Some(deferral) = schedule.defer_keyword_by_load(target, stats.node_load(), now, wall_now_s)
+    else {
+        return Ok(false);
+    };
+    // WHY: A storage failure must not allow this process to republish a hot target.
+    store.record_kad_keyword_load_deferral(deferral, wall_now_s)?;
+    Ok(true)
 }
 
 fn persist_kad_outbound_publish(
     metadata_store: &MetadataStore,
     file_hash: &str,
-    publish_kind: MetadataKadOutboundPublishKind,
-    keyword: &str,
+    key: &MetadataKadOutboundPublishKey,
     published_at_ms: i64,
 ) {
     if let Err(error) = metadata_store.upsert_kad_outbound_publish(
         &MetadataKadOutboundPublish {
             file_hash: file_hash.to_string(),
-            publish_kind,
-            keyword: keyword.to_string(),
+            key: key.clone(),
             published_at_s: published_at_ms / 1000,
         },
         Utc::now().timestamp(),
     ) {
         tracing::warn!(
             file_hash,
-            publish_kind = publish_kind.as_str(),
+            publish_kind = key.kind(),
             "failed to persist Kad outbound publish schedule: {error:#}"
         );
     }
@@ -3620,15 +3800,12 @@ fn mark_kad_keyword_publish_started(
     started_at: Instant,
     published_at_ms: i64,
 ) {
+    let key = MetadataKadOutboundPublishKey::Keyword(
+        MetadataKadOutboundKeyword::new(keyword).expect("derived Kad keyword is nonempty"),
+    );
     for file_hash in file_hashes {
         schedule.mark_keyword_published(file_hash, keyword, started_at);
-        persist_kad_outbound_publish(
-            metadata_store,
-            file_hash,
-            MetadataKadOutboundPublishKind::Keyword,
-            keyword,
-            published_at_ms,
-        );
+        persist_kad_outbound_publish(metadata_store, file_hash, &key, published_at_ms);
     }
 }
 
@@ -3639,23 +3816,23 @@ fn mark_kad_file_publish_started(
     metadata_store: &MetadataStore,
     schedule: &mut kad_publish_schedule::KadPublishSchedule,
     file_hash: &str,
-    publish_kind: MetadataKadOutboundPublishKind,
+    key: MetadataKadOutboundPublishKey,
     started_at: Instant,
     published_at_ms: i64,
     buddy_ip: Option<Ipv4Addr>,
 ) {
-    match publish_kind {
-        MetadataKadOutboundPublishKind::Keyword => {
+    match &key {
+        MetadataKadOutboundPublishKey::Keyword(_) => {
             unreachable!("keyword publishes must use mark_kad_keyword_publish_started");
         }
-        MetadataKadOutboundPublishKind::Source => {
+        MetadataKadOutboundPublishKey::Source => {
             schedule.mark_source_published(file_hash, started_at, buddy_ip);
         }
-        MetadataKadOutboundPublishKind::Notes => {
+        MetadataKadOutboundPublishKey::Notes => {
             schedule.mark_notes_published(file_hash, started_at);
         }
     }
-    persist_kad_outbound_publish(metadata_store, file_hash, publish_kind, "", published_at_ms);
+    persist_kad_outbound_publish(metadata_store, file_hash, &key, published_at_ms);
 }
 
 /// Roll back a Kad publish clock that was advanced at admission when the store
@@ -3678,26 +3855,24 @@ fn rollback_kad_publish_admission_on_busy(
     file_hashes: &[String],
     keyword: Option<&str>,
 ) {
-    let persist_kind = match kind {
-        KadSharedPublishKind::Keyword => MetadataKadOutboundPublishKind::Keyword,
-        KadSharedPublishKind::Source => MetadataKadOutboundPublishKind::Source,
-        KadSharedPublishKind::Notes => MetadataKadOutboundPublishKind::Notes,
+    let key = match kind {
+        KadSharedPublishKind::Keyword => MetadataKadOutboundPublishKey::Keyword(
+            keyword
+                .and_then(MetadataKadOutboundKeyword::new)
+                .expect("keyword publication carries its nonempty term"),
+        ),
+        KadSharedPublishKind::Source => MetadataKadOutboundPublishKey::Source,
+        KadSharedPublishKind::Notes => MetadataKadOutboundPublishKey::Notes,
     };
     for file_hash in file_hashes {
-        match kind {
-            KadSharedPublishKind::Keyword => {
-                if let Some(keyword) = keyword {
-                    schedule.reset_keyword(file_hash, keyword);
-                }
+        match &key {
+            MetadataKadOutboundPublishKey::Keyword(keyword) => {
+                schedule.reset_keyword(file_hash, keyword.as_str());
             }
-            KadSharedPublishKind::Source => schedule.reset_source(file_hash),
-            KadSharedPublishKind::Notes => schedule.reset_notes(file_hash),
+            MetadataKadOutboundPublishKey::Source => schedule.reset_source(file_hash),
+            MetadataKadOutboundPublishKey::Notes => schedule.reset_notes(file_hash),
         }
-        // Clear the persisted admission row so a restart before the retry cannot
-        // re-hydrate the advanced clock. For keyword this drops the file's whole
-        // keyword row set (the store lacks a keyword-scoped delete); at worst a
-        // sibling keyword republishes early after a restart, which stays budgeted.
-        if let Err(error) = metadata_store.delete_kad_outbound_publish(file_hash, persist_kind) {
+        if let Err(error) = metadata_store.delete_kad_outbound_publish(file_hash, &key) {
             tracing::warn!(
                 file_hash = %file_hash,
                 kind = kind.label(),
@@ -3854,10 +4029,15 @@ async fn publish_kad_due_shared_files(
     }
 
     let network = &runtime.network;
-    let bind_addr = network.kad_bind_addr;
+    let explicit_udp_port = {
+        let firewall = runtime.kad_firewall.lock().await;
+        kad_hello::kad_explicit_udp_port(&runtime.dht, &firewall, runtime.dht.bind_addr()?.port())
+    };
     let source_publish_identity = source_publish_client_hash(network.user_hash);
     let source_publish_settings = SourcePublishSettings {
-        tcp_port: network.listen_port,
+        tcp_port: runtime
+            .reachability
+            .advertised_tcp_port(runtime.ed2k_listener.local_addr()?.port()),
         obfuscation_enabled: network.ed2k.obfuscation_enabled,
     };
     // Select the oracle STOREFILE publish branch from the live firewall/buddy
@@ -4025,7 +4205,8 @@ async fn publish_kad_due_shared_files(
             keyword_terms
                 .iter()
                 .find(|keyword| {
-                    schedule.keyword_due(&entry.file_hash, keyword, now)
+                    !keyword.is_empty()
+                        && schedule.keyword_due(&entry.file_hash, keyword, now)
                         && !attempted_keywords_this_cycle.contains(keyword.as_str())
                 })
                 .cloned()
@@ -4088,7 +4269,7 @@ async fn publish_kad_due_shared_files(
                 source_attempted += 1;
                 attempted_this_file = true;
                 let source_tags = build_source_publish_tags(
-                    bind_addr.port(),
+                    explicit_udp_port,
                     source_publish_settings,
                     entry.file_size,
                     source_publish_reachability
@@ -4103,7 +4284,7 @@ async fn publish_kad_due_shared_files(
                     &runtime.metadata_store,
                     schedule,
                     &file_hash_text,
-                    MetadataKadOutboundPublishKind::Source,
+                    MetadataKadOutboundPublishKey::Source,
                     started_at,
                     Utc::now().timestamp_millis(),
                     source_publish_buddy_ip,
@@ -4226,7 +4407,7 @@ async fn publish_kad_due_shared_files(
                         KadSharedPublishOutcome {
                             kind: KadSharedPublishKind::Keyword,
                             file_hashes: keyword_file_hashes,
-                            keyword: Some(keyword),
+                            keyword: Some((keyword, keyword_hash)),
                             started_at,
                             result: match result {
                                 Ok(stats) => Ok(stats),
@@ -4281,7 +4462,7 @@ async fn publish_kad_due_shared_files(
                     &runtime.metadata_store,
                     schedule,
                     &file_hash_text,
-                    MetadataKadOutboundPublishKind::Notes,
+                    MetadataKadOutboundPublishKey::Notes,
                     started_at,
                     Utc::now().timestamp_millis(),
                     None,
@@ -4455,35 +4636,46 @@ async fn drain_completed_kad_publish_tasks(
         };
         let elapsed_ms = outcome.started_at.elapsed().as_millis() as u64;
         let primary_file_hash = outcome.file_hashes.first().cloned().unwrap_or_default();
+        let keyword = outcome.keyword.as_ref().map(|(term, _)| term.as_str());
         active_counts.finished(outcome.kind);
         match outcome.result {
             Ok(stats) => match outcome.kind {
                 KadSharedPublishKind::Keyword => {
-                    if let Some(keyword) = outcome.keyword.as_deref() {
+                    let batch_acknowledged = stats.fully_acked_keyword_contacts > 0;
+                    let published_count = if batch_acknowledged {
+                        outcome.file_hashes.len()
+                    } else {
+                        0
+                    };
+                    if let Some(keyword) = keyword {
                         runtime.file_publication.keyword_finished(
                             &outcome.file_hashes,
                             keyword,
-                            (stats.acked_contacts > 0).then(|| Utc::now().timestamp()),
+                            batch_acknowledged.then(|| Utc::now().timestamp()),
                         );
                     }
-                    record_kad_publish_completion(
-                        runtime,
-                        outcome.kind,
-                        outcome.file_hashes.len(),
-                        stats,
-                    );
+                    record_kad_publish_completion(runtime, outcome.kind, published_count, stats);
                     // Oracle load feedback (Search.cpp:166-167): a hot keyword
                     // (average answering-node load > 20) is deferred up to 7
                     // days instead of republishing on the base interval.
-                    if let Some(keyword) = outcome.keyword.as_deref() {
-                        let node_load = stats.node_load();
-                        schedule.defer_keyword_by_load(keyword, node_load, Instant::now());
-                        if node_load > 20 {
-                            tracing::debug!(
-                                keyword,
-                                node_load,
+                    if let Some((term, target)) = &outcome.keyword {
+                        match apply_kad_keyword_load_feedback(
+                            &runtime.metadata_store,
+                            schedule,
+                            *target,
+                            stats,
+                            Instant::now(),
+                            Utc::now().timestamp(),
+                        ) {
+                            Ok(true) => tracing::debug!(
+                                keyword = term.as_str(),
+                                node_load = stats.node_load(),
                                 "Kad keyword republish load-deferred (oracle AddLoad)"
-                            );
+                            ),
+                            Ok(false) => {}
+                            Err(error) => tracing::warn!(
+                                "failed to persist Kad keyword load deferral: {error:#}"
+                            ),
                         }
                     }
                     accumulate_publish_stats(keyword_totals, stats);
@@ -4493,7 +4685,7 @@ async fn drain_completed_kad_publish_tasks(
                         outcome.file_hashes.len(),
                         stats,
                     );
-                    *keyword_published += outcome.file_hashes.len();
+                    *keyword_published += published_count;
                 }
                 KadSharedPublishKind::Source => {
                     runtime.file_publication.source_finished(
@@ -4525,7 +4717,7 @@ async fn drain_completed_kad_publish_tasks(
             Err(KadSharedPublishError::Busy) => {
                 match outcome.kind {
                     KadSharedPublishKind::Keyword => {
-                        if let Some(keyword) = outcome.keyword.as_deref() {
+                        if let Some(keyword) = keyword {
                             runtime
                                 .file_publication
                                 .keyword_busy(&outcome.file_hashes, keyword);
@@ -4546,7 +4738,7 @@ async fn drain_completed_kad_publish_tasks(
                     schedule,
                     outcome.kind,
                     &outcome.file_hashes,
-                    outcome.keyword.as_deref(),
+                    keyword,
                 );
                 diag_kad_event::publish_failure(
                     diag_publish_kind(outcome.kind),
@@ -4568,7 +4760,7 @@ async fn drain_completed_kad_publish_tasks(
                     runtime,
                     outcome.kind,
                     &outcome.file_hashes,
-                    outcome.keyword.as_deref(),
+                    keyword,
                     &primary_file_hash,
                 );
                 record_kad_publish_failure(runtime, outcome.kind, KadPublishFailureClass::TimedOut);
@@ -4592,7 +4784,7 @@ async fn drain_completed_kad_publish_tasks(
                     runtime,
                     outcome.kind,
                     &outcome.file_hashes,
-                    outcome.keyword.as_deref(),
+                    keyword,
                     &primary_file_hash,
                 );
                 record_kad_publish_failure(runtime, outcome.kind, KadPublishFailureClass::Other);
@@ -5309,6 +5501,7 @@ fn accumulate_publish_stats(total: &mut PublishAttemptStats, stats: PublishAttem
     total.closest_contacts_considered += stats.closest_contacts_considered;
     total.attempted_contacts += stats.attempted_contacts;
     total.acked_contacts += stats.acked_contacts;
+    total.fully_acked_keyword_contacts += stats.fully_acked_keyword_contacts;
     total.timed_out_contacts += stats.timed_out_contacts;
     total.total_load += stats.total_load;
     total.load_responses += stats.load_responses;
@@ -5335,7 +5528,7 @@ fn configured_kad_bootstrap_endpoints_text(endpoints: &[String]) -> Option<Strin
 struct KadLocalStoreRuntime {
     dht: DhtNode,
     local_store: Arc<Mutex<KadLocalStore>>,
-    metadata_store: MetadataStore,
+    publish_cache_checkpoint: Arc<kad_publish_cache::KadPublishCacheCheckpoint>,
     snoop_queue: Option<Arc<Mutex<SnoopQueue>>>,
     ed2k_listener: Arc<TcpListener>,
     server_state: Arc<RwLock<Ed2kServerState>>,
@@ -5400,6 +5593,7 @@ impl Drop for CancelBuddyLinkOnDrop {
 #[derive(Clone)]
 struct KadBuddyRuntime {
     dht: DhtNode,
+    reachability: ExternalReachability,
     ed2k_listener: Arc<TcpListener>,
     server_state: Arc<RwLock<Ed2kServerState>>,
     kad_firewall: Arc<Mutex<KadFirewallState>>,
@@ -5558,26 +5752,38 @@ async fn read_buddy_need(
 /// (Search.cpp:864-896,1653-1657). Each `FINDBUDDY_RES` reply is recorded by
 /// the unsolicited inbound dispatch into [`KadBuddyState`].
 async fn run_kad_buddy_search(runtime: &KadBuddyRuntime) -> Result<()> {
-    let own_id = runtime.dht.own_id();
-    let target = buddy_search_target(own_id);
-    let our_tcp_port = runtime
-        .ed2k_listener
-        .local_addr()
-        .context("failed to read eD2K listener address for Kad buddy request")?
-        .port();
-    let request = FindBuddyReq {
-        buddy_id: target,
-        client_hash: Ed2kHash::from_bytes(runtime.network.user_hash),
-        tcp_port: our_tcp_port,
-    };
+    let request = build_kad_find_buddy_request(
+        runtime.dht.own_id(),
+        runtime.network.user_hash,
+        &runtime.ed2k_listener,
+        &runtime.reachability,
+    )?;
     tracing::debug!(
-        "starting Kad FINDBUDDY walk near {target} (we are firewalled, seeking a buddy)"
+        "starting Kad FINDBUDDY walk near {} (we are firewalled, seeking a buddy)",
+        request.buddy_id
     );
     runtime
         .dht
         .find_buddy_search(request, RpcWorkClass::Interactive)
         .await;
     Ok(())
+}
+
+fn build_kad_find_buddy_request(
+    own_id: NodeId,
+    user_hash: [u8; 16],
+    listener: &TcpListener,
+    reachability: &ExternalReachability,
+) -> Result<FindBuddyReq> {
+    let internal_tcp_port = listener
+        .local_addr()
+        .context("failed to read eD2K listener address for Kad buddy request")?
+        .port();
+    Ok(FindBuddyReq {
+        buddy_id: buddy_search_target(own_id),
+        client_hash: Ed2kHash::from_bytes(user_hash),
+        tcp_port: reachability.advertised_tcp_port(internal_tcp_port),
+    })
 }
 
 /// Resolves TCP reachability for an eD2K operation, where the connected
@@ -5757,6 +5963,7 @@ async fn handle_kad_local_store_packet(
     let kad_buddy = &runtime.kad_buddy;
     let buddy_registry = &runtime.buddy_registry;
     let network = &runtime.network;
+    let reply = received.reply_target();
     let ReceivedKadPacket {
         packet,
         from,
@@ -5771,43 +5978,57 @@ async fn handle_kad_local_store_packet(
         return Ok(());
     }
     match packet {
+        KadPacket::HelloReq(ref req) if req.version < KADEMLIA_VERSION2_47A => return Ok(()),
+        KadPacket::HelloRes(ref res) if res.version < KADEMLIA_VERSION2_47A => return Ok(()),
         KadPacket::HelloReq(req) => {
             // Oracle Process_KADEMLIA2_HELLO_REQ: request the ACK (three-way
             // handshake to verify the remote's IP) only when the contact was
             // added/updated and the peer did not already prove a valid receiver
             // key. Mirrors SendMyDetails(..., bAddedOrUpdated && !bValidReceiverKey).
             let routing_outcome = dht
-                .add_contact_from_hello(from, req.node_id, req.tcp_port, req.version, &req.tags)
+                .add_contact_from_hello(
+                    reply,
+                    req.node_id,
+                    req.tcp_port,
+                    req.version,
+                    &req.tags,
+                    receiver_verify_key_valid,
+                )
                 .await;
             if let HelloRoutingMutation::Rejected(error) = &routing_outcome.mutation {
                 tracing::debug!("failed to record Kad HELLO_REQ contact from {from}: {error:#}");
             }
             let added_or_updated = routing_outcome.added_or_updated();
             let request_ack =
-                should_request_hello_res_ack(added_or_updated, receiver_verify_key_valid);
+                should_request_hello_res_ack(added_or_updated, routing_outcome.contact_verified);
             let response = build_kad_hello_response(
                 dht,
                 ed2k_listener,
                 server_state,
                 kad_firewall,
+                &runtime.reachability,
                 request_ack,
                 // The requester's version gates the KADMISCOPTIONS tag (v8+ only),
                 // matching SendMyDetails(..., byContactVersion, ...).
                 req.version,
             )
             .await?;
-            dht.send_packet(from, &KadPacket::HelloRes(response))
-                .await?;
+            let target = reply.with_port(routing_outcome.metadata.hello_source_udp_port);
+            dht.send_reply(
+                target.for_hello_response(req.node_id, req.version),
+                &KadPacket::HelloRes(response),
+            )
+            .await?;
             // Oracle Process_KADEMLIA2_HELLO_REQ: a pre-v8 contact that was
             // added/updated without a valid receiver key supports no three-way
             // handshake, so verify its source IP with a legacy challenge
             // (v7 -> PING, <v7 -> REQ). send_legacy_challenge enforces the
             // one-challenge-per-IP guard and picks the opcode by version.
             if added_or_updated
-                && !receiver_verify_key_valid
+                && !routing_outcome.contact_verified
                 && req.version < LEGACY_VERIFY_VERSION_THRESHOLD
                 && let Err(error) = dht
-                    .send_legacy_challenge(req.node_id, req.version, from)
+                    .send_legacy_challenge(req.node_id, req.version, target)
                     .await
             {
                 tracing::debug!("failed to send legacy Kad challenge to {from}: {error:#}");
@@ -5815,14 +6036,24 @@ async fn handle_kad_local_store_packet(
         }
         KadPacket::HelloRes(res) => {
             let routing_outcome = dht
-                .add_contact_from_hello(from, res.node_id, res.tcp_port, res.version, &res.tags)
+                .add_contact_from_hello(
+                    reply,
+                    res.node_id,
+                    res.tcp_port,
+                    res.version,
+                    &res.tags,
+                    receiver_verify_key_valid,
+                )
                 .await;
             if let HelloRoutingMutation::Rejected(error) = &routing_outcome.mutation {
                 tracing::debug!("failed to record Kad HELLO_RES contact from {from}: {error:#}");
             }
-            if routing_outcome.metadata.requests_hello_res_ack {
-                dht.send_packet(
-                    from,
+            let target = reply.with_port(routing_outcome.metadata.hello_source_udp_port);
+            if routing_outcome.metadata.requests_hello_res_ack
+                && sender_verify_key.is_some_and(|key| key != 0)
+            {
+                dht.send_reply(
+                    target,
                     &KadPacket::HelloResAck(HelloResAck {
                         node_id: dht.own_id(),
                         tags: Vec::new(),
@@ -5837,10 +6068,10 @@ async fn handle_kad_local_store_packet(
             // challenge. (Version 7 relies on receiver keys here and is not
             // challenged on the HELLO_RES leg.)
             if added_or_updated
-                && !receiver_verify_key_valid
+                && !routing_outcome.contact_verified
                 && res.version < KAD_VERSION_7
                 && let Err(error) = dht
-                    .send_legacy_challenge(res.node_id, res.version, from)
+                    .send_legacy_challenge(res.node_id, res.version, target)
                     .await
             {
                 tracing::debug!("failed to send legacy Kad challenge to {from}: {error:#}");
@@ -5865,8 +6096,8 @@ async fn handle_kad_local_store_packet(
             }
         }
         KadPacket::Ping => {
-            dht.send_packet(
-                from,
+            dht.send_reply(
+                reply,
                 &KadPacket::Pong(emulebb_kad_proto::Pong {
                     udp_port: from.port(),
                 }),
@@ -5887,7 +6118,7 @@ async fn handle_kad_local_store_packet(
                 runtime.reachability.clone(),
                 Arc::clone(kad_firewall),
                 our_tcp_port,
-                from,
+                reply,
                 req.tcp_port,
             );
         }
@@ -5901,7 +6132,7 @@ async fn handle_kad_local_store_packet(
                 Arc::clone(kad_firewall),
                 runtime.reachability.clone(),
                 network.clone(),
-                from,
+                reply,
                 req,
             );
         }
@@ -5986,7 +6217,10 @@ async fn handle_kad_local_store_packet(
             }
         }
         KadPacket::BootstrapReq => {
-            let bind_addr = dht.bind_addr()?;
+            let tcp_port = runtime
+                .reachability
+                .snapshot()
+                .advertised_tcp_port(ed2k_listener.local_addr()?.port());
             // Oracle GetBootstrapContacts(20): a keyspace-spread sample capped at
             // 20, NOT the K contacts nearest our own id, so a bootstrapping node
             // receives a spread of the keyspace to seed its buckets.
@@ -6002,11 +6236,11 @@ async fn handle_kad_local_store_packet(
                     version: contact.kad_version,
                 })
                 .collect();
-            dht.send_packet(
-                from,
+            dht.send_reply(
+                reply,
                 &KadPacket::BootstrapRes(emulebb_kad_proto::BootstrapRes {
                     sender_id: dht.own_id(),
-                    sender_tcp_port: bind_addr.port(),
+                    sender_tcp_port: tcp_port,
                     sender_version: KAD_VERSION,
                     contacts,
                 }),
@@ -6041,8 +6275,8 @@ async fn handle_kad_local_store_packet(
                         version: contact.kad_version,
                     })
                     .collect();
-                dht.send_packet(
-                    from,
+                dht.send_reply(
+                    reply,
                     &KadPacket::Res(emulebb_kad_proto::Res {
                         target: req.target,
                         contacts,
@@ -6058,6 +6292,9 @@ async fn handle_kad_local_store_packet(
             }
             let response = {
                 let mut store = local_store.lock().await;
+                if !runtime.publish_cache_checkpoint.accepts_publications() {
+                    return Ok(());
+                }
                 store.keyword_search_response(
                     dht.own_id(),
                     &req,
@@ -6065,7 +6302,7 @@ async fn handle_kad_local_store_packet(
                     now,
                 )
             };
-            send_local_search_response(dht, from, response).await;
+            send_local_search_response(dht, reply, response).await;
         }
         KadPacket::SearchSourceReq(req) => {
             let now = Utc::now();
@@ -6074,6 +6311,9 @@ async fn handle_kad_local_store_packet(
             }
             let response = {
                 let mut store = local_store.lock().await;
+                if !runtime.publish_cache_checkpoint.accepts_publications() {
+                    return Ok(());
+                }
                 store.source_search_response(
                     dht.own_id(),
                     &req,
@@ -6081,7 +6321,7 @@ async fn handle_kad_local_store_packet(
                     now,
                 )
             };
-            send_local_search_response(dht, from, response).await;
+            send_local_search_response(dht, reply, response).await;
         }
         KadPacket::SearchNotesReq(req) => {
             let now = Utc::now();
@@ -6090,6 +6330,9 @@ async fn handle_kad_local_store_packet(
             }
             let response = {
                 let mut store = local_store.lock().await;
+                if !runtime.publish_cache_checkpoint.accepts_publications() {
+                    return Ok(());
+                }
                 store.notes_search_response(
                     dht.own_id(),
                     &req,
@@ -6097,7 +6340,7 @@ async fn handle_kad_local_store_packet(
                     now,
                 )
             };
-            send_local_search_response(dht, from, response).await;
+            send_local_search_response(dht, reply, response).await;
         }
         KadPacket::PublishKeyReq(req) => {
             // Oracle Process_KADEMLIA2_PUBLISH_KEY_REQ: do not index (and do not
@@ -6116,6 +6359,9 @@ async fn handle_kad_local_store_packet(
             }
             let load = {
                 let mut store = local_store.lock().await;
+                if !runtime.publish_cache_checkpoint.accepts_publications() {
+                    return Ok(());
+                }
                 // The publisher IP feeds the FT_PUBLISHINFO publish-diversity /
                 // anti-spam trust accounting (oracle CKeyEntry m_uIP tracking).
                 let publisher_ip = match from.ip() {
@@ -6129,12 +6375,9 @@ async fn handle_kad_local_store_packet(
                     Utc::now(),
                 )
             };
-            if network.kad_local_store.enabled {
-                persist_kad_publish_cache(&runtime.metadata_store, local_store).await;
-            }
             let _ = dht
-                .send_packet(
-                    from,
+                .send_reply(
+                    reply,
                     &KadPacket::PublishRes(PublishRes {
                         target: req.target,
                         load,
@@ -6167,6 +6410,9 @@ async fn handle_kad_local_store_packet(
             }
             let load = if let IpAddr::V4(source_ip) = from.ip() {
                 let mut store = local_store.lock().await;
+                if !runtime.publish_cache_checkpoint.accepts_publications() {
+                    return Ok(());
+                }
                 store.record_source_publish(
                     req.target,
                     req.publisher_id,
@@ -6179,10 +6425,9 @@ async fn handle_kad_local_store_packet(
                 None
             };
             if let Some(load) = load {
-                persist_kad_publish_cache(&runtime.metadata_store, local_store).await;
                 let _ = dht
-                    .send_packet(
-                        from,
+                    .send_reply(
+                        reply,
                         &KadPacket::PublishRes(PublishRes {
                             target: req.target,
                             load,
@@ -6207,6 +6452,9 @@ async fn handle_kad_local_store_packet(
             }
             let load = if let IpAddr::V4(publisher_ip) = from.ip() {
                 let mut store = local_store.lock().await;
+                if !runtime.publish_cache_checkpoint.accepts_publications() {
+                    return Ok(());
+                }
                 store.record_notes_publish(
                     req.target,
                     req.publisher_id,
@@ -6218,10 +6466,9 @@ async fn handle_kad_local_store_packet(
                 None
             };
             if let Some(load) = load {
-                persist_kad_publish_cache(&runtime.metadata_store, local_store).await;
                 let _ = dht
-                    .send_packet(
-                        from,
+                    .send_reply(
+                        reply,
                         &KadPacket::PublishRes(PublishRes {
                             target: req.target,
                             load,
@@ -6241,12 +6488,12 @@ async fn handle_kad_local_store_packet(
                 buddy_registry,
                 &runtime.reachability,
                 network,
-                from,
+                reply,
                 req,
                 // LOWID-G11: the oracle appends the connect-options byte only when
                 // the requester carried a UDP key (senderUDPKey non-empty); the
                 // recovered sender verify key is that signal.
-                sender_verify_key.is_some(),
+                sender_verify_key.is_some_and(|key| key != 0),
             )
             .await?;
         }
@@ -6340,10 +6587,11 @@ async fn handle_kad_find_buddy_req(
     buddy_registry: &BuddySocketRegistry,
     reachability: &ExternalReachability,
     network: &Ed2kNetworkConfig,
-    from: SocketAddr,
+    reply: KadReplyTarget,
     req: FindBuddyReq,
     requester_has_udp_key: bool,
 ) -> Result<()> {
+    let from = reply.addr();
     // We cannot relay for others while firewalled ourselves (oracle refuses with
     // GetFirewalled() || IsFirewalledUDP(true) || !IsVerified()). IsFirewalledUDP
     // is "verified AND not open"; an unverified UDP status is also a refusal.
@@ -6354,10 +6602,12 @@ async fn handle_kad_find_buddy_req(
         (firewall.udp_verified, firewall.udp_open)
     };
     let self_firewalled = tcp_firewalled || !udp_verified || !udp_open;
-    let tcp_port = ed2k_listener
-        .local_addr()
-        .context("failed to read eD2K listener address while handling Kad FINDBUDDY_REQ")?
-        .port();
+    let tcp_port = reachability.advertised_tcp_port(
+        ed2k_listener
+            .local_addr()
+            .context("failed to read eD2K listener address while handling Kad FINDBUDDY_REQ")?
+            .port(),
+    );
     let diagnostic_state = diag_kad_event::KadBuddyRequestState {
         buddy_id: req.buddy_id,
         client_hash: req.client_hash.0,
@@ -6454,7 +6704,7 @@ async fn handle_kad_find_buddy_req(
     // the registry expectation) so the buddy is not held forever (later requests
     // would hit `AlreadyHaveBuddy` with no callback path to ever satisfy it).
     if let Err(error) = dht
-        .send_packet(from, &KadPacket::FindBuddyRes(response))
+        .send_reply(reply, &KadPacket::FindBuddyRes(response))
         .await
     {
         kad_buddy.lock().await.release_incoming_buddy(&buddy);
@@ -6797,18 +7047,6 @@ async fn handle_kad_callback_req(
     }
 }
 
-async fn persist_kad_publish_cache(
-    metadata_store: &MetadataStore,
-    local_store: &Arc<Mutex<KadLocalStore>>,
-) {
-    let snapshot = local_store.lock().await.publish_snapshot(Utc::now());
-    let result = metadata_from_publish_snapshot(&snapshot)
-        .and_then(|cache| metadata_store.replace_kad_publish_cache(&cache));
-    if let Err(error) = result {
-        tracing::warn!("failed to persist Kad publish cache: {error:#}");
-    }
-}
-
 async fn record_kad_snoop_entry(snoop_queue: &Arc<Mutex<SnoopQueue>>, entry: SnoopEntry) {
     let logical_key = entry.logical_key().to_string();
     let outcome = snoop_queue.lock().await.record(entry);
@@ -6925,7 +7163,7 @@ fn ed2k_part_count(size_bytes: u64) -> u32 {
 struct ParsedEd2kLink {
     file_hash: String,
     name: String,
-    size_bytes: u64,
+    size_bytes: Option<u64>,
     aich_root: Option<[u8; 20]>,
     sources: Vec<Ed2kSourceHint>,
 }
@@ -6933,35 +7171,51 @@ struct ParsedEd2kLink {
 /// Validate an external file-link handoff without opening a profile or queuing work.
 /// Transfer creation remains an explicit, separately authenticated operation.
 pub fn validate_ed2k_file_link(link: &str) -> Result<()> {
-    ensure!(
-        link.len() <= 2048 && !link.chars().any(|c| c.is_whitespace() || c.is_control()),
-        "ED2K file link must be bounded and contain no whitespace or controls"
-    );
-    let parsed = parse_ed2k_link(link)?;
-    let _: Ed2kHash = parsed.file_hash.parse().context("invalid ED2K file hash")?;
-    ensure!(
-        !parsed.name.is_empty() && !parsed.name.chars().any(char::is_control),
-        "invalid ED2K file name"
-    );
-    Ok(())
+    parse_ed2k_link(link).map(|_| ())
 }
 
+const MAX_ED2K_LINK_CHARACTERS: usize = 2048;
+
 fn parse_ed2k_link(link: &str) -> Result<ParsedEd2kLink> {
+    ensure!(
+        link.chars().take(MAX_ED2K_LINK_CHARACTERS + 1).count() <= MAX_ED2K_LINK_CHARACTERS
+            && !link
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '\u{feff}'),
+        "ED2K file link must be bounded and contain no whitespace or controls"
+    );
     let parts = link
-        .strip_prefix("ed2k://|file|")
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("ed2k"))
+        .and_then(|(_, rest)| rest.strip_prefix("|file|"))
         .and_then(|rest| rest.strip_suffix("|/"))
         .ok_or_else(|| anyhow::anyhow!("invalid ED2K link"))?
         .split('|')
         .collect::<Vec<_>>();
-    anyhow::ensure!(parts.len() >= 3, "invalid ED2K file link");
+    ensure!(parts.len() >= 3, "invalid ED2K file link");
+    let name = percent_encoding::percent_decode_str(parts[0])
+        .decode_utf8()
+        .context("ED2K file name is not valid UTF-8")?;
+    ensure!(
+        !name.trim().is_empty() && !name.chars().any(char::is_control),
+        "invalid ED2K file name"
+    );
+    let file_hash: Ed2kHash = parts[2].parse().context("invalid ED2K file hash")?;
+    let size_bytes = if parts[1].is_empty() {
+        None
+    } else {
+        let size = parts[1].parse::<u64>().context("invalid ED2K file size")?;
+        ensure!(
+            (1..=emulebb_metadata::ED2K_MAX_FILE_SIZE).contains(&size),
+            "unsupported ED2K download size"
+        );
+        Some(size)
+    };
     let sections = &parts[3..];
     Ok(ParsedEd2kLink {
-        file_hash: parts[2].to_ascii_lowercase(),
-        name: percent_encoding::percent_decode_str(parts[0])
-            .decode_utf8()
-            .context("ED2K file name is not valid UTF-8")?
-            .into_owned(),
-        size_bytes: parts[1].parse()?,
+        file_hash: file_hash.to_string(),
+        name: name.into_owned(),
+        size_bytes,
         aich_root: parse_ed2k_link_aich_root(sections.iter().copied())?,
         sources: parse_ed2k_link_sources(sections.iter().copied()),
     })

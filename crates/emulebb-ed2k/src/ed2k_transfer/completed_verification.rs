@@ -35,7 +35,7 @@ impl Ed2kTransferRuntime {
             "stale completed verification generation"
         );
         ensure!(
-            detail.job.completed_at_s.is_some(),
+            detail.job.finalized_at_s.is_some(),
             "job has not completed delivery"
         );
         let path = detail

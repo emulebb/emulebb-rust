@@ -8,6 +8,7 @@ use crate::{
     ed2k_tcp::{Ed2kTransport, OP_REQUESTPARTS_I64},
     ed2k_transfer::{
         ED2K_EMBLOCK_SIZE, Ed2kTransferRuntime, Ed2kUploadPeerIdentity, Ed2kUploadRangeAdmission,
+        PeerCreditIdentity,
     },
 };
 
@@ -207,10 +208,15 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
     // secure-ident support (IS_NOTAVAILABLE), but skip a crypto-capable peer
     // that has not verified yet -- the credit store is keyed on the user hash
     // and feeds the upload score, so such a hash is spoofable.
-    let peer_user_hash =
+    let credit_identity =
         if crate::ed2k_tcp::credit_accrual_allowed(peer_ident_verified, peer_supports_secure_ident)
         {
-            peer_upload_identity.user_hash
+            peer_upload_identity
+                .user_hash
+                .map(|user_hash| PeerCreditIdentity {
+                    user_hash,
+                    verified: peer_ident_verified,
+                })
         } else {
             None
         };
@@ -474,58 +480,71 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
                 &bytes,
             )?;
             request_diag.payload_packets += replies.len();
-            for reply in replies {
-                let packet_len = u64::try_from(reply.packet.len()).unwrap_or(u64::MAX);
-                request_diag.sent_payload_bytes =
-                    request_diag.sent_payload_bytes.saturating_add(packet_len);
-                let send_chunk_len = transfer_runtime
-                    .upload_payload_send_chunk_len(reply.packet.len())
-                    .await;
-                let mut frame_writer = transport.diagnostic_frame_writer(
-                    "listener",
-                    peer_addr,
-                    reply.phase,
-                    &reply.packet,
-                );
-                for chunk in reply.packet.chunks(send_chunk_len) {
-                    let reservation = transfer_runtime
-                        .reserve_upload_payload_budget(
-                            u64::try_from(chunk.len()).unwrap_or(u64::MAX),
-                        )
+            let mut wire_bytes_written = 0;
+            let send_result: Result<Option<UploadPayloadOutcome>> = async {
+                for reply in replies {
+                    let packet_len = u64::try_from(reply.packet.len()).unwrap_or(u64::MAX);
+                    request_diag.sent_payload_bytes =
+                        request_diag.sent_payload_bytes.saturating_add(packet_len);
+                    let send_chunk_len = transfer_runtime
+                        .upload_payload_send_chunk_len(reply.packet.len())
                         .await;
-                    if !reservation.delay.is_zero() {
-                        let delay_ms =
-                            u64::try_from(reservation.delay.as_millis()).unwrap_or(u64::MAX);
-                        request_diag.throttle_delay_ms =
-                            request_diag.throttle_delay_ms.saturating_add(delay_ms);
-                        tokio::select! {
-                            _ = work_guard.cancelled() => {
-                                return Ok(close_payload(peer_addr, "cancelledDuringThrottle"));
+                    let mut frame_writer = transport.diagnostic_frame_writer(
+                        "listener",
+                        peer_addr,
+                        reply.phase,
+                        &reply.packet,
+                    );
+                    for chunk in reply.packet.chunks(send_chunk_len) {
+                        let reservation = transfer_runtime
+                            .reserve_upload_payload_budget(
+                                u64::try_from(chunk.len()).unwrap_or(u64::MAX),
+                            )
+                            .await;
+                        if !reservation.delay.is_zero() {
+                            let delay_ms =
+                                u64::try_from(reservation.delay.as_millis()).unwrap_or(u64::MAX);
+                            request_diag.throttle_delay_ms =
+                                request_diag.throttle_delay_ms.saturating_add(delay_ms);
+                            tokio::select! {
+                                _ = work_guard.cancelled() => {
+                                    return Ok(Some(close_payload(peer_addr, "cancelledDuringThrottle")));
+                                }
+                                () = tokio::time::sleep(reservation.delay) => {}
                             }
-                            () = tokio::time::sleep(reservation.delay) => {}
                         }
+                        let before = frame_writer.wire_bytes_written();
+                        let write_result = tokio::select! {
+                            _ = work_guard.cancelled() => None,
+                            result = frame_writer.write_chunk(chunk) => Some(result),
+                        };
+                        let written = (frame_writer.wire_bytes_written() - before) as u64;
+                        wire_bytes_written += written;
+                        work_guard.note_wire_progress(written);
+                        let Some(write_result) = write_result else {
+                            return Ok(Some(close_payload(peer_addr, "cancelledDuringWrite")));
+                        };
+                        write_result.with_context(|| {
+                            format!("failed to send ED2K upload payload to {peer_addr}")
+                        })?;
                     }
-                    tokio::select! {
-                        _ = work_guard.cancelled() => {
-                            return Ok(close_payload(peer_addr, "cancelledDuringWrite"));
-                        }
-                        result = frame_writer.write_chunk(chunk) => {
-                            result.with_context(|| {
-                                format!("failed to send ED2K upload payload to {peer_addr}")
-                            })?;
-                        }
-                    }
-                    work_guard.note_wire_progress(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+                    frame_writer.finish().with_context(|| {
+                        format!("failed to finish ED2K upload payload to {peer_addr}")
+                    })?;
                 }
-                frame_writer.finish().with_context(|| {
-                    format!("failed to finish ED2K upload payload to {peer_addr}")
-                })?;
+                Ok(None)
+            }
+            .await;
+            // Stock counts standard data-packet bytes accepted by TCP, including
+            // framing and any bytes written before a cancellation or write failure.
+            if let Some(identity) = credit_identity {
+                transfer_runtime.add_peer_credit_delta(identity, wire_bytes_written, 0)?;
+            }
+            if let Some(outcome) = send_result? {
+                return Ok(outcome);
             }
             request_diag.served_bytes = request_diag.served_bytes.saturating_add(fragment_bytes);
             range_served = true;
-            if let Some(user_hash) = peer_user_hash {
-                transfer_runtime.add_peer_credit_delta(user_hash, fragment_bytes, 0)?;
-            }
             // Credit the served file's lifetime-uploaded counter so its all-time
             // upload ratio (eMule CKnownFile::GetAllTimeUploadRatio) reflects
             // served bytes, feeding the upload-queue low-ratio score bonus.

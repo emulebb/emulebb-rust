@@ -54,6 +54,64 @@ async fn test_flood_blocking() {
 }
 
 #[tokio::test]
+async fn search_request_budgets_are_independent_per_opcode_and_sender_ip() {
+    use emulebb_kad_proto::{SearchKeyReq, SearchNotesReq, SearchSourceReq};
+
+    let transport = MockTransport::new(make_local_addr());
+    let inject = transport.injector();
+    let rpc = make_rpc_with_transport(transport);
+    let mut subscriber = rpc.subscribe();
+    let _handle = rpc.start();
+
+    let peer: SocketAddr = "192.0.2.1:4672".parse().unwrap();
+    let moved_port = SocketAddr::new(peer.ip(), 4673);
+    let another_peer: SocketAddr = "192.0.2.2:4672".parse().unwrap();
+    let target = NodeId::from_bytes([0x31; 16]);
+    let keyword = KadPacket::SearchKeyReq(SearchKeyReq {
+        target,
+        start_position: 0,
+        restrictive_payload: Vec::new(),
+    });
+    let sources = KadPacket::SearchSourceReq(SearchSourceReq {
+        target,
+        start_position: 0,
+        size: 2048,
+    });
+    let notes = KadPacket::SearchNotesReq(SearchNotesReq { target, size: 2048 });
+    let mut expected = Vec::new();
+    for request in [&keyword, &sources, &notes] {
+        let encoded = request.encode().unwrap();
+        for _ in 0..3 {
+            inject.send((encoded.clone(), peer)).await.unwrap();
+            expected.push((peer, request.opcode()));
+        }
+        inject.send((encoded, moved_port)).await.unwrap();
+    }
+    inject
+        .send((keyword.encode().unwrap(), another_peer))
+        .await
+        .unwrap();
+    expected.push((another_peer, keyword.opcode()));
+    for expected in expected {
+        let received = tokio::time::timeout(Duration::from_secs(2), subscriber.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((received.from, received.packet.opcode()), expected);
+    }
+
+    let snapshot = rpc.observability();
+    let mut search_counts = snapshot
+        .tracker_buckets
+        .iter()
+        .filter(|bucket| bucket.bucket == "search_req");
+    let totals = search_counts.next().unwrap();
+    assert_eq!(totals.accepted_requests, 10);
+    assert_eq!(totals.tracker_drops, 3);
+    assert!(search_counts.next().is_none());
+}
+
+#[tokio::test]
 async fn test_search_res_uses_higher_flood_budget() {
     let transport = MockTransport::new(make_local_addr());
     let inject_tx = transport.injector();

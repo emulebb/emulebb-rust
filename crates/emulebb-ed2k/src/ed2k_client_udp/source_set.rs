@@ -109,6 +109,7 @@ impl ReaskSourceSet {
     /// reasks those over TCP.
     pub(crate) fn due_datagrams(
         &self,
+        file_size: Option<u64>,
         now: Instant,
         our_part_status: Option<&[bool]>,
         complete_source_count: u16,
@@ -126,6 +127,7 @@ impl ReaskSourceSet {
             // the buddy endpoint instead of a direct (unreachable) client-UDP ping.
             let (destination, datagram) = if let Some((buddy_addr, datagram)) =
                 build_downloader_callback_origination(
+                    file_size,
                     source,
                     our_part_status,
                     complete_source_count,
@@ -149,6 +151,7 @@ impl ReaskSourceSet {
                 // remote client), so an old peer never receives a tail it
                 // cannot parse.
                 let datagram = build_reask_file_ping_packet(
+                    file_size,
                     &source.file_hash,
                     our_part_status,
                     complete_source_count,
@@ -161,7 +164,8 @@ impl ReaskSourceSet {
                 source_endpoint: (ip, udp_port),
                 destination,
                 datagram,
-                request_part_status: our_part_status.map(<[bool]>::to_vec),
+                request_part_status: our_part_status
+                    .map(|parts| super::registry::ReaskPartStatusSnapshot::new(file_size, parts)),
                 #[cfg(feature = "packet-diagnostics")]
                 diagnostic_identity: source.diagnostic_identity(),
             });
@@ -176,7 +180,7 @@ impl ReaskSourceSet {
         &mut self,
         ip: Ipv4Addr,
         udp_port: u16,
-        request_part_status: Option<Vec<bool>>,
+        request_part_status: Option<super::registry::ReaskPartStatusSnapshot>,
         now: Instant,
     ) -> bool {
         if self.pending.is_pending(ip, udp_port) {
@@ -185,9 +189,14 @@ impl ReaskSourceSet {
         let Some(source) = self.sources.get(&(ip, udp_port)) else {
             return false;
         };
-        let file_hash = source.file_hash;
-        self.pending
-            .mark_sent(ip, udp_port, file_hash, request_part_status, now);
+        self.pending.mark_sent(
+            ip,
+            udp_port,
+            source.file_hash,
+            source.udp_version,
+            request_part_status,
+            now,
+        );
         true
     }
 
@@ -196,14 +205,12 @@ impl ReaskSourceSet {
         self.pending.is_pending(ip, udp_port)
     }
 
-    pub(crate) fn pending_request_part_status(
+    pub(crate) fn pending_reask(
         &self,
         ip: Ipv4Addr,
         udp_port: u16,
-    ) -> Option<Option<&[bool]>> {
-        self.pending
-            .get(ip, udp_port)
-            .map(|pending| pending.request_part_status.as_deref())
+    ) -> Option<&super::registry::PendingReask> {
+        self.pending.get(ip, udp_port)
     }
 
     /// Apply a *received* reply (`Ack`/`QueueFull`/`FileNotFound`) to the source,
@@ -476,7 +483,7 @@ mod tests {
                 version,
                 now,
             ));
-            let datagrams = set.due_datagrams(now, Some(&part_status), 2, our_ip);
+            let datagrams = set.due_datagrams(None, now, Some(&part_status), 2, our_ip);
             assert_eq!(datagrams.len(), 1);
             lens.push(datagrams[0].datagram.payload.len());
         }
@@ -502,7 +509,7 @@ mod tests {
             ReaskSource::new(job_token, endpoint, hash(), 4, now).with_obfuscation(peer_hash, true),
         );
 
-        let datagrams = set.due_datagrams(now, Some(&[true, false, true]), 2, our_ip);
+        let datagrams = set.due_datagrams(None, now, Some(&[true, false, true]), 2, our_ip);
         assert_eq!(datagrams.len(), 1);
         // A HighID source's direct ping is destined to the source's own endpoint.
         assert_eq!(
@@ -535,7 +542,7 @@ mod tests {
         tcp_src.fallback_tcp_only = true;
         set.insert(tcp_src);
         let tcp_dest = SocketAddr::new(tcp_endpoint.0.into(), tcp_endpoint.1);
-        let next = set.due_datagrams(now, None, 0, our_ip);
+        let next = set.due_datagrams(None, now, None, 0, our_ip);
         assert!(
             next.iter().all(|send| send.destination != tcp_dest),
             "tcp-fallback source must not get a UDP reask datagram"
@@ -564,7 +571,7 @@ mod tests {
             ),
         );
 
-        let datagrams = set.due_datagrams(now, Some(&[true, false]), 3, our_ip);
+        let datagrams = set.due_datagrams(None, now, Some(&[true, false]), 3, our_ip);
         assert_eq!(datagrams.len(), 1);
         // The reask is targeted at the BUDDY endpoint, not the (unreachable) source.
         assert_eq!(
@@ -611,7 +618,7 @@ mod tests {
                 None,
             ),
         );
-        let next = set.due_datagrams(now, None, 0, our_ip);
+        let next = set.due_datagrams(None, now, None, 0, our_ip);
         assert!(
             next.iter().all(|send| {
                 send.destination != SocketAddr::new(no_id_endpoint.0.into(), no_id_endpoint.1)

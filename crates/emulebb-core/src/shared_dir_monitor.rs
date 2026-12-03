@@ -2,11 +2,13 @@
 //!
 //! Known path changes use the verified share/remove/relocate owners. Event loss,
 //! failed subscriptions and observation gaps persist scan-required state against
-//! captured root IDs. They never schedule a full scan. Explicit/startup scans
-//! acknowledge only losses covered by their captured scan watermark.
+//! captured root IDs. Recover failed registrations through a targeted scan.
+//! Explicit, startup and targeted scans acknowledge loss at the captured watermark.
 //!
 //! Raw native events enter a bounded queue directly. Settling and coalescing
 //! retain at most one bounded batch, without a per-file native identity cache.
+mod recovery;
+
 use anyhow::Context;
 use emulebb_metadata::NativeFileFingerprint;
 use std::collections::{HashMap, HashSet};
@@ -41,6 +43,7 @@ const TARGETED_REHASH_MAX_ATTEMPTS: usize = 3;
 pub(crate) struct RootChangeSignal {
     wake: tokio::sync::Notify,
     scan: AtomicBool,
+    coverage: recovery::WatchCoverage,
 }
 
 impl RootChangeSignal {
@@ -375,6 +378,7 @@ pub(crate) struct SharedDirMonitor {
     /// Re-register roots in place after event loss; dropping this joins the
     /// native watcher without leaving an unowned thread.
     watcher: Option<RecommendedWatcher>,
+    ingress: Option<MonitorIngress>,
     watched_roots: Vec<PathBuf>,
     binding_ids: Arc<Vec<(PathBuf, i64)>>,
     native_faulted: Arc<AtomicBool>,
@@ -425,10 +429,56 @@ impl SharedDirMonitor {
         refreshed
     }
 
+    fn rearm_root(&mut self, id: i64, path: &Path) -> bool {
+        let key = monitor_shared_key(path);
+        if !self
+            .binding_ids
+            .iter()
+            .any(|(bound, root_id)| *root_id == id && *bound == key)
+        {
+            return false;
+        }
+        if self.watcher.is_none() {
+            let Some(ingress) = self.ingress.clone() else {
+                return false;
+            };
+            match notify::recommended_watcher(move |event| ingress.handle_event(event)) {
+                Ok(watcher) => self.watcher = Some(watcher),
+                Err(error) => {
+                    tracing::warn!(root_id = id, %error, "failed to restore native watcher");
+                    return false;
+                }
+            }
+        }
+        let path = long_path(path);
+        let watcher = self.watcher.as_mut().expect("native watcher");
+        if let Some(index) = self
+            .watched_roots
+            .iter()
+            .position(|watched| monitor_shared_key(watched) == key)
+        {
+            let previous = self.watched_roots.swap_remove(index);
+            if let Err(error) = watcher.unwatch(&previous) {
+                tracing::debug!(root_id = id, %error, "previous registration no longer active");
+            }
+        }
+        match watcher.watch(&path, RecursiveMode::Recursive) {
+            Ok(()) => {
+                self.watched_roots.push(path);
+                true
+            }
+            Err(error) => {
+                tracing::debug!(root_id = id, %error, "recursive watch registration deferred");
+                false
+            }
+        }
+    }
+
     /// Stop native callbacks, cancel ordinary path work and join final loss writes.
     pub(crate) async fn stop(&mut self) -> anyhow::Result<()> {
         self.stop.send_replace(true);
         self.watcher.take();
+        self.ingress.take();
         match (&mut self.consumer).await {
             Ok(()) => Ok(()),
             Err(error) if error.is_cancelled() => Ok(()),
@@ -460,6 +510,20 @@ where
     F: Fn(MonitorAction) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    start_monitor_with_registration(roots, apply, |watcher, path| {
+        watcher.watch(path, RecursiveMode::Recursive)
+    })
+}
+
+fn start_monitor_with_registration<F, Fut>(
+    roots: &[MetadataSharedDirectoryRoot],
+    apply: F,
+    mut register: impl FnMut(&mut RecommendedWatcher, &Path) -> notify::Result<()>,
+) -> Option<SharedDirMonitor>
+where
+    F: Fn(MonitorAction) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     if roots
         .iter()
         .all(|root| !root.watch_enabled || !root.accessible)
@@ -483,11 +547,12 @@ where
         Err(error) => {
             tracing::warn!(
                 error = %error,
-                "failed to create shared-directory watcher; auto-pickup disabled (scan-on-demand still works)",
+                "native shared-directory watcher unavailable",
             );
             error_ingress.try_send_actions([MonitorAction::ScanRequired(Vec::new())]);
             return Some(SharedDirMonitor {
                 watcher: None,
+                ingress: Some(error_ingress),
                 watched_roots: Vec::new(),
                 binding_ids: Arc::new(Vec::new()),
                 native_faulted,
@@ -505,7 +570,7 @@ where
         // WHY: notify passes the supplied path to native Windows registration,
         // which needs verbatim spelling for roots beyond MAX_PATH.
         let path = long_path(&root.path);
-        match watcher.watch(&path, RecursiveMode::Recursive) {
+        match register(&mut watcher, &path) {
             Ok(()) => {
                 watched_roots.push(path);
                 tracing::info!(
@@ -515,14 +580,12 @@ where
             }
             Err(error) => {
                 error_ingress.try_send_actions([MonitorAction::ScanRequired(vec![path])]);
-                // Graceful degradation: one unwatchable root (vanished path, or
-                // on Linux the inotify watch limit on a huge recursive tree) must
-                // not crash the daemon. Log and continue; that root degrades to
-                // scan-on-demand via reload_shared_directories.
+                // A failed native registration leaves the root eligible for
+                // a targeted scan and a delayed registration retry.
                 tracing::warn!(
                     root = %root.path.display(),
                     error = %error,
-                    "failed to watch shared directory; degrading it to scan-on-demand",
+                    "native watch registration failed; root coverage degraded",
                 );
             }
         }
@@ -534,6 +597,7 @@ where
     let consumer = tokio::spawn(run_consumer(action_rx, scan_required, stop_rx, apply));
     Some(SharedDirMonitor {
         watcher: Some(watcher),
+        ingress: Some(error_ingress),
         watched_roots,
         binding_ids: Arc::new(Vec::new()),
         native_faulted,
@@ -790,10 +854,12 @@ async fn run_shared_root_health_worker(
         .map(|root| (root.path, root.accessible))
         .collect::<HashMap<_, _>>();
     let mut pending_rejoin = HashMap::new();
+    let mut recovery = None;
     let mut root_check = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(2),
         Duration::from_secs(2),
     );
+    root_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let change = tokio::select! {
             _ = root_check.tick() => None,
@@ -809,6 +875,13 @@ async fn run_shared_root_health_worker(
                     .await
             {
                 tracing::warn!(%error, "failed to reconcile shared-root availability");
+                return;
+            }
+            if change.is_none()
+                && let Err(error) =
+                    recovery::run_round(&core, &mut recovery, tokio::time::Instant::now()).await
+            {
+                tracing::warn!(%error, "degraded-root recovery deferred");
             }
         };
         tokio::pin!(health_round);
@@ -845,6 +918,12 @@ async fn reconcile_root_health(
 }
 
 pub(crate) enum RootIoRequest {
+    RearmWatch {
+        monitor: Arc<tokio::sync::Mutex<Option<SharedDirMonitor>>>,
+        _gate: tokio::sync::OwnedMutexGuard<()>,
+        id: i64,
+        path: PathBuf,
+    },
     #[cfg(target_os = "linux")]
     RefreshWatchCoverage(
         Arc<tokio::sync::Mutex<Option<SharedDirMonitor>>>,
@@ -860,6 +939,7 @@ pub(crate) enum RootIoRequest {
 }
 
 pub(crate) enum RootIoResult {
+    WatchRearmed(bool),
     #[cfg(target_os = "linux")]
     WatchesRefreshed(usize),
     Inspected(Vec<(MetadataSharedDirectoryRoot, bool)>),
@@ -904,6 +984,17 @@ pub(crate) async fn run_root_io(
             request => request,
         };
         match request {
+            RootIoRequest::RearmWatch {
+                monitor,
+                _gate,
+                id,
+                path,
+            } => Ok(RootIoResult::WatchRearmed(
+                monitor
+                    .blocking_lock()
+                    .as_mut()
+                    .is_some_and(|monitor| monitor.rearm_root(id, &path)),
+            )),
             #[cfg(target_os = "linux")]
             RootIoRequest::RefreshWatchCoverage(monitor, _gate) => {
                 let mut slot = monitor.blocking_lock();
@@ -1389,7 +1480,7 @@ async fn admit_verified_path(
 /// root recursively. On a settled create/modify the file is
 /// auto-shared via [`EmulebbCore::share_local_file`]; on a settled
 /// remove/rename-away it is dropped from the shared catalog. Tolerant of a
-/// per-root watch failure (logged; that root degrades to scan-on-demand).
+/// per-root watch failure. The health worker retries degraded registrations.
 pub(crate) async fn start_shared_directory_monitor(core: &EmulebbCore) {
     let _lifecycle = core.shared_monitor_lifecycle.lock().await;
     // Drop any existing monitor before rebuilding the watch set.
@@ -1481,6 +1572,45 @@ async fn mark_watcher_loss(
     Ok(())
 }
 
+fn publish_watch_coverage(
+    core: &EmulebbCore,
+    roots: &[MetadataSharedDirectoryRoot],
+    bindings: &[(PathBuf, i64)],
+    monitor: Option<&SharedDirMonitor>,
+) {
+    let eligible = roots
+        .iter()
+        .filter(|root| root.watch_enabled && root.accessible)
+        .map(|root| monitor_shared_key(&root.path))
+        .collect::<HashSet<_>>();
+    let watched = monitor
+        .into_iter()
+        .flat_map(|monitor| &monitor.watched_roots)
+        .map(|path| monitor_shared_key(path))
+        .collect::<HashSet<_>>();
+    core.shared_root_change.coverage.replace(
+        bindings
+            .iter()
+            .filter(|(path, _)| eligible.contains(path))
+            .map(|(path, id)| (*id, watched.contains(path))),
+        tokio::time::Instant::now(),
+    );
+}
+
+pub(crate) fn library_root_watch_state(
+    core: &EmulebbCore,
+    root: &emulebb_metadata::MetadataLibraryRoot,
+) -> crate::LibraryRootWatchState {
+    use crate::LibraryRootWatchState as State;
+    if !root.watch_enabled {
+        return State::Disabled;
+    }
+    if !root.accessible {
+        return State::Degraded;
+    }
+    core.shared_root_change.coverage.state(root.id)
+}
+
 async fn rebuild_shared_directory_watch(core: &EmulebbCore) {
     let _gate = core.shared_watcher_gate.lock().await;
     if core.lifecycle_state_name() != "running"
@@ -1551,6 +1681,7 @@ async fn rebuild_shared_directory_watch(core: &EmulebbCore) {
         async move { apply_monitor_action(&applier, &root_ids, action).await }
     });
 
+    publish_watch_coverage(core, &roots, &binding_ids, monitor.as_ref());
     *slot = monitor.map(|mut monitor| {
         monitor.binding_ids = binding_ids;
         monitor
@@ -1758,6 +1889,9 @@ async fn stop_worker(
 
 async fn stop_monitor_locked(core: &EmulebbCore) -> anyhow::Result<()> {
     core.shared_monitor_stopped.store(true, Ordering::Release);
+    core.shared_root_change
+        .coverage
+        .replace([], tokio::time::Instant::now());
     core.category_probe_sender.lock().unwrap().take();
     let health = stop_worker(&core.shared_root_health_worker).await;
     if health.is_err() {

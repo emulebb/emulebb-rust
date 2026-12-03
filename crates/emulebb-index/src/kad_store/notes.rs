@@ -9,18 +9,18 @@ use chrono::{DateTime, Utc};
 use emulebb_kad_proto::{NodeId, Tag, TagName, TagValue, tag_name};
 
 use super::entry_store::{
-    AdmissionDisposition, DedupEntry, TargetedEntry, TimedEntry, oldest_target_entry_index,
+    AdmissionDisposition, TargetedEntry, TimedEntry, oldest_target_entry_index,
 };
 use super::size_tags::{stock_first_file_size, stock_first_filename};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct StoredNotesPublish {
+    pub(super) position: u64,
     pub(super) observed_at: DateTime<Utc>,
     pub(super) target: NodeId,
     pub(super) publisher_id: NodeId,
     pub(super) publisher_ip: Ipv4Addr,
     pub(super) tags: Vec<Tag>,
-    pub(super) dedup_key: String,
 }
 
 impl TimedEntry for StoredNotesPublish {
@@ -32,12 +32,6 @@ impl TimedEntry for StoredNotesPublish {
 impl TargetedEntry for StoredNotesPublish {
     fn target(&self) -> NodeId {
         self.target
-    }
-}
-
-impl DedupEntry for StoredNotesPublish {
-    fn dedup_key(&self) -> &str {
-        &self.dedup_key
     }
 }
 
@@ -59,17 +53,41 @@ pub(super) fn notes_result_tags(entry: &StoredNotesPublish) -> Vec<Tag> {
     tags
 }
 
+pub(super) fn persisted_key(entry: &StoredNotesPublish) -> emulebb_metadata::MetadataKadPublishKey {
+    emulebb_metadata::MetadataKadPublishKey::Note {
+        target_node_id: entry.target.to_string(),
+        publisher_id: entry.publisher_id.to_string(),
+        publisher_ip: entry.publisher_ip.to_string(),
+    }
+}
+
+impl From<&StoredNotesPublish> for crate::KadNotePublishSnapshot {
+    fn from(entry: &StoredNotesPublish) -> Self {
+        Self {
+            observed_at: entry.observed_at,
+            target: entry.target,
+            publisher_id: entry.publisher_id,
+            publisher_ip: entry.publisher_ip,
+            tags: entry.tags.clone(),
+            load: None,
+        }
+    }
+}
+
 pub(super) fn upsert_notes_entry(
     entries: &mut Vec<StoredNotesPublish>,
     per_file_capacity: usize,
     capacity: usize,
-    entry: StoredNotesPublish,
+    mut entry: StoredNotesPublish,
+    on_change: impl FnOnce(Option<&StoredNotesPublish>, &StoredNotesPublish),
 ) -> AdmissionDisposition {
     if let Some(existing) = entries.iter_mut().find(|candidate| {
         candidate.target == entry.target
             && (candidate.publisher_ip == entry.publisher_ip
                 || candidate.publisher_id == entry.publisher_id)
     }) {
+        entry.position = existing.position;
+        on_change(Some(existing), &entry);
         *existing = entry;
         return AdmissionDisposition::Refreshed;
     }
@@ -83,6 +101,7 @@ pub(super) fn upsert_notes_entry(
         > per_file_capacity
         && let Some(oldest_index) = oldest_target_entry_index(entries, entry.target)
     {
+        on_change(Some(&entries[oldest_index]), &entry);
         entries.remove(oldest_index);
         entries.push(entry);
         return AdmissionDisposition::Recycled;
@@ -93,6 +112,7 @@ pub(super) fn upsert_notes_entry(
     if entries.len() >= capacity {
         return AdmissionDisposition::RejectedGlobalCapacity;
     }
+    on_change(None, &entry);
     entries.push(entry);
     AdmissionDisposition::Inserted
 }
@@ -144,12 +164,4 @@ pub(super) fn has_stock_note_tags(tags: &[Tag]) -> bool {
         (TagName::Short(name), _) => *name != tag_name::FILENAME && *name != tag_name::FILESIZE,
         (TagName::Long(_), _) => true,
     })
-}
-
-pub(super) fn notes_dedup_key(
-    target: NodeId,
-    publisher_id: NodeId,
-    publisher_ip: Ipv4Addr,
-) -> String {
-    format!("notes:{target}:{publisher_id}:{publisher_ip}")
 }

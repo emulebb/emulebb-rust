@@ -4,6 +4,8 @@
 //! authentication and before route metadata validation, buffers at most the
 //! configured maximum once, and shares those bytes with metadata validation.
 
+use crate::ErrorCode;
+
 use std::error::Error as _;
 
 use axum::{
@@ -50,7 +52,7 @@ pub(crate) async fn enforce_api_request_body_limit(request: Request<Body>, next:
         Err(error) => {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 format!("invalid request body: {error}"),
             )
             .into_response();
@@ -75,7 +77,7 @@ fn declared_body_is_oversized(request: &Request<Body>, maximum: usize) -> bool {
 pub(crate) fn payload_too_large_response(maximum: usize) -> Response {
     api_error(
         StatusCode::PAYLOAD_TOO_LARGE,
-        "PAYLOAD_TOO_LARGE",
+        ErrorCode::PayloadTooLarge,
         format!("request body exceeds the {maximum}-byte limit"),
     )
     .into_response()

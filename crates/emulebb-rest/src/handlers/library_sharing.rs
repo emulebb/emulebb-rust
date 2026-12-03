@@ -1,7 +1,9 @@
 //! Explicit bounded sharing writes use the qualified profile owner.
+
 use super::persistence::{persistence_error, persistence_fields};
 use super::prelude::*;
 use super::resource::{HashOutcome, item};
+use crate::ErrorCode;
 use axum::{body::Bytes, extract::State, http::StatusCode, response::Response};
 use emulebb_core::{LibraryFileChange, LibrarySharingOutcome, LibrarySharingRequest};
 use serde::Deserialize;
@@ -20,7 +22,7 @@ fn outcome(value: LibrarySharingOutcome) -> HashOutcome {
         Ok(LibraryFileChange::NotFound) => HashOutcome::failed(
             value.hash,
             StatusCode::NOT_FOUND,
-            "NOT_FOUND",
+            ErrorCode::NotFound,
             "library file not found",
             serde_json::json!({}),
         ),

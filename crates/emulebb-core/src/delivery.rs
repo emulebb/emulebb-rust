@@ -32,7 +32,7 @@ impl EmulebbCore {
         };
         if job.token != token
             || job.removed_at_s.is_some()
-            || job.completed_at_s.is_some()
+            || job.finalized_at_s.is_some()
             || job.storage_failure.is_some()
             || job.intent != emulebb_metadata::DownloadIntent::Started
             || !job.payload_verified
@@ -150,7 +150,7 @@ impl EmulebbCore {
             let current = self.ed2k_transfers.download_job(token.job_id).await?;
             ensure!(
                 current.as_ref().is_some_and(|job| job.token == token
-                    && job.completed_at_s.is_some()
+                    && job.finalized_at_s.is_some()
                     && job.removed_at_s.is_none()),
                 "download completion was superseded"
             );

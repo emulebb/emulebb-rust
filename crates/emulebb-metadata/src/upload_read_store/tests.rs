@@ -88,6 +88,45 @@ fn cached_local_content_precedes_job_name_without_paths_or_hashset_hydration() {
 }
 
 #[test]
+fn batch_returns_an_ordered_prefix_including_absent_hashes() {
+    let store = MetadataStore::in_memory().unwrap();
+    let first = job(&store);
+    let second_hash = [0x72; 16];
+    let second = store
+        .admit_download_job(&DownloadJobRequest {
+            file_hash: hex::encode(second_hash),
+            display_name: "Second.bin".into(),
+            expected_size_bytes: Some(12),
+            category_id: None,
+            intent: DownloadIntent::Stopped,
+            piece_size: 8,
+        })
+        .unwrap()
+        .job;
+    let connection = store.connection().unwrap();
+    let title = "a".repeat(MAX_NAME_BYTES);
+    connection
+        .execute(
+            "UPDATE download_jobs SET display_name=?1 WHERE id IN (?2, ?3)",
+            params![title, first.token.job_id, second.token.job_id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let missing = [0x73; 16];
+    let page = store
+        .upload_file_summaries(&[missing, HASH, second_hash])
+        .unwrap();
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0], (missing, None));
+    assert_eq!(page[1].0, HASH);
+    assert_eq!(page[1].1.as_ref().unwrap().display_name, title);
+    let next = store.upload_file_summaries(&[second_hash]).unwrap();
+    assert_eq!(next[0].0, second_hash);
+    assert_eq!(next[0].1.as_ref().unwrap().display_name, title);
+}
+
+#[test]
 fn name_allowance_counts_utf8_bytes_and_never_truncates() {
     let store = MetadataStore::in_memory().unwrap();
     let job = job(&store);
@@ -120,27 +159,30 @@ fn name_allowance_counts_utf8_bytes_and_never_truncates() {
 }
 
 #[test]
-fn caption_queries_seek_content_and_ranges_without_collection_scan_or_sort() {
+fn caption_batch_seeks_durable_tables_with_only_bounded_input_sorting() {
     let store = MetadataStore::in_memory().unwrap();
     job(&store);
     let conn = store.connection().unwrap();
-    for query in [COMPLETE_SQL, DOWNLOAD_SQL] {
-        let mut statement = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
-            .unwrap();
-        let plan = statement
-            .query_map([HASH.as_slice()], |row| row.get::<_, String>(3))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
+    let mut statement = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", upload_file_batch_sql(2)))
+        .unwrap();
+    let plan = statement
+        .query_map([HASH.as_slice(), &[0x77; 16]], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    for alias in ["k", "c", "d", "j", "r"] {
         assert!(
-            plan.iter().any(|step| step.starts_with("SEARCH k ")),
+            plan.iter()
+                .any(|step| step.starts_with(&format!("SEARCH {alias} "))),
             "{plan:?}"
         );
         assert!(
             !plan
                 .iter()
-                .any(|step| step.starts_with("SCAN ") || step.contains("USE TEMP")),
+                .any(|step| step.starts_with(&format!("SCAN {alias} "))),
             "{plan:?}"
         );
     }

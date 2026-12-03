@@ -1,6 +1,9 @@
-use std::net::Ipv4Addr;
+use std::{
+    collections::BTreeSet,
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, ensure};
 #[cfg(test)]
 use emulebb_core::vpn_guard::binding_confirmed;
 use emulebb_ed2k::networking::{EgressBinding, EgressRoute};
@@ -12,14 +15,46 @@ use crate::DaemonProfile;
 #[derive(Debug, PartialEq, Eq)]
 pub enum NetworkStartupError {
     DefaultRouteUnavailable,
+    SelectedInterfaceUnavailable {
+        selector: String,
+    },
+    SelectedInterfaceWithoutIpv4 {
+        selector: String,
+    },
+    SelectedSourceUnavailable {
+        interface: Option<String>,
+        address: Ipv4Addr,
+    },
 }
 
 impl std::fmt::Display for NetworkStartupError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::DefaultRouteUnavailable => formatter.write_str(
-                "network.p2p.bindIp or network.p2p.bindInterface is required because no default-route IPv4 interface was detected; \
-                 while stopped, use --profile PATH settings set network.p2p.bindInterface NAME",
+                "the OS did not select a usable default-route IPv4 source; \
+                 set network.p2p.bindInterface or network.p2p.bindIp to select an explicit route",
+            ),
+            Self::SelectedInterfaceUnavailable { selector } => write!(
+                formatter,
+                "network.p2p.bindInterface {selector:?} is unavailable",
+            ),
+            Self::SelectedSourceUnavailable {
+                interface: Some(interface),
+                address,
+            } => write!(
+                formatter,
+                "network.p2p.bindIp {address} is unavailable on selected interface {interface:?}",
+            ),
+            Self::SelectedInterfaceWithoutIpv4 { selector } => write!(
+                formatter,
+                "network.p2p.bindInterface {selector:?} has no usable IPv4 source address",
+            ),
+            Self::SelectedSourceUnavailable {
+                interface: None,
+                address,
+            } => write!(
+                formatter,
+                "network.p2p.bindIp {address} is unavailable on local interfaces",
             ),
         }
     }
@@ -27,90 +62,63 @@ impl std::fmt::Display for NetworkStartupError {
 
 impl std::error::Error for NetworkStartupError {}
 
+/// Owned P2P route intent that can be resolved again after an inventory change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum P2pBindSelection {
+    Automatic,
+    Address(Ipv4Addr),
+    Interface {
+        selector: String,
+        address: Option<Ipv4Addr>,
+    },
+    AdmittedInterface {
+        key: String,
+        address: Ipv4Addr,
+    },
+}
+
 impl DaemonProfile {
-    /// Preserve the original operator route selection before resolving its source IP.
-    pub(crate) fn egress_route(&self) -> emulebb_ed2k::networking::EgressRoute {
-        if self.p2p_bind_ip.is_none()
-            && self
-                .p2p_bind_interface
-                .as_deref()
-                .is_none_or(|name| name.trim().is_empty())
-            && !self.vpn_guard.enabled
-            && self.vpn_guard.mode.eq_ignore_ascii_case("off")
-        {
-            EgressRoute::DirectSystemRoute
-        } else {
-            EgressRoute::StrictInterface
+    pub(crate) fn p2p_bind_selection(&self) -> Result<P2pBindSelection> {
+        if let Some(address) = self.p2p_bind_ip {
+            ensure!(
+                usable_source(address),
+                "network.p2p.bindIp {address} is not a usable unicast IPv4 source"
+            );
         }
+        if let Some(selector) = self
+            .p2p_bind_interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|selector| !selector.is_empty())
+        {
+            return Ok(P2pBindSelection::Interface {
+                selector: selector.to_owned(),
+                address: self.p2p_bind_ip,
+            });
+        }
+        if let Some(address) = self.p2p_bind_ip {
+            return Ok(P2pBindSelection::Address(address));
+        }
+        ensure!(
+            !self.vpn_guard.mode.is_blocking(),
+            "network.p2p.bindIp or network.p2p.bindInterface is required when VPN Guard blocks public P2P"
+        );
+        Ok(P2pBindSelection::Automatic)
     }
 
     pub(crate) fn admit_egress_binding(
         &self,
         interfaces: &[NetworkInterface],
     ) -> Result<EgressBinding> {
-        let address = self.resolve_p2p_bind_ip_from_interfaces(interfaces)?;
-        if self.egress_route() == EgressRoute::DirectSystemRoute {
-            return Ok(EgressBinding::new(address, EgressRoute::DirectSystemRoute));
-        }
-        let named = self
-            .p2p_bind_interface
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty());
-        let selected = if let Some(name) = named {
-            // Use the record that supplied the IPv4 even when another adapter owns it.
-            find_unique_interface(interfaces, name).ok()
-        } else {
-            let mut owners = interfaces.iter().filter(|iface| iface.owns_ipv4(address));
-            let first = owners.next();
-            if owners.next().is_some() {
-                bail!("network.p2p.bindIp {address} is assigned to more than one interface");
-            }
-            first
-        };
-        let route = match selected
-            .filter(|iface| iface.owns_ipv4(address))
-            .and_then(|iface| iface.routing_id.clone())
-        {
-            Some(id) => EgressRoute::AdmittedInterface(id),
-            None if self.vpn_guard_blocks_p2p() => EgressRoute::UnavailableInterface,
-            None => bail!("configured P2P interface for {address} has no native routing identity"),
-        };
-        Ok(EgressBinding::new(address, route))
+        self.p2p_bind_selection()?.admit(interfaces)
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_p2p_bind_ip_from_interfaces(
         &self,
         interfaces: &[NetworkInterface],
     ) -> Result<Ipv4Addr> {
-        let bind_interface = self
-            .p2p_bind_interface
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        if let Some(bind_interface) = bind_interface {
-            match resolve_p2p_bind_interface_ip(interfaces, bind_interface) {
-                Ok(bind_ip) => return Ok(bind_ip),
-                Err(error) => {
-                    if let Some(candidate) = self.p2p_bind_ip
-                        && self.vpn_guard_blocks_p2p()
-                    {
-                        return Ok(candidate);
-                    }
-                    return Err(error);
-                }
-            }
-        }
-
-        if let Some(candidate) = self.p2p_bind_ip {
-            return Ok(candidate);
-        }
-        if !self.vpn_guard_blocks_p2p() {
-            return resolve_default_route_ip(interfaces);
-        }
-        bail!(
-            "network.p2p.bindIp or network.p2p.bindInterface is required when VPN Guard blocks public P2P"
-        );
+        Ok(self.admit_egress_binding(interfaces)?.address)
     }
 
     #[cfg(test)]
@@ -124,91 +132,176 @@ impl DaemonProfile {
                 && binding_confirmed(&binding, self.p2p_bind_interface.as_deref(), interfaces)
         })
     }
+}
 
-    fn vpn_guard_blocks_p2p(&self) -> bool {
-        self.vpn_guard.enabled && self.vpn_guard.mode.eq_ignore_ascii_case("block")
+impl P2pBindSelection {
+    pub(crate) fn admit(&self, interfaces: &[NetworkInterface]) -> Result<EgressBinding> {
+        match self {
+            Self::Automatic => {
+                let address = resolve_default_route_ip(interfaces, os_preferred_ipv4_source())?;
+                Ok(EgressBinding::new(address, EgressRoute::DirectSystemRoute))
+            }
+            Self::Address(address) => {
+                let mut owners = interfaces.iter().filter(|iface| iface.owns_ipv4(*address));
+                let interface =
+                    owners
+                        .next()
+                        .ok_or(NetworkStartupError::SelectedSourceUnavailable {
+                            interface: None,
+                            address: *address,
+                        })?;
+                ensure!(
+                    owners.next().is_none(),
+                    "network.p2p.bindIp {address} is assigned to more than one interface"
+                );
+                admit_interface(interface, *address, &interface.name)
+            }
+            Self::Interface { selector, address } => {
+                let interface = find_unique_interface(interfaces, selector)?;
+                let address = resolve_interface_source(interface, selector, *address)?;
+                admit_interface(interface, address, selector)
+            }
+            Self::AdmittedInterface { key, address } => {
+                let interface = interfaces
+                    .iter()
+                    .find(|interface| {
+                        interface
+                            .routing_id
+                            .as_ref()
+                            .is_some_and(|id| id.key() == key)
+                    })
+                    .ok_or_else(|| NetworkStartupError::SelectedInterfaceUnavailable {
+                        selector: key.clone(),
+                    })?;
+                let address = resolve_interface_source(interface, key, Some(*address))?;
+                admit_interface(interface, address, key)
+            }
+        }
     }
 }
 
-fn resolve_default_route_ip(interfaces: &[NetworkInterface]) -> Result<Ipv4Addr> {
-    let candidates = interfaces
-        .iter()
-        .filter(|iface| iface.has_default_route && !iface.is_loopback)
-        .flat_map(|iface| {
-            iface.addresses.iter().filter_map(|address| {
-                matches!(address.family, InterfaceAddressFamily::Ipv4)
-                    .then(|| address.address.parse::<Ipv4Addr>().ok())
-                    .flatten()
-                    .filter(|address| !address.is_loopback() && !address.is_unspecified())
-            })
-        })
-        .collect::<Vec<_>>();
-    match candidates.as_slice() {
-        [address] => Ok(*address),
-        [] => Err(NetworkStartupError::DefaultRouteUnavailable.into()),
-        _ => bail!(
-            "network.p2p.bindIp or network.p2p.bindInterface is required because multiple default-route IPv4 interfaces were detected; \
-             while the daemon is stopped, run emulebb-rust --profile <PATH> settings set network.p2p.bindInterface <NAME>"
-        ),
-    }
+fn usable_source(address: Ipv4Addr) -> bool {
+    !address.is_unspecified() && !address.is_multicast() && !address.is_broadcast()
 }
 
-pub(crate) fn resolve_p2p_bind_interface_ip(
-    interfaces: &[NetworkInterface],
-    bind_interface: &str,
-) -> Result<Ipv4Addr> {
-    let iface = find_unique_interface(interfaces, bind_interface)?;
-    let Some(address) = iface
+fn usable_ipv4_sources(interface: &NetworkInterface) -> impl Iterator<Item = Ipv4Addr> + '_ {
+    interface
         .addresses
         .iter()
-        .find(|address| matches!(address.family, InterfaceAddressFamily::Ipv4))
-    else {
-        bail!("network.p2p.bindInterface {bind_interface:?} did not resolve to an IPv4 address");
-    };
-    address.address.parse::<Ipv4Addr>().with_context(|| {
-        format!(
-            "network.p2p.bindInterface {bind_interface:?} resolved to non-IPv4 address {:?}",
-            address.address
-        )
-    })
+        .filter(|address| address.family == InterfaceAddressFamily::Ipv4)
+        .filter_map(|address| address.address.parse::<Ipv4Addr>().ok())
+        .filter(|address| usable_source(*address))
+}
+
+fn os_preferred_ipv4_source() -> Option<Ipv4Addr> {
+    // WHY: UDP connect selects a kernel route and local source without sending a
+    // datagram. Use a documentation address to make this a local-only observation.
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V4(address) => Some(*address.ip()),
+        SocketAddr::V6(_) => None,
+    }
+}
+
+fn resolve_default_route_ip(
+    interfaces: &[NetworkInterface],
+    preferred: Option<Ipv4Addr>,
+) -> Result<Ipv4Addr> {
+    let candidates: BTreeSet<_> = interfaces
+        .iter()
+        .filter(|iface| iface.has_default_route && !iface.is_loopback)
+        .flat_map(usable_ipv4_sources)
+        .filter(|address| !address.is_loopback() && !address.is_link_local())
+        .collect();
+    if let Some(preferred) = preferred.filter(|preferred| candidates.contains(preferred)) {
+        return Ok(preferred);
+    }
+    if candidates.len() == 1 {
+        // A route to the sample destination may bypass the sole default source.
+        return Ok(*candidates.first().expect("one default IPv4 source"));
+    }
+    Err(NetworkStartupError::DefaultRouteUnavailable.into())
+}
+
+fn resolve_interface_source(
+    interface: &NetworkInterface,
+    selector: &str,
+    address: Option<Ipv4Addr>,
+) -> Result<Ipv4Addr> {
+    if let Some(address) = address {
+        return if interface.owns_ipv4(address) {
+            Ok(address)
+        } else {
+            Err(NetworkStartupError::SelectedSourceUnavailable {
+                interface: Some(selector.to_owned()),
+                address,
+            }
+            .into())
+        };
+    }
+
+    let candidates: BTreeSet<_> = usable_ipv4_sources(interface).collect();
+    let address = candidates.first().copied().ok_or_else(|| {
+        NetworkStartupError::SelectedInterfaceWithoutIpv4 {
+            selector: selector.to_owned(),
+        }
+    })?;
+    ensure!(
+        candidates.len() == 1,
+        "network.p2p.bindInterface {selector:?} has multiple usable IPv4 sources; set network.p2p.bindIp",
+    );
+    Ok(address)
+}
+
+fn admit_interface(
+    interface: &NetworkInterface,
+    address: Ipv4Addr,
+    selector: &str,
+) -> Result<EgressBinding> {
+    let id = interface
+        .routing_id
+        .as_ref()
+        .filter(|id| id.index() != 0)
+        .cloned()
+        .ok_or_else(|| NetworkStartupError::SelectedInterfaceUnavailable {
+            selector: selector.to_owned(),
+        })?;
+    Ok(EgressBinding::new(
+        address,
+        EgressRoute::AdmittedInterface(id),
+    ))
 }
 
 fn find_unique_interface<'a>(
     interfaces: &'a [NetworkInterface],
-    bind_interface: &str,
+    selector: &str,
 ) -> Result<&'a NetworkInterface> {
-    let exact_matches = interfaces
-        .iter()
-        .filter(|iface| iface.name.trim().eq_ignore_ascii_case(bind_interface))
-        .collect::<Vec<_>>();
-    let matches = if exact_matches.is_empty() {
-        interfaces
-            .iter()
-            .filter(|iface| interface_token_matches(iface, bind_interface))
-            .collect::<Vec<_>>()
-    } else {
-        exact_matches
+    let matches_selector = |candidate: &str| {
+        if cfg!(windows) {
+            candidate.eq_ignore_ascii_case(selector)
+        } else {
+            candidate == selector
+        }
     };
-    let mut matches = matches.into_iter();
-    let Some(iface) = matches.next() else {
-        bail!("network.p2p.bindInterface {bind_interface:?} did not resolve to an IPv4 address");
-    };
-    if matches.next().is_some() {
-        bail!("network.p2p.bindInterface {bind_interface:?} is ambiguous");
-    }
-    Ok(iface)
-}
-
-fn interface_token_matches(iface: &NetworkInterface, bind_interface: &str) -> bool {
-    let token = bind_interface.trim().to_ascii_lowercase();
-    if token.is_empty() {
-        return false;
-    }
-    iface.name.to_ascii_lowercase().contains(&token)
-        || iface
-            .description
-            .as_deref()
-            .is_some_and(|description| description.to_ascii_lowercase().contains(&token))
+    let mut matches = interfaces.iter().filter(|interface| {
+        matches_selector(&interface.name)
+            || interface
+                .routing_id
+                .as_ref()
+                .is_some_and(|id| matches_selector(id.key()))
+    });
+    let interface =
+        matches
+            .next()
+            .ok_or_else(|| NetworkStartupError::SelectedInterfaceUnavailable {
+                selector: selector.to_owned(),
+            })?;
+    ensure!(
+        matches.next().is_none(),
+        "network.p2p.bindInterface {selector:?} is ambiguous"
+    );
+    Ok(interface)
 }
 
 #[cfg(test)]
@@ -263,23 +356,73 @@ mod route_intent_tests {
     }
 
     #[test]
+    fn default_selects_the_os_source_across_adapter_and_address_candidates() {
+        let preferred = Ipv4Addr::new(192, 0, 2, 20);
+        let first = NetworkInterface {
+            name: "first".into(),
+            routing_id: None,
+            description: None,
+            addresses: [Ipv4Addr::new(192, 0, 2, 10), preferred]
+                .into_iter()
+                .map(|ip| NetworkInterfaceAddress {
+                    family: InterfaceAddressFamily::Ipv4,
+                    address: ip.to_string(),
+                })
+                .collect(),
+            is_loopback: false,
+            is_vpn_candidate: false,
+            has_default_route: true,
+        };
+        let second = NetworkInterface {
+            name: "second".into(),
+            addresses: vec![NetworkInterfaceAddress {
+                family: InterfaceAddressFamily::Ipv4,
+                address: "198.51.100.10".into(),
+            }],
+            ..first.clone()
+        };
+        assert_eq!(
+            resolve_default_route_ip(std::slice::from_ref(&first), Some(preferred)).unwrap(),
+            preferred
+        );
+        let interfaces = [second, first];
+        assert_eq!(
+            resolve_default_route_ip(&interfaces, Some(preferred)).unwrap(),
+            preferred
+        );
+        let error = resolve_default_route_ip(&interfaces, None).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<NetworkStartupError>(),
+            Some(&NetworkStartupError::DefaultRouteUnavailable)
+        );
+    }
+
+    #[test]
     fn only_unconfigured_and_disabled_off_profile_uses_system_route() {
         let mut profile = DaemonProfile::default();
-        assert_eq!(profile.egress_route(), EgressRoute::DirectSystemRoute);
+        assert_eq!(
+            profile.p2p_bind_selection().unwrap(),
+            P2pBindSelection::Automatic
+        );
         profile.p2p_bind_interface = Some("  ".into());
-        assert_eq!(profile.egress_route(), EgressRoute::DirectSystemRoute);
+        assert_eq!(
+            profile.p2p_bind_selection().unwrap(),
+            P2pBindSelection::Automatic
+        );
         profile.p2p_bind_interface = Some("tunnel".into());
-        assert_eq!(profile.egress_route(), EgressRoute::StrictInterface);
+        assert!(matches!(
+            profile.p2p_bind_selection().unwrap(),
+            P2pBindSelection::Interface { .. },
+        ));
         profile.p2p_bind_interface = None;
         profile.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
-        assert_eq!(profile.egress_route(), EgressRoute::StrictInterface);
+        assert_eq!(
+            profile.p2p_bind_selection().unwrap(),
+            P2pBindSelection::Address(Ipv4Addr::LOCALHOST)
+        );
         profile.p2p_bind_ip = None;
-        profile.vpn_guard.enabled = true;
-        assert_eq!(profile.egress_route(), EgressRoute::StrictInterface);
-        profile.vpn_guard.enabled = false;
-        profile.vpn_guard.mode = "block".into();
-        assert_eq!(profile.egress_route(), EgressRoute::StrictInterface);
-        profile.vpn_guard.mode = "unknown".into();
-        assert_eq!(profile.egress_route(), EgressRoute::StrictInterface);
+        profile.vpn_guard.mode = emulebb_settings::product::VpnMode::Block;
+        let error = profile.p2p_bind_selection().unwrap_err();
+        assert!(!error.is::<NetworkStartupError>());
     }
 }

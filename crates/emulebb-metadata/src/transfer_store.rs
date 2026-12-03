@@ -1,13 +1,13 @@
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
     DownloadIntent, JobId, JobToken, MetadataDownloadJobPublication, MetadataDownloadRetirement,
     NativeFileFingerprint, NativeFileIdentity, NativePath,
-    download_history_store::{record_completed_download, records_download_completion},
+    download_evidence_store::{payload_is_verified, record_download_verification},
     native_path::{optional_path_from_row, path_from_row},
     store::{bool_to_i64, decode_fixed_hex, unix_s, upsert_local_path},
     transfer_model::{
@@ -25,7 +25,7 @@ use crate::{
 // walking arbitrarily many unfinished jobs to find one delivery candidate.
 const PENDING_DELIVERY_PAGE_SQL: &str = "SELECT id FROM download_jobs
     INDEXED BY download_jobs_pending_delivery_page_idx WHERE id>?1
-    AND completed=1 AND final_rehash_pending=0 AND terminal_completed_at_s IS NULL
+    AND payload_complete=1 AND final_rehash_pending=0 AND finalized_at_s IS NULL
     AND removed_at_s IS NULL AND delete_requested_at_s IS NULL
     AND intent='started' AND storage_failure_code IS NULL ORDER BY id LIMIT ?2";
 
@@ -63,7 +63,7 @@ impl super::MetadataStore {
             "stale download job identity or execution generation"
         );
         ensure!(
-            current.removed_at_s.is_none() && current.completed_at_s.is_none(),
+            current.removed_at_s.is_none() && current.finalized_at_s.is_none(),
             "removed or terminal download job cannot accept progress"
         );
         let cleanup: bool = tx.query_row("SELECT delete_requested_at_s IS NOT NULL OR EXISTS(
@@ -99,6 +99,8 @@ impl super::MetadataStore {
                 "durable delivery cannot be undone by a progress checkpoint"
             );
         }
+        let first_delivery = persisted_delivery.is_none()
+            && manifest.delivery_state == MetadataTransferDeliveryState::Delivered;
         let mut reconciled = manifest.clone();
         if let Some((_, ownership, fingerprint)) = persisted_delivery {
             // WHY: a same-generation checkpoint can predate the dedicated
@@ -115,7 +117,7 @@ impl super::MetadataStore {
         // Progress owns payload state, not operator presentation. An explicit
         // metadata update may have committed after this writer took its snapshot.
         let (priority, automatic, comment, rating) = tx.query_row(
-            "SELECT k.upload_priority,k.auto_upload_priority,k.comment,k.rating FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id WHERE j.id=?1",
+            "SELECT k.upload_priority,(k.upload_priority = 'auto'),k.comment,k.rating FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id WHERE j.id=?1",
             [manifest.token.job_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?,
                 row.get::<_, String>(2)?, row.get::<_, u8>(3)?)),
         )?;
@@ -126,11 +128,10 @@ impl super::MetadataStore {
         reconcile_manifest_aich_identity(&tx, &hash, &mut reconciled)?;
         let manifest = &reconciled;
         let aich_root = optional_fixed_hex(manifest.aich_root.as_deref(), 20, "AICH root")?;
-        let accepted_root = if manifest.aich_root_origin.as_deref() == Some("network_consensus") {
-            None
-        } else {
-            aich_root.as_deref()
-        };
+        let accepted_origin = manifest
+            .aich_root_origin
+            .and_then(crate::Ed2kAichRootOrigin::accepted);
+        let accepted_root = accepted_origin.and(aich_root.as_deref());
         if let Some(size) = manifest.expected_size_bytes {
             crate::content_identity::check_accepted_identity(
                 &tx,
@@ -139,28 +140,29 @@ impl super::MetadataStore {
                 aich_root.as_deref(),
             )?;
         }
-        let verified = records_download_completion(manifest);
-        let previous: (bool, Option<i64>) = tx.query_row(
-            "SELECT completed=1 AND final_rehash_pending=0,completed_at_s
-            FROM download_jobs WHERE id=?1",
-            [manifest.token.job_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let transition = verified && !previous.0;
-        let history_completed: Option<i64> = tx
+        let verified = payload_is_verified(manifest);
+        let (was_verified, previous_verified_at, known_file_id): (bool, Option<i64>, i64) = tx
             .query_row(
-                "SELECT last_completed_at_s FROM download_history WHERE ed2k_hash=?1",
-                [&hash],
+                "SELECT payload_complete=1 AND final_rehash_pending=0,payload_verified_at_s,known_file_id
+            FROM download_jobs WHERE id=?1",
+                [manifest.token.job_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+        let transition = verified && !was_verified;
+        let last_verified_at: Option<i64> = tx
+            .query_row(
+                "SELECT last_verified_at_s FROM download_content_verifications WHERE known_file_id=?1",
+                [known_file_id],
                 |row| row.get(0),
             )
             .optional()?;
-        let completed_at = if transition {
+        let verified_at = if transition {
             Some(
-                now.max(previous.1.unwrap_or(0))
-                    .max(history_completed.unwrap_or(0)),
+                now.max(previous_verified_at.unwrap_or(0))
+                    .max(last_verified_at.unwrap_or(0)),
             )
         } else {
-            previous.1
+            previous_verified_at
         };
         // Only whole-payload verification accepts a size fact. Claims remain on the job.
         if verified {
@@ -169,13 +171,16 @@ impl super::MetadataStore {
                 .ok_or_else(|| anyhow::anyhow!("verified job has unknown size"))?;
             tx.execute(
                 "UPDATE known_files SET size_bytes=?2,aich_root=coalesce(?3,aich_root),
-                aich_root_origin=CASE WHEN ?3 IS NULL THEN aich_root_origin ELSE ?4 END
-                WHERE id=(SELECT known_file_id FROM download_jobs WHERE id=?1)",
+                aich_root_origin=CASE
+                    WHEN ?3 IS NULL OR aich_root_origin = 'local_computed' THEN aich_root_origin
+                    WHEN aich_root_origin = 'stock_import' AND ?4 = 'operator_link' THEN aich_root_origin
+                    ELSE ?4 END
+                WHERE id=?1",
                 params![
-                    manifest.token.job_id,
+                    known_file_id,
                     i64::try_from(size)?,
                     accepted_root,
-                    accepted_root.and(manifest.aich_root_origin.as_deref())
+                    accepted_origin
                 ],
             )?;
         }
@@ -189,11 +194,11 @@ impl super::MetadataStore {
             .as_ref()
             .map(NativeFileFingerprint::storage_bytes);
         tx.execute(
-            "UPDATE download_jobs SET expected_size_bytes=?2,display_name=?3,completed=?4,
+            "UPDATE download_jobs SET expected_size_bytes=?2,display_name=?3,payload_complete=?4,
             md4_hashset_acquired=?5,aich_hashset_acquired=?6,aich_root=?7,aich_root_origin=?8,
-            aich_trust_generation=?9,visible_state=?10,final_rehash_pending=?11,
-            part_size_bytes=?12,part_count=?13,delivery_state=?14,delivery_ownership=?15,delivered_path_id=?16,
-            source_fingerprint=?17,payload_fingerprint=?18,updated_at_s=?19,completed_at_s=?20
+            aich_trust_generation=?9,final_rehash_pending=?10,
+            part_size_bytes=?11,part_count=?12,delivery_state=?13,delivery_ownership=?14,delivered_path_id=?15,
+            source_fingerprint=?16,payload_fingerprint=?17,updated_at_s=?18,payload_verified_at_s=?19
             WHERE id=?1",
             params![
                 manifest.token.job_id,
@@ -208,7 +213,6 @@ impl super::MetadataStore {
                 aich_root,
                 manifest.aich_root_origin,
                 i64::try_from(manifest.aich_trust_generation)?,
-                visible_state(manifest),
                 manifest.final_rehash_pending,
                 i64::try_from(manifest.piece_size)?,
                 i64::try_from(manifest.pieces.len())?,
@@ -218,18 +222,29 @@ impl super::MetadataStore {
                 source,
                 payload,
                 now,
-                completed_at
+                verified_at
             ],
         )?;
         replace_transfer_children(&tx, manifest.token.job_id.get(), manifest, now)?;
-        record_completed_download(
-            &tx,
-            manifest,
-            &hash,
-            accepted_root,
-            completed_at,
-            transition,
-        )?;
+        if verified {
+            record_download_verification(
+                &tx,
+                known_file_id,
+                &manifest.display_name,
+                accepted_root.is_some(),
+                verified_at.context("verified download has no verification timestamp")?,
+                transition,
+            )?;
+        }
+        if first_delivery {
+            // WHY: delivery is durable before retirement can run. Record the
+            // outcome here so a concurrent removal cannot classify it as cancelled.
+            tx.execute(
+                "INSERT INTO download_job_outcomes(job_id,ed2k_hash,expected_size_bytes,outcome,outcome_at_s)
+                 SELECT id,?2,expected_size_bytes,'completed',?3 FROM download_jobs WHERE id=?1",
+                params![manifest.token.job_id, &hash, now],
+            )?;
+        }
         let prepared = prepare(reconciled)?;
         tx.commit()?;
         Ok(prepared)
@@ -271,7 +286,7 @@ impl super::MetadataStore {
         const MAX_RANGES: i64 = 28_258;
         let hash = decode_fixed_hex(file_hash, 16, "ED2K hash")?;
         let header: Option<(i64, i64, i64, i64, u64)> = conn.query_row(
-            "SELECT t.id,length(CAST(t.display_name AS BLOB)),length(CAST(k.comment AS BLOB)),length(CAST(k.upload_priority AS BLOB)),t.execution_generation FROM download_jobs t JOIN known_files k ON k.id=t.known_file_id WHERE k.ed2k_hash=?1 AND t.completed=0 AND t.final_rehash_pending=0 AND t.md4_hashset_acquired=1 AND t.expected_size_bytes IS NOT NULL AND t.removed_at_s IS NULL AND t.terminal_completed_at_s IS NULL AND t.delete_requested_at_s IS NULL",
+            "SELECT t.id,length(CAST(t.display_name AS BLOB)),length(CAST(k.comment AS BLOB)),length(CAST(k.upload_priority AS BLOB)),t.execution_generation FROM download_jobs t JOIN known_files k ON k.id=t.known_file_id WHERE k.ed2k_hash=?1 AND t.payload_complete=0 AND t.final_rehash_pending=0 AND t.md4_hashset_acquired=1 AND t.expected_size_bytes IS NOT NULL AND t.removed_at_s IS NULL AND t.finalized_at_s IS NULL AND t.delete_requested_at_s IS NULL",
             [&hash], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,crate::sql_value::unsigned::<u64>(row,4)?)),
         ).optional()?;
         let Some((id, name_len, comment_len, priority_len, generation)) = header else {
@@ -296,7 +311,7 @@ impl super::MetadataStore {
             return Ok(None);
         }
         let (display_name,file_size,aich_root,upload_priority,auto_upload_priority,comment,rating) = conn.query_row(
-            "SELECT t.display_name,t.expected_size_bytes,CASE WHEN t.aich_root IS NULL THEN NULL ELSE lower(hex(t.aich_root)) END,k.upload_priority,k.auto_upload_priority,k.comment,k.rating FROM download_jobs t JOIN known_files k ON k.id=t.known_file_id WHERE t.id=?1", [id],
+            "SELECT t.display_name,t.expected_size_bytes,CASE WHEN t.aich_root IS NULL THEN NULL ELSE lower(hex(t.aich_root)) END,k.upload_priority,(k.upload_priority = 'auto'),k.comment,k.rating FROM download_jobs t JOIN known_files k ON k.id=t.known_file_id WHERE t.id=?1", [id],
             |row| Ok((row.get::<_,String>(0)?,crate::sql_value::unsigned::<u64>(row,1)?,row.get::<_,Option<String>>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)? != 0,row.get::<_,String>(5)?,row.get::<_,u8>(6)?)),
         )?;
         let mut stmt = conn.prepare_cached("SELECT start_offset,end_offset FROM download_job_verified_ranges WHERE job_id=?1 ORDER BY start_offset,end_offset")?;
@@ -351,7 +366,7 @@ impl super::MetadataStore {
         let identity = read_download_job_aich_identity(&conn, token)?
             .ok_or_else(|| anyhow::anyhow!("stale or missing download job AICH identity"))?;
         let state = conn.query_row(
-            "SELECT k.sharing_enabled,j.display_name,k.upload_priority,k.auto_upload_priority,k.comment,k.rating FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id WHERE j.id=?1",
+            "SELECT k.sharing_enabled,j.display_name,k.upload_priority,(k.upload_priority = 'auto'),k.comment,k.rating FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id WHERE j.id=?1",
             [token.job_id.get()], |row| Ok(MetadataDownloadJobPublication {
                 identity: identity.clone(),
                 sharing_enabled: row.get(0)?,
@@ -457,7 +472,7 @@ impl super::MetadataStore {
             SELECT k.all_time_uploaded_bytes, coalesce(k.size_bytes,j.expected_size_bytes)
             FROM known_files k
             LEFT JOIN download_jobs j ON j.known_file_id=k.id AND j.removed_at_s IS NULL
-                AND j.terminal_completed_at_s IS NULL AND j.delete_requested_at_s IS NULL
+                AND j.finalized_at_s IS NULL AND j.delete_requested_at_s IS NULL
             WHERE k.ed2k_hash = ?1 AND coalesce(k.size_bytes,j.expected_size_bytes) IS NOT NULL
             "#,
         )?
@@ -471,13 +486,16 @@ impl super::MetadataStore {
         .map_err(Into::into)
     }
 
-    /// Returns the persisted `(created_at_s, completed_at_s)` for a transfer,
-    /// used to surface `addedAt` / `completedAt` in the REST transfer view.
-    pub fn download_job_timestamps(&self, id: JobId) -> Result<Option<(i64, Option<i64>)>> {
+    /// Returns the job creation time and the last whole-payload verification time.
+    #[cfg(test)]
+    pub fn download_job_verification_timestamps(
+        &self,
+        id: JobId,
+    ) -> Result<Option<(i64, Option<i64>)>> {
         let conn = self.connection()?;
         conn.query_row(
             r#"
-            SELECT download_jobs.created_at_s, download_jobs.completed_at_s
+            SELECT download_jobs.created_at_s, download_jobs.payload_verified_at_s
             FROM known_files
             JOIN download_jobs ON download_jobs.known_file_id = known_files.id
             WHERE download_jobs.id = ?1
@@ -523,7 +541,7 @@ impl super::MetadataStore {
                        WHEN known_files.aich_root IS NULL THEN NULL
                        ELSE lower(hex(known_files.aich_root))
                    END,
-                   CASE WHEN length(CAST(known_files.upload_priority AS BLOB))<=65536 THEN known_files.upload_priority END, known_files.auto_upload_priority,
+                   CASE WHEN length(CAST(known_files.upload_priority AS BLOB))<=65536 THEN known_files.upload_priority END, (known_files.upload_priority = 'auto'),
                    CASE WHEN length(CAST(known_files.comment AS BLOB))<=65536 THEN known_files.comment END, known_files.rating,
                    known_files.all_time_uploaded_bytes,
                    known_files.all_time_upload_requests,
@@ -824,7 +842,7 @@ impl super::MetadataStore {
                 FROM known_files
                 JOIN download_jobs ON download_jobs.known_file_id = known_files.id
                 WHERE download_jobs.id = ?1 AND download_jobs.execution_generation=?2
-                  AND download_jobs.intent='started' AND download_jobs.completed != 0
+                  AND download_jobs.intent='started' AND download_jobs.payload_complete != 0
                   AND download_jobs.final_rehash_pending = 0
                   AND download_jobs.delivery_state = 'pending'
                   AND download_jobs.delivered_path_id IS NULL
@@ -949,7 +967,7 @@ impl super::MetadataStore {
                 FROM download_jobs
                 JOIN known_files ON known_files.id = download_jobs.known_file_id
                 WHERE download_jobs.id = ?1 AND download_jobs.execution_generation=?5 AND download_jobs.intent='started'
-                  AND download_jobs.completed != 0
+                  AND download_jobs.payload_complete != 0
                   AND download_jobs.final_rehash_pending = 0
                   AND download_jobs.delivery_state = 'pending'
                   AND download_jobs.delivered_path_id IS NULL
@@ -1004,7 +1022,7 @@ impl super::MetadataStore {
                 FROM download_jobs
                 JOIN known_files ON known_files.id = download_jobs.known_file_id
                 WHERE download_jobs.id = ?1 AND download_jobs.execution_generation=?5 AND download_jobs.intent='started'
-                  AND download_jobs.completed != 0
+                  AND download_jobs.payload_complete != 0
                   AND download_jobs.final_rehash_pending = 0
                   AND download_jobs.delivery_state = 'pending'
                   AND download_jobs.delivered_path_id IS NULL
@@ -1057,7 +1075,7 @@ impl super::MetadataStore {
             "UPDATE download_delivery_attempts SET phase = 'published', published_fingerprint = ?3, updated_at_s = ?4
              WHERE attempt_id = ?1 AND phase = 'staged' AND job_id = (
                SELECT download_jobs.id FROM download_jobs JOIN known_files ON known_files.id = download_jobs.known_file_id
-               WHERE download_jobs.id = ?2 AND download_jobs.execution_generation=?5 AND download_jobs.intent='started' AND download_jobs.completed != 0
+               WHERE download_jobs.id = ?2 AND download_jobs.execution_generation=?5 AND download_jobs.intent='started' AND download_jobs.payload_complete != 0
                  AND download_jobs.final_rehash_pending = 0 AND download_jobs.delivery_state = 'pending'
                  AND download_jobs.removed_at_s IS NULL AND download_jobs.delete_requested_at_s IS NULL)",
             params![id, job_id, fingerprint.storage_bytes(), crate::store::unix_s(),i64::try_from(token.generation)?],
@@ -1421,7 +1439,7 @@ impl super::MetadataStore {
                 JOIN known_files ON known_files.id = download_jobs.known_file_id
                 JOIN verified_local_content ON verified_local_content.known_file_id = known_files.id
                 WHERE download_jobs.id = ?1 AND download_jobs.execution_generation=?2 AND download_jobs.intent='started'
-                  AND download_jobs.completed = 1
+                  AND download_jobs.payload_complete = 1
                   AND download_jobs.final_rehash_pending=0 AND download_jobs.internal_storage_retired=0
                   AND download_jobs.delivery_state = 'delivered'
                   AND download_jobs.removed_at_s IS NULL
@@ -1435,7 +1453,7 @@ impl super::MetadataStore {
             return Ok(false);
         };
         tx.execute(
-            "UPDATE download_jobs SET terminal_completed_at_s=coalesce(terminal_completed_at_s,?2), updated_at_s=?2 WHERE id=?1",
+            "UPDATE download_jobs SET finalized_at_s=coalesce(finalized_at_s,?2), updated_at_s=?2 WHERE id=?1",
             params![job_id, crate::store::unix_s()],
         )?;
         reserve_internal_retirement(&tx, token.job_id)?;
@@ -1481,7 +1499,7 @@ impl super::MetadataStore {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let pending: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM download_retirements r JOIN download_jobs j ON j.id=r.job_id
-            WHERE r.job_id=?1 AND (j.terminal_completed_at_s IS NOT NULL OR j.removed_at_s IS NOT NULL))",[id],|row| row.get(0))?;
+            WHERE r.job_id=?1 AND (j.finalized_at_s IS NOT NULL OR j.removed_at_s IS NOT NULL))",[id],|row| row.get(0))?;
         if !pending {
             return Ok(false);
         }
@@ -1627,9 +1645,9 @@ fn publish_entries_after(
     let sql=format!("WITH selected AS (SELECT lower(hex(known_files.ed2k_hash)) hash,
         CASE WHEN {complete} THEN c.display_name ELSE t.display_name END name,
         CASE WHEN {complete} THEN known_files.size_bytes ELSE t.expected_size_bytes END size,
-        lower(hex(CASE WHEN {complete} THEN c.aich_root ELSE t.aich_root END)) root,
+        lower(hex(CASE WHEN {complete} THEN (CASE WHEN c.aich_root_verified THEN known_files.aich_root END) ELSE t.aich_root END)) root,
         known_files.upload_priority priority,
-        known_files.auto_upload_priority auto,
+        (known_files.upload_priority = 'auto') auto,
         known_files.all_time_uploaded_bytes uploaded,known_files.all_time_upload_requests requests,
         known_files.all_time_upload_accepts accepts,known_files.last_upload_requested_at_s last_request,
         known_files.comment comment,
@@ -1637,7 +1655,7 @@ fn publish_entries_after(
         FROM known_files LEFT JOIN verified_local_content c ON c.known_file_id=known_files.id
         LEFT JOIN local_file_instances i ON i.path_id=({representative})
         LEFT JOIN download_jobs t ON t.known_file_id=known_files.id AND t.removed_at_s IS NULL
-            AND t.terminal_completed_at_s IS NULL AND t.delete_requested_at_s IS NULL
+            AND t.finalized_at_s IS NULL AND t.delete_requested_at_s IS NULL
         WHERE known_files.ed2k_hash>?1 AND (({complete}) OR (t.expected_size_bytes IS NOT NULL
             AND t.final_rehash_pending=0 AND t.md4_hashset_acquired=1 AND EXISTS(SELECT 1 FROM download_job_verified_ranges r WHERE r.job_id=t.id)))
         ORDER BY known_files.ed2k_hash LIMIT ?2)
@@ -1875,6 +1893,16 @@ pub(crate) fn request_job_removal(
         AND execution_generation<9223372036854775807",
         params![id,crate::store::unix_s(),delete_output])? != 0;
     if changed {
+        // WHY: history must commit with removal before cleanup can delete
+        // the job. A later output-delete request keeps the original receipt.
+        conn.execute(
+            "INSERT INTO download_job_outcomes(job_id,ed2k_hash,expected_size_bytes,outcome,outcome_at_s)
+             SELECT j.id,k.ed2k_hash,j.expected_size_bytes,'cancelled',j.removed_at_s
+             FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
+             WHERE j.id=?1 AND j.delivery_state='pending'
+             ON CONFLICT(job_id) DO NOTHING",
+            [id],
+        )?;
         conn.execute(
             "UPDATE known_files SET latest_download_job_id=NULL WHERE latest_download_job_id=?1",
             [id],
@@ -1898,7 +1926,7 @@ pub(crate) fn reserve_internal_retirement(
             "SELECT p.platform, CASE WHEN length(p.native_path)<=65536 THEN p.native_path END
          FROM download_jobs j LEFT JOIN local_paths p ON p.id=j.storage_path_id
          WHERE j.id=?1 AND j.internal_storage_retired=0
-         AND (j.removed_at_s IS NOT NULL OR j.terminal_completed_at_s IS NOT NULL)",
+         AND (j.removed_at_s IS NOT NULL OR j.finalized_at_s IS NOT NULL)",
             [id],
             |row| optional_path_from_row(row, 0, 1),
         )
@@ -1920,7 +1948,7 @@ pub(crate) fn reserve_internal_retirement(
         SELECT id,?2,storage_directory_identity,
             CASE WHEN storage_directory_identity IS NOT NULL THEN storage_directory_marker_id END
         FROM download_jobs WHERE id=?1 AND internal_storage_retired=0
-            AND (removed_at_s IS NOT NULL OR terminal_completed_at_s IS NOT NULL)",
+            AND (removed_at_s IS NOT NULL OR finalized_at_s IS NOT NULL)",
         params![id,target_path_id],
     )?;
     Ok(())
@@ -1951,7 +1979,7 @@ fn read_download_job_aich_identity(
 ) -> Result<Option<MetadataTransferAichIdentity>> {
     Ok(conn.query_row("SELECT CASE WHEN aich_root IS NULL THEN NULL ELSE lower(hex(aich_root)) END,
         aich_root_origin,aich_trust_generation FROM download_jobs WHERE id=?1 AND execution_generation=?2
-        AND removed_at_s IS NULL AND terminal_completed_at_s IS NULL AND delete_requested_at_s IS NULL",
+        AND removed_at_s IS NULL AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL",
         params![token.job_id,i64::try_from(token.generation)?], |row| Ok(MetadataTransferAichIdentity {
             root: row.get(0)?, origin: row.get(1)?, generation: crate::sql_value::unsigned::<u64>(row,2)?,
         })).optional()?)
@@ -1966,7 +1994,7 @@ pub(crate) fn read_transfer_aich_identity(
             "SELECT CASE WHEN t.aich_root IS NULL THEN NULL ELSE lower(hex(t.aich_root)) END,
                 t.aich_root_origin, t.aich_trust_generation
          FROM known_files f JOIN download_jobs t ON t.known_file_id = f.id
-         WHERE f.ed2k_hash = ?1 AND t.delete_requested_at_s IS NULL AND t.removed_at_s IS NULL AND t.terminal_completed_at_s IS NULL",
+         WHERE f.ed2k_hash = ?1 AND t.delete_requested_at_s IS NULL AND t.removed_at_s IS NULL AND t.finalized_at_s IS NULL",
             params![hash],
             |row| {
                 Ok(MetadataTransferAichIdentity {
@@ -2026,7 +2054,7 @@ pub(crate) fn reconcile_aich_identity(
         // A checkpoint may contain newer payload progress but older authority.
         // Keep the former, and never resurrect its old acquired AICH part set.
         identity.root = current.root.clone();
-        identity.origin = current.origin.clone();
+        identity.origin = current.origin;
         identity.generation = current.generation;
         invalidate_parts = true;
     }
@@ -2035,7 +2063,12 @@ pub(crate) fn reconcile_aich_identity(
             "SELECT lower(hex(aich_root)), aich_root_origin FROM known_files
          WHERE ed2k_hash = ?1 AND aich_root IS NOT NULL AND aich_root_origin IS NOT NULL",
             params![hash],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, crate::transfer_model::AcceptedAichRootOrigin>(1)?,
+                ))
+            },
         )
         .optional()?;
     if let Some((root, stored_origin)) = accepted {
@@ -2047,11 +2080,20 @@ pub(crate) fn reconcile_aich_identity(
         }
         // Preserve legitimate local/import enrichment of the same accepted
         // root; lower-authority checkpoints cannot downgrade its provenance.
-        let origin = match identity.origin.as_deref() {
-            Some("local_computed") => "local_computed".to_owned(),
-            Some("stock_import") if stored_origin != "local_computed" => "stock_import".to_owned(),
+        use crate::transfer_model::AcceptedAichRootOrigin;
+        let accepted = match identity
+            .origin
+            .and_then(crate::Ed2kAichRootOrigin::accepted)
+        {
+            Some(AcceptedAichRootOrigin::LocalComputed) => AcceptedAichRootOrigin::LocalComputed,
+            Some(AcceptedAichRootOrigin::StockImport)
+                if stored_origin != AcceptedAichRootOrigin::LocalComputed =>
+            {
+                AcceptedAichRootOrigin::StockImport
+            }
             _ => stored_origin,
         };
+        let origin = crate::Ed2kAichRootOrigin::from(accepted);
         if identity.root.as_ref() != Some(&root) || identity.origin.as_ref() != Some(&origin) {
             if identity.root.as_ref() != Some(&root) {
                 invalidate_parts = true;
@@ -2104,15 +2146,15 @@ pub(crate) fn reconcile_transfer_aich_authority_tx(
                 t.aich_root_origin, t.aich_trust_generation
          FROM known_files f JOIN download_jobs t ON t.known_file_id = f.id
          WHERE f.id = ?1 AND f.aich_root IS NOT NULL
-           AND f.aich_root_origin IS NOT NULL AND t.removed_at_s IS NULL AND t.terminal_completed_at_s IS NULL",
+           AND f.aich_root_origin IS NOT NULL AND t.removed_at_s IS NULL AND t.finalized_at_s IS NULL",
             params![known_file_id],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, crate::transfer_model::AcceptedAichRootOrigin>(2)?,
                     row.get::<_, Option<Vec<u8>>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<crate::Ed2kAichRootOrigin>>(4)?,
                     crate::sql_value::unsigned::<u64>(row, 5)?,
                 ))
             },
@@ -2122,7 +2164,7 @@ pub(crate) fn reconcile_transfer_aich_authority_tx(
         return Ok(());
     };
     let root_changed = previous_root.as_ref() != Some(&root);
-    if !root_changed && previous_origin.as_ref() == Some(&origin) {
+    if !root_changed && previous_origin == Some(origin.into()) {
         return Ok(());
     }
     let generation = generation
@@ -2163,7 +2205,7 @@ pub(crate) struct TransferRow {
     pub(crate) md4_hashset_acquired: bool,
     pub(crate) aich_hashset_acquired: bool,
     pub(crate) aich_root: Option<String>,
-    pub(crate) aich_root_origin: Option<String>,
+    pub(crate) aich_root_origin: Option<crate::Ed2kAichRootOrigin>,
     pub(crate) aich_trust_generation: u64,
     pub(crate) upload_priority: String,
     pub(crate) auto_upload_priority: bool,
@@ -2548,18 +2590,6 @@ pub(crate) fn delivery_ownership_from_sql(
     }
 }
 
-fn visible_state(manifest: &MetadataTransferManifest) -> &'static str {
-    if manifest.completed {
-        "completed"
-    } else if manifest.final_rehash_pending {
-        "completing"
-    } else if manifest.pieces.iter().any(|piece| piece.prefix_bytes != 0) {
-        "downloading"
-    } else {
-        "queued"
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -2574,13 +2604,13 @@ pub(crate) fn read_transfer_row(
                 SELECT download_jobs.id,
                        lower(hex(known_files.ed2k_hash)), download_jobs.display_name,
                        download_jobs.expected_size_bytes, download_jobs.part_size_bytes,
-                       download_jobs.completed, download_jobs.md4_hashset_acquired,
+                       download_jobs.payload_complete, download_jobs.md4_hashset_acquired,
                        download_jobs.aich_hashset_acquired,
                        CASE
                            WHEN download_jobs.aich_root IS NULL THEN NULL
                            ELSE lower(hex(download_jobs.aich_root))
                        END,
-                       known_files.upload_priority, known_files.auto_upload_priority,
+                       known_files.upload_priority, (known_files.upload_priority = 'auto'),
                        known_files.comment, known_files.rating,
                        download_jobs.category_id, download_jobs.intent, download_jobs.removed_at_s,
                        delivered_paths.platform, delivered_paths.native_path,

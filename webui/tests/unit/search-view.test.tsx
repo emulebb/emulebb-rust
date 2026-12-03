@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { RestClient, RestError, type SearchItem, type CursorPage, type SearchResult } from "../../src/api";
 import { SearchView } from "../../src/views";
+import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
 function TestSearchView(props: Omit<ComponentProps<typeof SearchView>, "downloadStatus" | "queueDownload">) {
   return <SearchView {...props} downloadStatus={new Map()}
@@ -11,6 +12,50 @@ function TestSearchView(props: Omit<ComponentProps<typeof SearchView>, "download
 }
 
 describe("SearchView", () => {
+  it("queues a stable selection across reordering and reports each outcome", async () => {
+    const client = new RestClient();
+    let finishFirst!: (reply: { data: unknown; status: number }) => void;
+    const first = new Promise<{ data: unknown; status: number }>((resolve) => { finishFirst = resolve; });
+    const submit = vi.spyOn(client, "postWithStatus").mockReturnValueOnce(first)
+      .mockResolvedValueOnce({ data: { id: "80" }, status: 200 })
+      .mockRejectedValueOnce(new RestError("Missing result", 404));
+    const search: SearchItem = { id: "7", query: "sample", status: "completed", resultCount: 4 };
+    const resultPage: CursorPage<SearchResult> = {
+      data: ["First", "Second", "Third", "Unselected"].map((name, index) => ({
+        id: String(index + 11), hash: String(index + 1).repeat(32), displayName: name,
+        sizeBytes: "1", reportedSourceCounts: null, local: emptySearchLocalEvidence
+      })),
+      meta: { apiVersion: "v1", nextCursor: null, hasMore: false }
+    };
+    const props: ComponentProps<typeof TestSearchView> = {
+      searches: [search], selectedSearch: search, selectedSearchId: search.id,
+      resultPage, resultCursor: null, sessionCursor: null, sessionNextCursor: null,
+      selectSearchSessionsPage: () => {}, categories: [], client,
+      run: async (operation) => { await operation(); }, selectSearch: () => {},
+      searchSort: "sources", searchOrder: "desc", selectSearchSort: () => {}, selectSearchPage: () => {},
+      onSearchCreated: () => {}, onSearchDeleted: () => {}, onSearchesCleared: () => {}
+    };
+    const { rerender } = render(<TestSearchView {...props} />);
+    for (const name of ["First", "Second", "Third"]) {
+      fireEvent.click(screen.getByRole("checkbox", { name: `Select ${name}` }));
+    }
+    fireEvent.click(screen.getByRole("checkbox", { name: "Queue paused" }));
+    fireEvent.click(screen.getByRole("button", { name: "Download selected (3)" }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    rerender(<TestSearchView {...props} resultPage={{ ...resultPage, data: [...resultPage.data].reverse() }} />);
+    finishFirst({ data: { id: "81" }, status: 201 });
+    await screen.findByText("1 of 3 queued");
+    expect(submit.mock.calls.map(([path]) => path)).toEqual([
+      "searches/7/results/11/download", "searches/7/results/12/download", "searches/7/results/13/download"
+    ]);
+    expect(submit.mock.calls.map(([, body]) => body)).toEqual(Array(3).fill({
+      intent: "stopped", category: null, redownload: false
+    }));
+    expect(screen.getByText("First · Queued")).toBeInTheDocument();
+    expect(screen.getByText("Second · Already in downloads")).toBeInTheDocument();
+    expect(screen.getByText("Third · Result no longer available")).toBeInTheDocument();
+  });
+
   it("confirms and retries an overrideable download conflict", async () => {
     const hash = "00112233445566778899aabbccddeeff";
     const client = new RestClient();
@@ -25,7 +70,10 @@ describe("SearchView", () => {
       resultCount: 1,
 
     };
-    const resultPage: CursorPage<SearchResult> = { data: [{ id: "11", hash, displayName: "Sample.bin", sizeBytes: 1 }], meta: { apiVersion: "v1", nextCursor: "next", hasMore: true } };
+    const resultPage: CursorPage<SearchResult> = { data: [{ id: "11", hash, displayName: "Sample.bin", sizeBytes: "1",
+      reportedSourceCounts: null,
+      local: { ...emptySearchLocalEvidence, inLibrary: true, lastCancellation: { downloadId: "3", cancelledAt: 100 } } }],
+      meta: { apiVersion: "v1", nextCursor: "next", hasMore: true } };
 
     render(
       <TestSearchView
@@ -51,6 +99,7 @@ describe("SearchView", () => {
       />
     );
 
+    expect(screen.getByText("Previously cancelled")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Download" }));
 
     await waitFor(() => expect(post).toHaveBeenCalledTimes(2));
@@ -80,8 +129,8 @@ describe("SearchView", () => {
 
     };
     const resultPage: CursorPage<SearchResult> = { data: [
-        { id: "11", hash: "00112233445566778899aabbccddeeff", displayName: "Result 101.bin", sizeBytes: null },
-        { id: "12", hash: "ffeeddccbbaa99887766554433221100", displayName: "Result 102.bin", sizeBytes: 0 }
+        { id: "11", hash: "00112233445566778899aabbccddeeff", displayName: "Result 101.bin", sizeBytes: null, reportedSourceCounts: null, local: emptySearchLocalEvidence },
+        { id: "12", hash: "ffeeddccbbaa99887766554433221100", displayName: "Result 102.bin", sizeBytes: "0", reportedSourceCounts: null, local: emptySearchLocalEvidence }
       ], meta: { apiVersion: "v1", nextCursor: "next", hasMore: true } };
 
     render(
@@ -157,9 +206,12 @@ describe("SearchView", () => {
         id: "13",
         hash: "00112233445566778899aabbccddeeff",
         displayName: "Primary.flac",
-        sizeBytes: 4096,
+        sizeBytes: "4096",
+        local: { ...emptySearchLocalEvidence, inLibrary: true, onDisk: true, shared: true, downloadId: "8",
+          lastCompletedAt: 200, lastCancellation: { downloadId: "3", cancelledAt: 100 } },
         sources: 12,
         completeSources: 5,
+        reportedSourceCounts: { completeSources: 2, partialSources: 3 },
         rating: 4,
         aichHash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         complete: true,
@@ -206,11 +258,16 @@ describe("SearchView", () => {
     expect(screen.getByText("Extension: .flac")).toBeInTheDocument();
     expect(screen.getByText("Minimum complete: 2")).toBeInTheDocument();
     expect(screen.getByText("Complete file")).toBeInTheDocument();
+    for (const label of ["On disk", "Shared", "In downloads", "Previously completed"]) {
+      expect(screen.getByText(label)).toBeVisible();
+    }
+    expect(screen.queryByText("Previously cancelled")).not.toBeInTheDocument();
     expect(screen.getByText("AICH: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Show result details" })).toBeInTheDocument();
     expect(screen.getByText("Folder: Curated Audio")).toBeInTheDocument();
     expect(screen.getByText("Title: Example Title · Artist: Example Artist · Album: Example Album · 5:21 · 192 kbps · Codec: FLAC")).toBeInTheDocument();
-    expect(screen.getByText("5 complete")).toBeInTheDocument();
+    expect(screen.getByText("2 seeds, 3 peers")).toBeInTheDocument();
+    expect(screen.getByText("2 / 3")).toBeVisible();
     expect(screen.getByText("4/5")).toBeInTheDocument();
     expect(screen.getAllByText("00112233445566778899aabbccddeeff").length).toBeGreaterThan(0);
 
@@ -241,7 +298,7 @@ describe("SearchView collection control", () => {
     const post = vi.spyOn(client, "post").mockResolvedValue(undefined);
     const onDeleted = vi.fn();
     const search: SearchItem = { id:"9007199254740993",query:"sample",status:"running",resultCount:1 };
-    const page: CursorPage<SearchResult> = {data:[{id:"11",hash:"11".repeat(16),displayName:"Sample.bin",sizeBytes:4096}],meta:{apiVersion:"v1",nextCursor:null,hasMore:false}};
+    const page: CursorPage<SearchResult> = {data:[{id:"11",hash:"11".repeat(16),displayName:"Sample.bin",sizeBytes:"4096",reportedSourceCounts:null,local:emptySearchLocalEvidence}],meta:{apiVersion:"v1",nextCursor:null,hasMore:false}};
     const props = {
       searches:[search],selectedSearch:search,selectedSearchId:search.id,
       resultPage:page,resultCursor:null,sessionCursor:null,sessionNextCursor:null,
@@ -267,7 +324,7 @@ describe("SearchView linked creation", () => {
   it("prefills editable criteria and posts an exact parent ID through normal creation", async () => {
     const client=new RestClient();
     const search: SearchItem={id:"9007199254740993",query:"Parent query",requestedMethod:"server",type:"audio",status:"stopped",resultCount:12,
-      criteria:{extension:"flac",minSizeBytes:1024,minBitrateKbps:192,artist:"Sample Artist"}};
+      criteria:{extension:"flac",minSizeBytes:"9007199254740993",maxSizeBytes:"18446744073709551615",minBitrateKbps:192,artist:"Sample Artist"}};
     const created: SearchItem={id:"9007199254740994",parentSearchId:search.id,query:"Edited query",status:"queued",resultCount:0};
     const post=vi.spyOn(client,"post").mockResolvedValue(created);
     const onCreated=vi.fn();
@@ -287,7 +344,7 @@ describe("SearchView linked creation", () => {
     fireEvent.submit(input.closest("form")!);
     await waitFor(()=>expect(post).toHaveBeenCalledWith("searches",expect.objectContaining({
       query:"Edited query",parentSearchId:"9007199254740993",method:"server",type:"audio",
-      extension:"flac",minSizeBytes:1024,minBitrateKbps:192,artist:"Sample Artist"
+      extension:"flac",minSizeBytes:"9007199254740993",maxSizeBytes:"18446744073709551615",minBitrateKbps:192,artist:"Sample Artist"
     })));
     expect(onCreated).toHaveBeenCalledWith(created);
     await waitFor(()=>expect(screen.queryByText(`New search linked to #${search.id}`)).toBeNull());

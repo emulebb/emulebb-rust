@@ -752,7 +752,7 @@ fn document_import_write_failure_rolls_back_the_accepted_set() {
         port: 4661,
         name: None,
     });
-    assert!(store.import_server_resources(entries).is_err());
+    assert!(store.import_server_resources(entries, false).is_err());
     assert!(
         store
             .server_page(Default::default())

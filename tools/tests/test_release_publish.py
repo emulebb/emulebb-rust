@@ -530,11 +530,33 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         data["formatVersion"] = 4
         data["channel"] = "nightly"
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
-        self.assertIn("### Android application", rendered)
+        self.assertIn("### Quick downloads", rendered)
         self.assertIn("Signed universal APK", rendered)
         self.assertIn("### Android native shell archives", rendered)
         self.assertIn("| arm64-v8a |", rendered)
         self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
+
+    def test_nightly_quick_downloads_label_formats_and_only_link_present_sections(self) -> None:
+        suffixes = ("windows-x64.zip", "linux-amd64.deb", "linux-x86_64.AppImage",
+                    "macos-arm64.dmg", "android-universal.apk")
+        data = self.inventory(suffixes)
+        data["channel"] = "nightly"
+        stem = f"emulebb-rust-v{self.version}-"
+        layout = {"windows-x64": (stem + suffixes[0],),
+                  "linux-x64": (stem + suffixes[1], stem + suffixes[2]),
+                  "macos-arm64": (stem + suffixes[3],)}
+        rendered = PUBLISH.release_download_guidance(data, layout, "candidate-manifest.json")
+        self.assertLess(rendered.index("[First launch]"), rendered.index("### Quick downloads"))
+        for platform, label in (("Windows x64", "ZIP"), ("Linux x64 GNU", "DEB (Debian/Ubuntu)"),
+                                ("macOS Apple Silicon", "DMG"), ("Android 12+", "Signed universal APK")):
+            row = next(line for line in rendered.splitlines() if line.startswith(f"| {platform}"))
+            self.assertIn(f"[{label}](", row)
+        self.assertIn(" · [AppImage](", rendered)
+        for suffix in suffixes:
+            self.assertEqual(rendered.count(f"/{stem}{suffix})"), 1)
+        for unavailable in ("#container-images", "#portable-linux-musl", "#android-native-shell-archives",
+                            "#additional-packages", "Windows ARM64"):
+            self.assertNotIn(unavailable, rendered)
 
     def test_nightly_links_to_candidate_builds_from_the_same_run(self) -> None:
         data = self.inventory(("windows-x64.zip",))
@@ -542,6 +564,21 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
         self.assertIn("| Packages | GitHub Actions downloads |", rendered)
         self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
+
+    def test_qualified_extra_packages_are_direct_release_downloads(self) -> None:
+        suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "scoop.json")
+        data = self.inventory(suffixes)
+        data.update(channel="nightly", optionalDistributions={"fedora": {}, "scoop": {}})
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        self.assertIn("### Additional packages", rendered)
+        self.assertIn("[Additional packages](#additional-packages)", rendered)
+        self.assertNotIn(", Fedora RPM,", rendered)
+        for suffix in suffixes:
+            self.assertEqual(rendered.count(f"/emulebb-rust-v{self.version}-{suffix})"), 1)
+        self.assertNotIn("nas-compose.zip", rendered)
+        data["artifacts"].pop()
+        with self.assertRaisesRegex(RuntimeError, "missing its download"):
+            PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
 
     def test_unpublished_candidate_uses_exact_local_urls_without_hosted_provenance(self) -> None:
         data = self.inventory(("windows-x64.zip", "android-universal.apk", "ubuntu-multiarch.oci.tar"))

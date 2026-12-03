@@ -106,6 +106,15 @@ async fn read_source_request_frame(peer: &mut TcpStream) -> (u8, Vec<u8>) {
 
 #[tokio::test]
 async fn background_callback_writes_only_on_the_expected_server_generation() {
+    assert_background_callback_refused(Vec::new()).await;
+}
+
+#[tokio::test]
+async fn background_callback_honors_named_refusal() {
+    assert_background_callback_refused(vec![0x56, 0x34, 0x12, 0x00, 5]).await;
+}
+
+async fn assert_background_callback_refused(refusal_payload: Vec<u8>) {
     let live_endpoint = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 4661));
     let generation = 7;
     let target_low_id = 0x0012_3456;
@@ -148,23 +157,25 @@ async fn background_callback_writes_only_on_the_expected_server_generation() {
     assert_eq!(opcode, OP_CALLBACKREQUEST);
     assert_eq!(payload, target_low_id.to_le_bytes());
     let context = background_test_context(Arc::clone(&session.state), Duration::from_secs(1));
+    for payload in [vec![1], vec![0x57, 0x34, 0x12, 0x00, 5]] {
+        handle_test_server_packet(
+            &mut session,
+            Ed2kPacket {
+                opcode: OP_CALLBACK_FAIL,
+                payload,
+            },
+            &context,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(refusal.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    }
     handle_test_server_packet(
         &mut session,
         Ed2kPacket {
             opcode: OP_CALLBACK_FAIL,
-            payload: vec![1],
-        },
-        &context,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(refusal.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-    handle_test_server_packet(
-        &mut session,
-        Ed2kPacket {
-            opcode: OP_CALLBACK_FAIL,
-            payload: vec![],
+            payload: refusal_payload,
         },
         &context,
         false,
@@ -910,7 +921,7 @@ async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
             udp_flags,
             udp_key,
             udp_key_ip: public_client_id,
-            obfuscation_port_tcp: 4665,
+            obfuscation_port_tcp: Some(4665),
             obfuscation_port_udp: 4675,
         }
     );
@@ -918,8 +929,15 @@ async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
 
 #[tokio::test]
 async fn server_obfuscation_handshake_encrypts_login_request() {
+    use crate::ed2k_server::session::ServerSessionTarget;
+
     let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
     let endpoint = listener.local_addr().unwrap();
+    let base_endpoint = SocketAddr::new(
+        endpoint.ip(),
+        if endpoint.port() == 4661 { 4662 } else { 4661 },
+    );
+    let directory_key = format!("server.example:{}", base_endpoint.port());
     let hello_identity = Ed2kHelloIdentity {
         advertisement: Default::default(),
         user_hash: [0x11; 16],
@@ -940,83 +958,51 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
     let expected_login_for_server = expected_login.clone();
 
     let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut handshake_prefix = [0u8; 1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN + 1];
-        stream.read_exact(&mut handshake_prefix).await.unwrap();
-        assert!(!matches!(
-            handshake_prefix[0],
-            OP_EDONKEYPROT | super::OP_EMULEPROT | super::OP_PACKEDPROT
-        ));
-        let client_padding_len =
-            usize::from(handshake_prefix[1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN]);
-        let mut client_padding = vec![0u8; client_padding_len];
-        stream.read_exact(&mut client_padding).await.unwrap();
-
-        let client_public =
-            BigUint::from_bytes_be(&handshake_prefix[1..1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN]);
-        let prime = BigUint::from_bytes_be(&SERVER_OBFUSCATION_PRIME_BYTES);
-        let generator = BigUint::from(2u8);
-        let server_secret = BigUint::from_bytes_be(&[0x42; 16]);
-        let server_public = biguint_to_fixed_be(
-            &generator.modpow(&server_secret, &prime),
-            SERVER_OBFUSCATION_PUBLIC_KEY_LEN,
-        )
-        .unwrap();
-        let shared_secret = biguint_to_fixed_be(
-            &client_public.modpow(&server_secret, &prime),
-            SERVER_OBFUSCATION_PUBLIC_KEY_LEN,
-        )
-        .unwrap();
-        let mut send_cipher = derive_server_cipher(&shared_secret, EMULE_TCP_CRYPT_MAGIC_SERVER);
-        let mut receive_cipher =
-            derive_server_cipher(&shared_secret, EMULE_TCP_CRYPT_MAGIC_REQUESTER);
-
-        let mut server_reply = Vec::with_capacity(SERVER_OBFUSCATION_PUBLIC_KEY_LEN + 10);
-        server_reply.extend_from_slice(&server_public);
-        let mut encrypted_reply = Vec::with_capacity(10);
-        encrypted_reply.extend_from_slice(&EMULE_TCP_CRYPT_MAGIC_SYNC.to_le_bytes());
-        encrypted_reply.push(EMULE_ENCRYPTION_METHOD_OBFUSCATION);
-        encrypted_reply.push(EMULE_ENCRYPTION_METHOD_OBFUSCATION);
-        encrypted_reply.push(3);
-        encrypted_reply.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
-        send_cipher.apply(&mut encrypted_reply);
-        server_reply.extend_from_slice(&encrypted_reply);
-        stream.write_all(&server_reply).await.unwrap();
-
-        let mut response_header = [0u8; 6];
-        stream.read_exact(&mut response_header).await.unwrap();
-        receive_cipher.apply(&mut response_header);
-        assert_eq!(
-            u32::from_le_bytes(response_header[..4].try_into().unwrap()),
-            EMULE_TCP_CRYPT_MAGIC_SYNC
-        );
-        assert_eq!(response_header[4], EMULE_ENCRYPTION_METHOD_OBFUSCATION);
-        let response_padding_len = usize::from(response_header[5]);
-
-        let mut encrypted_tail = vec![0u8; response_padding_len + expected_login_for_server.len()];
-        stream.read_exact(&mut encrypted_tail).await.unwrap();
-        receive_cipher.apply(&mut encrypted_tail);
-        assert_eq!(
-            &encrypted_tail[response_padding_len..],
-            expected_login_for_server.as_slice()
-        );
+        let (mut stream, mut send_cipher, mut receive_cipher, login) =
+            super::accept_obfuscated_login(listener).await;
+        assert_eq!(login, expected_login_for_server);
 
         let mut id_change = encode_packet(OP_IDCHANGE, &[0x10, 0x20, 0x30, 0x40], false).unwrap();
         send_cipher.apply(&mut id_change);
         stream.write_all(&id_change).await.unwrap();
+
+        let mut ident = vec![0; 22];
+        ident.extend_from_slice(&1u32.to_le_bytes());
+        super::super::tag_codec::push_short_string_tag(
+            &mut ident,
+            ST_SERVERNAME,
+            "Named server",
+            crate::ed2k_string::Ed2kStringEncoding::Utf8,
+        );
+        let mut frame = encode_packet(OP_SERVERIDENT, &ident, false).unwrap();
+        send_cipher.apply(&mut frame);
+        stream.write_all(&frame).await.unwrap();
+
+        let expected_request =
+            encode_packet(super::OP_GETSOURCES_OBFU, &[0x55; 16], false).unwrap();
+        let mut request = vec![0; expected_request.len()];
+        stream.read_exact(&mut request).await.unwrap();
+        receive_cipher.apply(&mut request);
+        assert_eq!(request, expected_request);
     });
 
     let state = Arc::new(RwLock::new(Ed2kServerState::default()));
     // Bind the client socket to the same loopback address as the listener.
-    let mut session = ServerSession::connect(
+    let mut session = ServerSession::connect_until_with_trace_id(
         crate::networking::EgressBinding::new(
             crate::test_bind_ip(),
             crate::networking::EgressRoute::StrictInterface,
         ),
-        endpoint,
-        state,
-        "test",
-        Duration::from_secs(5),
+        ServerSessionTarget {
+            transport: endpoint,
+            base: base_endpoint,
+            directory_key: directory_key.clone(),
+        },
+        Arc::clone(&state),
+        "background",
+        "obfuscated",
+        std::time::Instant::now() + Duration::from_secs(5),
+        ServerSession::next_trace_id(),
     )
     .await
     .unwrap();
@@ -1028,6 +1014,36 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
     let packet = session.read_packet().await.unwrap().unwrap();
     assert_eq!(packet.opcode, OP_IDCHANGE);
     assert_eq!(packet.payload, [0x10, 0x20, 0x30, 0x40]);
+    let mut context = background_test_context(Arc::clone(&state), Duration::from_secs(5));
+    let (sender, mut events) = ed2k_server_list_event_channel();
+    context.session.server_list_events = Some(sender);
+    handle_test_server_packet(&mut session, packet, &context, false)
+        .await
+        .unwrap();
+    assert_eq!(state.read().await.endpoint, Some(base_endpoint));
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Ed2kServerListEvent::ConnectSucceeded {
+            endpoint: directory_key.clone(),
+            obfuscation_tcp_port: Some(endpoint.port()),
+        }
+    );
+    let ident = session.read_packet().await.unwrap().unwrap();
+    handle_test_server_packet(&mut session, ident, &context, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Ed2kServerListEvent::MetadataUpdated { endpoint, name: Some(name), .. }
+            if endpoint == directory_key && name == "Named server"
+    ));
+    session
+        .send_packet(
+            source_request_opcode(hello_identity.connect_options, session.server_flags),
+            &[0x55; 16],
+        )
+        .await
+        .unwrap();
 
     server.await.unwrap();
 }
@@ -1056,6 +1072,7 @@ fn background_test_context(
         },
         nickname: HELLO_NICKNAME.to_string(),
         last_client_id: Arc::new(AtomicU32::new(0)),
+        smart_id: Arc::default(),
         probe_search_term: None,
         shared_catalog: Arc::new(RwLock::new(IndexedSharedCatalog::default())),
         state,
@@ -1066,6 +1083,8 @@ fn background_test_context(
         shutdown: Arc::new(AtomicBool::new(false)),
         session_cancel: CancellationToken::new(),
         public_ip: reachability_authority.reader(),
+        udp_poll_schedule: Arc::default(),
+        udp_status_interval: super::super::session_driver::SERVER_UDP_STATUS_TICK,
         activation: super::super::types::ServerSessionActivation::active(),
         server_list_events: None,
         add_servers_from_server: false,
@@ -1084,7 +1103,7 @@ async fn run_test_server_session(
     inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
 ) -> anyhow::Result<ServerSessionExit> {
     let reachability = active_server_reachability(&context.reachability_authority);
-    run_one_server_session(server, context, inbox, &reachability.writer).await
+    run_one_server_session(server, context, inbox, &reachability.writer, None).await
 }
 
 async fn handle_test_server_packet(
@@ -1109,6 +1128,7 @@ fn background_test_server(endpoint: SocketAddr) -> ResolvedServerEntry {
         panic!("ED2K test server must use IPv4");
     };
     let mut server = test_server(0, 0);
+    server.udp_obfuscation_enabled = false;
     server.entry.host = endpoint_v4.ip().to_string();
     server.entry.port = endpoint_v4.port();
     server.ip = *endpoint_v4.ip();
@@ -1697,6 +1717,85 @@ async fn valid_id_after_zero_accepts_the_still_pending_login() {
 }
 
 #[tokio::test]
+async fn zero_id_after_login_preserves_the_session_and_correlated_search() {
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let public_ip = [192, 0, 2, 10];
+    let high_id = u32::from_le_bytes(public_ip);
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_login_request(&mut stream).await;
+        let mut frames = encode_packet(OP_IDCHANGE, &high_id.to_le_bytes(), false).unwrap();
+        let mut zero_with_flags = 0u32.to_le_bytes().to_vec();
+        zero_with_flags.extend_from_slice(&SERVER_TCP_FLAG_LARGEFILES.to_le_bytes());
+        frames.extend(encode_packet(OP_IDCHANGE, &zero_with_flags, false).unwrap());
+        frames.extend(encode_packet(OP_IDCHANGE, &0u32.to_le_bytes(), false).unwrap());
+        let mut status = 42u32.to_le_bytes().to_vec();
+        status.extend_from_slice(&100u32.to_le_bytes());
+        frames.extend(encode_packet(OP_SERVERSTATUS, &status, false).unwrap());
+        stream.write_all(&frames).await.unwrap();
+        while read_client_frame(&mut stream).await.0 != OP_SEARCHREQUEST {}
+        stream
+            .write_all(&encode_packet(OP_SEARCHRESULT, &0u32.to_le_bytes(), false).unwrap())
+            .await
+            .unwrap();
+        std::future::pending::<()>().await;
+    });
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let context = background_test_context(Arc::clone(&state), Duration::from_secs(1));
+    let (handle, inbox) = new_ed2k_server_search_channel(1);
+    let inbox = Arc::new(Mutex::new(inbox));
+    let server = background_test_server(endpoint);
+    let cancel = CancellationToken::new();
+
+    let search = async {
+        let snapshot = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snapshot = state.read().await.clone();
+                if snapshot.server_users == Some(42) {
+                    break snapshot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(snapshot.connected);
+        assert!(!snapshot.connecting);
+        assert_eq!(snapshot.client_id, Some(high_id));
+        assert_eq!(snapshot.server_flags, Some(SERVER_TCP_FLAG_LARGEFILES));
+        assert_eq!(
+            context.public_ip.get(),
+            Some(std::net::Ipv4Addr::from(public_ip))
+        );
+        let result = search_keyword_via_background_session(
+            &handle,
+            "sample query",
+            Default::default(),
+            Duration::from_secs(1),
+            &cancel,
+            None,
+        )
+        .await;
+        context
+            .shutdown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        result
+    };
+    let (session_result, search_result) =
+        tokio::join!(run_test_server_session(&server, &context, &inbox), search);
+    assert_eq!(
+        session_result.unwrap(),
+        ServerSessionExit::IntentionalShutdown
+    );
+    assert_eq!(
+        search_result.unwrap(),
+        Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())
+    );
+    server_task.abort();
+}
+
+#[tokio::test]
 async fn shutdown_preempts_a_silent_pending_login() {
     let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
     let endpoint = listener.local_addr().unwrap();
@@ -1922,23 +2021,7 @@ async fn long_tcp_keepalive_timeout_does_not_delay_the_first_udp_status_request(
 }
 
 async fn assert_connected_udp_status_with_keepalive(keepalive: Option<Duration>) {
-    use rand::RngExt;
-
-    let bind_ip = crate::test_bind_ip();
-    let mut sockets = None;
-    // Plain eD2K status uses TCP base port + 4. Sample independent candidates
-    // below the default dynamic range: TCP and UDP reservations differ, and
-    // sequential ephemeral allocations can land in the same UDP exclusion.
-    for _ in 0..32 {
-        let port = rand::rng().random_range(10_000..49_148);
-        if let Ok(listener) = TcpListener::bind((bind_ip, port)).await
-            && let Ok(udp) = tokio::net::UdpSocket::bind((bind_ip, port + 4)).await
-        {
-            sockets = Some((listener, udp));
-            break;
-        }
-    }
-    let (listener, status_socket) = sockets.expect("could not allocate paired server ports");
+    let (listener, status_socket) = bind_status_poll_test_server().await;
     let server = background_test_server(listener.local_addr().unwrap());
     let state = Arc::new(RwLock::new(Ed2kServerState::default()));
     let mut context = background_test_context(Arc::clone(&state), Duration::from_secs(5));

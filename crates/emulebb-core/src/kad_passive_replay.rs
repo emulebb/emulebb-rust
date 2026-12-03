@@ -328,12 +328,8 @@ async fn run_passive_notes_replay(
             return None;
         }
     };
-    let mut seen_notes = HashSet::new();
     let mut results = Vec::new();
     while let Some(result) = stream.next().await {
-        if !seen_notes.insert(note_result_key(&result)) {
-            continue;
-        }
         results.push(result);
         if results.len() >= PASSIVE_NOTES_RESULT_TARGET {
             cancel.cancel();
@@ -358,14 +354,14 @@ pub(crate) async fn observe_passive_note_results(
         let event = emulebb_metadata::MetadataContentObservationEvent {
             claim: emulebb_metadata::MetadataContentClaim {
                 hash: result.file_hash.0,
-                // A query's size filter is not reported evidence of content size.
-                size_bytes: None,
+                size_bytes: result.reported_size_bytes,
             },
             origin: emulebb_metadata::MetadataObservationOrigin::Kad,
-            reporter_endpoint: None,
+            reporter_endpoint: Some(result.reporter_endpoint),
             observed_at_s: Utc::now().timestamp(),
             metadata: emulebb_metadata::MetadataContentMetadata {
-                publisher_id: Some(result.source_id.0),
+                name: result.reported_file_name.clone(),
+                publisher_id: Some(result.publisher_id.0),
                 comment: result.comment.clone(),
                 rating: result.rating,
                 ..Default::default()
@@ -411,15 +407,6 @@ pub(crate) async fn index_passive_keyword_result(
             );
         }
     }
-}
-
-fn note_result_key(result: &KadNoteResult) -> (Ed2kHash, Ed2kHash, Option<u8>, Option<String>) {
-    (
-        result.file_hash,
-        result.source_id,
-        result.rating,
-        result.comment.clone(),
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

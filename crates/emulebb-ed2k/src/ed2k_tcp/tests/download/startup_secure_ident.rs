@@ -2,6 +2,15 @@ use super::*;
 
 #[tokio::test]
 async fn small_file_download_starts_before_peer_secure_ident_key_arrives() {
+    run_download_with_delayed_secure_ident([0x42; 16]).await;
+}
+
+#[tokio::test]
+async fn zero_hash_download_keeps_its_file_and_endpoint_without_a_durable_secure_ident() {
+    run_download_with_delayed_secure_ident([0; 16]).await;
+}
+
+async fn run_download_with_delayed_secure_ident(peer_hash: [u8; 16]) {
     let root = unique_test_dir("ed2k-small-file-capture");
     let transfer_runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let payload = vec![0x5A; 2_409_452];
@@ -33,7 +42,7 @@ async fn small_file_download_starts_before_peer_secure_ident_key_arrives() {
 
         let hello_answer = encode_hello_answer(&Ed2kHelloIdentity {
             advertisement: Default::default(),
-            user_hash: [0x42; 16],
+            user_hash: peer_hash,
             client_id: 0x5912_0559,
             tcp_port: peer_addr.port(),
             udp_port: 0,
@@ -149,11 +158,19 @@ async fn small_file_download_starts_before_peer_secure_ident_key_arrives() {
     assert_eq!(result, Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
     assert_eq!(
         transfer_runtime
-            .pinned_secure_ident_public_key([0x42; 16])
+            .pinned_secure_ident_public_key(peer_hash)
             .unwrap()
             .as_deref(),
-        Some(peer_public_key.public_key_der()),
+        (peer_hash != [0; 16]).then_some(peer_public_key.public_key_der()),
     );
+    if peer_hash == [0; 16] {
+        assert!(
+            transfer_runtime
+                .peer_credit_by_hash(peer_hash)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     let manifest = transfer_runtime
         .manifest(file_hash_job.token)

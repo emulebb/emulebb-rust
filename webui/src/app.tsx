@@ -49,7 +49,6 @@ import {
   DownloadSummary,
   DownloadEvent,
   DownloadEventRuntimeDiagnostics,
-  Upload,
   VpnGuardStatus
 } from "./api";
 import { errorMessage, formatKiBRate } from "./format";
@@ -196,7 +195,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   }, [mobileMenuExpanded]);
   useEffect(() => {
     const mobile = window.matchMedia("(max-width: 639px)");
-    const reset = () => { if (!mobile.matches) setMobileMenuExpanded(false); };
+    const reset = (event: MediaQueryListEvent) => { if (!event.matches) setMobileMenuExpanded(false); };
     mobile.addEventListener("change", reset);
     return () => mobile.removeEventListener("change", reset);
   }, []);
@@ -228,8 +227,6 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [libraryScan, setLibraryScan] = useState<LibraryScan | null>(null);
   const [libraryScanError, setLibraryScanError] = useState("");
   const [sharedFileIgnores, setSharedFileIgnores] = useState<SharedFileIgnores | null>(null);
-  const [uploads, setUploads] = useState<Upload[]>([]);
-  const [uploadQueue, setUploadQueue] = useState<Upload[]>([]);
   const [logs, setLogs] = useState<LogRecord[]>([]);
   const [searches, setSearches] = useState<SearchItem[]>([]);
   const [selectedSearch, setSelectedSearch] = useState<SearchItem | null>(null);
@@ -306,8 +303,6 @@ export function App({ appearance }: { appearance: Appearance }) {
     setFriends([]);
     setLibraryScan(null);
     setSharedFileIgnores(null);
-    setUploads([]);
-    setUploadQueue([]);
     setLogs([]);
     setSearches([]);
     setSearchResults(null);
@@ -414,8 +409,6 @@ export function App({ appearance }: { appearance: Appearance }) {
       setSnapshot(next);
       snapshotUpdatedAt.current = new Date();
       setAppInfo((current) => current ?? next.app ?? null);
-      setUploads(next.uploads ?? []);
-      setUploadQueue(next.uploadQueue ?? []);
     }
     if (previewResult.status === "fulfilled") setDownloadPreview(previewResult.value.data);
     if (snapshotResult.status === "rejected") {
@@ -832,7 +825,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     { tab: "library", label: "Library", icon: <Share2 size={16} />, value: typeof stats.sharedFiles === "number" ? `${stats.sharedFiles.toLocaleString()} shared` : undefined },
     { tab: "sharing", label: "Sharing", icon: <FolderTree size={16} /> },
     { tab: "categories", label: "Categories", icon: <ListChecks size={16} /> },
-    { tab: "friends", label: "Friends", icon: <Users size={16} /> },
+    { tab: "friends", label: "Peers", icon: <Users size={16} /> },
     { tab: "network", label: "Network", icon: <Network size={16} /> },
     { tab: "settings", label: "Settings", icon: <Settings size={16} /> },
     { tab: "diagnostics", label: "Diagnostics", icon: <Gauge size={16} /> },
@@ -1031,8 +1024,6 @@ export function App({ appearance }: { appearance: Appearance }) {
                 snapshot={snapshot}
                 stats={stats}
                 transfers={transfers}
-                uploads={uploads}
-                uploadQueue={uploadQueue}
                 libraryScan={libraryScan}
                 kad={kad}
               />
@@ -1046,8 +1037,6 @@ export function App({ appearance }: { appearance: Appearance }) {
                 ignores={sharedFileIgnores}
                 stats={stats}
                 sharedFileCount={snapshot?.status?.runtimeDiagnostics?.sharedFileCount}
-                uploads={uploads}
-                uploadQueue={uploadQueue}
                 client={client}
                 run={run}
               />
@@ -1061,10 +1050,9 @@ export function App({ appearance }: { appearance: Appearance }) {
             {tab === "uploads" && <UploadsView refreshGeneration={refreshGeneration} client={client} run={run} />}
             {tab === "network" && (
               <NetworkHealthView
+                refreshGeneration={refreshGeneration}
                 serverStatus={serverStatus}
                 transfers={transfers}
-                uploads={uploads}
-                uploadQueue={uploadQueue}
                 kad={kad}
                 settings={settings}
                 client={client}

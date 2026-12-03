@@ -592,6 +592,42 @@ mod tests {
     }
 
     #[test]
+    fn kad_bsob_size_preserves_exact_search_filter_boundaries() {
+        use emulebb_kad_proto::{Tag, TagValue, tag_name};
+
+        let size = (1u64 << 32) + 0x01_02_03;
+        let entry = KadSearchResult::from_tags(
+            Ed2kHash::from_bytes([0x11; 16]),
+            vec![
+                Tag::filename("sample.bin"),
+                Tag::new_short(
+                    tag_name::FILESIZE,
+                    TagValue::SmallBlob(size.to_le_bytes().to_vec()),
+                ),
+            ],
+        );
+        let mut query = request();
+        let result = search_result_from_kad("1", &query, entry);
+        assert_eq!(result.size_bytes, Some(size));
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["sizeBytes"].as_u64(),
+            Some(size)
+        );
+
+        for (min, max, expected) in [
+            (size, size, 1),
+            (size + 1, size + 2, 0),
+            (size - 2, size - 1, 0),
+        ] {
+            query.min_size_bytes = Some(min);
+            query.max_size_bytes = Some(max);
+            let mut results = vec![result.clone()];
+            apply_search_filters(&mut results, &query);
+            assert_eq!(results.len(), expected);
+        }
+    }
+
+    #[test]
     fn kad_result_maps_to_rest_search_result() {
         let req = request();
         let file_hash = Ed2kHash::from_bytes([0x11; 16]);

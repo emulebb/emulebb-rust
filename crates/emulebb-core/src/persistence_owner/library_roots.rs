@@ -9,7 +9,7 @@ pub(super) const RESULT_BYTES: usize = 1024 * 1024;
 
 pub(super) fn load(store: &MetadataStore, query: &Query) -> anyhow::Result<Value> {
     Ok(match query {
-        Query::Get(id) => Value::Root(store.library_root(*id)?.map(Into::into)),
+        Query::Get(id) => Value::Root(store.library_root(*id)?),
         Query::Page { after, limit } => Value::Page(store.library_root_page(*after, *limit)?),
     })
 }

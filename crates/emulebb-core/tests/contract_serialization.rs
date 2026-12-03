@@ -27,6 +27,7 @@ fn populated_download_source() -> DownloadSource {
         ip: "192.0.2.10".to_string(),
         tcp_port: 4662,
         endpoint: "192.0.2.10:4662".to_string(),
+        connect_options: Some(3),
         file_comment: "helpful".to_string(),
         file_rating: 4,
         banned: true,
@@ -100,6 +101,10 @@ fn download_summary_has_decimal_identity_seconds_and_no_nested_execution_history
         size_bytes: Some(4096),
         progress: Some(0.0),
         download_rate_bytes_per_second: 0,
+        observed_source_counts: Some(emulebb_ed2k::ed2k_transfer::Ed2kObservedSourceCounts {
+            complete_sources: 2,
+            partial_sources: 4,
+        }),
         intent: emulebb_metadata::DownloadIntent::Stopped,
         state: DownloadState::Stopped,
         waiting_reason: None,
@@ -110,6 +115,10 @@ fn download_summary_has_decimal_identity_seconds_and_no_nested_execution_history
     };
     let value = serde_json::to_value(summary).unwrap();
     assert_eq!(
+        value["observedSourceCounts"],
+        serde_json::json!({"completeSources":2,"partialSources":4})
+    );
+    assert_eq!(
         object_keys(&value),
         [
             "id",
@@ -118,6 +127,7 @@ fn download_summary_has_decimal_identity_seconds_and_no_nested_execution_history
             "sizeBytes",
             "progress",
             "downloadRateBytesPerSecond",
+            "observedSourceCounts",
             "intent",
             "state",
             "waitingReason",

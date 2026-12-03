@@ -1,9 +1,7 @@
 //! Startup projections from the single canonical product document.
 use super::*;
 use emulebb_ed2k::ed2k_tcp::PeerAdvertisement;
-use emulebb_settings::product::{
-    NatBackend, SecurityIpFilterValues, SettingsValues, VpnMode, WireIdentity,
-};
+use emulebb_settings::product::{SecurityIpFilterValues, SettingsValues, WireIdentity};
 
 fn wire_mod_version(identity: WireIdentity, build_version: &str) -> Option<String> {
     match identity {
@@ -153,16 +151,7 @@ pub(super) fn from_values(
     let mut nat = NatConfig::default();
     nat.enabled = values.network.nat.enabled;
     nat.require_initial_mapping = values.network.nat.require_initial_mapping;
-    nat.backend_order = values
-        .network
-        .nat
-        .backend_order
-        .iter()
-        .map(|backend| match backend {
-            NatBackend::PcpNatpmp => emulebb_ed2k::nat::PCP_NATPMP_BACKEND.to_owned(),
-            NatBackend::Upnp => emulebb_ed2k::nat::UPNP_MINIUPNPC_BACKEND.to_owned(),
-        })
-        .collect();
+    nat.backend_order = values.network.nat.backend_order.clone();
     nat.pcp_server_ip = values.network.nat.pcp_server_ip.map(|ip| ip.to_string());
     nat.igd_ip = values.network.nat.igd_ip.map(|ip| ip.to_string());
     nat.external_ip_override = values
@@ -171,20 +160,8 @@ pub(super) fn from_values(
         .external_ip_override
         .map(|ip| ip.to_string());
     let vpn_guard = VpnGuardConfig {
-        enabled: values.security.vpn_guard.mode == VpnMode::Block,
-        mode: match values.security.vpn_guard.mode {
-            VpnMode::Off => "off",
-            VpnMode::Block => "block",
-        }
-        .into(),
-        allowed_public_ip_cidrs: values
-            .security
-            .vpn_guard
-            .allowed_public_ip_cidrs
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(","),
+        mode: values.security.vpn_guard.mode,
+        allowed_public_ip_cidrs: values.security.vpn_guard.allowed_public_ip_cidrs.clone(),
     };
     LoadedSettings {
         kad: KadRuntimePolicy::from_values(&values),

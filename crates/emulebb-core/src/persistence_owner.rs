@@ -24,6 +24,7 @@ mod download_create;
 pub(crate) use download_create::DownloadCreateCommand;
 mod download_patch;
 mod kad;
+pub(crate) use kad::KadPublishCacheWork;
 mod library_metadata;
 mod library_roots;
 mod library_sharing;
@@ -140,6 +141,7 @@ enum Command {
         dht: DhtNode,
         final_snapshot: bool,
     },
+    KadPublishCache(KadPublishCacheWork),
     KadImport {
         input: KadInput,
         pending_only: bool,
@@ -178,6 +180,7 @@ enum Response {
     KadIdentity(KadNodeId),
     KadAttached(KadAttachGuard),
     KadCheckpointed,
+    KadPublishCacheWritten(Option<i64>),
     KadImported(Result<usize, String>),
 }
 
@@ -341,6 +344,10 @@ impl Drop for Permit {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The SQLite worker has a one-slot channel and search creation reserves fixed overhead and payload bytes before submission."
+)]
 enum DbCommand {
     Settings(settings::SqlCommand),
     Servers(servers::SqlCommand),
@@ -348,7 +355,7 @@ enum DbCommand {
     RootLoss(i64),
     SearchRead(search_read::Query),
     SearchCreate(emulebb_metadata::MetadataSearchData),
-    SearchUpdate(i64, emulebb_metadata::MetadataSearchData, Vec<String>),
+    SearchUpdate(i64, emulebb_metadata::MetadataSearchTransition, Vec<String>),
     SearchRemove(Option<i64>),
     SearchStop(i64),
     Add(Friend, Option<[u8; 32]>),
@@ -365,6 +372,7 @@ enum DbCommand {
         expected_revision: i64,
         contacts: Vec<KadRoutingContact>,
     },
+    KadPublishCache(KadPublishCacheWork),
     KadMerge {
         input: KadInput,
         seed: Vec<RoutingSnapshotContact>,
@@ -402,6 +410,7 @@ enum DbResponse {
     KadLoaded(KadRoutingSnapshot),
     KadIdentity(KadNodeId),
     KadReplaced(Option<i64>),
+    KadPublishCacheWritten(Option<i64>),
     KadMerged(KadMergeOutcome),
 }
 pub(crate) struct DbRequest {
@@ -438,18 +447,7 @@ impl PersistenceSlot {
     pub(crate) fn check_coherent_state(&self) -> Result<(), PersistenceError> {
         let slot = self.inner.lock().map_err(|_| PersistenceError::Worker)?;
         if let Some(owner) = &slot.owner {
-            let admission = owner
-                .admission
-                .lock()
-                .map_err(|_| PersistenceError::Worker)?;
-            if admission
-                .quota
-                .lock()
-                .map_err(|_| PersistenceError::Worker)?
-                .faulted
-            {
-                return Err(PersistenceError::CommitUnknown);
-            }
+            owner.check_coherent_state()?;
         }
         Ok(())
     }
@@ -500,6 +498,8 @@ pub(crate) struct PersistenceOwner {
     #[cfg(test)]
     category_page_gate: crate::TestWorkerGate,
     #[cfg(test)]
+    kad_publish_cache_gate: crate::TestWorkerGate,
+    #[cfg(test)]
     final_quota_wait: Arc<tokio::sync::Notify>,
 }
 
@@ -516,6 +516,22 @@ struct DrainState {
 }
 
 impl PersistenceOwner {
+    pub(crate) fn check_coherent_state(&self) -> Result<(), PersistenceError> {
+        let admission = self
+            .admission
+            .lock()
+            .map_err(|_| PersistenceError::Worker)?;
+        if admission
+            .quota
+            .lock()
+            .map_err(|_| PersistenceError::Worker)?
+            .faulted
+        {
+            return Err(PersistenceError::CommitUnknown);
+        }
+        Ok(())
+    }
+
     pub(crate) fn start(
         store: MetadataStore,
         state: Arc<Mutex<CoreState>>,
@@ -539,6 +555,10 @@ impl PersistenceOwner {
         ));
         #[cfg(test)]
         let worker_page_gate = Arc::clone(&category_page_gate);
+        #[cfg(test)]
+        let kad_publish_cache_gate: crate::TestWorkerGate = Arc::default();
+        #[cfg(test)]
+        let worker_kad_publish_cache_gate = Arc::clone(&kad_publish_cache_gate);
         #[cfg(test)]
         let final_quota_wait = Arc::new(tokio::sync::Notify::new());
         let worker = std::thread::Builder::new()
@@ -762,10 +782,11 @@ impl PersistenceOwner {
                     if matches!(
                         &request.command,
                         DbCommand::KadLoad | DbCommand::KadIdentity | DbCommand::KadReplace { .. }
+                            | DbCommand::KadPublishCache(_)
                     ) {
                         let writing = matches!(
                             &request.command,
-                            DbCommand::KadIdentity | DbCommand::KadReplace { .. }
+                            DbCommand::KadIdentity | DbCommand::KadReplace { .. } | DbCommand::KadPublishCache(_)
                         );
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                             || match &request.command {
@@ -781,6 +802,17 @@ impl PersistenceOwner {
                                 } => store
                                     .checkpoint_kad_routing_snapshot(*expected_revision, contacts)
                                     .map(DbResponse::KadReplaced),
+                                DbCommand::KadPublishCache(work) => {
+                                    #[cfg(test)]
+                                    {
+                                        let gate = worker_kad_publish_cache_gate.lock().unwrap().take();
+                                        if let Some((entered, release)) = gate {
+                                            let _ = entered.send(());
+                                            let _ = release.recv();
+                                        }
+                                    }
+                                    work.apply(&store).map(DbResponse::KadPublishCacheWritten)
+                                }
                                 _ => unreachable!(),
                             },
                         ));
@@ -829,6 +861,7 @@ impl PersistenceOwner {
                             | DbCommand::KadLoad
                             | DbCommand::KadIdentity
                             | DbCommand::KadReplace { .. }
+                            | DbCommand::KadPublishCache(_)
                             | DbCommand::KadMerge { .. } => unreachable!(),
                         };
                         #[cfg(test)]
@@ -887,6 +920,7 @@ impl PersistenceOwner {
                                 | DbCommand::KadLoad
                                 | DbCommand::KadIdentity
                                 | DbCommand::KadReplace { .. }
+                                | DbCommand::KadPublishCache(_)
                                 | DbCommand::KadMerge { .. } => {
                                     unreachable!()
                                 }
@@ -920,6 +954,7 @@ impl PersistenceOwner {
                             | DbCommand::KadLoad
                             | DbCommand::KadIdentity
                             | DbCommand::KadReplace { .. }
+                            | DbCommand::KadPublishCache(_)
                             | DbCommand::KadMerge { .. } => unreachable!(),
                         };
                         DbResponse::Friend(friend, recovered)
@@ -1143,8 +1178,25 @@ impl PersistenceOwner {
             #[cfg(test)]
             category_page_gate,
             #[cfg(test)]
+            kad_publish_cache_gate,
+            #[cfg(test)]
             final_quota_wait,
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_kad_publish_cache_worker(
+        &self,
+    ) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, entered_rx) = oneshot::channel();
+        let (release, release_rx) = mpsc::channel();
+        let previous = self
+            .kad_publish_cache_gate
+            .lock()
+            .unwrap()
+            .replace((entered, release_rx));
+        assert!(previous.is_none());
+        (entered_rx, release)
     }
 
     #[cfg(test)]
@@ -1194,6 +1246,7 @@ impl PersistenceOwner {
             | Command::KadIdentity
             | Command::KadAttach(_)
             | Command::KadCheckpoint { .. }
+            | Command::KadPublishCache(_)
             | Command::KadImport { .. } => {
                 unreachable!()
             }
@@ -1437,10 +1490,14 @@ async fn process(
     ) {
         return kad::process_runtime(db, request, kad_runtime).await;
     }
-    if matches!(&request.command, Command::KadLoad | Command::KadIdentity) {
+    if matches!(
+        &request.command,
+        Command::KadLoad | Command::KadIdentity | Command::KadPublishCache(_)
+    ) {
         let command = match std::mem::replace(&mut request.command, Command::KadLoad) {
             Command::KadLoad => DbCommand::KadLoad,
             Command::KadIdentity => DbCommand::KadIdentity,
+            Command::KadPublishCache(work) => DbCommand::KadPublishCache(work),
             _ => unreachable!(),
         };
         let (response, receive) = oneshot::channel();
@@ -1463,6 +1520,9 @@ async fn process(
                 }))
             }
             DbResponse::KadIdentity(id) => Ok(Response::KadIdentity(id)),
+            DbResponse::KadPublishCacheWritten(cursor) => {
+                Ok(Response::KadPublishCacheWritten(cursor))
+            }
             DbResponse::KadReplaced(_) => Err(PersistenceError::Worker),
             DbResponse::KadMerged(_) => Err(PersistenceError::Worker),
             DbResponse::Settings(_)
@@ -1531,6 +1591,7 @@ async fn process(
             | Command::KadIdentity
             | Command::KadAttach(_)
             | Command::KadCheckpoint { .. }
+            | Command::KadPublishCache(_)
             | Command::KadImport { .. } => {
                 unreachable!()
             }

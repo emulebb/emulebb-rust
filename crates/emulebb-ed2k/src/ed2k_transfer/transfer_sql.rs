@@ -31,9 +31,7 @@ pub(super) fn manifest_to_metadata(
         md4_hashset: manifest.md4_hashset.clone(),
         aich_hashset_acquired: manifest.aich_hashset_acquired,
         aich_root: manifest.aich_root.clone(),
-        aich_root_origin: manifest
-            .aich_root_origin
-            .map(|origin| origin.as_str().to_owned()),
+        aich_root_origin: manifest.aich_root_origin,
         aich_trust_generation: manifest.aich_trust_generation,
         aich_hashset: manifest.aich_hashset.clone(),
         verified_ranges: manifest
@@ -124,11 +122,7 @@ pub(super) fn manifest_from_metadata(
         md4_hashset: manifest.md4_hashset,
         aich_hashset_acquired: manifest.aich_hashset_acquired,
         aich_root: manifest.aich_root,
-        aich_root_origin: manifest
-            .aich_root_origin
-            .as_deref()
-            .map(super::Ed2kAichRootOrigin::parse)
-            .transpose()?,
+        aich_root_origin: manifest.aich_root_origin,
         aich_trust_generation: manifest.aich_trust_generation,
         aich_hashset: manifest.aich_hashset,
         verified_ranges: manifest
@@ -208,11 +202,7 @@ pub(super) fn stream_execution_from_metadata(
                     md4_hashset: Vec::with_capacity(counts.md4_hashes),
                     aich_hashset_acquired: header.aich_hashset_acquired,
                     aich_root: header.aich_root,
-                    aich_root_origin: header
-                        .aich_root_origin
-                        .as_deref()
-                        .map(super::Ed2kAichRootOrigin::parse)
-                        .transpose()?,
+                    aich_root_origin: header.aich_root_origin,
                     aich_trust_generation: header.aich_trust_generation,
                     aich_hashset: Vec::with_capacity(counts.aich_hashes),
                     verified_ranges: Vec::with_capacity(counts.ranges),

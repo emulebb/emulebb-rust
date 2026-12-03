@@ -126,13 +126,14 @@ fn schema_rejects_wrong_storage_types_null_keys_and_out_of_range_values() {
         "INSERT INTO known_files(ed2k_hash,size_bytes,display_name,aich_root,first_seen_at_s,last_seen_at_s,updated_at_s) VALUES (zeroblob(16),1,'sample',zeroblob(20),0,0,0)",
         "INSERT INTO known_files(ed2k_hash,size_bytes,display_name,aich_root,aich_root_origin,first_seen_at_s,last_seen_at_s,updated_at_s) VALUES (zeroblob(16),1,'sample',zeroblob(20),'network_consensus',0,0,0)",
         "INSERT INTO known_files(ed2k_hash,size_bytes,display_name,first_seen_at_s,last_seen_at_s,updated_at_s) VALUES (zeroblob(16),'invalid','sample',0,0,0)",
-        "INSERT INTO download_history(ed2k_hash,size_bytes,display_name,first_completed_at_s,last_completed_at_s) VALUES (NULL,1,'sample',0,0)",
+        "INSERT INTO download_content_verifications(known_file_id,display_name,first_verified_at_s,last_verified_at_s) VALUES (123,'sample',0,0)",
         "INSERT INTO known_files(ed2k_hash,size_bytes,display_name,media_length_seconds,first_seen_at_s,last_seen_at_s,updated_at_s) VALUES (zeroblob(16),1,'sample',4294967296,0,0,0)",
         "INSERT INTO metadata_schema(schema_id,schema_version,created_at_s) VALUES ('second-schema',1,0)",
         "UPDATE discovery_initialization SET status = 'invalid' WHERE domain = 'kad'",
         "INSERT INTO discovery_initialization(domain,status) VALUES ('invalid','pending')",
         "INSERT INTO shared_file_ignore_patterns(pattern,created_at_s) VALUES (NULL,0)",
-        "INSERT INTO peers(user_hash,secure_ident_pubkey,secure_ident_pubkey_len,first_seen_at_s,last_seen_at_s) VALUES(zeroblob(16),x'01',2,0,0)",
+        "INSERT INTO peer_credits(user_hash,first_seen_at_s,last_seen_at_s) VALUES(NULL,0,0)",
+        "INSERT INTO peer_credits(user_hash,secure_ident_pubkey,first_seen_at_s,last_seen_at_s) VALUES(zeroblob(16),zeroblob(81),0,0)",
         "INSERT INTO local_identities(identity_kind, public_identity, created_at_s, updated_at_s) VALUES('ed2k-secure-ident',zeroblob(16),0,0)",
         "INSERT INTO local_identities(identity_kind, created_at_s, updated_at_s) VALUES('ed2k-user-hash',0,0)",
     ] {
@@ -192,4 +193,140 @@ fn observation_only_name_updates_do_not_rewrite_fts() {
         [],
     )
     .unwrap();
+}
+
+#[test]
+fn verification_requires_immutable_accepted_content_identity() {
+    let store = MetadataStore::in_memory().unwrap();
+    let conn = store.connection().unwrap();
+    conn.execute_batch(
+        "INSERT INTO known_files(id, ed2k_hash, display_name, first_seen_at_s, last_seen_at_s, updated_at_s)
+         VALUES (1, zeroblob(16), 'sample', 0, 0, 0), (2, x'01010101010101010101010101010101', 'other', 0, 0, 0);",
+    ).unwrap();
+    for (table, insert) in [
+        (
+            "download_content_verifications",
+            "INSERT INTO download_content_verifications VALUES (1, 'sample', ?1, 0, 0)",
+        ),
+        (
+            "verified_local_content",
+            "INSERT INTO verified_local_content VALUES (1, 'sample', 1, 0, ?1)",
+        ),
+    ] {
+        assert!(conn.execute(insert, [0]).is_err(), "{table}");
+    }
+    conn.execute("UPDATE known_files SET size_bytes=1", [])
+        .unwrap();
+    for (table, insert) in [
+        (
+            "download_content_verifications",
+            "INSERT INTO download_content_verifications VALUES (1, 'sample', ?1, 0, 0)",
+        ),
+        (
+            "verified_local_content",
+            "INSERT INTO verified_local_content VALUES (1, 'sample', 1, 0, ?1)",
+        ),
+    ] {
+        assert!(conn.execute(insert, [1]).is_err(), "{table}");
+        conn.execute(insert, [0]).unwrap();
+        assert!(
+            conn.execute(&format!("UPDATE {table} SET aich_root_verified=1"), [])
+                .is_err(),
+            "{table}"
+        );
+        assert!(
+            conn.execute(&format!("UPDATE {table} SET known_file_id=2"), [])
+                .is_err(),
+            "{table}"
+        );
+    }
+    conn.execute("UPDATE known_files SET aich_root=zeroblob(20), aich_root_origin='local_computed' WHERE id=1", []).unwrap();
+    conn.execute_batch(
+        "UPDATE download_content_verifications SET aich_root_verified=1;
+                        UPDATE verified_local_content SET aich_root_verified=1;",
+    )
+    .unwrap();
+    assert!(
+        conn.execute(
+            "UPDATE known_files SET ed2k_hash=x'02020202020202020202020202020202' WHERE id=1",
+            []
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn executable_download_sizes_follow_the_ed2k_limit() {
+    let store = MetadataStore::in_memory().unwrap();
+    let conn = store.connection().unwrap();
+    conn.execute_batch(
+        "INSERT INTO known_files(id, ed2k_hash, display_name, first_seen_at_s, last_seen_at_s, updated_at_s)
+         VALUES (1, zeroblob(16), 'sample', 0, 0, 0);
+         INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,delivery_state,created_at_s,updated_at_s)
+         VALUES (1,1,'sample',1,0,'pending',0,0);",
+    ).unwrap();
+    let job = "UPDATE download_jobs SET expected_size_bytes=?1 WHERE id=1";
+    let outcome = "INSERT INTO download_job_outcomes VALUES (?2,zeroblob(16),?1,'cancelled',0)";
+    let recovery = "INSERT INTO aich_recovery_sets VALUES (zeroblob(20),?1)";
+    let max = i64::try_from(crate::ED2K_MAX_FILE_SIZE).unwrap();
+    for size in [0, max + 1] {
+        assert!(conn.execute(job, [size]).is_err());
+        assert!(conn.execute(outcome, [size, 1]).is_err());
+        assert!(conn.execute(recovery, [size]).is_err());
+    }
+    for (id, size) in [(1, None), (2, Some(1)), (3, Some(max))] {
+        conn.execute(job, [size]).unwrap();
+        conn.execute(outcome, params![size, id]).unwrap();
+        if let Some(size) = size {
+            conn.execute(recovery, [size]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn aich_origin_codec_matches_job_and_accepted_content_domains() {
+    use crate::{Ed2kAichRootOrigin, transfer_model::AcceptedAichRootOrigin};
+
+    let store = MetadataStore::in_memory().unwrap();
+    let conn = store.connection().unwrap();
+    conn.execute_batch(
+        "INSERT INTO known_files(id,ed2k_hash,size_bytes,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
+         VALUES (1,zeroblob(16),1,'sample',0,0,0);
+         INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,delivery_state,created_at_s,updated_at_s)
+         VALUES (1,1,'sample',1,0,'pending',0,0);",
+    ).unwrap();
+    for origin in [
+        Ed2kAichRootOrigin::LocalComputed,
+        Ed2kAichRootOrigin::OperatorLink,
+        Ed2kAichRootOrigin::StockImport,
+        Ed2kAichRootOrigin::NetworkConsensus,
+    ] {
+        conn.execute(
+            "UPDATE download_jobs SET aich_root=zeroblob(20),aich_root_origin=?1",
+            [origin],
+        )
+        .unwrap();
+        let (stored, token): (Ed2kAichRootOrigin, String) = conn
+            .query_row(
+                "SELECT aich_root_origin,aich_root_origin FROM download_jobs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, origin);
+        assert_eq!(serde_json::to_value(origin).unwrap(), token);
+
+        let update = "UPDATE known_files SET aich_root=zeroblob(20),aich_root_origin=?1";
+        if let Some(accepted) = origin.accepted() {
+            conn.execute(update, [accepted]).unwrap();
+            let stored: AcceptedAichRootOrigin = conn
+                .query_row("SELECT aich_root_origin FROM known_files", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(stored, accepted);
+        } else {
+            assert!(conn.execute(update, [origin]).is_err());
+        }
+    }
 }

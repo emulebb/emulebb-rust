@@ -58,7 +58,7 @@ pub(crate) fn checkpoint_download_progress_in(
         .query_row(
             "SELECT expected_size_bytes,part_size_bytes FROM download_jobs
              WHERE id=?1 AND execution_generation=?2 AND intent='started'
-               AND removed_at_s IS NULL AND terminal_completed_at_s IS NULL
+               AND removed_at_s IS NULL AND finalized_at_s IS NULL
                AND delete_requested_at_s IS NULL AND delivery_state='pending'
                AND NOT EXISTS(SELECT 1 FROM download_retirements WHERE job_id=?1)",
             params![token.job_id, i64::try_from(token.generation)?],

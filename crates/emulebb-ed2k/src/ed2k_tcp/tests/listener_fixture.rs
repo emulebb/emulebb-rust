@@ -70,7 +70,7 @@ pub(super) struct VerifiedUploadFile {
 pub(super) struct ListenerTestRuntime {
     listener: Option<TcpListener>,
     dht: DhtNode,
-    server_state: Arc<RwLock<Ed2kServerState>>,
+    pub(super) server_state: Arc<RwLock<Ed2kServerState>>,
     server_search: crate::ed2k_server::Ed2kServerSearchHandle,
     _server_search_inbox: crate::ed2k_server::Ed2kServerSearchInbox,
     pub(super) kad_firewall: Arc<Mutex<KadFirewallState>>,
@@ -186,7 +186,7 @@ impl ListenerTestRuntime {
             callback_sessions: callback_session_handle_for_test(),
             bind_ip: test_bind_ip(),
             callback_timeout: crate::ed2k_tcp::ED2K_CONNECTION_IDLE_TIMEOUT,
-            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -197,11 +197,11 @@ impl ListenerTestRuntime {
         &self,
     ) -> (
         Ed2kCallbackSessionHandle,
-        Arc<std::sync::atomic::AtomicBool>,
+        tokio_util::sync::CancellationToken,
         tokio::task::JoinHandle<()>,
     ) {
         let (handle, inbox) = ed2k_callback_session_channel();
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn(crate::ed2k_tcp::listener::run_callback_session_supervisor(
             inbox,
             crate::ed2k_tcp::listener::Ed2kCallbackSessionRuntime {
@@ -218,10 +218,10 @@ impl ListenerTestRuntime {
                 port_test_registry: crate::PortTestRegistry::new(),
                 callback_sessions: handle.clone(),
                 bind_ip: test_bind_ip(),
-                shutdown: Arc::clone(&shutdown),
+                cancel: cancel.clone(),
             },
         ));
-        (handle, shutdown, task)
+        (handle, cancel, task)
     }
 
     pub(super) fn spawn_listener_connections(
@@ -371,6 +371,7 @@ pub(super) fn spawn_single_listener_connection_with_port_test_registry(
                 buddy_registry: &crate::buddy_socket::BuddySocketRegistry::new(),
                 port_test_registry: &port_test_registry,
                 callback_sessions: callback_session_handle_for_test(),
+                cancel: &tokio_util::sync::CancellationToken::new(),
             },
         )
         .await
@@ -765,9 +766,10 @@ pub(super) async fn read_transport_upload_bytes(
     file_hash: &Ed2kHash,
     expected_start: u64,
     expected_end: u64,
-) -> (Vec<u8>, bool) {
+) -> (Vec<u8>, bool, u64) {
     let mut reconstructed = Vec::new();
     let mut saw_compressed = false;
+    let mut wire_bytes = 0;
     let mut pending = None;
     while reconstructed.len() < usize::try_from(expected_end - expected_start).unwrap() {
         let packet = tokio::time::timeout(Duration::from_secs(5), transport.read_packet())
@@ -777,6 +779,8 @@ pub(super) async fn read_transport_upload_bytes(
             .expect("transport closed before upload payload completed");
         match (packet.protocol, packet.opcode) {
             (OP_EMULEPROT, OP_COMPRESSEDPART) => {
+                wire_bytes +=
+                    (crate::ed2k_tcp::TCP_PACKET_HEADER_LEN + packet.payload.len()) as u64;
                 saw_compressed = true;
                 let (decoded_hash, start, advertised_len, fragment) =
                     decode_compressed_part_fragment(&packet.payload, false).unwrap();
@@ -811,6 +815,8 @@ pub(super) async fn read_transport_upload_bytes(
                 }
             }
             (OP_EDONKEYPROT, OP_SENDINGPART) => {
+                wire_bytes +=
+                    (crate::ed2k_tcp::TCP_PACKET_HEADER_LEN + packet.payload.len()) as u64;
                 let (decoded_hash, start, end, bytes) =
                     decode_sending_part_payload(&packet.payload, false).unwrap();
                 assert_eq!(decoded_hash, *file_hash);
@@ -824,7 +830,7 @@ pub(super) async fn read_transport_upload_bytes(
             _ => {}
         }
     }
-    (reconstructed, saw_compressed)
+    (reconstructed, saw_compressed, wire_bytes)
 }
 
 /// Obfuscated-transport counterpart of [`complete_peer_secure_ident_with_listener`].

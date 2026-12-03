@@ -8,7 +8,7 @@
 //! Constants and arithmetic mirror the master exactly so the resulting hashes
 //! are byte-for-byte identical. PARTSIZE = 9_728_000, EMBLOCKSIZE = 184_320.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use sha1::{Digest, Sha1};
 
 use super::{ED2K_EMBLOCK_SIZE, ED2K_PART_SIZE};
@@ -285,15 +285,16 @@ impl AichHashTree {
     /// Append one node's hash with its ident. Mirrors `WriteHash`: a 16-bit
     /// ident for normal files, a 32-bit ident for large (>4GB) files
     /// (`b32BitIdent`).
-    fn write_hash(&self, out: &mut Vec<u8>, mut hash_ident: u32, use_32bit: bool) {
-        hash_ident <<= 1;
-        hash_ident |= u32::from(self.is_left_branch);
+    fn write_hash(&self, out: &mut Vec<u8>, hash_ident: u32, use_32bit: bool) -> Result<()> {
         if use_32bit {
             out.extend_from_slice(&hash_ident.to_le_bytes());
         } else {
-            out.extend_from_slice(&(hash_ident as u16).to_le_bytes());
+            let ident = u16::try_from(hash_ident)
+                .context("AICH hash identifier does not fit the 16-bit layout")?;
+            out.extend_from_slice(&ident.to_le_bytes());
         }
         out.extend_from_slice(&self.hash);
+        Ok(())
     }
 
     /// Append the lowest-level hashes left-to-right. Mirrors
@@ -309,13 +310,7 @@ impl AichHashTree {
         hash_ident |= u32::from(self.is_left_branch);
         if self.left.is_none() && self.right.is_none() {
             if self.data_size <= self.base_size() && self.hash_valid {
-                if use_32bit {
-                    out.extend_from_slice(&hash_ident.to_le_bytes());
-                } else {
-                    out.extend_from_slice(&(hash_ident as u16).to_le_bytes());
-                }
-                out.extend_from_slice(&self.hash);
-                return Ok(());
+                return self.write_hash(out, hash_ident, use_32bit);
             }
             bail!("AICH WriteLowestLevelHashes: leaf without valid hash");
         }
@@ -365,14 +360,22 @@ impl AichHashTree {
             if start + size > left_size || !right.hash_valid {
                 bail!("AICH CreatePartRecoveryData: invalid left descent");
             }
-            right.write_hash(out, hash_ident, use_32bit);
+            right.write_hash(
+                out,
+                (hash_ident << 1) | u32::from(right.is_left_branch),
+                use_32bit,
+            )?;
             return left.create_part_recovery_data(start, size, out, hash_ident, use_32bit);
         }
         let start = start - left_size;
         if start + size > right_size || !left.hash_valid {
             bail!("AICH CreatePartRecoveryData: invalid right descent");
         }
-        left.write_hash(out, hash_ident, use_32bit);
+        left.write_hash(
+            out,
+            (hash_ident << 1) | u32::from(left.is_left_branch),
+            use_32bit,
+        )?;
         right.create_part_recovery_data(start, size, out, hash_ident, use_32bit)
     }
 
@@ -437,4 +440,16 @@ impl AichHashTree {
             .unwrap()
             .set_hash(data, hash_ident, level, allow_overwrite)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn narrow_recovery_identifier_never_wraps() {
+    let tree = AichHashTree::new(ED2K_EMBLOCK_SIZE, true, ED2K_EMBLOCK_SIZE);
+    let ident = u32::from(u16::MAX) + 1;
+    let mut body = Vec::new();
+    assert!(tree.write_hash(&mut body, ident, false).is_err());
+    assert!(body.is_empty());
+    tree.write_hash(&mut body, ident, true).unwrap();
+    assert_eq!(&body[..4], &ident.to_le_bytes());
 }

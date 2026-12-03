@@ -23,6 +23,8 @@ pub struct Ed2kPeerProbeOptions<'request> {
     pub egress_route: crate::networking::EgressRoute,
     pub peer: &'request Ed2kFoundSource,
     pub hello_identity: Ed2kHelloIdentity,
+    pub server_state:
+        Option<std::sync::Arc<tokio::sync::RwLock<crate::ed2k_server::Ed2kServerState>>>,
     pub secure_ident: std::sync::Arc<Ed2kSecureIdent>,
     pub transfer_runtime: std::sync::Arc<Ed2kTransferRuntime>,
     /// Exact job authority for the optional complete-source observation.
@@ -41,7 +43,8 @@ pub struct Ed2kPeerAvailability {
     pub user_hash: [u8; 16],
     pub file_name: Option<String>,
     /// Data parts only; the protocol EOF slice is excluded.
-    pub available_parts: Vec<bool>,
+    pub available_parts: std::sync::Arc<Vec<bool>>,
+    pub observed_at: std::time::Instant,
 }
 
 #[derive(Debug)]
@@ -57,7 +60,7 @@ pub enum Ed2kPeerProbeOutcome {
 pub struct Ed2kPreparedPeer {
     dispatcher: Ed2kPeerDispatcher,
     state: Option<DownloadSessionState>,
-    metadata: std::collections::VecDeque<EmuleTcpPacket>,
+    metadata: std::collections::VecDeque<ReceivedDownloadPacket>,
     availability: Ed2kPeerAvailability,
     profile: crate::ed2k_tcp::hello::DecodedHelloProfile,
     peer: Ed2kFoundSource,
@@ -96,6 +99,24 @@ impl Ed2kPreparedPeer {
         &self.availability
     }
 
+    pub fn file_size(&self) -> u64 {
+        self.file_size
+    }
+
+    pub fn rare_opportunity(&self) -> Option<crate::ed2k_transfer::Ed2kRarePartOpportunity> {
+        self.state.as_ref().and_then(|state| state.rare_opportunity)
+    }
+
+    pub fn set_rare_opportunity(
+        &mut self,
+        opportunity: Option<crate::ed2k_transfer::Ed2kRarePartOpportunity>,
+    ) {
+        self.state
+            .as_mut()
+            .expect("prepared state has one owner")
+            .rare_opportunity = opportunity;
+    }
+
     /// Persist this exact reply under the captured job's current authority.
     /// The immutable content match is checked before the owned delta's SQL fence.
     pub async fn remember_availability(&self, token: emulebb_metadata::JobToken) -> Result<()> {
@@ -112,7 +133,8 @@ impl Ed2kPreparedPeer {
                     file_rating: 0,
                 },
                 self.file_size,
-                self.availability.available_parts.clone(),
+                self.availability.available_parts.as_ref().clone(),
+                self.availability.observed_at,
             )
             .await
     }
@@ -214,14 +236,13 @@ impl Ed2kPreparedPeer {
         if let Some(software) = &self.profile.client_software {
             runtime.note_download_source_software(token, peer_addr, software.clone());
         }
-        let mut upload_facet =
-            PeerUploadFacet::new(peer_addr, self.dispatcher.mode.is_obfuscated());
+        let mut upload_facet = PeerUploadFacet::new(peer_addr);
         anyhow::ensure!(
             upload_facet
                 .bind_hello(
                     runtime,
                     peer_addr,
-                    self.dispatcher.mode.is_obfuscated(),
+                    self.hello_identity.connect_options,
                     &self.profile
                 )
                 .await,
@@ -332,7 +353,7 @@ async fn run_probe(
             ),
         )
         .await?;
-    let state = DownloadSessionState::new(
+    let mut state = DownloadSessionState::new(
         false,
         false,
         false,
@@ -340,6 +361,7 @@ async fn run_probe(
         options.peer.obfuscation_options,
         None,
     );
+    state.peer_secure_ident.server_state = options.server_state;
     let observed = exchange_probe(
         &mut transport,
         ProbeExchangeOptions {

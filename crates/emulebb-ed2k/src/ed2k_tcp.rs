@@ -13,6 +13,7 @@
 //! stock tolerance rules instead of being used to broaden product scope.
 
 use std::{
+    fmt,
     net::{Ipv4Addr, SocketAddr},
     str::FromStr,
     sync::Arc,
@@ -27,6 +28,9 @@ use crate::ed2k_server::Ed2kServerState;
 use crate::ed2k_transfer::ED2K_EMBLOCK_SIZE;
 use crate::ed2k_transfer::{
     Ed2kAichHashset, Ed2kResumeManifest, Ed2kSharedEntry, decode_aich_hash_hex,
+};
+use crate::ed2k_wire::{
+    OP_EDONKEYPROT, OP_EMULEPROT, OP_PACKEDPROT, OP_PORTTEST, OP_REASKCALLBACKTCP,
 };
 use crate::kad_firewall::KadFirewallState;
 use emulebb_kad_proto::Ed2kHash;
@@ -77,7 +81,8 @@ pub(in crate::ed2k_tcp) use codec::{
 // availability-returning variants above.
 pub(in crate::ed2k_tcp) use aich_salvage::handle_aich_recovery_answer;
 pub use browse::requests::{
-    PeerBrowsePage, PeerBrowseRegistry, PeerBrowseResult, PeerBrowseStart, PeerBrowseStatus,
+    PeerBrowseDial, PeerBrowsePage, PeerBrowseQuery, PeerBrowseRegistry, PeerBrowseResult,
+    PeerBrowseStart, PeerBrowseStatus,
 };
 pub use buddy_link::{BuddyLinkEnd, OutboundBuddyLinkOptions, run_outbound_buddy_link};
 #[cfg(test)]
@@ -102,6 +107,7 @@ use codec::{
     encode_sending_part, encode_shared_browse_denied_answer,
 };
 pub(in crate::ed2k_tcp) use download::PendingCompressedPart;
+pub use download::session::{PeerBrowseDialOptions, browse_disconnected_peer};
 #[cfg(test)]
 pub(in crate::ed2k_tcp) use download::{DownloadSessionOptions, drive_download_session};
 #[cfg(test)]
@@ -117,7 +123,9 @@ pub use established_peer::Ed2kEstablishedPeerContext;
 pub use firewall_helper::emule_connect_options;
 pub(crate) use firewall_helper::is_connection_shutdown_error;
 pub use firewall_helper::send_kad_firewall_tcp_ack;
-pub use firewall_helper::{UdpFirewallHelperOutcome, request_udp_firewall_check};
+pub use firewall_helper::{
+    UdpFirewallCheckOptions, UdpFirewallHelperOutcome, request_udp_firewall_check,
+};
 pub(in crate::ed2k_tcp) use hello::{
     DecodedEmuleInfoProfile, build_hello_responses_with_share_policy, decode_emule_info_profile,
     decode_hello_answer_profile, decode_hello_profile, encode_emule_info_answer,
@@ -138,11 +146,12 @@ pub use hello_buddy::{
     HelloBuddySnapshot, set_hello_buddy_snapshot, set_live_hello_buddy_snapshot,
 };
 pub use identity::Ed2kSecureIdent;
+#[cfg(test)]
+use identity::encode_secident_state;
 pub(in crate::ed2k_tcp) use identity::{
-    Ed2kPeerSecureIdentState, begin_secure_ident_probe, credit_accrual_allowed,
-    decode_public_key_payload, decode_secident_state, decode_signature_payload,
-    encode_secident_state, random_nonzero_u32, try_send_secure_ident_signature,
-    verify_peer_secure_ident_signature,
+    Ed2kPeerSecureIdentState, begin_persisted_secure_ident_probe, begin_secure_ident_probe,
+    credit_accrual_allowed, decode_public_key_payload, decode_secident_state,
+    decode_signature_payload, try_send_secure_ident_signature, verify_peer_secure_ident_signature,
 };
 pub(crate) use listener::reply_with_firewall_udp;
 pub use listener::{
@@ -167,9 +176,6 @@ pub(in crate::ed2k_tcp) use peer_upload::{PeerUploadDispatch, PeerUploadFacet};
 pub use transport::EmuleTcpPacket;
 pub(in crate::ed2k_tcp) use transport::{Ed2kTransport, Ed2kTransportMode};
 
-const OP_EMULEPROT: u8 = 0xC5;
-const OP_EDONKEYPROT: u8 = 0xE3;
-const OP_PACKEDPROT: u8 = 0xD4;
 const OP_HELLO: u8 = 0x01;
 const OP_HELLOANSWER: u8 = 0x4C;
 const OP_COMPRESSEDPART: u8 = 0x40;
@@ -216,7 +222,6 @@ const OP_PEERCACHE_ACK: u8 = 0x96;
 const OP_PUBLICIP_REQ: u8 = 0x97;
 const OP_PUBLICIP_ANSWER: u8 = 0x98;
 const OP_CALLBACK: u8 = 0x99;
-const OP_REASKCALLBACKTCP: u8 = 0x9A;
 const OP_AICHREQUEST: u8 = 0x9B;
 const OP_AICHANSWER: u8 = 0x9C;
 const OP_AICHFILEHASHANS: u8 = 0x9D;
@@ -234,7 +239,6 @@ const OP_MULTIPACKET_EXT2: u8 = 0xA9;
 const OP_MULTIPACKETANSWER_EXT2: u8 = 0xB0;
 const OP_HASHSETREQUEST2: u8 = 0xB1;
 const OP_HASHSETANSWER2: u8 = 0xB2;
-const OP_PORTTEST: u8 = 0xFE;
 const OP_EMULEINFO: u8 = 0x01;
 const OP_EMULEINFOANSWER: u8 = 0x02;
 const OP_PUBLICKEY: u8 = 0x85;
@@ -556,6 +560,32 @@ struct Ed2kFileIdentifier {
     aich_root: Option<[u8; 20]>,
 }
 
+#[derive(Debug)]
+enum Ed2kFileIdentifierError {
+    UnsupportedDescriptor(u8),
+    MissingMd4,
+    Truncated(&'static str),
+}
+
+impl fmt::Display for Ed2kFileIdentifierError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedDescriptor(descriptor) => {
+                write!(
+                    formatter,
+                    "unsupported ED2K FileIdentifier descriptor 0x{descriptor:02X}"
+                )
+            }
+            Self::MissingMd4 => {
+                formatter.write_str("ED2K FileIdentifier missing mandatory MD4 hash")
+            }
+            Self::Truncated(field) => write!(formatter, "short ED2K FileIdentifier {field}"),
+        }
+    }
+}
+
+impl std::error::Error for Ed2kFileIdentifierError {}
+
 impl Ed2kFileIdentifier {
     const INCLUDE_MD4: u8 = 1 << 0;
     const INCLUDE_SIZE: u8 = 1 << 1;
@@ -610,12 +640,12 @@ impl Ed2kFileIdentifier {
         }
     }
 
-    fn decode(payload: &[u8]) -> Result<(Self, &[u8])> {
+    fn decode(payload: &[u8]) -> Result<(Self, &[u8]), Ed2kFileIdentifierError> {
         let Some((&descriptor, mut rest)) = payload.split_first() else {
-            anyhow::bail!("short ED2K FileIdentifier descriptor");
+            return Err(Ed2kFileIdentifierError::Truncated("descriptor"));
         };
         if descriptor & Self::MANDATORY_OPTION_BITS != 0 {
-            anyhow::bail!("unsupported ED2K FileIdentifier descriptor 0x{descriptor:02X}");
+            return Err(Ed2kFileIdentifierError::UnsupportedDescriptor(descriptor));
         }
         if descriptor & Self::PLAIN_OPTION_BITS != 0 {
             tracing::debug!(
@@ -623,17 +653,17 @@ impl Ed2kFileIdentifier {
             );
         }
         if descriptor & Self::INCLUDE_MD4 == 0 {
-            anyhow::bail!("ED2K FileIdentifier missing mandatory MD4 hash");
+            return Err(Ed2kFileIdentifierError::MissingMd4);
         }
         if rest.len() < 16 {
-            anyhow::bail!("short ED2K FileIdentifier MD4 hash");
+            return Err(Ed2kFileIdentifierError::Truncated("MD4 hash"));
         }
         let file_hash = Ed2kHash::from_bytes(rest[..16].try_into().unwrap());
         rest = &rest[16..];
 
         let file_size = if descriptor & Self::INCLUDE_SIZE != 0 {
             if rest.len() < 8 {
-                anyhow::bail!("short ED2K FileIdentifier size");
+                return Err(Ed2kFileIdentifierError::Truncated("size"));
             }
             let value = u64::from_le_bytes(rest[..8].try_into().unwrap());
             rest = &rest[8..];
@@ -644,7 +674,7 @@ impl Ed2kFileIdentifier {
 
         let aich_root = if descriptor & Self::INCLUDE_AICH != 0 {
             if rest.len() < 20 {
-                anyhow::bail!("short ED2K FileIdentifier AICH root");
+                return Err(Ed2kFileIdentifierError::Truncated("AICH root"));
             }
             let mut root = [0u8; 20];
             root.copy_from_slice(&rest[..20]);

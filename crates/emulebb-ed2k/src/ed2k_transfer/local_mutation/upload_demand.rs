@@ -14,7 +14,7 @@ impl LocalMutationRegistry {
     ) -> Result<oneshot::Receiver<Result<bool>>> {
         let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
         Self::reap(&mut state);
-        let lease = Self::reserve_unit(&mut state, WORKSPACE, false, false)?;
+        let lease = Self::reserve_task(&mut state, WORKSPACE, false, false, false)?;
         let accounting = runtime.parked_credit_flush_parts();
         let catalog = runtime.shared_catalog();
         let signal = runtime.shared_publish_demand_signal();
@@ -57,17 +57,23 @@ impl Ed2kTransferRuntime {
         hash: Ed2kHash,
         at_s: i64,
     ) -> Result<bool> {
+        let mut priority = None;
         loop {
             let revision = self.local_mutations.capacity_revision();
             match self.local_mutations.submit_upload_demand(self, hash, at_s) {
-                Ok(receipt) => return receipt.await.map_err(|_| LocalMutationError::Unknown)?,
+                Ok(receipt) => {
+                    drop(priority.take());
+                    return receipt.await.map_err(|_| LocalMutationError::Unknown)?;
+                }
                 Err(error)
                     if matches!(
                         error.downcast_ref::<LocalMutationError>(),
                         Some(LocalMutationError::Busy)
                     ) =>
                 {
-                    self.local_mutations.wait_for_completion(revision).await?;
+                    self.local_mutations
+                        .wait_for_durable_capacity(revision, &mut priority)
+                        .await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -185,7 +191,8 @@ mod tests {
         let hash = Ed2kHash::from_bytes([0x48; 16]);
         let held = {
             let mut state = runtime.local_mutations.state.lock().unwrap();
-            LocalMutationRegistry::reserve_unit(&mut state, MAX_BYTES, false, false).unwrap()
+            LocalMutationRegistry::reserve_unit(&mut state, FALLBACK_TRANSIENT_BYTES, false, false)
+                .unwrap()
         };
         assert!(matches!(
             runtime

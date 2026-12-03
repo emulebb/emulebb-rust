@@ -42,9 +42,12 @@ pub(crate) async fn category(
 ) -> impl IntoResponse {
     match state.core.category_by_name(&category_name).await {
         Ok(Some(category)) => api_ok(category).into_response(),
-        Ok(None) => {
-            api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "category not found").into_response()
-        }
+        Ok(None) => api_error(
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            "category not found",
+        )
+        .into_response(),
         Err(error) => category_error(error),
     }
 }
@@ -61,16 +64,23 @@ pub(crate) async fn update_category(
     let category_id = match state.core.category_by_name(&category_name).await {
         Ok(Some(category)) => category.id,
         Ok(None) => {
-            return api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "category not found")
-                .into_response();
+            return api_error(
+                StatusCode::NOT_FOUND,
+                ErrorCode::NotFound,
+                "category not found",
+            )
+            .into_response();
         }
         Err(error) => return category_error(error),
     };
     match state.core.update_category(category_id, request).await {
         Ok(Some(category)) => api_ok(category).into_response(),
-        Ok(None) => {
-            api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "category not found").into_response()
-        }
+        Ok(None) => api_error(
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            "category not found",
+        )
+        .into_response(),
         Err(error) => category_error(error),
     }
 }
@@ -82,16 +92,23 @@ pub(crate) async fn delete_category(
     let category_id = match state.core.category_by_name(&category_name).await {
         Ok(Some(category)) => category.id,
         Ok(None) => {
-            return api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "category not found")
-                .into_response();
+            return api_error(
+                StatusCode::NOT_FOUND,
+                ErrorCode::NotFound,
+                "category not found",
+            )
+            .into_response();
         }
         Err(error) => return category_error(error),
     };
     match state.core.delete_category(category_id).await {
         Ok(Some(_category)) => api_ok(json!({ "ok": true })).into_response(),
-        Ok(None) => {
-            api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "category not found").into_response()
-        }
+        Ok(None) => api_error(
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            "category not found",
+        )
+        .into_response(),
         Err(error) => category_error(error),
     }
 }
@@ -103,7 +120,7 @@ fn category_error(error: anyhow::Error) -> axum::response::Response {
     {
         api_error(
             StatusCode::CONFLICT,
-            "CATEGORY_NAME_CONFLICT",
+            ErrorCode::CategoryNameConflict,
             error.to_string(),
         )
         .into_response()

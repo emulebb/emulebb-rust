@@ -6,6 +6,7 @@ use super::offer_policy::{
 use super::session::{OfferFilesPacingMode, ServerSessionPhase};
 use super::session_driver::ServerSessionExit;
 use super::types::{ServerSessionActivation, ServerSessionContext};
+
 use super::{
     BackgroundServerSearchRequest, CT_EMULE_VERSION, CT_NAME, CT_SERVER_FLAGS,
     CT_SERVER_UDPSEARCH_FLAGS, CT_VERSION, ConfiguredServerEntry, ED2K_FILETYPE_PROGRAM,
@@ -98,6 +99,76 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub(super) async fn accept_obfuscated_login(
+    listener: TcpListener,
+) -> (
+    TcpStream,
+    super::obfuscation::Rc4KeyStream,
+    super::obfuscation::Rc4KeyStream,
+    Vec<u8>,
+) {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut prefix = [0u8; 1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN + 1];
+    stream.read_exact(&mut prefix).await.unwrap();
+    assert!(!matches!(
+        prefix[0],
+        OP_EDONKEYPROT | OP_EMULEPROT | OP_PACKEDPROT
+    ));
+    let mut client_padding = vec![0; usize::from(prefix[1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN])];
+    stream.read_exact(&mut client_padding).await.unwrap();
+
+    let client_public = BigUint::from_bytes_be(&prefix[1..1 + SERVER_OBFUSCATION_PUBLIC_KEY_LEN]);
+    let prime = BigUint::from_bytes_be(&SERVER_OBFUSCATION_PRIME_BYTES);
+    let secret = BigUint::from_bytes_be(&[0x42; 16]);
+    let server_public = biguint_to_fixed_be(
+        &BigUint::from(2u8).modpow(&secret, &prime),
+        SERVER_OBFUSCATION_PUBLIC_KEY_LEN,
+    )
+    .unwrap();
+    let shared_secret = biguint_to_fixed_be(
+        &client_public.modpow(&secret, &prime),
+        SERVER_OBFUSCATION_PUBLIC_KEY_LEN,
+    )
+    .unwrap();
+    let mut send_cipher = derive_server_cipher(&shared_secret, EMULE_TCP_CRYPT_MAGIC_SERVER);
+    let mut receive_cipher = derive_server_cipher(&shared_secret, EMULE_TCP_CRYPT_MAGIC_REQUESTER);
+    let mut reply = server_public;
+    let mut encrypted_reply = EMULE_TCP_CRYPT_MAGIC_SYNC.to_le_bytes().to_vec();
+    encrypted_reply.extend_from_slice(&[
+        EMULE_ENCRYPTION_METHOD_OBFUSCATION,
+        EMULE_ENCRYPTION_METHOD_OBFUSCATION,
+        3,
+        0xAA,
+        0xBB,
+        0xCC,
+    ]);
+    send_cipher.apply(&mut encrypted_reply);
+    reply.extend_from_slice(&encrypted_reply);
+    stream.write_all(&reply).await.unwrap();
+
+    let mut response_header = [0u8; 6];
+    stream.read_exact(&mut response_header).await.unwrap();
+    receive_cipher.apply(&mut response_header);
+    assert_eq!(
+        u32::from_le_bytes(response_header[..4].try_into().unwrap()),
+        EMULE_TCP_CRYPT_MAGIC_SYNC
+    );
+    assert_eq!(response_header[4], EMULE_ENCRYPTION_METHOD_OBFUSCATION);
+    let mut padding = vec![0; usize::from(response_header[5])];
+    stream.read_exact(&mut padding).await.unwrap();
+    receive_cipher.apply(&mut padding);
+    let mut header = [0; TCP_PACKET_HEADER_LEN];
+    stream.read_exact(&mut header).await.unwrap();
+    receive_cipher.apply(&mut header);
+    assert_eq!(header[5], OP_LOGINREQUEST);
+    let mut login = header.to_vec();
+    let payload_len = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize - 1;
+    login.resize(header.len() + payload_len, 0);
+    stream.read_exact(&mut login[header.len()..]).await.unwrap();
+    receive_cipher.apply(&mut login[header.len()..]);
+    (stream, send_cipher, receive_cipher, login)
+}
+
 pub(super) fn search_result_page_fixture(hash_byte: u8, more: bool) -> Vec<u8> {
     let mut payload = 1u32.to_le_bytes().to_vec();
     payload.extend_from_slice(&[hash_byte; 16]);
@@ -107,8 +178,22 @@ pub(super) fn search_result_page_fixture(hash_byte: u8, more: bool) -> Vec<u8> {
     payload
 }
 
+pub(super) async fn write_zero_then_valid_id(stream: &mut TcpStream) {
+    let zero = encode_packet(OP_IDCHANGE, &[0; 4], false).unwrap();
+    stream.write_all(&zero).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), stream.read_u8())
+            .await
+            .is_err(),
+        "a zero ID must neither dispatch work nor close the connection"
+    );
+    let valid = encode_packet(OP_IDCHANGE, &[0x10, 0x20, 0x30, 0x40], false).unwrap();
+    stream.write_all(&valid).await.unwrap();
+}
+
 fn test_server(obfuscation_port_tcp: u16, udp_flags: u32) -> ResolvedServerEntry {
     ResolvedServerEntry {
+        udp_obfuscation_enabled: true,
         entry: ConfiguredServerEntry {
             host: "127.0.0.1".to_string(),
             port: 4661,
@@ -131,6 +216,7 @@ fn test_server(obfuscation_port_tcp: u16, udp_flags: u32) -> ResolvedServerEntry
 
 fn test_udp_obfuscated_server() -> ResolvedServerEntry {
     ResolvedServerEntry {
+        udp_obfuscation_enabled: true,
         entry: ConfiguredServerEntry {
             host: "127.0.0.1".to_string(),
             port: 4661,
@@ -245,6 +331,7 @@ async fn connected_id_change_fixture() -> (
         },
         nickname: "test".to_string(),
         last_client_id: Arc::new(AtomicU32::new(0)),
+        smart_id: Arc::default(),
         probe_search_term: None,
         shared_catalog: Arc::new(RwLock::new(shared_catalog)),
         state: Arc::new(RwLock::new(Ed2kServerState::default())),
@@ -255,6 +342,8 @@ async fn connected_id_change_fixture() -> (
         shutdown: Arc::new(AtomicBool::new(false)),
         session_cancel: CancellationToken::new(),
         public_ip: reachability_authority.reader(),
+        udp_poll_schedule: Arc::default(),
+        udp_status_interval: super::session_driver::SERVER_UDP_STATUS_TICK,
         activation: ServerSessionActivation::active(),
         server_list_events: Some(server_list_events),
         add_servers_from_server: false,
@@ -471,6 +560,23 @@ async fn client_id_reassignment_republishes_catalog_with_new_endpoint() {
         "reassignment emits exactly one additional ConnectSucceeded event"
     );
     read_single_offer_file(&mut peer, high_id).await;
+}
+
+pub(super) async fn bind_status_poll_test_server() -> (TcpListener, tokio::net::UdpSocket) {
+    use rand::RngExt;
+
+    let ip = crate::test_bind_ip();
+    // Sample outside the usual ephemeral range to avoid consecutive reserved
+    // UDP ports on Windows. Plain server status uses the base port plus four.
+    for _ in 0..32 {
+        let port = rand::rng().random_range(10_000..49_148);
+        if let Ok(tcp) = TcpListener::bind((ip, port)).await
+            && let Ok(udp) = tokio::net::UdpSocket::bind((ip, port + 4)).await
+        {
+            return (tcp, udp);
+        }
+    }
+    panic!("could not allocate paired server ports");
 }
 
 mod background;

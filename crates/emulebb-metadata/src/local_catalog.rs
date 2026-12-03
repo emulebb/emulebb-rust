@@ -56,7 +56,7 @@ pub(crate) const VERIFIED_SHARE_EXISTS_SQL: &str = concat!(
     crate::local_catalog::unexcluded_identity_sql!("i"),
     " AND EXISTS(SELECT 1 FROM shared_file_memberships m JOIN shared_directory_roots r ON r.id=m.root_id WHERE m.path_id=i.path_id AND m.removed_at_s IS NULL AND r.enabled=1 AND r.deleted_at_s IS NULL AND r.accessible=1 AND r.shareable=1))"
 );
-const SHAREABLE_PARTIAL: &str = "t.expected_size_bytes IS NOT NULL AND t.completed=0 AND t.final_rehash_pending=0 AND t.md4_hashset_acquired=1 AND t.removed_at_s IS NULL AND t.terminal_completed_at_s IS NULL AND t.delete_requested_at_s IS NULL AND EXISTS(SELECT 1 FROM download_job_verified_ranges r WHERE r.job_id=t.id)";
+const SHAREABLE_PARTIAL: &str = "t.expected_size_bytes IS NOT NULL AND t.payload_complete=0 AND t.final_rehash_pending=0 AND t.md4_hashset_acquired=1 AND t.removed_at_s IS NULL AND t.finalized_at_s IS NULL AND t.delete_requested_at_s IS NULL AND EXISTS(SELECT 1 FROM download_job_verified_ranges r WHERE r.job_id=t.id)";
 static PARTIAL_SHARE_OFFER_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "SELECT length(CAST(t.display_name AS BLOB)),length(CAST(k.upload_priority AS BLOB)),t.display_name,t.expected_size_bytes,k.upload_priority,k.rating,t.id,t.execution_generation FROM known_files k JOIN download_jobs t ON t.known_file_id=k.id WHERE k.ed2k_hash=?1 AND {SHAREABLE_PARTIAL}"
@@ -75,10 +75,9 @@ pub struct MetadataPartialOffer {
 
 pub(crate) const COLUMNS: &str = r#"lower(hex(known_files.ed2k_hash)), known_files.size_bytes,
                     verified_local_content.part_count,
-                    CASE WHEN verified_local_content.aich_root IS NULL THEN NULL
-                         ELSE lower(hex(verified_local_content.aich_root)) END,
+                    CASE WHEN verified_local_content.aich_root_verified THEN lower(hex(known_files.aich_root)) END,
                     known_files.upload_priority,
-                    known_files.auto_upload_priority,
+                    (known_files.upload_priority = 'auto'),
                     known_files.comment, known_files.rating,
                     known_files.all_time_uploaded_bytes,
                     known_files.all_time_upload_requests,

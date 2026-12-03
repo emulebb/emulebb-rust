@@ -2,6 +2,8 @@
 //! (`/app`, `/app/shutdown`, `/diagnostics/*`, `/status`,
 //! `/stats`, `/snapshot`).
 
+use crate::ErrorCode;
+
 use axum::{
     body::{Body, Bytes},
     extract::{RawQuery, State},
@@ -125,7 +127,7 @@ pub(crate) async fn shutdown_app(State(state): State<RestState>, body: Bytes) ->
     if !request.confirm_shutdown {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "confirmShutdown must be true",
         )
         .into_response();
@@ -160,7 +162,7 @@ pub(crate) async fn capture_diagnostic_bundle(
     if !request.confirm_capture {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "confirmCapture must be true",
         )
         .into_response();
@@ -168,7 +170,7 @@ pub(crate) async fn capture_diagnostic_bundle(
     if !(MIN_DIAGNOSTIC_BUNDLE_BYTES..=MAX_DIAGNOSTIC_BUNDLE_BYTES).contains(&request.max_bytes) {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             format!(
                 "maxBytes must be in the range {MIN_DIAGNOSTIC_BUNDLE_BYTES}..={MAX_DIAGNOSTIC_BUNDLE_BYTES}"
             ),
@@ -180,7 +182,7 @@ pub(crate) async fn capture_diagnostic_bundle(
     let Ok(capture) = state.diagnostic_capture.clone().try_acquire_owned() else {
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "SERVICE_BUSY",
+            ErrorCode::ServiceBusy,
             "a diagnostic capture or its response is already active",
         )
         .into_response();
@@ -207,7 +209,7 @@ pub(crate) async fn trigger_diagnostic_crash_test(body: Bytes) -> impl IntoRespo
     if !request.confirm_crash {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "confirmCrash must be true",
         )
         .into_response();
@@ -243,10 +245,7 @@ pub(crate) async fn probe_vpn_guard(State(state): State<RestState>) -> impl Into
 }
 
 pub(crate) async fn network(State(state): State<RestState>) -> impl IntoResponse {
-    api_ok(network_response(
-        state.core.network_binding_status().as_ref(),
-        &state.core.vpn_guard_status(),
-    ))
+    api_ok(network_document(&state.core).await)
 }
 
 pub(crate) async fn nat(State(state): State<RestState>) -> impl IntoResponse {
@@ -289,61 +288,32 @@ pub(crate) async fn snapshot(
         Ok(value) => value,
         Err(error) => return super::persistence::persistence_error(error),
     };
-    let network = state.core.network_binding_status();
-    let kad = kad_response(
-        &state.core.status().await.kad,
-        network.as_ref(),
-        &state.core.vpn_guard_status(),
-    );
+    let network = status["network"].clone();
+    let kad = status["kad"].clone();
     let downloads = match state.core.download_counts().await {
         Ok(downloads) => downloads,
         Err(error) => return super::persistence::persistence_error(error),
     };
-    // WHY: unrelated persistence work must finish before retaining both upload
-    // pages, so their response allowances do not compete with metadata workspaces.
-    let upload_queue = match state
-        .core
-        .upload_queue_page(None, limit.min(200), false)
-        .await
-    {
-        Ok(page) => page,
-        Err(error) => return super::persistence::persistence_error(error),
-    };
-    let uploads = match state
-        .core
-        .active_upload_page(None, limit.min(200), false)
-        .await
-    {
-        Ok(page) => page,
-        Err(error) => return super::persistence::persistence_error(error),
-    };
-    // WHY: a JSON value tree would copy both admitted upload pages and release
-    // their charges before a slow receiver drops the encoded body. Borrow the
-    // rows and admit exact wire backing through the existing read registry.
     super::resource::retained_json(
         &downloads,
         &super::resource::item_document(SnapshotResponse {
             app: app_info_response(state.core.app_info()),
             status,
             downloads: &downloads,
-            uploads: &uploads.uploads,
-            upload_queue: &upload_queue.uploads,
             kad,
-            network: network_response(network.as_ref(), &state.core.vpn_guard_status()),
+            network,
             logs: recent_log_values(limit),
         }),
     )
 }
 
-/// Borrow admitted transfer rows while encoding the dashboard envelope.
+/// Borrow the admitted download counts while encoding the dashboard envelope.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SnapshotResponse<'a> {
     app: serde_json::Value,
     status: serde_json::Value,
     downloads: &'a emulebb_core::DownloadCounts,
-    uploads: &'a [emulebb_core::Upload],
-    upload_queue: &'a [emulebb_core::Upload],
     kad: serde_json::Value,
     network: serde_json::Value,
     logs: Vec<serde_json::Value>,

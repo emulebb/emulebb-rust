@@ -1,4 +1,6 @@
 //! Shared typed resource envelopes and bounded, collection-scoped cursors.
+
+use crate::ErrorCode;
 use crate::envelope::api_error;
 use axum::{
     Json,
@@ -93,7 +95,7 @@ pub(super) fn page<T: Serialize>(data: T, next_cursor: Option<String>, has_more:
         .into_response()
 }
 pub(super) fn invalid(message: impl Into<String>) -> Response {
-    api_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", message).into_response()
+    api_error(StatusCode::BAD_REQUEST, ErrorCode::InvalidArgument, message).into_response()
 }
 
 pub(super) fn page_document<T: Serialize>(
@@ -124,18 +126,22 @@ pub(super) fn encode_cursor(scope: &str, position: &str) -> String {
     hex::encode(format!("{scope}|{position}"))
 }
 
+pub(super) fn invalid_cursor() -> Response {
+    invalid("cursor is invalid for this collection")
+}
+
 pub(super) fn decode_cursor(value: &str, scope: &str) -> Result<String, Box<Response>> {
-    let invalid_cursor = || Box::new(invalid("cursor is invalid for this collection"));
+    let reject = || Box::new(invalid_cursor());
     if value.len() > 512 {
-        return Err(invalid_cursor());
+        return Err(reject());
     }
-    let decoded = hex::decode(value).map_err(|_| invalid_cursor())?;
-    let decoded = std::str::from_utf8(&decoded).map_err(|_| invalid_cursor())?;
+    let decoded = hex::decode(value).map_err(|_| reject())?;
+    let decoded = std::str::from_utf8(&decoded).map_err(|_| reject())?;
     let prefix = format!("{scope}|");
     let position = decoded
         .strip_prefix(&prefix)
         .filter(|value| !value.is_empty())
-        .ok_or_else(invalid_cursor)?;
+        .ok_or_else(reject)?;
     Ok(position.to_owned())
 }
 
@@ -161,7 +167,7 @@ impl HashOutcome {
     pub(super) fn failed(
         hash: String,
         status: StatusCode,
-        code: &'static str,
+        code: ErrorCode,
         message: impl Into<String>,
         details: serde_json::Value,
     ) -> Self {

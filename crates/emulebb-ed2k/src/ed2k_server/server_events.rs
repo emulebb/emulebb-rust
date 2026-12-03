@@ -35,9 +35,13 @@ pub enum Ed2kServerListEvent {
     },
     /// A connect to `endpoint` succeeded (login accepted); the core clears the
     /// fail-count (eMule resets the count on a successful response/connect).
-    ConnectSucceeded { endpoint: String },
+    ConnectSucceeded {
+        endpoint: String,
+        /// The port that accepted the obfuscated login, when encrypted.
+        obfuscation_tcp_port: Option<u16>,
+    },
     /// Metadata refreshed through UDP `OP_SERVER_DESC_RES` or a connected
-    /// server's `OP_SERVERMESSAGE` metadata lines.
+    /// server's identity or metadata lines.
     MetadataUpdated {
         endpoint: String,
         /// Present only when this mutation originated from an accepted UDP
@@ -66,7 +70,7 @@ pub enum Ed2kServerListEvent {
         udp_flags: u32,
         udp_key: u32,
         udp_key_ip: u32,
-        obfuscation_port_tcp: u16,
+        obfuscation_port_tcp: Option<u16>,
         obfuscation_port_udp: u16,
     },
 }

@@ -58,6 +58,18 @@ impl StockUploadSoftware {
         self.compatible_client = self.compatible_client.or(previous.compatible_client);
     }
 
+    pub(super) fn is_hybrid(self) -> bool {
+        self.hybrid
+    }
+
+    pub(super) fn has_mldonkey_trailer(self) -> bool {
+        self.mldonkey_trailer
+    }
+
+    pub(super) fn has_emule_hash(self) -> bool {
+        self.emule_hash
+    }
+
     pub(crate) fn is_stock_class_below_ten(self) -> bool {
         if !self.named || (self.compatible_client.is_none() && !self.emule_hash) {
             return false;

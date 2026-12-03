@@ -79,6 +79,10 @@ pub(super) async fn process(
             )
         }
     };
+    let response = command
+        .runtime
+        .reserve_download_admission_response()
+        .await?;
     let admitted = command
         .runtime
         .admit_download_job(
@@ -122,22 +126,16 @@ pub(super) async fn process(
         })
         .transpose()?;
     let created = admitted.created;
-    let bytes = 4096
-        + admitted.job.display_name.capacity()
-        + admitted.job.file_hash.capacity()
-        + category.map_or(0, |category| category.name.len());
-    let projected = admitted
-        .try_project(bytes, |admitted| {
-            Ok(crate::downloads::summary_from_job(
-                admitted.job,
-                category.map(|category| category.name.as_str()),
-                &running,
-                &verifying,
-                &waiting,
-                |token| command.runtime.download_speed_bytes_per_sec(token),
-            ))
-        })
-        .context("job admission completed; response projection failed")?;
+    let projected = response.project(admitted, |admitted| {
+        crate::downloads::live_download_summary(
+            &command.runtime,
+            admitted.job,
+            category.map(|category| category.name.as_str()),
+            &running,
+            &verifying,
+            &waiting,
+        )
+    });
     Ok((created, projected))
 }
 

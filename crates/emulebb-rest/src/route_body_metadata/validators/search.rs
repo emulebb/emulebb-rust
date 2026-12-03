@@ -18,8 +18,8 @@ pub(super) fn validate_search_create_body_fields(object: &JsonObject) -> Result<
     for field in ["extension", "codec", "title", "album", "artist"] {
         validate_optional_search_text_field(object, field)?;
     }
-    let min_size = parse_optional_unsigned_body_field(object, "minSizeBytes")?;
-    let max_size = parse_optional_unsigned_body_field(object, "maxSizeBytes")?;
+    let min_size = parse_optional_search_size(object, "minSizeBytes")?;
+    let max_size = parse_optional_search_size(object, "maxSizeBytes")?;
     if let (Some(min_size), Some(max_size)) = (min_size, max_size)
         && max_size < min_size
     {
@@ -88,19 +88,9 @@ fn validate_search_query_body_field(
     let Some(query) = value.and_then(serde_json::Value::as_str) else {
         return Err(invalid_body_error("query must be a string"));
     };
-    let normalized = normalize_ascii_whitespace(query);
-    if normalized.is_empty() {
-        return Err(invalid_body_error("query must not be empty"));
-    }
-    if normalized.chars().any(char::is_control) {
-        return Err(invalid_body_error(
-            "query must be valid UTF-8 without control characters",
-        ));
-    }
-    if normalized.encode_utf16().count() > 160 {
-        return Err(invalid_body_error("query must be at most 160 characters"));
-    }
-    Ok(())
+    let normalized = emulebb_core::normalize_search_input(query);
+    emulebb_core::validate_normalized_search_query(&normalized)
+        .map_err(|error| invalid_body_error(error.to_string()))
 }
 
 fn validate_search_method_body_field(value: &serde_json::Value) -> Result<(), Box<Response>> {
@@ -126,6 +116,25 @@ fn validate_search_type_body_field(value: &serde_json::Value) -> Result<(), Box<
     Ok(())
 }
 
+fn parse_optional_search_size(
+    object: &JsonObject,
+    field: &'static str,
+) -> Result<Option<u64>, Box<Response>> {
+    let Some(value) = object.get(field).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .and_then(emulebb_core::parse_search_size)
+        .map(Some)
+        .ok_or_else(|| {
+            invalid_body_error(format!(
+                "{field} must be {}",
+                emulebb_core::SEARCH_SIZE_VALUE_DESCRIPTION
+            ))
+        })
+}
+
 fn parse_optional_unsigned_body_field(
     object: &JsonObject,
     field: &'static str,
@@ -139,8 +148,4 @@ fn parse_optional_unsigned_body_field(
         )));
     };
     Ok(Some(value))
-}
-
-fn normalize_ascii_whitespace(value: &str) -> String {
-    value.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
 }

@@ -17,9 +17,8 @@ async fn vpn_guard_uses_runtime_binding_state() {
     let runtime_bound = Arc::new(AtomicBool::new(false));
     let mut network = test_network_config(&transfer_root);
     network.vpn_guard = VpnGuardConfig {
-        enabled: true,
-        mode: "block".to_string(),
-        allowed_public_ip_cidrs: String::new(),
+        mode: emulebb_settings::product::VpnMode::Block,
+        allowed_public_ip_cidrs: Vec::new(),
     };
     network.vpn_interface_bound = true;
     network.vpn_interface_bound_runtime = Some(Arc::clone(&runtime_bound));

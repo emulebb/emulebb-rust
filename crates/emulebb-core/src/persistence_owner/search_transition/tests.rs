@@ -18,7 +18,7 @@ async fn transition_after_disconnect(phase: Phase) {
         .insert(id.clone(), cancel.clone());
     let gate = Arc::new(PublicationGate::default());
     *owner.publication_gate.lock().unwrap() = Some(Arc::clone(&gate));
-    let expected = phase.status();
+    let expected = phase.status().as_str();
     let caller = {
         let owner = Arc::clone(&owner);
         let id = id.clone();

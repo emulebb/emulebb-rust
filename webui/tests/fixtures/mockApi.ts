@@ -73,6 +73,9 @@ const snapshot = {
   downloads: { unfinished: 1, completed: 0 },
   searches: [],
   kad: { enabled: true, connected: true, firewalled: false },
+};
+
+const uploadPages = {
   uploads: [uploadFixture()],
   uploadQueue: [uploadFixture({ id: "12345678-1234-4234-8234-123456789abd", address: "192.0.2.11",
     uploadState: "queued", uploadRateBytesPerSec: 0, sessionUploadedBytes: 0,
@@ -100,6 +103,7 @@ const secondLibraryFile: LibraryFileDetail = {
 export function mockDownloadFixture() {
   return [{ id: "1", hash: transferHash.toLowerCase(), name: "Sample Transfer.bin", state: "downloading" as const, waitingReason: null,
     intent: "started" as const, progress: 0.25, downloadRateBytesPerSecond: 2048,
+    observedSourceCounts: { completeSources: 1, partialSources: 3 },
     sizeBytes: 4096, category: "Sample-Category", createdAt: 1, updatedAt: 1, completedAt: null }];
 }
 
@@ -114,8 +118,8 @@ export function installMockApi(requests: RecordedApiRequest[]) {
   const searches: SearchItem[] = [];
   let nextRootId = 3;
   let roots = [
-    { id: "1", path: "C:\\Sample\\Shared", watchEnabled: false, managed: false, shareable: true, accessible: true, scanRequired: false, lastScannedAt: null },
-    { id: "2", path: longSharedRoot, watchEnabled: false, managed: true, shareable: true, accessible: true, scanRequired: false, lastScannedAt: null }
+    { id: "1", path: "C:\\Sample\\Shared", watchEnabled: false, watchState: "disabled", managed: false, shareable: true, accessible: true, scanRequired: false, lastScannedAt: null },
+    { id: "2", path: longSharedRoot, watchEnabled: false, watchState: "disabled", managed: true, shareable: true, accessible: true, scanRequired: false, lastScannedAt: null }
   ];
   return async (route: Route): Promise<void> => {
     const request = route.request();
@@ -179,7 +183,7 @@ export function installMockApi(requests: RecordedApiRequest[]) {
       return;
     }
     if (request.method() === "GET" && (path === "upload-queue" || path === "uploads")) {
-      const waiting = path === "uploads" ? snapshot.uploads : snapshot.uploadQueue;
+      const waiting = path === "uploads" ? uploadPages.uploads : uploadPages.uploadQueue;
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
         data: waiting, meta: { apiVersion: "v1", nextCursor: null, hasMore: false, total: waiting.length }
       }) });
@@ -188,6 +192,7 @@ export function installMockApi(requests: RecordedApiRequest[]) {
     if (request.method() === "POST" && path === "library/roots") {
       const body = request.postDataJSON();
       const root = { id: String(nextRootId++), path: body.path, watchEnabled: body.watchEnabled ?? false,
+        watchState: body.watchEnabled ? "watching" : "disabled",
         managed: false, shareable: true, accessible: true, scanRequired: false, lastScannedAt: null };
       roots.push(root);
       await route.fulfill({ status: 201, contentType: "application/json",
@@ -203,7 +208,10 @@ export function installMockApi(requests: RecordedApiRequest[]) {
         roots = roots.filter(value => value.id !== root.id);
         await route.fulfill({ status: 204, body: "" });
       } else {
-        if (request.method() === "PATCH") root.watchEnabled = request.postDataJSON().watchEnabled;
+        if (request.method() === "PATCH") {
+          root.watchEnabled = request.postDataJSON().watchEnabled;
+          root.watchState = root.watchEnabled ? "watching" : "disabled";
+        }
         await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data: root }) });
       }
       return;
@@ -427,6 +435,20 @@ function dataFor(method: string, path: string): unknown {
       };
     case "network":
       return {
+        diagnostics: {
+          readiness: "ready",
+          egress: {
+            ed2kServer: { source: "ed2k_server", publicIp: "203.0.113.10", observedAtUnixSecs: 1_800_000_000 },
+            stun: null
+          },
+          ed2kServerVerdict: "high_id",
+          endpoints: [
+            { role: "ed2k_peer_tcp", localAddress: "192.0.2.10:20019", advertisedPort: 20019,
+              gatewayGrant: null, inbound: { status: "unknown" } },
+            { role: "kad_udp", localAddress: "192.0.2.10:20020", advertisedPort: 20020,
+              gatewayGrant: null, inbound: { status: "peer_verified", externalAddress: "203.0.113.10:20020", observedAtUnixSecs: 1_800_000_010 } }
+          ]
+        },
         ports: {
           tcp: 20019,
           udp: 20020,
@@ -445,7 +467,7 @@ function dataFor(method: string, path: string): unknown {
         vpnGuard: {
           enabled: true,
           mode: "block",
-          allowedPublicIpCidrs: "203.0.113.0/24",
+          allowedPublicIpCidrs: ["8.8.8.0/24"],
           startupBlocked: false,
           startupBlockReason: "",
           publicIp: "203.0.113.10",
@@ -459,7 +481,7 @@ function dataFor(method: string, path: string): unknown {
       return {
         enabled: true,
         gatewayDiscovered: true,
-        backend: "upnp_miniupnpc",
+        backend: "upnp",
         protocol: "upnp_igd",
         bindIp: "192.0.2.10",
         pcpServerIp: null,
@@ -468,7 +490,7 @@ function dataFor(method: string, path: string): unknown {
         ssdpLocalPort: null,
         externalIpOverride: null,
         gateway: {
-          backend: "upnp_miniupnpc",
+          backend: "upnp",
           controlUrl: "http://192.0.2.1:5000/rootDesc.xml",
           localIp: "192.0.2.10",
           gatewayIp: "192.0.2.1",
@@ -480,16 +502,18 @@ function dataFor(method: string, path: string): unknown {
             protocol: "tcp",
             localAddr: "192.0.2.10:20019",
             externalAddr: "203.0.113.10:20019",
+            leaseKind: "finite",
             leaseExpiresInSecs: 1800,
-            backend: "miniupnpc"
+            backend: "upnp"
           },
           {
             name: "kad_udp",
             protocol: "udp",
             localAddr: "192.0.2.10:20020",
             externalAddr: "203.0.113.10:20020",
-            leaseExpiresInSecs: 1800,
-            backend: "miniupnpc"
+            leaseKind: "permanent",
+            leaseExpiresInSecs: null,
+            backend: "upnp"
           }
         ],
         observedExternalAddresses: ["203.0.113.10"],
@@ -500,7 +524,7 @@ function dataFor(method: string, path: string): unknown {
       return {
         enabled: true,
         mode: "block",
-        allowedPublicIpCidrs: "203.0.113.0/24",
+        allowedPublicIpCidrs: ["8.8.8.0/24"],
         startupBlocked: false,
         startupBlockReason: "",
         publicIp: "203.0.113.10",
@@ -524,9 +548,9 @@ function dataFor(method: string, path: string): unknown {
     case "settings/surface":
       return settingsSurfaceFixture;
     case "uploads/12345678-1234-4234-8234-123456789abc":
-      return { ...snapshot.uploads[0], scoreBreakdown: uploadScore(100) };
+      return { ...uploadPages.uploads[0], scoreBreakdown: uploadScore(100) };
     case "upload-queue/12345678-1234-4234-8234-123456789abd":
-      return { ...snapshot.uploadQueue[0], scoreBreakdown: uploadScore(50) };
+      return { ...uploadPages.uploadQueue[0], scoreBreakdown: uploadScore(50) };
     case "app":
       return {
         name: "eMuleBB",

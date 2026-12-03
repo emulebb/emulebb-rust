@@ -84,10 +84,21 @@ async fn stream_baseline_precedes_identity_only_create_and_remove_notifications(
 }
 
 async fn create(app: &Router, hash: u8, size: Option<u64>, intent: &str) -> Value {
-    let (status,value)=request(app,"POST","/api/v1/downloads",Some(json!({
+    let response=request_response(app,"POST","/api/v1/downloads",Some(json!({
         "source":{"type":"content","hash":format!("{hash:02x}").repeat(16),"name":"Sample.bin","sizeBytes":size},"intent":intent
     }))).await;
-    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let location = response.headers()["location"].to_str().unwrap().to_owned();
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        location,
+        format!(
+            "/api/v1/downloads/{}",
+            value["data"]["id"].as_str().unwrap()
+        )
+    );
+    assert_eq!(request(app, "GET", &location, None).await.0, StatusCode::OK);
     value["data"].clone()
 }
 
@@ -100,10 +111,13 @@ async fn creation_uses_durable_ids_and_preserves_active_duplicate_fields() {
     assert_eq!(first["progress"], Value::Null);
     assert_eq!(first["intent"], "stopped");
     assert!(first["createdAt"].as_i64().unwrap() < 10_000_000_000);
-    let (status,duplicate)=request(&app,"POST","/api/v1/downloads",Some(json!({
+    let duplicate=request_response(&app,"POST","/api/v1/downloads",Some(json!({
         "source":{"type":"content","hash":"31".repeat(16),"name":"Other.bin","sizeBytes":32},"intent":"started"
     }))).await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(duplicate.status(), StatusCode::OK);
+    assert!(!duplicate.headers().contains_key("location"));
+    let bytes = to_bytes(duplicate.into_body(), 4096).await.unwrap();
+    let duplicate: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(duplicate["data"], first);
 }
 
@@ -121,6 +135,102 @@ async fn conflicting_size_returns_conflict_and_link_source_is_parsed_server_side
     assert_eq!(status, StatusCode::CREATED, "{value}");
     assert_eq!(value["data"]["sizeBytes"], 4096);
     assert_eq!(value["data"]["name"], "Linked.bin");
+}
+
+#[tokio::test]
+async fn blank_size_ed2k_link_queues_then_accepts_one_supported_size() {
+    let app = test_router();
+    let uri = "/api/v1/downloads";
+    let hash = "35".repeat(16);
+    let link = |size: &str| {
+        json!({
+            "source": {"type": "ed2k-link", "link": format!("ed2k://|file|Unknown.bin|{size}|{hash}|/")}
+        })
+    };
+    let (status, created) = request(&app, "POST", uri, Some(link(""))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["data"]["sizeBytes"], Value::Null);
+    assert_eq!(created["data"]["state"], "waiting-metadata");
+    let job = format!("{uri}/{}", created["data"]["id"].as_str().unwrap());
+
+    for size in [0, emulebb_metadata::ED2K_MAX_FILE_SIZE + 1] {
+        let (status, result) = request(&app, "PATCH", &job, Some(json!({"sizeBytes": size}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        let (status, result) = request(&app, "POST", uri, Some(link(&size.to_string()))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    }
+    let (status, result) = request(&app, "PATCH", &job, Some(json!({"sizeBytes": 8192}))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{result}");
+    let (status, result) = request(&app, "POST", uri, Some(link("8193"))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    let (status, result) = request(&app, "GET", &job, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["data"]["sizeBytes"], 8192);
+}
+
+#[tokio::test]
+async fn maximum_download_size_appears_in_both_native_read_models() {
+    let app = test_router();
+    let size = emulebb_metadata::ED2K_MAX_FILE_SIZE;
+    let created = create(&app, 0x34, Some(size), "stopped").await;
+    let id = created["id"].as_str().unwrap();
+
+    let (status, detail) = request(&app, "GET", &format!("/api/v1/downloads/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["data"]["sizeBytes"], size);
+
+    let (status, page) = request(&app, "GET", "/api/v1/downloads?view=all", None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["data"][0]["id"], id);
+    assert_eq!(page["data"][0]["sizeBytes"], size);
+}
+
+#[tokio::test]
+async fn link_contract_preserves_literal_names_and_rejects_empty_patch() {
+    let app = test_router();
+    let source = |scheme: &str, name: &str| {
+        json!({"source":{"type":"ed2k-link",
+        "link":format!("{scheme}://|file|{name}||{}|/", "36".repeat(16))}})
+    };
+    for bad_name in ["raw space", "%20", "%00"] {
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/downloads",
+                Some(source("ed2k", bad_name))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, result) = request(
+        &app,
+        "POST",
+        "/api/v1/downloads",
+        Some(source("ED2K", "Literal%25C3%25A9.bin")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(result["data"]["name"], "Literal%C3%A9.bin");
+    let path = format!(
+        "/api/v1/downloads/{}",
+        result["data"]["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        request(&app, "PATCH", &path, Some(json!({}))).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let patched_name = "Changed%C3%A9.bin";
+    assert_eq!(
+        request(&app, "PATCH", &path, Some(json!({"name": patched_name})))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, updated) = request(&app, "GET", &path, None).await;
+    assert_eq!(updated["data"]["name"], patched_name);
 }
 
 #[tokio::test]

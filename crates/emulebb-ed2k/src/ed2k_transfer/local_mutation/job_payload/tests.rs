@@ -75,8 +75,8 @@ async fn cancelled_payload_receipt_and_drain_retain_long_fs_charge() {
         assert_eq!(state.capacity.usage().long_fs_units, 1);
         assert_eq!(state.capacity.usage().long_fs_bytes, WORKSPACE);
         assert_eq!(state.capacity.usage().bytes, WORKSPACE);
-        assert!(state.tasks.len() < MAX_UNITS);
-        assert!(state.capacity.usage().bytes + PUBLICATION_WORKSPACE < MAX_BYTES);
+        assert!(state.tasks.len() < FALLBACK_WORK_UNITS);
+        assert!(state.capacity.usage().bytes + PUBLICATION_WORKSPACE < FALLBACK_TRANSIENT_BYTES);
     }
     let pending = registry.signal_next_pending_drain();
     let first = {

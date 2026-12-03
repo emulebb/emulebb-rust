@@ -19,7 +19,11 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use emulebb_metadata::{JobId, JobToken};
+
+use super::store::JobStorageSession;
 use super::{ED2K_EMBLOCK_SIZE, ED2K_PART_SIZE, Ed2kTransferRuntime, diag_bad_peer};
 
 /// Max corrupted-data share (percent) before a sender is banned
@@ -402,6 +406,7 @@ impl Ed2kTransferRuntime {
 
     /// Debit the recorded senders of `[start, end)` (exclusive end) as corrupt
     /// (oracle `CorruptedData` on each bad AICH block, PartFile.cpp:6563).
+    #[cfg(test)]
     pub(super) fn cbb_record_corrupted_data(
         &self,
         token: emulebb_metadata::JobToken,
@@ -426,19 +431,59 @@ impl Ed2kTransferRuntime {
     /// `CLIENTBANTIME`) every sender whose corrupt share exceeds 32% of its
     /// corrupt+verified contribution, emitting the `client_ban` bad-peer diag
     /// event with the oracle's ban reason (UploadClient.cpp:1050).
-    pub(super) fn cbb_evaluate_part(&self, token: emulebb_metadata::JobToken, part: u16) {
-        let Some(_session) = self.active_job_session(token) else {
+    #[cfg(test)]
+    pub(super) fn cbb_evaluate_part(&self, token: JobToken, part: u16) {
+        self.salvage_attribution().publish(token, part, &[], &[]);
+    }
+
+    pub(super) fn salvage_attribution(&self) -> SalvageAttribution {
+        SalvageAttribution {
+            jobs: Arc::clone(&self.job_storage),
+            blackboxes: Arc::clone(&self.corruption_blackbox),
+            bans: Arc::clone(&self.ban_store),
+        }
+    }
+}
+
+/// In-memory state retained by the manifest worker for one committed salvage.
+pub(super) struct SalvageAttribution {
+    jobs: Arc<Mutex<HashMap<JobId, JobStorageSession>>>,
+    blackboxes: Arc<Mutex<HashMap<JobToken, CorruptionBlackBox>>>,
+    bans: Arc<crate::ban_store::BanStore>,
+}
+
+impl SalvageAttribution {
+    /// Record block verdicts and evaluate senders while this exact transfer
+    /// execution is still resident.
+    pub(super) fn publish(
+        self,
+        token: JobToken,
+        part: u16,
+        recovered_ranges: &[(u64, u64)],
+        corrupt_ranges: &[(u64, u64)],
+    ) {
+        let Ok(jobs) = self.jobs.lock() else {
             return;
         };
+        if !jobs
+            .get(&token.job_id)
+            .is_some_and(|job| job.token == token)
+        {
+            return;
+        }
         let verdicts: Vec<(CbbEvaluation, Option<[u8; 16]>)> = {
-            let map = self.lock_corruption_blackbox();
-            let Some(blackbox) = map.get(&token) else {
+            let mut map = lock_blackboxes(&self.blackboxes);
+            let Some(blackbox) = map.get_mut(&token) else {
                 return;
             };
+            for &(start, end) in recovered_ranges {
+                blackbox.verified_data(start, end - 1);
+            }
+            for &(start, end) in corrupt_ranges {
+                blackbox.corrupted_data(start, end - 1);
+            }
             blackbox
-                .evaluate_data(usize::from(part), |ip| {
-                    self.ban_store.is_banned(Some(ip), None)
-                })
+                .evaluate_data(usize::from(part), |ip| self.bans.is_banned(Some(ip), None))
                 .into_iter()
                 .map(|evaluation| {
                     (
@@ -450,7 +495,7 @@ impl Ed2kTransferRuntime {
         };
         for (evaluation, user_hash) in verdicts {
             if evaluation.ban {
-                self.ban_client(Some(evaluation.ip), user_hash);
+                self.bans.ban(Some(evaluation.ip), user_hash);
                 diag_bad_peer::client_ban(
                     &evaluation.ip.to_string(),
                     user_hash,
@@ -476,7 +521,9 @@ impl Ed2kTransferRuntime {
             }
         }
     }
+}
 
+impl Ed2kTransferRuntime {
     /// Drop the transfer's blackbox once the file completes (oracle
     /// `m_CorruptionBlackBox.Free()` on `PerformFileComplete`,
     /// PartFile.cpp:3800).
@@ -526,12 +573,13 @@ impl Ed2kTransferRuntime {
         })
     }
 
-    fn lock_corruption_blackbox(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<emulebb_metadata::JobToken, CorruptionBlackBox>> {
-        match self.corruption_blackbox.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    fn lock_corruption_blackbox(&self) -> MutexGuard<'_, HashMap<JobToken, CorruptionBlackBox>> {
+        lock_blackboxes(&self.corruption_blackbox)
     }
+}
+
+fn lock_blackboxes(
+    blackboxes: &Mutex<HashMap<JobToken, CorruptionBlackBox>>,
+) -> MutexGuard<'_, HashMap<JobToken, CorruptionBlackBox>> {
+    blackboxes.lock().unwrap_or_else(PoisonError::into_inner)
 }

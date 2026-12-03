@@ -180,14 +180,16 @@ async fn received_page_conversion_retains_charge_after_reap() {
     reap_workers(&runtime.local_mutations).await;
     let charge = 2 * 1024 * 1024 + 4096;
     let capacity = Arc::clone(&runtime.local_mutations.state.lock().unwrap().capacity);
-    let headroom = capacity.reserve(MAX_BYTES - charge, false, false).unwrap();
+    let headroom = capacity
+        .reserve(FALLBACK_TRANSIENT_BYTES - charge, false, false)
+        .unwrap();
     let converted = page.map(|rows| {
         rows.into_iter()
             .map(|row| row.display_name)
             .collect::<Vec<_>>()
     });
     assert_eq!(converted.as_slice(), &["sample.bin"]);
-    assert_eq!(capacity.usage().bytes, MAX_BYTES);
+    assert_eq!(capacity.usage().bytes, FALLBACK_TRANSIENT_BYTES);
     assert!(matches!(
         runtime
             .local_mutations
@@ -215,7 +217,7 @@ async fn received_page_conversion_retains_charge_after_reap() {
         .unwrap()
         .unwrap();
     let next = runtime.download_jobs_after(None, 1, false).await.unwrap();
-    assert_eq!(capacity.usage().bytes, MAX_BYTES);
+    assert_eq!(capacity.usage().bytes, FALLBACK_TRANSIENT_BYTES);
     drop(next);
     drop(headroom);
     runtime.local_mutations.seal_and_drain().await.unwrap();
@@ -440,7 +442,9 @@ async fn server_reads_share_capacity_and_release_missing_or_closed_results() {
     let capacity = Arc::clone(&runtime.local_mutations.state.lock().unwrap().capacity);
     let charge = emulebb_metadata::SERVER_READ_MAX_BYTES;
     assert_eq!(capacity.usage().bytes, charge);
-    let headroom = capacity.reserve(MAX_BYTES - charge, false, false).unwrap();
+    let headroom = capacity
+        .reserve(FALLBACK_TRANSIENT_BYTES - charge, false, false)
+        .unwrap();
     let error = runtime.server_page(Default::default()).await.err().unwrap();
     assert!(matches!(
         error.downcast_ref::<LocalMutationError>(),

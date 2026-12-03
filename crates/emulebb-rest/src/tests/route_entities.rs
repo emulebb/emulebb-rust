@@ -431,7 +431,7 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
         IndexedFile {
             ed2k_hash: "11".repeat(16),
             name: "Alpha.bin".into(),
-            size_bytes: 42,
+            size_bytes: 9_007_199_254_740_993,
             content_type: "pro".into(),
             availability_score: 2,
         },
@@ -445,7 +445,7 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
         IndexedFile {
             ed2k_hash: "33".repeat(16),
             name: "Gamma.bin".into(),
-            size_bytes: 126,
+            size_bytes: u64::MAX,
             content_type: "pro".into(),
             availability_score: 4,
         },
@@ -475,6 +475,19 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(first["data"][0]["displayName"], "Alpha.bin");
+    assert_eq!(first["data"][0]["sizeBytes"], "9007199254740993");
+    let (status, by_size) = request(
+        &app,
+        "GET",
+        &format!("{path}?sort=sizeBytes&order=asc"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_size["data"][0]["sizeBytes"], "84");
+    assert_eq!(by_size["data"][1]["sizeBytes"], "9007199254740993");
+    assert_eq!(by_size["data"][2]["sizeBytes"], "18446744073709551615");
+
     assert_eq!(first["meta"]["hasMore"], true);
     let cursor = first["meta"]["nextCursor"].as_str().unwrap();
     assert!(cursor.len() <= 512);
@@ -589,7 +602,7 @@ async fn search_to_download_flow_uses_recorded_network_observation() {
     let items = value["data"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert_ne!(items[0]["id"], items[1]["id"]);
-    let result_id = items.iter().find(|item| item["sizeBytes"] == 84).unwrap()["id"]
+    let result_id = items.iter().find(|item| item["sizeBytes"] == "84").unwrap()["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -608,10 +621,19 @@ async fn search_to_download_flow_uses_recorded_network_observation() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
+    let location = response.headers()["location"].to_str().unwrap().to_owned();
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert!(value["data"]["id"].is_string());
     let admitted_id = value["data"]["id"].clone();
+    assert_eq!(
+        location,
+        format!("/api/v1/downloads/{}", admitted_id.as_str().unwrap())
+    );
+    assert_eq!(
+        request(&app, "GET", &location, None).await.0,
+        StatusCode::OK
+    );
     assert_eq!(value["data"]["sizeBytes"], 84);
     assert_eq!(value["data"]["hash"], "00112233445566778899aabbccddeeff");
 
@@ -630,6 +652,7 @@ async fn search_to_download_flow_uses_recorded_network_observation() {
         .await
         .unwrap();
     assert_eq!(duplicate.status(), StatusCode::OK);
+    assert!(!duplicate.headers().contains_key("location"));
     let body = to_bytes(duplicate.into_body(), usize::MAX).await.unwrap();
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["data"]["id"], admitted_id);
@@ -677,9 +700,13 @@ async fn search_result_download_accepts_stopped_intent() {
     let value: Value = serde_json::from_slice(&body).unwrap();
     let search_id = &observed_search_id;
     let result_id = value["data"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(value["data"][0]["local"]["downloadId"], Value::Null);
+    assert_eq!(value["data"][0]["local"]["inLibrary"], false);
+    assert_eq!(value["data"][0]["local"]["onDisk"], false);
 
     let download_uri = format!("/api/v1/searches/{search_id}/results/{result_id}/download");
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -697,6 +724,51 @@ async fn search_result_download_accepts_stopped_intent() {
     assert!(value["data"]["id"].is_string());
     assert_eq!(value["data"]["intent"], "stopped");
     assert_eq!(value["data"]["hash"], "00112233445566778899aabbccddeeff");
+    let id = value["data"]["id"].as_str().unwrap();
+    let result_uri = format!("/api/v1/searches/{search_id}/results/{result_id}");
+    for cancelled in [false, true] {
+        if cancelled {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/v1/downloads/remove")
+                        .header("X-API-Key", "secret")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({"ids": [id], "deleteData": false}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(result_uri.as_str())
+                    .header("X-API-Key", "secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let local = &value["data"]["local"];
+        assert_eq!(local["inLibrary"], true);
+        assert_eq!(local["onDisk"], false);
+        assert_eq!(local["lastCompletedAt"], Value::Null);
+        if cancelled {
+            assert_eq!(local["downloadId"], Value::Null);
+            assert_eq!(local["lastCancellation"]["downloadId"], id);
+            assert!(local["lastCancellation"]["cancelledAt"].as_i64().unwrap() > 0);
+        } else {
+            assert_eq!(local["downloadId"], id);
+            assert_eq!(local["lastCancellation"], Value::Null);
+        }
+    }
 }
 
 #[tokio::test]
@@ -734,7 +806,7 @@ async fn server_connect_frontdoors_report_closed_persistence() {
     let root = unique_test_dir("server-persistence-fault");
     let mut network = test_network_config(&root);
     network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
-    network.vpn_guard.mode = "off".into();
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
     network.p2p_bind_ip = None;
     network.bind_ip = Ipv4Addr::LOCALHOST;
     network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
@@ -796,7 +868,7 @@ async fn kad_stop_frontdoor_reports_closed_persistence() {
     let root = unique_test_dir("kad-stop-persistence-fault");
     let mut network = test_network_config(&root);
     network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
-    network.vpn_guard.mode = "off".into();
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
     network.p2p_bind_ip = None;
     network.bind_ip = Ipv4Addr::LOCALHOST;
     network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();

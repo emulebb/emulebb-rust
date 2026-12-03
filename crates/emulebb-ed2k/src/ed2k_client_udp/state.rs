@@ -75,11 +75,8 @@ pub(crate) struct ReaskSource {
     /// learned from its hello (`CT_EMULE_BUDDYIP`/`CT_EMULE_BUDDYUDP`); `None` when
     /// the source advertised no buddy. The buddy-relayed reask is sent here.
     pub buddy_endpoint: Option<(Ipv4Addr, u16)>,
-    /// The source's buddy id (oracle `GetBuddyID()`, the leading field of an
-    /// `OP_REASKCALLBACKUDP`). Only known when the source was learned via the Kad
-    /// source-finding path (oracle `DownloadQueue.cpp:2793`); the eD2k hello does
-    /// not carry it. `None` until/unless a Kad-found buddy-id is available, which
-    /// gates origination exactly like the oracle `HasValidBuddyID()` guard.
+    /// The source's buddy ID in the raw Kad publication layout. The eD2K reask
+    /// writer converts it to canonical hash order for `OP_REASKCALLBACKUDP`.
     pub buddy_id: Option<[u8; 16]>,
 }
 

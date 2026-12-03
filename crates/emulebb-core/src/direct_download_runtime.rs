@@ -1,20 +1,5 @@
 use super::*;
 
-pub(crate) fn parse_server_endpoint(endpoint: &str) -> Result<(String, u16)> {
-    let Some((address, port)) = endpoint.rsplit_once(':') else {
-        anyhow::bail!("server id must use address:port");
-    };
-    ensure!(
-        !address.trim().is_empty(),
-        "server id must use address:port"
-    );
-    let port = port
-        .parse::<u16>()
-        .with_context(|| format!("invalid server endpoint port in {endpoint}"))?;
-    ensure!(port != 0, "port must be in the range 1..65535");
-    Ok((address.to_string(), port))
-}
-
 fn is_retryable_direct_download_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause

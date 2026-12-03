@@ -338,8 +338,13 @@ fn request_filename_ext_info_accepts_stock_no_status_sentinel() {
 
 #[test]
 fn request_filename_ext_info_rejects_wrong_count_and_truncation() {
+    use crate::ed2k_tcp::codec::FilenamePartCountMismatch;
+
     let file_size = ED2K_PART_SIZE * 2;
-    assert!(decode_request_filename_ext_info(&[2, 0, 0, 0, 0], file_size, 2).is_err());
+    let mismatch = decode_request_filename_ext_info(&[2, 0, 0, 0, 0], file_size, 2).unwrap_err();
+    assert!(mismatch.is::<FilenamePartCountMismatch>());
+    let truncated = decode_request_filename_ext_info(&[2, 0, 0, 0], file_size, 2).unwrap_err();
+    assert!(!truncated.is::<FilenamePartCountMismatch>());
     assert!(decode_request_filename_ext_info(&[3, 0, 0, 0], file_size, 2).is_err());
     assert!(decode_request_filename_ext_info(&[0, 0, 0], file_size, 2).is_err());
 }
@@ -390,8 +395,8 @@ fn request_sources2_uses_stock_version_options_hash_order() {
 fn port_test_answer_matches_stock_edonkey_ack_shape() {
     let packet = encode_port_test_answer();
 
-    assert_eq!(packet[0], OP_EDONKEYPROT);
-    assert_eq!(packet[5], OP_PORTTEST);
+    assert_eq!(packet[0], 0xE3);
+    assert_eq!(packet[5], 0xFE);
     assert_eq!(&packet[6..], &[0x12]);
 }
 
@@ -399,8 +404,8 @@ fn port_test_answer_matches_stock_edonkey_ack_shape() {
 fn port_test_udp_result_matches_stock_edonkey_shape() {
     let packet = encode_port_test_result(b'1');
 
-    assert_eq!(packet[0], OP_EDONKEYPROT);
-    assert_eq!(packet[5], OP_PORTTEST);
+    assert_eq!(packet[0], 0xE3);
+    assert_eq!(packet[5], 0xFE);
     assert_eq!(&packet[6..], b"1");
 }
 
@@ -709,12 +714,25 @@ fn file_identifier_relaxed_match_tolerates_missing_optional_fields() {
 
 #[test]
 fn file_identifier_rejects_mandatory_option_bits() {
+    use crate::ed2k_tcp::Ed2kFileIdentifierError;
+
     // Descriptor bit 3 (unknown MANDATORY option) invalidates the identifier
     // (oracle ReadIdentifier aborts on byMOpt > 0). Note 0x08 alone also lacks
     // the MD4 bit; 0x09 isolates the mandatory-option rejection.
     let mut payload = vec![0x09];
     payload.extend_from_slice(&[0x11; 16]);
-    assert!(super::Ed2kFileIdentifier::decode(&payload).is_err());
+    assert!(matches!(
+        super::Ed2kFileIdentifier::decode(&payload),
+        Err(Ed2kFileIdentifierError::UnsupportedDescriptor(0x09))
+    ));
+    assert!(matches!(
+        super::Ed2kFileIdentifier::decode(&[0]),
+        Err(Ed2kFileIdentifierError::MissingMd4)
+    ));
+    assert!(matches!(
+        super::Ed2kFileIdentifier::decode(&[1]),
+        Err(Ed2kFileIdentifierError::Truncated(_))
+    ));
 }
 
 #[test]

@@ -1,12 +1,8 @@
 use std::{future::Future, time::Duration};
 
-use anyhow::{Context, Result, ensure};
-use emulebb_core::{DiscoveryUrlPolicy, SERVER_MET_MAX_BYTES};
-use emulebb_ed2k::ed2k_server::parse_server_met;
-use emulebb_metadata::{
-    DiscoveryDomain, DiscoveryInitializationStatus, MetadataServer, MetadataStore,
-};
-use reqwest::Client;
+use anyhow::Result;
+use emulebb_core::{DiscoveryUrlPolicy, EmulebbCore, SERVER_MET_MAX_BYTES};
+
 use tracing::{info, warn};
 
 pub(crate) const TRUSTED_SERVER_MET_URLS: &[&str] = &[
@@ -19,22 +15,26 @@ pub(crate) const TRUSTED_NODES_DAT_URL: &str = "https://upd.emule-security.org/n
 const DISCOVERY_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Seeds discovery data only where the profile has no usable data already.
-pub(crate) async fn seed_empty_discovery(metadata: &MetadataStore) -> Result<()> {
-    let client = discovery_client_builder()?
-        .build()
-        .context("failed to create first-run discovery HTTP client")?;
-
-    seed_empty_servers(metadata, &client).await
+pub(crate) async fn seed_empty_discovery(core: &EmulebbCore) -> Result<()> {
+    seed_servers_with(core, |url| {
+        core.fetch_p2p_discovery_bytes(
+            url,
+            SERVER_MET_MAX_BYTES,
+            DISCOVERY_FETCH_TIMEOUT,
+            DiscoveryUrlPolicy::TrustedBootstrap,
+        )
+    })
+    .await
 }
 
-pub(crate) async fn seed_pending_kad(core: &emulebb_core::EmulebbCore) -> Result<()> {
+pub(crate) async fn seed_pending_kad(core: &EmulebbCore) -> Result<()> {
     seed_kad_with(core, || {
         core.initialize_kad_discovery_url(TRUSTED_NODES_DAT_URL)
     })
     .await
 }
 
-async fn seed_kad_with<F, Fut>(core: &emulebb_core::EmulebbCore, fetch: F) -> Result<()>
+async fn seed_kad_with<F, Fut>(core: &EmulebbCore, fetch: F) -> Result<()>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<usize>>,
@@ -50,100 +50,30 @@ where
     Ok(())
 }
 
-fn discovery_client_builder() -> Result<reqwest::ClientBuilder> {
-    Ok(
-        emulebb_core::discovery_client_builder(DiscoveryUrlPolicy::TrustedBootstrap)?
-            .user_agent(concat!("eMuleBB-Rust/", env!("CARGO_PKG_VERSION")))
-            .timeout(DISCOVERY_FETCH_TIMEOUT),
-    )
-}
-
-async fn seed_empty_servers(metadata: &MetadataStore, client: &Client) -> Result<()> {
-    seed_servers_with(metadata, |url| async move {
-        fetch_bounded(client, url, SERVER_MET_MAX_BYTES).await
-    })
-    .await
-}
-
-async fn seed_servers_with<F, Fut>(metadata: &MetadataStore, fetch: F) -> Result<()>
+async fn seed_servers_with<F, Fut>(core: &EmulebbCore, fetch: F) -> Result<()>
 where
     F: Fn(&'static str) -> Fut,
     Fut: Future<Output = Result<Vec<u8>>>,
 {
-    if metadata.discovery_initialization_status(DiscoveryDomain::Servers)?
-        == DiscoveryInitializationStatus::Initialized
-    {
+    if !core.server_discovery_pending()? {
         return Ok(());
     }
-
     for url in TRUSTED_SERVER_MET_URLS {
-        match fetch(url).await {
-            Ok(bytes) => match seed_servers_from_bytes(metadata, &bytes) {
-                Ok(count) => {
-                    if count > 0 {
-                        info!(
-                            url,
-                            count, "initialized server list from trusted server.met"
-                        );
-                    }
-                    return Ok(());
+        match core.initialize_server_discovery(fetch(url)).await {
+            Ok(count) => {
+                if count > 0 {
+                    info!(
+                        url,
+                        count, "initialized server list from trusted server.met"
+                    );
                 }
-                Err(error) => warn!(url, %error, "trusted server.met validation failed"),
-            },
-            Err(error) => warn!(url, %error, "trusted server.met download failed"),
+                return Ok(());
+            }
+            Err(error) => warn!(url, %error, "trusted server.met initialization failed"),
         }
     }
     warn!("empty server list remains available for manual WebUI import");
     Ok(())
-}
-
-fn seed_servers_from_bytes(metadata: &MetadataStore, bytes: &[u8]) -> Result<usize> {
-    let servers = parse_server_met(bytes).context("failed to parse server.met")?;
-    ensure!(!servers.is_empty(), "server.met has no usable entries");
-    let servers: Vec<MetadataServer> = servers
-        .into_iter()
-        .map(|server| MetadataServer {
-            address: server.ip.to_string(),
-            port: server.port,
-            name: server.name.unwrap_or_default(),
-            description: String::new(),
-            server_priority: "normal".to_string(),
-            static_server: false,
-            enabled: true,
-            failed_count: 0,
-            ping_ms: None,
-            users: 0,
-            files: 0,
-            max_users: 0,
-            low_id_users: 0,
-            soft_files: 0,
-            hard_files: 0,
-            version: String::new(),
-            dynamic_host: String::new(),
-            auxiliary_ports: Vec::new(),
-            obfuscation_tcp_port: None,
-            obfuscation_udp_port: None,
-            udp_flags: None,
-            udp_key: None,
-            udp_key_ip: None,
-        })
-        .collect();
-    if metadata.initialize_servers_if_pending(&servers)? {
-        Ok(servers.len())
-    } else {
-        Ok(0)
-    }
-}
-
-async fn fetch_bounded(client: &Client, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
-    emulebb_core::fetch_discovery_bytes(
-        client,
-        url,
-        max_bytes,
-        DISCOVERY_FETCH_TIMEOUT,
-        DiscoveryUrlPolicy::TrustedBootstrap,
-    )
-    .await
 }
 
 #[cfg(test)]
@@ -158,15 +88,22 @@ mod tests {
     #[tokio::test]
     async fn discovery_https_uses_verified_client_and_rejects_private_ca() {
         let (address, server) = tls_fixture::serve(tls_fixture::VALID).await;
-        let client = super::discovery_client_builder()
+        let policy = DiscoveryUrlPolicy::TrustedBootstrap;
+        let client = emulebb_core::discovery_client_builder(policy)
             .unwrap()
             .no_proxy()
             .timeout(tls_fixture::TIMEOUT)
             .build()
             .unwrap();
-        let error = super::fetch_bounded(&client, &format!("https://{address}/"), 2)
-            .await
-            .unwrap_err();
+        let error = emulebb_core::fetch_discovery_bytes(
+            &client,
+            &format!("https://{address}/"),
+            2,
+            tls_fixture::TIMEOUT,
+            policy,
+        )
+        .await
+        .unwrap_err();
         let request_error = error.downcast_ref::<reqwest::Error>().unwrap();
         assert!(!request_error.is_timeout());
         assert_eq!(
@@ -176,6 +113,17 @@ mod tests {
     }
 
     use super::*;
+    use emulebb_metadata::{
+        DiscoveryDomain, DiscoveryInitializationStatus, MetadataServerCreate, MetadataStore,
+    };
+
+    fn core_for_store(metadata: &MetadataStore) -> EmulebbCore {
+        EmulebbCore::new_in_memory(
+            "test",
+            emulebb_index::FileIndex::from_metadata_store(metadata.clone()),
+        )
+        .unwrap()
+    }
 
     fn one_server_met() -> Vec<u8> {
         let mut data = vec![0x0e];
@@ -217,33 +165,22 @@ mod tests {
         core.drain_persistence().await.unwrap();
     }
 
-    #[test]
-    fn server_seed_populates_an_empty_store() {
-        let temp = tempfile::tempdir().unwrap();
-        let metadata = MetadataStore::open(temp.path().join("metadata.db")).unwrap();
-
+    #[tokio::test]
+    async fn server_seed_publishes_into_the_live_list() {
+        let metadata = MetadataStore::in_memory().unwrap();
+        let core = core_for_store(&metadata);
         assert_eq!(
-            seed_servers_from_bytes(&metadata, &one_server_met()).unwrap(),
+            core.initialize_server_discovery(async { Ok(one_server_met()) })
+                .await
+                .unwrap(),
             1
         );
-        let servers = metadata.load_servers().unwrap();
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].endpoint(), "203.0.113.8:4661");
-        assert!(servers[0].name.is_empty());
-        assert!(servers[0].enabled);
-    }
-
-    #[tokio::test]
-    async fn existing_server_list_is_not_replaced() {
-        let temp = tempfile::tempdir().unwrap();
-        let metadata = MetadataStore::open(temp.path().join("metadata.db")).unwrap();
-        seed_servers_from_bytes(&metadata, &one_server_met()).unwrap();
-
-        seed_empty_servers(&metadata, &Client::new()).await.unwrap();
-
-        let servers = metadata.load_servers().unwrap();
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].endpoint(), "203.0.113.8:4661");
+        let saved = metadata.load_servers().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].endpoint(), "203.0.113.8:4661");
+        assert!(saved[0].enabled);
+        assert_eq!(core.servers().await.len(), 1);
+        core.drain_persistence().await.unwrap();
     }
 
     #[tokio::test]
@@ -253,8 +190,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("metadata.db");
         let metadata = MetadataStore::open(&path).unwrap();
+        let core = core_for_store(&metadata);
         let calls = AtomicUsize::new(0);
-        seed_servers_with(&metadata, |_| {
+        seed_servers_with(&core, |_| {
             calls.fetch_add(1, Ordering::SeqCst);
             async { Ok(b"invalid".to_vec()) }
         })
@@ -275,10 +213,13 @@ mod tests {
         );
         // Startup invokes this operation once. Reopen models the next launch;
         // no background retry is scheduled by this operation.
+        core.drain_persistence().await.unwrap();
+        drop(core);
         drop(metadata);
         let metadata = MetadataStore::open(&path).unwrap();
+        let core = core_for_store(&metadata);
         calls.store(0, Ordering::SeqCst);
-        seed_servers_with(&metadata, |url| {
+        seed_servers_with(&core, |url| {
             let attempt = calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!(url, TRUSTED_SERVER_MET_URLS[attempt]);
             async move {
@@ -299,27 +240,28 @@ mod tests {
                 .unwrap(),
             DiscoveryInitializationStatus::Initialized
         );
-        seed_servers_with(&metadata, |_| async {
-            panic!("initialized list was fetched")
-        })
-        .await
-        .unwrap();
+        seed_servers_with(&core, |_| async { panic!("initialized list was fetched") })
+            .await
+            .unwrap();
+        core.drain_persistence().await.unwrap();
     }
 
     #[tokio::test]
     async fn concurrent_server_mutation_wins_over_bootstrap_response() {
         let metadata = MetadataStore::in_memory().unwrap();
-        let fixture = MetadataStore::in_memory().unwrap();
-        seed_servers_from_bytes(&fixture, &one_server_met()).unwrap();
-        let mut operator_server = fixture.load_servers().unwrap().remove(0);
-        operator_server.enabled = false;
-        seed_servers_with(&metadata, |_| {
-            metadata.upsert_server(&operator_server).unwrap();
-            async {
-                let mut bytes = one_server_met();
-                bytes[5..9].copy_from_slice(&[203, 0, 113, 10]);
-                Ok(bytes)
-            }
+        let core = core_for_store(&metadata);
+        seed_servers_with(&core, |_| async {
+            core.create_server_resource(&MetadataServerCreate {
+                address: "203.0.113.8".into(),
+                port: 4661,
+                priority: "normal".into(),
+                static_server: false,
+                enabled: false,
+            })
+            .await?;
+            let mut bytes = one_server_met();
+            bytes[5..9].copy_from_slice(&[203, 0, 113, 10]);
+            Ok(bytes)
         })
         .await
         .unwrap();
@@ -333,9 +275,10 @@ mod tests {
                 .unwrap(),
             DiscoveryInitializationStatus::Initialized
         );
-        seed_servers_with(&metadata, |_| async { panic!("disabled list was fetched") })
+        seed_servers_with(&core, |_| async { panic!("disabled list was fetched") })
             .await
             .unwrap();
+        core.drain_persistence().await.unwrap();
     }
 
     #[tokio::test]
@@ -343,8 +286,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let metadata = MetadataStore::in_memory().unwrap();
+        let core = core_for_store(&metadata);
         let calls = AtomicUsize::new(0);
-        seed_servers_with(&metadata, |url| {
+        seed_servers_with(&core, |url| {
             let attempt = calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!(url, TRUSTED_SERVER_MET_URLS[attempt]);
             async move {
@@ -359,5 +303,6 @@ mod tests {
         .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(metadata.load_servers().unwrap().len(), 1);
+        core.drain_persistence().await.unwrap();
     }
 }

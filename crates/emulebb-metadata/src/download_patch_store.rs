@@ -19,6 +19,7 @@ pub struct MetadataDownloadPatch {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPatchError {
+    Empty,
     InvalidName,
     InvalidSize,
     InvalidCategory,
@@ -30,6 +31,7 @@ pub enum DownloadPatchError {
 impl std::fmt::Display for DownloadPatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Empty => "download patch must contain at least one field",
             Self::InvalidName => {
                 "download name must be nonempty, NUL-free and at most 65536 UTF-8 bytes"
             }
@@ -59,24 +61,32 @@ pub struct MetadataDownloadPatched {
 
 impl MetadataDownloadPatch {
     pub fn validate(&self) -> std::result::Result<(), DownloadPatchError> {
-        Self::validate_fields(self.name.as_deref(), self.category_id, self.size_bytes)
+        Self::validate_fields(
+            self.name.as_deref(),
+            self.category_id.is_some(),
+            self.size_bytes,
+        )?;
+        if self.category_id.flatten().is_some_and(|id| id <= 0) {
+            return Err(DownloadPatchError::InvalidCategory);
+        }
+        Ok(())
     }
 
     pub fn validate_fields(
         name: Option<&str>,
-        category_id: Option<Option<i64>>,
+        has_category: bool,
         size_bytes: Option<u64>,
     ) -> std::result::Result<(), DownloadPatchError> {
+        if name.is_none() && !has_category && size_bytes.is_none() {
+            return Err(DownloadPatchError::Empty);
+        }
         if name.is_some_and(|name| {
             name.trim().is_empty() || name.len() > MAX_JOB_TEXT_BYTES || name.contains('\0')
         }) {
             return Err(DownloadPatchError::InvalidName);
         }
-        if size_bytes.is_some_and(|size| size == 0 || i64::try_from(size).is_err()) {
+        if size_bytes.is_some_and(|size| !(1..=crate::ED2K_MAX_FILE_SIZE).contains(&size)) {
             return Err(DownloadPatchError::InvalidSize);
-        }
-        if category_id.flatten().is_some_and(|id| id <= 0) {
-            return Err(DownloadPatchError::InvalidCategory);
         }
         Ok(())
     }
@@ -97,7 +107,7 @@ impl MetadataStore {
             .query_row(
                 "SELECT j.execution_generation,lower(hex(k.ed2k_hash)),
             CASE WHEN length(CAST(j.display_name AS BLOB))<=65536 THEN j.display_name END,
-            j.expected_size_bytes,j.category_id,j.terminal_completed_at_s,j.delivery_state,
+            j.expected_size_bytes,j.category_id,j.finalized_at_s,j.delivery_state,
             EXISTS(SELECT 1 FROM download_delivery_attempts d WHERE d.job_id=j.id),
             length(CAST(j.display_name AS BLOB))
             FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id

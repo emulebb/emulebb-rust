@@ -87,6 +87,9 @@ pub(super) fn decode_server_udp_datagram_with_key(
     if packet.first().copied() == Some(OP_EDONKEYPROT) {
         return Some(packet.to_vec());
     }
+    if !server.udp_obfuscation_enabled {
+        return None;
+    }
     let decryption_key = decryption_key
         .or_else(|| should_obfuscate_server_udp(server).then_some(server.entry.udp_key))?;
     if packet.len() <= EMULE_UDP_CRYPT_HEADER_LEN {
@@ -129,7 +132,11 @@ pub(super) fn derive_server_udp_cipher(
 }
 
 fn should_obfuscate_server_udp(server: &ResolvedServerEntry) -> bool {
-    server.entry.udp_key != 0 && server.entry.supports_obfuscation_udp()
+    // WHY: persisted and freshly learned keys are transport evidence.
+    // Stock requires the local crypt preference as well.
+    server.udp_obfuscation_enabled
+        && server.entry.udp_key != 0
+        && server.entry.supports_obfuscation_udp()
 }
 
 fn random_non_ed2k_udp_marker() -> u8 {

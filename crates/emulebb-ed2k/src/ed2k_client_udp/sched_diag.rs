@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 
-use emulebb_kad_proto::Ed2kHash;
+use emulebb_kad_proto::{Ed2kHash, NodeId};
 use serde_json::{Map, Value, json};
 
 use super::codec::{OP_FILENOTFOUND, OP_QUEUEFULL, OP_REASKACK, OP_REASKCALLBACKUDP};
@@ -39,7 +39,7 @@ fn udp_reask_source_registered_parts(
         "shouldCrypt": identity.should_crypt,
         "lowId": identity.low_id,
         "buddyEndpoint": identity.buddy_endpoint.map(endpoint),
-        "buddyId": identity.buddy_id.map(hex::encode),
+        "buddyId": identity.buddy_id.map(|id| hex::encode(NodeId::from_bytes(id).to_be_bytes())),
     });
     (source_keys(file_hash, identity), body)
 }
@@ -314,6 +314,7 @@ mod tests {
             source_endpoint: identity().source_udp_endpoint,
             destination: "198.51.100.30:5000".parse().unwrap(),
             datagram: build_reask_callback_udp_packet(
+                None,
                 &Ed2kHash::from_bytes([0x22; 16]),
                 &file_hash(),
                 None,

@@ -84,10 +84,99 @@ pub struct MetadataDownloadRetirement {
     pub authority: Option<MetadataTransferDirectoryDeletionAuthority>,
 }
 
+/// Provenance of a transfer's AICH root, including job-scoped network consensus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ed2kAichRootOrigin {
+    LocalComputed,
+    OperatorLink,
+    StockImport,
+    NetworkConsensus,
+}
+
+/// Origins that can be stored with accepted content identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptedAichRootOrigin {
+    LocalComputed,
+    OperatorLink,
+    StockImport,
+}
+
+impl Ed2kAichRootOrigin {
+    pub(crate) const fn accepted(self) -> Option<AcceptedAichRootOrigin> {
+        match self {
+            Self::LocalComputed => Some(AcceptedAichRootOrigin::LocalComputed),
+            Self::OperatorLink => Some(AcceptedAichRootOrigin::OperatorLink),
+            Self::StockImport => Some(AcceptedAichRootOrigin::StockImport),
+            Self::NetworkConsensus => None,
+        }
+    }
+
+    const fn sql_token(self) -> &'static str {
+        match self {
+            Self::LocalComputed => "local_computed",
+            Self::OperatorLink => "operator_link",
+            Self::StockImport => "stock_import",
+            Self::NetworkConsensus => "network_consensus",
+        }
+    }
+}
+
+impl rusqlite::ToSql for Ed2kAichRootOrigin {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(self.sql_token().into())
+    }
+}
+
+impl rusqlite::types::FromSql for Ed2kAichRootOrigin {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        let token = value.as_str()?;
+        match token {
+            "local_computed" => Ok(Self::LocalComputed),
+            "operator_link" => Ok(Self::OperatorLink),
+            "stock_import" => Ok(Self::StockImport),
+            "network_consensus" => Ok(Self::NetworkConsensus),
+            _ => Err(rusqlite::types::FromSqlError::other(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid AICH origin {token:?}"),
+            ))),
+        }
+    }
+}
+
+impl From<AcceptedAichRootOrigin> for Ed2kAichRootOrigin {
+    fn from(origin: AcceptedAichRootOrigin) -> Self {
+        match origin {
+            AcceptedAichRootOrigin::LocalComputed => Self::LocalComputed,
+            AcceptedAichRootOrigin::OperatorLink => Self::OperatorLink,
+            AcceptedAichRootOrigin::StockImport => Self::StockImport,
+        }
+    }
+}
+
+impl rusqlite::ToSql for AcceptedAichRootOrigin {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(Ed2kAichRootOrigin::from(*self).sql_token().into())
+    }
+}
+
+impl rusqlite::types::FromSql for AcceptedAichRootOrigin {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        <Ed2kAichRootOrigin as rusqlite::types::FromSql>::column_result(value)?
+            .accepted()
+            .ok_or_else(|| {
+                rusqlite::types::FromSqlError::other(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "AICH origin is job-scoped",
+                ))
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataTransferAichIdentity {
     pub root: Option<String>,
-    pub origin: Option<String>,
+    pub origin: Option<Ed2kAichRootOrigin>,
     pub generation: u64,
 }
 
@@ -117,7 +206,7 @@ pub struct MetadataTransferManifest {
     pub md4_hashset: Vec<String>,
     pub aich_hashset_acquired: bool,
     pub aich_root: Option<String>,
-    pub aich_root_origin: Option<String>,
+    pub aich_root_origin: Option<Ed2kAichRootOrigin>,
     pub aich_trust_generation: u64,
     pub aich_hashset: Vec<String>,
     pub verified_ranges: Vec<MetadataTransferRange>,

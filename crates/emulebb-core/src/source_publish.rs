@@ -106,7 +106,7 @@ fn buddy_publish_hash_hex(own_kad_id: NodeId) -> String {
 }
 
 pub(crate) fn build_source_publish_tags(
-    kad_udp_port: u16,
+    explicit_udp_port: Option<u16>,
     source_publish_settings: SourcePublishSettings,
     file_size: u64,
     reachability: SourcePublishReachability,
@@ -159,12 +159,9 @@ pub(crate) fn build_source_publish_tags(
         tag_name::SOURCEPORT,
         TagValue::UInt(u64::from(source_publish_settings.tcp_port)),
     ));
-    // C2 disposition: advertise the intern Kad UDP port unconditionally
-    // (stock's `!GetUseExternKadPort()` gate holds for us).
-    tags.push(Tag::new_short(
-        tag_name::SOURCEUPORT,
-        TagValue::U16(kad_udp_port),
-    ));
+    if let Some(port) = explicit_udp_port {
+        tags.push(Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(port)));
+    }
     tags.push(Tag::filesize(file_size));
     tags.push(Tag::new_short(
         tag_name::ENCRYPTION,

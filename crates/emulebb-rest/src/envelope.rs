@@ -18,6 +18,8 @@ use crate::{
     request_body_policy::{MAX_API_REQUEST_BODY_BYTES, payload_too_large_response},
 };
 
+pub(crate) use crate::ErrorCode;
+
 pub(crate) fn api_ok<T: Serialize>(data: T) -> (StatusCode, Json<Value>) {
     (
         StatusCode::OK,
@@ -68,7 +70,7 @@ pub(crate) fn snapshot_limit(limit: Option<usize>) -> usize {
 
 pub(crate) fn api_error(
     status: StatusCode,
-    code: &'static str,
+    code: ErrorCode,
     message: impl Into<String>,
 ) -> (StatusCode, Json<Value>) {
     api_error_with_details(status, code, message, json!({}))
@@ -76,7 +78,7 @@ pub(crate) fn api_error(
 
 pub(crate) fn api_error_with_details(
     status: StatusCode,
-    code: &'static str,
+    code: ErrorCode,
     message: impl Into<String>,
     details: Value,
 ) -> (StatusCode, Json<Value>) {
@@ -94,8 +96,12 @@ pub(crate) fn api_error_with_details(
 
 pub(crate) fn download_creation_error(error: anyhow::Error) -> Response {
     if error.is::<emulebb_core::MetadataContentConflict>() {
-        return api_error(StatusCode::CONFLICT, "DOWNLOAD_CONFLICT", error.to_string())
-            .into_response();
+        return api_error(
+            StatusCode::CONFLICT,
+            ErrorCode::DownloadConflict,
+            error.to_string(),
+        )
+        .into_response();
     }
     if let Some(choice) = error.downcast_ref::<emulebb_core::MetadataLocalContentChoiceRequired>() {
         let availability = match choice.0 {
@@ -105,7 +111,7 @@ pub(crate) fn download_creation_error(error: anyhow::Error) -> Response {
         };
         return api_error_with_details(
             StatusCode::CONFLICT,
-            "LOCAL_CONTENT_CHOICE_REQUIRED",
+            ErrorCode::LocalContentChoiceRequired,
             error.to_string(),
             json!({"availability":availability}),
         )
@@ -120,7 +126,7 @@ pub(crate) fn download_creation_error(error: anyhow::Error) -> Response {
 pub(crate) fn out_of_range_response(field: &str, min: u64, max: u64) -> Response {
     api_error_with_details(
         StatusCode::BAD_REQUEST,
-        "INVALID_ARGUMENT",
+        ErrorCode::InvalidArgument,
         format!("{field} is out of range"),
         json!({ "field": field, "constraint": format!("{min}..{max}") }),
     )
@@ -179,7 +185,7 @@ where
         .map_err(|error| {
             api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 json_error_message(&error),
             )
             .into_response()
@@ -195,7 +201,7 @@ where
         Some(query) if !query.is_empty() => serde_urlencoded::from_str(query).map_err(|error| {
             api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 structured_error_message(error.to_string()),
             )
             .into_response()

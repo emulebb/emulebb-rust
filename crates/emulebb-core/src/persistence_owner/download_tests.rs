@@ -192,7 +192,7 @@ async fn explicit_verify_preserves_storage_failure_and_stopped_intent_with_real_
         .unwrap();
     assert_eq!(after.intent, DownloadIntent::Started);
     assert_eq!(after.storage_failure, Some(failure));
-    assert!(after.completed_at_s.is_none());
+    assert!(after.finalized_at_s.is_none());
     let stopped = verified_payload(&core, b"stopped storage payload").await;
     assert_eq!(
         core.stop_download(stopped.job_id).await.unwrap(),

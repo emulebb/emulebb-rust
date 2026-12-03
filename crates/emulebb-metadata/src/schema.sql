@@ -38,10 +38,10 @@ CREATE TABLE local_identities (
 CREATE TABLE app_settings (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     revision INTEGER NOT NULL CHECK(revision >= 1),
-    document_json TEXT NOT NULL CHECK(
-        json_valid(document_json)
-        AND json_type(document_json) = 'object'
-        AND length(CAST(document_json AS BLOB)) <= 131072
+    overrides_json TEXT NOT NULL CHECK(
+        json_valid(overrides_json)
+        AND json_type(overrides_json) = 'object'
+        AND length(CAST(overrides_json AS BLOB)) <= 131072
     )
 ) STRICT;
 
@@ -72,6 +72,44 @@ CREATE TABLE friends (
     browse_key_sha256 BLOB CHECK(length(browse_key_sha256) = 32)
 ) STRICT;
 
+CREATE TABLE known_peers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_hash BLOB NOT NULL CHECK(length(user_hash) = 16 AND user_hash <> zeroblob(16)),
+    endpoint TEXT NOT NULL,
+    direct_route INTEGER NOT NULL CHECK(direct_route IN (0, 1)),
+    last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0),
+    last_browse_at_s INTEGER CHECK(last_browse_at_s >= 0),
+    browse_generation INTEGER NOT NULL DEFAULT 0 CHECK(browse_generation >= 0),
+    browse_status TEXT CHECK(browse_status IN ('pending', 'complete', 'denied', 'timeout', 'disconnected', 'malformed', 'limit')),
+    UNIQUE(user_hash, endpoint)
+) STRICT;
+
+CREATE INDEX known_peers_by_recency ON known_peers(last_seen_at_s DESC, id DESC);
+CREATE INDEX known_peers_by_user_id ON known_peers(user_hash, id);
+
+CREATE TABLE peer_browse_snapshots (
+    peer_id INTEGER PRIMARY KEY REFERENCES known_peers(id) ON DELETE CASCADE,
+    attempt_generation INTEGER NOT NULL CHECK(attempt_generation > 0),
+    saved_at_s INTEGER NOT NULL CHECK(saved_at_s >= 0),
+    logical_bytes INTEGER NOT NULL CHECK(logical_bytes >= 0)
+) STRICT;
+
+CREATE INDEX peer_browse_snapshots_by_age ON peer_browse_snapshots(saved_at_s, peer_id);
+
+CREATE TABLE peer_browse_snapshot_files (
+    peer_id INTEGER NOT NULL REFERENCES peer_browse_snapshots(peer_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+    directory TEXT,
+    file_hash BLOB NOT NULL CHECK(length(file_hash) = 16),
+    display_name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0),
+    search_text TEXT NOT NULL,
+    PRIMARY KEY(peer_id, ordinal)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX peer_browse_snapshot_files_by_directory
+    ON peer_browse_snapshot_files(peer_id, directory, ordinal);
+
 CREATE TABLE known_files (
     id INTEGER PRIMARY KEY,
     ed2k_hash BLOB NOT NULL UNIQUE CHECK(length(ed2k_hash) = 16),
@@ -82,7 +120,6 @@ CREATE TABLE known_files (
     sharing_enabled INTEGER NOT NULL DEFAULT 1 CHECK(sharing_enabled IN (0, 1)),
     upload_priority TEXT NOT NULL DEFAULT 'normal'
         CHECK(upload_priority IN ('auto', 'verylow', 'low', 'normal', 'high', 'release')),
-    auto_upload_priority INTEGER NOT NULL DEFAULT 0 CHECK(auto_upload_priority IN (0, 1)),
     comment TEXT NOT NULL DEFAULT '',
     rating INTEGER NOT NULL DEFAULT 0 CHECK(rating BETWEEN 0 AND 5),
     aich_root BLOB CHECK(aich_root IS NULL OR length(aich_root) = 20),
@@ -150,18 +187,50 @@ CREATE TABLE known_file_origins (
 CREATE INDEX known_file_origins_origin_idx
     ON known_file_origins(origin, availability_score DESC, last_seen_at_s DESC);
 
--- Durable content identity for successful downloads. This intentionally has
--- no foreign key to current known-file, transfer, share, or path rows: cleanup,
--- moving, or deleting a payload must not erase the fact it completed, and a
--- historical record must never imply that an obsolete path is still live.
-CREATE TABLE download_history (
-    ed2k_hash BLOB NOT NULL PRIMARY KEY CHECK(length(ed2k_hash) = 16),
-    size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0),
+-- Whole-payload verification survives delivery, job retirement and path removal.
+-- Accepted identity lives in known_files. Explicit purges must handle this
+-- evidence before deleting an accepted identity.
+CREATE TABLE download_content_verifications (
+    known_file_id INTEGER PRIMARY KEY REFERENCES known_files(id) ON DELETE RESTRICT,
     display_name TEXT NOT NULL,
-    aich_root BLOB CHECK(aich_root IS NULL OR length(aich_root) = 20),
-    first_completed_at_s INTEGER NOT NULL CHECK(first_completed_at_s >= 0),
-    last_completed_at_s INTEGER NOT NULL CHECK(last_completed_at_s >= first_completed_at_s)
+    aich_root_verified INTEGER NOT NULL DEFAULT 0 CHECK(aich_root_verified IN (0, 1)),
+    first_verified_at_s INTEGER NOT NULL CHECK(first_verified_at_s >= 0),
+    last_verified_at_s INTEGER NOT NULL CHECK(last_verified_at_s >= first_verified_at_s)
 ) STRICT;
+
+CREATE TRIGGER download_content_verifications_accepted_identity_insert BEFORE INSERT ON download_content_verifications
+WHEN NOT EXISTS (
+    SELECT 1 FROM known_files
+    WHERE id = new.known_file_id AND size_bytes IS NOT NULL
+      AND (new.aich_root_verified = 0 OR aich_root IS NOT NULL)
+)
+BEGIN SELECT RAISE(ABORT, 'verification requires accepted content identity'); END;
+
+CREATE TRIGGER download_content_verifications_accepted_identity_update
+BEFORE UPDATE OF known_file_id, aich_root_verified ON download_content_verifications
+WHEN new.known_file_id IS NOT old.known_file_id OR NOT EXISTS (
+    SELECT 1 FROM known_files
+    WHERE id = new.known_file_id AND size_bytes IS NOT NULL
+      AND (new.aich_root_verified = 0 OR aich_root IS NOT NULL)
+)
+BEGIN SELECT RAISE(ABORT, 'verification requires the same accepted content identity'); END;
+
+-- Terminal job outcomes outlive execution rows, paths and content membership.
+CREATE TABLE download_job_outcomes (
+    job_id INTEGER PRIMARY KEY CHECK(job_id > 0),
+    ed2k_hash BLOB NOT NULL CHECK(length(ed2k_hash) = 16),
+    expected_size_bytes INTEGER CHECK(expected_size_bytes BETWEEN 1 AND (1 << 38)),
+    outcome TEXT NOT NULL CHECK(outcome IN ('completed', 'cancelled')),
+    outcome_at_s INTEGER NOT NULL CHECK(outcome_at_s >= 0),
+    CHECK(outcome != 'completed' OR expected_size_bytes IS NOT NULL)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX download_job_outcomes_latest_idx
+    ON download_job_outcomes(ed2k_hash, outcome, job_id DESC);
+
+CREATE INDEX download_job_outcomes_cancelled_size_idx
+    ON download_job_outcomes(ed2k_hash, expected_size_bytes, job_id DESC)
+    WHERE outcome = 'cancelled';
 
 CREATE TABLE file_names (
     id INTEGER PRIMARY KEY,
@@ -232,8 +301,25 @@ CREATE TABLE verified_local_content (
     display_name TEXT NOT NULL,
     part_size_bytes INTEGER NOT NULL CHECK(part_size_bytes > 0),
     part_count INTEGER NOT NULL CHECK(part_count BETWEEN 0 AND 4294967295),
-    aich_root BLOB CHECK(aich_root IS NULL OR length(aich_root) = 20)
+    aich_root_verified INTEGER NOT NULL DEFAULT 0 CHECK(aich_root_verified IN (0, 1))
 ) STRICT;
+
+CREATE TRIGGER verified_local_content_accepted_identity_insert BEFORE INSERT ON verified_local_content
+WHEN NOT EXISTS (
+    SELECT 1 FROM known_files
+    WHERE id = new.known_file_id AND size_bytes IS NOT NULL
+      AND (new.aich_root_verified = 0 OR aich_root IS NOT NULL)
+)
+BEGIN SELECT RAISE(ABORT, 'verification requires accepted content identity'); END;
+
+CREATE TRIGGER verified_local_content_accepted_identity_update
+BEFORE UPDATE OF known_file_id, aich_root_verified ON verified_local_content
+WHEN new.known_file_id IS NOT old.known_file_id OR NOT EXISTS (
+    SELECT 1 FROM known_files
+    WHERE id = new.known_file_id AND size_bytes IS NOT NULL
+      AND (new.aich_root_verified = 0 OR aich_root IS NOT NULL)
+)
+BEGIN SELECT RAISE(ABORT, 'verification requires the same accepted content identity'); END;
 
 CREATE TABLE verified_local_md4_hashes (
     known_file_id INTEGER NOT NULL REFERENCES verified_local_content(known_file_id) ON DELETE CASCADE,
@@ -244,11 +330,11 @@ CREATE TABLE verified_local_md4_hashes (
 
 CREATE TABLE aich_recovery_sets (
     root BLOB NOT NULL CHECK(length(root) = 20),
-    size_bytes INTEGER NOT NULL CHECK(size_bytes > 0 AND size_bytes <= 274877906944),
+    size_bytes INTEGER NOT NULL CHECK(size_bytes BETWEEN 1 AND (1 << 38)),
     PRIMARY KEY(root, size_bytes)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX verified_local_aich_root_idx ON verified_local_content(aich_root);
+CREATE INDEX known_files_aich_root_size_idx ON known_files(aich_root, size_bytes) WHERE aich_root IS NOT NULL;
 
 CREATE TABLE aich_recovery_parts (
     root BLOB NOT NULL,
@@ -391,13 +477,14 @@ INSERT INTO download_job_counts(id) VALUES(1);
 CREATE TABLE download_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0),
     known_file_id INTEGER NOT NULL REFERENCES known_files(id) ON DELETE RESTRICT,
-    expected_size_bytes INTEGER CHECK(expected_size_bytes IS NULL OR expected_size_bytes >= 0),
+    expected_size_bytes INTEGER CHECK(expected_size_bytes BETWEEN 1 AND (1 << 38)),
     -- Current durable piece bytes, including unverified data; retirement removes them.
     checkpointed_bytes INTEGER NOT NULL DEFAULT 0 CHECK(checkpointed_bytes >= 0),
     execution_generation INTEGER NOT NULL DEFAULT 0 CHECK(execution_generation >= 0),
     selected_temp_path_id INTEGER REFERENCES local_paths(id),
     storage_path_id INTEGER UNIQUE REFERENCES local_paths(id),
-    terminal_completed_at_s INTEGER CHECK(terminal_completed_at_s IS NULL OR terminal_completed_at_s >= 0),
+    -- Verified delivery entered terminal job history; storage retirement may still be pending.
+    finalized_at_s INTEGER CHECK(finalized_at_s IS NULL OR finalized_at_s >= 0),
     storage_failure_code TEXT CHECK(storage_failure_code IS NULL OR
         (length(CAST(storage_failure_code AS BLOB)) BETWEEN 1 AND 64 AND instr(storage_failure_code, char(0)) = 0)),
     storage_failure_message TEXT CHECK(storage_failure_message IS NULL OR
@@ -407,7 +494,7 @@ CREATE TABLE download_jobs (
     display_name TEXT NOT NULL,
     part_size_bytes INTEGER NOT NULL CHECK(part_size_bytes > 0),
     part_count INTEGER NOT NULL CHECK(part_count BETWEEN 0 AND 4294967295),
-    completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0, 1)),
+    payload_complete INTEGER NOT NULL DEFAULT 0 CHECK(payload_complete IN (0, 1)),
     md4_hashset_acquired INTEGER NOT NULL DEFAULT 0 CHECK(md4_hashset_acquired IN (0, 1)),
     aich_hashset_acquired INTEGER NOT NULL DEFAULT 0 CHECK(aich_hashset_acquired IN (0, 1)),
     -- A live consensus belongs to the transfer, never accepted known/local
@@ -416,7 +503,6 @@ CREATE TABLE download_jobs (
     aich_root_origin TEXT CHECK(aich_root_origin IN
         ('local_computed', 'operator_link', 'stock_import', 'network_consensus')),
     aich_trust_generation INTEGER NOT NULL DEFAULT 0 CHECK(aich_trust_generation >= 0),
-    visible_state TEXT NOT NULL CHECK(visible_state IN ('completed', 'completing', 'downloading', 'queued')),
     -- Set after all parts verify and cleared only after the authoritative
     -- whole-file ED2K MD4 completion rehash succeeds or demotes bad parts.
     final_rehash_pending INTEGER NOT NULL DEFAULT 0
@@ -438,7 +524,8 @@ CREATE TABLE download_jobs (
     payload_fingerprint BLOB,
     created_at_s INTEGER NOT NULL CHECK(created_at_s >= 0),
     updated_at_s INTEGER NOT NULL CHECK(updated_at_s >= 0),
-    completed_at_s INTEGER CHECK(completed_at_s IS NULL OR completed_at_s >= 0),
+    -- Last whole-payload verification; the current state also checks final_rehash_pending.
+    payload_verified_at_s INTEGER CHECK(payload_verified_at_s IS NULL OR payload_verified_at_s >= 0),
     removed_at_s INTEGER CHECK(removed_at_s IS NULL OR removed_at_s >= 0),
     -- Terminal destructive-delete intent. Once set, active selectors suppress
     -- the transfer until cleanup removes the row; ordinary manifest upserts
@@ -462,33 +549,33 @@ CREATE TABLE download_jobs (
     ),
     CHECK((aich_root IS NULL) = (aich_root_origin IS NULL)),
     CHECK(aich_hashset_acquired = 0 OR aich_root IS NOT NULL),
-    CHECK((completed = 1) = (visible_state = 'completed')),
-    CHECK(payload_fingerprint IS NULL OR (completed = 1 AND final_rehash_pending = 0)),
-    CHECK(terminal_completed_at_s IS NULL OR (completed = 1 AND final_rehash_pending = 0 AND delivery_state = 'delivered')),
-    CHECK(internal_storage_retired = 0 OR terminal_completed_at_s IS NOT NULL OR removed_at_s IS NOT NULL)
+    CHECK(payload_fingerprint IS NULL OR (payload_complete = 1 AND final_rehash_pending = 0)),
+    CHECK(delivery_state != 'delivered' OR (payload_complete = 1 AND final_rehash_pending = 0)),
+    CHECK(finalized_at_s IS NULL OR (payload_complete = 1 AND final_rehash_pending = 0 AND delivery_state = 'delivered')),
+    CHECK(internal_storage_retired = 0 OR finalized_at_s IS NOT NULL OR removed_at_s IS NOT NULL)
 ) STRICT;
 
 -- A logically removed job with pending cleanup does not own future admission.
 CREATE UNIQUE INDEX download_jobs_unremoved_unfinished_content_idx
 ON download_jobs(known_file_id)
-WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL;
+WHERE removed_at_s IS NULL AND finalized_at_s IS NULL;
 CREATE INDEX download_jobs_visible_page_idx ON download_jobs(id) WHERE removed_at_s IS NULL;
 CREATE INDEX download_jobs_work_page_idx ON download_jobs(intent, id)
-WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL AND storage_failure_code IS NULL;
+WHERE removed_at_s IS NULL AND finalized_at_s IS NULL AND storage_failure_code IS NULL;
 CREATE INDEX download_jobs_pending_delivery_page_idx ON download_jobs(id)
-WHERE completed=1 AND final_rehash_pending=0 AND terminal_completed_at_s IS NULL
+WHERE payload_complete=1 AND final_rehash_pending=0 AND finalized_at_s IS NULL
 AND removed_at_s IS NULL AND delete_requested_at_s IS NULL
 AND intent='started' AND storage_failure_code IS NULL;
 CREATE INDEX download_jobs_unfinished_page_idx ON download_jobs(id)
-WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL;
+WHERE removed_at_s IS NULL AND finalized_at_s IS NULL;
 CREATE INDEX download_jobs_completed_page_idx ON download_jobs(id)
-WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NOT NULL;
+WHERE removed_at_s IS NULL AND finalized_at_s IS NOT NULL;
 CREATE INDEX download_jobs_category_page_idx ON download_jobs(category_id, id)
 WHERE removed_at_s IS NULL;
 CREATE INDEX download_jobs_category_unfinished_page_idx ON download_jobs(category_id, id)
-WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NULL;
+WHERE removed_at_s IS NULL AND finalized_at_s IS NULL;
 CREATE INDEX download_jobs_category_completed_page_idx ON download_jobs(category_id, id)
-WHERE removed_at_s IS NULL AND terminal_completed_at_s IS NOT NULL;
+WHERE removed_at_s IS NULL AND finalized_at_s IS NOT NULL;
 CREATE INDEX download_jobs_removed_page_idx ON download_jobs(id) WHERE removed_at_s IS NOT NULL;
 CREATE INDEX download_jobs_content_history_idx ON download_jobs(known_file_id, id);
 -- Subtract the old bucket before adding the new one. Explicit capacity guards
@@ -496,61 +583,61 @@ CREATE INDEX download_jobs_content_history_idx ON download_jobs(known_file_id, i
 CREATE TRIGGER download_jobs_counts_insert AFTER INSERT ON download_jobs
 WHEN new.removed_at_s IS NULL
 BEGIN
-    SELECT CASE WHEN (new.terminal_completed_at_s IS NULL AND unfinished=9223372036854775807)
-        OR (new.terminal_completed_at_s IS NOT NULL AND completed=9223372036854775807)
+    SELECT CASE WHEN (new.finalized_at_s IS NULL AND unfinished=9223372036854775807)
+        OR (new.finalized_at_s IS NOT NULL AND completed=9223372036854775807)
         THEN RAISE(ABORT, 'download job count overflow') END FROM download_job_counts WHERE id=1;
-    UPDATE download_job_counts SET unfinished=unfinished+(new.terminal_completed_at_s IS NULL),
-        completed=completed+(new.terminal_completed_at_s IS NOT NULL),
-        awaiting_execution=awaiting_execution+(new.terminal_completed_at_s IS NULL AND new.intent='started' AND new.delete_requested_at_s IS NULL
-            AND new.storage_failure_code IS NULL AND new.expected_size_bytes IS NOT NULL AND NOT(new.completed AND NOT new.final_rehash_pending)),
-        delete_requested_unfinished=delete_requested_unfinished+(new.terminal_completed_at_s IS NULL AND new.delete_requested_at_s IS NOT NULL),
-        delete_requested_completed=delete_requested_completed+(new.terminal_completed_at_s IS NOT NULL AND new.delete_requested_at_s IS NOT NULL)
+    UPDATE download_job_counts SET unfinished=unfinished+(new.finalized_at_s IS NULL),
+        completed=completed+(new.finalized_at_s IS NOT NULL),
+        awaiting_execution=awaiting_execution+(new.finalized_at_s IS NULL AND new.intent='started' AND new.delete_requested_at_s IS NULL
+            AND new.storage_failure_code IS NULL AND new.expected_size_bytes IS NOT NULL AND NOT(new.payload_complete AND NOT new.final_rehash_pending)),
+        delete_requested_unfinished=delete_requested_unfinished+(new.finalized_at_s IS NULL AND new.delete_requested_at_s IS NOT NULL),
+        delete_requested_completed=delete_requested_completed+(new.finalized_at_s IS NOT NULL AND new.delete_requested_at_s IS NOT NULL)
         WHERE id=1;
 END;
-CREATE TRIGGER download_jobs_counts_update AFTER UPDATE OF removed_at_s, terminal_completed_at_s, intent, delete_requested_at_s,
-    storage_failure_code, expected_size_bytes, completed, final_rehash_pending ON download_jobs
+CREATE TRIGGER download_jobs_counts_update AFTER UPDATE OF removed_at_s, finalized_at_s, intent, delete_requested_at_s,
+    storage_failure_code, expected_size_bytes, payload_complete, final_rehash_pending ON download_jobs
 WHEN (old.removed_at_s IS NULL) != (new.removed_at_s IS NULL)
-    OR (old.terminal_completed_at_s IS NULL) != (new.terminal_completed_at_s IS NULL)
+    OR (old.finalized_at_s IS NULL) != (new.finalized_at_s IS NULL)
     OR old.intent != new.intent
     OR (old.delete_requested_at_s IS NULL) != (new.delete_requested_at_s IS NULL)
     OR (old.storage_failure_code IS NULL) != (new.storage_failure_code IS NULL)
     OR (old.expected_size_bytes IS NULL) != (new.expected_size_bytes IS NULL)
-    OR old.completed != new.completed OR old.final_rehash_pending != new.final_rehash_pending
+    OR old.payload_complete != new.payload_complete OR old.final_rehash_pending != new.final_rehash_pending
 BEGIN
     SELECT CASE WHEN
-        (new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NULL
-            AND NOT(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NULL) AND unfinished=9223372036854775807)
-        OR (new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NOT NULL
-            AND NOT(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NOT NULL) AND completed=9223372036854775807)
+        (new.removed_at_s IS NULL AND new.finalized_at_s IS NULL
+            AND NOT(old.removed_at_s IS NULL AND old.finalized_at_s IS NULL) AND unfinished=9223372036854775807)
+        OR (new.removed_at_s IS NULL AND new.finalized_at_s IS NOT NULL
+            AND NOT(old.removed_at_s IS NULL AND old.finalized_at_s IS NOT NULL) AND completed=9223372036854775807)
         THEN RAISE(ABORT, 'download job count overflow') END FROM download_job_counts WHERE id=1;
     UPDATE download_job_counts SET unfinished=unfinished
-        -(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NULL)
-        +(new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NULL),
+        -(old.removed_at_s IS NULL AND old.finalized_at_s IS NULL)
+        +(new.removed_at_s IS NULL AND new.finalized_at_s IS NULL),
         completed=completed
-        -(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NOT NULL)
-        +(new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NOT NULL),
+        -(old.removed_at_s IS NULL AND old.finalized_at_s IS NOT NULL)
+        +(new.removed_at_s IS NULL AND new.finalized_at_s IS NOT NULL),
         awaiting_execution=awaiting_execution
-        -(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NULL AND old.intent='started' AND old.delete_requested_at_s IS NULL
-            AND old.storage_failure_code IS NULL AND old.expected_size_bytes IS NOT NULL AND NOT(old.completed AND NOT old.final_rehash_pending))
-        +(new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NULL AND new.intent='started' AND new.delete_requested_at_s IS NULL
-            AND new.storage_failure_code IS NULL AND new.expected_size_bytes IS NOT NULL AND NOT(new.completed AND NOT new.final_rehash_pending)),
+        -(old.removed_at_s IS NULL AND old.finalized_at_s IS NULL AND old.intent='started' AND old.delete_requested_at_s IS NULL
+            AND old.storage_failure_code IS NULL AND old.expected_size_bytes IS NOT NULL AND NOT(old.payload_complete AND NOT old.final_rehash_pending))
+        +(new.removed_at_s IS NULL AND new.finalized_at_s IS NULL AND new.intent='started' AND new.delete_requested_at_s IS NULL
+            AND new.storage_failure_code IS NULL AND new.expected_size_bytes IS NOT NULL AND NOT(new.payload_complete AND NOT new.final_rehash_pending)),
         delete_requested_unfinished=delete_requested_unfinished
-        -(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NULL AND old.delete_requested_at_s IS NOT NULL)
-        +(new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NULL AND new.delete_requested_at_s IS NOT NULL),
+        -(old.removed_at_s IS NULL AND old.finalized_at_s IS NULL AND old.delete_requested_at_s IS NOT NULL)
+        +(new.removed_at_s IS NULL AND new.finalized_at_s IS NULL AND new.delete_requested_at_s IS NOT NULL),
         delete_requested_completed=delete_requested_completed
-        -(old.removed_at_s IS NULL AND old.terminal_completed_at_s IS NOT NULL AND old.delete_requested_at_s IS NOT NULL)
-        +(new.removed_at_s IS NULL AND new.terminal_completed_at_s IS NOT NULL AND new.delete_requested_at_s IS NOT NULL)
+        -(old.removed_at_s IS NULL AND old.finalized_at_s IS NOT NULL AND old.delete_requested_at_s IS NOT NULL)
+        +(new.removed_at_s IS NULL AND new.finalized_at_s IS NOT NULL AND new.delete_requested_at_s IS NOT NULL)
         WHERE id=1;
 END;
 CREATE TRIGGER download_jobs_counts_delete AFTER DELETE ON download_jobs
 WHEN old.removed_at_s IS NULL
 BEGIN
-    UPDATE download_job_counts SET unfinished=unfinished-(old.terminal_completed_at_s IS NULL),
-        completed=completed-(old.terminal_completed_at_s IS NOT NULL),
-        awaiting_execution=awaiting_execution-(old.terminal_completed_at_s IS NULL AND old.intent='started' AND old.delete_requested_at_s IS NULL
-            AND old.storage_failure_code IS NULL AND old.expected_size_bytes IS NOT NULL AND NOT(old.completed AND NOT old.final_rehash_pending)),
-        delete_requested_unfinished=delete_requested_unfinished-(old.terminal_completed_at_s IS NULL AND old.delete_requested_at_s IS NOT NULL),
-        delete_requested_completed=delete_requested_completed-(old.terminal_completed_at_s IS NOT NULL AND old.delete_requested_at_s IS NOT NULL)
+    UPDATE download_job_counts SET unfinished=unfinished-(old.finalized_at_s IS NULL),
+        completed=completed-(old.finalized_at_s IS NOT NULL),
+        awaiting_execution=awaiting_execution-(old.finalized_at_s IS NULL AND old.intent='started' AND old.delete_requested_at_s IS NULL
+            AND old.storage_failure_code IS NULL AND old.expected_size_bytes IS NOT NULL AND NOT(old.payload_complete AND NOT old.final_rehash_pending)),
+        delete_requested_unfinished=delete_requested_unfinished-(old.finalized_at_s IS NULL AND old.delete_requested_at_s IS NOT NULL),
+        delete_requested_completed=delete_requested_completed-(old.finalized_at_s IS NOT NULL AND old.delete_requested_at_s IS NOT NULL)
         WHERE id=1;
 END;
 
@@ -568,18 +655,26 @@ BEGIN SELECT RAISE(ABORT, 'download job storage is immutable once selected'); EN
 CREATE TRIGGER download_jobs_delivered_history BEFORE UPDATE ON download_jobs
 WHEN old.delivery_state = 'delivered' AND (
     new.delivery_state != 'delivered' OR new.delivered_path_id IS NOT old.delivered_path_id
-    OR new.completed != 1 OR new.final_rehash_pending != 0)
+    OR new.payload_complete != 1 OR new.final_rehash_pending != 0)
 BEGIN SELECT RAISE(ABORT, 'durable download delivery is immutable'); END;
 
 CREATE TRIGGER download_jobs_terminal_history BEFORE UPDATE ON download_jobs
-WHEN old.terminal_completed_at_s IS NOT NULL AND (
-    new.terminal_completed_at_s IS NOT old.terminal_completed_at_s OR new.completed != 1
+WHEN old.finalized_at_s IS NOT NULL AND (
+    new.finalized_at_s IS NOT old.finalized_at_s OR new.payload_complete != 1
     OR new.final_rehash_pending != 0 OR new.delivery_state != 'delivered')
 BEGIN SELECT RAISE(ABORT, 'terminal download completion is immutable'); END;
+
+CREATE TRIGGER known_files_ed2k_hash_immutable BEFORE UPDATE OF ed2k_hash ON known_files
+WHEN new.ed2k_hash IS NOT old.ed2k_hash
+BEGIN SELECT RAISE(ABORT, 'eD2K content hash is immutable'); END;
 
 CREATE TRIGGER known_files_accepted_size_immutable BEFORE UPDATE OF size_bytes ON known_files
 WHEN old.size_bytes IS NOT NULL AND new.size_bytes IS NOT old.size_bytes
 BEGIN SELECT RAISE(ABORT, 'accepted content size is immutable'); END;
+
+CREATE TRIGGER known_files_accepted_aich_root_immutable BEFORE UPDATE OF aich_root ON known_files
+WHEN old.aich_root IS NOT NULL AND new.aich_root IS NOT old.aich_root
+BEGIN SELECT RAISE(ABORT, 'accepted AICH root is immutable'); END;
 
 CREATE INDEX known_files_latest_job_idx ON known_files(latest_download_job_id);
 
@@ -782,36 +877,15 @@ CREATE TABLE servers (
 CREATE UNIQUE INDEX servers_live_endpoint_idx ON servers(address,port) WHERE deleted_at_s IS NULL;
 CREATE INDEX servers_live_id_idx ON servers(id) WHERE deleted_at_s IS NULL;
 
-CREATE TABLE peers (
-    id INTEGER PRIMARY KEY,
-    user_hash BLOB CHECK(user_hash IS NULL OR length(user_hash) = 16),
-    client_id TEXT,
-    user_name TEXT NOT NULL DEFAULT '',
-    client_software TEXT NOT NULL DEFAULT '',
-    client_mod TEXT NOT NULL DEFAULT '',
-    last_address TEXT,
-    last_tcp_port INTEGER CHECK(last_tcp_port IS NULL OR last_tcp_port BETWEEN 1 AND 65535),
-    last_udp_port INTEGER CHECK(last_udp_port IS NULL OR last_udp_port BETWEEN 1 AND 65535),
-    low_id INTEGER NOT NULL DEFAULT 0 CHECK(low_id IN (0, 1)),
-    secure_ident_state TEXT NOT NULL DEFAULT '',
-    -- Verified secure-identification public key bound to this peer on the first
-    -- successful secure-ident verify (eMule CClientCredits abySecureIdent[80] +
-    -- nKeySize, persisted in clients.met). A later verify with a DIFFERENT key
-    -- for the same user hash wipes this peer's credits (anti-takeover,
-    -- ClientCredits.cpp:338-356 CClientCredits::Verified).
-    secure_ident_pubkey BLOB,
-    secure_ident_pubkey_len INTEGER NOT NULL DEFAULT 0 CHECK(secure_ident_pubkey_len BETWEEN 0 AND 80),
-    friend INTEGER NOT NULL DEFAULT 0 CHECK(friend IN (0, 1)),
-    banned INTEGER NOT NULL DEFAULT 0 CHECK(banned IN (0, 1)),
+CREATE TABLE peer_credits (
+    user_hash BLOB PRIMARY KEY NOT NULL CHECK(length(user_hash) = 16 AND user_hash <> zeroblob(16)),
+    -- The first successfully verified secure-ident key is pinned to the credit account.
+    secure_ident_pubkey BLOB CHECK(secure_ident_pubkey IS NULL OR length(secure_ident_pubkey) BETWEEN 1 AND 80),
     uploaded_bytes INTEGER NOT NULL DEFAULT 0 CHECK(uploaded_bytes >= 0),
     downloaded_bytes INTEGER NOT NULL DEFAULT 0 CHECK(downloaded_bytes >= 0),
     first_seen_at_s INTEGER NOT NULL CHECK(first_seen_at_s >= 0),
-    last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0),
-    CHECK((secure_ident_pubkey IS NULL AND secure_ident_pubkey_len = 0)
-          OR (secure_ident_pubkey IS NOT NULL AND length(secure_ident_pubkey) = secure_ident_pubkey_len
-              AND secure_ident_pubkey_len BETWEEN 1 AND 80)),
-    UNIQUE(user_hash)
-) STRICT;
+    last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE download_job_sources (
     id INTEGER PRIMARY KEY,
@@ -821,7 +895,7 @@ CREATE TABLE download_job_sources (
     low_client_id INTEGER CHECK(low_client_id BETWEEN 1 AND 16777215),
     server_ip INTEGER CHECK(server_ip BETWEEN 1 AND 4294967295),
     server_port INTEGER CHECK(server_port BETWEEN 1 AND 65535),
-    user_hash BLOB CHECK(user_hash IS NULL OR length(user_hash) = 16),
+    user_hash BLOB CHECK(user_hash IS NULL OR (length(user_hash) = 16 AND user_hash <> zeroblob(16))),
     connect_options INTEGER CHECK(connect_options IS NULL OR connect_options BETWEEN 0 AND 255),
     file_comment TEXT NOT NULL DEFAULT '',
     file_rating INTEGER NOT NULL DEFAULT 0 CHECK(file_rating BETWEEN 0 AND 255),
@@ -854,7 +928,7 @@ CREATE TABLE download_job_source_availability (
     source_id INTEGER NOT NULL,
     execution_generation INTEGER NOT NULL CHECK(execution_generation >= 0),
     session_id BLOB NOT NULL CHECK(length(session_id) = 16),
-    observed_user_hash BLOB NOT NULL CHECK(length(observed_user_hash) = 16),
+    observed_user_hash BLOB NOT NULL CHECK(length(observed_user_hash) = 16 AND observed_user_hash <> zeroblob(16)),
     file_size_bytes INTEGER NOT NULL CHECK(file_size_bytes > 0),
     part_count INTEGER NOT NULL CHECK(part_count BETWEEN 1 AND 65534),
     part_status BLOB NOT NULL CHECK(length(part_status) = (part_count + 7) / 8),
@@ -869,7 +943,7 @@ CREATE TABLE download_job_file_name_observations (
     job_id INTEGER NOT NULL REFERENCES download_jobs(id) ON DELETE CASCADE,
     source_ip TEXT,
     source_tcp_port INTEGER CHECK(source_tcp_port IS NULL OR source_tcp_port BETWEEN 1 AND 65535),
-    user_hash BLOB CHECK(user_hash IS NULL OR length(user_hash) = 16),
+    user_hash BLOB CHECK(user_hash IS NULL OR (length(user_hash) = 16 AND user_hash <> zeroblob(16))),
     client_software TEXT NOT NULL DEFAULT '',
     origin TEXT NOT NULL,
     reporter_endpoint TEXT,
@@ -937,7 +1011,7 @@ CREATE TABLE kad_keyword_publishes (
     ed2k_hash BLOB NOT NULL CHECK(length(ed2k_hash) = 16),
     known_file_id INTEGER REFERENCES known_files(id) ON DELETE SET NULL,
     raw_tags BLOB NOT NULL,
-    publisher_names BLOB NOT NULL DEFAULT X'' CHECK(length(publisher_names) <= 104601),
+    publisher_observations BLOB NOT NULL DEFAULT X'' CHECK(length(publisher_observations) <= 106701),
     load INTEGER CHECK(load IS NULL OR load BETWEEN 0 AND 255),
     valid INTEGER NOT NULL DEFAULT 1 CHECK(valid IN (0, 1)),
     observed_at_s INTEGER NOT NULL CHECK(observed_at_s >= 0),
@@ -978,8 +1052,18 @@ CREATE TABLE kad_outbound_publish_schedule (
     keyword TEXT NOT NULL DEFAULT '',
     published_at_s INTEGER NOT NULL CHECK(published_at_s >= 0),
     updated_at_s INTEGER NOT NULL CHECK(updated_at_s >= 0),
+    -- Measure UTF-8 bytes so leading NULs count the same way here and in Rust.
+    CHECK((publish_kind = 'keyword') = (length(CAST(keyword AS BLOB)) > 0)),
     PRIMARY KEY(ed2k_hash, publish_kind, keyword)
 ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE kad_keyword_load_deferrals (
+    target_node_id BLOB NOT NULL PRIMARY KEY CHECK(length(target_node_id) = 16),
+    deferred_until_s INTEGER NOT NULL CHECK(deferred_until_s > 0)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX kad_keyword_load_deferrals_expiry_idx
+ON kad_keyword_load_deferrals(deferred_until_s, target_node_id);
 
 -- Remote evidence never references session membership or accepted local identity.
 CREATE TABLE content_claims (
@@ -1053,6 +1137,7 @@ CREATE TABLE search_sessions (
     updated_at_s INTEGER NOT NULL CHECK(updated_at_s >= 0),
     result_count INTEGER NOT NULL DEFAULT 0 CHECK(result_count >= 0),
     completed_at_s INTEGER CHECK(completed_at_s IS NULL OR completed_at_s >= 0),
+    CHECK((status = 'completed') = (completed_at_s IS NOT NULL)),
     CHECK(min_size_bytes IS NULL OR max_size_bytes IS NULL OR min_size_bytes <= max_size_bytes),
     CHECK(parent_search_id IS NULL OR parent_search_id < id)
 ) STRICT;

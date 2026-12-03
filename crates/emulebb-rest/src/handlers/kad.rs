@@ -14,11 +14,7 @@ use serde_json::json;
 use crate::handlers::prelude::*;
 
 pub(crate) async fn kad(State(state): State<RestState>) -> impl IntoResponse {
-    api_ok(kad_response(
-        &state.core.status().await.kad,
-        state.core.network_binding_status().as_ref(),
-        &state.core.vpn_guard_status(),
-    ))
+    api_ok(kad_document(&state.core, &state.core.status().await.kad).await)
 }
 
 pub(crate) async fn kad_nodes(
@@ -37,24 +33,18 @@ pub(crate) async fn kad_nodes(
 
 pub(crate) async fn kad_start(State(state): State<RestState>) -> impl IntoResponse {
     match state.core.start_kad().await {
-        Ok(_) => api_ok(kad_response(
-            &state.core.status().await.kad,
-            state.core.network_binding_status().as_ref(),
-            &state.core.vpn_guard_status(),
-        ))
-        .into_response(),
+        Ok(_) => {
+            api_ok(kad_document(&state.core, &state.core.status().await.kad).await).into_response()
+        }
         Err(error) => super::persistence::persistence_error(error),
     }
 }
 
 pub(crate) async fn kad_stop(State(state): State<RestState>) -> impl IntoResponse {
     match state.core.stop_kad().await {
-        Ok(_) => api_ok(kad_response(
-            &state.core.status().await.kad,
-            state.core.network_binding_status().as_ref(),
-            &state.core.vpn_guard_status(),
-        ))
-        .into_response(),
+        Ok(_) => {
+            api_ok(kad_document(&state.core, &state.core.status().await.kad).await).into_response()
+        }
         Err(error) => super::persistence::persistence_error(error),
     }
 }
@@ -72,7 +62,7 @@ pub(crate) async fn kad_import_nodes_url(
         Ok(true) => api_ok(json!({ "ok": true, "imported": true })).into_response(),
         Ok(false) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "EMULE_ERROR",
+            ErrorCode::EmuleError,
             "failed to update nodes.dat from URL",
         )
         .into_response(),
@@ -92,7 +82,7 @@ pub(crate) async fn kad_bootstrap(
     if address.is_empty() {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "address must not be empty",
         )
         .into_response();
@@ -100,26 +90,19 @@ pub(crate) async fn kad_bootstrap(
     if request.port == 0 {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "INVALID_ARGUMENT",
+            ErrorCode::InvalidArgument,
             "port must be between 1 and 65535",
         )
         .into_response();
     }
     match state.core.bootstrap_kad(&address, request.port).await {
-        Ok(_) => api_ok(kad_response(
-            &state.core.status().await.kad,
-            state.core.network_binding_status().as_ref(),
-            &state.core.vpn_guard_status(),
-        ))
-        .into_response(),
+        Ok(_) => {
+            api_ok(kad_document(&state.core, &state.core.status().await.kad).await).into_response()
+        }
         Err(error) => super::persistence::persistence_error(error),
     }
 }
 
 pub(crate) async fn kad_recheck_firewall(State(state): State<RestState>) -> impl IntoResponse {
-    api_ok(kad_response(
-        &state.core.recheck_kad_firewall().await,
-        state.core.network_binding_status().as_ref(),
-        &state.core.vpn_guard_status(),
-    ))
+    api_ok(kad_document(&state.core, &state.core.recheck_kad_firewall().await).await)
 }

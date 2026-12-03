@@ -1,0 +1,408 @@
+//! Typed local listeners, route status, and current reachability evidence.
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::{Arc, atomic::Ordering},
+};
+
+use chrono::Utc;
+use emulebb_ed2k::{
+    MappingLeaseKind, NatBackend, NatStatusSnapshot, TransportProtocol,
+    kad_firewall::UdpPeerVerification, reachability::ReachabilitySnapshot,
+};
+use serde::Serialize;
+
+use crate::EmulebbCore;
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkReadiness {
+    #[default]
+    Disabled,
+    WaitingForBinding,
+    BlockedByVpnGuard,
+    Starting,
+    Stopped,
+    Ready,
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ed2kServerVerdict {
+    #[default]
+    Unknown,
+    HighId,
+    LowId,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicIpObservationSource {
+    Ed2kServer,
+    Stun,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicIpObservation {
+    pub source: PublicIpObservationSource,
+    pub public_ip: Ipv4Addr,
+    pub observed_at_unix_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkEgressDiagnostics {
+    pub ed2k_server: Option<PublicIpObservation>,
+    pub stun: Option<PublicIpObservation>,
+}
+
+impl NetworkEgressDiagnostics {
+    fn from_reachability(reachability: ReachabilitySnapshot) -> Self {
+        Self {
+            ed2k_server: reachability
+                .server_public_ip_observation()
+                .map(|observation| PublicIpObservation {
+                    source: PublicIpObservationSource::Ed2kServer,
+                    public_ip: observation.address,
+                    observed_at_unix_secs: observation.observed_at_unix_secs,
+                }),
+            stun: reachability
+                .stun_public_ip_observation()
+                .map(|observation| PublicIpObservation {
+                    source: PublicIpObservationSource::Stun,
+                    public_ip: observation.address,
+                    observed_at_unix_secs: observation.observed_at_unix_secs,
+                }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointRole {
+    Ed2kPeerTcp,
+    KadUdp,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayGrantDiagnostics {
+    pub backend: NatBackend,
+    pub external_address: SocketAddr,
+    pub lease_kind: MappingLeaseKind,
+    pub lease_expires_in_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum InboundDiagnostics {
+    #[default]
+    Unknown,
+    PeerVerified {
+        external_address: SocketAddr,
+        observed_at_unix_secs: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointDiagnostics {
+    pub role: EndpointRole,
+    pub local_address: SocketAddr,
+    pub advertised_port: u16,
+    pub gateway_grant: Option<GatewayGrantDiagnostics>,
+    pub inbound: InboundDiagnostics,
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkDiagnostics {
+    pub readiness: NetworkReadiness,
+    pub egress: NetworkEgressDiagnostics,
+    pub ed2k_server_verdict: Ed2kServerVerdict,
+    pub endpoints: Vec<EndpointDiagnostics>,
+}
+
+/// Actual local socket addresses sampled once at runtime installation.
+#[derive(Clone, Copy)]
+pub(crate) struct NetworkLocalEndpoints {
+    pub ed2k_peer_tcp: SocketAddr,
+    pub kad_udp: SocketAddr,
+}
+
+impl EmulebbCore {
+    /// Return current network diagnostics without waiting on router I/O.
+    pub async fn network_diagnostics(&self) -> NetworkDiagnostics {
+        if self.ed2k_network.is_none() {
+            return NetworkDiagnostics::default();
+        }
+        {
+            let state = self.state.lock().await;
+            let enabled = &state.settings.values().network;
+            if !enabled.ed2k_enabled && !enabled.kad_enabled {
+                return NetworkDiagnostics::default();
+            }
+        }
+        let inactive = self.inactive_network_readiness();
+        if matches!(
+            inactive,
+            NetworkReadiness::WaitingForBinding | NetworkReadiness::BlockedByVpnGuard
+        ) {
+            return NetworkDiagnostics {
+                readiness: inactive,
+                ..Default::default()
+            };
+        }
+
+        let (local, dht, firewall, nat, server, server_control, shutdown) = {
+            let runtime = self.ed2k_runtime.lock().await;
+            let Some(runtime) = runtime.as_ref() else {
+                return NetworkDiagnostics {
+                    readiness: self.inactive_network_readiness(),
+                    ..Default::default()
+                };
+            };
+            (
+                runtime.local_endpoints,
+                runtime.dht.clone(),
+                Arc::clone(&runtime.kad_firewall),
+                Arc::clone(&runtime.nat),
+                Arc::clone(&runtime.server_state),
+                runtime.server_control.clone(),
+                Arc::clone(&runtime.shutdown),
+            )
+        };
+
+        let nat = nat.status().await.snapshot();
+        let peer_verification = {
+            let firewall = firewall.lock().await;
+            if dht.is_running() {
+                firewall.current_udp_peer_verification(dht.udp_probe_binding(), Utc::now())
+            } else {
+                None
+            }
+        };
+        let (server_connected, server_verdict, reachability) = {
+            let state = server.read().await;
+            let connected = server_control.is_enabled() && state.connected;
+            let verdict = match connected.then(|| state.tcp_firewalled()).flatten() {
+                Some(false) => Ed2kServerVerdict::HighId,
+                Some(true) => Ed2kServerVerdict::LowId,
+                None => Ed2kServerVerdict::Unknown,
+            };
+            (connected, verdict, self.ed2k_reachability.snapshot())
+        };
+        let inactive = self.inactive_network_readiness();
+        if shutdown.load(Ordering::Acquire)
+            || matches!(
+                inactive,
+                NetworkReadiness::WaitingForBinding | NetworkReadiness::BlockedByVpnGuard
+            )
+        {
+            return NetworkDiagnostics {
+                readiness: inactive,
+                ..Default::default()
+            };
+        }
+
+        let endpoints = local.map_or_else(Vec::new, |local| {
+            let peer_verification = peer_verification
+                .filter(|proof| dht.is_running() && proof.matches_binding(dht.udp_probe_binding()));
+            vec![
+                endpoint_diagnostics(
+                    EndpointRole::Ed2kPeerTcp,
+                    local.ed2k_peer_tcp,
+                    reachability,
+                    &nat,
+                    None,
+                ),
+                endpoint_diagnostics(
+                    EndpointRole::KadUdp,
+                    local.kad_udp,
+                    reachability,
+                    &nat,
+                    peer_verification,
+                ),
+            ]
+        });
+        let mut egress = NetworkEgressDiagnostics::from_reachability(reachability);
+        if !server_connected {
+            egress.ed2k_server = None;
+        }
+        NetworkDiagnostics {
+            readiness: NetworkReadiness::Ready,
+            egress,
+            ed2k_server_verdict: server_verdict,
+            endpoints,
+        }
+    }
+
+    fn inactive_network_readiness(&self) -> NetworkReadiness {
+        let guard = self.vpn_guard_status();
+        if self.admitted_ed2k_network().is_none() {
+            NetworkReadiness::WaitingForBinding
+        } else if guard.mode.is_blocking() && guard.startup_blocked {
+            NetworkReadiness::BlockedByVpnGuard
+        } else if self.p2p_start_is_pending() {
+            NetworkReadiness::Starting
+        } else {
+            NetworkReadiness::Stopped
+        }
+    }
+}
+
+fn endpoint_diagnostics(
+    role: EndpointRole,
+    local_address: SocketAddr,
+    reachability: ReachabilitySnapshot,
+    nat: &NatStatusSnapshot,
+    peer_verification: Option<UdpPeerVerification>,
+) -> EndpointDiagnostics {
+    let (protocol, advertised_port) = match role {
+        EndpointRole::Ed2kPeerTcp => (
+            TransportProtocol::Tcp,
+            reachability.advertised_tcp_port(local_address.port()),
+        ),
+        EndpointRole::KadUdp => (
+            TransportProtocol::Udp,
+            reachability.advertised_udp_port(local_address.port()),
+        ),
+    };
+    let gateway_grant = nat
+        .mappings
+        .iter()
+        .find(|mapping| {
+            mapping.protocol == protocol
+                && mapping.local_addr == local_address
+                && mapping.external_addr.port() != 0
+        })
+        .map(|mapping| GatewayGrantDiagnostics {
+            backend: mapping.backend,
+            external_address: mapping.external_addr,
+            lease_kind: mapping.lease_kind,
+            lease_expires_in_secs: mapping.lease_expires_in_secs,
+        });
+
+    let mut inbound = InboundDiagnostics::Unknown;
+    if role == EndpointRole::KadUdp
+        && let Some(proof) = peer_verification
+        && reachability.public_ip() == Some(*proof.external_address.ip())
+        && advertised_port == proof.external_address.port()
+        && let Ok(observed_at_unix_secs) = u64::try_from(proof.observed_at.timestamp())
+    {
+        inbound = InboundDiagnostics::PeerVerified {
+            external_address: SocketAddr::V4(proof.external_address),
+            observed_at_unix_secs,
+        };
+    }
+    EndpointDiagnostics {
+        role,
+        local_address,
+        advertised_port,
+        gateway_grant,
+        inbound,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emulebb_ed2k::{
+        MappedEndpoint, MappingLease, NatStatus, ReachabilityRuntimeAuthority,
+        kad_firewall::{FirewallUdpPacketOutcome, KadFirewallState},
+    };
+
+    #[test]
+    fn default_diagnostics_do_not_invent_endpoint_or_egress_evidence() {
+        let json = serde_json::to_value(NetworkDiagnostics::default()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "readiness": "disabled",
+                "egress": {"ed2kServer": null, "stun": null},
+                "ed2kServerVerdict": "unknown",
+                "endpoints": [],
+            })
+        );
+    }
+
+    #[test]
+    fn gateway_grants_and_peer_proof_are_matched_to_the_advertised_endpoint() {
+        let public_ip = Ipv4Addr::new(198, 51, 100, 10);
+        let helper = "203.0.113.21".parse().unwrap();
+        let local_address = "192.0.2.2:4672".parse().unwrap();
+        let external_address = SocketAddr::from((public_ip, 4987));
+        let authority = ReachabilityRuntimeAuthority::new();
+        let runtime = authority.begin_runtime();
+        let writer = runtime.writer();
+        writer.set_fallback_public_ip(public_ip);
+        writer.set_peer_confirmed_udp_port(4987);
+        let reachability = authority.reader();
+        let now = Utc::now();
+        let mut firewall = KadFirewallState::default();
+        assert!(firewall.begin_udp_check_for_binding(
+            [helper],
+            [4672, 4987],
+            now,
+            (Some(public_ip), 3)
+        ));
+        assert!(matches!(
+            firewall.record_firewall_udp_packet(helper, 0, 4987, now),
+            FirewallUdpPacketOutcome::Open(_)
+        ));
+        let proof = firewall.current_udp_peer_verification((Some(public_ip), 3), now);
+        assert!(proof.is_some());
+        assert!(
+            firewall
+                .current_udp_peer_verification((Some(public_ip), 4), now)
+                .is_none()
+        );
+        assert!(
+            firewall
+                .current_udp_peer_verification((Some(Ipv4Addr::LOCALHOST), 3), now)
+                .is_none()
+        );
+
+        let mut nat = NatStatus {
+            mappings: vec![MappedEndpoint {
+                name: "kad_udp".into(),
+                protocol: TransportProtocol::Udp,
+                local_addr: "192.0.2.99:4672".parse().unwrap(),
+                external_addr: external_address,
+                lease: MappingLease::Permanent,
+                backend: NatBackend::Upnp,
+            }],
+            ..Default::default()
+        };
+        let endpoint = endpoint_diagnostics(
+            EndpointRole::KadUdp,
+            local_address,
+            reachability.snapshot(),
+            &nat.snapshot(),
+            proof,
+        );
+        assert!(endpoint.gateway_grant.is_none());
+        assert_eq!(endpoint.advertised_port, 4987);
+        let inbound = serde_json::to_value(endpoint.inbound).unwrap();
+        assert_eq!(inbound["status"], "peer_verified");
+        assert_eq!(inbound["externalAddress"], "198.51.100.10:4987");
+        assert_eq!(inbound["observedAtUnixSecs"], now.timestamp());
+
+        nat.mappings[0].local_addr = local_address;
+        writer.clear_peer_confirmed_udp_port();
+        let endpoint = endpoint_diagnostics(
+            EndpointRole::KadUdp,
+            local_address,
+            reachability.snapshot(),
+            &nat.snapshot(),
+            proof,
+        );
+        assert!(endpoint.gateway_grant.is_some());
+        assert_eq!(endpoint.inbound, InboundDiagnostics::Unknown);
+    }
+}

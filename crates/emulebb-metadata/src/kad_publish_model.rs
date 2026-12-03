@@ -5,6 +5,17 @@ pub struct MetadataKadPublishCache {
     pub note_publishes: Vec<MetadataKadNotePublish>,
 }
 
+/// Seven days at one keyword start per two seconds, plus the boundary start
+/// and up to three earlier keyword publishes already in flight.
+pub const KAD_KEYWORD_LOAD_DEFERRAL_LIMIT: usize = 302_404;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataKadKeywordLoadDeferral {
+    /// Canonical big-endian Kad target bytes.
+    pub target_node_id: [u8; 16],
+    pub deferred_until_s: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MetadataKadOutboundPublishSchedule {
     pub publishes: Vec<MetadataKadOutboundPublish>,
@@ -13,38 +24,55 @@ pub struct MetadataKadOutboundPublishSchedule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataKadOutboundPublish {
     pub file_hash: String,
-    pub publish_kind: MetadataKadOutboundPublishKind,
-    pub keyword: String,
+    pub key: MetadataKadOutboundPublishKey,
     pub published_at_s: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetadataKadOutboundPublishKind {
-    Keyword,
+/// Nonempty keyword text within an outbound publication key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataKadOutboundKeyword(String);
+
+impl MetadataKadOutboundKeyword {
+    pub fn new(value: impl Into<String>) -> Option<Self> {
+        let value = value.into();
+        (!value.is_empty()).then_some(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The publication clock identity within a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataKadOutboundPublishKey {
+    Keyword(MetadataKadOutboundKeyword),
     Source,
     Notes,
 }
 
-impl MetadataKadOutboundPublishKind {
-    pub fn as_str(self) -> &'static str {
+impl MetadataKadOutboundPublishKey {
+    const KEYWORD: &'static str = "keyword";
+    const SOURCE: &'static str = "source";
+    const NOTES: &'static str = "notes";
+
+    pub fn kind(&self) -> &'static str {
+        self.storage_parts().0
+    }
+
+    pub(crate) fn storage_parts(&self) -> (&'static str, &str) {
         match self {
-            Self::Keyword => "keyword",
-            Self::Source => "source",
-            Self::Notes => "notes",
+            Self::Keyword(keyword) => (Self::KEYWORD, keyword.as_str()),
+            Self::Source => (Self::SOURCE, ""),
+            Self::Notes => (Self::NOTES, ""),
         }
     }
 
-    // Inherent token parser returning Option, deliberately not the Result-based
-    // `std::str::FromStr` trait (the trait shape does not fit this enum mapping).
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "domain conversion has custom semantics"
-    )]
-    pub fn from_str(value: &str) -> Option<Self> {
-        match value {
-            "keyword" => Some(Self::Keyword),
-            "source" => Some(Self::Source),
-            "notes" => Some(Self::Notes),
+    pub(crate) fn from_storage_parts(kind: &str, keyword: String) -> Option<Self> {
+        match kind {
+            Self::KEYWORD => MetadataKadOutboundKeyword::new(keyword).map(Self::Keyword),
+            Self::SOURCE if keyword.is_empty() => Some(Self::Source),
+            Self::NOTES if keyword.is_empty() => Some(Self::Notes),
             _ => None,
         }
     }
@@ -57,7 +85,7 @@ pub struct MetadataKadKeywordPublish {
     pub target_node_id: String,
     pub file_hash: String,
     pub raw_tags: Vec<u8>,
-    pub publisher_names: Vec<u8>,
+    pub publisher_observations: Vec<u8>,
     pub load: Option<u8>,
     pub observed_at_s: i64,
 }
@@ -84,4 +112,116 @@ pub struct MetadataKadNotePublish {
     pub raw_tags: Vec<u8>,
     pub load: Option<u8>,
     pub observed_at_s: i64,
+}
+
+/// An inbound Kad publication table reconciled independently by row ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataKadPublishFamily {
+    Keyword,
+    Source,
+    Note,
+}
+
+/// Exact SQLite row identity for an inbound Kad publication.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MetadataKadPublishKey {
+    Keyword {
+        target_node_id: String,
+        file_hash: String,
+        size_bytes: u64,
+    },
+    Source {
+        target_node_id: String,
+        source_ip: String,
+        source_tcp_port: u16,
+        source_udp_port: u16,
+    },
+    Note {
+        target_node_id: String,
+        publisher_id: String,
+        publisher_ip: String,
+    },
+}
+
+impl MetadataKadPublishKey {
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Keyword {
+                target_node_id,
+                file_hash,
+                ..
+            } => target_node_id.capacity() + file_hash.capacity(),
+            Self::Source {
+                target_node_id,
+                source_ip,
+                ..
+            } => target_node_id.capacity() + source_ip.capacity(),
+            Self::Note {
+                target_node_id,
+                publisher_id,
+                publisher_ip,
+            } => target_node_id.capacity() + publisher_id.capacity() + publisher_ip.capacity(),
+        }
+    }
+}
+
+/// An ordered cache mutation, including the prior physical key of a replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataKadPublishChange {
+    UpsertKeyword(MetadataKadKeywordPublish),
+    UpsertSource(MetadataKadSourcePublish),
+    UpsertNote(MetadataKadNotePublish),
+    Delete(MetadataKadPublishKey),
+    ReplaceSource {
+        previous: MetadataKadPublishKey,
+        publish: MetadataKadSourcePublish,
+    },
+    ReplaceNote {
+        previous: MetadataKadPublishKey,
+        publish: MetadataKadNotePublish,
+    },
+}
+
+impl MetadataKadPublishChange {
+    /// Retained bytes for this change, including its inline size and owned capacity.
+    pub fn payload_bytes(&self) -> usize {
+        let allocated = match self {
+            Self::UpsertKeyword(publish) => {
+                publish.target_node_id.capacity()
+                    + publish.file_hash.capacity()
+                    + publish.raw_tags.capacity()
+                    + publish.publisher_observations.capacity()
+            }
+            Self::UpsertSource(publish) => publish.allocated_bytes(),
+            Self::UpsertNote(publish) => publish.allocated_bytes(),
+            Self::Delete(key) => key.allocated_bytes(),
+            Self::ReplaceSource { previous, publish } => {
+                previous.allocated_bytes() + publish.allocated_bytes()
+            }
+            Self::ReplaceNote { previous, publish } => {
+                previous.allocated_bytes() + publish.allocated_bytes()
+            }
+        };
+        std::mem::size_of::<Self>() + allocated
+    }
+}
+
+impl MetadataKadSourcePublish {
+    fn allocated_bytes(&self) -> usize {
+        self.target_node_id.capacity()
+            + self.publisher_id.capacity()
+            + self.file_hash.capacity()
+            + self.source_ip.capacity()
+            + self.raw_tags.capacity()
+    }
+}
+
+impl MetadataKadNotePublish {
+    fn allocated_bytes(&self) -> usize {
+        self.target_node_id.capacity()
+            + self.publisher_id.capacity()
+            + self.publisher_ip.capacity()
+            + self.file_hash.as_ref().map_or(0, String::capacity)
+            + self.raw_tags.capacity()
+    }
 }

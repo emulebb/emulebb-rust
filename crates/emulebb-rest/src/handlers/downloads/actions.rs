@@ -1,4 +1,5 @@
 use super::*;
+use crate::ErrorCode;
 use emulebb_core::{DownloadAction, DownloadChange, DownloadControlError};
 
 #[derive(Deserialize)]
@@ -23,11 +24,11 @@ struct Outcome {
 }
 #[derive(Serialize)]
 struct Failure {
-    code: &'static str,
+    code: ErrorCode,
     message: &'static str,
     details: serde_json::Value,
 }
-fn failure(id: String, status: StatusCode, code: &'static str, message: &'static str) -> Outcome {
+fn failure(id: String, status: StatusCode, code: ErrorCode, message: &'static str) -> Outcome {
     Outcome {
         id,
         status: "failed",
@@ -84,37 +85,40 @@ async fn apply(state: RestState, action: DownloadAction, ids: Vec<String>) -> Re
                             http_status: 200,
                             error: None,
                         },
-                        Ok(DownloadChange::NotFound) => {
-                            failure(id, StatusCode::NOT_FOUND, "NOT_FOUND", "download not found")
-                        }
+                        Ok(DownloadChange::NotFound) => failure(
+                            id,
+                            StatusCode::NOT_FOUND,
+                            ErrorCode::NotFound,
+                            "download not found",
+                        ),
                         Err(DownloadControlError::Completed) => failure(
                             id,
                             StatusCode::CONFLICT,
-                            "DOWNLOAD_COMPLETED",
+                            ErrorCode::DownloadCompleted,
                             "completed download cannot be started again",
                         ),
                         Err(DownloadControlError::Unavailable) => failure(
                             id,
                             StatusCode::SERVICE_UNAVAILABLE,
-                            "DOWNLOAD_UNAVAILABLE",
+                            ErrorCode::DownloadUnavailable,
                             "download control is temporarily unavailable",
                         ),
                         Err(DownloadControlError::Failed) => failure(
                             id,
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            "DOWNLOAD_FAILED",
+                            ErrorCode::DownloadFailed,
                             "download control failed",
                         ),
                         Err(DownloadControlError::OutputMissing) => failure(
                             id,
                             StatusCode::CONFLICT,
-                            "OUTPUT_MISSING",
+                            ErrorCode::OutputMissing,
                             "completed output is missing",
                         ),
                         Err(DownloadControlError::OutputDamaged) => failure(
                             id,
                             StatusCode::CONFLICT,
-                            "OUTPUT_DAMAGED",
+                            ErrorCode::OutputDamaged,
                             "completed output failed verification",
                         ),
                     }

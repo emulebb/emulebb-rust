@@ -88,12 +88,20 @@ impl MetadataStore {
 
     /// Commit an accepted import set together. Callers reserve ID output and
     /// one bounded row workspace; full rich records are never collected.
+    /// Pending-only imports preserve an operator's existing server list.
     pub fn import_server_resources(
         &self,
         entries: impl IntoIterator<Item = MetadataServerImport>,
+        pending_only: bool,
     ) -> Result<Vec<i64>> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if pending_only
+            && Self::discovery_status_on(&transaction, crate::DiscoveryDomain::Servers)?
+                == crate::DiscoveryInitializationStatus::Initialized
+        {
+            return Ok(Vec::new());
+        }
         let mut ids = Vec::new();
         for input in entries {
             ids.push(import_server_in_transaction(&transaction, &input)?.id);

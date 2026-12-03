@@ -95,23 +95,65 @@ impl RoutingBin {
                 // newly authenticated non-zero key with the new binding may
                 // replace the stale one.
                 let same_binding = stored.udp_key_ip == contact.udp_key_ip;
-                if contact.udp_key == KadUdpKey::ZERO
-                    || (same_binding && contact.udp_key != stored.udp_key)
+                if (same_binding && contact.udp_key != stored.udp_key)
+                    || (!contact.received_hello_packet && contact.udp_key == KadUdpKey::ZERO)
                 {
+                    return Err(RoutingError::SenderKeyMismatch);
+                }
+            }
+
+            if contact.received_hello_packet {
+                if stored.received_hello_packet && (2..6).contains(&stored.kad_version) {
+                    if (
+                        stored.ip,
+                        stored.udp_port,
+                        stored.tcp_port,
+                        stored.kad_version,
+                    ) != (
+                        contact.ip,
+                        contact.udp_port,
+                        contact.tcp_port,
+                        contact.kad_version,
+                    ) {
+                        return Err(RoutingError::LegacyHelloChanged);
+                    }
+                    self.contacts[pos].mark_alive();
+                    self.refresh(&contact.id);
                     return Ok(false);
+                }
+                if contact.kad_version < stored.kad_version {
+                    return Err(RoutingError::HelloVersionRegression);
                 }
             }
 
             let existing = &mut self.contacts[pos];
+            if existing.ip != contact.ip {
+                // WHY: After an address change only fresh proof for the new IP counts.
+                existing.verified = contact.verified;
+            } else {
+                existing.verified |= contact.verified;
+            }
             existing.ip = contact.ip;
             existing.udp_port = contact.udp_port;
             existing.tcp_port = contact.tcp_port;
             existing.kad_version = existing.kad_version.max(contact.kad_version);
-            if contact.udp_key != KadUdpKey::ZERO {
+            if contact.udp_key != KadUdpKey::ZERO || contact.received_hello_packet {
                 existing.udp_key = contact.udp_key;
-                existing.udp_key_ip = contact.udp_key_ip;
+                existing.udp_key_ip = contact
+                    .udp_key_ip
+                    .filter(|_| contact.udp_key != KadUdpKey::ZERO);
             }
             existing.last_seen = contact.last_seen;
+            if contact.received_hello_packet {
+                // WHY: A direct HELLO that passes the sender-key check restores
+                // liveness. Referrals cannot keep an unresponsive contact eligible.
+                existing.received_hello_packet = true;
+                existing.hello_source_udp_port = contact.hello_source_udp_port;
+                existing.udp_firewalled = contact.udp_firewalled;
+                existing.tcp_firewalled = contact.tcp_firewalled;
+                existing.requests_hello_res_ack = contact.requests_hello_res_ack;
+                existing.mark_alive();
+            }
             // Move to back (most recently seen)
             let c = self.contacts.remove(pos).expect("position valid");
             self.contacts.push_back(c);
@@ -288,6 +330,7 @@ mod tests {
         let mut seeded = make_contact(1, "1.2.3.4".parse().unwrap());
         seeded.kad_version = 10;
         seeded.udp_key = KadUdpKey::new(0xAABB_CCDD);
+        seeded.verified = true;
         assert!(bin.try_add(seeded).unwrap());
 
         // A legitimate re-HELLO from the same peer carries the SAME sender key,
@@ -295,11 +338,39 @@ mod tests {
         let mut refreshed = make_contact(1, "1.2.3.6".parse().unwrap());
         refreshed.kad_version = 11;
         refreshed.udp_key = KadUdpKey::new(0xAABB_CCDD);
+        refreshed.received_hello_packet = true;
         assert!(!bin.try_add(refreshed).unwrap());
 
         assert_eq!(bin.contacts[0].ip, "1.2.3.6".parse::<Ipv4Addr>().unwrap());
         assert_eq!(bin.contacts[0].kad_version, 11);
         assert_eq!(bin.contacts[0].udp_key, KadUdpKey::new(0xAABB_CCDD));
+        assert!(!bin.contacts[0].verified);
+    }
+
+    #[test]
+    fn verified_hello_promotes_existing_contact_and_verification_follows_its_ip() {
+        let mut bin = RoutingBin::new();
+        let referral = make_contact(1, "1.2.3.4".parse().unwrap());
+        assert!(bin.try_add(referral.clone()).unwrap());
+
+        let mut hello = referral;
+        hello.received_hello_packet = true;
+        hello.verified = true;
+        assert!(!bin.try_add(hello.clone()).unwrap());
+        assert!(bin.contacts[0].verified);
+
+        hello.verified = false;
+        assert!(!bin.try_add(hello.clone()).unwrap());
+        assert!(bin.contacts[0].verified);
+
+        hello.ip = "1.2.3.5".parse().unwrap();
+        assert!(!bin.try_add(hello.clone()).unwrap());
+        assert!(!bin.contacts[0].verified);
+
+        hello.ip = "1.2.3.6".parse().unwrap();
+        hello.verified = true;
+        assert!(!bin.try_add(hello).unwrap());
+        assert!(bin.contacts[0].verified);
     }
 
     #[test]
@@ -316,7 +387,10 @@ mod tests {
         let mut thin = make_contact(1, "1.2.3.5".parse().unwrap());
         thin.kad_version = 2;
         thin.udp_key = KadUdpKey::ZERO;
-        assert!(!bin.try_add(thin).unwrap());
+        assert!(matches!(
+            bin.try_add(thin),
+            Err(RoutingError::SenderKeyMismatch)
+        ));
         assert_eq!(bin.contacts[0].ip, "1.2.3.4".parse::<Ipv4Addr>().unwrap());
         assert_eq!(bin.contacts[0].kad_version, 10);
         assert_eq!(bin.contacts[0].udp_key, KadUdpKey::new(0xAABB_CCDD));
@@ -325,7 +399,10 @@ mod tests {
         let mut hijack = make_contact(1, "1.2.3.6".parse().unwrap());
         hijack.kad_version = 11;
         hijack.udp_key = KadUdpKey::new(0x1122_3344);
-        assert!(!bin.try_add(hijack).unwrap());
+        assert!(matches!(
+            bin.try_add(hijack),
+            Err(RoutingError::SenderKeyMismatch)
+        ));
         assert_eq!(bin.contacts[0].ip, "1.2.3.4".parse::<Ipv4Addr>().unwrap());
         assert_eq!(bin.contacts[0].udp_key, KadUdpKey::new(0xAABB_CCDD));
     }
@@ -343,6 +420,25 @@ mod tests {
         assert!(!bin.try_add(learned).unwrap());
         assert_eq!(bin.contacts[0].ip, "1.2.3.5".parse::<Ipv4Addr>().unwrap());
         assert_eq!(bin.contacts[0].udp_key, KadUdpKey::new(0xDEAD_BEEF));
+    }
+
+    #[test]
+    fn confirmed_legacy_hello_can_only_refresh_liveness() {
+        let mut bin = RoutingBin::new();
+        let mut hello = make_contact(1, "1.2.3.4".parse().unwrap());
+        hello.kad_version = 5;
+        hello.received_hello_packet = true;
+        hello.mark_dead();
+        assert!(bin.try_add(hello.clone()).unwrap());
+
+        assert!(!bin.try_add(hello.clone()).unwrap());
+        assert_ne!(bin.contacts[0].probe_type, crate::CONTACT_TYPE_DEAD);
+        hello.udp_port += 1;
+        assert!(matches!(
+            bin.try_add(hello),
+            Err(RoutingError::LegacyHelloChanged)
+        ));
+        assert_eq!(bin.contacts[0].udp_port, 4672);
     }
 
     #[test]

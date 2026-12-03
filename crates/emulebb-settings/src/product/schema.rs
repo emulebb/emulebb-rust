@@ -40,6 +40,14 @@ pub fn settings_schemas() -> Value {
     patch["description"] = json!(
         "Atomic settings edit. At least one leaf must be set or reset. Set/reset must not overlap. The complete edited candidate must validate; any failure saves nothing."
     );
+    let validation_issue = object_schema(
+        [
+            ("key", keys.clone()),
+            ("code", json!({"type":"string","enum":ValidationCode::ALL})),
+            ("message", json!({"type":"string"})),
+        ],
+        true,
+    );
     let failure = object_schema(
         [
             ("key", keys.clone()),
@@ -87,6 +95,7 @@ pub fn settings_schemas() -> Value {
         "SettingsPatch":patch,
         "SettingKey":keys,
         "SettingsRevision":revision,
+        "SettingsValidationIssue":validation_issue,
         "SettingApplyFailure":failure,
         "SettingsApplicationStatus":application,
         "SettingsReadData":read
@@ -160,10 +169,10 @@ pub(super) fn leaf_schema<T: SettingType>(rule: Rule) -> Value {
                     json!({"type":"string","description":"Unicast IPv4 socket address with a nonzero port."})
                 }
                 Rule::NatBackends => {
-                    json!({"type":"string","enum":[NatBackend::PcpNatpmp,NatBackend::Upnp]})
+                    json!({"type":"string","enum":NatBackend::ALL})
                 }
                 _ => {
-                    json!({"type":"string","description":"Canonical IPv4 CIDR with no host bits set."})
+                    json!({"type":"string","description":"Canonical public IPv4 CIDR with no host bits set."})
                 }
             };
             json!({"type":"array","minItems":min,"maxItems":max,"uniqueItems":true,"items":items})

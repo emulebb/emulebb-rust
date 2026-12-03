@@ -19,11 +19,11 @@ use super::{
     decode_exact_file_hash_payload, decode_optional_file_hash_payload,
     dump::dump_ed2k_tcp_listener_meta,
     established_peer::EstablishedPeerIdentity,
-    hello::{DecodedEmuleInfoProfile, DecodedHelloProfile},
+    hello::{DecodedEmuleInfoProfile, DecodedHelloProfile, ExtendedRequestNegotiation},
     listener::session::{
         PeerHelloStateRefs, apply_peer_hello_profile,
         shared_file::{
-            PeerFileRequestCapabilities, SourceExchangeResponseThrottle,
+            PeerFileRequestCapabilities, SourceExchangeRequester, SourceExchangeResponseThrottle,
             handle_aich_file_hash_request, handle_hashset_request, handle_hashset_request2,
             handle_multipacket_ext2_request, handle_multipacket_request, handle_request_filename,
             handle_set_req_file_id, handle_source_request,
@@ -76,9 +76,7 @@ pub(in crate::ed2k_tcp) struct PeerUploadFacet {
 }
 
 impl PeerUploadFacet {
-    pub(in crate::ed2k_tcp) fn new(peer_addr: SocketAddr, transport_is_obfuscated: bool) -> Self {
-        let mut peer_upload_identity = upload_peer_identity_from_socket(peer_addr);
-        peer_upload_identity.should_crypt = transport_is_obfuscated;
+    pub(in crate::ed2k_tcp) fn new(peer_addr: SocketAddr) -> Self {
         Self {
             requested_file_hash: None,
             source_exchange_throttle: SourceExchangeResponseThrottle::default(),
@@ -89,7 +87,7 @@ impl PeerUploadFacet {
             extended_requests_version: 0,
             peer_supports_unicode: false,
             peer_accept_comment_version: 0,
-            peer_upload_identity,
+            peer_upload_identity: upload_peer_identity_from_socket(peer_addr),
             upload_queue: ListenerUploadQueue::new(),
             failed_file_req_count: 0,
             bound_user_hash: None,
@@ -101,7 +99,7 @@ impl PeerUploadFacet {
         &mut self,
         transfer_runtime: &Ed2kTransferRuntime,
         peer_addr: SocketAddr,
-        transport_is_obfuscated: bool,
+        local_connect_options: u8,
         profile: &DecodedHelloProfile,
     ) -> bool {
         let accepted = apply_peer_hello_profile(
@@ -117,7 +115,7 @@ impl PeerUploadFacet {
             },
             transfer_runtime,
             peer_addr,
-            transport_is_obfuscated,
+            local_connect_options,
             profile,
         );
         if accepted {
@@ -133,18 +131,15 @@ impl PeerUploadFacet {
         &mut self,
         transfer_runtime: &Ed2kTransferRuntime,
         profile: &DecodedEmuleInfoProfile,
+        requests: ExtendedRequestNegotiation,
     ) {
-        self.peer_upload_identity.udp_version = profile.udp_version;
-        if self.peer_upload_identity.udp_port.is_none() && profile.udp_port != 0 {
-            self.peer_upload_identity.udp_port = Some(profile.udp_port);
-        }
-        profile.apply_upload_version(&mut self.peer_upload_identity);
-        self.peer_upload_identity.is_emule_client = true;
+        profile.apply_upload_info(
+            &mut self.peer_upload_identity,
+            requests,
+            &mut self.peer_accept_comment_version,
+        );
         if let Some(secure_ident) = profile.secure_ident {
             self.peer_supports_secure_ident = secure_ident != 0;
-        }
-        if profile.accepts_comments && self.peer_accept_comment_version == 0 {
-            self.peer_accept_comment_version = 1;
         }
         let _ = self
             .upload_queue
@@ -225,7 +220,7 @@ impl PeerUploadFacet {
                 if let Some(requested) = handle_multipacket_request(
                     transfer_runtime,
                     transport,
-                    peer_addr,
+                    SourceExchangeRequester::new(peer_addr, &self.peer_upload_identity),
                     packet.opcode,
                     &packet.payload,
                     self.peer_supports_aich,
@@ -246,7 +241,7 @@ impl PeerUploadFacet {
                 if let Some(requested) = handle_multipacket_ext2_request(
                     transfer_runtime,
                     transport,
-                    peer_addr,
+                    SourceExchangeRequester::new(peer_addr, &self.peer_upload_identity),
                     &packet.payload,
                     file_request_capabilities,
                     &mut self.upload_queue.requester_file_state,
@@ -390,7 +385,7 @@ impl PeerUploadFacet {
                 self.requested_file_hash = handle_source_request(
                     transfer_runtime,
                     transport,
-                    peer_addr,
+                    SourceExchangeRequester::new(peer_addr, &self.peer_upload_identity),
                     packet.opcode,
                     &packet.payload,
                     self.upload_queue.requester_file_state.as_ref(),
@@ -399,7 +394,7 @@ impl PeerUploadFacet {
                 .await?;
             }
             (OP_EMULEPROT, OP_AICHFILEHASHREQ) => {
-                self.requested_file_hash = handle_aich_file_hash_request(
+                handle_aich_file_hash_request(
                     transfer_runtime,
                     transport,
                     peer_addr,

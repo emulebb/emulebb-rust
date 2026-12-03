@@ -86,8 +86,8 @@ mod tests {
                 WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<100000)
                 INSERT INTO known_files(id,ed2k_hash,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
                     SELECT id,CAST(printf('%016x',id) AS BLOB),'retained',0,0,0 FROM ids;
-                INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,visible_state,intent,delivery_state,created_at_s,updated_at_s)
-                    SELECT id,id,'retained',16,0,'queued','stopped','pending',0,0 FROM known_files;
+                INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,intent,delivery_state,created_at_s,updated_at_s)
+                    SELECT id,id,'retained',16,0,'stopped','pending',0,0 FROM known_files;
                 UPDATE download_jobs SET removed_at_s=1 WHERE id IN (7,50000,99999);
                 WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<1000)
                 INSERT INTO download_delivery_exclusions(platform,native_path,reservation_id,originating_job_id)

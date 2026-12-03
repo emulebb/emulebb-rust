@@ -1,6 +1,67 @@
-//! Serialized Kad routing operations on the shared persistence coordinator.
+//! Serialized Kad routing and publication cache operations.
 
 use super::*;
+use emulebb_metadata::{MetadataKadPublishChange, MetadataKadPublishFamily};
+
+#[derive(Clone)]
+pub(crate) enum KadPublishCacheWork {
+    Delta(Arc<[MetadataKadPublishChange]>),
+    BeginReconciliation,
+    MarkPage(Arc<[MetadataKadPublishChange]>),
+    PrunePage {
+        family: MetadataKadPublishFamily,
+        after_id: i64,
+    },
+    FinishReconciliation,
+}
+
+impl KadPublishCacheWork {
+    pub(super) fn apply(&self, store: &MetadataStore) -> anyhow::Result<Option<i64>> {
+        let started = Instant::now();
+        let (operation, changes, result) = match self {
+            Self::Delta(changes) => (
+                "delta",
+                changes.as_ref(),
+                store.apply_kad_publish_cache_delta(changes).map(|()| None),
+            ),
+            Self::BeginReconciliation => (
+                "begin_reconciliation",
+                &[][..],
+                store.begin_kad_publish_reconciliation().map(|()| None),
+            ),
+            Self::MarkPage(changes) => (
+                "mark_page",
+                changes.as_ref(),
+                store
+                    .write_kad_publish_reconciliation_page(changes)
+                    .map(|()| None),
+            ),
+            Self::PrunePage { family, after_id } => (
+                "prune_page",
+                &[][..],
+                store.prune_kad_publish_reconciliation_page(*family, *after_id),
+            ),
+            Self::FinishReconciliation => (
+                "finish_reconciliation",
+                &[][..],
+                store.finish_kad_publish_reconciliation().map(|()| None),
+            ),
+        };
+        let database_elapsed_us = started.elapsed().as_micros() as u64;
+        tracing::debug!(
+            operation,
+            changes = changes.len(),
+            charged_bytes = changes
+                .iter()
+                .map(MetadataKadPublishChange::payload_bytes)
+                .sum::<usize>(),
+            database_elapsed_us,
+            succeeded = result.is_ok(),
+            "Kad publish cache database work"
+        );
+        result
+    }
+}
 
 pub(super) async fn process_runtime(
     db: &mpsc::SyncSender<DbRequest>,
@@ -493,17 +554,7 @@ impl PersistenceOwner {
     }
 
     pub(crate) async fn finish_kad(&self, dht: &DhtNode) -> Result<(), PersistenceError> {
-        let available = {
-            let admission = self
-                .admission
-                .lock()
-                .map_err(|_| PersistenceError::Worker)?;
-            let quota = admission
-                .quota
-                .lock()
-                .map_err(|_| PersistenceError::Worker)?;
-            Arc::clone(&quota.available)
-        };
+        let available = self.kad_persistence_available()?;
         loop {
             let notified = available.notified();
             tokio::pin!(notified);
@@ -517,6 +568,53 @@ impl PersistenceOwner {
                 other => return other,
             }
         }
+    }
+
+    pub(crate) async fn persist_kad_publish_cache(
+        &self,
+        work: &KadPublishCacheWork,
+        final_write: bool,
+    ) -> Result<Option<i64>, PersistenceError> {
+        let changes = match work {
+            KadPublishCacheWork::Delta(changes) | KadPublishCacheWork::MarkPage(changes) => {
+                changes.as_ref()
+            }
+            _ => &[],
+        };
+        let charge = changes.iter().try_fold(FIXED_CHARGE, |charge, change| {
+            charge
+                .checked_add(change.payload_bytes())
+                .ok_or(PersistenceError::TooLarge)
+        })?;
+        let available = self.kad_persistence_available()?;
+        loop {
+            let notified = available.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self
+                .submit_reserved_inner(charge, final_write, || {
+                    Ok(Command::KadPublishCache(work.clone()))
+                })
+                .await
+            {
+                Ok(Response::KadPublishCacheWritten(cursor)) => return Ok(cursor),
+                Ok(_) => return Err(PersistenceError::Worker),
+                Err(PersistenceError::Busy) if final_write => notified.await,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn kad_persistence_available(&self) -> Result<Arc<tokio::sync::Notify>, PersistenceError> {
+        let admission = self
+            .admission
+            .lock()
+            .map_err(|_| PersistenceError::Worker)?;
+        let quota = admission
+            .quota
+            .lock()
+            .map_err(|_| PersistenceError::Worker)?;
+        Ok(Arc::clone(&quota.available))
     }
 
     pub(crate) async fn import_kad_owned(

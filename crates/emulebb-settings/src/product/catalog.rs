@@ -10,14 +10,14 @@ setting_group!(SecurityTcpErrorFloodDetectionValues,SavedSecurityTcpErrorFloodDe
 
 setting_group!(NetworkHostnameLookupValues,SavedNetworkHostnameLookup,NetworkHostnameLookupPartial,"network.hostnameLookup", { leaves {
     enabled:bool = false => ("enabled",Rule::Boolean,Live,"none"),
-    dns_servers:Vec<SocketAddrV4> = Vec::new() => ("dnsServers",Rule::DnsServers,Live,"endpoints"),
+    dns_servers:Vec<SocketAddrV4> = Vec::new() => ("dnsServers",Rule::DnsServers,Live,"endpoints",DNS_SERVERS),
 } branches {
 }});
 
 setting_group!(NetworkConnectionsValues,SavedNetworkConnections,NetworkConnectionsPartial,"network.connections", { leaves {
-    max_connections:u32 = 500 => ("maxConnections",Rule::Integer {min:1,max:2147483647,step:1},Live,"connections"),
+    max_connections:u32 = 500 => ("maxConnections",Rule::Integer {min:1,max:2147483647,step:1},Live,"connections",MAX_CONNECTIONS),
     max_new_connections_per_five_seconds:u32 = 50 => ("maxNewConnectionsPerFiveSeconds",Rule::Integer {min:1,max:2147483647,step:1},Live,"connections per five seconds"),
-    max_half_open_connections:u32 = 50 => ("maxHalfOpenConnections",Rule::Integer {min:1,max:2147483647,step:1},Restart,"connections"),
+    max_half_open_connections:u32 = 50 => ("maxHalfOpenConnections",Rule::Integer {min:1,max:2147483647,step:1},Restart,"connections",MAX_HALF_OPEN_CONNECTIONS),
     connect_timeout_seconds:u64 = 30 => ("connectTimeoutSeconds",Rule::Integer {min:1,max:86400,step:1},Restart,"seconds"),
     callback_timeout_seconds:u64 = 45 => ("callbackTimeoutSeconds",Rule::Integer {min:1,max:86400,step:1},Restart,"seconds"),
 } branches {
@@ -25,20 +25,20 @@ setting_group!(NetworkConnectionsValues,SavedNetworkConnections,NetworkConnectio
 
 setting_group!(SecurityIpFilterValues,SavedSecurityIpFilter,SecurityIpFilterPartial,"security.ipFilter", { leaves {
     enabled:bool = false => ("enabled",Rule::Boolean,Restart,"none"),
-    file_path:Option<PathBuf> = None => ("filePath",Rule::Path,Restart,"none"),
+    file_path:Option<PathBuf> = None => ("filePath",Rule::Path,Restart,"none",FILE_PATH),
     level:u32 = 127 => ("level",Rule::Integer {min:0,max:4294967295,step:1},Restart,"filter level"),
 } branches {
 }});
 
 setting_group!(SecurityVpnGuardValues,SavedSecurityVpnGuard,SecurityVpnGuardPartial,"security.vpnGuard", { leaves {
-    mode:VpnMode = VpnMode::Off => ("mode",Rule::VpnMode,Restart,"none"),
+    mode:VpnMode = VpnMode::Off => ("mode",Rule::VpnMode,Restart,"none",MODE),
     allowed_public_ip_cidrs:Vec<Ipv4Net> = Vec::new() => ("allowedPublicIpCidrs",Rule::Ipv4Cidrs,Restart,"networks"),
 } branches {
 }});
 
 setting_group!(TransfersUploadValues,SavedTransfersUpload,TransfersUploadPartial,"transfers.upload", { leaves {
     target_client_rate_bytes_per_second:u64 = 32768 => ("targetClientRateBytesPerSecond",Rule::Integer {min:1,max:4398046510080,step:1},Live,"bytes per second"),
-    base_slots:u32 = 12 => ("baseSlots",Rule::Integer {min:1,max:64,step:1},Live,"slots"),
+    base_slots:u32 = 12 => ("baseSlots",Rule::Integer {min:1,max:64,step:1},Live,"slots",BASE_SLOTS),
     elastic_percent:u32 = 80 => ("elasticPercent",Rule::Integer {min:0,max:100,step:1},Live,"percent"),
     queue_capacity:u32 = 10000 => ("queueCapacity",Rule::Integer {min:2000,max:10000,step:1},Live,"waiting peers"),
     session_transfer_percent:u32 = 90 => ("sessionTransferPercent",Rule::Integer {min:0,max:100,step:1},Restart,"percent of requested file"),
@@ -65,7 +65,7 @@ setting_group!(NetworkServersValues,SavedNetworkServers,NetworkServersPartial,"n
 setting_group!(NetworkNatValues,SavedNetworkNat,NetworkNatPartial,"network.nat", { leaves {
     enabled:bool = true => ("enabled",Rule::Boolean,Restart,"none"),
     require_initial_mapping:bool = false => ("requireInitialMapping",Rule::Boolean,Restart,"none"),
-    backend_order:Vec<NatBackend> = vec![NatBackend::PcpNatpmp,NatBackend::Upnp] => ("backendOrder",Rule::NatBackends,Restart,"ordered backends"),
+    backend_order:Vec<NatBackend> = NatBackend::DEFAULT_ORDER.to_vec() => ("backendOrder",Rule::NatBackends,Restart,"ordered backends"),
     pcp_server_ip:Option<Ipv4Addr> = None => ("pcpServerIp",Rule::Ipv4,Restart,"none"),
     igd_ip:Option<Ipv4Addr> = None => ("igdIp",Rule::Ipv4,Restart,"none"),
     external_ip_override:Option<Ipv4Addr> = None => ("externalIpOverride",Rule::Ipv4,Restart,"none"),
@@ -85,7 +85,7 @@ setting_group!(TransfersValues,SavedTransfers,TransfersPartial,"transfers", { le
     download_limit_bytes_per_second:u64 = 12499968 => ("downloadLimitBytesPerSecond",Rule::Integer {min:1,max:4398046509056,step:1},Live,"bytes per second"),
     max_concurrent_downloads:Option<u32> = None => ("maxConcurrentDownloads",Rule::Integer {min:1,max:2147483647,step:1},Live,"ordinary active-download ceiling; fixed 25% rare-opportunity burst allowed"),
     max_sources_per_file:u32 = 600 => ("maxSourcesPerFile",Rule::Integer {min:1,max:2147483647,step:1},Live,"sources per file"),
-    max_parallel_download_peers:u32 = 2 => ("maxParallelDownloadPeers",Rule::Integer {min:1,max:2147483647,step:1},Restart,"peers per file"),
+    max_parallel_download_peers:u32 = 2 => ("maxParallelDownloadPeers",Rule::Integer {min:1,max:2147483647,step:1},Restart,"peers per file",MAX_PARALLEL_DOWNLOAD_PEERS),
 } branches {
     upload:(TransfersUploadValues,SavedTransfersUpload,TransfersUploadPartial) => "upload",
 }});
@@ -96,6 +96,12 @@ setting_group!(SecurityValues,SavedSecurity,SecurityPartial,"security", { leaves
     vpn_guard:(SecurityVpnGuardValues,SavedSecurityVpnGuard,SecurityVpnGuardPartial) => "vpnGuard",
     ip_filter:(SecurityIpFilterValues,SavedSecurityIpFilter,SecurityIpFilterPartial) => "ipFilter",
     tcp_error_flood_detection:(SecurityTcpErrorFloodDetectionValues,SavedSecurityTcpErrorFloodDetection,SecurityTcpErrorFloodDetectionPartial) => "tcpErrorFloodDetection",
+}});
+
+setting_group!(NetworkPeerBrowsingValues,SavedNetworkPeerBrowsing,NetworkPeerBrowsingPartial,"network.peerBrowsing", { leaves {
+    auto_browse_enabled:bool = false => ("autoBrowseEnabled",Rule::Boolean,Live,"none"),
+    auto_browse_interval_days:u32 = 7 => ("autoBrowseIntervalDays",Rule::Integer {min:1,max:30,step:1},Live,"days"),
+} branches {
 }});
 
 setting_group!(NetworkValues,SavedNetwork,NetworkPartial,"network", { leaves {
@@ -110,6 +116,7 @@ setting_group!(NetworkValues,SavedNetwork,NetworkPartial,"network", { leaves {
     servers:(NetworkServersValues,SavedNetworkServers,NetworkServersPartial) => "servers",
     hostname_lookup:(NetworkHostnameLookupValues,SavedNetworkHostnameLookup,NetworkHostnameLookupPartial) => "hostnameLookup",
     nat:(NetworkNatValues,SavedNetworkNat,NetworkNatPartial) => "nat",
+    peer_browsing:(NetworkPeerBrowsingValues,SavedNetworkPeerBrowsing,NetworkPeerBrowsingPartial) => "peerBrowsing",
 }});
 
 setting_group!(SharingValues,SavedSharing,SharingPartial,"sharing", { leaves {

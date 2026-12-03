@@ -1,3 +1,5 @@
+use emulebb_kad_net::RpcManager;
+use emulebb_kad_proto::NodeId;
 use emulebb_kad_routing::{Contact, RoutingTable};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -6,6 +8,30 @@ use tracing::warn;
 
 pub(super) fn addr_from_contact(contact: &Contact) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(contact.ip), contact.udp_port)
+}
+
+pub(super) fn add_referred_contact(
+    table: &mut RoutingTable,
+    rpc: &RpcManager,
+    contact: Contact,
+) -> bool {
+    // WHY: A referral is a dial hint. Only a direct exchange can refresh an
+    // existing route or teach us a replacement endpoint for its identity.
+    if contact.id == NodeId::ZERO
+        || contact.id == *table.own_id()
+        || table.get(&contact.id).is_some()
+    {
+        return false;
+    }
+    let addr = addr_from_contact(&contact);
+    let id = contact.id;
+    let version = contact.kad_version;
+    if table.add_contact(contact).is_err() {
+        return false;
+    }
+    rpc.register_peer_identity_if_absent(addr, id);
+    rpc.register_peer_version_if_higher(addr, version);
+    true
 }
 
 /// Mirrors the oracle's higher punishment path for massive request floods by

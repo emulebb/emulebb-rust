@@ -340,6 +340,8 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     stem = f"emulebb-rust-v{version}-"
     names = {artifact["name"] for artifact in data["artifacts"]}
     local = local_asset_urls is not None
+    nightly = not local and data.get("channel") == "nightly"
+    docs = "https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/"
     if local:
         if (data.get("origin") != "local-development" or "workflow" not in data or data["workflow"] is not None
                 or data.get("publicationEligible") is not False or set(local_asset_urls) != names | {candidate_name}):
@@ -353,7 +355,9 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         target = local_asset_urls[name] if local else f"{base}/{quote(name, safe='')}"
         return f"[{label or name.removeprefix(stem)}]({target})"
 
-    groups = {"Native packages": [], "Portable Linux musl": []}
+    native_heading = "Quick downloads" if nightly else "Native packages"
+    groups = {native_heading: [], "Portable Linux musl": []}
+    quick_labels = {".zip": "ZIP", ".deb": "DEB (Debian/Ubuntu)", ".appimage": "AppImage", ".dmg": "DMG"}
     platforms = {"windows-x64": "Windows x64", "windows-arm64": "Windows ARM64",
                  "linux-x64": "Linux x64 GNU", "linux-arm64": "Linux ARM64 GNU",
                  "macos-x64": "macOS Intel", "macos-arm64": "macOS Apple Silicon",
@@ -362,14 +366,17 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     for platform, assets in layout.items():
         present = [name for name in assets if name in names]
         if present:
-            heading = "Portable Linux musl" if platform.endswith("-musl") else "Native packages"
-            groups[heading].append((platforms.get(platform, platform), " · ".join(map(link, present))))
+            heading = "Portable Linux musl" if platform.endswith("-musl") else native_heading
+            downloads = (link(name, quick_labels.get(Path(name).suffix.lower(), ""))
+                         if nightly and heading == native_heading else link(name) for name in present)
+            groups[heading].append((platforms.get(platform, platform), " · ".join(downloads)))
             payloads.update(present)
     # WHY: Builder has already validated the candidate manifest and package
     # proofs. Render its verified public filenames independently of evidence keys.
     apk = stem + "android-universal.apk"
     if apk in names:
-        groups["Android application"] = [("Android 12+ · ARM64 and x86_64", link(apk, "Signed universal APK"))]
+        apk_heading = native_heading if nightly else "Android application"
+        groups.setdefault(apk_heading, []).append(("Android 12+ · ARM64 and x86_64", link(apk, "Signed universal APK")))
         payloads.add(apk)
     native_archive = re.compile(re.escape(stem) + r"android-([a-z0-9_]+(?:-[a-z0-9_]+)*)\.tar\.zst")
     android = [(match[1], name) for name in sorted(names) if (match := native_archive.fullmatch(name))]
@@ -377,9 +384,37 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         groups["Android native shell archives"] = [(abi, link(name)) for abi, name in android]
         payloads.update(name for _, name in android)
 
+    distributions = data.get("optionalDistributions", {})
+    optional_downloads = {
+        "fedora": (("Fedora x86_64", stem + "linux-x86_64.rpm"),
+                   ("Fedora aarch64", stem + "linux-aarch64.rpm")),
+        "nas": (("NAS · Docker Compose", stem + "nas-compose.zip"),),
+        "scoop": (("Windows · Scoop", stem + "scoop.json"),),
+    }
+    for lane, downloads in optional_downloads.items():
+        if lane in distributions:
+            for label, name in downloads:
+                if name not in names:
+                    raise RuntimeError(f"Verified optional distribution is missing its download: {name}")
+                groups.setdefault("Additional packages", []).append((label, link(name)))
+                payloads.add(name)
+
     lines = ["<!-- emulebb-release-downloads:start -->", "## Downloads", ""]
     if local:
         lines.extend(("Unpublished release candidate.", ""))
+    if nightly:
+        links = [f"[First launch]({docs}GUIDE-GETTING-STARTED/)",
+                 f"[Platform and installation guide]({docs}GUIDE-DOWNLOADS-PLATFORMS/)"]
+        for heading, title, anchor in (
+            ("Portable Linux musl", "Portable Linux archives", "portable-linux-musl"),
+            ("Android native shell archives", "Android shell archives", "android-native-shell-archives"),
+            ("Additional packages", "Additional packages", "additional-packages"),
+        ):
+            if groups.get(heading):
+                links.append(f"[{title}](#{anchor})")
+        if data["images"]:
+            links.append("[Docker / OCI](#container-images)")
+        lines.extend((" · ".join(links), ""))
     for heading, rows in groups.items():
         if rows:
             lines.extend((f"### {heading}", ""))
@@ -389,7 +424,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
                     lines.append("The candidate APK passed local emulator runtime qualification.")
                 else:
                     lines.extend(("The published APK passed emulator runtime qualification.",
-                        "See the [Android installation guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#android-application)."))
+                        f"See the [Android installation guide]({docs}GUIDE-DOWNLOADS-PLATFORMS/#android-application)."))
                 lines.append("")
             if heading == "Android native shell archives":
                 lines.extend((
@@ -400,14 +435,12 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             lines.extend(("| Platform | Download |", "|---|---|"))
             lines.extend(f"| {platform} | {downloads} |" for platform, downloads in rows)
             lines.append("")
-    if not local and data.get("channel") == "nightly":
-        build_run = f"https://github.com/{repository}/actions/runs/{workflow['runId']}#artifacts"
-        lines.extend((
-            "### Optional GitHub builds", "",
-            "| Packages | GitHub Actions downloads |", "|---|---|",
-            f"| Windows catalogs, RPM, Arch, Alpine, OpenWrt, Universal2, NAS and F-Droid | [Build artifacts for this nightly]({build_run}) |",
-            "", "Successful candidate builds appear after the release is published. GitHub Actions artifacts expire.", "",
-        ))
+            if nightly and heading == native_heading and apk in names:
+                lines.extend((
+                    "The Android APK passed emulator runtime qualification. Start its foreground service manually, including after reboot. "
+                    f"See the [Android installation guide]({docs}GUIDE-DOWNLOADS-PLATFORMS/#android-application).",
+                    "",
+                ))
     if data["images"]:
         lines.extend(("### Container images", "", "| Variant | Platforms | Immutable image |", "|---|---|---|"))
         for variant, image in sorted(data["images"].items()):
@@ -420,6 +453,17 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
                 reference = f"`ghcr.io/{repository.lower()}@{digest}`"
             lines.append(f"| {variant.capitalize()} | {', '.join(sorted(image['platforms']))} | {reference} |")
         lines.append("")
+    if nightly:
+        build_run = f"https://github.com/{repository}/actions/runs/{workflow['runId']}#artifacts"
+        candidates = ["WinGet", "Chocolatey", "Arch", "Alpine", "OpenWrt", "Universal2", "F-Droid"]
+        candidates.extend(label for lane, label in (("scoop", "Scoop"), ("fedora", "Fedora RPM"), ("nas", "NAS"))
+                          if lane not in distributions)
+        lines.extend((
+            "### Optional GitHub builds", "",
+            "| Packages | GitHub Actions downloads |", "|---|---|",
+            f"| {', '.join(candidates)} | [Build artifacts for this nightly]({build_run}) |",
+            "", "Successful candidate builds appear after the release is published. GitHub Actions artifacts expire.", "",
+        ))
 
     lines.extend(("### Verification and supporting files", ""))
     if "SHA256SUMS" in names:
@@ -477,9 +521,18 @@ def release_finalization_lock(release_dir: Path):
             release()
 
 
-def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity) -> None:
+def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
+                               qualified_distributions_dir: Path | None = None) -> None:
     """Serialize validation, final public-byte changes, candidate creation and recovery."""
     with release_finalization_lock(release_dir):
+        if qualified_distributions_dir is not None:
+            if owner.candidate_path(release_dir, context).exists():
+                raise RuntimeError("Candidate manifest already exists and cannot be rewritten")
+            if not qualified_distributions_dir.is_dir() or qualified_distributions_dir.is_relative_to(release_dir):
+                raise RuntimeError("Qualified distributions need a separate staged evidence directory")
+            print(json.dumps({"optionalDistributions": owner.admit_optional_distributions(
+                release_dir, qualified_distributions_dir, context,
+            )}, sort_keys=True))
         _finalize_release_candidate(
             owner, release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity,
         )
@@ -759,6 +812,7 @@ def build_parser() -> argparse.ArgumentParser:
             candidate.add_argument("--verified-candidate-sha256", required=True)
         if command == "candidate-manifest":
             candidate.add_argument("--output", required=True, type=Path)
+            candidate.add_argument("--qualified-distributions-dir", type=Path)
         if command == "publish-images":
             candidate.add_argument("--assembled-candidate-sha256", required=True)
         if command == "release-assets":
@@ -828,6 +882,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.command == "candidate-manifest":
                 if args.output.resolve() != path.resolve():
                     raise RuntimeError("Candidate output must use its canonical release filename")
+                if args.qualified_distributions_dir is not None:
+                    common["qualified_distributions_dir"] = args.qualified_distributions_dir.resolve()
                 finalize_release_candidate(owner, **common)
                 data = json.loads(path.read_text(encoding="utf-8"))
             else:

@@ -14,6 +14,8 @@ use emulebb_ed2k::{
     normalize_ed2k_file_name,
 };
 use emulebb_index::{KadLocalStoreConfig, SnoopQueueConfig};
+use emulebb_settings::product::VpnMode;
+use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,9 +239,9 @@ pub struct SearchSpec {
     pub r#type: String,
     #[serde(default)]
     pub extension: String,
-    #[serde(default)]
+    #[serde(default, with = "crate::rest_model_serde::optional_search_size")]
     pub min_size_bytes: Option<u64>,
-    #[serde(default)]
+    #[serde(default, with = "crate::rest_model_serde::optional_search_size")]
     pub max_size_bytes: Option<u64>,
     #[serde(default)]
     pub min_availability: Option<u32>,
@@ -259,15 +261,37 @@ pub struct SearchSpec {
     pub artist: String,
 }
 
+pub const SEARCH_SIZE_VALUE_DESCRIPTION: &str =
+    "a canonical unsigned 64-bit decimal string or null";
+
+/// Parse exact native search byte counts without accepting alternate spellings.
+pub fn parse_search_size(value: &str) -> Option<u64> {
+    let size = value.parse::<u64>().ok()?;
+    (size.to_string() == value).then_some(size)
+}
+
+pub fn normalize_search_input(query: &str) -> String {
+    query.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn validate_normalized_search_query(query: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!query.is_empty(), "query must not be empty");
+    anyhow::ensure!(
+        !query.chars().any(char::is_control),
+        "query must be valid UTF-8 without control characters"
+    );
+    anyhow::ensure!(
+        query.encode_utf16().count() <= 160,
+        "query must be at most 160 UTF-16 code units after whitespace normalization"
+    );
+    Ok(())
+}
+
 impl SearchSpec {
     /// Canonicalize equivalent public search inputs before they are queued,
     /// persisted, compared, or encoded for the wire.
     pub fn canonicalize(&mut self) {
-        self.query = self
-            .query
-            .split_ascii_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        self.query = normalize_search_input(&self.query);
         self.method = self.method.trim().to_ascii_lowercase();
         if self.method.is_empty() {
             self.method = default_search_method();
@@ -278,8 +302,6 @@ impl SearchSpec {
             .trim()
             .trim_start_matches('.')
             .to_ascii_lowercase();
-        self.min_size_bytes = self.min_size_bytes.filter(|value| *value != 0);
-        self.max_size_bytes = self.max_size_bytes.filter(|value| *value != 0);
         self.min_availability = self.min_availability.filter(|value| *value != 0);
         self.min_complete_sources = self.min_complete_sources.filter(|value| *value != 0);
         self.min_bitrate_kbps = self.min_bitrate_kbps.filter(|value| *value != 0);
@@ -296,15 +318,7 @@ impl SearchSpec {
             self.parent_search_id.is_none_or(|id| id > 0),
             "parentSearchId must be positive"
         );
-        anyhow::ensure!(!self.query.is_empty(), "query must not be empty");
-        anyhow::ensure!(
-            !self.query.chars().any(char::is_control),
-            "query must be valid UTF-8 without control characters"
-        );
-        anyhow::ensure!(
-            self.query.encode_utf16().count() <= 160,
-            "query must be at most 160 characters"
-        );
+        validate_normalized_search_query(&self.query)?;
         anyhow::ensure!(
             matches!(
                 self.method.as_str(),
@@ -1138,8 +1152,8 @@ pub struct IpFilterStatus {
 #[serde(rename_all = "camelCase")]
 pub struct DownloadSource {
     pub client_id: String,
-    // The next four are internal-only; not in the eMuleBB `DownloadSource`
-    // contract (peer is conveyed via `address`), so they are never serialized.
+    // Internal source identifiers and connection options are omitted from the
+    // eMuleBB `DownloadSource` contract. The peer is conveyed via `address`.
     #[serde(skip_serializing)]
     pub hash: String,
     #[serde(skip_serializing)]
@@ -1149,6 +1163,8 @@ pub struct DownloadSource {
     pub port: u16,
     #[serde(skip_serializing)]
     pub endpoint: String,
+    #[serde(skip_serializing)]
+    pub connect_options: Option<u8>,
     /// Per-source file description received through OP_FILEDESC. Exposed via
     /// the dedicated transfer-comments collection, not the source contract.
     #[serde(skip_serializing)]
@@ -1324,13 +1340,11 @@ pub struct Ed2kNetworkConfig {
     pub ip_filter_level: u32,
 }
 
-/// Configured VPN-binding guard. When enabled in `block` mode the client
-/// refuses to start public P2P unless the bind is VPN-confirmed.
+/// VPN-binding policy used by runtime admission and the egress guard.
 #[derive(Debug, Clone, Default)]
 pub struct VpnGuardConfig {
-    pub enabled: bool,
-    pub mode: String,
-    pub allowed_public_ip_cidrs: String,
+    pub mode: VpnMode,
+    pub allowed_public_ip_cidrs: Vec<Ipv4Net>,
 }
 
 /// One bound egress-probe outcome surfaced over REST (eMuleBB
@@ -1348,9 +1362,8 @@ pub struct VpnGuardProbeStatus {
 /// Resolved VPN-guard state surfaced through the REST status surfaces.
 #[derive(Debug, Clone, Default)]
 pub struct VpnGuardStatus {
-    pub enabled: bool,
-    pub mode: String,
-    pub allowed_public_ip_cidrs: String,
+    pub mode: VpnMode,
+    pub allowed_public_ip_cidrs: Vec<Ipv4Net>,
     pub startup_blocked: bool,
     pub startup_block_reason: String,
     /// The probe-confirmed public egress IPv4 (from the HTTP/STUN probes), when known.
@@ -1368,10 +1381,7 @@ pub struct VpnGuardStatus {
 impl VpnGuardStatus {
     /// Disabled guard with the master "off" REST mode token.
     pub fn off() -> Self {
-        Self {
-            mode: "off".to_string(),
-            ..Self::default()
-        }
+        Self::default()
     }
 }
 

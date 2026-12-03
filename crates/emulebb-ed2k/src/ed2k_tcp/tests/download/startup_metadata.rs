@@ -89,6 +89,27 @@ async fn active_download_applies_callback_but_rejects_outbound_firewall_ack() {
             false,
         )
         .await;
+        let mut unknown_version = vec![u8::MAX];
+        unknown_version.extend_from_slice(&file_hash.0);
+        stream
+            .write_all(&encode_packet(
+                OP_EMULEPROT,
+                OP_ANSWERSOURCES2,
+                &unknown_version,
+            ))
+            .await
+            .unwrap();
+        let mut invalid_count = vec![4];
+        invalid_count.extend_from_slice(&file_hash.0);
+        invalid_count.extend_from_slice(&1u16.to_le_bytes());
+        stream
+            .write_all(&encode_packet(
+                OP_EMULEPROT,
+                OP_ANSWERSOURCES2,
+                &invalid_count,
+            ))
+            .await
+            .unwrap();
         let mut source_exchange_payload = vec![4];
         source_exchange_payload.extend_from_slice(&file_hash.0);
         source_exchange_payload.extend_from_slice(&4u16.to_le_bytes());

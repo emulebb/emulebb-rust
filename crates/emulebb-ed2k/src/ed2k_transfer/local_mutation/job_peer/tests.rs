@@ -35,7 +35,13 @@ async fn source_status_works_at_full_resident_budget_and_requires_new_session_pr
             .unwrap(),
     );
     runtime
-        .remember_source_availability(job.token, source(), 16, vec![true])
+        .remember_source_availability(
+            job.token,
+            source(),
+            16,
+            vec![true],
+            std::time::Instant::now(),
+        )
         .await
         .unwrap();
     let page = runtime
@@ -74,7 +80,13 @@ async fn source_status_works_at_full_resident_budget_and_requires_new_session_pr
             .is_empty()
     );
     runtime
-        .remember_source_availability(job.token, source(), 16, vec![true])
+        .remember_source_availability(
+            job.token,
+            source(),
+            16,
+            vec![true],
+            std::time::Instant::now(),
+        )
         .await
         .unwrap();
     assert_eq!(

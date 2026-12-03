@@ -45,7 +45,9 @@ async fn root_reply_keeps_quota_through_projection_and_serialization() {
     let reply = owner.read_library_roots(Query::Get(root.id)).await.unwrap();
     assert_eq!(usage(&owner), (0, RESULT_BYTES));
     let reply = reply.map(|value| match value {
-        Value::Root(Some(root)) => root,
+        Value::Root(Some(root)) => {
+            crate::LibraryRoot::from_record(root, crate::LibraryRootWatchState::Disabled)
+        }
         _ => panic!("expected root"),
     });
     let json = serde_json::to_value(&reply).unwrap();
@@ -141,18 +143,22 @@ async fn core_root_reads_preserve_cached_health_and_page_managed_resources() {
 
 #[test]
 fn root_timestamps_use_unix_seconds_and_ids_remain_decimal_strings() {
-    let root = crate::LibraryRoot::from(emulebb_metadata::MetadataLibraryRoot {
-        id: i64::MAX,
-        path: std::env::temp_dir(),
-        watch_enabled: false,
-        scan_required: true,
-        managed: false,
-        accessible: false,
-        shareable: true,
-        last_scanned_at_s: Some(1234),
-    });
+    let root = crate::LibraryRoot::from_record(
+        emulebb_metadata::MetadataLibraryRoot {
+            id: i64::MAX,
+            path: std::env::temp_dir(),
+            watch_enabled: false,
+            scan_required: true,
+            managed: false,
+            accessible: false,
+            shareable: true,
+            last_scanned_at_s: Some(1234),
+        },
+        crate::LibraryRootWatchState::Disabled,
+    );
     let json = serde_json::to_value(root).unwrap();
     assert_eq!(json["id"], i64::MAX.to_string());
     assert_eq!(json["lastScannedAt"], 1234);
     assert_eq!(json["scanRequired"], true);
+    assert_eq!(json["watchState"], "disabled");
 }

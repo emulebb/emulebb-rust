@@ -1,6 +1,89 @@
 use super::*;
 
 #[tokio::test]
+async fn kad_reply_selects_live_keys_and_advertised_hello_port() {
+    let transport = Arc::new(MockTransport::new(make_local_addr()));
+    let own_id = NodeId::from_bytes([0x11; 16]);
+    let peer_id = NodeId::from_bytes([0x22; 16]);
+    let local = ObfuscationLayer::new(own_id, 0x1234_5678, true);
+    let peer = ObfuscationLayer::new(peer_id, 0x5566_7788, true);
+    let rpc = make_rpc_with_shared_transport(Arc::clone(&transport), local);
+    let observed = SocketAddr::from(([127, 0, 0, 1], 4672));
+    let advertised = SocketAddr::from(([127, 0, 0, 1], 5672));
+    rpc.register_peer_identity(observed, NodeId::from_bytes([0xaa; 16]));
+    rpc.register_peer_key(observed, 0xdead_beef);
+    let key = peer.verify_key_for_ip(std::net::Ipv4Addr::LOCALHOST);
+    let mut request = ReceivedKadPacket {
+        packet: KadPacket::Ping,
+        from: observed,
+        was_obfuscated: true,
+        sender_verify_key: Some(key),
+        receiver_verify_key_valid: true,
+        key_epoch: rpc.inner.obfuscation.peer_key_epoch(),
+    };
+    let hello = KadPacket::HelloRes(emulebb_kad_proto::HelloRes {
+        node_id: own_id,
+        tcp_port: 4662,
+        version: 10,
+        tags: Vec::new(),
+    });
+    let ack = KadPacket::HelloResAck(emulebb_kad_proto::HelloResAck {
+        node_id: own_id,
+        tags: Vec::new(),
+    });
+    let pong = KadPacket::Pong(emulebb_kad_proto::Pong {
+        udp_port: observed.port(),
+    });
+    let reply = request.reply_target();
+    let hello_reply = reply.with_port(Some(advertised.port()));
+    for (target, packet, endpoint, key_mode) in [
+        (reply, &pong, observed, Some(0x02)),
+        (hello_reply, &ack, advertised, Some(0x02)),
+        (
+            hello_reply.for_hello_response(peer_id, 6),
+            &hello,
+            advertised,
+            Some(0x00),
+        ),
+        (
+            hello_reply.for_hello_response(NodeId::ZERO, 10),
+            &hello,
+            advertised,
+            Some(0x02),
+        ),
+        (
+            hello_reply.for_hello_response(peer_id, 5),
+            &hello,
+            advertised,
+            None,
+        ),
+    ] {
+        rpc.send_reply(target, packet, RpcWorkClass::Interactive)
+            .await
+            .unwrap();
+        let [(destination, wire)] = transport.drain_outgoing().try_into().unwrap();
+        assert_eq!(destination, endpoint);
+        if let Some(expected_mode) = key_mode {
+            assert_eq!(wire[0] & 0x03, expected_mode);
+            let decoded = peer.decrypt(make_local_addr(), &wire);
+            assert!(decoded.was_obfuscated);
+            assert!(decoded.receiver_verify_key_valid);
+            assert_eq!(decoded.data, packet.encode().unwrap());
+        } else {
+            assert_eq!(wire, packet.encode().unwrap());
+        }
+    }
+    request.sender_verify_key = None;
+    rpc.send_reply(request.reply_target(), &pong, RpcWorkClass::Interactive)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.drain_outgoing(),
+        vec![(observed, pong.encode().unwrap())]
+    );
+}
+
+#[tokio::test]
 async fn publish_ack_uses_the_observed_port_and_key_even_without_learning() {
     let transport = Arc::new(MockTransport::new(make_local_addr()));
     let local = ObfuscationLayer::new(NodeId::ZERO, 0x1234_5678, true);
@@ -45,7 +128,7 @@ use emulebb_kad_proto::constants::opcode;
 use emulebb_kad_proto::{KadPacket, NodeId};
 
 #[tokio::test]
-async fn test_hello_request_registers_identity_and_version_for_obfuscated_reply() {
+async fn test_hello_request_leaves_outbound_state_to_contact_admission() {
     let transport = Arc::new(MockTransport::new(make_local_addr()));
     let inject_tx = transport.injector();
     let obfuscation = ObfuscationLayer::new(NodeId::from_bytes([0xAA; 16]), 0x1234_5678, true);
@@ -80,11 +163,11 @@ async fn test_hello_request_registers_identity_and_version_for_obfuscated_reply(
     let outgoing = transport.drain_outgoing();
     assert_eq!(outgoing.len(), 1);
     assert_eq!(outgoing[0].0, peer_addr);
-    assert_ne!(outgoing[0].1[0], emulebb_kad_proto::OP_KADEMLIAHEADER);
+    assert_eq!(outgoing[0].1[0], emulebb_kad_proto::OP_KADEMLIAHEADER);
 }
 
 #[tokio::test]
-async fn test_obfuscated_hello_response_keeps_node_id_for_future_requests() {
+async fn test_obfuscated_hello_response_preserves_datagram_evidence_without_learning() {
     let transport = Arc::new(MockTransport::new(make_local_addr()));
     let inject_tx = transport.injector();
     let local_node_id = NodeId::from_bytes([0xAA; 16]);
@@ -158,8 +241,7 @@ async fn test_obfuscated_hello_response_keeps_node_id_for_future_requests() {
     let outgoing = transport.drain_outgoing();
     assert_eq!(outgoing.len(), 1);
     assert_eq!(outgoing[0].0, peer_addr);
-    assert_ne!(outgoing[0].1[0] & 0x03, 0x02);
-    assert_ne!(outgoing[0].1[0], emulebb_kad_proto::OP_KADEMLIAHEADER);
+    assert_eq!(outgoing[0].1[0], emulebb_kad_proto::OP_KADEMLIAHEADER);
 }
 
 #[tokio::test]

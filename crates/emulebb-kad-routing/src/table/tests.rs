@@ -246,39 +246,44 @@ fn test_get_closest_order() {
 }
 
 #[test]
-fn test_get_closest_max_type_filters_stale_contacts() {
-    use std::time::Duration;
-    let own_id = NodeId::from_bytes([0x00; 16]);
-    let mut table = RoutingTable::new(own_id);
+fn routing_reply_withholds_probed_contact_until_accepted_hello() {
+    use emulebb_kad_proto::KadUdpKey;
 
-    // Fresh contact (created now -> oracle type 2).
-    let fresh = make_contact([0x01; 16], "3.0.0.1");
-    // Stale contact: created 3 hours ago -> oracle type 0, but we want one
-    // that EXCEEDS max_type to prove filtering. Make it "too fresh" relative
-    // to a low max_type instead: created now -> type 2, filtered by max_type 1.
-    let also_fresh = make_contact([0x02; 16], "3.0.1.1");
-    table.add_contact(fresh).unwrap();
-    table.add_contact(also_fresh).unwrap();
-    // Verify both so this test isolates the freshness (max_type) filter from
-    // the IP-verified filter (covered separately below).
-    assert!(table.verify_contact(&NodeId::from_bytes([0x01; 16]), "3.0.0.1".parse().unwrap()));
-    assert!(table.verify_contact(&NodeId::from_bytes([0x02; 16]), "3.0.1.1".parse().unwrap()));
+    let mut table = RoutingTable::new(NodeId::ZERO);
+    let mut peer = make_contact([0x01; 16], "192.0.2.1");
+    peer.udp_key = KadUdpKey::new(123);
+    table.add_contact(peer.clone()).unwrap();
+    assert!(table.verify_contact(&peer.id, peer.ip));
 
-    // max_type 2 keeps both fresh contacts.
-    assert_eq!(table.get_closest_max_type(&NodeId::ZERO, 10, 2).len(), 2);
+    let eligible = table.get_closest_max_type(&NodeId::ZERO, 10, 2);
+    assert_eq!(eligible.len(), 1);
+    assert_eq!(eligible[0].probe_type, 2);
+    assert_eq!(table.checking_type(&peer.id), Some(3));
+    assert!(table.get(&peer.id).unwrap().verified);
+    assert!(table.get_closest_max_type(&NodeId::ZERO, 10, 2).is_empty());
+    assert_eq!(table.get_closest(&NodeId::ZERO, 10)[0].id, peer.id);
+    assert_eq!(table.bootstrap_contacts(10, &mut || false)[0].id, peer.id);
 
-    // max_type 1 drops the brand-new (type 2) contacts.
-    assert_eq!(table.get_closest_max_type(&NodeId::ZERO, 10, 1).len(), 0);
+    table.add_contact(peer.clone()).unwrap(); // Referral with no direct HELLO.
+    let mut wrong_key = peer.clone();
+    wrong_key.received_hello_packet = true;
+    wrong_key.udp_key = KadUdpKey::new(456);
+    assert!(matches!(
+        table.add_contact(wrong_key),
+        Err(RoutingError::SenderKeyMismatch)
+    ));
+    assert!(table.get_closest_max_type(&NodeId::ZERO, 10, 2).is_empty());
 
-    // Age one contact past two hours so it becomes oracle type 0 and passes
-    // even the strict max_type 0 filter.
-    let aged_id = NodeId::from_bytes([0x01; 16]);
-    {
-        let own = table.own_id;
-        let c = table.root.get_mut(&aged_id, &own).unwrap();
-        c.created_at = std::time::SystemTime::now() - Duration::from_secs(3 * 3600);
-    }
-    assert_eq!(table.get_closest_max_type(&NodeId::ZERO, 10, 0).len(), 1);
+    peer.received_hello_packet = true;
+    table.add_contact(peer.clone()).unwrap();
+    let eligible = table.get_closest_max_type(&NodeId::ZERO, 10, 2);
+    assert_eq!(eligible.len(), 1);
+    assert_eq!(eligible[0].id, peer.id);
+    assert_eq!(eligible[0].probe_type, 2);
+    assert_eq!(
+        eligible[0].expires_at,
+        Some(eligible[0].last_seen + Duration::from_secs(3600))
+    );
 }
 
 #[test]

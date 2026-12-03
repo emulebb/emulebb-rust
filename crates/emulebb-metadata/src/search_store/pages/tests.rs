@@ -1,6 +1,188 @@
 use super::*;
-use crate::search_store::tests::{event, fields, name_vote, project, sample_search};
+use crate::search_store::tests::{event, fields, lifecycle, name_vote, project, sample_search};
 use crate::{MetadataSearchProjection, MetadataStore};
+
+#[test]
+fn reported_source_counts_keep_pairs_from_the_same_session_and_observation() {
+    let store = MetadataStore::in_memory().unwrap();
+    let session = store.create_search(&sample_search()).unwrap();
+    let other = store.create_search(&sample_search()).unwrap();
+    let ingest = |session, name: &str, words: (Option<u32>, Option<u32>), at| {
+        let mut evidence = event(Some(32), name);
+        evidence.metadata.source_count = words.0;
+        evidence.metadata.complete_source_count = words.1;
+        evidence.observed_at_s = at;
+        store
+            .ingest_search_observations(
+                &[evidence],
+                &MetadataSearchProjection {
+                    session_id: session,
+                    fields: vec![fields()],
+                    name_votes: vec![name_vote(name)],
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .claim_id
+    };
+    let claim = ingest(session, "sample.bin", (Some(10), None), 100);
+    let read = |session| {
+        store
+            .search_result_header(session, claim)
+            .unwrap()
+            .unwrap()
+            .reported_source_counts
+            .map(|counts| (counts.complete_sources, counts.partial_sources))
+    };
+    ingest(other, "sample.bin", (Some(8), Some(2)), 101);
+    ingest(session, "sample.bin", (None, Some(8)), 102);
+    ingest(session, "sample.bin", (Some(2), Some(8)), 103);
+    assert_eq!(read(session), None);
+    assert_eq!(read(other), Some((2, 6)));
+    ingest(session, "sample.bin", (Some(0), Some(0)), 104);
+    assert_eq!(read(session), Some((0, 0)));
+    ingest(session, "sample.bin", (Some(4), Some(1)), 105);
+    let page = store
+        .search_results_page(&crate::MetadataSearchResultsQuery {
+            session_id: session,
+            after_claim_id: None,
+            sort: crate::MetadataSearchResultSort::Name,
+            order: crate::MetadataSearchSortOrder::Asc,
+            limit: 10,
+        })
+        .unwrap()
+        .unwrap();
+    let pair = page.items[0].reported_source_counts.unwrap();
+    assert_eq!((pair.complete_sources, pair.partial_sources), (1, 3));
+    assert_eq!(read(session), Some((1, 3)));
+    ingest(session, "sample.bin", (Some(0), Some(0)), 106);
+    assert_eq!(read(session), Some((0, 0)));
+}
+
+#[test]
+fn job_and_cancellation_evidence_respect_claim_size_and_job_order() {
+    let store = MetadataStore::in_memory().unwrap();
+    let session = store.create_search(&sample_search()).unwrap();
+    let small = project(&store, session, Some(32), "sample.bin");
+    let large = project(&store, session, Some(64), "sample.bin");
+    let unknown = project(&store, session, None, "sample.bin");
+    let add = |size| {
+        store
+            .admit_download_job(&crate::DownloadJobRequest {
+                file_hash: "42".repeat(16),
+                display_name: "sample.bin".into(),
+                expected_size_bytes: Some(size),
+                category_id: None,
+                intent: crate::DownloadIntent::Stopped,
+                piece_size: 1024,
+            })
+            .unwrap()
+            .job
+            .token
+            .job_id
+    };
+    let older = add(32);
+    assert!(store.remove_download_job(older).unwrap());
+    let newer = add(64);
+    assert!(store.remove_download_job(newer).unwrap());
+    let active = add(32);
+    {
+        let conn = store.connection().unwrap();
+        conn.execute(
+            "UPDATE download_job_outcomes SET outcome_at_s=2 WHERE job_id=?1",
+            [older],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE download_job_outcomes SET outcome_at_s=1 WHERE job_id=?1",
+            [newer],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO download_job_outcomes VALUES(NULL,zeroblob(16),NULL,'cancelled',0)",
+                []
+            )
+            .is_err()
+        );
+    }
+    let read = |claim| {
+        store
+            .search_result_header(session, claim)
+            .unwrap()
+            .unwrap()
+            .local
+    };
+    let small = read(small);
+    assert_eq!(small.last_cancellation, Some((older, 2)));
+    assert_eq!(small.download_id, Some(active));
+    let large = read(large);
+    assert_eq!(large.last_cancellation, Some((newer, 1)));
+    assert_eq!(large.download_id, None);
+    assert_eq!(read(unknown).last_cancellation, Some((newer, 1)));
+}
+
+#[test]
+fn local_search_evidence_distinguishes_unshared_verified_copies_and_conflicts() {
+    let store = MetadataStore::in_memory().unwrap();
+    let session = store.create_search(&sample_search()).unwrap();
+    let claim = project(&store, session, Some(32), "sample.bin");
+    let conflicting = project(&store, session, Some(33), "sample.bin");
+    let request = crate::DownloadJobRequest {
+        file_hash: "42".repeat(16),
+        display_name: "sample.bin".into(),
+        expected_size_bytes: Some(32),
+        category_id: None,
+        intent: crate::DownloadIntent::Stopped,
+        piece_size: 1024,
+    };
+    let job = store.admit_download_job(&request).unwrap().job.token.job_id;
+    // A local catalog read relies on this session's already admitted fingerprint.
+    let path = {
+        let mut conn = store.connection().unwrap();
+        let tx = conn.transaction().unwrap();
+        let path =
+            crate::store::upsert_local_path(&tx, &std::env::temp_dir().join("sample.bin")).unwrap();
+        tx.execute(
+            "UPDATE known_files SET size_bytes=32 WHERE ed2k_hash=?1",
+            [vec![0x42_u8; 16]],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO local_file_instances(path_id,known_file_id,size_bytes,native_identity,verified_fingerprint,verified_at_s)
+             SELECT ?1,id,32,x'01',x'02',0 FROM known_files WHERE ed2k_hash=?2",
+            params![path, vec![0x42_u8; 16]],
+        ).unwrap();
+        tx.execute(
+            "INSERT INTO temp.session_verified_local_paths VALUES (?1,x'02')",
+            [path],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        path
+    };
+    let evidence = |id| {
+        store
+            .search_result_header(session, id)
+            .unwrap()
+            .unwrap()
+            .local
+    };
+    let current = evidence(claim);
+    assert!(current.in_library && current.on_disk && !current.shared);
+    assert_eq!(current.download_id, Some(job));
+    assert_eq!(evidence(conflicting), Default::default());
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "DELETE FROM temp.session_verified_local_paths WHERE path_id=?1",
+            [path],
+        )
+        .unwrap();
+    assert!(!evidence(claim).on_disk);
+    assert!(evidence(claim).in_library);
+}
 
 #[test]
 fn stored_counts_track_claim_membership_without_counting_packets_or_overwriting_headers() {
@@ -12,7 +194,7 @@ fn stored_counts_track_claim_membership_without_counting_packets_or_overwriting_
     project(&store, first, Some(0), "sample.bin");
     project(&store, first, Some(u64::MAX), "sample.bin");
     store
-        .transition_search(first, &sample_search(), &[])
+        .transition_search(first, &lifecycle(&sample_search()), &[])
         .unwrap();
     assert_eq!(store.search_header(first).unwrap().unwrap().result_count, 3);
     store
@@ -247,8 +429,8 @@ fn count_trigger_failure_rolls_back_corpus_and_membership_atomically() {
 fn late_pages_seek_indexes_with_one_hundred_thousand_sessions_results_and_variants() {
     let store = MetadataStore::in_memory().unwrap();
     store.connection().unwrap().execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
-        INSERT INTO search_sessions(id,query,normalized_query,requested_method,status,created_at_s,updated_at_s)
-        SELECT i,'sample','sample','server','completed',1,1 FROM n;
+        INSERT INTO search_sessions(id,query,normalized_query,requested_method,status,created_at_s,updated_at_s,completed_at_s)
+        SELECT i,'sample','sample','server','completed',1,1,1 FROM n;
         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
         INSERT INTO content_claims(id,ed2k_hash,size_bytes,first_seen_at_s,last_seen_at_s)
         SELECT i,zeroblob(16),CAST(printf('%08d',i) AS BLOB),1,1 FROM n;

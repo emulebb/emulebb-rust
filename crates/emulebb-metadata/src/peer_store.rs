@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{
-    peer_model::MetadataPeerCredit,
+    peer_model::{MetadataPeerCredit, MetadataPeerCreditDelta},
     store::{decode_fixed_hex, unix_s},
 };
 
@@ -40,7 +40,7 @@ impl super::MetadataStore {
         let now = unix_s();
         self.connection()?.execute(
             r#"
-            INSERT INTO peers(
+            INSERT INTO peer_credits(
                 user_hash, uploaded_bytes, downloaded_bytes, first_seen_at_s, last_seen_at_s
             )
             VALUES (?1, ?2, ?3, ?4, ?4)
@@ -65,7 +65,7 @@ impl super::MetadataStore {
             .prepare_cached(
                 r#"
                 SELECT lower(hex(user_hash)), uploaded_bytes, downloaded_bytes
-                FROM peers
+                FROM peer_credits
                 WHERE user_hash = ?1
                 "#,
             )?
@@ -94,7 +94,7 @@ impl super::MetadataStore {
             .prepare_cached(
                 r#"
                 SELECT uploaded_bytes, downloaded_bytes
-                FROM peers
+                FROM peer_credits
                 WHERE user_hash = ?1
                 "#,
             )?
@@ -110,7 +110,7 @@ impl super::MetadataStore {
         let downloaded_bytes = current.1.saturating_add(downloaded_delta);
         tx.prepare_cached(
             r#"
-            INSERT INTO peers(
+            INSERT INTO peer_credits(
                 user_hash, uploaded_bytes, downloaded_bytes, first_seen_at_s, last_seen_at_s
             )
             VALUES (?1, ?2, ?3, ?4, ?4)
@@ -131,11 +131,10 @@ impl super::MetadataStore {
     }
 
     /// Apply a batch of parked peer-credit and file upload-accounting deltas
-    /// in ONE transaction (one WAL fsync), the flush half of the in-memory
-    /// credit parking that replaced the per-fragment/per-block commits.
+    /// in one transaction. A pinned peer only earns verified credit.
     pub fn apply_credit_deltas(
         &self,
-        peer_deltas: &[(String, u64, u64)],
+        peer_deltas: &[MetadataPeerCreditDelta],
         file_deltas: &[MetadataFileUploadDelta],
     ) -> Result<()> {
         if peer_deltas.is_empty() && file_deltas.is_empty() {
@@ -144,13 +143,19 @@ impl super::MetadataStore {
         let now = unix_s();
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
-        for (user_hash, uploaded_delta, downloaded_delta) in peer_deltas {
-            let user_hash_bytes = decode_fixed_hex(user_hash, 16, "peer user hash")?;
+        for delta in peer_deltas {
+            if delta.uploaded_bytes == 0 && delta.downloaded_bytes == 0 {
+                continue;
+            }
+            let user_hash_bytes = decode_fixed_hex(&delta.user_hash, 16, "peer user hash")?;
+            if user_hash_bytes.as_slice() == [0; 16] {
+                continue;
+            }
             let current = tx
                 .prepare_cached(
                     r#"
                     SELECT uploaded_bytes, downloaded_bytes
-                    FROM peers
+                    FROM peer_credits
                     WHERE user_hash = ?1
                     "#,
                 )?
@@ -162,9 +167,12 @@ impl super::MetadataStore {
                 })
                 .optional()?
                 .unwrap_or((0, 0));
+            // WHY: a first key bind can occur while a legacy delta is parked.
+            // Check the durable pin on the write so delayed credit cannot restore
+            // unverified totals after the account is pinned.
             tx.prepare_cached(
                 r#"
-                INSERT INTO peers(
+                INSERT INTO peer_credits(
                     user_hash, uploaded_bytes, downloaded_bytes, first_seen_at_s, last_seen_at_s
                 )
                 VALUES (?1, ?2, ?3, ?4, ?4)
@@ -172,13 +180,15 @@ impl super::MetadataStore {
                     uploaded_bytes = excluded.uploaded_bytes,
                     downloaded_bytes = excluded.downloaded_bytes,
                     last_seen_at_s = excluded.last_seen_at_s
+                WHERE ?5 OR peer_credits.secure_ident_pubkey IS NULL
                 "#,
             )?
             .execute(params![
                 user_hash_bytes,
-                u64_to_i64_saturating(current.0.saturating_add(*uploaded_delta)),
-                u64_to_i64_saturating(current.1.saturating_add(*downloaded_delta)),
+                u64_to_i64_saturating(current.0.saturating_add(delta.uploaded_bytes)),
+                u64_to_i64_saturating(current.1.saturating_add(delta.downloaded_bytes)),
                 now,
+                delta.verified,
             ])?;
         }
         for delta in file_deltas {
@@ -213,7 +223,7 @@ impl super::MetadataStore {
         const CREDIT_AGE_LIMIT_S: i64 = 150 * 24 * 60 * 60;
         let cutoff = now_s.saturating_sub(CREDIT_AGE_LIMIT_S);
         let pruned = self.connection()?.execute(
-            "DELETE FROM peers WHERE last_seen_at_s < ?1",
+            "DELETE FROM peer_credits WHERE last_seen_at_s < ?1",
             params![cutoff],
         )?;
         Ok(pruned)
@@ -227,7 +237,7 @@ impl super::MetadataStore {
             .prepare_cached(
                 r#"
                 SELECT secure_ident_pubkey
-                FROM peers
+                FROM peer_credits
                 WHERE user_hash = ?1
                 "#,
             )?
@@ -248,7 +258,7 @@ impl super::MetadataStore {
     ///   userhash that accrued credit via an unsecured peer and then claim it by
     ///   verifying with their own key. A fresh slot (no prior credit) keeps its
     ///   zero totals â€” there is nothing to wipe;
-    /// - stored key == `public_key`: no change (the normal repeat verify);
+    /// - stored key == `public_key`: refresh last seen and preserve credits;
     /// - stored key != `public_key`: retain the first verified key and all
     ///   credit totals. The caller must reject the mismatched identity.
     ///
@@ -268,7 +278,7 @@ impl super::MetadataStore {
             .query_row(
                 r#"
                 SELECT secure_ident_pubkey, downloaded_bytes
-                FROM peers
+                FROM peer_credits
                 WHERE user_hash = ?1
                 "#,
                 params![user_hash_bytes],
@@ -281,23 +291,33 @@ impl super::MetadataStore {
             .and_then(|(key, _)| key)
             .filter(|key| !key.is_empty());
 
-        let key_len = i64::try_from(public_key.len()).unwrap_or(i64::MAX);
         let outcome = match bound_key {
+            Some(stored) if stored == public_key => {
+                // A successful signature refreshes retention even when the
+                // session ends without transferring file data.
+                tx.execute(
+                    r#"
+                    UPDATE peer_credits SET last_seen_at_s = ?2
+                    WHERE user_hash = ?1 AND last_seen_at_s < ?2
+                    "#,
+                    params![user_hash_bytes, now],
+                )?;
+                (false, false, stored)
+            }
             Some(stored) => (false, false, stored),
             None if prior_downloaded > 0 => {
                 // First key bound to a slot that already accrued credit while
                 // unsecured: wipe it (eMule Verified, ClientCredits.cpp:345-350).
                 tx.execute(
                     r#"
-                    UPDATE peers
+                    UPDATE peer_credits
                     SET secure_ident_pubkey = ?2,
-                        secure_ident_pubkey_len = ?3,
                         uploaded_bytes = 1,
                         downloaded_bytes = 1,
-                        last_seen_at_s = ?4
+                        last_seen_at_s = ?3
                     WHERE user_hash = ?1
                     "#,
-                    params![user_hash_bytes, public_key, key_len, now],
+                    params![user_hash_bytes, public_key, now],
                 )?;
                 (true, true, public_key.to_vec())
             }
@@ -306,17 +326,16 @@ impl super::MetadataStore {
                 // credits â€” there is nothing accumulated to wipe.
                 tx.execute(
                     r#"
-                    INSERT INTO peers(
-                        user_hash, secure_ident_pubkey, secure_ident_pubkey_len,
+                    INSERT INTO peer_credits(
+                        user_hash, secure_ident_pubkey,
                         first_seen_at_s, last_seen_at_s
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?4)
+                    VALUES (?1, ?2, ?3, ?3)
                     ON CONFLICT(user_hash) DO UPDATE SET
                         secure_ident_pubkey = excluded.secure_ident_pubkey,
-                        secure_ident_pubkey_len = excluded.secure_ident_pubkey_len,
                         last_seen_at_s = excluded.last_seen_at_s
                     "#,
-                    params![user_hash_bytes, public_key, key_len, now],
+                    params![user_hash_bytes, public_key, now],
                 )?;
                 (true, false, public_key.to_vec())
             }
@@ -354,7 +373,7 @@ mod tests {
         let conn = store.connection().unwrap();
         let times: (i64, i64) = conn
             .query_row(
-                "SELECT min(first_seen_at_s),max(last_seen_at_s) FROM peers",
+                "SELECT min(first_seen_at_s),max(last_seen_at_s) FROM peer_credits",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -362,7 +381,7 @@ mod tests {
         assert!(before <= times.0 && times.0 <= times.1 && times.1 <= unix_s());
         for (n, last_seen) in [(1u8, 99), (2, 100), (3, 101)] {
             conn.execute(
-                "UPDATE peers SET last_seen_at_s=?2 WHERE user_hash=?1",
+                "UPDATE peer_credits SET last_seen_at_s=?2 WHERE user_hash=?1",
                 params![&[n; 16][..], last_seen],
             )
             .unwrap();
@@ -389,6 +408,23 @@ mod tests {
                 .peer_credit_by_hash(&hex::encode([3; 16]))
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn placeholder_user_hash_cannot_own_a_durable_peer_identity() {
+        let store = MetadataStore::in_memory().unwrap();
+        let hash = hex::encode([0u8; 16]);
+        for key in [[1u8; 80], [2u8; 80]] {
+            assert!(store.pin_verified_secure_ident(&hash, &key).is_err());
+        }
+        assert!(store.add_peer_credit_delta(&hash, 1, 1).is_err());
+        assert!(store.peer_credit_by_hash(&hash).unwrap().is_none());
+        assert!(store.peer_secure_ident_public_key(&hash).unwrap().is_none());
+        assert!(
+            store
+                .observe_browse_peer([0; 16], "192.0.2.1:4662".parse().unwrap(), true, 1)
+                .is_err()
         );
     }
 
@@ -509,7 +545,7 @@ mod tests {
             .connection()
             .unwrap()
             .execute(
-                "UPDATE peers SET last_seen_at_s = ?1 WHERE user_hash = ?2",
+                "UPDATE peer_credits SET last_seen_at_s = ?1 WHERE user_hash = ?2",
                 params![cutoff, stale_bytes],
             )
             .unwrap();
@@ -591,7 +627,15 @@ mod tests {
         assert!(store.apply_credit_deltas(&[], &[request(-1)]).is_err());
         assert!(
             store
-                .apply_credit_deltas(&[("78".repeat(16), 1, 0)], &[bytes(-1)])
+                .apply_credit_deltas(
+                    &[MetadataPeerCreditDelta {
+                        user_hash: "78".repeat(16),
+                        uploaded_bytes: 1,
+                        downloaded_bytes: 0,
+                        verified: false,
+                    }],
+                    &[bytes(-1)],
+                )
                 .is_err()
         );
         assert!(
@@ -610,7 +654,8 @@ mod tests {
             store
                 .connection()
                 .unwrap()
-                .query_row("SELECT count(*) FROM peers", [], |r| r.get::<_, i64>(0))
+                .query_row("SELECT count(*) FROM peer_credits", [], |r| r
+                    .get::<_, i64>(0))
                 .unwrap(),
             0
         );

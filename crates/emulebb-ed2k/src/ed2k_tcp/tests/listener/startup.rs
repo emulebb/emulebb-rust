@@ -18,6 +18,168 @@ async fn close_hello_session(mut stream: TcpStream) {
 }
 
 #[tokio::test]
+async fn listener_keeps_clear_and_obfuscated_sessions_after_a_bad_packed_frame() {
+    let mut identity = listener_hello_identity();
+    identity.connect_options = emule_connect_options(true);
+    let listener_hash = identity.user_hash;
+    let mut runtime =
+        ListenerTestRuntime::new("ed2k-listener-packed-frame", identity, [0x42; 16], 0x1234).await;
+    let listener = runtime.spawn_listener_connections(2);
+    for obfuscated in [false, true] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut peer = Ed2kTransport::connect_outgoing(
+                "test",
+                crate::networking::EgressBinding::new(
+                    test_bind_ip(),
+                    crate::networking::EgressRoute::StrictInterface,
+                ),
+                runtime.peer_addr,
+                emule_connect_options(obfuscated),
+                Some(listener_hash),
+                Some(emule_connect_options(true)),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            assert_eq!(peer.mode == Ed2kTransportMode::Obfuscated, obfuscated);
+            peer.write_all(&encode_hello_request(&peer_hello_identity()))
+                .await
+                .unwrap();
+            read_transport_until_opcode(&mut peer, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+
+            let mut burst = encode_packet(OP_PACKEDPROT, OP_EMULEINFO, &[1, 2, 3]);
+            burst.extend(crate::ed2k_tcp::encode_emule_info_request(4672));
+            peer.write_all(&burst).await.unwrap();
+            read_transport_until_opcode(&mut peer, OP_EMULEPROT, OP_EMULEINFOANSWER).await;
+        })
+        .await
+        .expect("peer session did not process the valid frame that followed the packed frame");
+    }
+    listener.await.unwrap();
+}
+
+#[tokio::test]
+async fn listener_applies_obfuscation_setting_before_peer_handshake() {
+    for enabled in [false, true] {
+        let mut identity = listener_hello_identity();
+        identity.connect_options = emule_connect_options(enabled);
+        let user_hash = identity.user_hash;
+        let mut runtime = ListenerTestRuntime::new(
+            "inbound-peer-obfuscation-policy",
+            identity,
+            [0x42; 16],
+            0x1234,
+        )
+        .await;
+        let listener = runtime.spawn_listener_results(2);
+        let mut stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
+
+        let nonce = [0x11, 0x22, 0x33, 0x44];
+        let mut send = derive_obfuscation_key(user_hash, EMULE_TCP_CRYPT_MAGIC_REQUESTER, nonce);
+        let mut receive = derive_obfuscation_key(user_hash, EMULE_TCP_CRYPT_MAGIC_SERVER, nonce);
+        let mut request = vec![0x11];
+        request.extend_from_slice(&nonce);
+        request.extend_from_slice(&EMULE_TCP_CRYPT_MAGIC_SYNC.to_le_bytes());
+        request.extend_from_slice(&[
+            EMULE_ENCRYPTION_METHOD_OBFUSCATION,
+            EMULE_ENCRYPTION_METHOD_OBFUSCATION,
+            0,
+        ]);
+        send.apply(&mut request[5..]);
+        stream.write_all(&request).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            if enabled {
+                let mut response = [0; 6];
+                stream.read_exact(&mut response).await.unwrap();
+                receive.apply(&mut response);
+                assert_eq!(&response[..4], &EMULE_TCP_CRYPT_MAGIC_SYNC.to_le_bytes());
+                assert_eq!(response[4], EMULE_ENCRYPTION_METHOD_OBFUSCATION);
+                let mut padding = vec![0; usize::from(response[5])];
+                stream.read_exact(&mut padding).await.unwrap();
+                receive.apply(&mut padding);
+                let mut transport = Ed2kTransport::from_parts(
+                    stream,
+                    Default::default(),
+                    Some(receive),
+                    Some(send),
+                    Ed2kTransportMode::Obfuscated,
+                );
+                transport
+                    .write_all(&encode_hello_request(&peer_hello_identity()))
+                    .await
+                    .unwrap();
+                read_transport_until_opcode(&mut transport, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+            } else {
+                match stream.read(&mut [0; 1]).await {
+                    Ok(0) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) => {}
+                    other => panic!("disabled obfuscation must close without reply: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("listener should either close or finish the negotiation promptly");
+
+        let clear = connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
+        close_hello_session(clear).await;
+        let mut results = listener.await.unwrap().into_iter();
+        let attempted = results.next().unwrap();
+        if enabled {
+            attempted.unwrap();
+        } else {
+            assert!(
+                format!("{:#}", attempted.unwrap_err())
+                    .contains("inbound eD2K peer obfuscation disabled")
+            );
+        }
+        results.next().unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn listener_signs_secure_ident_v2_with_a_new_server_assignment() {
+    let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let root = unique_test_dir("secure-ident-v2-listener-signing");
+    let transfer = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let server_state = Arc::new(RwLock::new(Ed2kServerState {
+        connected: true,
+        client_id: Some(42),
+        ..Default::default()
+    }));
+    let server = spawn_single_listener_connection(
+        listener,
+        test_dht().await,
+        Arc::clone(&server_state),
+        Arc::new(Mutex::new(KadFirewallState::default())),
+        listener_secure_ident(),
+        transfer,
+        listener_hello_identity(),
+    );
+    let mut stream = TcpStream::connect(endpoint).await.unwrap();
+    let mut hello = encode_hello_request(&peer_hello_identity());
+    super::super::common::advertise_secure_ident_v2_only(&mut hello);
+    stream.write_all(&hello).await.unwrap();
+    read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+    let assigned_ip = Ipv4Addr::new(203, 0, 113, 9);
+    server_state.write().await.client_id = Some(u32::from_le_bytes(assigned_ip.octets()));
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        super::super::common::challenge_high_id_v2_signature(&mut stream, assigned_ip),
+    )
+    .await
+    .unwrap();
+    close_hello_session(stream).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn accepted_connection_verifies_secure_ident_v2_against_its_local_address() {
     use crate::ed2k_tcp::identity::CRYPT_CIP_REMOTECLIENT;
 
@@ -33,8 +195,15 @@ async fn accepted_connection_verifies_secure_ident_v2_against_its_local_address(
     let SocketAddr::V4(local) = runtime.peer_addr else {
         unreachable!()
     };
+    {
+        let mut state = runtime.server_state.write().await;
+        state.connected = true;
+        state.endpoint = Some(SocketAddr::from(([192, 0, 2, 40], 4661)));
+        state.client_id = Some(u32::from_le_bytes([203, 0, 113, 9]));
+    }
     let server = runtime.spawn_listener_connections(1);
     let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer.clone()).await;
+    runtime.server_state.write().await.client_id = Some(42);
     stream
         .write_all(&encode_packet(OP_EMULEPROT, super::OP_SIGNATURE, &[0]))
         .await
@@ -55,6 +224,144 @@ async fn accepted_connection_verifies_secure_ident_v2_against_its_local_address(
             .as_deref(),
         Some(ident.public_key_der()),
     );
+}
+
+#[tokio::test]
+async fn zero_hash_peers_can_request_uploads_without_a_durable_secure_ident() {
+    let mut runtime = ListenerTestRuntime::new(
+        "secure-ident-zero-hash-listener",
+        listener_hello_identity(),
+        [0x42; 16],
+        0x1234,
+    )
+    .await;
+    let file = runtime
+        .seed_verified_upload_file("example.bin", vec![0x42; 64])
+        .await;
+    let listener = runtime.spawn_listener_connections(2);
+    let first_key = Ed2kSecureIdent::generate().unwrap();
+    let second_key = Ed2kSecureIdent::generate().unwrap();
+    assert_ne!(first_key.public_key_der(), second_key.public_key_der());
+    for (port, key) in [(4662, &first_key), (4663, &second_key)] {
+        let mut peer = peer_hello_identity();
+        peer.user_hash = [0; 16];
+        peer.tcp_port = port;
+        let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer).await;
+        complete_peer_secure_ident_with_listener(&mut stream, key, None).await;
+        request_upload_file(&mut stream, &file.file_hash).await;
+        wait_for_upload_accept_timeout(&mut stream).await;
+        close_hello_session(stream).await;
+    }
+    listener.await.unwrap();
+    assert!(
+        runtime
+            .transfer_runtime
+            .pinned_secure_ident_public_key([0; 16])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        runtime
+            .transfer_runtime
+            .peer_credit_by_hash([0; 16])
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn authenticated_peer_retains_old_credits_without_a_transfer() {
+    use crate::ed2k_tcp::ED2K_SECURE_IDENT_SIGNATURE_NEEDED;
+    use emulebb_metadata::MetadataStore;
+
+    let root = unique_test_dir("reauthenticated-peer-credit-retention");
+    let database = root.join("metadata.sqlite");
+    let store = MetadataStore::open(&database).unwrap();
+    let transfer =
+        Arc::new(Ed2kTransferRuntime::load_or_create_with_metadata(&root, store.clone()).unwrap());
+    let peer = peer_hello_identity();
+    let ident = Ed2kSecureIdent::generate().unwrap();
+    let pinned_key = ident.public_key_der();
+    let mismatched_hash = [0x72; 16];
+    let untouched_hash = [0x73; 16];
+    for hash in [peer.user_hash, mismatched_hash, untouched_hash] {
+        let hash = hex::encode(hash);
+        assert!(
+            store
+                .pin_verified_secure_ident(&hash, pinned_key)
+                .unwrap()
+                .0
+        );
+        store.add_peer_credit_delta(&hash, 1_000, 2_000).unwrap();
+    }
+    let old = chrono::Utc::now().timestamp() - chrono::Duration::days(200).num_seconds();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE peer_credits SET first_seen_at_s = ?1, last_seen_at_s = ?1",
+            [old],
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let local_ident = listener_secure_ident();
+    let server = spawn_single_listener_connection(
+        listener,
+        test_dht().await,
+        Arc::new(RwLock::new(Ed2kServerState::default())),
+        Arc::new(Mutex::new(KadFirewallState::default())),
+        Arc::clone(&local_ident),
+        transfer,
+        listener_hello_identity(),
+    );
+    let mut stream = connect_peer_and_exchange_hello(endpoint, peer.clone()).await;
+    let probe = read_until_opcode(&mut stream, OP_EMULEPROT, OP_SECIDENTSTATE).await;
+    let (state, challenge) = decode_secident_state(&probe[6..]).unwrap();
+    assert_eq!(state, ED2K_SECURE_IDENT_SIGNATURE_NEEDED);
+    let signature = ident
+        .signature_payload_with_challenge_ip(local_ident.public_key_der(), challenge, None)
+        .unwrap();
+    stream
+        .write_all(&encode_packet(OP_EMULEPROT, OP_SIGNATURE, &signature))
+        .await
+        .unwrap();
+    close_hello_session(stream).await;
+    server.await.unwrap();
+
+    // A different key cannot refresh the credit row even if it reaches the
+    // persistence boundary during a concurrent first bind.
+    let wrong_key = Ed2kSecureIdent::generate().unwrap();
+    assert_eq!(
+        store
+            .pin_verified_secure_ident(&hex::encode(mismatched_hash), wrong_key.public_key_der())
+            .unwrap(),
+        (false, false, pinned_key.to_vec()),
+    );
+    drop(store);
+    let reopened = MetadataStore::open(&database).unwrap();
+    assert_eq!(reopened.prune_aged_peers().unwrap(), 2);
+    let hash = hex::encode(peer.user_hash);
+    assert_eq!(
+        reopened
+            .peer_secure_ident_public_key(&hash)
+            .unwrap()
+            .as_deref(),
+        Some(pinned_key),
+    );
+    let credit = reopened.peer_credit_by_hash(&hash).unwrap().unwrap();
+    assert_eq!(
+        (credit.uploaded_bytes, credit.downloaded_bytes),
+        (1_000, 2_000)
+    );
+    for expired in [mismatched_hash, untouched_hash] {
+        assert!(
+            reopened
+                .peer_credit_by_hash(&hex::encode(expired))
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]
@@ -101,60 +408,68 @@ async fn accepted_inbound_tcp_connection_records_kad_firewall_ack() {
 }
 
 #[tokio::test]
-async fn listener_tracks_a_never_seen_endpoint_identity() {
+async fn listener_keeps_shared_nat_peers_and_their_credits_distinct() {
     let mut runtime = ListenerTestRuntime::new(
-        "ed2k-listener-tracked-identity-new",
-        listener_hello_identity(),
-        [0x41; 16],
-        0x1122_3344,
-    )
-    .await;
-    let server = runtime.spawn_listener_connections(1);
-    let stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
-    close_hello_session(stream).await;
-
-    assert_eq!(
-        runtime
-            .transfer_runtime
-            .tracked_client_identities()
-            .retained_entry_count(),
-        1
-    );
-    tokio::time::timeout(Duration::from_secs(3), server)
-        .await
-        .unwrap()
-        .unwrap();
-}
-
-#[tokio::test]
-async fn listener_accepts_the_same_identity_after_reconnect() {
-    let mut runtime = ListenerTestRuntime::new(
-        "ed2k-listener-tracked-identity-same",
+        "ed2k-listener-shared-nat",
         listener_hello_identity(),
         [0x42; 16],
         0x2233_4455,
     )
     .await;
-    let peer_identity = peer_hello_identity();
-    let server = runtime.spawn_listener_connections(2);
+    let first_identity = peer_hello_identity();
+    let mut second_identity = first_identity.clone();
+    second_identity.user_hash = [0x88; 16];
+    let first_ident = Ed2kSecureIdent::generate().unwrap();
+    let second_ident = Ed2kSecureIdent::generate().unwrap();
+    let server = runtime.spawn_listener_connections(3);
 
-    let first = connect_peer_and_exchange_hello(runtime.peer_addr, peer_identity.clone()).await;
+    let mut first =
+        connect_peer_and_exchange_hello(runtime.peer_addr, first_identity.clone()).await;
+    let mut second =
+        connect_peer_and_exchange_hello(runtime.peer_addr, second_identity.clone()).await;
+    for (stream, ident) in [(&mut first, &first_ident), (&mut second, &second_ident)] {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            complete_peer_secure_ident_with_listener(stream, ident, None).await;
+            stream
+                .write_all(&crate::ed2k_tcp::encode_emule_info_request(4672))
+                .await
+                .unwrap();
+            read_until_opcode(stream, OP_EMULEPROT, OP_EMULEINFOANSWER).await;
+        })
+        .await
+        .expect("shared NAT peer did not complete Secure Ident");
+    }
+
+    let transfers = &runtime.transfer_runtime;
+    let first_hash = first_identity.user_hash;
+    let second_hash = second_identity.user_hash;
+    for (hash, ident, uploaded, downloaded) in [
+        (first_hash, &first_ident, 100, 200),
+        (second_hash, &second_ident, 300, 400),
+    ] {
+        assert_eq!(
+            transfers
+                .pinned_secure_ident_public_key(hash)
+                .unwrap()
+                .as_deref(),
+            Some(ident.public_key_der())
+        );
+        transfers
+            .record_peer_credit_totals(hash, uploaded, downloaded)
+            .unwrap();
+    }
+
     close_hello_session(first).await;
-    let second = connect_peer_and_exchange_hello(runtime.peer_addr, peer_identity.clone()).await;
     close_hello_session(second).await;
+    let reconnected = connect_peer_and_exchange_hello(runtime.peer_addr, first_identity).await;
+    close_hello_session(reconnected).await;
 
-    assert!(
-        !runtime
-            .transfer_runtime
-            .is_client_banned(Some(test_bind_ip()), Some(&peer_identity.user_hash),)
-    );
-    assert_eq!(
-        runtime
-            .transfer_runtime
-            .tracked_client_identities()
-            .retained_entry_count(),
-        1
-    );
+    assert!(!transfers.is_client_banned(Some(test_bind_ip()), None));
+    for (hash, expected) in [(first_hash, (100, 200)), (second_hash, (300, 400))] {
+        assert!(!transfers.is_client_banned(None, Some(&hash)));
+        let credit = transfers.peer_credit_by_hash(hash).unwrap().unwrap();
+        assert_eq!((credit.uploaded_bytes, credit.downloaded_bytes), expected);
+    }
     tokio::time::timeout(Duration::from_secs(3), server)
         .await
         .unwrap()
@@ -162,9 +477,9 @@ async fn listener_accepts_the_same_identity_after_reconnect() {
 }
 
 #[tokio::test]
-async fn listener_bans_a_changed_identity_after_reconnect() {
+async fn listener_still_bans_a_user_hash_change_on_the_same_socket() {
     let mut runtime = ListenerTestRuntime::new(
-        "ed2k-listener-tracked-identity-changed",
+        "ed2k-listener-same-socket-identity-change",
         listener_hello_identity(),
         [0x43; 16],
         0x3344_5566,
@@ -173,27 +488,28 @@ async fn listener_bans_a_changed_identity_after_reconnect() {
     let first_identity = peer_hello_identity();
     let mut changed_identity = first_identity.clone();
     changed_identity.user_hash = [0x88; 16];
-    let server = runtime.spawn_listener_connections(2);
+    let server = runtime.spawn_listener_connections(1);
 
-    let first = connect_peer_and_exchange_hello(runtime.peer_addr, first_identity).await;
-    close_hello_session(first).await;
-    let mut changed_stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
-    changed_stream
+    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, first_identity).await;
+    stream
         .write_all(&encode_hello_request(&changed_identity))
         .await
         .unwrap();
-    let mut byte = [0_u8; 1];
-    let read = tokio::time::timeout(Duration::from_secs(3), changed_stream.read(&mut byte))
-        .await
-        .expect("changed tracked identity connection did not close")
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match try_read_packet(&mut stream).await {
+                Ok(packet) => assert_ne!((packet[0], packet[5]), (OP_EDONKEYPROT, OP_HELLOANSWER)),
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => panic!("failed to read peer response: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("changed socket identity was not disconnected");
 
-    assert_eq!(read, 0, "changed tracked identity received a HELLO reply");
-    assert!(
-        runtime
-            .transfer_runtime
-            .is_client_banned(Some(test_bind_ip()), Some(&changed_identity.user_hash),)
-    );
+    let transfers = &runtime.transfer_runtime;
+    assert!(transfers.is_client_banned(Some(test_bind_ip()), None));
+    assert!(transfers.is_client_banned(None, Some(&changed_identity.user_hash)));
     tokio::time::timeout(Duration::from_secs(3), server)
         .await
         .unwrap()
@@ -1051,11 +1367,8 @@ async fn listener_established_session_tolerates_unknown_opcodes_and_continues() 
 }
 
 #[tokio::test]
-async fn listener_source_exchange_excludes_the_requesting_peer() {
-    // The requester connects from the operator LAN IP; a remembered source on
-    // that same IP must be skipped (master CKnownFile::CreateSrcInfoPacket skips
-    // the requester), while a different-IP source is returned.
-    let payload = b"ubuntu linux source exchange self-exclusion".repeat(512);
+async fn listener_source_exchange_excludes_requester_and_returns_same_address_peer() {
+    let payload = b"source exchange requester identity".repeat(512);
     let file_hash = Ed2kHash::from_bytes(Md4::digest(&payload).into());
     let root = unique_test_dir("ed2k-listener-sx-self-exclude");
     let transfer_runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
@@ -1075,36 +1388,40 @@ async fn listener_source_exchange_excludes_the_requesting_peer() {
         .await
         .unwrap();
 
-    // Source 1: the requester's own IP (must be excluded).
-    transfer_runtime
-        .remember_source(
-            job.token,
-            Ed2kSourceHint {
-                ip: test_bind_ip().to_string(),
-                tcp_port: 5001,
-                user_hash: Some(hex::encode([0x71; 16])),
-                connect_options: Some(0x01),
-                file_comment: String::new(),
-                file_rating: 0,
-            },
-        )
-        .await
-        .unwrap();
-    // Source 2: a different IP (must be returned).
-    transfer_runtime
-        .remember_source(
-            job.token,
-            Ed2kSourceHint {
-                ip: "10.20.30.41".to_string(),
-                tcp_port: 4662,
-                user_hash: Some(hex::encode([0x62; 16])),
-                connect_options: Some(0x07),
-                file_comment: String::new(),
-                file_rating: 0,
-            },
-        )
-        .await
-        .unwrap();
+    let requester_ip = test_bind_ip();
+    let other_ip = Ipv4Addr::new(10, 20, 30, 41);
+    let requester_hash = [0x41; 16];
+    let requester_port = 4662;
+    for (ip, tcp_port, user_hash, connect_options) in [
+        (requester_ip, requester_port, Some(requester_hash), 0x01),
+        (requester_ip, 5001, Some([0x71; 16]), 0x01),
+        (other_ip, 4662, Some([0x62; 16]), 0x07),
+        (other_ip, 5002, None, 0x01),
+    ] {
+        transfer_runtime
+            .remember_source(
+                job.token,
+                Ed2kSourceHint {
+                    ip: ip.to_string(),
+                    tcp_port,
+                    user_hash: user_hash.map(hex::encode),
+                    connect_options: Some(connect_options),
+                    file_comment: String::new(),
+                    file_rating: 0,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // A live observation can identify the requester on an otherwise anonymous route.
+    transfer_runtime.note_download_source_bytes_at(
+        job.token,
+        SocketAddr::from((other_ip, 5002)),
+        Some(requester_hash),
+        Some(0x01),
+        1,
+        std::time::Instant::now(),
+    );
 
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
@@ -1135,9 +1452,9 @@ async fn listener_source_exchange_excludes_the_requesting_peer() {
 
     let peer_identity = Ed2kHelloIdentity {
         advertisement: Default::default(),
-        user_hash: [0x41; 16],
-        client_id: 0x2468_1357,
-        tcp_port: 4662,
+        user_hash: requester_hash,
+        client_id: u32::from_le_bytes(requester_ip.octets()),
+        tcp_port: requester_port,
         udp_port: 4672,
         server_ip: 0,
         server_port: 0,
@@ -1152,18 +1469,22 @@ async fn listener_source_exchange_excludes_the_requesting_peer() {
         .unwrap();
     let source_answer =
         read_until_opcode(&mut stream, OP_EMULEPROT, super::OP_ANSWERSOURCES2).await;
-    assert_eq!(&source_answer[7..23], &file_hash.0);
-    // Exactly one source survives the self-exclusion: the different-IP peer.
-    assert_eq!(
-        u16::from_le_bytes([source_answer[23], source_answer[24]]),
-        1
-    );
-    assert_eq!(&source_answer[25..29], &[41, 30, 20, 10]);
-    assert_eq!(
-        u16::from_le_bytes([source_answer[29], source_answer[30]]),
-        4662
-    );
-    assert_eq!(source_answer[53], 0x07);
+    let (returned_hash, sources) =
+        crate::ed2k_tcp::codec::decode_answer_sources2_payload(&source_answer[6..]).unwrap();
+    assert_eq!(returned_hash, file_hash);
+    assert_eq!(sources.len(), 2);
+    assert!(sources.iter().all(|source| source.low_client_id.is_none()));
+    for (ip, port, hash, options) in [
+        (requester_ip, 5001, [0x71; 16], 0x01),
+        (other_ip, 4662, [0x62; 16], 0x07),
+    ] {
+        assert!(sources.iter().any(|source| {
+            source.ip == ip.octets()
+                && source.tcp_port == port
+                && source.user_hash == Some(hash)
+                && source.connect_options == Some(options)
+        }));
+    }
 
     stream
         .write_all(&super::encode_packet(

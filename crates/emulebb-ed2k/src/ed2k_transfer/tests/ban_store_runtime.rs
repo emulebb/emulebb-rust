@@ -39,7 +39,16 @@ async fn first_verified_key_is_hydrated_after_restart_and_rejects_rebinding() {
         .unwrap();
     assert!(first_bind.accepted());
     assert_eq!(first_bind.pinned_public_key(), first_key);
-    runtime.add_peer_credit_delta(HASH_A, 4000, 8000).unwrap();
+    runtime
+        .add_peer_credit_delta(
+            crate::ed2k_transfer::PeerCreditIdentity {
+                user_hash: HASH_A,
+                verified: true,
+            },
+            4000,
+            8000,
+        )
+        .unwrap();
     runtime.flush_parked_credit().await;
     drop(runtime);
 

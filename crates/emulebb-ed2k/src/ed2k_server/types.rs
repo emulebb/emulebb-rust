@@ -3,7 +3,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU32},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -15,7 +15,9 @@ use crate::NatManager;
 use emulebb_kad_proto::Ed2kHash;
 
 use crate::{
-    config::Ed2kRuntimeConfig, ed2k_tcp::Ed2kHelloIdentity, ed2k_transfer::Ed2kSharedCatalog,
+    config::Ed2kRuntimeConfig,
+    ed2k_tcp::{EMULE_CRYPT_REQUIRES, Ed2kHelloIdentity},
+    ed2k_transfer::Ed2kSharedCatalog,
     kad_firewall::KadFirewallState,
 };
 
@@ -292,6 +294,39 @@ impl Ed2kServerState {
     }
 }
 
+pub(super) const SMART_ID_MAX_ALTERNATIVES: u8 = 2;
+
+/// Stock prefers a different server up to twice after a successful HighID.
+/// Private login candidates share the allowance but only an active session
+/// records a successful assignment.
+#[derive(Default)]
+pub(super) struct SmartServerId(AtomicU8);
+
+impl SmartServerId {
+    pub(super) fn record_assignment(&self, client_id: u32) {
+        self.0.store(
+            if is_low_id(client_id) {
+                0
+            } else {
+                SMART_ID_MAX_ALTERNATIVES
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(super) fn prefers_high_id(&self) -> bool {
+        self.0.load(Ordering::Relaxed) != 0
+    }
+
+    pub(super) fn defer_low_id(&self) -> bool {
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ServerSessionContext {
     pub(super) bind_ip: Ipv4Addr,
@@ -302,6 +337,7 @@ pub(super) struct ServerSessionContext {
     /// Last ID assigned by any successful server login. Stock reuses this
     /// process-wide value in subsequent OP_LOGINREQUEST packets.
     pub(super) last_client_id: Arc<AtomicU32>,
+    pub(super) smart_id: Arc<SmartServerId>,
     pub(super) probe_search_term: Option<String>,
     pub(super) shared_catalog: Ed2kSharedCatalog,
     pub(super) state: Arc<RwLock<Ed2kServerState>>,
@@ -319,6 +355,8 @@ pub(super) struct ServerSessionContext {
     /// Learned public IP (eMule `theApp.SetPublicIP`): set from the HighID
     /// `OP_IDCHANGE` client_id, cleared on disconnect/LowID.
     pub(super) public_ip: crate::reachability::ExternalReachability,
+    pub(super) udp_poll_schedule: Arc<super::server_status::ServerUdpPollSchedule>,
+    pub(super) udp_status_interval: Duration,
     /// Serial sessions are active immediately. Parallel attempts remain private
     /// until the loop selects exactly one winner and opens this gate.
     pub(super) activation: ServerSessionActivation,
@@ -635,13 +673,19 @@ impl Ed2kFoundSource {
     /// Returns `true` when this source can be dialed directly over TCP.
     #[must_use]
     pub fn is_direct_dialable(&self) -> bool {
-        const EMULE_CRYPT_REQUIRES: u8 = 0x04;
-        if self.low_id {
-            return false;
-        }
-        !self
-            .obfuscation_options
-            .is_some_and(|options| options & EMULE_CRYPT_REQUIRES != 0 && self.user_hash.is_none())
+        Self::can_dial_directly(self.low_id, self.obfuscation_options, self.user_hash)
+    }
+
+    /// Apply the same direct TCP admission rule to persisted source metadata.
+    #[must_use]
+    pub fn can_dial_directly(
+        low_id: bool,
+        obfuscation_options: Option<u8>,
+        user_hash: Option<[u8; 16]>,
+    ) -> bool {
+        !low_id
+            && !obfuscation_options
+                .is_some_and(|options| options & EMULE_CRYPT_REQUIRES != 0 && user_hash.is_none())
     }
 
     /// Returns `true` when this is a firewalled LowID Kad source whose Kad buddy

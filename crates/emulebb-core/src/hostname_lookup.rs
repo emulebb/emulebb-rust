@@ -172,7 +172,7 @@ async fn run_hostname_lookup_tick(core: &EmulebbCore, settings: &NetworkHostname
     if queued.is_empty() {
         return;
     }
-    let Some(network) = core.ed2k_network.as_ref() else {
+    let Some(network) = core.admitted_ed2k_network() else {
         core.hostname_lookup_cache
             .set_blocked(queued, "P2P network binding is not configured".to_string());
         return;

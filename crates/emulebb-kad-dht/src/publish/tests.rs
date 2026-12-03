@@ -7,6 +7,7 @@ use super::{
     record_keyword_publish_results, select_publish_contacts,
 };
 use crate::traversal::TraversalContact;
+use crate::{DhtConfig, DhtError, DhtNode};
 use emulebb_kad_proto::{
     Ed2kHash, KadPacket, NodeId, Tag, TagName, TagValue,
     constants::{
@@ -14,11 +15,13 @@ use emulebb_kad_proto::{
         STORE_STOP_GRACE_SECS,
     },
     opcode,
-    packet::{PublishKeyReq, PublishRes},
+    packet::{PublishKeyReq, PublishRes, Res},
     tag_name,
 };
+use emulebb_kad_routing::Contact;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
+use tokio::{net::UdpSocket, time::timeout};
 
 fn close_publish_contact(distance_low_byte: u8, host: u8) -> TraversalContact {
     let mut id = [0u8; 16];
@@ -247,6 +250,108 @@ fn source_publish_selects_stock_packet_family_for_versions_two_through_ten() {
             assert!(matches!(packet, KadPacket::PublishSourceReq(_)));
             assert_eq!(publish_response_opcode(&packet), opcode::PUBLISH_RES);
         }
+    }
+}
+
+#[tokio::test]
+async fn source_publish_matches_legacy_and_v4_acknowledgements_on_loopback() {
+    let bind = (crate::test_bind_ip(), 0);
+    let file_hash = Ed2kHash::from_bytes(*b"1234567890abcdef");
+    let wire_target = *b"43218765ba09fedc";
+    let publisher_id = NodeId::from_bytes([0x12; 16]);
+    let tags = vec![
+        Tag::new_short(tag_name::SOURCETYPE, TagValue::U8(1)),
+        Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(41_001)),
+        Tag::new_short(tag_name::FILESIZE, TagValue::U32(2_097_152)),
+    ];
+
+    for (version, request_opcode, ack_opcode) in [(2, 0x40, 0x48), (3, 0x40, 0x48), (4, 0x44, 0x4b)]
+    {
+        let peer = UdpSocket::bind(bind).await.unwrap();
+        let peer_id = NodeId::from_bytes([version; 16]);
+        let node = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind.into()),
+            node_id: publisher_id,
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let mut contact = Contact::new(
+            peer_id,
+            bind.0,
+            peer.local_addr().unwrap().port(),
+            4662,
+            version,
+        );
+        contact.verified = true;
+        contact.mark_alive();
+        node.add_contact(contact).await.unwrap();
+        let receive_loop = node.start();
+
+        let publish = node.publish_source(file_hash, publisher_id, tags.clone());
+        let respond = async {
+            let mut buffer = [0; 512];
+            let (length, sender) = peer.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(sender, node.bind_addr().unwrap());
+            let KadPacket::Req(lookup) = KadPacket::decode(&buffer[..length]).unwrap() else {
+                panic!("v{version} peer did not receive a Kad2 routing request");
+            };
+            assert_eq!(lookup.target, NodeId::from_bytes(wire_target));
+            assert_eq!(lookup.recipient_id, peer_id);
+            let response = KadPacket::Res(Res {
+                target: lookup.target,
+                contacts: Vec::new(),
+            });
+            peer.send_to(&response.encode().unwrap(), sender)
+                .await
+                .unwrap();
+
+            let (length, sender) = peer.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(sender, node.bind_addr().unwrap());
+            let mut expected = vec![0xe4, request_opcode];
+            expected.extend(wire_target);
+            if version < 4 {
+                expected.extend(1u16.to_le_bytes());
+            }
+            expected.extend(publisher_id.0);
+            // Three tags in wire order: direct source type, TCP port, file size.
+            expected.extend(
+                b"\x03\x09\x01\x00\xff\x01\x08\x01\x00\xfd\x29\xa0\x03\x01\x00\x02\x00\x00\x20\x00",
+            );
+            assert_eq!(&buffer[..length], expected, "v{version} source publication");
+
+            assert!(matches!(
+                node.publish_source(file_hash, publisher_id, tags.clone())
+                    .await,
+                Err(DhtError::SearchBusy)
+            ));
+
+            let mut ack = vec![0xe4, ack_opcode];
+            ack.extend(wire_target);
+            ack.push(version);
+            let mut wrong_target = ack.clone();
+            wrong_target[2] ^= 1;
+            wrong_target[18] = 99;
+            peer.send_to(&wrong_target, sender).await.unwrap();
+            peer.send_to(&ack, sender).await.unwrap();
+        };
+
+        let result = timeout(Duration::from_secs(5), async {
+            tokio::join!(publish, respond)
+        })
+        .await;
+        node.close_transport();
+        receive_loop.abort();
+        let (stats, ()) = result.unwrap_or_else(|_| panic!("v{version} source publish timed out"));
+        let stats = stats.unwrap();
+        assert_eq!(stats.attempted_contacts, 1, "v{version}");
+        assert_eq!(stats.acked_contacts, 1, "v{version}");
+        assert_eq!(stats.load_responses, 1, "v{version}");
+        assert_eq!(stats.total_load, u32::from(version), "v{version}");
+        assert_eq!(
+            node.available_search_permits(),
+            node.max_concurrent_searches()
+        );
     }
 }
 
@@ -546,11 +651,38 @@ fn record_keyword_publish_results_normalizes_acks_by_chunk_count() {
 
     // 6 raw RES / 3 chunks per contact = 2 effective contact answers.
     assert_eq!(stats.acked_contacts, 2);
+    assert_eq!(stats.fully_acked_keyword_contacts, 2);
     // Load stays per-RES (oracle UpdateNodeLoad runs once per RES).
     assert_eq!(stats.load_responses, 6);
     assert_eq!(stats.total_load, 210);
     assert_eq!(stats.node_load(), 35);
     assert_eq!(stats.timed_out_contacts, 0);
+}
+
+#[test]
+fn record_keyword_publish_results_does_not_combine_partial_contacts_for_completion() {
+    let mut stats = PublishAttemptStats {
+        attempted_contacts: 3,
+        ..PublishAttemptStats::default()
+    };
+    let results = (1..=3)
+        .map(|rank| {
+            (
+                chunk_attempt(rank, 3),
+                vec![
+                    Ok(publish_res(10)),
+                    Err(timeout_error(5)),
+                    Err(timeout_error(5)),
+                ],
+            )
+        })
+        .collect();
+    record_keyword_publish_results(&mut stats, 3, results);
+
+    assert_eq!(stats.acked_contacts, 1);
+    assert_eq!(stats.fully_acked_keyword_contacts, 0);
+    assert_eq!(stats.load_responses, 3);
+    assert_eq!(stats.node_load(), 10);
 }
 
 #[test]
@@ -623,3 +755,5 @@ fn record_keyword_publish_results_single_packet_matches_unchunked_counting() {
     assert_eq!(stats.total_load, 12);
     assert_eq!(stats.timed_out_contacts, 1);
 }
+
+mod republish_seed_experiment;

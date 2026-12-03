@@ -33,20 +33,14 @@ pub(super) struct AichPersistBarrier {
 pub(super) fn merge_persisted_identity(
     manifest: &mut Ed2kResumeManifest,
     identity: &emulebb_metadata::MetadataTransferAichIdentity,
-) -> anyhow::Result<()> {
-    let origin = identity
-        .origin
-        .as_deref()
-        .map(Ed2kAichRootOrigin::parse)
-        .transpose()?;
+) {
     if manifest.aich_root != identity.root {
         manifest.aich_hashset.clear();
         manifest.aich_hashset_acquired = false;
     }
     manifest.aich_root = identity.root.clone();
-    manifest.aich_root_origin = origin;
+    manifest.aich_root_origin = identity.origin;
     manifest.aich_trust_generation = identity.generation;
-    Ok(())
 }
 
 /// Change accepted identity under the manifest lock. The generation and

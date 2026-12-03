@@ -7,13 +7,13 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 
-use crate::ed2k_tcp::identity::{PeerSecureIdentVerificationOutcome, secure_ident_receiver_ipv4};
+use crate::ed2k_tcp::identity::PeerSecureIdentVerificationOutcome;
 use crate::ed2k_tcp::{
     ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_SIGNATURE_NEEDED,
-    Ed2kHelloIdentity, Ed2kSecureIdent, Ed2kTransport, OP_EMULEPROT, OP_PUBLICKEY,
-    begin_secure_ident_probe, decode_public_key_payload, decode_secident_state,
-    decode_signature_payload, dump_ed2k_tcp_download_meta, encode_packet,
-    try_send_secure_ident_signature, verify_peer_secure_ident_signature,
+    Ed2kSecureIdent, Ed2kTransport, OP_EMULEPROT, OP_PUBLICKEY, begin_persisted_secure_ident_probe,
+    decode_public_key_payload, decode_secident_state, decode_signature_payload,
+    dump_ed2k_tcp_download_meta, encode_packet, try_send_secure_ident_signature,
+    verify_peer_secure_ident_signature,
 };
 
 use crate::ed2k_transfer::Ed2kTransferRuntime;
@@ -29,6 +29,7 @@ pub(super) async fn handle_secident_state(
     peer_addr: SocketAddr,
     secure_ident: &Ed2kSecureIdent,
     session_state: &mut DownloadSessionState,
+    transfer_runtime: &Ed2kTransferRuntime,
     payload: &[u8],
 ) -> Result<()> {
     let (state, challenge) = decode_secident_state(payload)?;
@@ -56,9 +57,13 @@ pub(super) async fn handle_secident_state(
     )
     .await?
         && state == ED2K_SECURE_IDENT_SIGNATURE_NEEDED
-        && !session_state.peer_secure_ident.requested_peer_key
+        && session_state.peer_secure_ident.challenge_for.is_none()
     {
-        let secure_ident_probe = begin_secure_ident_probe(&mut session_state.peer_secure_ident);
+        let secure_ident_probe = begin_persisted_secure_ident_probe(
+            &mut session_state.peer_secure_ident,
+            transfer_runtime,
+            session_state.peer_user_hash,
+        );
         transport
             .write_all_diagnostic(
                 "native_download",
@@ -69,6 +74,14 @@ pub(super) async fn handle_secident_state(
             .await
             .with_context(|| format!("failed to send fallback OP_SECIDENTSTATE to {peer_addr}"))?;
         session_state.secure_ident_started = true;
+        try_send_secure_ident_signature(
+            transport,
+            peer_addr,
+            secure_ident,
+            &mut session_state.peer_secure_ident,
+            "native_download",
+        )
+        .await?;
     }
     Ok(())
 }
@@ -96,18 +109,20 @@ pub(super) async fn handle_public_key(
 
 /// OP_SIGNATURE: RSA-verify the uploader's signature against the challenge we
 /// issued and record the verified/unverified verdict in the diagnostic dump.
-pub(super) fn handle_signature(
+pub(super) async fn handle_signature(
     transport: &Ed2kTransport,
     peer_addr: SocketAddr,
     secure_ident: &Ed2kSecureIdent,
     session_state: &mut DownloadSessionState,
     transfer_runtime: &Ed2kTransferRuntime,
-    hello_identity: &Ed2kHelloIdentity,
     payload: &[u8],
 ) {
     match decode_signature_payload(payload) {
         Ok(signature) => {
-            if let Some(user_hash) = session_state.peer_user_hash {
+            // A valid signature on an anonymous connection proves key
+            // ownership only. It cannot bind the placeholder to that key.
+            let user_hash = session_state.peer_user_hash.filter(|hash| *hash != [0; 16]);
+            if let Some(user_hash) = user_hash {
                 match transfer_runtime.pinned_secure_ident_public_key(user_hash) {
                     Ok(pinned_public_key) => {
                         session_state.peer_secure_ident.pinned_public_key = pinned_public_key;
@@ -119,12 +134,16 @@ pub(super) fn handle_signature(
                     }
                 }
             }
+            let receiver_ip = session_state
+                .peer_secure_ident
+                .signature_receiver_ipv4(&signature, transport.stream.local_addr().ok())
+                .await;
             let verification = verify_peer_secure_ident_signature(
                 secure_ident,
                 &mut session_state.peer_secure_ident,
                 &signature,
                 peer_addr,
-                secure_ident_receiver_ipv4(hello_identity, transport.stream.local_addr().ok()),
+                receiver_ip,
             );
             if verification == PeerSecureIdentVerificationOutcome::Ignored {
                 return;
@@ -132,7 +151,7 @@ pub(super) fn handle_signature(
             let mut verified = verification.verified();
             if verification.newly_verified()
                 && let (Some(user_hash), Some(public_key)) = (
-                    session_state.peer_user_hash,
+                    user_hash,
                     session_state.peer_secure_ident.peer_public_key.as_deref(),
                 )
             {
@@ -154,7 +173,7 @@ pub(super) fn handle_signature(
                 }
             }
             if verified && verification.newly_verified() {
-                session_state.peer_secure_ident.verified_user_hash = session_state.peer_user_hash;
+                session_state.peer_secure_ident.verified_user_hash = user_hash;
             }
             dump_ed2k_tcp_download_meta(
                 peer_addr,

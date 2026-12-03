@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { installMockApi, mockDownloadFixture, mockSnapshotFixture, type RecordedApiRequest } from "../fixtures/mockApi";
+import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
 const longSharedRoot =
   "F:\\Sample\\Shared\\Deep Library Root With Long Name\\Album Archive Segment With A Very Long Folder Name\\Leaf Collection";
@@ -32,7 +33,7 @@ for (const [width, theme] of [[1280, "light"], [1280, "dark"], [1440, "light"], 
         case "/api/v1/searches/1":
           return route.fulfill({ json: { data: search } });
         case "/api/v1/searches/1/results":
-          return route.fulfill({ json: { data: [{ id: "11", hash: jobs[0].hash, displayName: longName, sizeBytes: null }], meta } });
+          return route.fulfill({ json: { data: [{ id: "11", hash: jobs[0].hash, displayName: longName, sizeBytes: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }], meta } });
         default:
           return mock(route);
       }
@@ -70,8 +71,8 @@ test("Search marks acknowledged downloads across results and clears the label af
     if (path === "searches/1") return route.fulfill({ json: { data: search } });
     if (path === "searches/1/results") return route.fulfill({ json: {
       data: [
-        { id: "11", hash: job.hash, displayName: "Sample result", sizeBytes: job.sizeBytes },
-        { id: "12", hash: job.hash.toUpperCase(), displayName: "Other sample result", sizeBytes: job.sizeBytes }
+        { id: "11", hash: job.hash, displayName: "Sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), reportedSourceCounts: null, local: emptySearchLocalEvidence },
+        { id: "12", hash: job.hash.toUpperCase(), displayName: "Other sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), reportedSourceCounts: null, local: emptySearchLocalEvidence }
       ],
       meta: pageMeta
     } });
@@ -125,8 +126,8 @@ test("Search marks acknowledged downloads across results and clears the label af
 test("Search refresh keeps results visible and reads once per cadence despite event bursts", async ({ page }) => {
   const search = { id: "1", query: "Sample", status: "running", resultCount: 2 };
   const results = [
-    { id: "11", hash: "11".repeat(16), displayName: "First sample", sizeBytes: 1 },
-    { id: "12", hash: "22".repeat(16), displayName: "Second sample", sizeBytes: 2 }
+    { id: "11", hash: "11".repeat(16), displayName: "First sample", sizeBytes: "1", reportedSourceCounts: null, local: emptySearchLocalEvidence },
+    { id: "12", hash: "22".repeat(16), displayName: "Second sample", sizeBytes: "2", reportedSourceCounts: null, local: emptySearchLocalEvidence }
   ];
   const mock = installMockApi([]);
   let resultReads = 0;
@@ -286,7 +287,7 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
   await expect(page).toHaveTitle("↓ 2.0 KiB/s · ↑ 1.0 KiB/s | eMuleBB WebUI");
   await expect(page.getByRole("button", { name: "Refresh", exact: true })).toHaveCount(0);
   const destinations = ["Dashboard", "Kad", "Servers", "Search", "Downloads", "Uploads", "Library",
-    "Sharing", "Categories", "Friends", "Network", "Settings", "Diagnostics", "Logs"];
+    "Sharing", "Categories", "Peers", "Network", "Settings", "Diagnostics", "Logs"];
   expect(await primaryViews.getByRole("link").evaluateAll((links) =>
     links.map((link) => link.getAttribute("aria-label")))).toEqual(destinations);
   await expect(page.locator(".page-header")).toHaveCount(0);
@@ -536,7 +537,7 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
 
   await expect(startSearch).toBeDisabled();
   await searchPanel.getByPlaceholder("Search query").fill("a".repeat(161));
-  await expect(searchPanel.getByText("Search query must be at most 160 characters.")).toBeVisible();
+  await expect(searchPanel.getByText("Search query must be at most 160 UTF-16 code units after whitespace normalization.")).toBeVisible();
   await expect(startSearch).toBeDisabled();
   expect(requests.filter((request) => request.method === "POST" && request.path === "searches").length).toBe(initialSearchPosts);
 
@@ -557,7 +558,7 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
   await searchPanel.getByPlaceholder("Title").fill(" Synthetic Title ");
   await searchPanel.getByPlaceholder("Album").fill(" Sample Album ");
   await searchPanel.getByPlaceholder("Artist").fill(" Example Artist ");
-  await expect(searchPanel.getByText("Search query must be at most 160 characters.")).toHaveCount(0);
+  await expect(searchPanel.getByText("Search query must be at most 160 UTF-16 code units after whitespace normalization.")).toHaveCount(0);
   await expect(searchPanel.getByText("Search query must not contain control characters.")).toHaveCount(0);
   await startSearch.click();
   await expect(page.getByText("Search started")).toBeVisible();
@@ -623,7 +624,7 @@ test("loads a selected search session from a deep link", async ({ page }) => {
       expect(requestUrl.searchParams.get("sort")).toBe("sources");
       expect(requestUrl.searchParams.get("order")).toBe("desc");
       await route.fulfill({ json: { data: [{ id: "13", searchId: "7", hash: "00112233445566778899aabbccddeeff",
-        displayName: "Synthetic Archive.bin", sizeBytes: 4096, sources: 3, fileType: "arc" }],
+        displayName: "Synthetic Archive.bin", sizeBytes: "4096", sources: 3, fileType: "arc", reportedSourceCounts: null, local: emptySearchLocalEvidence }],
         meta: { apiVersion: "v1", nextCursor: null, hasMore: false } } });
       return;
     }
@@ -747,7 +748,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
         resolvedMethod: "global",
         status: "completed",
         resultCount: 1,
-        criteria: { extension: "pdf", maxSizeBytes: 5_242_879 }
+        criteria: { extension: "pdf", maxSizeBytes: "5242879" }
       };
       state.searches = [...state.searches, search];
       await route.fulfill({ status: 201, json: { data: { ...search, status: "queued", resultCount: 0 }, meta: { apiVersion: "v1" } } });
@@ -768,15 +769,17 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
               id: "13",
               hash: resultHash,
               displayName: "Linux Guide.pdf",
-              sizeBytes: 1_048_576,
+              local: emptySearchLocalEvidence,
+              sizeBytes: "1048576",
               sources: 5,
               completeSources: 2,
+              reportedSourceCounts: { completeSources: 2, partialSources: 3 },
               rating: 4,
               fileType: "doc",
               media: { artist: "Example Author", album: "", title: "Linux Guide", lengthSeconds: 0, bitrateKbps: 0, codec: "PDF" },
 
             }]
-          : [{ id: "14", hash: "00112233445566778899AABBCCDDEEFF", displayName: "Older Result.bin", sizeBytes: 4096, sources: 1 }]
+          : [{ id: "14", hash: "00112233445566778899AABBCCDDEEFF", displayName: "Older Result.bin", sizeBytes: "4096", sources: 1, reportedSourceCounts: null, local: emptySearchLocalEvidence }]
       } });
       return;
     }
@@ -788,7 +791,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
           publisherId: null, comment: null,
           rawName: index ? "Linux Manual.pdf" : "Linux Guide.pdf",
           normalizedName: index ? "Linux Manual.pdf" : "Linux Guide.pdf",
-          sizeBytes: 1_048_576, sources: index ? 5 : 3, completeSources: index ? 2 : 1,
+          sizeBytes: "1048576", sources: index ? 5 : 3, completeSources: index ? 2 : 1,
           sourceClientId: null, sourceClientPort: null, fileType: "doc",
           media: { artist: "Example Author", album: null, title: index ? "Linux Manual" : "Linux Guide", lengthSeconds: null, bitrateKbps: null, codec: "PDF" },
           rating: index ? 3 : 4, aichHash: null, complete: null, directory: null,
@@ -821,7 +824,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
         sizeBytes: 1_048_576, progress: 4096 / 1_048_576, downloadRateBytesPerSecond: 0,
         intent: "started", waitingReason: null, category: null, createdAt: 1, updatedAt: 1, completedAt: null }];
       state.downloads = { unfinished: 1, completed: 0 };
-      await fulfill(downloadRows[0]);
+      await route.fulfill({ status: 201, json: { data: downloadRows[0] } });
       return;
     }
     if (method === "POST" && path === "downloads/stop") {
@@ -903,7 +906,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   await searchPanel.locator("summary").filter({ hasText: /^Session details$/ }).click();
   await expect(searchPanel.getByText("Resolved backend")).toBeVisible();
   await expect(searchPanel.getByText("Extension: .pdf")).toBeVisible();
-  await expect(resultRow).toContainText("2 complete");
+  await expect(resultRow.getByText("2 / 3", { exact: true })).toBeVisible();
   await expect(resultRow).toContainText("4/5");
   await resultRow.getByText("Linux Guide.pdf", { exact: true }).focus();
   const namesTooltip = page.getByRole("tooltip");
@@ -932,7 +935,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
     new URLSearchParams(request.query).get("order") === "desc"
   )).toBe(true);
   await searchPanel.getByRole("button", { name: "Download this page" }).click();
-  await expect(page.getByText("1 queued · 0 skipped · 0 failed")).toBeVisible();
+  await expect(page.getByText("1 of 1 queued")).toBeVisible();
 
   page.once("dialog", async (dialog) => {
     expect(dialog.message()).toContain("Delete this search session");
@@ -1229,7 +1232,8 @@ test("friends display nullable calendar seconds including epoch zero", async ({ 
     ] }, meta: { apiVersion: "v1" } } });
   });
   await page.goto("/");
-  await page.getByRole("link", { name: "Friends" }).click();
+  await page.getByRole("link", { name: "Peers" }).click();
+  await page.getByRole("button", { name: "Friends", exact: true }).click();
   for (const [name, seconds] of [["Epoch Peer", 0], ["Unknown Peer", null], ["Recent Peer", 1_800_000_000]] as const) {
     const expected = await page.evaluate(time => time == null ? "" : new Date(time * 1000).toLocaleString(), seconds);
     await expect(page.getByRole("row").filter({ hasText: name }).getByRole("cell").nth(3)).toHaveText(expected);
@@ -1241,7 +1245,8 @@ test("friend create form validates hash and name", async ({ page }) => {
   await page.route("**/api/v1/**", installMockApi(requests));
 
   await page.goto("/");
-  await page.getByRole("link", { name: "Friends" }).click();
+  await page.getByRole("link", { name: "Peers" }).click();
+  await page.getByRole("button", { name: "Friends", exact: true }).click();
   const friendsPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Friends" }) });
   const addFriend = friendsPanel.getByRole("button", { name: "Add" });
   const initialFriendPosts = requests.filter((request) => request.method === "POST" && request.path === "friends").length;

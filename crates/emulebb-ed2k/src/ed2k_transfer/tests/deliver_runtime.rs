@@ -1298,7 +1298,7 @@ async fn pending_completed_download_cannot_retire_before_local_content_registrat
             .download_job(job.token.job_id)
             .unwrap()
             .unwrap()
-            .completed_at_s
+            .finalized_at_s
             .is_none()
     );
     runtime
@@ -1330,7 +1330,7 @@ async fn pending_completed_download_cannot_retire_before_local_content_registrat
         .download_job(job.token.job_id)
         .unwrap()
         .unwrap();
-    assert!(retained.completed_at_s.is_some());
+    assert!(retained.finalized_at_s.is_some());
     assert!(retained.internal_storage_retired);
     assert!(retained.removed_at_s.is_none());
 }
@@ -1384,7 +1384,7 @@ async fn retired_download_recovery_reclaims_only_owned_piece_storage() {
         .download_job(job.token.job_id)
         .unwrap()
         .unwrap();
-    assert!(retained.completed_at_s.is_some() && retained.internal_storage_retired);
+    assert!(retained.finalized_at_s.is_some() && retained.internal_storage_retired);
     assert_eq!(retained.file_hash, job.file_hash);
 }
 
@@ -1491,7 +1491,7 @@ async fn saturated_delivery_defers_retirement_and_the_next_sweep_recovers_it_onc
         .download_job(job.token.job_id)
         .unwrap()
         .unwrap();
-    assert!(completed.completed_at_s.is_some() && completed.internal_storage_retired);
+    assert!(completed.finalized_at_s.is_some() && completed.internal_storage_retired);
 }
 
 #[tokio::test]
@@ -1553,7 +1553,7 @@ async fn retired_download_recovery_preserves_replaced_piece_directory() {
             .download_job(job.token.job_id)
             .unwrap()
             .unwrap()
-            .completed_at_s
+            .finalized_at_s
             .is_some()
     );
 }

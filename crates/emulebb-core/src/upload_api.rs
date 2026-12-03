@@ -2,6 +2,7 @@ use super::*;
 
 /// Owned response allowance, including conservative JSON escaping headroom.
 pub const UPLOAD_PAGE_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const EMPTY_UPLOAD_PAGE_BYTES: usize = 4 * 1024;
 
 pub struct UploadPage {
     pub uploads: Vec<Upload>,
@@ -45,31 +46,69 @@ impl EmulebbCore {
             emulebb_ed2k::ed2k_transfer::Ed2kUploadQueuePage,
         >,
     ) -> Result<emulebb_ed2k::ed2k_transfer::RetainedRead<UploadPage>> {
-        page.try_project_async(UPLOAD_PAGE_BYTES, |page| async move {
+        if page.entries.is_empty() {
+            return page.try_project(EMPTY_UPLOAD_PAGE_BYTES, |page| {
+                Ok(UploadPage {
+                    uploads: Vec::new(),
+                    next_after: None,
+                    has_more: page.has_more,
+                    total: page.total,
+                })
+            });
+        }
+        // Input, caption batch and projection total 2 MiB per in-flight list.
+        const PAGE_PROJECTION_BYTES: usize = 768 * 1024;
+        let permit = page
+            .upload_permit()
+            .context("upload page missing admission")?;
+        page.try_project_async(PAGE_PROJECTION_BYTES, |page| async move {
+            let mut seen = std::collections::BTreeSet::new();
+            let hashes = page
+                .entries
+                .iter()
+                .map(|entry| {
+                    entry
+                        .file_hash
+                        .parse::<emulebb_kad_proto::Ed2kHash>()
+                        .map(|hash| hash.0)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let distinct = hashes
+                .iter()
+                .copied()
+                .filter(|hash| seen.insert(*hash))
+                .collect();
+            let summaries = self
+                .ed2k_transfers
+                .upload_file_summaries(distinct, permit)
+                .await
+                .map_err(upload_read_error)?;
+            let summaries_by_hash: std::collections::BTreeMap<_, _> = summaries
+                .iter()
+                .map(|(hash, summary)| (*hash, summary.as_ref()))
+                .collect();
             let mut uploads = Vec::with_capacity(page.entries.len());
             let mut bytes = uploads.capacity() * std::mem::size_of::<Upload>();
             let mut has_more = page.has_more;
             let mut last = None;
-            for entry in page.entries {
-                let summary = self
-                    .ed2k_transfers
-                    .upload_file_summary(&entry.file_hash)
-                    .await
-                    .map_err(upload_read_error)?;
-                // Sevenfold text headroom covers simultaneous owned strings and
-                // worst-case JSON escaping; scalar fields fit the fixed allowance.
+            for (entry, hash) in page.entries.into_iter().zip(hashes) {
+                let Some(summary) = summaries_by_hash.get(&hash).copied() else {
+                    has_more = true;
+                    break;
+                };
+                // Cover owned strings and variable text that may expand on the wire.
                 let text = entry.client_software.as_ref().map_or(0, String::len)
-                    + summary.as_deref().map_or(0, |file| file.display_name.len())
+                    + summary.map_or(0, |file| file.display_name.len())
                     + 256;
                 let row_bytes = text.saturating_mul(7).saturating_add(4096);
-                if bytes.saturating_add(row_bytes) > UPLOAD_PAGE_BYTES {
+                if bytes.saturating_add(row_bytes) > PAGE_PROJECTION_BYTES {
                     anyhow::ensure!(!uploads.is_empty(), LocalMutationError::TooLarge);
                     has_more = true;
                     break;
                 }
                 bytes += row_bytes;
                 last = Some(entry.id);
-                let mut upload = upload_from_snapshot(entry, summary.as_deref());
+                let mut upload = upload_from_snapshot(entry, summary);
                 upload.score_breakdown = None;
                 uploads.push(upload);
             }

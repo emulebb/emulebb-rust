@@ -66,6 +66,12 @@ impl InterfaceRoutingId {
         Self { key, index }
     }
 
+    /// Native adapter key, independent of its current route index.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     #[must_use]
     pub fn index(&self) -> u32 {
         self.index

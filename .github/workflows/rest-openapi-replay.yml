@@ -1,0 +1,134 @@
+name: REST OpenAPI replay
+
+on:
+  workflow_call:
+    inputs:
+      expected_source_sha:
+        description: Exact pushed source SHA of the dispatched workflow
+        required: true
+        type: string
+      source_sha:
+        description: Exact Rust source SHA of the producer
+        required: true
+        type: string
+      producer_run_id:
+        description: Producer CI run ID
+        required: true
+        type: string
+      producer_attempt:
+        description: Exact producer run attempt
+        required: true
+        type: string
+      producer_artifact_id:
+        description: Tested Linux x64 daemon artifact ID
+        required: true
+        type: string
+      producer_artifact_sha256:
+        description: Producer artifact archive SHA-256, optionally prefixed with sha256
+        required: true
+        type: string
+      scope:
+        description: Live REST proof to replay
+        type: string
+        default: category-reopen
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  replay:
+    name: Read-only hosted REST replay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+      REPLAY_SCOPE: ${{ inputs.scope }}
+    steps:
+      - name: Validate the requested source and scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/* ]]
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$REPLAY_SCOPE" in full|category-reopen) ;; *) exit 1 ;; esac
+          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$RUNNER_TEMP/emulebb-rest-replay" >> "$GITHUB_ENV"
+
+      - name: Checkout the replay workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Checkout the exact producer source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha }}
+          path: repos/emulebb-rust
+          persist-credentials: false
+
+      - name: Set up pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+
+      - name: Admit and stage the tested Linux daemon
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER_RUN_ID: ${{ inputs.producer_run_id }}
+          PRODUCER_ATTEMPT: ${{ inputs.producer_attempt }}
+          PRODUCER_ARTIFACT_ID: ${{ inputs.producer_artifact_id }}
+          PRODUCER_ARTIFACT_SHA256: ${{ inputs.producer_artifact_sha256 }}
+        run: python -I -B tools/rest_ci_replay.py replay --source-repo repos/emulebb-rust
+
+      - name: Checkout the selected pinned REST harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ steps.admit.outputs.harnessSha }}
+          path: repos/emulebb-build-tests
+          persist-credentials: false
+
+      - name: Checkout the selected pinned OpenAPI contract
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ steps.admit.outputs.toolingSha }}
+          path: repos/emulebb-tooling
+          persist-credentials: false
+
+      - name: Install pinned live REST dependencies
+        run: python -m pip install -r repos/emulebb-rust/tools/requirements-ci.txt
+
+      - name: Verify replay inputs and run the selected proof
+        shell: bash
+        env:
+          HARNESS_SHA: ${{ steps.admit.outputs.harnessSha }}
+          TOOLING_SHA: ${{ steps.admit.outputs.toolingSha }}
+          OPENAPI_SHA256: ${{ steps.admit.outputs.openapiSha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git -C repos/emulebb-build-tests rev-parse HEAD)" = "$HARNESS_SHA"
+          test "$(git -C repos/emulebb-tooling rev-parse HEAD)" = "$TOOLING_SHA"
+          contract=repos/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+          printf '%s  %s\n' "$OPENAPI_SHA256" "$contract" | sha256sum --check
+          options=()
+          if [[ "$REPLAY_SCOPE" == category-reopen ]]; then options+=(--category-reopen-only); fi
+          python -B repos/emulebb-build-tests/scripts/rust-rest-openapi-ci.py \
+            --rust-repo repos/emulebb-rust --openapi-contract "$contract" "${options[@]}"
+
+      - name: Retain replay admission and REST evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-rest-openapi-replay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/emulebb-rest-replay/evidence/
+            ${{ runner.temp }}/emulebb-rest-replay/reports/rust-rest-openapi-ci/
+          if-no-files-found: warn
+          retention-days: 14

@@ -6,7 +6,7 @@
 //! `verified_local_content` owns verified local evidence.
 //! Paths identify native byte sequences; sort/search keys are derived projections.
 //! Membership authorizes sharing only together with current fingerprint evidence.
-//! Download history deliberately survives removal of content, paths, and download_jobs.
+//! Verified content history and terminal job outcomes survive payload and job cleanup.
 //!
 //! Hashes are fixed-width BLOBs. Sizes and counters use nonnegative signed SQLite
 //! integers; writes reject out-of-range sizes and counters.
@@ -16,7 +16,7 @@
 //! Every persisted shape change bumps the single current-shape version.
 
 pub const SCHEMA_ID: &str = "emulebb.metadata";
-pub const SCHEMA_VERSION: i64 = 122;
+pub const SCHEMA_VERSION: i64 = 136;
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 #[cfg(test)]

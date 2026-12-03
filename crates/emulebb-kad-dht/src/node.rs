@@ -46,10 +46,11 @@ struct DhtInner {
     own_id: NodeId,
     routing_table: Arc<Mutex<RoutingTable>>,
     rpc: RpcManager,
+    transport: UdpTransport,
     /// Our current public IPv4 as a network-order numeric value (`0` =
     /// unknown). Peer UDP keys loaded from disk are exposed to the RPC layer
     /// only when their saved binding matches this value.
-    current_public_ip: Arc<AtomicU32>,
+    current_public_ip: AtomicU32,
     /// Serializes public-address/key-map transitions with durable snapshots.
     key_binding_gate: Mutex<()>,
     persistence_sealed: std::sync::atomic::AtomicBool,
@@ -66,11 +67,11 @@ struct DhtInner {
     /// Optional per-`RES`-contact ip-filter hook, bridged from the live ed2k
     /// `IpFilter` by core at startup (set once). Applied in traversal's
     /// `sanitize_res_contacts` (oracle KademliaUDPListener.cpp:830-857).
-    ip_filter: std::sync::OnceLock<crate::traversal::KadIpFilter>,
     /// Sender side of the RES-contact ingestion channel (oracle `AddUnfiltered`):
     /// every good RES contact learned during any traversal is forwarded here and
-    /// drained into the routing table by the task spawned in [`DhtNode::start`].
+    /// drained into the routing table by the node's ingestion task.
     res_contact_tx: mpsc::UnboundedSender<LearnedResContact>,
+    res_contact_drain: tokio::task::AbortHandle,
 }
 
 /// Non-owning identity for fencing operations against a retired runtime.
@@ -149,8 +150,8 @@ impl DhtNode {
     pub fn same_instance(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
-    /// Create a new DhtNode. Does NOT bind the socket or start any tasks.
-    /// Call `start()` to begin.
+    /// Bind a node's UDP socket and initialize its routing state.
+    /// Call `start()` to begin receiving datagrams.
     pub async fn new(mut config: DhtConfig) -> Result<Self, DhtError> {
         use rand::RngExt;
 
@@ -180,7 +181,7 @@ impl DhtNode {
         )));
         let flood_routing_table = Arc::clone(&routing_table);
         let rpc = RpcManager::new(
-            transport,
+            transport.clone(),
             obfuscation,
             RpcConfig {
                 max_outbound_pps: config.max_outbound_pps,
@@ -196,25 +197,22 @@ impl DhtNode {
         );
 
         let search_concurrency = SearchConcurrency::new(config.max_concurrent_searches);
-        let current_public_ip = Arc::new(AtomicU32::new(0));
 
         // RES-contact ingestion channel (oracle AddUnfiltered): a dedicated drain
         // task owns the routing-table add-path so traversal can fire-and-forget
         // every good RES contact without blocking the lookup loop on the lock.
         let (res_contact_tx, res_contact_rx) = mpsc::unbounded_channel::<LearnedResContact>();
-        spawn_res_contact_drain(
-            Arc::clone(&routing_table),
-            rpc.clone(),
-            Arc::clone(&current_public_ip),
-            res_contact_rx,
-        );
+        let res_contact_drain =
+            spawn_res_contact_drain(Arc::clone(&routing_table), rpc.clone(), res_contact_rx)
+                .abort_handle();
 
         let node = Self {
             inner: Arc::new(DhtInner {
                 own_id: config.node_id,
                 routing_table,
                 rpc,
-                current_public_ip,
+                transport,
+                current_public_ip: AtomicU32::new(0),
                 key_binding_gate: Mutex::new(()),
                 persistence_sealed: std::sync::atomic::AtomicBool::new(false),
                 config,
@@ -222,8 +220,8 @@ impl DhtNode {
                 bootstrapped: std::sync::atomic::AtomicBool::new(false),
                 bootstrap_sweep: StdMutex::new(bootstrap::BootstrapSweep::default()),
                 legacy_challenges: Mutex::new(LegacyChallengeTracker::default()),
-                ip_filter: std::sync::OnceLock::new(),
                 res_contact_tx,
+                res_contact_drain,
             }),
         };
 
@@ -236,10 +234,19 @@ impl DhtNode {
         self.inner.rpc.start()
     }
 
+    /// Permanently close the shared UDP endpoint for all handles to this node.
+    /// Routing state remains available for a final snapshot.
+    pub fn close_transport(&self) {
+        self.inner.transport.close();
+        self.set_running(false);
+        self.inner.res_contact_drain.abort();
+    }
+
     /// Pause or resume Kad protocol traffic while retaining the shared UDP
     /// socket for eD2K client-UDP packets.
     pub fn set_running(&self, running: bool) {
         let mut sweep = self.bootstrap_sweep();
+        let running = running && !self.inner.transport.is_closed();
         if self.is_running() != running {
             sweep.restart();
         }
@@ -460,12 +467,12 @@ impl DhtNode {
     /// filtered/banned IPs from `RES` answers (oracle KademliaUDPListener.cpp
     /// per-contact `IsFiltered` drop).
     pub fn set_ip_filter(&self, filter: crate::traversal::KadIpFilter) -> bool {
-        self.inner.ip_filter.set(filter).is_ok()
+        self.inner.rpc.set_ip_filter(filter)
     }
 
     /// The installed ip-filter hook, if any, cloned for a traversal config.
     pub(crate) fn ip_filter(&self) -> Option<crate::traversal::KadIpFilter> {
-        self.inner.ip_filter.get().cloned()
+        self.inner.rpc.ip_filter()
     }
 
     /// A RES-contact sink bound to this node's routing-table ingestion channel
@@ -520,44 +527,27 @@ impl DhtNode {
 
 /// Drain learned `RES` contacts into the routing table (oracle `AddUnfiltered`).
 ///
-/// Runs for the life of the node; exits when every sender is dropped. Each
+/// Runs until the transport closes or every sender is dropped. Each
 /// contact passes through the same routing-table guards as any other add (IP /
-/// `/24` limits, anti-hijack UDP-key update rule in `RoutingBin::try_add`, and
-/// the full+unsplittable weak-replacement path), so the only difference from the
-/// final-closest-set add is that *every* answered contact is offered, not just
-/// the ones that survive into the lookup result.
+/// `/24` limits and capacity). Referrals do not update known routes.
 fn spawn_res_contact_drain(
     routing_table: Arc<Mutex<RoutingTable>>,
     rpc: RpcManager,
-    current_public_ip: Arc<AtomicU32>,
     mut rx: mpsc::UnboundedReceiver<LearnedResContact>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(learned) = rx.recv().await {
-            let addr = SocketAddr::new(IpAddr::V4(learned.ip), learned.udp_port);
-            // Register the peer identity/version so subsequent sends carry the
-            // right id/version, mirroring DhtNode::add_contact.
-            rpc.register_peer_identity(addr, learned.id);
-            rpc.register_peer_version(addr, learned.version);
-            let mut contact = Contact::new(
+            let contact = Contact::new(
                 learned.id,
                 learned.ip,
                 learned.udp_port,
                 learned.tcp_port,
                 learned.version,
             );
-            // Carry the latest known anti-spoof key for this IP, if any, so the
-            // anti-hijack update guard is satisfied on a refresh.
-            if let Some(key) = rpc.known_peer_key(addr)
-                && let Some(public_ip) =
-                    public_ip_from_bits(current_public_ip.load(Ordering::Relaxed))
-            {
-                contact.udp_key = KadUdpKey::new(key);
-                contact.udp_key_ip = Some(public_ip);
-            }
-            let _ = routing_table.lock().await.add_contact(contact);
+            let mut table = routing_table.lock().await;
+            contact_helpers::add_referred_contact(&mut table, &rpc, contact);
         }
-    });
+    })
 }
 
 fn public_ip_from_bits(bits: u32) -> Option<Ipv4Addr> {

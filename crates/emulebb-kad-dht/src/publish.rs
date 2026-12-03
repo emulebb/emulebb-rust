@@ -51,6 +51,8 @@ pub struct PublishAttemptStats {
     pub closest_contacts_considered: u32,
     pub attempted_contacts: u32,
     pub acked_contacts: u32,
+    /// Contacts that acknowledged every request in one keyword batch.
+    pub fully_acked_keyword_contacts: u32,
     pub timed_out_contacts: u32,
     /// Sum of the `KADEMLIA2_PUBLISH_RES` load bytes received (oracle
     /// `CSearch::m_uTotalLoad`). Not every ack carries a load response.
@@ -448,15 +450,18 @@ fn record_keyword_publish_results(
     for (attempt, chunk_results) in results {
         let chunk_total = chunk_results.len() as u32;
         let mut chunk_timeouts = 0u32;
+        let mut valid_acks = 0u32;
         for result in chunk_results {
             match result {
                 Ok(KadPacket::PublishRes(response)) => {
+                    valid_acks += 1;
                     raw_acks += 1;
                     stats.total_load += u32::from(response.load);
                     stats.load_responses += 1;
                     log_publish_response_ack("keyword", &attempt, response.target, response.load);
                 }
                 Ok(KadPacket::LegacyPublishRes(response)) => {
+                    valid_acks += 1;
                     raw_acks += 1;
                     if let Some(load) = response.load {
                         stats.total_load += u32::from(load);
@@ -487,6 +492,11 @@ fn record_keyword_publish_results(
         // whole chunk train expired counts as timed out.
         if chunk_total > 0 && chunk_timeouts == chunk_total {
             stats.timed_out_contacts += 1;
+        }
+        // A missing task result or a response from another contact cannot
+        // establish completion for this batch.
+        if chunk_count > 0 && valid_acks == chunk_count {
+            stats.fully_acked_keyword_contacts += 1;
         }
     }
     stats.acked_contacts = raw_acks / chunk_count.max(1);

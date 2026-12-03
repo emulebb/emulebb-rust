@@ -1,6 +1,6 @@
 use super::*;
 
-async fn write_sx2_fixture_frame(
+pub(super) async fn write_sx2_fixture_frame(
     stream: &mut tokio::net::TcpStream,
     protocol: u8,
     opcode: u8,
@@ -15,7 +15,9 @@ async fn write_sx2_fixture_frame(
     stream.write_all(&frame).await.unwrap();
 }
 
-async fn read_sx2_fixture_frame(stream: &mut tokio::net::TcpStream) -> (u8, u8, Vec<u8>) {
+pub(super) async fn read_sx2_fixture_frame(
+    stream: &mut tokio::net::TcpStream,
+) -> (u8, u8, Vec<u8>) {
     use tokio::io::AsyncReadExt;
 
     let protocol = stream.read_u8().await.unwrap();
@@ -56,7 +58,7 @@ async fn solicited_sx2_low_ids_dispatch_to_their_own_servers() {
     network.kad_bind_addr = bind_addr;
     network.p2p_bind_ip = None;
     network.egress_route = EgressRoute::DirectSystemRoute;
-    network.vpn_guard.mode = "off".into();
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
     network.ed2k.egress_route = EgressRoute::DirectSystemRoute;
     network.ed2k.server_endpoints = servers.iter().map(ToString::to_string).collect();
     network.ed2k.callback_timeout_secs = 10;
@@ -230,6 +232,244 @@ async fn solicited_sx2_low_ids_dispatch_to_their_own_servers() {
 }
 
 #[tokio::test]
+async fn named_server_callback_refusal_advances_only_the_matching_download() {
+    use crate::download_preparation::DownloadPreparation;
+    use emulebb_ed2k::networking::EgressRoute;
+
+    const ORIGINAL: u32 = 0x1234;
+    const FALLBACK: u32 = 0x1235;
+    const SURVIVOR: u32 = 0x1236;
+    const SURVIVOR_HASH: [u8; 16] = [0x77; 16];
+    const SURVIVOR_PORT: u16 = 4664;
+    const SIZE: u64 = 1024;
+    const SERVER_PROTOCOL: u8 = 0xE3;
+    const CALLBACK_REQUEST: u8 = 0x1C;
+    const CALLBACK_FAIL: u8 = 0x36;
+    const CALLBACK_NOT_CONNECTED: u8 = 5;
+
+    let any_loopback = (Ipv4Addr::LOCALHOST, 0);
+    let server_listener = TcpListener::bind(any_loopback).await.unwrap();
+    let server = server_listener.local_addr().unwrap();
+    let peer_probe = TcpListener::bind(any_loopback).await.unwrap();
+    let requester = peer_probe.local_addr().unwrap();
+    drop(peer_probe);
+    let root = unique_runtime_dir("ed2k-named-server-callback-refusal");
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
+    network.kad_bind_addr = SocketAddr::from(any_loopback);
+    network.listen_port = requester.port();
+    network.egress_route = EgressRoute::DirectSystemRoute;
+    network.nat_config.enabled = false;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.ed2k.egress_route = EgressRoute::DirectSystemRoute;
+    network.ed2k.listen_port = Some(requester.port());
+    network.ed2k.server_entries.clear();
+    network.ed2k.server_endpoints = vec![server.to_string()];
+    network.ed2k.callback_timeout_secs = 12;
+    network.ed2k.connect_timeout_secs = 12;
+    network.ed2k.obfuscation_enabled = false;
+    let core = EmulebbCore::new_with_network(
+        "test",
+        test_index_with_settings(
+            FileIndex::in_memory().unwrap(),
+            serde_json::json!({"network": {"kadEnabled": false}}),
+        ),
+        &root,
+        Some(network),
+    )
+    .unwrap();
+
+    let file_a = Ed2kHash::from_bytes([0x51; 16]);
+    let file_b = Ed2kHash::from_bytes([0x52; 16]);
+    let admit = async |hash: Ed2kHash, low_ids: &[(u32, [u8; 16])]| {
+        let (_, created) = core
+            .create_download(DownloadCreate {
+                source: DownloadCreateSource::Content {
+                    hash: hash.to_string(),
+                    name: "Sample.bin".into(),
+                    size_bytes: Some(SIZE),
+                },
+                category: None,
+                intent: emulebb_metadata::DownloadIntent::Started,
+                redownload: false,
+            })
+            .await
+            .unwrap();
+        let job = core
+            .ed2k_transfers
+            .download_job(created.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let temp = core.download_temp_selection(&job).await.unwrap();
+        let resident = core
+            .ed2k_transfers
+            .begin_download_job_execution(job.token, Some(&temp))
+            .await
+            .unwrap();
+        let token = resident.as_ref().unwrap().token;
+        drop(resident);
+        for &(low_id, user_hash) in low_ids {
+            core.ed2k_transfers
+                .remember_discovered_source(
+                    token,
+                    &Ed2kFoundSource {
+                        file_hash: hash,
+                        ip: Ipv4Addr::LOCALHOST,
+                        tcp_port: SURVIVOR_PORT,
+                        client_id: low_id,
+                        low_id: true,
+                        obfuscated: false,
+                        obfuscation_options: None,
+                        user_hash: Some(user_hash),
+                        source_server: Some(server),
+                        buddy_id: None,
+                        buddy_endpoint: None,
+                        source_udp_port: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        core.download_attempts.try_prepare(token, hash).unwrap()
+    };
+    // Own both preparations before opening the network and its scheduler.
+    let first = admit(file_a, &[(ORIGINAL, [0x75; 16]), (FALLBACK, [0x76; 16])]).await;
+    let second = admit(file_b, &[(SURVIVOR, SURVIVOR_HASH)]).await;
+    core.connect_ed2k().await.unwrap();
+    let (mut server_stream, _) =
+        tokio::time::timeout(Duration::from_secs(5), server_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    let (protocol, opcode, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_sx2_fixture_frame(&mut server_stream),
+    )
+    .await
+    .expect("connected Core must send its server login");
+    assert_eq!((protocol, opcode), (SERVER_PROTOCOL, 0x01)); // OP_LOGINREQUEST
+    write_sx2_fixture_frame(&mut server_stream, SERVER_PROTOCOL, 0x40, &[127, 0, 0, 1]).await; // OP_IDCHANGE
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while core.connected_ed2k_server_endpoint().await != Some(server) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Core must connect to the scripted server");
+
+    let server_script = async {
+        let named_refusal = |client_id: u32| {
+            let mut payload = [CALLBACK_NOT_CONNECTED; 5];
+            payload[..4].copy_from_slice(&client_id.to_le_bytes());
+            payload
+        };
+        let mut initial = std::collections::BTreeSet::new();
+        let fallback_by = loop {
+            let (protocol, opcode, payload) = read_sx2_fixture_frame(&mut server_stream).await;
+            assert_eq!(protocol, SERVER_PROTOCOL);
+            match opcode {
+                0x19 | 0x23 => {
+                    assert!(payload[..16] == file_a.0 || payload[..16] == file_b.0);
+                    let mut empty_sources = payload[..16].to_vec();
+                    empty_sources.push(0);
+                    // OP_FOUNDSOURCES; the only eligible sources are the stored LowIDs.
+                    write_sx2_fixture_frame(
+                        &mut server_stream,
+                        SERVER_PROTOCOL,
+                        0x42,
+                        &empty_sources,
+                    )
+                    .await;
+                }
+                CALLBACK_REQUEST => {
+                    let client_id = u32::from_le_bytes(payload.try_into().unwrap());
+                    assert!(matches!(client_id, ORIGINAL | SURVIVOR));
+                    assert!(initial.insert(client_id));
+                    if initial.len() == 2 {
+                        let fallback_by = tokio::time::Instant::now() + Duration::from_secs(4);
+                        write_sx2_fixture_frame(
+                            &mut server_stream,
+                            SERVER_PROTOCOL,
+                            CALLBACK_FAIL,
+                            &named_refusal(ORIGINAL),
+                        )
+                        .await;
+                        break fallback_by;
+                    }
+                }
+                _ => {}
+            }
+        };
+        let fallback = tokio::time::timeout_at(fallback_by, async {
+            loop {
+                let (protocol, opcode, payload) = read_sx2_fixture_frame(&mut server_stream).await;
+                if opcode == CALLBACK_REQUEST {
+                    break (protocol, payload);
+                }
+            }
+        })
+        .await
+        .expect("a named refusal must release the original preparation before its deadline");
+        assert_eq!(fallback, (SERVER_PROTOCOL, FALLBACK.to_le_bytes().to_vec()));
+        write_sx2_fixture_frame(
+            &mut server_stream,
+            SERVER_PROTOCOL,
+            CALLBACK_FAIL,
+            &named_refusal(FALLBACK),
+        )
+        .await;
+
+        let mut survivor = tokio::net::TcpStream::connect(requester).await.unwrap();
+        let mut hello = vec![16]; // OP_HELLO hash length
+        hello.extend_from_slice(&SURVIVOR_HASH);
+        hello.extend_from_slice(&SURVIVOR.to_le_bytes());
+        hello.extend_from_slice(&SURVIVOR_PORT.to_le_bytes());
+        hello.extend_from_slice(&0_u32.to_le_bytes()); // legacy peer, no tags
+        hello.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+        hello.extend_from_slice(&server.port().to_le_bytes());
+        write_sx2_fixture_frame(&mut survivor, 0xE3, 0x01, &hello).await;
+        loop {
+            let (protocol, opcode, payload) = read_sx2_fixture_frame(&mut survivor).await;
+            if (protocol, opcode) == (0xE3, 0x58) {
+                assert_eq!(&payload[..16], &file_b.0);
+                break;
+            }
+        }
+        let name = b"Sample.bin";
+        let mut filename = file_b.0.to_vec();
+        filename.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        filename.extend_from_slice(name);
+        write_sx2_fixture_frame(&mut survivor, 0xE3, 0x59, &filename).await;
+        survivor
+    };
+    let shutdown = CancellationToken::new();
+    let (first, second, _survivor) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            core.prepare_download_sources(&first, &shutdown),
+            core.prepare_download_sources(&second, &shutdown),
+            server_script,
+        )
+    })
+    .await
+    .expect("the fallback and surviving callback must both settle before the callback deadline");
+    assert!(matches!(first.unwrap(), DownloadPreparation::Waiting));
+    let DownloadPreparation::Callback(surviving_source) = second.unwrap() else {
+        panic!("the unrelated LowID must still prepare the original second download");
+    };
+    assert_eq!(surviving_source.user_hash, SURVIVOR_HASH);
+    assert_eq!(surviving_source.file_size, SIZE);
+    assert_eq!(surviving_source.available_parts.as_slice(), &[true]);
+    surviving_source.cancel_and_settle().await;
+    core.disconnect_ed2k().await.unwrap();
+}
+
+#[tokio::test]
 async fn callback_preparation_dispatches_udp_routes_without_hydration_or_udp_reask() {
     let transfer_root = unique_runtime_dir("emulebb-core-direct-callback-without-reask");
     let mut network = test_network_config_with_store(
@@ -264,16 +504,22 @@ async fn callback_preparation_dispatches_udp_routes_without_hydration_or_udp_rea
     dht.set_running(true);
     let (search_handle, _search_inbox) = new_ed2k_server_search_channel(1);
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
         server_control: test_server_control_handle(),
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability_authority.begin_runtime(),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
         nat: Arc::new(NatManager::default()),
         shutdown: Arc::new(AtomicBool::new(false)),
+        listener_task: None,
+        vpn_registration: None,
         server_connect_plan: test_server_connect_plan_sender(),
         server_task: test_server_task(),
         kad_firewall_recheck: None,
@@ -394,6 +640,7 @@ async fn callback_preparation_dispatches_udp_routes_without_hydration_or_udp_rea
         .as_ref()
         .unwrap()
         .reachability
+        .lock()
         .writer()
         .set_fallback_public_ip(Ipv4Addr::LOCALHOST);
     target.preparation_id = None;
@@ -620,6 +867,7 @@ async fn assert_a4af_handoff_order(prefer_rare: bool) {
                     },
                     size,
                     vec![true],
+                    std::time::Instant::now(),
                 )
                 .await
                 .unwrap();
@@ -637,6 +885,7 @@ async fn assert_a4af_handoff_order(prefer_rare: bool) {
                         },
                         size,
                         vec![true],
+                        std::time::Instant::now(),
                     )
                     .await
                     .unwrap();

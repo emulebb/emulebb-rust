@@ -176,7 +176,14 @@ pub(crate) fn download_source_from_record(
     banned: bool,
     part_count: u32,
 ) -> DownloadSource {
+    use emulebb_metadata::MetadataDownloadSourceRoute;
+
     let source = entry.source;
+    let (server, low_id) = match entry.route {
+        Some(MetadataDownloadSourceRoute::ServerLowId { server, .. }) => (Some(server), true),
+        Some(MetadataDownloadSourceRoute::DirectWithServer(server)) => (Some(server), false),
+        None => (None, false),
+    };
     let endpoint = format!("{}:{}", source.ip, source.tcp_port);
     let client_id = source.user_hash.clone().unwrap_or_else(|| endpoint.clone());
     let client_software = entry
@@ -199,6 +206,7 @@ pub(crate) fn download_source_from_record(
         client_id,
         hash: hash.to_owned(),
         endpoint: endpoint.clone(),
+        connect_options: source.connect_options,
         ip: source.ip.clone(),
         tcp_port: source.tcp_port,
         port: source.tcp_port,
@@ -214,9 +222,9 @@ pub(crate) fn download_source_from_record(
         available_parts: 0,
         part_count,
         address: source.ip,
-        server_ip: String::new(),
-        server_port: 0,
-        low_id: false,
+        server_ip: server.map_or_else(String::new, |server| server.ip().to_string()),
+        server_port: server.map_or(0, |server| server.port()),
+        low_id,
         queue_rank: 0,
         view_shared_files: false,
         shared_files_request_pending: false,

@@ -34,6 +34,11 @@ struct FinalRehashComputation {
     payload_fingerprint: Option<NativeFileFingerprint>,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static RECOVERY_CACHE_COMMITTED: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>;
+}
+
 /// Refresh the durable completion barrier after a piece-state transition.
 ///
 /// Returns true when all data parts are individually verified and the caller
@@ -269,6 +274,14 @@ impl Ed2kTransferRuntime {
                         ?result,
                         "Verified download retained without AICH recovery cache"
                     );
+                }
+                #[cfg(test)]
+                if matches!(result, Ok(Ok(())))
+                    && let Ok(Some(reached)) =
+                        RECOVERY_CACHE_COMMITTED.try_with(|signal| signal.borrow_mut().take())
+                {
+                    let _ = reached.send(());
+                    std::future::pending::<()>().await;
                 }
             }
 
@@ -635,5 +648,81 @@ mod tests {
         assert_eq!(rehash.file_hash, Some(expected_md4.0));
         assert_eq!(rehash.recovery.unwrap().root, expected_aich.master_hash);
         assert_eq!(bytes_read, size);
+    }
+
+    #[tokio::test]
+    async fn recovery_cache_survives_interruption_before_completion_publication() {
+        let root = unique_test_dir("ed2k-rehash-recovery-cache-interruption");
+        let runtime = std::sync::Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+        let payload = vec![0x46; super::super::ED2K_EMBLOCK_SIZE as usize + 1];
+        let size = payload.len() as u64;
+        let file_hash = Ed2kHash::from_bytes(Md4::digest(&payload).into());
+        let job = super::super::test_support::admit_download_job(
+            &runtime,
+            file_hash,
+            "sample.bin".to_string(),
+            size,
+        );
+        let token = job.token;
+        runtime.ensure_job(&job).await.unwrap();
+        runtime.store_md4_hashset(token, Vec::new()).await.unwrap();
+        runtime
+            .store_piece_data_unfinalized(token, 0, &payload)
+            .await
+            .unwrap();
+        let payload_path = runtime.payload_path(token.job_id).unwrap();
+        let aich = build_aich_hashset_from_payload(&payload_path, size).unwrap();
+        let master = hex::encode(aich.master_hash);
+        assert!(
+            runtime
+                .metadata
+                .aich_recovery_part(&master, size, 0)
+                .unwrap()
+                .is_none()
+        );
+
+        let (committed, reached) = tokio::sync::oneshot::channel();
+        let finalizer = {
+            let runtime = std::sync::Arc::clone(&runtime);
+            tokio::spawn(
+                RECOVERY_CACHE_COMMITTED
+                    .scope(std::cell::RefCell::new(Some(committed)), async move {
+                        runtime.finalize_pending_transfer(token).await
+                    }),
+            )
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached)
+            .await
+            .expect("finalizer reached the recovery-cache commit")
+            .unwrap();
+        finalizer.abort();
+        assert!(finalizer.await.unwrap_err().is_cancelled());
+        drop(runtime);
+
+        let restarted = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        let cached_part = restarted
+            .metadata
+            .aich_recovery_part(&master, size, 0)
+            .unwrap()
+            .expect("recovery cache survived reopening");
+        let pending = restarted.manifest(token).await.unwrap();
+        assert!(!pending.completed);
+        assert!(pending.final_rehash_pending);
+        assert_eq!(restarted.shared_catalog_count().await, 0);
+        drop(pending);
+
+        restarted.prepare_download_job_storage(token).await.unwrap();
+        assert!(restarted.finalize_pending_transfer(token).await.unwrap());
+        let completed = restarted.manifest(token).await.unwrap();
+        assert!(completed.completed);
+        assert!(!completed.final_rehash_pending);
+        assert_eq!(completed.aich_root.as_deref(), Some(master.as_str()));
+        assert_eq!(
+            restarted
+                .metadata
+                .aich_recovery_part(&master, size, 0)
+                .unwrap(),
+            Some(cached_part)
+        );
     }
 }

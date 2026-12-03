@@ -75,7 +75,7 @@ impl MetadataStore {
              JOIN local_paths p ON p.id=a.target_path_id
              WHERE j.id=?1 AND j.execution_generation=?2 AND j.intent='started'
                AND j.removed_at_s IS NULL AND j.delete_requested_at_s IS NULL
-               AND j.terminal_completed_at_s IS NULL AND j.completed=1 AND j.final_rehash_pending=0
+               AND j.finalized_at_s IS NULL AND j.payload_complete=1 AND j.final_rehash_pending=0
                AND j.delivery_state='pending' AND j.delivered_path_id IS NULL
                AND a.attempt_id=?3 AND a.phase IN ('prepared','staged')
                AND p.platform=?4 AND p.native_path=?5)",
@@ -160,7 +160,7 @@ impl MetadataStore {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1 AND execution_generation=?2
-            AND intent='started' AND removed_at_s IS NULL AND terminal_completed_at_s IS NULL AND delete_requested_at_s IS NULL)",
+            AND intent='started' AND removed_at_s IS NULL AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL)",
             params![token.job_id,i64::try_from(token.generation)?],|row|row.get(0))?;
         if !current
             || crate::transfer_store::delivery_attempt_by_job(&tx, token.job_id)?.as_ref()
@@ -229,7 +229,7 @@ impl MetadataStore {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1 AND execution_generation=?2
-            AND (?3=0 OR (intent='started' AND removed_at_s IS NULL AND delete_requested_at_s IS NULL AND terminal_completed_at_s IS NULL)))",
+            AND (?3=0 OR (intent='started' AND removed_at_s IS NULL AND delete_requested_at_s IS NULL AND finalized_at_s IS NULL)))",
             params![token.job_id,i64::try_from(token.generation)?,live],|row|row.get(0))?;
         if !current
             || crate::transfer_store::delivery_attempt_by_job(&tx, token.job_id)?.as_ref()

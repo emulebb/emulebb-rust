@@ -3,6 +3,8 @@
 //! Validation is deliberately staged: object shape, unknown fields, category
 //! selector normalization, route-specific rules, then destructive confirmations.
 
+use crate::ErrorCode;
+
 mod validators;
 
 use crate::envelope::{api_error, json_error_message};
@@ -31,7 +33,7 @@ pub(crate) fn validate_json_body_fields(
         Box::new(
             api_error(
                 StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENT",
+                ErrorCode::InvalidArgument,
                 json_error_message(&error),
             )
             .into_response(),
@@ -392,5 +394,7 @@ fn api_segments(path: &str) -> Option<Vec<&str>> {
 }
 
 pub(super) fn invalid_body_error(message: impl Into<String>) -> Box<Response> {
-    Box::new(api_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", message).into_response())
+    Box::new(
+        api_error(StatusCode::BAD_REQUEST, ErrorCode::InvalidArgument, message).into_response(),
+    )
 }

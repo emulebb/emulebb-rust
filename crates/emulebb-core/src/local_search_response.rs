@@ -8,9 +8,7 @@
 //! inline. Re-exported `pub(crate)` from the crate root so the inbound packet
 //! dispatch and the test module reach them by their bare names.
 
-use std::net::SocketAddr;
-
-use emulebb_kad_dht::DhtNode;
+use emulebb_kad_dht::{DhtNode, KadReplyTarget};
 use emulebb_kad_proto::{KadPacket, NodeId, SearchRes, SearchResultEntry};
 
 /// Max stock-search response payload size before paging (eMule splits oversized
@@ -19,14 +17,14 @@ const LOCAL_SEARCH_RESPONSE_MAX_PACKET_BYTES: usize = 1420;
 
 pub(crate) async fn send_local_search_response(
     dht: &DhtNode,
-    to: SocketAddr,
+    to: KadReplyTarget,
     response: Option<SearchRes>,
 ) {
     let Some(response) = response else {
         return;
     };
     for response in split_stock_search_responses(response, LOCAL_SEARCH_RESPONSE_MAX_PACKET_BYTES) {
-        let _ = dht.send_packet(to, &KadPacket::SearchRes(response)).await;
+        let _ = dht.send_reply(to, &KadPacket::SearchRes(response)).await;
     }
 }
 

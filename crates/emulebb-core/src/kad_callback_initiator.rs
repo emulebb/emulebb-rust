@@ -38,7 +38,7 @@ use emulebb_ed2k::{
         Ed2kCallbackDispatchGuard, Ed2kCallbackReservation, Ed2kCallbackTicketRequest,
     },
 };
-use emulebb_kad_dht::{DhtNode, KadCallbackSearchDispatchOutcome, RpcWorkClass};
+use emulebb_kad_dht::{DhtNode, KadCallbackSearchDispatchOutcome, KadReplyTarget, RpcWorkClass};
 use emulebb_kad_proto::{CallbackReq, Ed2kHash, KadPacket, NodeId};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -186,7 +186,9 @@ async fn send_direct_kad_callback(
     }
 
     let packet = KadPacket::CallbackReq(request);
-    let send = dht.send_packet(buddy_peer, &packet);
+    // A published buddy endpoint has no negotiated transport identity.
+    // Stock sends this route clear, independently of any cached peer keys.
+    let send = dht.send_reply(KadReplyTarget::plaintext(buddy_peer), &packet);
     tokio::pin!(send);
     tokio::select! {
         biased;
@@ -640,6 +642,54 @@ mod tests {
             KadPacket::CallbackReq(back) => assert_eq!(back, req),
             other => panic!("expected CallbackReq, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn direct_callback_is_plaintext_with_cached_identity_and_same_ip_key() {
+        let bind = (Ipv4Addr::LOCALHOST, 0);
+        let buddy = tokio::net::UdpSocket::bind(bind).await.unwrap();
+        let buddy_addr = buddy.local_addr().unwrap();
+        let other = tokio::net::UdpSocket::bind(bind).await.unwrap();
+        let dht = DhtNode::new(emulebb_kad_dht::DhtConfig {
+            bind_addr: Some(bind.into()),
+            obfuscation_enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        dht.set_public_ip_for_udp_keys(Some("192.0.2.10".parse().unwrap()))
+            .await;
+        dht.add_contact(emulebb_kad_routing::Contact::new(
+            NodeId::from_bytes([0x5a; 16]),
+            Ipv4Addr::LOCALHOST,
+            buddy_addr.port(),
+            4662,
+            10,
+        ))
+        .await
+        .unwrap();
+        dht.register_peer_key(other.local_addr().unwrap(), 0x1234_5678);
+
+        let request = build_kad_callback_req([0x33; 16], Ed2kHash::from_bytes([0x6b; 16]), 4662);
+        let expected = KadPacket::CallbackReq(request.clone()).encode().unwrap();
+        let result = send_direct_kad_callback(
+            &dht,
+            buddy_addr,
+            request,
+            Instant::now() + Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            KadCallbackDispatch::Sent { request_count: 1 }
+        ));
+        let mut wire = [0; 128];
+        let (length, _) = tokio::time::timeout(Duration::from_secs(2), buddy.recv_from(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&wire[..length], expected);
     }
 
     #[test]

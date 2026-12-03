@@ -26,6 +26,8 @@ export class RestError extends Error {
   }
 }
 
+export const CURSOR_EXPIRED = "CURSOR_EXPIRED";
+
 export type Page<T> = {
   items: T[];
   total?: number;
@@ -131,6 +133,8 @@ export type DownloadEventRuntimeDiagnostics = {
 
 export type DownloadWaitingReason = "network" | "sources" | "resources";
 export type DownloadState = "queued" | "waiting-metadata" | "downloading" | "stopping" | "stopped" | "verifying" | "delivering" | "completed" | "removing" | "failed";
+export type SourceCounts = { completeSources: number; partialSources: number };
+
 export type DownloadSummary = {
   id: string;
   hash: string;
@@ -138,6 +142,7 @@ export type DownloadSummary = {
   sizeBytes: number | null;
   progress: number | null;
   downloadRateBytesPerSecond: number;
+  observedSourceCounts: SourceCounts | null;
   intent: "started" | "stopped";
   category: string | null;
   createdAt: number;
@@ -230,14 +235,26 @@ export type SearchResultMedia = {
   codec: string;
 };
 
+export type SearchLocalEvidence = {
+  inLibrary: boolean;
+  onDisk: boolean;
+  shared: boolean;
+  downloadId: string | null;
+  lastCompletedAt: number | null;
+  lastCancellation: { downloadId: string; cancelledAt: number } | null;
+};
+
+export type SearchSizeBytes = string;
+
 export type SearchResult = {
   id: string;
   searchId?: string;
   hash: string;
   displayName: string;
-  sizeBytes: number | null;
+  sizeBytes: SearchSizeBytes | null;
   sources?: number;
   completeSources?: number;
+  reportedSourceCounts: SourceCounts | null;
   fileType?: string;
   media?: SearchResultMedia;
   extension?: string;
@@ -245,6 +262,7 @@ export type SearchResult = {
   rating?: number;
   aichHash?: string | null;
   complete?: boolean;
+  local: SearchLocalEvidence;
 };
 
 export type SearchObservation = {
@@ -255,7 +273,7 @@ export type SearchObservation = {
   comment: string | null;
   rawName: string | null;
   normalizedName: string | null;
-  sizeBytes: number | null;
+  sizeBytes: SearchSizeBytes | null;
   sources: number | null;
   completeSources: number | null;
   sourceClientId: number | null;
@@ -274,8 +292,8 @@ export type SearchObservation = {
 
 export type SearchCriteria = {
   extension?: string;
-  minSizeBytes?: number | null;
-  maxSizeBytes?: number | null;
+  minSizeBytes?: SearchSizeBytes | null;
+  maxSizeBytes?: SearchSizeBytes | null;
   minAvailability?: number | null;
   minCompleteSources?: number | null;
   minBitrateKbps?: number | null;
@@ -490,10 +508,13 @@ export type LibraryFilePublication = {
   kadSource: LibraryFilePublishLane;
 };
 
+export type LibraryRootWatchState = "disabled" | "starting" | "watching" | "degraded" | "reconciling";
+
 export type LibraryRoot = {
   id: string;
   path: string;
   watchEnabled: boolean;
+  watchState: LibraryRootWatchState;
   scanRequired: boolean;
   managed: boolean;
   shareable: boolean;
@@ -638,7 +659,7 @@ export type VpnGuardProbeStatus = {
 export type VpnGuardStatus = {
   enabled?: boolean;
   mode?: VpnGuardMode;
-  allowedPublicIpCidrs?: string;
+  allowedPublicIpCidrs?: string[];
   startupBlocked?: boolean;
   startupBlockReason?: string;
   publicIp?: string | null;
@@ -668,25 +689,54 @@ export type NetworkBinding = {
   [key: string]: unknown;
 };
 
+export type NetworkReadiness =
+  | "disabled" | "waiting_for_binding" | "blocked_by_vpn_guard"
+  | "starting" | "stopped" | "ready";
+
+export type NetworkEndpointDiagnostics = {
+  role: "ed2k_peer_tcp" | "kad_udp";
+  localAddress: string;
+  advertisedPort: number;
+  gatewayGrant: Pick<NatMapping, "backend" | "leaseKind" | "leaseExpiresInSecs"> & { externalAddress: string } | null;
+  inbound: { status: "unknown" } | { status: "peer_verified"; externalAddress: string; observedAtUnixSecs: number };
+};
+
+type NetworkEgressObservation = {
+  source: "ed2k_server" | "stun";
+  publicIp: string;
+  observedAtUnixSecs: number | null;
+};
+
+export type NetworkDiagnostics = {
+  readiness: NetworkReadiness;
+  egress: { ed2kServer: NetworkEgressObservation | null; stun: NetworkEgressObservation | null };
+  ed2kServerVerdict: "unknown" | "high_id" | "low_id";
+  endpoints: NetworkEndpointDiagnostics[];
+};
+
 export type NetworkStatus = {
   ports?: NetworkPorts;
   binding?: NetworkBinding;
   vpnGuard?: VpnGuardStatus;
+  diagnostics: NetworkDiagnostics;
   [key: string]: unknown;
 };
+
+export type NatBackend = "pcp-natpmp" | "upnp";
 
 export type NatMapping = {
-  name?: string;
-  protocol?: string;
-  localAddr?: string;
-  externalAddr?: string;
-  leaseExpiresInSecs?: number;
-  backend?: string;
-  [key: string]: unknown;
-};
+  name: string;
+  protocol: "tcp" | "udp";
+  localAddr: string;
+  externalAddr: string;
+  backend: NatBackend;
+} & (
+  | { leaseKind: "finite"; leaseExpiresInSecs: number }
+  | { leaseKind: "permanent" | "unknown"; leaseExpiresInSecs: null }
+);
 
 export type NatGateway = {
-  backend?: string;
+  backend?: NatBackend;
   controlUrl?: string;
   localIp?: string | null;
   gatewayIp?: string | null;
@@ -697,7 +747,7 @@ export type NatGateway = {
 export type NatStatus = {
   enabled?: boolean;
   gatewayDiscovered?: boolean;
-  backend?: string | null;
+  backend?: NatBackend | null;
   protocol?: string | null;
   bindIp?: string | null;
   pcpServerIp?: string | null;
@@ -727,8 +777,6 @@ export type Snapshot = {
   status?: Status;
   downloads?: { unfinished: number; completed: number };
   kad?: KadStatus;
-  uploads?: Upload[];
-  uploadQueue?: Upload[];
   network?: NetworkStatus;
   logs?: LogRecord[];
   [key: string]: unknown;
@@ -811,6 +859,10 @@ export class RestClient {
     return this.request<T>("POST", path, body, "envelope", signal);
   }
 
+  async postWithStatus<T>(path: string, body: unknown, signal?: AbortSignal): Promise<{ data: T; status: number }> {
+    return this.requestWithStatus<T>("POST", path, body, "envelope", signal);
+  }
+
   async captureDiagnosticBundle(maxBytes: number): Promise<DiagnosticBundle> {
     // This endpoint deliberately returns the bundle itself, not a data envelope.
     const bundle = await this.request<Record<string, unknown>>(
@@ -863,6 +915,11 @@ export class RestClient {
   }
 
   private async request<T>(method: string, path: string, body?: unknown, responseKind: "envelope" | "json" = "envelope", signal?: AbortSignal): Promise<T> {
+    const response = await this.requestWithStatus<T>(method, path, body, responseKind, signal);
+    return response.data;
+  }
+
+  private async requestWithStatus<T>(method: string, path: string, body: unknown, responseKind: "envelope" | "json", signal?: AbortSignal): Promise<{ data: T; status: number }> {
     const headers: Record<string, string> = {};
     if (this.apiKey) {
       headers["X-API-Key"] = this.apiKey;
@@ -881,7 +938,7 @@ export class RestClient {
       const message = value?.error?.message ?? `${method} ${requestPath} failed`;
       throw new RestError(message, response.status, value?.error?.code, value?.error?.details);
     }
-    return (responseKind === "json" ? value : value?.data) as T;
+    return { data: (responseKind === "json" ? value : value?.data) as T, status: response.status };
   }
 }
 

@@ -77,6 +77,71 @@ pub struct ReceivedKadPacket {
     pub(crate) key_epoch: u64,
 }
 
+/// Destination and crypt evidence for a reply to one admitted Kad packet.
+#[derive(Debug, Clone, Copy)]
+pub struct KadReplyTarget {
+    addr: SocketAddr,
+    receiver_key: Option<u32>,
+    node_id: Option<NodeId>,
+    key_epoch: Option<u64>,
+}
+
+impl KadReplyTarget {
+    /// Use the observed destination without a crypt target.
+    #[must_use]
+    pub fn plaintext(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            receiver_key: None,
+            node_id: None,
+            key_epoch: None,
+        }
+    }
+
+    #[must_use]
+    pub fn addr(self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Peer key observed in the datagram, independent of the outbound cache.
+    #[must_use]
+    pub fn receiver_key(self) -> Option<u32> {
+        self.receiver_key
+    }
+
+    /// Use a nonzero return port from the HELLO payload.
+    #[must_use]
+    pub fn with_port(mut self, port: Option<u16>) -> Self {
+        if let Some(port) = port.filter(|&port| port != 0) {
+            self.addr.set_port(port);
+        }
+        self
+    }
+
+    /// HELLO_RES may address a v6+ requester using its packet's node ID.
+    #[must_use]
+    pub fn for_hello_response(mut self, node_id: NodeId, version: u8) -> Self {
+        if version < 6 {
+            return Self::plaintext(self.addr);
+        }
+        self.node_id = (node_id != NodeId::ZERO).then_some(node_id);
+        self
+    }
+}
+
+impl ReceivedKadPacket {
+    /// Use this datagram's sender key without inheriting cached peer state.
+    #[must_use]
+    pub fn reply_target(&self) -> KadReplyTarget {
+        KadReplyTarget {
+            addr: self.from,
+            receiver_key: self.sender_verify_key.filter(|&key| key != 0),
+            node_id: None,
+            key_epoch: Some(self.key_epoch),
+        }
+    }
+}
+
 /// Handler for inbound datagrams that fail Kad decode — e.g. eD2k client UDP
 /// reask packets that share the Kad UDP port. Returns `true` if it consumed the
 /// datagram (the recv loop then skips the Kad decode-failure path). Registered
@@ -85,6 +150,9 @@ pub struct ReceivedKadPacket {
 /// (exactly the prior behaviour).
 pub type ForeignDatagramHandler = Arc<dyn Fn(&[u8], SocketAddr) -> bool + Send + Sync>;
 
+/// Live IPv4 admission policy. Returns true for blocked source or referral IPs.
+pub type KadIpFilter = Arc<dyn Fn(std::net::Ipv4Addr) -> bool + Send + Sync>;
+
 struct RpcInner {
     transport: Arc<dyn Transport>,
     obfuscation: ObfuscationLayer,
@@ -92,6 +160,7 @@ struct RpcInner {
     /// shared port). Late-bound and at-most-once; `None` until the eD2k layer
     /// registers it.
     foreign_datagram_handler: OnceLock<ForeignDatagramHandler>,
+    ip_filter: OnceLock<KadIpFilter>,
     /// Operator Kad lifecycle gate. The socket must stay bound because eD2K
     /// client-UDP packets share it, but decoded Kad traffic is ignored and Kad
     /// sends are rejected while this is false.
@@ -143,6 +212,7 @@ impl RpcManager {
             transport: Arc::new(transport),
             obfuscation,
             foreign_datagram_handler: OnceLock::new(),
+            ip_filter: OnceLock::new(),
             kad_enabled: AtomicBool::new(true),
             last_contact_at: Mutex::new(None),
             global_rate_limiter: RateLimiter::new(config.max_outbound_pps),
@@ -193,6 +263,17 @@ impl RpcManager {
     /// follow the unchanged Kad decode-failure path.
     pub fn set_foreign_datagram_handler(&self, handler: ForeignDatagramHandler) -> bool {
         self.inner.foreign_datagram_handler.set(handler).is_ok()
+    }
+
+    /// Install the live IP policy before starting the shared UDP receive loop.
+    pub fn set_ip_filter(&self, filter: KadIpFilter) -> bool {
+        self.inner.ip_filter.set(filter).is_ok()
+    }
+
+    /// Share the same policy with callers that admit referred addresses.
+    #[must_use]
+    pub fn ip_filter(&self) -> Option<KadIpFilter> {
+        self.inner.ip_filter.get().cloned()
     }
 
     /// Pause or resume Kad traffic without closing the shared UDP transport.

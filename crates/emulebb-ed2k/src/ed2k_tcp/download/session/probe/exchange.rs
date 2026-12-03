@@ -20,7 +20,7 @@ pub(super) struct ProbeExchangeOptions<'a> {
 pub(super) struct PreparedPeerMetadata {
     pub availability: Ed2kPeerAvailability,
     pub state: DownloadSessionState,
-    pub metadata: std::collections::VecDeque<EmuleTcpPacket>,
+    pub metadata: std::collections::VecDeque<ReceivedDownloadPacket>,
     pub profile: DecodedHelloProfile,
 }
 
@@ -88,6 +88,7 @@ pub(super) async fn exchange_probe(
             }
             Err(error) => return Err(error),
         };
+        let received_at = std::time::Instant::now();
         match (packet.protocol, packet.opcode) {
             (OP_EDONKEYPROT, OP_HELLO | OP_HELLOANSWER) => {
                 let profile = if packet.opcode == OP_HELLO {
@@ -143,8 +144,14 @@ pub(super) async fn exchange_probe(
                     Some(&connection),
                 );
                 state.extended_requests = extended_requests;
-                if profile.supports_secure_ident && !state.peer_secure_ident.requested_peer_key {
-                    let challenge = begin_secure_ident_probe(&mut state.peer_secure_ident);
+                state.browse_peer = Some(transport.browse.negotiate_hello(&profile));
+                if profile.supports_secure_ident && state.peer_secure_ident.challenge_for.is_none()
+                {
+                    let challenge = begin_persisted_secure_ident_probe(
+                        &mut state.peer_secure_ident,
+                        runtime,
+                        state.peer_user_hash,
+                    );
                     transport
                         .write_all_diagnostic(
                             "source_probe",
@@ -164,6 +171,7 @@ pub(super) async fn exchange_probe(
                     peer_addr,
                     options.secure_ident,
                     &mut state,
+                    runtime,
                     &packet.payload,
                 )
                 .await?
@@ -178,17 +186,23 @@ pub(super) async fn exchange_probe(
                 )
                 .await?
             }
-            (OP_EMULEPROT, OP_SIGNATURE) => secure_ident::handle_signature(
-                &*transport,
-                peer_addr,
-                options.secure_ident,
-                &mut state,
-                runtime,
-                &options.hello_identity,
-                &packet.payload,
-            ),
+            (OP_EMULEPROT, OP_SIGNATURE) => {
+                secure_ident::handle_signature(
+                    &*transport,
+                    peer_addr,
+                    options.secure_ident,
+                    &mut state,
+                    runtime,
+                    &packet.payload,
+                )
+                .await
+            }
             (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
-                apply_emule_info_profile(&mut state, decode_emule_info_profile(&packet.payload)?);
+                let profile = decode_emule_info_profile(&packet.payload)?;
+                transport
+                    .browse
+                    .observe_emule_info(&profile, state.browse_peer.as_mut());
+                apply_emule_info_profile(&mut state, profile);
                 if packet.opcode == OP_EMULEINFO {
                     transport
                         .write_all_diagnostic(
@@ -264,7 +278,10 @@ pub(super) async fn exchange_probe(
                         )));
                     }
                     ProbeReply::Parts(available_parts) => {
-                        metadata.push_back(packet);
+                        metadata.push_back(ReceivedDownloadPacket {
+                            packet,
+                            received_at,
+                        });
                         return Ok(ProbeExchangeOutcome::Available(Box::new(
                             PreparedPeerMetadata {
                                 availability: Ed2kPeerAvailability {
@@ -273,7 +290,8 @@ pub(super) async fn exchange_probe(
                                         .peer_user_hash
                                         .context("missing probe identity")?,
                                     file_name,
-                                    available_parts,
+                                    available_parts: std::sync::Arc::new(available_parts),
+                                    observed_at: received_at,
                                 },
                                 state,
                                 metadata,
@@ -293,7 +311,10 @@ pub(super) async fn exchange_probe(
                             // Keep at most the last incomplete metadata answer
                             // before final status; never retain unrelated frames.
                             metadata.clear();
-                            metadata.push_back(packet);
+                            metadata.push_back(ReceivedDownloadPacket {
+                                packet,
+                                received_at,
+                            });
                         }
                     }
                 }

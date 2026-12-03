@@ -1,9 +1,26 @@
 use std::sync::Arc;
 
+use anyhow::{Context, Result, ensure};
 use emulebb_settings::product::DEFAULT_NICKNAME;
 use serde::{Deserialize, Serialize};
 
 use crate::ed2k_tcp::PeerAdvertisement;
+
+/// Parse an eD2K server identity without resolving its host.
+pub fn parse_server_endpoint(endpoint: &str) -> Result<(String, u16)> {
+    let Some((address, port)) = endpoint.rsplit_once(':') else {
+        anyhow::bail!("server id must use address:port");
+    };
+    ensure!(
+        !address.trim().is_empty(),
+        "server id must use address:port"
+    );
+    let port = port
+        .parse::<u16>()
+        .with_context(|| format!("invalid server endpoint port in {endpoint}"))?;
+    ensure!(port != 0, "port must be in the range 1..65535");
+    Ok((address.to_string(), port))
+}
 
 /// eMule `MAX_PURGEQUEUETIME` (`Opcodes.h`) for stale waiting upload clients.
 const DEFAULT_UPLOAD_QUEUE_WAITING_TIMEOUT_SECS: u64 = 60 * 60;
@@ -29,6 +46,12 @@ pub struct Ed2kRuntimeConfig {
     /// Internal route intent, derived from the active profile rather than persisted settings.
     #[serde(skip)]
     pub egress_route: crate::networking::EgressRoute,
+    /// Forward resolver for the admitted P2P binding; owned by the live runtime.
+    #[serde(skip)]
+    pub dns: Option<crate::bound_dns::BoundDnsHandle>,
+    /// Startup-resolved transient admission policy.
+    #[serde(skip)]
+    pub persistence_limits: crate::ed2k_transfer::TransferPersistenceLimits,
     /// Local ED2K peer TCP listener port, resolved by the daemon from config.
     pub listen_port: Option<u16>,
     /// Ordered ED2K server bootstrap entries mirrored from `server.met`.
@@ -38,7 +61,7 @@ pub struct Ed2kRuntimeConfig {
     /// Immutable wire advertisement built from the selected profile.
     #[serde(skip)]
     pub advertisement: Arc<PeerAdvertisement>,
-    /// Whether the client should advertise and use ED2K TCP obfuscation.
+    /// Whether to advertise eD2K obfuscation and use it on eligible transports.
     pub obfuscation_enabled: bool,
     /// Optional connected-session ED2K server search probe term used for parity runs.
     pub probe_search_term: Option<String>,
@@ -258,6 +281,8 @@ impl Default for Ed2kRuntimeConfig {
     fn default() -> Self {
         Self {
             egress_route: crate::networking::EgressRoute::StrictInterface,
+            dns: None,
+            persistence_limits: Default::default(),
             listen_port: None,
             server_entries: Vec::new(),
             server_endpoints: Vec::new(),

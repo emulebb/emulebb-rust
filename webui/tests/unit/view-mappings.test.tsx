@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { RestClient, RestError, type Upload } from "../../src/api";
@@ -14,11 +14,11 @@ describe("canonical view mappings", () => {
     const client = new RestClient();
     vi.spyOn(client, "get").mockResolvedValue({ items: [] });
     const pages = vi.spyOn(client, "getPage").mockImplementation(async (path) => ({
-      data: [{ address: path.includes("cursor=") ? "second.example" : "first.example", port: 4661 }],
+      data: path.startsWith("servers?") ? [{ address: path.includes("cursor=") ? "second.example" : "first.example", port: 4661 }] : [],
       meta: { apiVersion: "v1", nextCursor: path.includes("cursor=") ? null : "server-next", hasMore: !path.includes("cursor=") }
     }));
     render(<NetworkHealthView serverStatus={{ connected: true, serverCount: 10001 }} transfers={[]}
-      uploads={[]} uploadQueue={[]} kad={{}} settings={null} client={client} />);
+      refreshGeneration={0} kad={{}} settings={null} client={client} />);
     expect(screen.getByText("Servers").parentElement).toHaveTextContent("1/10001");
     await waitFor(() => expect(screen.getByText("first.example:4661")).toBeVisible());
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
@@ -28,6 +28,33 @@ describe("canonical view mappings", () => {
     expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
   });
 
+  it("coalesces refreshes and retains the last upload page through a 503", async () => {
+    const client = new RestClient();
+    let release: (() => void) | undefined;
+    let activeCalls = 0;
+    vi.spyOn(client, "getPage").mockImplementation(async (path) => {
+      const meta = { apiVersion: "v1", nextCursor: null, hasMore: false };
+      if (path.startsWith("upload-queue?")) return { data: [], meta };
+      activeCalls += 1;
+      if (activeCalls === 2) {
+        await new Promise<void>((resolve) => { release = resolve; });
+        throw new RestError("retry later", 503, "SERVICE_UNAVAILABLE");
+      }
+      return { data: [uploadFixture()], meta } as never;
+    });
+    const view = (generation: number) => <UploadsView refreshGeneration={generation} client={client} run={run} />;
+    const rendered = render(view(0));
+    await waitFor(() => expect(screen.getByRole("cell", { name: "Shared Sample.bin" })).toBeVisible());
+    rendered.rerender(view(1));
+    rendered.rerender(view(2));
+    rendered.rerender(view(3));
+    expect(activeCalls).toBe(2);
+    expect(screen.getByRole("cell", { name: "Shared Sample.bin" })).toBeVisible();
+    await act(async () => { release?.(); });
+    await waitFor(() => expect(activeCalls).toBe(3));
+    expect(screen.getByRole("cell", { name: "Shared Sample.bin" })).toBeVisible();
+  });
+
   it("refreshes an expired queue cursor and keeps only the current page", async () => {
     const client = new RestClient();
     vi.spyOn(client, "get").mockResolvedValue({ id: "detail-peer" });
@@ -35,7 +62,7 @@ describe("canonical view mappings", () => {
     const pages = vi.spyOn(client, "getPage").mockImplementation(async (path) => {
       if (path.startsWith("uploads?")) return { data: [], meta: { apiVersion: "v1", nextCursor: null, hasMore: false, total: 0 } };
       attempt++;
-      if (attempt === 2) throw new RestError("upload queue cursor expired", 409, "CONFLICT");
+      if (attempt === 2) throw new RestError("upload queue cursor expired", 409, "CURSOR_EXPIRED");
       return { data: [uploadFixture({ address: attempt === 1 ? "192.0.2.1" : "192.0.2.2", uploadState: "queued", queueRank: 1 })],
         meta: { apiVersion: "v1", nextCursor: attempt === 1 ? "next-one" : null, hasMore: attempt === 1, total: attempt === 1 ? 3 : 2 } } as never;
     });
@@ -56,7 +83,7 @@ describe("canonical view mappings", () => {
       active: 17, preparing: 2, waiting: 981,
       concurrency: { mode: "fixed", configuredLimit: 16, target: 16, burstActive: 1 },
       residentMemory: { usedBytes: 33554432, softTargetBytes: 67108864, limitBytes: 134217728 }
-    } }} transfers={[]} uploads={[]} uploadQueue={[]} libraryScan={null} kad={{}} />);
+    } }} transfers={[]} libraryScan={null} kad={{}} />);
     expect(screen.getByText("17 active / 2 preparing / 981 waiting")).toBeVisible();
     expect(screen.getByText("1000 unfinished / 99000 completed")).toBeVisible();
     expect(screen.getByText("Configured limit 16")).toBeVisible();
@@ -69,7 +96,7 @@ describe("canonical view mappings", () => {
     const post = vi.spyOn(client, "post").mockResolvedValue({});
     const patch = vi.spyOn(client, "patch").mockResolvedValue({});
     vi.spyOn(client, "getPage").mockResolvedValue({ data: [], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
-    render(<SharingView refreshGeneration={0} directories={null} ignores={null} stats={{}} uploads={[]} uploadQueue={[]} client={client} run={run} />);
+    render(<SharingView refreshGeneration={0} directories={null} ignores={null} stats={{}} client={client} run={run} />);
     expect(screen.getByLabelText("Watch for changes")).not.toBeChecked();
     fireEvent.input(screen.getByRole("textbox", { name: "Server folder path" }), { target: { value: "/new" } });
     fireEvent.click(screen.getByLabelText("Watch for changes"));
@@ -83,25 +110,40 @@ describe("canonical view mappings", () => {
   it("updates a managed root watch policy by its ID", async () => {
     const client = new RestClient();
     vi.spyOn(client, "getPage").mockResolvedValue({ data: [
-      { id: "17", path: "/intake", watchEnabled: false, managed: true, accessible: true, shareable: true, scanRequired: true, lastScannedAt: null }
+      { id: "17", path: "/intake", watchEnabled: false, watchState: "disabled", managed: true, accessible: true, shareable: true, scanRequired: true, lastScannedAt: null }
     ], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
     const patch = vi.spyOn(client, "patch").mockResolvedValue({});
-    render(<SharingView refreshGeneration={0} directories={null} ignores={null} stats={{}} uploads={[]} uploadQueue={[]} client={client} run={run} />);
+    render(<SharingView refreshGeneration={0} directories={null} ignores={null} stats={{}} client={client} run={run} />);
     fireEvent.click(await screen.findByLabelText("Watch /intake"));
     expect(screen.getByText("Scan required")).toBeVisible();
     await waitFor(() => expect(patch).toHaveBeenCalledWith("library/roots/17", { watchEnabled: true }));
     expect(screen.queryByTitle("Remove")).not.toBeInTheDocument();
   });
 
+  it("shows degraded coverage separately from watch policy and scan loss", async () => {
+    const client = new RestClient();
+    vi.spyOn(client, "getPage").mockResolvedValue({ data: [
+      { id: "17", path: "/intake", watchEnabled: true, watchState: "degraded", managed: true,
+        accessible: true, shareable: true, scanRequired: true, lastScannedAt: null },
+      { id: "18", path: "/music", watchEnabled: true, watchState: "reconciling", managed: false,
+        accessible: true, shareable: true, scanRequired: true, lastScannedAt: null },
+    ], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
+    render(<SharingView refreshGeneration={0} directories={null} ignores={null} stats={{}} client={client} run={run} />);
+    expect(await screen.findByText("Watcher degraded")).toBeVisible();
+    expect(screen.getByText("Recovering watcher")).toBeVisible();
+    expect(screen.getAllByText("Scan required")).toHaveLength(2);
+    expect(screen.getByLabelText("Watch /intake")).toBeChecked();
+  });
+
   it("uses total shared-file diagnostics rather than a bounded snapshot page and does not invent shared bytes", () => {
     vi.spyOn(RestClient.prototype, "getPage").mockResolvedValue({ data: [], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
     const { unmount } = render(<Overview snapshot={{ status: { runtimeDiagnostics: { sharedFileCount: 1001 } } }}
-      stats={{ sharedFiles: 3, sharedBytes: 123 }} transfers={[]} uploads={[]} uploadQueue={[]} libraryScan={null} kad={{}} />);
+      stats={{ sharedFiles: 3, sharedBytes: 123 }} transfers={[]} libraryScan={null} kad={{}} />);
     expect(screen.getByText("Shared").parentElement).toHaveTextContent("1001");
     expect(screen.getByText("Shared bytes").nextElementSibling).toHaveTextContent("n/a");
     unmount();
     render(<SharingView refreshGeneration={0} directories={null} ignores={null} stats={{ sharedFiles: 3, sharedBytes: 123 }}
-      sharedFileCount={1001} uploads={[]} uploadQueue={[]} client={new RestClient()} run={run} />);
+      sharedFileCount={1001} client={new RestClient()} run={run} />);
     expect(screen.getByText("Shared Files").parentElement).toHaveTextContent("1001");
     expect(screen.getByText("Shared Bytes").parentElement).toHaveTextContent("n/a");
   });

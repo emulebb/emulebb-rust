@@ -9,9 +9,9 @@ use std::path::Path as FsPath;
 
 use emulebb_core::{
     AppInfo, AppLifecycle, BUILD_ARCHITECTURE, BUILD_CHANNEL, BUILD_FLAVOR, BUILD_SOURCE_REVISION,
-    NatStatusSnapshot, NetworkBindingStatus, NetworkStatus, Search, SearchSpec, ServerInfo, Status,
-    TransferStats, TransferThroughputStats, UploadPolicyMetrics, VpnGuardProbeStatus,
-    VpnGuardStatus,
+    EmulebbCore, NatStatusSnapshot, NetworkBindingStatus, NetworkDiagnostics, NetworkStatus,
+    Search, SearchSpec, ServerInfo, Status, TransferStats, TransferThroughputStats,
+    UploadPolicyMetrics, VpnGuardProbeStatus, VpnGuardStatus,
 };
 use serde_json::{Value, json};
 
@@ -69,7 +69,7 @@ pub(crate) fn stats_response(
 ) -> Value {
     let ed2k_connected = status.ed2k.connected;
     let kad_connected = status.kad.connected;
-    let ed2k_high_id = ed2k_connected && !status.ed2k.firewalled.unwrap_or(false);
+    let ed2k_high_id = ed2k_connected && status.ed2k.firewalled == Some(false);
     let shared_hashing_count = scan.hashing_count;
     let shared_hashing_active = shared_hashing_count > 0;
     let shared_files_complete =
@@ -107,7 +107,7 @@ pub(crate) async fn status_response(state: &RestState) -> Result<Value> {
     let status = state.core.status().await;
     let transfers = state.core.transfer_stats().await?;
     let guard = state.core.vpn_guard_status();
-    let network = state.core.network_binding_status();
+    let network = network_document_for(&state.core, &guard).await;
     let upload_policy = state.core.upload_policy_metrics().await;
     let throughput = state.core.transfer_throughput_stats();
     let scan = state.core.library_scan();
@@ -128,8 +128,8 @@ pub(crate) async fn status_response(state: &RestState) -> Result<Value> {
         "lifecycle": lifecycle_response(&status.lifecycle),
         "stats": stats,
         "servers": server_status_response(state).await?,
-        "kad": kad_response(&status.kad, network.as_ref(), &guard),
-        "network": network_response(network.as_ref(), &guard),
+        "kad": kad_response(&status.kad, &network, guard.startup_blocked),
+        "network": network,
         "runtimeDiagnostics": runtime_diagnostics
     }))
 }
@@ -177,9 +177,20 @@ async fn runtime_diagnostics_response_with(
     })
 }
 
-pub(crate) fn network_response(
+pub(crate) async fn network_document(core: &EmulebbCore) -> Value {
+    network_document_for(core, &core.vpn_guard_status()).await
+}
+
+async fn network_document_for(core: &EmulebbCore, guard: &VpnGuardStatus) -> Value {
+    let binding = core.network_binding_status();
+    let diagnostics = core.network_diagnostics().await;
+    network_response(binding.as_ref(), guard, &diagnostics)
+}
+
+fn network_response(
     network: Option<&NetworkBindingStatus>,
     guard: &VpnGuardStatus,
+    diagnostics: &NetworkDiagnostics,
 ) -> Value {
     let network = network.cloned().unwrap_or_else(|| NetworkBindingStatus {
         resolve_result: "default".to_string(),
@@ -201,7 +212,8 @@ pub(crate) fn network_response(
             "activeInterfaceIndex": network.active_interface_index,
             "resolveResult": network.resolve_result
         },
-        "vpnGuard": vpn_guard_response(guard)
+        "vpnGuard": vpn_guard_response(guard),
+        "diagnostics": diagnostics
     })
 }
 
@@ -210,7 +222,7 @@ pub(crate) fn network_response(
 /// probe-confirmed `publicIp`, and the `egressVerified` verdict.
 pub(crate) fn vpn_guard_response(guard: &VpnGuardStatus) -> Value {
     json!({
-        "enabled": guard.enabled,
+        "enabled": guard.mode.is_blocking(),
         "mode": guard.mode,
         "allowedPublicIpCidrs": guard.allowed_public_ip_cidrs,
         "startupBlocked": guard.startup_blocked,
@@ -247,6 +259,7 @@ pub(crate) fn nat_response(status: &NatStatusSnapshot) -> Value {
             "protocol": serde_json::to_value(mapping.protocol).expect("transport protocol serializes"),
             "localAddr": mapping.local_addr.to_string(),
             "externalAddr": mapping.external_addr.to_string(),
+            "leaseKind": mapping.lease_kind,
             "leaseExpiresInSecs": mapping.lease_expires_in_secs,
             "backend": mapping.backend
         })).collect::<Vec<_>>(),
@@ -266,11 +279,13 @@ fn probe_json(probe: &VpnGuardProbeStatus) -> Value {
     })
 }
 
-pub(crate) fn kad_response(
-    kad: &NetworkStatus,
-    network: Option<&NetworkBindingStatus>,
-    guard: &VpnGuardStatus,
-) -> Value {
+pub(crate) async fn kad_document(core: &EmulebbCore, kad: &NetworkStatus) -> Value {
+    let guard = core.vpn_guard_status();
+    let network = network_document_for(core, &guard).await;
+    kad_response(kad, &network, guard.startup_blocked)
+}
+
+fn kad_response(kad: &NetworkStatus, network: &Value, blocked: bool) -> Value {
     let contact_count = kad.contact_count.unwrap_or(kad.peer_count);
     json!({
         "running": kad.running,
@@ -287,8 +302,8 @@ pub(crate) fn kad_response(
         "indexedKeywords": kad.indexed_keywords.unwrap_or(0),
         "operationQueued": kad.operation_queued.unwrap_or(false),
         "alreadyRunning": kad.already_running.unwrap_or(false),
-        "blockedByVpnGuard": guard.startup_blocked,
-        "network": network_response(network, guard)
+        "blockedByVpnGuard": blocked,
+        "network": network
     })
 }
 
@@ -421,8 +436,9 @@ pub(crate) fn search_header_response(
     json!({"id":header.id.to_string(),"parentSearchId":data.parent_search_id.map(|id|id.to_string()),"query":spec.query,"requestedMethod":spec.method,
         "resolvedMethod":data.resolved_method,"type":spec.file_type,"status":data.status,"statusReason":data.status_reason,
         "progress":progress,"resultCount":header.result_count,"createdAt":data.created_at_s,"updatedAt":data.updated_at_s,"completedAt":data.completed_at_s,
-        "criteria":{"extension":spec.extension,"minSizeBytes":spec.min_size_bytes,"maxSizeBytes":spec.max_size_bytes,
-            "minAvailability":spec.min_availability,"minCompleteSources":spec.min_complete_sources,"minBitrateKbps":spec.min_bitrate_kbps,
+        "criteria":{"extension":spec.extension,"minSizeBytes":spec.min_size_bytes.map(|size| size.to_string()),
+            "maxSizeBytes":spec.max_size_bytes.map(|size| size.to_string()),"minAvailability":spec.min_availability,
+            "minCompleteSources":spec.min_complete_sources,"minBitrateKbps":spec.min_bitrate_kbps,
             "minLengthSeconds":spec.min_length_seconds,"codec":spec.codec,"title":spec.title,"album":spec.album,"artist":spec.artist}})
 }
 pub(crate) fn search_summary_response(
@@ -431,18 +447,23 @@ pub(crate) fn search_summary_response(
 ) -> Value {
     let s = &row.summary;
     json!({"id":row.claim_id.to_string(),"searchId":session.to_string(),"hash":row.file_hash,"displayName":s.name,
-        "sizeBytes":row.size_bytes,"sources":s.source_count,"completeSources":s.complete_source_count,
+        "sizeBytes":row.size_bytes.map(|size| size.to_string()),"sources":s.source_count,"completeSources":s.complete_source_count,
+        "reportedSourceCounts":row.reported_source_counts.map(|counts|json!({"completeSources":counts.complete_sources,"partialSources":counts.partial_sources})),
         "fileType":s.file_type,"media":{"artist":s.media_artist,"album":s.media_album,"title":s.media_title,
             "lengthSeconds":s.media_length_seconds,"bitrateKbps":s.media_bitrate_kbps,"codec":s.media_codec},
         "rating":s.rating,"aichHash":(!s.aich_hash.is_empty()).then_some(&s.aich_hash),"complete":s.complete,"directory":s.directory,
-        "extension":FsPath::new(&s.name).extension().and_then(|v|v.to_str()).unwrap_or_default()})
+        "extension":FsPath::new(&s.name).extension().and_then(|v|v.to_str()).unwrap_or_default(),
+        "local":{"inLibrary":row.local.in_library,"onDisk":row.local.on_disk,"shared":row.local.shared,
+            "downloadId":row.local.download_id.map(|id|id.to_string()),
+            "lastCompletedAt":row.local.last_completed_at_s,
+            "lastCancellation":row.local.last_cancellation.map(|(id,at)|json!({"downloadId":id.to_string(),"cancelledAt":at}))}})
 }
 
 fn search_criteria_response(spec: &SearchSpec) -> Value {
     json!({
         "extension": spec.extension,
-        "minSizeBytes": spec.min_size_bytes,
-        "maxSizeBytes": spec.max_size_bytes,
+        "minSizeBytes": spec.min_size_bytes.map(|size| size.to_string()),
+        "maxSizeBytes": spec.max_size_bytes.map(|size| size.to_string()),
         "minAvailability": spec.min_availability,
         "minCompleteSources": spec.min_complete_sources,
         "minBitrateKbps": spec.min_bitrate_kbps,
@@ -459,14 +480,15 @@ mod tests {
     use std::sync::Arc;
 
     use emulebb_core::{
-        EmulebbCore, NetworkBindingStatus, NetworkStatus, ServerInfo, TransferThroughputStats,
-        VpnGuardStatus,
+        EmulebbCore, NetworkBindingStatus, NetworkDiagnostics, NetworkStatus, ServerInfo,
+        TransferThroughputStats, VpnGuardStatus,
     };
     use emulebb_index::FileIndex;
+    use serde_json::{Value, json};
 
     use super::{
-        kad_response, network_response, server_connect_acknowledgement_value, server_status_value,
-        stats_response,
+        kad_response, nat_response, network_response, server_connect_acknowledgement_value,
+        server_status_value, stats_response, vpn_guard_response,
     };
 
     fn empty_server_summary() -> emulebb_core::ServerConnectionSummary {
@@ -496,7 +518,7 @@ mod tests {
             operation_queued: None,
             already_running: None,
         };
-        let value = kad_response(&kad, None, &guard);
+        let value = kad_response(&kad, &Value::Null, guard.startup_blocked);
         assert_eq!(value["indexedSources"], 42);
         assert_eq!(value["indexedKeywords"], 13);
         assert_eq!(value["firewallState"], "open");
@@ -505,29 +527,99 @@ mod tests {
         kad.connected = false;
         kad.bootstrapping = Some(true);
         kad.bootstrap_progress = None;
-        assert!(kad_response(&kad, None, &guard)["bootstrapProgress"].is_null());
+        assert!(
+            kad_response(&kad, &Value::Null, guard.startup_blocked)["bootstrapProgress"].is_null()
+        );
         kad.running = false;
         kad.bootstrapping = Some(false);
         kad.bootstrap_progress = Some(0.0);
-        assert_eq!(kad_response(&kad, None, &guard)["bootstrapProgress"], 0.0);
+        assert_eq!(
+            kad_response(&kad, &Value::Null, guard.startup_blocked)["bootstrapProgress"],
+            0.0
+        );
 
         // When Kad is not running the counts are unknown -> reported as 0.
         kad.firewalled = None;
         kad.indexed_sources = None;
         kad.indexed_keywords = None;
-        let value = kad_response(&kad, None, &guard);
+        let value = kad_response(&kad, &Value::Null, guard.startup_blocked);
         assert_eq!(value["indexedSources"], 0);
         assert_eq!(value["indexedKeywords"], 0);
         assert_eq!(value["firewallState"], "unknown");
     }
 
     #[test]
+    fn vpn_guard_response_uses_canonical_mode_and_typed_allowlist() {
+        let guard = VpnGuardStatus {
+            mode: emulebb_settings::product::VpnMode::Block,
+            allowed_public_ip_cidrs: vec!["8.8.8.0/24".parse().unwrap()],
+            ..VpnGuardStatus::default()
+        };
+        let value = vpn_guard_response(&guard);
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["mode"], "block");
+        assert_eq!(
+            value["allowedPublicIpCidrs"],
+            serde_json::json!(["8.8.8.0/24"])
+        );
+        assert_eq!(
+            vpn_guard_response(&VpnGuardStatus::off())["allowedPublicIpCidrs"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn nat_response_uses_product_backend_tokens_at_every_level() {
+        use emulebb_ed2k::{
+            MappedEndpoint, MappingLease, NatBackend, NatStatus, SelectedGateway, TransportProtocol,
+        };
+
+        for (backend, token) in [
+            (NatBackend::PcpNatpmp, "pcp-natpmp"),
+            (NatBackend::Upnp, "upnp"),
+        ] {
+            let status = NatStatus {
+                backend: Some(backend),
+                gateway: Some(SelectedGateway {
+                    backend,
+                    control_url: "http://192.0.2.1".into(),
+                    local_ip: None,
+                    gateway_ip: None,
+                    external_ip: None,
+                }),
+                mappings: vec![MappedEndpoint {
+                    backend,
+                    name: "ed2k_tcp".into(),
+                    protocol: TransportProtocol::Tcp,
+                    local_addr: "192.0.2.10:4662".parse().unwrap(),
+                    external_addr: "203.0.113.10:4662".parse().unwrap(),
+                    lease: MappingLease::finite(std::time::Duration::from_secs(60)),
+                }],
+                ..NatStatus::default()
+            }
+            .snapshot();
+            let value = nat_response(&status);
+            assert_eq!(value["backend"], token);
+            assert_eq!(value["gateway"]["backend"], token);
+            assert_eq!(value["mappings"][0]["backend"], token);
+            assert_eq!(value["mappings"][0]["leaseKind"], "finite");
+            assert!(
+                value["mappings"][0]["leaseExpiresInSecs"]
+                    .as_u64()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
     fn network_response_defaults_without_configured_ed2k_network() {
-        let value = network_response(None, &VpnGuardStatus::off());
+        let value = network_response(None, &VpnGuardStatus::off(), &NetworkDiagnostics::default());
 
         assert_eq!(value["ports"]["tcp"], 0);
         assert_eq!(value["ports"]["udp"], 0);
         assert_eq!(value["binding"]["resolveResult"], "default");
+        assert_eq!(value["diagnostics"]["readiness"], "disabled");
+        assert_eq!(value["diagnostics"]["endpoints"], json!([]));
     }
 
     #[test]
@@ -546,7 +638,11 @@ mod tests {
             resolve_result: "resolved".to_string(),
         };
 
-        let value = network_response(Some(&network), &VpnGuardStatus::off());
+        let value = network_response(
+            Some(&network),
+            &VpnGuardStatus::off(),
+            &NetworkDiagnostics::default(),
+        );
 
         assert_eq!(value["ports"]["tcp"], 4662);
         assert_eq!(value["ports"]["udp"], 4672);

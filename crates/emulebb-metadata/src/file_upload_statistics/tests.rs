@@ -182,7 +182,15 @@ fn publication_failure_rolls_back_the_batch_without_checkpointing_then_retries_o
     assert_eq!(second.session_upload_requests, 2);
     assert!(store.peer_credit_by_hash(&peer).unwrap().is_none());
     store
-        .apply_credit_deltas(&[(peer.clone(), 11, 13)], &deltas)
+        .apply_credit_deltas(
+            &[crate::MetadataPeerCreditDelta {
+                user_hash: peer.clone(),
+                uploaded_bytes: 11,
+                downloaded_bytes: 13,
+                verified: false,
+            }],
+            &deltas,
+        )
         .unwrap();
     let peer = store.peer_credit_by_hash(&peer).unwrap().unwrap();
     assert_eq!((peer.uploaded_bytes, peer.downloaded_bytes), (11, 13));

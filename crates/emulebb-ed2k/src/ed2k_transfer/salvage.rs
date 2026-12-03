@@ -16,6 +16,8 @@
 //!    whole part, promoting it to `Verified` (or rejecting it back to a salvage
 //!    state if MD4 still disagrees).
 
+use std::{path::Path, sync::Arc};
+
 use anyhow::{Context, Result};
 
 use super::aich_recovery::{compute_part_recovery, trusted_part_block_hashes_from_recovery};
@@ -26,6 +28,12 @@ use super::{
     Ed2kTransferRuntime, Ed2kTransferState, PAYLOAD_FILE_NAME, PieceWriteOutcome,
     expected_piece_length,
 };
+
+#[cfg(test)]
+pub(super) type SalvageWorkerGate = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
 
 /// Outcome of starting ICH salvage on one corrupt part.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +77,7 @@ impl Ed2kTransferRuntime {
             return Ok(None);
         };
         let worker = worker?;
-        let _guard = self.lock_manifest(token).await;
+        let guard = self.lock_manifest(token).await;
         let mut manifest = self.load_aich_manifest_unlocked(token).await?.edit()?;
         let file_hash = manifest.file_hash.clone();
         // WHY: an answer can wait behind ordinary block writes, a replacement
@@ -121,12 +129,25 @@ impl Ed2kTransferRuntime {
         if permit.expired() {
             return Ok(None);
         }
-        let part_bytes = self
-            .read_part_raw_unlocked(token, part_start, part_len)
-            .await?;
+        let payload_path = self.payload_path(token.job_id)?;
         let file_size = manifest.file_size;
+        let worker_guard = guard.clone();
+        #[cfg(test)]
+        let raw_part_read_attempts = Arc::clone(&self.raw_part_read_attempts);
+        #[cfg(test)]
+        let worker_gate = self.aich_salvage_worker_gate.lock().unwrap().take();
         let recovery = tokio::task::spawn_blocking(move || {
-            let _worker = worker;
+            // WHY: cancellation of the waiting task must retain capacity and
+            // the job I/O fence through the read and comparison already running.
+            let (_worker, _io) = (worker, worker_guard);
+            #[cfg(test)]
+            raw_part_read_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let part_bytes = read_part_raw(&payload_path, part_start, part_len)?;
+            #[cfg(test)]
+            if let Some((reached, release)) = worker_gate {
+                let _ = reached.send(());
+                let _ = release.recv();
+            }
             compute_part_recovery(
                 file_size,
                 u64::from(part_index),
@@ -161,35 +182,46 @@ impl Ed2kTransferRuntime {
         if permit.expired() {
             return Ok(None);
         }
-        let pending = std::sync::Arc::downgrade(&permit.0);
-        self.store_manifest_checked_unlocked(&manifest, _guard.clone(), move |stored| {
-            let request = pending
-                .upgrade()
-                .context("AICH recovery request retired before commit")?;
-            anyhow::ensure!(
-                stored.aich_trust_generation == request.generation
-                    && tokio::time::Instant::now() < request.deadline,
-                "AICH recovery authority changed before commit"
-            );
-            Ok(())
-        })
-        .await?;
-        if let Some(claim) = &permit.1 {
-            claim.satisfied();
-        }
-        // Only a committed, solicited bitmap may produce sender attribution.
-        for (block_start, block_end) in &recovery.recovered_ranges {
-            self.cbb_record_verified_data(token, *block_start, *block_end);
-        }
-        for (block_start, block_end) in &recovery.corrupt_ranges {
-            self.cbb_record_corrupted_data(token, *block_start, *block_end);
-        }
-        self.cbb_evaluate_part(token, part);
-
-        Ok(Some(PartSalvageOutcome {
+        let super::AichRecoveryPermit(request, claim) = permit;
+        let pending = Arc::downgrade(&request);
+        let attribution = self.salvage_attribution();
+        let outcome = PartSalvageOutcome {
             recovered_ranges: recovery.recovered_ranges,
             needed_ranges: recovery.corrupt_ranges,
-        }))
+        };
+        let outcome = self
+            .store_manifest_with_after_commit(
+                &manifest,
+                guard,
+                move |stored| {
+                    let request = pending
+                        .upgrade()
+                        .context("AICH recovery request retired before commit")?;
+                    anyhow::ensure!(
+                        stored.aich_trust_generation == request.generation
+                            && tokio::time::Instant::now() < request.deadline,
+                        "AICH recovery authority changed before commit"
+                    );
+                    Ok(())
+                },
+                move |_| {
+                    // Keep the live verdict with the committed bitmap even
+                    // if the session disconnects after SQL accepts the result.
+                    if let Some(claim) = claim {
+                        claim.satisfied();
+                    }
+                    attribution.publish(
+                        token,
+                        part,
+                        &outcome.recovered_ranges,
+                        &outcome.needed_ranges,
+                    );
+                    outcome
+                },
+            )
+            .await?;
+        drop(request);
+        Ok(Some(outcome))
     }
 
     /// Write one recovered block range `[start, end)` (absolute file offsets) of
@@ -303,9 +335,17 @@ impl Ed2kTransferRuntime {
         let mut verified = false;
         if bitmap.all_present() {
             // Every block is present, so verify MD4 and available trusted AICH.
-            let part_bytes = self
-                .read_part_raw_unlocked(token, part_start, part_len)
-                .await?;
+            let worker_guard = _guard.clone();
+            #[cfg(test)]
+            let raw_part_read_attempts = Arc::clone(&self.raw_part_read_attempts);
+            let part_bytes = tokio::task::spawn_blocking(move || {
+                let _io = worker_guard;
+                #[cfg(test)]
+                raw_part_read_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                read_part_raw(&payload_path, part_start, part_len)
+            })
+            .await
+            .context("ED2K salvage verification read task failed")??;
             self.refresh_payload_verification_identity(&mut manifest)
                 .await?;
             verified = verify_piece_against_manifest(&manifest, part_index, &part_bytes)?;
@@ -413,28 +453,16 @@ impl Ed2kTransferRuntime {
                 .await
         }
     }
+}
 
-    /// Read `len` raw bytes of the payload starting at absolute `start`, used to
-    /// re-hash a not-yet-verified (corrupt) part for salvage.
-    async fn read_part_raw_unlocked(
-        &self,
-        token: emulebb_metadata::JobToken,
-        start: u64,
-        len: u64,
-    ) -> Result<Vec<u8>> {
-        #[cfg(test)]
-        self.raw_part_read_attempts
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let payload_path = self.transfer_dir(token.job_id)?.join(PAYLOAD_FILE_NAME);
-        let mut file = tokio::fs::OpenOptions::new()
-            .read(true)
-            .open(&payload_path)
-            .await
-            .with_context(|| format!("failed to open piece store {}", payload_path.display()))?;
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        file.seek(std::io::SeekFrom::Start(start)).await?;
-        let mut bytes = vec![0u8; usize::try_from(len).unwrap_or(0)];
-        file.read_exact(&mut bytes).await?;
-        Ok(bytes)
-    }
+/// Read a not-yet-verified part under the retained job I/O guard.
+fn read_part_raw(payload_path: &Path, start: u64, len: u64) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(payload_path)
+        .with_context(|| format!("failed to open piece store {}", payload_path.display()))?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0u8; usize::try_from(len)?];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
 }

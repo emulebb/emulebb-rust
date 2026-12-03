@@ -12,7 +12,10 @@ use emulebb_kad_proto::{
 };
 use std::{net::Ipv4Addr, time::Duration};
 
-use crate::{KadNotePublishSnapshot, KadPublishCacheSnapshot, KadSourcePublishSnapshot};
+use crate::{
+    KadKeywordPublishSnapshot, KadNotePublishSnapshot, KadPublishCacheSnapshot,
+    KadSourcePublishSnapshot,
+};
 
 use helpers::*;
 
@@ -727,46 +730,60 @@ fn keyword_filename_votes_lead_matching_and_survive_sqlite_restore() {
 }
 
 #[test]
-fn keyword_aich_provenance_is_not_reconstructed_from_snapshot_tags() {
+fn keyword_aich_observations_survive_sqlite_restore_and_expire_per_publisher() {
     let mut store = KadLocalStore::new(config());
     let target = NodeId::from_bytes([1; 16]);
     let file_hash = Ed2kHash::from_bytes([2; 16]);
-    store.record_keyword_publish_batch(
-        target,
-        &[PublishEntry {
-            hash: file_hash,
-            tags: vec![
-                Tag::filename("restart.iso"),
-                Tag::filesize(123),
-                Tag::kad_aich_hash_pub([0xAA; 20]),
-            ],
-        }],
-        publisher_ip(),
-        ts(1),
-    );
-    let snapshot = store.publish_snapshot(ts(2));
+    let second = Ipv4Addr::new(192, 0, 2, 2);
+    let publish = |store: &mut KadLocalStore, ip, root, time| {
+        store.record_keyword_publish_batch(
+            target,
+            &[PublishEntry {
+                hash: file_hash,
+                tags: vec![
+                    Tag::filename("Sample Title.iso"),
+                    Tag::filesize(123),
+                    Tag::kad_aich_hash_pub(root),
+                ],
+            }],
+            ip,
+            ts(time),
+        );
+    };
+    publish(&mut store, publisher_ip(), [0xAA; 20], 1);
+    publish(&mut store, second, [0xBB; 20], 30);
+    let snapshot = store.publish_snapshot(ts(31));
     assert!(
         snapshot.keyword_publishes[0]
             .tags
             .iter()
             .all(|tag| { tag.name != TagName::Short(tag_name::KADAICHHASHPUB) })
     );
+    let database = emulebb_metadata::MetadataStore::in_memory().unwrap();
+    let metadata = crate::metadata_from_publish_snapshot(&snapshot).unwrap();
+    database.replace_kad_publish_cache(&metadata).unwrap();
+    let persisted =
+        crate::publish_snapshot_from_metadata(database.load_kad_publish_cache().unwrap()).unwrap();
     let mut restored = KadLocalStore::new(config());
-    restored.merge_publish_snapshot(snapshot, ts(2));
-
-    let response = restored
-        .keyword_search_response(
-            NodeId::from_bytes([9; 16]),
-            &SearchKeyReq {
-                target,
-                start_position: 0,
-                restrictive_payload: Vec::new(),
-            },
-            10,
-            ts(3),
-        )
-        .unwrap();
-    assert!(aich_result_roots(&response.results[0].tags).is_empty());
+    restored.merge_publish_snapshot(persisted, ts(31));
+    let request = SearchKeyReq {
+        target,
+        start_position: 0,
+        restrictive_payload: Vec::new(),
+    };
+    let roots = |store: &mut KadLocalStore, time| {
+        let response = store
+            .keyword_search_response(NodeId::from_bytes([9; 16]), &request, 10, ts(time))
+            .unwrap();
+        aich_result_roots(&response.results[0].tags)
+    };
+    assert_eq!(
+        roots(&mut restored, 32),
+        vec![(1, [0xAA; 20]), (1, [0xBB; 20])]
+    );
+    assert_eq!(roots(&mut restored, 62), vec![(1, [0xBB; 20])]);
+    publish(&mut restored, second, [0xCC; 20], 63);
+    assert_eq!(roots(&mut restored, 64), vec![(1, [0xCC; 20])]);
 }
 
 #[test]
@@ -1082,6 +1099,7 @@ fn source_search_materializes_stock_source_tag_shape() {
     let publisher = NodeId::from_bytes([4; 16]);
     let tags = vec![
         Tag::new_short(tag_name::SOURCETYPE, TagValue::UInt(1)),
+        Tag::new_short(tag_name::SOURCEPORT, TagValue::U32(65537)),
         Tag::new_short(tag_name::SOURCEPORT, TagValue::UInt(4662)),
         Tag::new_short(tag_name::SOURCEIP, TagValue::U32(0x0202_0202)),
         Tag::new_short(tag_name::SOURCEUPORT, TagValue::U32(0)),
@@ -1103,19 +1121,28 @@ fn source_search_materializes_stock_source_tag_shape() {
         ),
         Some(1)
     );
+    let mut snapshot = store.publish_snapshot(ts(1));
+    assert!(!short_tag_names(&snapshot.source_publishes[0].tags).contains(&tag_name::SOURCEIP));
+    snapshot.source_publishes[0].tags.push(Tag::new_short(
+        tag_name::SOURCEIP,
+        TagValue::U32(0x0202_0202),
+    ));
+    let mut restored = KadLocalStore::new(config());
+    restored.merge_publish_snapshot(snapshot, ts(1));
+    let request = SearchSourceReq {
+        target,
+        start_position: 0,
+        size: 456,
+    };
+    let requester = NodeId::from_bytes([9; 16]);
     let response = store
-        .source_search_response(
-            NodeId::from_bytes([9; 16]),
-            &SearchSourceReq {
-                target,
-                start_position: 0,
-                size: 456,
-            },
-            10,
-            ts(1),
-        )
+        .source_search_response(requester, &request, 10, ts(1))
         .expect("source response");
+    let restored_response = restored
+        .source_search_response(requester, &request, 10, ts(1))
+        .expect("restored source response");
     let result_tags = &response.results[0].tags;
+    assert_eq!(&restored_response.results[0].tags, result_tags);
     assert_eq!(
         short_tag_names(result_tags),
         vec![
@@ -1123,7 +1150,6 @@ fn source_search_materializes_stock_source_tag_shape() {
             tag_name::SOURCEIP,
             tag_name::SOURCETYPE,
             tag_name::SOURCEPORT,
-            tag_name::SOURCEIP,
             tag_name::SOURCEUPORT,
         ]
     );
@@ -1137,10 +1163,6 @@ fn source_search_materializes_stock_source_tag_shape() {
     ));
     assert!(matches!(
         result_tags[4].value,
-        TagValue::U32(value) if value == 0x0202_0202
-    ));
-    assert!(matches!(
-        result_tags[5].value,
         TagValue::U32(value) if value == 4672
     ));
 }
@@ -2508,6 +2530,95 @@ fn restrictive_keyword_search_stops_at_request_wide_candidate_budget() {
         .expect("bounded partial response");
 
     assert_eq!(response.results.len(), 2);
+}
+
+#[test]
+fn restrictive_keyword_search_ignores_unrelated_entries_beyond_default_budget() {
+    let candidate_cap = DEFAULT_RESTRICTIVE_SEARCH_LIMITS.candidate_entries;
+    let mut store = KadLocalStore::new(KadLocalStoreConfig {
+        keyword_capacity: candidate_cap + 1,
+        ..config()
+    });
+    let entries = keyword_entries_with_names(&["sample match"]);
+    for index in 0..candidate_cap {
+        store.record_keyword_publish_batch(
+            numbered_node_id(index),
+            &entries,
+            publisher_ip(),
+            ts(2),
+        );
+    }
+    let target = numbered_node_id(candidate_cap);
+    store.record_keyword_publish_batch(target, &entries, publisher_ip(), ts(1));
+    assert_eq!(store.keyword_entry_count(), candidate_cap + 1);
+
+    let sender = NodeId::from_bytes([9; 16]);
+    let request = SearchKeyReq {
+        target,
+        start_position: 0x8000,
+        restrictive_payload: restrictive_string_payload("match"),
+    };
+    let response = store
+        .keyword_search_response(sender, &request, 10, ts(3))
+        .expect("matching entry after unrelated entries");
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(response.results[0].entry_id, entries[0].hash);
+    assert!(
+        store
+            .keyword_search_response(sender, &request, 10, ts(61))
+            .is_none()
+    );
+    assert_eq!(store.keyword_entry_count(), candidate_cap);
+}
+
+#[test]
+fn restrictive_keyword_search_caps_large_same_key_bucket_at_default_budget() {
+    let candidate_cap = DEFAULT_RESTRICTIVE_SEARCH_LIMITS.candidate_entries;
+    let mut store = KadLocalStore::new(KadLocalStoreConfig {
+        keyword_capacity: candidate_cap + 1,
+        ..config()
+    });
+    let target = NodeId::from_bytes([1; 16]);
+    let file_hash = |index| Ed2kHash::from_bytes(numbered_node_id(index).0);
+    store.merge_publish_snapshot(
+        KadPublishCacheSnapshot {
+            keyword_publishes: (0..=candidate_cap)
+                .map(|index| KadKeywordPublishSnapshot {
+                    observed_at: ts(1),
+                    target,
+                    file_hash: file_hash(index),
+                    tags: vec![
+                        Tag::filename(if index >= candidate_cap - 1 {
+                            "sample match"
+                        } else {
+                            "sample other"
+                        }),
+                        Tag::filesize(123),
+                    ],
+                    load: None,
+                    publisher_observations: Vec::new(),
+                })
+                .collect(),
+            ..KadPublishCacheSnapshot::default()
+        },
+        ts(2),
+    );
+    assert_eq!(store.keyword_entry_count(), candidate_cap + 1);
+
+    let response = store
+        .keyword_search_response(
+            NodeId::from_bytes([9; 16]),
+            &SearchKeyReq {
+                target,
+                start_position: 0x8000,
+                restrictive_payload: restrictive_string_payload("match"),
+            },
+            10,
+            ts(3),
+        )
+        .expect("matching entry at the candidate cap");
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(response.results[0].entry_id, file_hash(candidate_cap - 1));
 }
 
 #[test]

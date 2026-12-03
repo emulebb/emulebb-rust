@@ -19,7 +19,6 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
 use emulebb_ed2k::ed2k_server::{
     Ed2kServerControlHandle, Ed2kServerListEvent, Ed2kServerListEventReceiver,
 };
@@ -28,10 +27,11 @@ use emulebb_ed2k::ed2k_tcp::{
 };
 use emulebb_ed2k::kad_firewall::KadFirewallState;
 use emulebb_ed2k::stun::{
-    DEFAULT_STUN_TIMEOUT, NatMappingBehavior, stun_probe, stun_probe_mapping_behavior,
+    DEFAULT_STUN_TIMEOUT, StunEndpointComparison, StunPublicIpProbe,
+    stun_compare_reflexive_endpoints,
 };
 use emulebb_ed2k::{
-    MappedEndpoint, MappingExposure, MappingSpec, NatManager, TransportProtocol,
+    MappingExposure, MappingSpec, TransportProtocol,
     reachability::{ExternalReachability, ReachabilityUpdate, RuntimeReachabilityWriter},
 };
 use emulebb_ed2k::{ReaskEvent, ReaskEventReceiver};
@@ -58,31 +58,6 @@ pub(crate) struct ReaskReengageContext {
     pub direct_callback_limiter: Arc<crate::callback_tracker::DirectCallbackRateLimiter>,
 }
 
-/// Fetches a URL body for server.met / nodes.dat import. A browser User-Agent
-/// is required: public eMule list mirrors reject or redirect the default agent.
-pub(crate) async fn fetch_url_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
-    let client = url_import_client_builder()?.build()?;
-    crate::fetch_discovery_bytes(
-        &client,
-        url,
-        max_bytes,
-        Duration::from_secs(30),
-        crate::DiscoveryUrlPolicy::OperatorImport,
-    )
-    .await
-}
-
-fn url_import_client_builder() -> Result<reqwest::ClientBuilder> {
-    Ok(
-        crate::discovery_client_builder(crate::DiscoveryUrlPolicy::OperatorImport)?
-            .user_agent(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-            )
-            .timeout(std::time::Duration::from_secs(30)),
-    )
-}
-
 #[cfg(test)]
 mod http_client_tests {
     mod fixture {
@@ -95,7 +70,7 @@ mod http_client_tests {
     #[tokio::test]
     async fn url_import_builder_rejects_private_fixture_ca() {
         let (address, server) = fixture::serve(fixture::VALID).await;
-        let client = super::url_import_client_builder()
+        let client = crate::discovery_client_builder(crate::DiscoveryUrlPolicy::OperatorImport)
             .unwrap()
             .no_proxy()
             .timeout(fixture::TIMEOUT)
@@ -111,11 +86,20 @@ mod http_client_tests {
     }
 }
 
-/// Re-probe public IP via STUN while still unknown (gentle cadence).
+/// Retry public IP discovery on this cadence after an unsuccessful probe.
 const ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS: u64 = 120;
 /// Re-check cadence once a public IP is known (in case it clears / the tunnel
 /// rotates), so the fallback can refill it.
-const ED2K_PUBLIC_IP_PROBE_KNOWN_SECS: u64 = 600;
+const ED2K_PUBLIC_IP_PROBE_KNOWN_SECS: u64 = 20 * 60;
+
+async fn wait_for_stun_refresh(success: bool) {
+    let secs = if success {
+        ED2K_PUBLIC_IP_PROBE_KNOWN_SECS
+    } else {
+        ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS
+    };
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+}
 /// Minimum spacing between reactive server re-logins triggered by an advertised
 /// external-port change, so a flapping UPnP mapping cannot spam server reconnects
 /// (server-ban-safe, in the spirit of the live-wire ≤1-connect/5min guard).
@@ -127,105 +111,56 @@ const ED2K_RELOGIN_MIN_INTERVAL: Duration = Duration::from_secs(300);
 /// Kad-only / pre-connect / LowID it is unknown, which blocks obfuscated reasks.
 /// The server slot remains authoritative while present; retaining a refreshed
 /// fallback lets session invalidation reveal current probe evidence rather than
-/// a stale server address. Gentle: one STUN race per interval, more often only
-/// while the effective address is unknown.
+/// a stale server address. Retry sooner after a probe fails so transient
+/// provider failures can recover before the last observation expires.
 pub(crate) async fn run_ed2k_public_ip_probe(
     binding: emulebb_ed2k::networking::EgressBinding,
+    bindings: tokio::sync::watch::Receiver<crate::vpn_guard::EgressProbeState>,
     public_ip: ExternalReachability,
     public_ip_writer: RuntimeReachabilityWriter,
     shutdown: Arc<AtomicBool>,
 ) {
+    let mut stun = StunPublicIpProbe::default();
     while !shutdown.load(Ordering::Relaxed) {
-        if let Ok(ip) = stun_probe(binding.clone(), DEFAULT_STUN_TIMEOUT).await
-            && public_ip_writer.set_fallback_public_ip(ip) == ReachabilityUpdate::Changed
+        let dns = bindings.borrow().binding.dns_for(&binding);
+        let probe = stun.probe(binding.clone(), dns.as_ref()).await;
+        if let Ok(ip) = probe.as_ref()
+            && public_ip_writer.set_fallback_public_ip(*ip) == ReachabilityUpdate::Changed
         {
             tracing::info!("ED2K fallback public IP refreshed via STUN: {ip}");
         }
-        let known = public_ip.is_known();
-        let secs = if known {
-            ED2K_PUBLIC_IP_PROBE_KNOWN_SECS
-        } else {
-            ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS
-        };
-        tokio::time::sleep(Duration::from_secs(secs)).await;
+        wait_for_stun_refresh(probe.is_ok() && public_ip.is_known()).await;
     }
 }
 
-/// One-shot NAT mapping-behavior probe (STUN, two servers) logged as a reachability
-/// health signal at startup. Endpoint-independent (cone) → our advertised UDP port
-/// matches what peers observe, so eD2k reask/HighID reachability is solid; symmetric
-/// → each peer sees a different source port, so inbound reask is fragile and peers
-/// fall back to TCP. Informational only (no behavior change): STUN reports the probe
-/// socket's source-port mapping, not a listen port, so it is never used to advertise
-/// a port — the advertised port stays UPnP-mapped / Kad-observed.
-pub(crate) async fn run_ed2k_nat_type_probe(
+/// Log a one-shot comparison of this probe socket's outbound UDP mappings.
+/// Listener reachability is established separately.
+pub(crate) async fn run_ed2k_stun_mapping_sample(
     binding: emulebb_ed2k::networking::EgressBinding,
+    dns: Option<emulebb_ed2k::bound_dns::BoundDnsHandle>,
     shutdown: Arc<AtomicBool>,
 ) {
     if shutdown.load(Ordering::Relaxed) {
         return;
     }
-    match stun_probe_mapping_behavior(binding, DEFAULT_STUN_TIMEOUT).await {
-        NatMappingBehavior::EndpointIndependent => tracing::info!(
-            "NAT mapping behavior: endpoint-independent (cone) — eD2k reask/HighID reachability is solid"
+    match stun_compare_reflexive_endpoints(binding, dns.as_ref(), DEFAULT_STUN_TIMEOUT).await {
+        StunEndpointComparison::SameEndpoint => tracing::info!(
+            "STUN UDP probe: both sampled destinations observed the same reflexive endpoint"
         ),
-        NatMappingBehavior::Symmetric => tracing::warn!(
-            "NAT mapping behavior: symmetric — peers see a varying UDP source port; inbound reask is fragile (TCP fallback) and HighID may be unreliable"
+        StunEndpointComparison::DifferentEndpoint => tracing::info!(
+            "STUN UDP probe: sampled destinations observed different reflexive endpoints"
         ),
-        NatMappingBehavior::Inconclusive => tracing::debug!(
-            "NAT mapping behavior: inconclusive (STUN mapping-behavior probe incomplete)"
+        StunEndpointComparison::Inconclusive => tracing::debug!(
+            "STUN UDP probe: no comparison available from two distinct IPv4 destinations"
         ),
     }
 }
 
-/// Keep the advertised external eD2k TCP + UDP ports (`advertised_ports`) in sync
-/// with the live NAT mappings. eMule advertises the externally reachable ports,
-/// not the internal ones: a UPnP gateway may grant different external ports, and
-/// (a) a peer answers a UDP source-reask only when it can locate us by the
-/// `(ip, udp_port)` we advertised (matching the reask datagram's source port, which
-/// the gateway rewrites to the external port), and (b) peers/servers reach us for
-/// incoming TCP connections + HighID callback on the advertised tcp_port. Polling
-/// the NAT status reflects a mapping that appears after startup — or is remapped on
-/// lease renewal — into subsequent hellos.
-/// Finds the gateway-granted external port for one internal listener in a NAT
-/// status snapshot. Matches on protocol + the internal port and ignores a zero
-/// external port (an unmapped/placeholder entry). Pure so both the connect-time
-/// await-once sync and the periodic poll share one matcher (no drift).
-fn external_port_for(
-    mappings: &[MappedEndpoint],
-    proto: TransportProtocol,
-    internal: u16,
-) -> Option<u16> {
-    mappings.iter().find_map(|mapping| {
-        (mapping.protocol == proto
-            && mapping.local_addr.port() == internal
-            && mapping.external_addr.port() != 0)
-            .then(|| mapping.external_addr.port())
-    })
-}
-
-/// Pushes the gateway-granted external eD2k TCP + UDP ports from a NAT status
-/// snapshot into reachability. Returned by [`run_advertised_ports_sync`]'s poll
-/// and called once at connect time (after the awaited initial reconcile) so the
-/// very first server login already announces the forwarded HighID callback port.
-pub(crate) fn sync_advertised_ports_from_nat(
-    status: &emulebb_ed2k::NatStatus,
-    reachability_writer: &RuntimeReachabilityWriter,
-    internal_tcp_port: u16,
-    internal_udp_port: u16,
-) {
-    let tcp_port = external_port_for(&status.mappings, TransportProtocol::Tcp, internal_tcp_port);
-    let udp_port = external_port_for(&status.mappings, TransportProtocol::Udp, internal_udp_port);
-    reachability_writer.set_nat_mapped_ports(tcp_port, udp_port);
-}
-
-pub(crate) async fn run_advertised_ports_sync(
-    nat: Arc<NatManager>,
+/// Request a rate-limited server re-login when the advertised callback port changes.
+pub(crate) async fn run_ed2k_nat_relogin(
     reachability: ExternalReachability,
-    reachability_writer: RuntimeReachabilityWriter,
     server_control: Ed2kServerControlHandle,
     internal_tcp_port: u16,
-    internal_udp_port: u16,
     shutdown: Arc<AtomicBool>,
 ) {
     // Baseline = the external port already mapped by the awaited initial reconcile
@@ -234,13 +169,6 @@ pub(crate) async fn run_advertised_ports_sync(
     let mut last_advertised_tcp = reachability.advertised_tcp_port(internal_tcp_port);
     let mut last_relogin: Option<std::time::Instant> = None;
     while !shutdown.load(Ordering::Relaxed) {
-        let status = nat.status().await;
-        sync_advertised_ports_from_nat(
-            &status,
-            &reachability_writer,
-            internal_tcp_port,
-            internal_udp_port,
-        );
         // Reactive re-login: if the advertised TCP port (the HighID callback port)
         // changed and the rate limit allows, signal the server loop to reconnect.
         let advertised_tcp = reachability.advertised_tcp_port(internal_tcp_port);
@@ -457,8 +385,12 @@ pub(crate) async fn run_ed2k_server_list_events(
                 core.note_ed2k_server_connection_failed(&endpoint, &failure, dead_server_retries)
                     .await;
             }
-            Ed2kServerListEvent::ConnectSucceeded { endpoint } => {
-                core.note_ed2k_server_connect_succeeded(&endpoint).await;
+            Ed2kServerListEvent::ConnectSucceeded {
+                endpoint,
+                obfuscation_tcp_port,
+            } => {
+                core.note_ed2k_server_connect_succeeded(&endpoint, obfuscation_tcp_port)
+                    .await;
             }
             Ed2kServerListEvent::MetadataUpdated {
                 endpoint,
@@ -538,7 +470,7 @@ pub(crate) async fn run_ed2k_server_list_events(
                         udp_flags,
                         udp_key,
                         udp_key_ip,
-                        obfuscation_port_tcp,
+                        obfuscation_port_tcp.unwrap_or_default(),
                         obfuscation_port_udp,
                     );
                 }
@@ -569,6 +501,20 @@ pub(crate) fn ed2k_nat_mappings(network: &Ed2kNetworkConfig) -> Vec<MappingSpec>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emulebb_ed2k::{
+        MappedEndpoint,
+        nat::{NatPortPublisher, ReachabilityStrategy},
+        reachability::NatPortGrant,
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn stun_refresh_waits_twenty_minutes_on_success_and_two_on_failure() {
+        for (success, seconds) in [(true, 20 * 60), (false, 2 * 60)] {
+            let start = tokio::time::Instant::now();
+            wait_for_stun_refresh(success).await;
+            assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+        }
+    }
 
     fn mapped(
         name: &str,
@@ -581,32 +527,36 @@ mod tests {
             protocol: proto,
             local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), internal),
             external_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), external),
-            lease_expires_in_secs: 0,
-            backend: "test".to_string(),
+            lease: emulebb_ed2k::MappingLease::Permanent,
+            backend: emulebb_ed2k::NatBackend::PcpNatpmp,
         }
     }
 
-    #[test]
-    fn sync_advertised_ports_copies_gateway_granted_external_ports() {
-        // The connect-time await-once sync must announce the gateway-granted external
-        // ports (the HighID callback port), not the internal listener ports.
+    #[tokio::test(start_paused = true)]
+    async fn sync_advertised_ports_copies_gateway_granted_ports_and_deadlines() {
+        // Publish the translated ports for the lifetime of each grant.
+        let mut tcp = mapped("ed2k_tcp", TransportProtocol::Tcp, 4662, 49662);
+        tcp.lease = emulebb_ed2k::MappingLease::finite(Duration::from_secs(2));
         let status = emulebb_ed2k::NatStatus {
-            mappings: vec![
-                mapped("ed2k_tcp", TransportProtocol::Tcp, 4662, 49662),
-                mapped("kad_udp", TransportProtocol::Udp, 4672, 49672),
-            ],
+            mappings: vec![tcp, mapped("kad_udp", TransportProtocol::Udp, 4672, 49672)],
             ..Default::default()
         };
         let reachability_authority = emulebb_ed2k::ReachabilityRuntimeAuthority::new();
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
-        sync_advertised_ports_from_nat(&status, &reachability_lease.writer(), 4662, 4672);
+        NatPortPublisher::new(reachability_lease.writer(), 4662, 4672)
+            .on_nat_status_changed(status)
+            .await;
         assert_eq!(reachability.advertised_tcp_port(4662), 49662);
+        assert_eq!(reachability.advertised_udp_port(4672), 49672);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(reachability.advertised_tcp_port(4662), 4662);
         assert_eq!(reachability.advertised_udp_port(4672), 49672);
     }
 
-    #[test]
-    fn sync_advertised_ports_clears_disappeared_or_invalid_mappings() {
+    #[tokio::test]
+    async fn sync_advertised_ports_clears_disappeared_or_invalid_mappings() {
         // A later snapshot without either exact mapping must revoke both stale
         // advertised ports while preserving independent peer-confirmed evidence.
         let status = emulebb_ed2k::NatStatus {
@@ -620,8 +570,13 @@ mod tests {
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
         let reachability_writer = reachability_lease.writer();
-        reachability_writer.set_nat_mapped_ports(Some(41000), Some(42000));
-        sync_advertised_ports_from_nat(&status, &reachability_writer, 4662, 4672);
+        reachability_writer.set_nat_mapped_ports(
+            NatPortGrant::new(41000, None),
+            NatPortGrant::new(42000, None),
+        );
+        NatPortPublisher::new(reachability_writer, 4662, 4672)
+            .on_nat_status_changed(status)
+            .await;
         assert_eq!(reachability.advertised_tcp_port(4662), 4662);
         assert_eq!(reachability.advertised_udp_port(4672), 4672);
     }

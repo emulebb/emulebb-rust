@@ -257,7 +257,7 @@ pub(crate) fn hash_only_ed2k_search_query(file_hash: Ed2kHash) -> String {
     format!("{ED2K_HASH_ONLY_QUERY_PREFIX}{file_hash}")
 }
 
-/// Only an exact content match with a nonzero size can fill an unknown claim.
+/// Only an exact content match with a supported size can fill an unknown claim.
 /// Filename observations never participate in selecting the job's chosen name.
 pub(crate) fn select_ed2k_download_size(
     results: &[Ed2kSearchFile],
@@ -269,7 +269,7 @@ pub(crate) fn select_ed2k_download_size(
         .filter_map(|result| {
             result
                 .file_size
-                .filter(|size| *size != 0)
+                .filter(|size| (1..=emulebb_metadata::ED2K_MAX_FILE_SIZE).contains(size))
                 .map(|size| (result.source_count.unwrap_or_default(), size))
         })
         .max_by_key(|(sources, _)| *sources)
@@ -283,7 +283,7 @@ pub(crate) fn select_kad_download_size(
     (result.hash == file_hash)
         .then_some(result.size)
         .flatten()
-        .filter(|size| *size != 0)
+        .filter(|size| (1..=emulebb_metadata::ED2K_MAX_FILE_SIZE).contains(size))
 }
 
 /// Kad keyword separators, mirroring eMuleBB-MFC's `INV_KAD_KEYWORD_CHARS`
@@ -292,9 +292,19 @@ pub(crate) fn select_kad_download_size(
 /// mark, colon, semicolon, backslash, slash and double-quote. Every other
 /// character (letters, digits and symbols such as `'`, `&`, `#`, `@`, `+`, `=`,
 /// `~`) is kept inside a keyword, exactly as `CSearchManager::GetWords`.
-const INV_KAD_KEYWORD_CHARS: &str = " ()[]{}<>,._-!?:;\\/\"";
+pub(crate) const INV_KAD_KEYWORD_CHARS: &str = " ()[]{}<>,._-!?:;\\/\"";
 
 pub(crate) fn significant_keyword_words(query: &str) -> Vec<String> {
+    let words = kad_keyword_words(query);
+    if words.is_empty() {
+        vec![kad_keyword_lowercase(query)]
+    } else {
+        words
+    }
+}
+
+/// Return the stock Kad keyword list, without a fallback for empty input.
+pub(crate) fn kad_keyword_words(query: &str) -> Vec<String> {
     // Mirror `CSearchManager::GetWords` (SearchManager.cpp:260-287): split on the
     // `INV_KAD_KEYWORD_CHARS` separators only, keep tokens whose UTF-8 byte
     // length is >= 3 (the oracle's `KadGetKeywordBytes(sWord).GetLength() >= 3`
@@ -333,11 +343,7 @@ pub(crate) fn significant_keyword_words(query: &str) -> Vec<String> {
     {
         words.pop();
     }
-    if words.is_empty() {
-        vec![kad_keyword_lowercase(query)]
-    } else {
-        words
-    }
+    words
 }
 
 pub(crate) fn significant_keyword_words_unique(query: &str) -> Vec<String> {

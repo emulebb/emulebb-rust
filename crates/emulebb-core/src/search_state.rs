@@ -10,10 +10,27 @@ use emulebb_metadata::{
 
 #[cfg(test)]
 pub(crate) fn persist_search(metadata: &MetadataStore, search: &Search) -> Result<()> {
+    use emulebb_metadata::{
+        MetadataResolvedSearchMethod, MetadataSearchStatus, MetadataSearchTransition,
+    };
+
+    let status = MetadataSearchStatus::parse(&search.status).context("invalid search status")?;
+    let updated_at_s = search.updated_at.timestamp();
     metadata
         .transition_search(
             search.id.parse().context("invalid search identity")?,
-            &search_to_metadata(search),
+            &MetadataSearchTransition {
+                status,
+                status_reason: search.status_reason.clone(),
+                resolved_method: search
+                    .resolved_method
+                    .as_deref()
+                    .map(|method| {
+                        MetadataResolvedSearchMethod::parse(method).context("invalid search method")
+                    })
+                    .transpose()?,
+                updated_at_s,
+            },
             &[],
         )
         .map(|_| ())

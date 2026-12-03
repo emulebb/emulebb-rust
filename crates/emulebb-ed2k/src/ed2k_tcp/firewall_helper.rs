@@ -10,11 +10,15 @@ use tracing::debug;
 
 use emulebb_kad_dht::DhtNode;
 
+use crate::ed2k_server::Ed2kServerState;
 use crate::ed2k_transfer::Ed2kTransferRuntime;
 
 use super::codec::{KadCallbackRequest, decode_kad_callback_payload};
 use super::dump::dump_ed2k_tcp_helper_meta;
-use super::hello::{decode_hello_answer_profile, decode_hello_profile, encode_hello_answer};
+use super::hello::{
+    decode_emule_info_profile, decode_hello_answer_profile, decode_hello_profile,
+    encode_hello_answer,
+};
 use super::{
     ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_SIGNATURE_NEEDED,
     EMULE_CRYPT_REQUESTS, EMULE_CRYPT_SUPPORTS, Ed2kHelloIdentity, Ed2kPeerConnectMode,
@@ -23,8 +27,7 @@ use super::{
     OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_FWCHECKUDPREQ, OP_HELLO, OP_HELLOANSWER,
     OP_KAD_FWTCPCHECK_ACK, OP_PUBLICKEY, OP_SECIDENTSTATE, OP_SIGNATURE, begin_secure_ident_probe,
     decode_public_key_payload, decode_secident_state, encode_emule_info_answer,
-    encode_hello_request, encode_packet, encode_secident_state, random_nonzero_u32,
-    reply_with_firewall_udp, try_send_secure_ident_signature,
+    encode_hello_request, encode_packet, reply_with_firewall_udp, try_send_secure_ident_signature,
 };
 
 /// Immutable session metadata shared by one outgoing TCP helper exchange.
@@ -126,6 +129,7 @@ async fn handle_firewall_helper_packet(
     match (packet.protocol, packet.opcode) {
         (OP_EDONKEYPROT, OP_HELLO) => {
             let hello_profile = decode_hello_profile(&packet.payload)?;
+            peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
             *kad_capable =
                 Some(hello_profile.kad_version >= 6 && hello_profile.identity.kad_port != 0);
             let reply = encode_hello_answer(context.hello_identity);
@@ -140,7 +144,7 @@ async fn handle_firewall_helper_packet(
                 .with_context(|| {
                     format!("failed to send OP_HELLOANSWER to {}", context.helper_addr)
                 })?;
-            if hello_profile.supports_secure_ident && !peer_secure_ident.requested_peer_key {
+            if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
                 let request = begin_secure_ident_probe(peer_secure_ident);
                 transport
                     .write_all_diagnostic(
@@ -160,9 +164,10 @@ async fn handle_firewall_helper_packet(
             // "both info packets received" gate, so the helper immediately
             // starts secure-ident before it sends OP_FWCHECKUDPREQ.
             let hello_profile = decode_hello_answer_profile(&packet.payload)?;
+            peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
             *kad_capable =
                 Some(hello_profile.kad_version >= 6 && hello_profile.identity.kad_port != 0);
-            if hello_profile.supports_secure_ident && !peer_secure_ident.requested_peer_key {
+            if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
                 let request = begin_secure_ident_probe(peer_secure_ident);
                 transport
                     .write_all_diagnostic(
@@ -177,7 +182,15 @@ async fn handle_firewall_helper_packet(
                     })?;
             }
         }
-        (OP_EMULEPROT, OP_EMULEINFO) => {
+        (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
+            if let Ok(profile) = decode_emule_info_profile(&packet.payload)
+                && let Some(level) = profile.secure_ident
+            {
+                peer_secure_ident.peer_sec_ident = level;
+            }
+            if packet.opcode == OP_EMULEINFOANSWER {
+                return Ok(true);
+            }
             let reply = encode_emule_info_answer(context.kad_udp_port);
             transport
                 .write_all_diagnostic(
@@ -194,7 +207,6 @@ async fn handle_firewall_helper_packet(
                     )
                 })?;
         }
-        (OP_EMULEPROT, OP_EMULEINFOANSWER) => {}
         (OP_EMULEPROT, OP_SECIDENTSTATE) => {
             let (state, challenge) = decode_secident_state(&packet.payload)?;
             peer_secure_ident.peer_challenge_from = Some(challenge);
@@ -228,16 +240,9 @@ async fn handle_firewall_helper_packet(
             )
             .await?
                 && state == ED2K_SECURE_IDENT_SIGNATURE_NEEDED
-                && !peer_secure_ident.requested_peer_key
+                && peer_secure_ident.challenge_for.is_none()
             {
-                let challenge_for = random_nonzero_u32();
-                peer_secure_ident.challenge_for = Some(challenge_for);
-                peer_secure_ident.pending_signature = true;
-                peer_secure_ident.requested_peer_key = true;
-                let request = encode_secident_state(
-                    ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED,
-                    challenge_for,
-                );
+                let request = begin_secure_ident_probe(peer_secure_ident);
                 transport
                     .write_all_diagnostic(
                         "udp_firewall_check",
@@ -303,16 +308,31 @@ pub enum UdpFirewallHelperOutcome {
     PeerDisconnected,
 }
 
+pub struct UdpFirewallCheckOptions {
+    pub dht: Option<DhtNode>,
+    pub binding: crate::networking::EgressBinding,
+    pub helper_addr: SocketAddr,
+    pub hello_identity: Ed2kHelloIdentity,
+    pub secure_ident: Arc<Ed2kSecureIdent>,
+    pub server_state: Option<Arc<tokio::sync::RwLock<Ed2kServerState>>>,
+    pub request: FirewallCheckUdpRequest,
+    pub timeout: Duration,
+}
+
 /// Send one `OP_FWCHECKUDPREQ` to a helper peer over eD2k TCP.
 pub async fn request_udp_firewall_check(
-    dht: Option<DhtNode>,
-    binding: crate::networking::EgressBinding,
-    helper_addr: SocketAddr,
-    hello_identity: Ed2kHelloIdentity,
-    secure_ident: Arc<Ed2kSecureIdent>,
-    request: FirewallCheckUdpRequest,
-    timeout: Duration,
+    options: UdpFirewallCheckOptions,
 ) -> Result<UdpFirewallHelperOutcome> {
+    let UdpFirewallCheckOptions {
+        dht,
+        binding,
+        helper_addr,
+        hello_identity,
+        secure_ident,
+        server_state,
+        request,
+        timeout,
+    } = options;
     let mut transport = match Ed2kTransport::connect_outgoing(
         "udp_firewall_check",
         binding,
@@ -347,6 +367,7 @@ pub async fn request_udp_firewall_check(
         dht: dht.as_ref(),
     };
     let mut peer_secure_ident = Ed2kPeerSecureIdentState::default();
+    peer_secure_ident.server_state = server_state;
     let kad_capable = drive_firewall_helper_hello_exchange(
         &mut transport,
         helper_context,
@@ -600,6 +621,23 @@ pub async fn send_kad_firewall_tcp_ack(
     .with_context(|| {
         format!("timed out sending OP_HELLO for Kad TCP firewall ACK to {peer_addr}")
     })??;
+
+    // WHY: The receiver writes its HELLO response before dispatching the ACK.
+    // Closing with that response unread can reset the socket and lose the ACK.
+    tokio::time::timeout(timeout, async {
+        loop {
+            let packet = transport
+                .read_packet_diagnostic("kad_tcp_firewall_ack", peer_addr, "hello_response")
+                .await?
+                .context("peer closed before answering the Kad firewall HELLO")?;
+            if packet.protocol == OP_EDONKEYPROT && packet.opcode == OP_HELLOANSWER {
+                decode_hello_answer_profile(&packet.payload)?;
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("timed out waiting for OP_HELLOANSWER from {peer_addr}"))??;
 
     let ack = encode_packet(OP_EMULEPROT, OP_KAD_FWTCPCHECK_ACK, &[]);
     tokio::time::timeout(

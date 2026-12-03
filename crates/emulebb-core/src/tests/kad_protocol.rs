@@ -1,6 +1,6 @@
 use super::*;
 use emulebb_kad_dht::SourceResult;
-use emulebb_kad_proto::{PublishSourceReq, TagName};
+use emulebb_kad_proto::{PublishEntry, PublishKeyReq, PublishNotesReq, PublishSourceReq, TagName};
 use tokio::net::UdpSocket;
 
 #[test]
@@ -28,7 +28,241 @@ async fn receive_kad_response(peer: &UdpSocket, from: SocketAddr) -> KadPacket {
 }
 
 #[tokio::test]
-async fn legacy_kad_udp_ack_cannot_consume_a_reserved_tcp_callback() {
+async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
+    let root = unique_runtime_dir("kad-bootstrap-peer-tcp");
+    let config = KadLocalStoreConfig::default();
+    let network = test_network_config_with_store(&root, config, SnoopQueueConfig::default());
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let listener = TcpListener::bind(bind_addr).await.unwrap();
+    let mapped_listener = TcpListener::bind(bind_addr).await.unwrap();
+    let tcp_addr = listener.local_addr().unwrap();
+    let mapped_addr = mapped_listener.local_addr().unwrap();
+    let dht = loop {
+        let candidate = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind_addr),
+            obfuscation_enabled: false,
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let udp_port = candidate.bind_addr().unwrap().port();
+        if udp_port != tcp_addr.port() && udp_port != mapped_addr.port() {
+            break candidate;
+        }
+    };
+    let dht_addr = dht.bind_addr().unwrap();
+    let mut inbound = dht.subscribe_packets();
+    let dht_task = dht.start();
+    let reachability = core.ed2k_reachability_authority.begin_runtime();
+    let runtime = KadLocalStoreRuntime {
+        dht,
+        local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
+        publish_cache_checkpoint: Arc::default(),
+        snoop_queue: None,
+        ed2k_listener: Arc::new(listener),
+        server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
+        kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
+        reachability: core.ed2k_reachability.clone(),
+        reachability_writer: reachability.writer(),
+        kad_buddy: Arc::new(Mutex::new(KadBuddyState::new())),
+        buddy_registry: BuddySocketRegistry::new(),
+        buddy_link_cancel: Arc::new(std::sync::Mutex::new(None)),
+        buddy_manager_wake: Arc::new(tokio::sync::Notify::new()),
+        transfer_runtime: Arc::clone(&core.ed2k_transfers),
+        callback_sessions: ed2k_callback_session_channel().0,
+        reask_handle: Arc::clone(&core.ed2k_reask_handle),
+        network,
+    };
+    let peer = UdpSocket::bind(bind_addr).await.unwrap();
+    for version in [0, 1] {
+        let hello = KadPacket::HelloReq(emulebb_kad_proto::HelloReq {
+            node_id: NodeId::from_bytes([0x76; 16]),
+            tcp_port: 4662,
+            version,
+            tags: Vec::new(),
+        });
+        peer.send_to(&hello.encode().unwrap(), dht_addr)
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        handle_kad_local_store_packet(&runtime, received, &mut JoinSet::new())
+            .await
+            .unwrap();
+        assert!(runtime.dht.routing_contacts().await.is_empty());
+        assert!(matches!(
+            peer.try_recv_from(&mut [0; 2048]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+    let request = KadPacket::BootstrapReq.encode().unwrap();
+    for (expected, listener) in [
+        (tcp_addr, runtime.ed2k_listener.as_ref()),
+        (mapped_addr, &mapped_listener),
+    ] {
+        if expected == mapped_addr {
+            runtime.reachability_writer.set_nat_mapped_ports(
+                emulebb_ed2k::reachability::NatPortGrant::new(mapped_addr.port(), None),
+                None,
+            );
+        }
+        let peer = UdpSocket::bind(bind_addr).await.unwrap();
+        peer.send_to(&request, dht_addr).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        handle_kad_local_store_packet(&runtime, received, &mut tokio::task::JoinSet::new())
+            .await
+            .unwrap();
+        let KadPacket::BootstrapRes(response) = receive_kad_response(&peer, dht_addr).await else {
+            panic!("expected bootstrap response");
+        };
+        let learned = SocketAddr::new(dht_addr.ip(), response.sender_tcp_port);
+        assert_eq!(learned, expected);
+        let connection = tokio::net::TcpStream::connect(learned).await.unwrap();
+        let (_, accepted_from) = listener.accept().await.unwrap();
+        assert_eq!(accepted_from, connection.local_addr().unwrap());
+    }
+
+    let external_udp = peer.local_addr().unwrap().port();
+    let public_ip = Ipv4Addr::new(198, 51, 100, 27);
+    let helper = "203.0.113.8".parse().unwrap();
+    runtime
+        .dht
+        .set_public_ip_for_udp_keys(Some(public_ip))
+        .await;
+    runtime
+        .reachability_writer
+        .set_fallback_public_ip(public_ip);
+    let internal_udp = dht_addr.port();
+    for (port, age, expected_tag) in [
+        (external_udp, chrono::Duration::hours(3), Some(internal_udp)),
+        (internal_udp, chrono::Duration::zero(), Some(internal_udp)),
+        (external_udp, chrono::Duration::zero(), None),
+    ] {
+        let checked_at = Utc::now() - age;
+        let mut firewall = KadFirewallState::default();
+        assert!(firewall.begin_udp_check_for_binding(
+            [helper],
+            [internal_udp, external_udp],
+            checked_at,
+            runtime.dht.udp_probe_binding(),
+        ));
+        assert!(matches!(
+            firewall.record_firewall_udp_packet(helper, 0, port, checked_at),
+            FirewallUdpPacketOutcome::Open(_)
+        ));
+        *runtime.kad_firewall.lock().await = firewall;
+        let mut hello = kad_hello::build_kad_hello_request(
+            &runtime.dht,
+            &runtime.ed2k_listener,
+            &runtime.server_state,
+            &runtime.kad_firewall,
+            &runtime.reachability,
+            KAD_VERSION,
+        )
+        .await
+        .unwrap();
+        let assert_udp_tag = |tags: &[Tag]| {
+            assert_eq!(
+                tags.iter()
+                    .find(|tag| tag.name == TagName::Short(tag_name::SOURCEUPORT))
+                    .map(|tag| tag.value.clone()),
+                expected_tag.map(TagValue::U16)
+            );
+        };
+        assert_eq!(hello.tcp_port, mapped_addr.port());
+        assert_udp_tag(&hello.tags);
+
+        // A translated peer replies on the actual UDP sender port when the
+        // request carries no SOURCEUPORT override.
+        hello.node_id = NodeId::from_bytes([0x76; 16]);
+        hello.tags.clear();
+        peer.send_to(&KadPacket::HelloReq(hello).encode().unwrap(), dht_addr)
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        handle_kad_local_store_packet(&runtime, received, &mut JoinSet::new())
+            .await
+            .unwrap();
+        let KadPacket::HelloRes(hello) = receive_kad_response(&peer, dht_addr).await else {
+            panic!("expected HELLO response on the observed UDP sender port");
+        };
+        assert_eq!(hello.tcp_port, mapped_addr.port());
+        assert_udp_tag(&hello.tags);
+    }
+
+    let legacy = KadPacket::HelloReq(emulebb_kad_proto::HelloReq {
+        node_id: NodeId::from_bytes([0x76; 16]),
+        tcp_port: 4662,
+        version: KADEMLIA_VERSION2_47A,
+        tags: Vec::new(),
+    });
+    peer.send_to(&legacy.encode().unwrap(), dht_addr)
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    handle_kad_local_store_packet(&runtime, received, &mut JoinSet::new())
+        .await
+        .unwrap();
+    let KadPacket::HelloRes(response) = receive_kad_response(&peer, dht_addr).await else {
+        panic!("Kad v2 must still receive a clear HELLO response");
+    };
+    assert!(
+        !response
+            .tags
+            .iter()
+            .any(|tag| tag.name == TagName::Short(tag_name::KADMISCOPTIONS))
+    );
+
+    let mut request = build_kad_find_buddy_request(
+        runtime.dht.own_id(),
+        runtime.network.user_hash,
+        &runtime.ed2k_listener,
+        &runtime.reachability,
+    )
+    .unwrap();
+    assert_eq!(request.tcp_port, mapped_addr.port());
+    request.client_hash = Ed2kHash::from_bytes([0x62; 16]);
+    peer.send_to(
+        &KadPacket::FindBuddyReq(request).encode().unwrap(),
+        dht_addr,
+    )
+    .await
+    .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    handle_kad_local_store_packet(&runtime, received, &mut JoinSet::new())
+        .await
+        .unwrap();
+    let KadPacket::FindBuddyRes(buddy) = receive_kad_response(&peer, dht_addr).await else {
+        panic!("expected FINDBUDDY response");
+    };
+    let endpoint = SocketAddr::new(dht_addr.ip(), buddy.tcp_port);
+    assert_eq!(endpoint, mapped_addr);
+    let connection = tokio::net::TcpStream::connect(endpoint).await.unwrap();
+    let (_, accepted_from) = mapped_listener.accept().await.unwrap();
+    assert_eq!(accepted_from, connection.local_addr().unwrap());
+    dht_task.abort();
+}
+
+#[tokio::test]
+async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof() {
+    use emulebb_ed2k::networking::{EgressBinding, EgressRoute};
+    use emulebb_kad_proto::FirewalledReq;
+
     let root = unique_runtime_dir("kad-tcp-proof-transport");
     let config = KadLocalStoreConfig::default();
     let network = test_network_config_with_store(&root, config, SnoopQueueConfig::default());
@@ -41,11 +275,33 @@ async fn legacy_kad_udp_ack_cannot_consume_a_reserved_tcp_callback() {
     })
     .await
     .unwrap();
-    let peer = UdpSocket::bind(bind_addr).await.unwrap();
-    let helper = peer.local_addr().unwrap();
+    let helper_ip = Ipv4Addr::new(127, 0, 0, 2);
+    let legacy = DhtNode::new(DhtConfig {
+        bind_addr: Some(SocketAddr::from((helper_ip, 0))),
+        obfuscation_enabled: false,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    let helper = legacy.bind_addr().unwrap();
     let dht_addr = dht.bind_addr().unwrap();
+    let helper_listener = TcpListener::bind((helper_ip, 0)).await.unwrap();
+    let helper_tcp_port = helper_listener.local_addr().unwrap().port();
+    dht.add_contact(emulebb_kad_routing::Contact::new(
+        legacy.own_id(),
+        helper_ip,
+        helper.port(),
+        helper_tcp_port,
+        6,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(dht.firewall_check_helpers(4).await.len(), 1);
+    assert!(dht.tcp_firewall_check_helpers(4).await.is_empty());
     let mut inbound = dht.subscribe_packets();
+    let mut legacy_inbound = legacy.subscribe_packets();
     let dht_task = dht.start();
+    let legacy_task = legacy.start();
     let mut firewall = KadFirewallState::default();
     let now = Utc::now();
     firewall.begin_tcp_recheck(now);
@@ -54,7 +310,7 @@ async fn legacy_kad_udp_ack_cannot_consume_a_reserved_tcp_callback() {
     let runtime = KadLocalStoreRuntime {
         dht,
         local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
-        metadata_store: core.metadata_store.clone(),
+        publish_cache_checkpoint: Arc::default(),
         snoop_queue: None,
         ed2k_listener: Arc::new(TcpListener::bind(bind_addr).await.unwrap()),
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
@@ -70,22 +326,80 @@ async fn legacy_kad_udp_ack_cannot_consume_a_reserved_tcp_callback() {
         reask_handle: Arc::clone(&core.ed2k_reask_handle),
         network,
     };
-    let ack = KadPacket::FirewalledAckRes.encode().unwrap();
-    peer.send_to(&ack, dht_addr).await.unwrap();
-    let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+    let tcp_port = runtime.ed2k_listener.local_addr().unwrap().port();
+    // Drive the historical wire exchange without adding a production
+    // requester. The helper uses the real legacy responder.
+    runtime
+        .dht
+        .send_packet(
+            helper,
+            &KadPacket::FirewalledReq(FirewalledReq { tcp_port }),
+        )
+        .await
+        .unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(3), legacy_inbound.recv())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(received.from, helper);
-    assert!(matches!(received.packet, KadPacket::FirewalledAckRes));
-    handle_kad_local_store_packet(&runtime, received, &mut tokio::task::JoinSet::new())
-        .await
-        .unwrap();
+    assert_eq!(request.from, dht_addr);
+    let KadPacket::FirewalledReq(probe) = &request.packet else {
+        panic!("expected legacy TCP firewall request");
+    };
+    spawn_kad_firewalled_response(
+        legacy,
+        EgressBinding::new(helper_ip, EgressRoute::DirectSystemRoute),
+        runtime.reachability.clone(),
+        Arc::new(Mutex::new(KadFirewallState::default())),
+        helper_tcp_port,
+        request.reply_target(),
+        probe.tcp_port,
+    );
+    let (mut connection, accepted_from) =
+        tokio::time::timeout(Duration::from_secs(3), runtime.ed2k_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(accepted_from.ip(), helper.ip());
+    use tokio::io::AsyncReadExt;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), connection.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "the legacy connection closes without a TCP acknowledgement"
+    );
+    let mut links = JoinSet::new();
+    let mut reported_at = None;
+    for expect_open_ack in [false, true] {
+        let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.from, helper);
+        assert!(if expect_open_ack {
+            matches!(received.packet, KadPacket::FirewalledAckRes)
+        } else {
+            matches!(received.packet, KadPacket::FirewalledRes(_))
+        });
+        handle_kad_local_store_packet(&runtime, received, &mut links)
+            .await
+            .unwrap();
+        if !expect_open_ack {
+            reported_at = runtime
+                .kad_firewall
+                .lock()
+                .await
+                .last_tcp_check_completed_at;
+        }
+    }
     let mut firewall = runtime.kad_firewall.lock().await;
     assert_eq!(firewall.tcp_firewalled(), None);
-    assert!(firewall.last_tcp_check_completed_at.is_none());
+    assert!(reported_at.is_some());
+    assert_eq!(firewall.last_tcp_check_completed_at, reported_at);
     assert!(firewall.record_tcp_open_ack(helper.ip(), Utc::now()));
     dht_task.abort();
+    legacy_task.abort();
 }
 
 #[tokio::test]
@@ -124,7 +438,7 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
     let runtime = KadLocalStoreRuntime {
         dht,
         local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
-        metadata_store: core.metadata_store.clone(),
+        publish_cache_checkpoint: Arc::default(),
         snoop_queue: None,
         ed2k_listener: Arc::new(TcpListener::bind(bind_addr).await.unwrap()),
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
@@ -143,28 +457,73 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
     let shutdown = Arc::new(AtomicBool::new(false));
     let peer = UdpSocket::bind(bind_addr).await.unwrap();
     let observed_addr = peer.local_addr().unwrap();
-    let advertised_port = if observed_addr.port() == 41000 {
-        41001
-    } else {
-        41000
-    };
+    let translated_peer = UdpSocket::bind(bind_addr).await.unwrap();
+    let translated_addr = translated_peer.local_addr().unwrap();
+    let advertised_port = (41000..=41002)
+        .find(|port| *port != observed_addr.port() && *port != translated_addr.port())
+        .unwrap();
     let file_size = 2_097_152;
     let file_hash = Ed2kHash::from_bytes(target.to_be_bytes());
+    let checkpoint = Arc::clone(&runtime.publish_cache_checkpoint);
+    let local_store = Arc::clone(&runtime.local_store);
+    let runtime_dht = runtime.dht.clone();
+    let persistence = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap();
     // Poll the production store loop first so it has subscribed before the
     // socket sends the first publication.
     tokio::join!(
         biased;
         run_kad_local_store_loop(runtime, Arc::clone(&shutdown)),
         async {
+            let (entered, release) = persistence.hold_kad_publish_cache_worker();
+            let writing = tokio::spawn({
+                let persistence = Arc::clone(&persistence);
+                async move {
+                    persistence
+                        .persist_kad_publish_cache(
+                            &crate::persistence_owner::KadPublishCacheWork::BeginReconciliation,
+                            false,
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(3), entered)
+                .await
+                .expect("the SQLite worker must reach the cache write")
+                .unwrap();
+            let tags = vec![
+                Tag::new_short(tag_name::FILENAME, TagValue::String("Sample Title".into())),
+                Tag::new_short(tag_name::FILESIZE, TagValue::U32(file_size as u32)),
+            ];
+            for publish in [
+                KadPacket::PublishKeyReq(PublishKeyReq {
+                    target,
+                    entries: vec![PublishEntry { hash: file_hash, tags: tags.clone() }],
+                }),
+                KadPacket::PublishNotesReq(PublishNotesReq {
+                    target,
+                    publisher_id: NodeId::from_bytes([0x42; 16]),
+                    tags,
+                }),
+            ] {
+                peer.send_to(&publish.encode().unwrap(), dht_addr).await.unwrap();
+                let response = receive_kad_response(&peer, dht_addr).await;
+                assert!(matches!(response, KadPacket::PublishRes(reply) if reply.target == target));
+                let received = inbound.recv().await.unwrap();
+                assert_eq!(received.from, observed_addr);
+            }
             for (id, relay, udp_port, allowed) in [
                 (1, allowed_relay, Some(advertised_port), true),
                 (2, allowed_relay, None, true),
                 (3, filtered_relay, Some(41002), false),
                 (4, banned_relay, Some(41003), false),
+                (5, allowed_relay, None, true),
             ] {
                 let publisher_id = NodeId::from_bytes([id; 16]);
                 let mut tags = build_source_publish_tags(
-                    udp_port.unwrap_or(0),
+                    udp_port,
                     SourcePublishSettings {
                         tcp_port: 42000 + u16::from(id),
                         obfuscation_enabled: false,
@@ -193,39 +552,116 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                     tags.push(source_type);
                 }
                 let publish = KadPacket::PublishSourceReq(PublishSourceReq { target, publisher_id, tags });
-                peer.send_to(&publish.encode().unwrap(), dht_addr).await.unwrap();
+                let publisher = if id == 5 { &translated_peer } else { &peer };
+                publisher.send_to(&publish.encode().unwrap(), dht_addr).await.unwrap();
                 let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
                     .await
                     .expect("expected the publication to reach Kad dispatch")
                     .unwrap();
-                assert_eq!(received.from, observed_addr);
+                assert_eq!(received.from, publisher.local_addr().unwrap());
                 assert!(matches!(
                     received.packet,
                     KadPacket::PublishSourceReq(request) if request.publisher_id == publisher_id
                 ));
                 if allowed {
-                    let response = receive_kad_response(&peer, dht_addr).await;
+                    let response = receive_kad_response(publisher, dht_addr).await;
                     assert!(matches!(response, KadPacket::PublishRes(reply) if reply.target == target));
                 }
             }
 
+            // The v2 source lookup reuses 0x30. A current responder ignores it
+            // even for an indexed target. Observe the request before presenting
+            // the same endpoint as a v4 peer, keeping both replies on one queue.
+            let mut lookup_peer = emulebb_kad_routing::Contact::new(
+                NodeId::from_bytes([0x24; 16]),
+                Ipv4Addr::LOCALHOST,
+                observed_addr.port(),
+                4662,
+                KADEMLIA_VERSION2_47A,
+            );
+            lookup_peer.verified = true;
+            runtime_dht.add_contact(lookup_peer.clone()).await.unwrap();
+            let mut legacy = vec![0xE4, 0x30];
+            legacy.extend_from_slice(&target.0);
+            legacy.push(1); // File/source lookup without a size field.
+            peer.send_to(&legacy, dht_addr).await.unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+                .await
+                .expect("expected the v2 source request to reach Kad dispatch")
+                .unwrap();
+            assert_eq!(received.from, observed_addr);
+            assert_eq!(received.packet.opcode(), 0x30);
+
+            // PONG is a barrier on the serial store loop, so v2 is still the
+            // recorded version when 0x30 is handled. Neither the legacy lookup
+            // nor a refused publication can have replied before this barrier.
+            peer.send_to(&[0xE4, 0x60], dht_addr).await.unwrap();
+            assert!(matches!(
+                receive_kad_response(&peer, dht_addr).await,
+                KadPacket::Pong(pong) if pong.udp_port == observed_addr.port()
+            ));
+
+            lookup_peer.kad_version = emulebb_kad_proto::constants::KADEMLIA_VERSION4_47C;
+            let lookup_peer_id = lookup_peer.id;
+            runtime_dht.add_contact(lookup_peer).await.unwrap();
+            assert!(runtime_dht.routing_contacts().await.iter().any(|contact| {
+                contact.id == lookup_peer_id
+                    && contact.udp_port == observed_addr.port()
+                    && contact.kad_version == emulebb_kad_proto::constants::KADEMLIA_VERSION4_47C
+            }));
             let search = KadPacket::SearchSourceReq(SearchSourceReq {
                 target,
                 start_position: 0,
                 size: file_size,
-            });
-            peer.send_to(&search.encode().unwrap(), dht_addr).await.unwrap();
-            // The store loop processes these packets in order. Any acknowledgment
-            // for either refused publication would precede the search response,
-            // even when the relay is advertised before the source type.
-            let KadPacket::SearchRes(reply) = receive_kad_response(&peer, dht_addr).await else {
-                panic!("refused relay publications must be silent before the search response");
+            }).encode().unwrap();
+            assert_eq!(search[..2], [0xE4, 0x34]);
+            peer.send_to(&search, dht_addr).await.unwrap();
+            let response = receive_kad_response(&peer, dht_addr).await;
+            assert_eq!(response.opcode(), 0x3B, "expected the v4 source lookup reply");
+            let KadPacket::SearchRes(reply) = response else {
+                panic!("expected the v4 source lookup results");
             };
             assert_eq!(reply.target, target);
-            assert_eq!(reply.results.len(), 2);
+            assert_eq!(reply.results.len(), 3);
+            // All publication families acknowledged and the search completed
+            // while the cache write still occupied the SQLite worker.
+            assert!(!writing.is_finished());
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), writing)
+                .await
+                .expect("the cache write must finish after releasing the worker")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                core.metadata_store.load_kad_publish_cache().unwrap(),
+                emulebb_metadata::MetadataKadPublishCache::default()
+            );
+            let mut stale = {
+                let mut store = local_store.lock().await;
+                let mut snapshot = store.publish_snapshot(Utc::now());
+                store.reconcile_publish_cache();
+                snapshot.source_publishes.remove(0)
+            };
+            stale.target = NodeId::from_bytes([0xA1; 16]);
+            let stale_cache = emulebb_index::KadPublishCacheSnapshot {
+                source_publishes: vec![stale],
+                ..Default::default()
+            };
+            core.metadata_store
+                .replace_kad_publish_cache(
+                    &emulebb_index::metadata_from_publish_snapshot(&stale_cache).unwrap(),
+                )
+                .unwrap();
+            checkpoint.finish(&local_store, &persistence).await.unwrap();
             let cache = core.metadata_store.load_kad_publish_cache().unwrap();
-            assert_eq!(cache.source_publishes.len(), 2);
-            for (id, expected_port) in [(1, advertised_port), (2, observed_addr.port())] {
+            assert_eq!(cache.keyword_publishes.len(), 1);
+            assert_eq!(cache.note_publishes.len(), 1);
+            assert_eq!(cache.source_publishes.len(), 3);
+            for (id, expected_port) in [
+                (1, advertised_port),
+                (2, observed_addr.port()),
+                (5, translated_addr.port()),
+            ] {
                 let publisher_id = NodeId::from_bytes([id; 16]);
                 let source_id = Ed2kHash::from_bytes(publisher_id.to_be_bytes());
                 let entry = reply.results.iter().find(|entry| entry.entry_id == source_id).unwrap();
@@ -266,7 +702,7 @@ fn source_publish_tags_match_oracle_open_shape() {
     // SOURCETYPE, SOURCEPORT, SOURCEUPORT, FILESIZE, ENCRYPTION — and no
     // SOURCEIP tag (indexers take the IP from the datagram sender).
     let tags = build_source_publish_tags(
-        41000,
+        Some(41000),
         SourcePublishSettings {
             tcp_port: 41001,
             obfuscation_enabled: false,
@@ -291,7 +727,7 @@ fn source_publish_tags_match_oracle_open_shape() {
 #[test]
 fn source_publish_tags_set_obfuscated_encryption_bits() {
     let tags = build_source_publish_tags(
-        41000,
+        Some(41000),
         SourcePublishSettings {
             tcp_port: 41001,
             obfuscation_enabled: true,
@@ -315,7 +751,7 @@ fn source_publish_tags_match_oracle_buddy_relay_shape() {
     // order, then the common tail.
     let own_id = NodeId::from_bytes([0xF0; 16]);
     let tags = build_source_publish_tags(
-        41000,
+        Some(41000),
         SourcePublishSettings {
             tcp_port: 41001,
             obfuscation_enabled: false,
@@ -349,7 +785,7 @@ fn source_publish_tags_match_oracle_buddy_relay_shape() {
 #[test]
 fn source_publish_tags_buddy_relay_uses_large_file_type_5() {
     let tags = build_source_publish_tags(
-        41000,
+        Some(41000),
         SourcePublishSettings {
             tcp_port: 41001,
             obfuscation_enabled: false,
@@ -373,7 +809,7 @@ fn source_publish_tags_direct_callback_sets_type_6_and_callback_bit() {
     // Oracle direct-callback STOREFILE branch (Search.cpp:708-715) +
     // GetMyConnectOptions(true, true): type 6 with connect options bit 3.
     let tags = build_source_publish_tags(
-        41000,
+        Some(41000),
         SourcePublishSettings {
             tcp_port: 41001,
             obfuscation_enabled: true,
@@ -395,7 +831,7 @@ fn source_publish_tags_direct_callback_sets_type_6_and_callback_bit() {
 
 #[test]
 fn kad_hello_request_tags_advertise_source_udp_port_when_verified_open() {
-    let tags = build_kad_hello_request_tags(41000, true, false, false, false, KAD_VERSION);
+    let tags = build_kad_hello_request_tags(Some(41000), false, false, KAD_VERSION);
 
     assert_eq!(
         tags,
@@ -404,16 +840,14 @@ fn kad_hello_request_tags_advertise_source_udp_port_when_verified_open() {
 }
 
 #[test]
-fn kad_hello_request_tags_emit_source_port_and_misc_bits_additively() {
-    // Oracle SendMyDetails writes SOURCEUPORT (intern port) AND KADMISCOPTIONS
-    // (firewalled/ack) together, not one or the other.
-    let tags = build_kad_hello_request_tags(41000, true, true, false, true, KAD_VERSION);
+fn kad_hello_request_tags_emit_source_port_and_firewall_bits_without_ack() {
+    let tags = build_kad_hello_request_tags(Some(41000), true, true, KAD_VERSION);
 
     assert_eq!(
         tags,
         vec![
             Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(41000)),
-            Tag::new_short(tag_name::KADMISCOPTIONS, TagValue::U8(0x05)),
+            Tag::new_short(tag_name::KADMISCOPTIONS, TagValue::U8(0x03)),
         ]
     );
 }
@@ -424,22 +858,23 @@ fn kad_hello_tags_omit_misc_options_toward_pre_v8_contacts() {
     // byKadVersion >= KADEMLIA_VERSION8_49b. A v7 (or older) contact that
     // would otherwise get the ACK/firewall bits receives SOURCEUPORT only;
     // it is IP-verified via a PING / legacy challenge instead.
-    for build in [
-        build_kad_hello_request_tags as fn(u16, bool, bool, bool, bool, u8) -> Vec<Tag>,
-        build_kad_hello_response_tags,
-    ] {
-        assert_eq!(
-            build(41000, true, true, true, true, 7),
-            vec![Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(41000))],
-            "pre-v8 contact must not receive KADMISCOPTIONS"
-        );
-        // v8 exactly is the first version that receives it.
-        assert!(
-            build(41000, true, true, true, true, 8)
-                .iter()
-                .any(|tag| tag.name == emulebb_kad_proto::TagName::Short(tag_name::KADMISCOPTIONS))
-        );
-    }
+    let port = Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(41000));
+    assert_eq!(
+        build_kad_hello_request_tags(Some(41000), true, true, 7).as_slice(),
+        std::slice::from_ref(&port)
+    );
+    assert_eq!(
+        build_kad_hello_response_tags(Some(41000), true, true, true, 7),
+        [port]
+    );
+    assert_eq!(
+        build_kad_hello_request_tags(Some(41000), true, true, 8).len(),
+        2
+    );
+    assert_eq!(
+        build_kad_hello_response_tags(Some(41000), true, true, true, 8).len(),
+        2
+    );
 }
 
 #[test]
@@ -519,17 +954,17 @@ fn hello_res_ack_requested_only_for_typed_mutations_and_unverified_key() {
 fn kad_hello_request_tags_emit_only_misc_bits_when_on_extern_port() {
     // When we advertise our extern Kad port (GetUseExternKadPort), the oracle
     // omits SOURCEUPORT but still emits KADMISCOPTIONS while firewalled.
-    let tags = build_kad_hello_request_tags(41000, false, true, false, true, KAD_VERSION);
+    let tags = build_kad_hello_request_tags(None, true, false, KAD_VERSION);
 
     assert_eq!(
         tags,
-        vec![Tag::new_short(tag_name::KADMISCOPTIONS, TagValue::U8(0x05))]
+        vec![Tag::new_short(tag_name::KADMISCOPTIONS, TagValue::U8(0x01))]
     );
 }
 
 #[test]
 fn kad_hello_response_tags_include_source_udp_port_and_misc_bits() {
-    let tags = build_kad_hello_response_tags(41000, true, true, true, true, KAD_VERSION);
+    let tags = build_kad_hello_response_tags(Some(41000), true, true, true, KAD_VERSION);
 
     assert_eq!(
         tags,
@@ -544,15 +979,13 @@ fn kad_hello_response_tags_include_source_udp_port_and_misc_bits() {
 fn kad_hello_response_tags_gate_both_tags_like_request_and_oracle() {
     // Oracle SendMyDetails gates HELLO_RES tags as HELLO_REQ: SOURCEUPORT
     // only when advertising the intern port; KADMISCOPTIONS only on ACK/fw.
-    assert!(
-        build_kad_hello_response_tags(41000, false, false, false, false, KAD_VERSION).is_empty()
-    );
+    assert!(build_kad_hello_response_tags(None, false, false, false, KAD_VERSION).is_empty());
     assert_eq!(
-        build_kad_hello_response_tags(41000, true, false, false, false, KAD_VERSION),
+        build_kad_hello_response_tags(Some(41000), false, false, false, KAD_VERSION),
         vec![Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(41000))]
     );
     assert_eq!(
-        build_kad_hello_response_tags(41000, false, true, false, true, KAD_VERSION),
+        build_kad_hello_response_tags(None, true, false, true, KAD_VERSION),
         vec![Tag::new_short(tag_name::KADMISCOPTIONS, TagValue::U8(0x05))]
     );
 }

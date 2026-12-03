@@ -1,7 +1,8 @@
 //! Reask service — the integration-logic layer that ties the per-file
 //! [`ReaskSourceSet`]s together with a global `(ip,udp_port)` routing index
 //! (mirroring eMule's `GetDownloadClientByIP_UDP`: inbound replies correlate by
-//! endpoint only, since `OP_REASKACK`/`OP_QUEUEFULL`/`OP_FILENOTFOUND` carry no
+//! exact endpoint or a unique source at that IPv4 address, since
+//! `OP_REASKACK`/`OP_QUEUEFULL`/`OP_FILENOTFOUND` carry no
 //! file hash). `docs/design/udp-source-reask.md` §4.2-§4.5.
 //!
 //! Deliberately **sync and I/O-free**: it parses inbound datagrams and emits the
@@ -10,17 +11,16 @@
 //! upload-queue state lives). This keeps the whole reask decision surface
 //! unit-testable without a runtime; the gated core wiring stays thin.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use emulebb_kad_proto::Ed2kHash;
 
 use super::codec::ReaskAckPartStatus;
-use super::dispatch::{
-    InboundReaskMessage, InboundReaskParseError, classify_inbound_reask_datagram,
-};
+use super::dispatch::{InboundReaskMessage, InboundReaskParseError, decode_client_udp_frame};
 use super::outbound::ReaskSend;
+use super::registry::REASK_REPLY_TIMEOUT;
 use super::source_set::ReaskSourceSet;
 #[cfg(feature = "packet-diagnostics")]
 use super::state::ReaskDiagnosticIdentity;
@@ -73,10 +73,7 @@ pub(crate) enum ReaskInboundOutcome {
     /// An inbound `OP_REASKFILEPING` from a peer queued on us — the caller answers
     /// it via `answer_inbound_reask` + an outbound builder (it holds the
     /// upload-queue state this service intentionally does not).
-    AnswerNeeded {
-        ping: super::codec::ReaskFilePing,
-        from: SocketAddr,
-    },
+    AnswerNeeded { body: Vec<u8>, from: SocketAddr },
     /// An inbound `OP_REASKCALLBACKUDP` — a downloader that cannot reach a
     /// firewalled source over client UDP asked us (as the source's Kad buddy) to
     /// relay its reask. The caller verifies the leading buddy-id against the
@@ -113,6 +110,7 @@ pub(crate) enum ReaskIgnoredReason {
     NonIpv4,
     Parse(InboundReaskParseError),
     UnregisteredEndpoint,
+    AmbiguousSourceIp,
     MissingSourceSet,
     UnsolicitedReply,
 }
@@ -123,6 +121,7 @@ impl ReaskIgnoredReason {
             Self::NonIpv4 => "non_ipv4",
             Self::Parse(error) => error.reason(),
             Self::UnregisteredEndpoint => "unregistered_endpoint",
+            Self::AmbiguousSourceIp => "ambiguous_source_ip",
             Self::MissingSourceSet => "missing_source_set",
             Self::UnsolicitedReply => "unsolicited_reply",
         }
@@ -177,6 +176,8 @@ impl ReaskTickPacing<'_> {
 /// Transfer-level inputs the tick needs for one file's reask pings.
 #[derive(Debug, Clone)]
 pub(crate) struct TransferReaskInfo {
+    /// Known file geometry for the version-4 part count.
+    pub file_size: Option<u64>,
     /// Our part availability for the file (`None` = no partfile / complete).
     pub part_status: Option<Vec<bool>>,
     /// Our reported complete-source count for the file.
@@ -191,8 +192,8 @@ pub(crate) struct ReaskService {
     /// Our learned public IP, read dynamically (it is set after connect, at the
     /// server `OP_IDCHANGE`) for the outbound obfuscation key.
     public_ip: ExternalReachability,
-    /// Global `(ip,udp_port)` -> file hash routing for inbound replies.
-    endpoint_index: HashMap<(Ipv4Addr, u16), Ed2kHash>,
+    /// Global routes ordered by address for exact and unique-IP reply lookup.
+    endpoint_index: BTreeMap<(Ipv4Addr, u16), Ed2kHash>,
     /// Per-file detached reask sources.
     per_file: HashMap<Ed2kHash, ReaskSourceSet>,
 }
@@ -207,7 +208,7 @@ impl ReaskService {
             our_user_hash,
             our_udp_version,
             public_ip,
-            endpoint_index: HashMap::new(),
+            endpoint_index: BTreeMap::new(),
             per_file: HashMap::new(),
         }
     }
@@ -339,7 +340,7 @@ impl ReaskService {
     pub(crate) fn mark_reask_sent(
         &mut self,
         source_endpoint: (Ipv4Addr, u16),
-        request_part_status: Option<Vec<bool>>,
+        request_part_status: Option<super::registry::ReaskPartStatusSnapshot>,
         now: Instant,
     ) -> bool {
         let Some(file_hash) = self.endpoint_index.get(&source_endpoint).copied() else {
@@ -355,9 +356,29 @@ impl ReaskService {
         })
     }
 
-    /// Route an inbound datagram. Downloader replies are applied to the matching
-    /// source (correlated by endpoint); an inbound reask ping is handed back for
-    /// the caller to answer.
+    fn reply_source(
+        &self,
+        ip: Ipv4Addr,
+        port: u16,
+    ) -> Result<((Ipv4Addr, u16), Ed2kHash), ReaskIgnoredReason> {
+        if let Some(&file_hash) = self.endpoint_index.get(&(ip, port)) {
+            return Ok(((ip, port), file_hash));
+        }
+
+        // Stock checks every registered source at the IP before looking at its
+        // pending flag. A second peer blocks fallback even if only one asked.
+        let mut sources = self.endpoint_index.range((ip, 0)..=(ip, u16::MAX));
+        let Some((&endpoint, &file_hash)) = sources.next() else {
+            return Err(ReaskIgnoredReason::UnregisteredEndpoint);
+        };
+        if sources.next().is_some() {
+            return Err(ReaskIgnoredReason::AmbiguousSourceIp);
+        }
+        Ok((endpoint, file_hash))
+    }
+
+    /// Route a downloader reply to its registered source or hand an inbound
+    /// request back for the caller to answer.
     pub(crate) fn handle_inbound(
         &mut self,
         datagram: &[u8],
@@ -369,12 +390,43 @@ impl ReaskService {
         };
         let ip = *v4.ip();
         let port = v4.port();
-        let msg = match classify_inbound_reask_datagram(
-            datagram,
-            ip.octets(),
-            &self.our_user_hash,
-            self.our_udp_version,
-        ) {
+        let frame = match decode_client_udp_frame(datagram, ip.octets(), &self.our_user_hash) {
+            Ok(frame) => frame,
+            Err(error) => return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::Parse(error)),
+        };
+        if let Some(body) = frame.reask_file_ping_body() {
+            return ReaskInboundOutcome::AnswerNeeded {
+                body: body.to_vec(),
+                from,
+            };
+        }
+        let reply_route = if frame.is_reask_reply() {
+            let (endpoint, file_hash) = match self.reply_source(ip, port) {
+                Ok(route) => route,
+                Err(reason) => return ReaskInboundOutcome::Ignored(reason),
+            };
+            let Some(set) = self.per_file.get_mut(&file_hash) else {
+                return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::MissingSourceSet);
+            };
+            Some((endpoint, file_hash, set))
+        } else {
+            None
+        };
+        let pending = if let Some(((ip, port), _, set)) = &reply_route {
+            let Some(pending) = set
+                .pending_reask(*ip, *port)
+                .filter(|pending| !pending.is_expired(now, REASK_REPLY_TIMEOUT))
+            else {
+                return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnsolicitedReply);
+            };
+            Some(pending)
+        } else {
+            None
+        };
+        // Stock reads the ACK under the source's version. The local version
+        // cannot distinguish a legacy rank-only ACK from a short v4 ACK.
+        let udp_version = pending.map_or(self.our_udp_version, |pending| pending.peer_udp_version);
+        let msg = match frame.decode(udp_version) {
             Ok(msg) => msg,
             Err(error) => {
                 return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::Parse(error));
@@ -382,9 +434,7 @@ impl ReaskService {
         };
 
         let (reply, ack_part_status) = match msg {
-            InboundReaskMessage::FilePing(ping) => {
-                return ReaskInboundOutcome::AnswerNeeded { ping, from };
-            }
+            InboundReaskMessage::FilePing(_) => unreachable!("reask requests are passed through"),
             InboundReaskMessage::Ack(ack) => (
                 ReaskReply::Ack {
                     rank: ack.queue_position,
@@ -410,22 +460,10 @@ impl ReaskService {
             }
         };
 
-        // Correlate the reply to a source by endpoint, then by its file.
-        let Some(file_hash) = self.endpoint_index.get(&(ip, port)).copied() else {
-            return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnregisteredEndpoint);
-        };
-        let Some(set) = self.per_file.get_mut(&file_hash) else {
-            return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::MissingSourceSet);
-        };
-        // Correlate validation to the exact successfully sent request. Reading
-        // current transfer state here could race a manifest update after send.
-        let Some(request_part_status) = set.pending_request_part_status(ip, port) else {
-            return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnsolicitedReply);
-        };
-        let request_part_status = request_part_status.map(<[bool]>::to_vec);
+        let snapshot = pending.and_then(|pending| pending.request_part_status.as_ref());
         if let Some(part_status) = ack_part_status.as_ref()
             && let (Some(expected), Some(actual)) = (
-                request_part_status.as_deref().map(<[bool]>::len),
+                snapshot.map(|snapshot| snapshot.wire_part_count),
                 part_status.wire_part_count(),
             )
             && actual != 0
@@ -438,29 +476,20 @@ impl ReaskService {
                 },
             ));
         }
+        let request_part_status = snapshot.map(|snapshot| snapshot.physical_parts.clone());
+        // Preserve the registered UDP destination and the TCP lease when a
+        // reply arrives from another port.
+        let ((ip, port), file_hash, set) = reply_route.expect("decoded reask reply has a route");
         // Capture the lease key BEFORE applying the reply: `DropSource` removes
         // the source from the set, taking its TCP lease endpoint with it.
-        let lease_endpoint = set
-            .get(ip, port)
-            .map_or((ip, port), |source| source.lease_endpoint);
-        let Some(job_token) = set.get(ip, port).map(|source| source.job_token) else {
+        let Some(source) = set.get(ip, port) else {
             return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnregisteredEndpoint);
         };
-        let source_user_hash = set.get(ip, port).and_then(|source| source.user_hash);
+        let lease_endpoint = source.lease_endpoint;
+        let job_token = source.job_token;
+        let source_user_hash = source.user_hash;
         #[cfg(feature = "packet-diagnostics")]
-        let diagnostic_identity = set.get(ip, port).map_or(
-            ReaskDiagnosticIdentity {
-                peer_endpoint: (ip, port),
-                peer_hash: None,
-                source_udp_endpoint: (ip, port),
-                source_udp_version: 0,
-                should_crypt: false,
-                low_id: false,
-                buddy_endpoint: None,
-                buddy_id: None,
-            },
-            ReaskSource::diagnostic_identity,
-        );
+        let diagnostic_identity = source.diagnostic_identity();
         match set.apply_reply(ip, port, reply, now) {
             Some(action) => {
                 if matches!(action, ReaskAction::DropSource) {
@@ -566,6 +595,7 @@ impl ReaskService {
             }
             let info = info_for(&file_hash);
             for send in set.due_datagrams(
+                info.file_size,
                 now,
                 info.part_status.as_deref(),
                 info.complete_source_count,

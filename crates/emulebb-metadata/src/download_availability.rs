@@ -166,7 +166,7 @@ impl MetadataStore {
         let id = conn
             .query_row(
                 "SELECT j.id FROM known_files k JOIN download_jobs j ON j.known_file_id=k.id
-            WHERE k.ed2k_hash=?1 AND j.removed_at_s IS NULL AND j.terminal_completed_at_s IS NULL",
+            WHERE k.ed2k_hash=?1 AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL",
                 [hash],
                 |row| row.get::<_, crate::JobId>(0),
             )

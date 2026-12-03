@@ -14,8 +14,8 @@
 //! Semantics mirror eMule:
 //! - **Public IP** (`Emule.cpp` `GetPublicIP`/`SetPublicIP`): the obfuscation key
 //!   material for client UDP (`EncryptSendClient`). Server and fallback probes
-//!   own independent evidence slots; the server slot wins while present and can
-//!   be invalidated without erasing a concurrently refreshed STUN/Kad value.
+//!   own independent evidence slots. The server slot wins while present. The
+//!   STUN fallback expires unless an outbound probe refreshes it.
 //! - **Ports**: a NAT/UPnP gateway may grant external ports different from the
 //!   internal sockets; advertise the external port so peers/servers can reach us
 //!   for incoming TCP + HighID callback (TCP) and locate us for UDP source-reask
@@ -23,9 +23,53 @@
 //!   return the learned external port when known, else the given internal port.
 
 use std::net::Ipv4Addr;
+use std::num::NonZeroU16;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
+use tokio::time::Instant;
+
+// The normal refresh runs every ten minutes. Allow time for transient failures
+// while bounding how long a previous route can supply the fallback address.
+const STUN_PUBLIC_IP_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Public IPv4 observed during the current accepted eD2K server session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServerPublicIpObservation {
+    pub address: Ipv4Addr,
+    pub observed_at_unix_secs: Option<u64>,
+}
+
+/// Latest unexpired outbound STUN address observation for the runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StunPublicIpObservation {
+    pub address: Ipv4Addr,
+    pub observed_at_unix_secs: Option<u64>,
+    expires_at: Instant,
+}
+
+/// Gateway-confirmed external port and the validity of that confirmation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NatPortGrant {
+    port: NonZeroU16,
+    valid_until: Option<Instant>,
+}
+
+impl NatPortGrant {
+    #[must_use]
+    pub fn new(port: u16, valid_until: Option<Instant>) -> Option<Self> {
+        NonZeroU16::new(port).map(|port| Self { port, valid_until })
+    }
+
+    fn is_current_at(self, now: Instant) -> bool {
+        self.valid_until.is_none_or(|deadline| now < deadline)
+    }
+
+    fn port(self) -> u16 {
+        self.port.get()
+    }
+}
 
 /// Immutable point-in-time view of all external reachability evidence.
 ///
@@ -33,10 +77,10 @@ use parking_lot::RwLock;
 /// copy remains stable even if another task publishes a newer state.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReachabilitySnapshot {
-    server_public_ip: Option<Ipv4Addr>,
-    fallback_public_ip: Option<Ipv4Addr>,
-    nat_mapped_tcp_port: Option<u16>,
-    nat_mapped_udp_port: Option<u16>,
+    server_public_ip: Option<ServerPublicIpObservation>,
+    fallback_public_ip: Option<StunPublicIpObservation>,
+    nat_mapped_tcp_port: Option<NatPortGrant>,
+    nat_mapped_udp_port: Option<NatPortGrant>,
     /// Kept separately so expiring stale peer verification reveals, rather than
     /// destroys, a concurrently refreshed NAT mapping.
     peer_confirmed_udp_port: Option<u16>,
@@ -52,7 +96,23 @@ pub struct AdvertisedPorts {
 impl ReachabilitySnapshot {
     /// Current public IPv4, preferring live server evidence over fallback probes.
     pub fn public_ip(self) -> Option<Ipv4Addr> {
-        self.server_public_ip.or(self.fallback_public_ip)
+        self.server_public_ip
+            .map(|observation| observation.address)
+            .or_else(|| {
+                self.stun_public_ip_observation()
+                    .map(|observation| observation.address)
+            })
+    }
+
+    /// Server observation scoped to the current accepted eD2K server session.
+    pub fn server_public_ip_observation(self) -> Option<ServerPublicIpObservation> {
+        self.server_public_ip
+    }
+
+    /// The fresh STUN observation, including its time, even while a server
+    /// supplies the effective public address.
+    pub fn stun_public_ip_observation(self) -> Option<StunPublicIpObservation> {
+        self.fallback_public_ip
     }
 
     /// Octets `a.b.c.d` for obfuscation key material; `[0,0,0,0]` when unknown.
@@ -60,7 +120,7 @@ impl ReachabilitySnapshot {
         self.public_ip().map_or([0, 0, 0, 0], |ip| ip.octets())
     }
 
-    /// Whether a public IP is known (HighID established).
+    /// Whether a current server or STUN observation provides a public IP.
     pub fn is_known(self) -> bool {
         self.public_ip().is_some()
     }
@@ -73,14 +133,15 @@ impl ReachabilitySnapshot {
     /// The eD2k TCP port to advertise: the learned external port when known, else
     /// the given internal socket port (hello `tcp_port` / server login port).
     pub fn advertised_tcp_port(self, internal_port: u16) -> u16 {
-        self.nat_mapped_tcp_port.unwrap_or(internal_port)
+        self.nat_mapped_tcp_port
+            .map_or(internal_port, NatPortGrant::port)
     }
 
     /// The eD2k UDP port to advertise: the learned external port when known, else
     /// the given internal socket port (`CT_EMULE_UDPPORTS` / `ET_UDPPORT`).
     pub fn advertised_udp_port(self, internal_port: u16) -> u16 {
         self.peer_confirmed_udp_port
-            .or(self.nat_mapped_udp_port)
+            .or_else(|| self.nat_mapped_udp_port.map(NatPortGrant::port))
             .unwrap_or(internal_port)
     }
 
@@ -162,7 +223,21 @@ pub struct ServerReachabilityWriter {
 impl ExternalReachability {
     /// Copy one coherent point-in-time view of every reachability fact.
     pub fn snapshot(&self) -> ReachabilitySnapshot {
-        self.inner.read().snapshot
+        let mut snapshot = self.inner.read().snapshot;
+        let now = Instant::now();
+        if snapshot
+            .fallback_public_ip
+            .is_some_and(|observation| now >= observation.expires_at)
+        {
+            snapshot.fallback_public_ip = None;
+        }
+        snapshot.nat_mapped_tcp_port = snapshot
+            .nat_mapped_tcp_port
+            .filter(|grant| grant.is_current_at(now));
+        snapshot.nat_mapped_udp_port = snapshot
+            .nat_mapped_udp_port
+            .filter(|grant| grant.is_current_at(now));
+        snapshot
     }
 
     /// Current public IPv4, preferring live server evidence over fallback probes.
@@ -175,7 +250,7 @@ impl ExternalReachability {
         self.snapshot().octets()
     }
 
-    /// Whether a public IP is known (HighID established).
+    /// Whether a current server or STUN observation provides a public IP.
     pub fn is_known(&self) -> bool {
         self.snapshot().is_known()
     }
@@ -281,18 +356,34 @@ impl RuntimeReachabilityWriter {
         })
     }
 
+    /// Records a successful STUN observation in this runtime. Refreshing the
+    /// same still-current address extends its lifetime without changing its
+    /// value for callers that react only to address changes.
     pub fn set_fallback_public_ip(&self, ip: Ipv4Addr) -> ReachabilityUpdate {
-        self.update(|snapshot| snapshot.fallback_public_ip = Some(ip))
+        let mut state = self.inner.write();
+        if state.active_runtime_generation != Some(self.runtime_generation) {
+            return ReachabilityUpdate::RejectedStale;
+        }
+        let now = Instant::now();
+        let previous = state.snapshot.fallback_public_ip;
+        state.snapshot.fallback_public_ip = Some(StunPublicIpObservation {
+            address: ip,
+            observed_at_unix_secs: observed_at_unix_secs(),
+            expires_at: now + STUN_PUBLIC_IP_TTL,
+        });
+        let same_current_address = previous
+            .is_some_and(|observation| observation.address == ip && now < observation.expires_at);
+        update_outcome(!same_current_address)
     }
 
     pub fn set_nat_mapped_ports(
         &self,
-        tcp_port: Option<u16>,
-        udp_port: Option<u16>,
+        tcp_port: Option<NatPortGrant>,
+        udp_port: Option<NatPortGrant>,
     ) -> ReachabilityUpdate {
         self.update(|snapshot| {
-            snapshot.nat_mapped_tcp_port = nonzero_port(tcp_port);
-            snapshot.nat_mapped_udp_port = nonzero_port(udp_port);
+            snapshot.nat_mapped_tcp_port = tcp_port;
+            snapshot.nat_mapped_udp_port = udp_port;
         })
     }
 
@@ -372,7 +463,17 @@ impl Drop for ServerReachabilityLease {
 
 impl ServerReachabilityWriter {
     pub fn set_server_public_ip(&self, ip: Ipv4Addr) -> ReachabilityUpdate {
-        self.update(|snapshot| snapshot.server_public_ip = Some(ip))
+        self.update(|snapshot| {
+            if snapshot
+                .server_public_ip
+                .is_none_or(|observation| observation.address != ip)
+            {
+                snapshot.server_public_ip = Some(ServerPublicIpObservation {
+                    address: ip,
+                    observed_at_unix_secs: observed_at_unix_secs(),
+                });
+            }
+        })
     }
 
     pub fn clear_server_public_ip(&self) -> ReachabilityUpdate {
@@ -390,6 +491,13 @@ impl ServerReachabilityWriter {
         apply(&mut state.snapshot);
         update_outcome(state.snapshot != before)
     }
+}
+
+fn observed_at_unix_secs() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
 }
 
 fn update_outcome(changed: bool) -> ReachabilityUpdate {
@@ -462,17 +570,129 @@ mod tests {
         assert_eq!(server.retire(), ReachabilityUpdate::Unchanged);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn wire_reads_discard_stun_at_its_deadline() {
+        let (authority, reachability) = reachability_fixture();
+        let (_runtime, runtime_writer) = runtime_writer(&authority);
+        let fallback = Ipv4Addr::new(198, 51, 100, 1);
+        runtime_writer.set_fallback_public_ip(fallback);
+
+        let second = Duration::from_secs(1);
+        tokio::time::advance(Duration::from_secs(30 * 60) - second).await;
+        assert_eq!(reachability.get(), Some(fallback));
+        assert_eq!(reachability.octets(), fallback.octets());
+
+        tokio::time::advance(second).await;
+        let snapshot = reachability.snapshot();
+        assert_eq!(snapshot.public_ip(), None);
+        assert!(snapshot.stun_public_ip_observation().is_none());
+        assert!(!reachability.is_known());
+        assert_eq!(reachability.octets(), [0; 4]);
+        assert_eq!(
+            runtime_writer.set_fallback_public_ip(fallback),
+            ReachabilityUpdate::Changed
+        );
+        assert_eq!(reachability.get(), Some(fallback));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_success_extends_stun_lifetime_without_an_address_change() {
+        let (authority, reachability) = reachability_fixture();
+        let (_runtime, runtime_writer) = runtime_writer(&authority);
+        let fallback = Ipv4Addr::new(198, 51, 100, 1);
+        runtime_writer.set_fallback_public_ip(fallback);
+        let original = reachability
+            .snapshot()
+            .stun_public_ip_observation()
+            .unwrap();
+
+        let elapsed = STUN_PUBLIC_IP_TTL / 2;
+        tokio::time::advance(elapsed).await;
+        assert_eq!(
+            runtime_writer.set_fallback_public_ip(fallback),
+            ReachabilityUpdate::Unchanged
+        );
+        let refreshed = reachability
+            .snapshot()
+            .stun_public_ip_observation()
+            .unwrap();
+        assert_eq!(refreshed.expires_at, original.expires_at + elapsed);
+
+        tokio::time::advance(STUN_PUBLIC_IP_TTL - elapsed).await;
+        assert_eq!(reachability.get(), Some(fallback));
+        tokio::time::advance(elapsed).await;
+        assert_eq!(reachability.get(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_server_address_outlives_stun_without_revealing_expired_fallback() {
+        let (authority, reachability) = reachability_fixture();
+        let (_runtime, runtime_writer) = runtime_writer(&authority);
+        let (mut server, server_writer) = active_server_writer(&runtime_writer);
+        let live = Ipv4Addr::new(203, 0, 113, 9);
+        server_writer.set_server_public_ip(live);
+        runtime_writer.set_fallback_public_ip(Ipv4Addr::new(198, 51, 100, 1));
+
+        tokio::time::advance(STUN_PUBLIC_IP_TTL).await;
+        assert_eq!(reachability.get(), Some(live));
+        assert!(
+            reachability
+                .snapshot()
+                .stun_public_ip_observation()
+                .is_none()
+        );
+        assert_eq!(server.retire(), ReachabilityUpdate::Changed);
+        assert_eq!(reachability.get(), None);
+    }
+
     #[test]
     fn ports_fall_back_to_internal_until_learned() {
         let (authority, r) = reachability_fixture();
         let (_runtime, writer) = runtime_writer(&authority);
         assert_eq!(r.advertised_tcp_port(4662), 4662);
         assert_eq!(r.advertised_udp_port(4672), 4672);
-        writer.set_nat_mapped_ports(Some(45000), Some(51000));
+        writer.set_nat_mapped_ports(
+            NatPortGrant::new(45000, None),
+            NatPortGrant::new(51000, None),
+        );
         assert_eq!(r.advertised_tcp_port(4662), 45000);
         assert_eq!(r.advertised_udp_port(4672), 51000);
-        writer.set_nat_mapped_ports(Some(45000), None);
+        writer.set_nat_mapped_ports(NatPortGrant::new(45000, None), None);
         assert_eq!(r.advertised_udp_port(4672), 4672);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wire_snapshot_discards_nat_grants_at_their_deadlines() {
+        let (authority, reachability) = reachability_fixture();
+        let (_runtime, writer) = runtime_writer(&authority);
+        let start = Instant::now();
+        writer.set_nat_mapped_ports(
+            NatPortGrant::new(45000, Some(start + Duration::from_secs(5))),
+            NatPortGrant::new(46000, Some(start + Duration::from_secs(9))),
+        );
+
+        assert_eq!(
+            reachability.snapshot().advertised_ports(4662, 4672),
+            AdvertisedPorts {
+                tcp: 45000,
+                udp: 46000
+            }
+        );
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(
+            reachability.snapshot().advertised_ports(4662, 4672),
+            AdvertisedPorts {
+                tcp: 4662,
+                udp: 46000
+            }
+        );
+
+        writer.set_peer_confirmed_udp_port(51000);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(reachability.advertised_udp_port(4672), 51000);
+        assert!(reachability.udp_port_is_peer_confirmed());
+        writer.clear_peer_confirmed_udp_port();
+        assert_eq!(reachability.advertised_udp_port(4672), 4672);
     }
 
     #[test]
@@ -480,7 +700,7 @@ mod tests {
         let (authority, r) = reachability_fixture();
         let (_runtime, writer) = runtime_writer(&authority);
         // UPnP-derived value applies while no peer confirmation is in force.
-        writer.set_nat_mapped_ports(None, Some(45000));
+        writer.set_nat_mapped_ports(None, NatPortGrant::new(45000, None));
         assert_eq!(r.advertised_udp_port(4672), 45000);
         assert!(!r.udp_port_is_peer_confirmed());
         // A peer-confirmed port pins the value.
@@ -488,7 +708,7 @@ mod tests {
         assert!(r.udp_port_is_peer_confirmed());
         assert_eq!(r.advertised_udp_port(4672), 51000);
         // Subsequent UPnP syncs are retained but cannot supersede it.
-        writer.set_nat_mapped_ports(None, Some(46000));
+        writer.set_nat_mapped_ports(None, NatPortGrant::new(46000, None));
         assert_eq!(r.advertised_udp_port(4672), 51000);
         // A zero peer confirmation is a no-op.
         writer.set_peer_confirmed_udp_port(0);
@@ -513,7 +733,10 @@ mod tests {
         let (_server, server_writer) = active_server_writer(&runtime_writer);
         server_writer.set_server_public_ip(Ipv4Addr::new(203, 0, 113, 9));
         runtime_writer.set_fallback_public_ip(Ipv4Addr::new(198, 51, 100, 2));
-        runtime_writer.set_nat_mapped_ports(Some(45000), Some(46000));
+        runtime_writer.set_nat_mapped_ports(
+            NatPortGrant::new(45000, None),
+            NatPortGrant::new(46000, None),
+        );
         runtime_writer.set_peer_confirmed_udp_port(51000);
 
         assert_eq!(runtime.retire(), ReachabilityUpdate::Changed);
@@ -531,7 +754,7 @@ mod tests {
         let (_runtime, runtime_writer) = runtime_writer(&authority);
         let (_server, server_writer) = active_server_writer(&runtime_writer);
         server_writer.set_server_public_ip(Ipv4Addr::new(192, 0, 2, 5));
-        runtime_writer.set_nat_mapped_ports(None, Some(40000));
+        runtime_writer.set_nat_mapped_ports(None, NatPortGrant::new(40000, None));
         assert_eq!(b.get(), Some(Ipv4Addr::new(192, 0, 2, 5)));
         assert_eq!(b.advertised_udp_port(4672), 40000);
     }
@@ -541,12 +764,18 @@ mod tests {
         let (authority, reachability) = reachability_fixture();
         let (_runtime, runtime_writer) = runtime_writer(&authority);
         runtime_writer.set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 5));
-        runtime_writer.set_nat_mapped_ports(Some(45000), Some(46000));
+        runtime_writer.set_nat_mapped_ports(
+            NatPortGrant::new(45000, None),
+            NatPortGrant::new(46000, None),
+        );
         let before = reachability.snapshot();
 
         let (_server, server_writer) = active_server_writer(&runtime_writer);
         server_writer.set_server_public_ip(Ipv4Addr::new(198, 51, 100, 9));
-        runtime_writer.set_nat_mapped_ports(Some(55000), Some(56000));
+        runtime_writer.set_nat_mapped_ports(
+            NatPortGrant::new(55000, None),
+            NatPortGrant::new(56000, None),
+        );
 
         assert_eq!(before.public_ip(), Some(Ipv4Addr::new(192, 0, 2, 5)));
         assert_eq!(before.advertised_tcp_port(4662), 45000);
@@ -561,10 +790,13 @@ mod tests {
     fn advertised_port_pairs_come_from_one_snapshot() {
         let (authority, reachability) = reachability_fixture();
         let (_runtime, writer) = runtime_writer(&authority);
-        writer.set_nat_mapped_ports(Some(45000), Some(46000));
+        writer.set_nat_mapped_ports(
+            NatPortGrant::new(45000, None),
+            NatPortGrant::new(46000, None),
+        );
         let before = reachability.snapshot();
 
-        writer.set_nat_mapped_ports(Some(55000), None);
+        writer.set_nat_mapped_ports(NatPortGrant::new(55000, None), None);
 
         assert_eq!(
             before.advertised_ports(4662, 4672),
@@ -595,7 +827,10 @@ mod tests {
         let mut second_lease = authority.begin_runtime();
         let second_writer = second_lease.writer();
         assert_eq!(
-            second_writer.set_nat_mapped_ports(Some(45_000), Some(46_000)),
+            second_writer.set_nat_mapped_ports(
+                NatPortGrant::new(45_000, None),
+                NatPortGrant::new(46_000, None)
+            ),
             ReachabilityUpdate::Changed
         );
         assert_eq!(

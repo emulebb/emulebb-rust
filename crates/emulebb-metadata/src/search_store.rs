@@ -6,7 +6,8 @@ use crate::{
     MetadataContentObservationReceipt,
     search_model::{
         MetadataSearchData, MetadataSearchProjection, MetadataSearchResultObservation,
-        MetadataSearchResultSummary, MetadataSearchSpec,
+        MetadataSearchResultSummary, MetadataSearchSpec, MetadataSearchStatus,
+        MetadataSearchTransition,
     },
     text::normalize_search_text,
 };
@@ -24,32 +25,9 @@ impl super::MetadataStore {
     /// Allocate a never-reused session identity and commit its initial contents.
     /// Failed transactions publish neither the record nor its identity.
     pub fn create_search(&self, search: &MetadataSearchData) -> Result<i64> {
-        Ok(self.write_search(None, search, &[])?.0)
-    }
-
-    /// Commit a header transition and resolve only the supplied vote hashes.
-    /// Membership and cardinality use the same transaction as the status write.
-    pub fn transition_search(
-        &self,
-        id: i64,
-        search: &MetadataSearchData,
-        incoming_hashes: &[String],
-    ) -> Result<crate::MetadataSearchTransitionReceipt> {
-        ensure!(id > 0, "search id must be positive");
-        Ok(self.write_search(Some(id), search, incoming_hashes)?.1)
-    }
-
-    fn write_search(
-        &self,
-        id: Option<i64>,
-        search: &MetadataSearchData,
-        incoming_hashes: &[String],
-    ) -> Result<(i64, crate::MetadataSearchTransitionReceipt)> {
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
-        if id.is_none()
-            && let Some(parent) = search.parent_search_id
-        {
+        if let Some(parent) = search.parent_search_id {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM search_sessions WHERE id=?1)",
                 [parent],
@@ -59,73 +37,78 @@ impl super::MetadataStore {
                 return Err(crate::MissingSearchParent.into());
             }
         }
-        // WHY: allocation and updates share the body writer, but a missing
-        // update ID must never recreate a deleted session. The statement's
-        // existence predicate and mutation belong to one SQLite snapshot.
-        let (session_id, result_count): (i64, i64) = tx
-            .query_row(
-                r#"
+        let id = tx.query_row(
+            r#"
             INSERT INTO search_sessions(
-                id, query, normalized_query, requested_method, resolved_method,
+                query, normalized_query, requested_method, resolved_method,
                 file_type_filter, extension_filter, min_size_bytes, max_size_bytes,
                 min_availability, min_complete_sources, min_bitrate_kbps,
                 min_length_seconds, codec_filter, title_filter, album_filter,
                 artist_filter, status, status_reason, created_at_s, updated_at_s,
                 completed_at_s, parent_search_id
             )
-            SELECT
+            VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
-            WHERE ?1 IS NULL OR EXISTS (SELECT 1 FROM search_sessions WHERE id = ?1)
-            ON CONFLICT(id) DO UPDATE SET
-                query = excluded.query,
-                normalized_query = excluded.normalized_query,
-                requested_method = excluded.requested_method,
-                resolved_method = excluded.resolved_method,
-                file_type_filter = excluded.file_type_filter,
-                extension_filter = excluded.extension_filter,
-                min_size_bytes = excluded.min_size_bytes,
-                max_size_bytes = excluded.max_size_bytes,
-                min_availability = excluded.min_availability,
-                min_complete_sources = excluded.min_complete_sources,
-                min_bitrate_kbps = excluded.min_bitrate_kbps,
-                min_length_seconds = excluded.min_length_seconds,
-                codec_filter = excluded.codec_filter,
-                title_filter = excluded.title_filter,
-                album_filter = excluded.album_filter,
-                artist_filter = excluded.artist_filter,
-                status = excluded.status,
-                status_reason = excluded.status_reason,
-                updated_at_s = excluded.updated_at_s,
-                completed_at_s = excluded.completed_at_s
-            RETURNING id,result_count
+                ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
+            )
+            RETURNING id
             "#,
+            params![
+                search.spec.query,
+                search.normalized_query,
+                search.spec.method,
+                search.resolved_method,
+                search.spec.file_type,
+                search.spec.extension,
+                encode_optional_u64(search.spec.min_size_bytes),
+                encode_optional_u64(search.spec.max_size_bytes),
+                search.spec.min_availability.map(i64::from),
+                search.spec.min_complete_sources.map(i64::from),
+                search.spec.min_bitrate_kbps.map(i64::from),
+                search.spec.min_length_seconds.map(i64::from),
+                search.spec.codec,
+                search.spec.title,
+                search.spec.album,
+                search.spec.artist,
+                search.status,
+                search.status_reason,
+                search.created_at_s,
+                search.updated_at_s,
+                search.completed_at_s,
+                search.parent_search_id,
+            ],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Commit lifecycle state and resolve vote hashes in one SQL transaction.
+    pub fn transition_search(
+        &self,
+        id: i64,
+        change: &MetadataSearchTransition,
+        incoming_hashes: &[String],
+    ) -> Result<crate::MetadataSearchTransitionReceipt> {
+        ensure!(id > 0, "search id must be positive");
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        let result_count: i64 = tx
+            .query_row(
+                "UPDATE search_sessions
+             SET status=?2, status_reason=?3, resolved_method=coalesce(?4,resolved_method),
+                 updated_at_s=?5, completed_at_s=?6
+             WHERE id=?1 RETURNING result_count",
                 params![
                     id,
-                    search.spec.query,
-                    search.normalized_query,
-                    search.spec.method,
-                    search.resolved_method,
-                    search.spec.file_type,
-                    search.spec.extension,
-                    encode_optional_u64(search.spec.min_size_bytes),
-                    encode_optional_u64(search.spec.max_size_bytes),
-                    search.spec.min_availability.map(i64::from),
-                    search.spec.min_complete_sources.map(i64::from),
-                    search.spec.min_bitrate_kbps.map(i64::from),
-                    search.spec.min_length_seconds.map(i64::from),
-                    search.spec.codec,
-                    search.spec.title,
-                    search.spec.album,
-                    search.spec.artist,
-                    search.status,
-                    search.status_reason,
-                    search.created_at_s,
-                    search.updated_at_s,
-                    search.completed_at_s,
-                    search.parent_search_id,
+                    change.status.as_str(),
+                    change.status_reason,
+                    change.resolved_method.map(|method| method.as_str()),
+                    change.updated_at_s,
+                    (change.status == MetadataSearchStatus::Completed)
+                        .then_some(change.updated_at_s),
                 ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()?
             .context("search no longer exists")?;
@@ -135,8 +118,7 @@ impl super::MetadataStore {
             for hash in incoming_hashes {
                 ensure!(hash.len() == 32, "invalid vote hash length");
                 let bytes = data_encoding::HEXLOWER_PERMISSIVE.decode(hash.as_bytes())?;
-                let accepted: bool =
-                    statement.query_row(params![session_id, bytes], |row| row.get(0))?;
+                let accepted: bool = statement.query_row(params![id, bytes], |row| row.get(0))?;
                 if accepted {
                     accepted_hashes.push(hash.clone());
                 }
@@ -144,13 +126,10 @@ impl super::MetadataStore {
         }
         let result_count = result_count.try_into()?;
         tx.commit()?;
-        Ok((
-            session_id,
-            crate::MetadataSearchTransitionReceipt {
-                result_count,
-                accepted_hashes,
-            },
-        ))
+        Ok(crate::MetadataSearchTransitionReceipt {
+            result_count,
+            accepted_hashes,
+        })
     }
 
     /// End collecting sessions once at process startup, without loading history.

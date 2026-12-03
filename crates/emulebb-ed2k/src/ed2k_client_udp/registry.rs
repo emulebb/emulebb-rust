@@ -6,20 +6,48 @@ use std::time::{Duration, Instant};
 
 use emulebb_kad_proto::Ed2kHash;
 
+/// How long a sent reask stays eligible for a reply.
+pub(super) const REASK_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Local physical availability and the corresponding nonzero wire part count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReaskPartStatusSnapshot {
+    pub physical_parts: Vec<bool>,
+    pub wire_part_count: usize,
+}
+
+impl ReaskPartStatusSnapshot {
+    pub(crate) fn new(file_size: Option<u64>, physical_parts: &[bool]) -> Self {
+        Self {
+            physical_parts: physical_parts.to_vec(),
+            wire_part_count: file_size.map_or(physical_parts.len(), |size| {
+                usize::from(crate::ed2k_transfer::ed2k_part_count(size))
+            }),
+        }
+    }
+}
+
 /// One outstanding reask awaiting a reply, keyed by the source's UDP endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingReask {
     pub file_hash: Ed2kHash,
     pub sent_at: Instant,
+    /// Negotiated source version at send time, which determines the ACK shape.
+    pub peer_udp_version: u8,
     /// Our part-status snapshot from the exact request. It supplies both the
     /// expected V4 ACK part count and the local side of the usefulness verdict.
-    pub request_part_status: Option<Vec<bool>>,
+    pub request_part_status: Option<ReaskPartStatusSnapshot>,
+}
+
+impl PendingReask {
+    pub(super) fn is_expired(&self, now: Instant, timeout: Duration) -> bool {
+        now.saturating_duration_since(self.sent_at) > timeout
+    }
 }
 
 /// Anti-spoof correlation gate for client-UDP reask replies (eMuleBB
-/// `m_bUDPPending` + `GetDownloadClientByIP_UDP`): a reply
-/// (`OP_REASKACK`/`OP_QUEUEFULL`/`OP_FILENOTFOUND`) is accepted only when a reask
-/// to that `(ip, udp_port)` is outstanding; unsolicited replies are dropped.
+/// `m_bUDPPending`): a reply must match a pending reask at the registered route
+/// selected by the service.
 #[derive(Debug, Default)]
 pub(crate) struct ReaskPendingRegistry {
     pending: HashMap<(Ipv4Addr, u16), PendingReask>,
@@ -39,7 +67,8 @@ impl ReaskPendingRegistry {
         ip: Ipv4Addr,
         udp_port: u16,
         file_hash: Ed2kHash,
-        request_part_status: Option<Vec<bool>>,
+        peer_udp_version: u8,
+        request_part_status: Option<ReaskPartStatusSnapshot>,
         now: Instant,
     ) {
         self.pending.insert(
@@ -47,6 +76,7 @@ impl ReaskPendingRegistry {
             PendingReask {
                 file_hash,
                 sent_at: now,
+                peer_udp_version,
                 request_part_status,
             },
         );
@@ -76,7 +106,7 @@ impl ReaskPendingRegistry {
         let expired: Vec<(Ipv4Addr, u16)> = self
             .pending
             .iter()
-            .filter(|(_, reask)| now.saturating_duration_since(reask.sent_at) > timeout)
+            .filter(|(_, reask)| reask.is_expired(now, timeout))
             .map(|(endpoint, _)| *endpoint)
             .collect();
         expired
@@ -113,11 +143,12 @@ mod tests {
         // Unsolicited reply (no pending reask) -> dropped.
         assert!(registry.take_reply(ip, 4672).is_none());
         // After marking a reask outstanding, the matching reply is accepted once.
-        registry.mark_sent(ip, 4672, hash(), Some(vec![true, false, true]), now);
+        let snapshot = ReaskPartStatusSnapshot::new(None, &[true, false, true]);
+        registry.mark_sent(ip, 4672, hash(), 4, Some(snapshot.clone()), now);
         assert!(registry.is_pending(ip, 4672));
         let accepted = registry.take_reply(ip, 4672).expect("pending reply");
         assert_eq!(accepted.file_hash, hash());
-        assert_eq!(accepted.request_part_status, Some(vec![true, false, true]));
+        assert_eq!(accepted.request_part_status, Some(snapshot));
         // A second reply for the same endpoint is now unsolicited.
         assert!(registry.take_reply(ip, 4672).is_none());
         assert_eq!(registry.len(), 0);
@@ -128,7 +159,7 @@ mod tests {
         let mut registry = ReaskPendingRegistry::new();
         let ip = Ipv4Addr::new(203, 0, 113, 8);
         let start = Instant::now();
-        registry.mark_sent(ip, 5000, hash(), None, start);
+        registry.mark_sent(ip, 5000, hash(), 4, None, start);
         // Not yet timed out.
         assert!(
             registry

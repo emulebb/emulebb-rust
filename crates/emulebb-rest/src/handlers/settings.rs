@@ -16,9 +16,9 @@ fn response(reply: LibraryReply<SettingsSnapshot>) -> Response {
 }
 fn invalid(error: &SettingsError) -> Response {
     let (status, code) = if *error == SettingsError::DocumentTooLarge {
-        (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE")
+        (StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::PayloadTooLarge)
     } else {
-        (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT")
+        (StatusCode::BAD_REQUEST, ErrorCode::InvalidArgument)
     };
     let details = match error {
         SettingsError::Validation(issues) => json!({"issues": issues}),
@@ -31,14 +31,14 @@ fn failure(error: anyhow::Error) -> Response {
         Some(SettingsMutationError::Invalid(error)) => invalid(error),
         Some(SettingsMutationError::Conflict { actual }) => api_error_with_details(
             StatusCode::CONFLICT,
-            "SETTINGS_CONFLICT",
+            ErrorCode::SettingsConflict,
             "Saved settings changed; read the latest revision.",
             json!({"actualRevision": actual}),
         )
         .into_response(),
         Some(SettingsMutationError::RevisionExhausted) => api_error(
             StatusCode::CONFLICT,
-            "SETTINGS_REVISION_EXHAUSTED",
+            ErrorCode::SettingsRevisionExhausted,
             "Saved settings revision is exhausted.",
         )
         .into_response(),
