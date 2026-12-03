@@ -79,7 +79,9 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
                                  if "assemble-rust-android-apk-evidence-ci" in step.get("run", ""))
                 assembler["working-directory"] = "emulebb-image-build"
             elif mutation == "apk-pin":
-                workflow["env"]["EMULEBB_APK_BUILD_REF"] = "b" * 40
+                producer = next(step for step in workflow["jobs"]["assemble-candidate"]["steps"]
+                                if step.get("with", {}).get("path") == "emulebb-apk-build")
+                producer["with"]["ref"] = "${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}"
             elif mutation == "authority":
                 workflow["env"].pop("EMULEBB_APK_BUILD_REF")
             else:

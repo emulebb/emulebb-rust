@@ -48,8 +48,8 @@ env:
   PCPNATPMP_ROOT: ${{ github.workspace }}/repos/emulebb-libpcpnatpmp
   LIBRARY_FILES: ${{ inputs.library_files || '50000' }}
   BUILDER_REF: f1545a3ccc8ab7be2bca346087a916d56bb9218b
-  HARNESS_REF: 0d6c629ae36c98b507f2567f101d447fa8dc55db
-  TOOLING_REF: 9e607eed05f67c663c655cb6c0e0b075a099342a
+  HARNESS_REF: 584a74de4fbb96eac3b1f09a27b6a73cb729fd20
+  TOOLING_REF: c19ce203d8ea150472dea7cb268ac4fc506af306
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
 

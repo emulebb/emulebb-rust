@@ -1813,8 +1813,20 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         errors.append("APK runtime qualification must use the single prepared version code")
     assembly_steps = assemble.get("steps", [])
     apk_assembly = [step for step in assembly_steps if "assemble-rust-android-apk-evidence-ci" in step.get("run", "")]
-    if (authorities.get("EMULEBB_RELEASE_VALIDATOR_REF") != authorities.get("EMULEBB_APK_BUILD_REF")
-            or len(apk_assembly) != 1 or apk_assembly[0].get("working-directory") != "emulebb-build"):
+    apk_producer = [step for step in assembly_steps if step.get("with", {}).get("path") == "emulebb-apk-build"]
+    nightly_only = "${{ inputs.channel == 'nightly' }}"
+    # WHY: runtime receipt assembly verifies the executing Builder against the
+    # signed APK producer. Candidate validation has its own pinned reader.
+    if (len(apk_producer) != 1 or len(apk_assembly) != 1
+            or not apk_producer[0].get("uses", "").startswith("actions/checkout@")
+            or apk_producer[0].get("with") != {
+                "repository": "emulebb/emulebb-build", "ref": "${{ env.EMULEBB_APK_BUILD_REF }}",
+                "path": "emulebb-apk-build", "persist-credentials": False,
+            }
+            or apk_producer[0].get("if") != nightly_only
+            or apk_assembly[0].get("if") != nightly_only
+            or apk_assembly[0].get("working-directory") != "emulebb-apk-build"
+            or assembly_steps.index(apk_producer[0]) >= assembly_steps.index(apk_assembly[0])):
         errors.append("APK runtime evidence assembly must run from the exact signed APK producer revision")
     for name in ("assemble-candidate", "publish-image", "publish-native"):
         steps = jobs.get(name, {}).get("steps", [])
