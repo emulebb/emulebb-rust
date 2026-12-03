@@ -259,7 +259,10 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
 }
 
 #[tokio::test]
-async fn legacy_kad_udp_ack_cannot_consume_a_reserved_tcp_callback() {
+async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof() {
+    use emulebb_ed2k::networking::{EgressBinding, EgressRoute};
+    use emulebb_kad_proto::FirewalledReq;
+
     let root = unique_runtime_dir("kad-tcp-proof-transport");
     let config = KadLocalStoreConfig::default();
     let network = test_network_config_with_store(&root, config, SnoopQueueConfig::default());
@@ -272,11 +275,33 @@ async fn legacy_kad_udp_ack_cannot_consume_a_reserved_tcp_callback() {
     })
     .await
     .unwrap();
-    let peer = UdpSocket::bind(bind_addr).await.unwrap();
-    let helper = peer.local_addr().unwrap();
+    let helper_ip = Ipv4Addr::new(127, 0, 0, 2);
+    let legacy = DhtNode::new(DhtConfig {
+        bind_addr: Some(SocketAddr::from((helper_ip, 0))),
+        obfuscation_enabled: false,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    let helper = legacy.bind_addr().unwrap();
     let dht_addr = dht.bind_addr().unwrap();
+    let helper_listener = TcpListener::bind((helper_ip, 0)).await.unwrap();
+    let helper_tcp_port = helper_listener.local_addr().unwrap().port();
+    dht.add_contact(emulebb_kad_routing::Contact::new(
+        legacy.own_id(),
+        helper_ip,
+        helper.port(),
+        helper_tcp_port,
+        6,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(dht.firewall_check_helpers(4).await.len(), 1);
+    assert!(dht.tcp_firewall_check_helpers(4).await.is_empty());
     let mut inbound = dht.subscribe_packets();
+    let mut legacy_inbound = legacy.subscribe_packets();
     let dht_task = dht.start();
+    let legacy_task = legacy.start();
     let mut firewall = KadFirewallState::default();
     let now = Utc::now();
     firewall.begin_tcp_recheck(now);
@@ -301,22 +326,80 @@ async fn legacy_kad_udp_ack_cannot_consume_a_reserved_tcp_callback() {
         reask_handle: Arc::clone(&core.ed2k_reask_handle),
         network,
     };
-    let ack = KadPacket::FirewalledAckRes.encode().unwrap();
-    peer.send_to(&ack, dht_addr).await.unwrap();
-    let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+    let tcp_port = runtime.ed2k_listener.local_addr().unwrap().port();
+    // Drive the historical wire exchange without adding a production
+    // requester. The helper uses the real legacy responder.
+    runtime
+        .dht
+        .send_packet(
+            helper,
+            &KadPacket::FirewalledReq(FirewalledReq { tcp_port }),
+        )
+        .await
+        .unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(3), legacy_inbound.recv())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(received.from, helper);
-    assert!(matches!(received.packet, KadPacket::FirewalledAckRes));
-    handle_kad_local_store_packet(&runtime, received, &mut tokio::task::JoinSet::new())
-        .await
-        .unwrap();
+    assert_eq!(request.from, dht_addr);
+    let KadPacket::FirewalledReq(probe) = &request.packet else {
+        panic!("expected legacy TCP firewall request");
+    };
+    spawn_kad_firewalled_response(
+        legacy,
+        EgressBinding::new(helper_ip, EgressRoute::DirectSystemRoute),
+        runtime.reachability.clone(),
+        Arc::new(Mutex::new(KadFirewallState::default())),
+        helper_tcp_port,
+        request.reply_target(),
+        probe.tcp_port,
+    );
+    let (mut connection, accepted_from) =
+        tokio::time::timeout(Duration::from_secs(3), runtime.ed2k_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(accepted_from.ip(), helper.ip());
+    use tokio::io::AsyncReadExt;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), connection.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "the legacy connection closes without a TCP acknowledgement"
+    );
+    let mut links = JoinSet::new();
+    let mut reported_at = None;
+    for expect_open_ack in [false, true] {
+        let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.from, helper);
+        assert!(if expect_open_ack {
+            matches!(received.packet, KadPacket::FirewalledAckRes)
+        } else {
+            matches!(received.packet, KadPacket::FirewalledRes(_))
+        });
+        handle_kad_local_store_packet(&runtime, received, &mut links)
+            .await
+            .unwrap();
+        if !expect_open_ack {
+            reported_at = runtime
+                .kad_firewall
+                .lock()
+                .await
+                .last_tcp_check_completed_at;
+        }
+    }
     let mut firewall = runtime.kad_firewall.lock().await;
     assert_eq!(firewall.tcp_firewalled(), None);
-    assert!(firewall.last_tcp_check_completed_at.is_none());
+    assert!(reported_at.is_some());
+    assert_eq!(firewall.last_tcp_check_completed_at, reported_at);
     assert!(firewall.record_tcp_open_ack(helper.ip(), Utc::now()));
     dht_task.abort();
+    legacy_task.abort();
 }
 
 #[tokio::test]
