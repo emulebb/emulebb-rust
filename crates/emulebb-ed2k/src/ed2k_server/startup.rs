@@ -349,9 +349,15 @@ pub(super) fn encode_udp_source_request_batch(
     server: &ResolvedServerEntry,
     targets: &[Ed2kUdpSourceRequestTarget],
 ) -> Option<EncodedUdpSourceRequestBatch> {
-    let use_getsources2 = server.entry.udp_flags & SERVER_UDP_FLAG_EXT_GETSOURCES2 != 0;
+    let supports_sizes = server.entry.udp_flags & SERVER_UDP_FLAG_EXT_GETSOURCES2 != 0;
     let supports_batching = server.entry.udp_flags & SERVER_UDP_FLAG_EXT_GETSOURCES != 0;
     let supports_large_files = server.entry.udp_flags & SERVER_UDP_FLAG_LARGEFILES != 0;
+    let mut targets = targets
+        .iter()
+        .filter(|target| supports_large_files || target.file_size <= ED2K_LEGACY_FILE_SIZE_MAX)
+        .peekable();
+    let first_target = targets.peek()?;
+    let use_getsources2 = supports_sizes && first_target.file_size != 0;
     let opcode = if use_getsources2 {
         OP_GLOBGETSOURCES2
     } else {
@@ -362,6 +368,11 @@ pub(super) fn encode_udp_source_request_batch(
     let mut included_large_files = 0usize;
 
     for target in targets {
+        // WHY: Every 0x94 record needs a size. Use 0x9A for the unknown-size
+        // run and leave the next run to the paced walk's next datagram.
+        if supports_sizes && (target.file_size != 0) != use_getsources2 {
+            break;
+        }
         if is_udp_source_request_batch_full(
             use_getsources2,
             supports_batching,
@@ -371,9 +382,6 @@ pub(super) fn encode_udp_source_request_batch(
             break;
         }
         let is_large_file = target.file_size > ED2K_LEGACY_FILE_SIZE_MAX;
-        if is_large_file && !supports_large_files {
-            continue;
-        }
         if use_getsources2 {
             payload.extend_from_slice(&encode_source_request(target.file_hash, target.file_size));
             if is_large_file {

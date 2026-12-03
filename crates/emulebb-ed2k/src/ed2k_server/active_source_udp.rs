@@ -776,6 +776,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn udp_source_walk_uses_hash_only_datagram_for_unknown_size() {
+        use super::super::{
+            OP_EDONKEYPROT, OP_GLOBGETSOURCES, OP_GLOBGETSOURCES2, SERVER_UDP_FLAG_EXT_GETSOURCES,
+            SERVER_UDP_FLAG_EXT_GETSOURCES2,
+        };
+        use crate::config::Ed2kServerEntry;
+        use tokio::net::UdpSocket;
+
+        let ip = crate::test_bind_ip();
+        let server = UdpSocket::bind((ip, 0)).await.unwrap();
+        let config = Ed2kRuntimeConfig {
+            server_entries: vec![Ed2kServerEntry {
+                host: ip.to_string(),
+                port: server.local_addr().unwrap().port() - 4,
+                udp_flags: SERVER_UDP_FLAG_EXT_GETSOURCES
+                    | SERVER_UDP_FLAG_EXT_GETSOURCES2
+                    | SERVER_UDP_FLAG_LARGEFILES,
+                ..Ed2kServerEntry::default()
+            }],
+            ..Ed2kRuntimeConfig::default()
+        };
+        let unknown = Ed2kHash([1; 16]);
+        let small = Ed2kHash([2; 16]);
+        let large = Ed2kHash([3; 16]);
+        let large_size = ED2K_LEGACY_FILE_SIZE_MAX + 1;
+        let targets =
+            [(unknown, 0), (small, 1024), (large, large_size)].map(|(file_hash, file_size)| {
+                Ed2kUdpSourceBatchTarget {
+                    file_hash,
+                    file_size,
+                }
+            });
+        let cancel = CancellationToken::new();
+        let mut sent = Vec::new();
+        let search = search_source_udp_server_batches(
+            Ed2kUdpSourceBatchSearchOptions {
+                bind_ip: ip,
+                config: &config,
+                preferred_endpoint: None,
+                excluded_endpoint: None,
+                dead_server_endpoints: &[],
+                max_attempts: 1,
+                targets: &targets,
+                last_sent_at: None,
+                timeout: Duration::from_secs(1),
+                cancel: &cancel,
+            },
+            |hashes, _| sent.push(hashes.to_vec()),
+        );
+        let receive = async {
+            let mut sized = Vec::from(small.0);
+            sized.extend(1024u32.to_le_bytes());
+            sized.extend(large.0);
+            sized.extend(0u32.to_le_bytes());
+            sized.extend(large_size.to_le_bytes());
+            let mut packet = [0; 128];
+            for (opcode, expected, hashes) in [
+                (OP_GLOBGETSOURCES, unknown.0.as_slice(), &targets[..1]),
+                (OP_GLOBGETSOURCES2, sized.as_slice(), &targets[1..]),
+            ] {
+                let (len, from) = server.recv_from(&mut packet).await.unwrap();
+                assert_eq!(&packet[..2], &[OP_EDONKEYPROT, opcode]);
+                assert_eq!(&packet[2..len], expected);
+                for target in hashes {
+                    let mut reply = vec![OP_EDONKEYPROT, OP_GLOBFOUNDSOURCES];
+                    reply.extend(target.file_hash.0);
+                    reply.extend([1, 10, 20, 30, 40]);
+                    reply.extend(4662u16.to_le_bytes());
+                    server.send_to(&reply, from).await.unwrap();
+                }
+            }
+        };
+        let (results, ()) = tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::join!(search, receive)
+        })
+        .await
+        .unwrap();
+        let results = results.unwrap();
+        assert_eq!(sent, [vec![unknown], vec![small, large]]);
+        assert_eq!(results.len(), targets.len());
+        assert_eq!(results[&unknown][0].request_opcode, OP_GLOBGETSOURCES);
+        for hash in [small, large] {
+            assert_eq!(results[&hash][0].request_opcode, OP_GLOBGETSOURCES2);
+        }
+    }
+
+    #[tokio::test]
     async fn mixed_udp_source_batch_accepts_only_hashes_sent_to_each_server() {
         use super::super::{
             OP_EDONKEYPROT, OP_GLOBGETSOURCES, OP_GLOBGETSOURCES2, SERVER_UDP_FLAG_EXT_GETSOURCES,
