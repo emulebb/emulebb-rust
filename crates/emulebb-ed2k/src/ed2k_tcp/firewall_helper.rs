@@ -23,8 +23,7 @@ use super::{
     OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_FWCHECKUDPREQ, OP_HELLO, OP_HELLOANSWER,
     OP_KAD_FWTCPCHECK_ACK, OP_PUBLICKEY, OP_SECIDENTSTATE, OP_SIGNATURE, begin_secure_ident_probe,
     decode_public_key_payload, decode_secident_state, encode_emule_info_answer,
-    encode_hello_request, encode_packet, encode_secident_state, random_nonzero_u32,
-    reply_with_firewall_udp, try_send_secure_ident_signature,
+    encode_hello_request, encode_packet, reply_with_firewall_udp, try_send_secure_ident_signature,
 };
 
 /// Immutable session metadata shared by one outgoing TCP helper exchange.
@@ -140,7 +139,7 @@ async fn handle_firewall_helper_packet(
                 .with_context(|| {
                     format!("failed to send OP_HELLOANSWER to {}", context.helper_addr)
                 })?;
-            if hello_profile.supports_secure_ident && !peer_secure_ident.requested_peer_key {
+            if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
                 let request = begin_secure_ident_probe(peer_secure_ident);
                 transport
                     .write_all_diagnostic(
@@ -162,7 +161,7 @@ async fn handle_firewall_helper_packet(
             let hello_profile = decode_hello_answer_profile(&packet.payload)?;
             *kad_capable =
                 Some(hello_profile.kad_version >= 6 && hello_profile.identity.kad_port != 0);
-            if hello_profile.supports_secure_ident && !peer_secure_ident.requested_peer_key {
+            if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
                 let request = begin_secure_ident_probe(peer_secure_ident);
                 transport
                     .write_all_diagnostic(
@@ -228,16 +227,9 @@ async fn handle_firewall_helper_packet(
             )
             .await?
                 && state == ED2K_SECURE_IDENT_SIGNATURE_NEEDED
-                && !peer_secure_ident.requested_peer_key
+                && peer_secure_ident.challenge_for.is_none()
             {
-                let challenge_for = random_nonzero_u32();
-                peer_secure_ident.challenge_for = Some(challenge_for);
-                peer_secure_ident.pending_signature = true;
-                peer_secure_ident.requested_peer_key = true;
-                let request = encode_secident_state(
-                    ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED,
-                    challenge_for,
-                );
+                let request = begin_secure_ident_probe(peer_secure_ident);
                 transport
                     .write_all_diagnostic(
                         "udp_firewall_check",

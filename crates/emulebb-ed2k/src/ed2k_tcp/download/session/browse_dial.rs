@@ -219,6 +219,7 @@ async fn drive_browse(
                     remote,
                     options.secure_ident,
                     &mut session,
+                    runtime,
                     &packet.payload,
                 )
                 .await?;
@@ -287,9 +288,13 @@ async fn drive_browse(
         }
         if session.hello_complete
             && session.remote_supports_secure_ident
-            && !session.peer_secure_ident.requested_peer_key
+            && session.peer_secure_ident.challenge_for.is_none()
         {
-            let challenge = begin_secure_ident_probe(&mut session.peer_secure_ident);
+            let challenge = begin_persisted_secure_ident_probe(
+                &mut session.peer_secure_ident,
+                runtime,
+                session.peer_user_hash,
+            );
             dispatcher
                 .write_all_diagnostic(FLOW, remote, "secure_ident_probe", &challenge)
                 .await?;

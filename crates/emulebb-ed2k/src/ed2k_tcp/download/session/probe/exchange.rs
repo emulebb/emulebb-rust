@@ -144,8 +144,13 @@ pub(super) async fn exchange_probe(
                     Some(&connection),
                 );
                 state.extended_requests = extended_requests;
-                if profile.supports_secure_ident && !state.peer_secure_ident.requested_peer_key {
-                    let challenge = begin_secure_ident_probe(&mut state.peer_secure_ident);
+                if profile.supports_secure_ident && state.peer_secure_ident.challenge_for.is_none()
+                {
+                    let challenge = begin_persisted_secure_ident_probe(
+                        &mut state.peer_secure_ident,
+                        runtime,
+                        state.peer_user_hash,
+                    );
                     transport
                         .write_all_diagnostic(
                             "source_probe",
@@ -165,6 +170,7 @@ pub(super) async fn exchange_probe(
                     peer_addr,
                     options.secure_ident,
                     &mut state,
+                    runtime,
                     &packet.payload,
                 )
                 .await?

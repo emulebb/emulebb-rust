@@ -6,7 +6,7 @@ use emulebb_kad_proto::Ed2kHash;
 use crate::{
     ed2k_tcp::{
         Ed2kFileIdentifier, Ed2kHashsetRequestOptions, Ed2kSecureIdent, Ed2kTransport,
-        PeerSourceExchangeRequest, begin_secure_ident_probe,
+        PeerSourceExchangeRequest, begin_persisted_secure_ident_probe,
         codec::{FilenameRequestExtension, encode_multipacket_source_request},
         dump_ed2k_tcp_download_meta, encode_aich_file_hash_request, encode_hashset_request,
         encode_hashset_request2, encode_multipacket_ext2_request, encode_multipacket_request,
@@ -51,7 +51,11 @@ pub(super) async fn advance_download_startup(step: DownloadStartupStep<'_>) -> R
         && !session_state.secure_ident_started
         && session_state.remote_supports_secure_ident
     {
-        let secure_ident_probe = begin_secure_ident_probe(&mut session_state.peer_secure_ident);
+        let secure_ident_probe = begin_persisted_secure_ident_probe(
+            &mut session_state.peer_secure_ident,
+            transfer_runtime,
+            session_state.peer_user_hash,
+        );
         transport
             .write_all_diagnostic(
                 "native_download",

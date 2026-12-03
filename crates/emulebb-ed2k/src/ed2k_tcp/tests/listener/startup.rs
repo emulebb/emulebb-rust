@@ -184,6 +184,7 @@ async fn accepted_connection_verifies_secure_ident_v2_against_its_local_address(
 
 #[tokio::test]
 async fn authenticated_peer_retains_old_credits_without_a_transfer() {
+    use crate::ed2k_tcp::ED2K_SECURE_IDENT_SIGNATURE_NEEDED;
     use emulebb_metadata::MetadataStore;
 
     let root = unique_test_dir("reauthenticated-peer-credit-retention");
@@ -217,17 +218,27 @@ async fn authenticated_peer_retains_old_credits_without_a_transfer() {
 
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let endpoint = listener.local_addr().unwrap();
+    let local_ident = listener_secure_ident();
     let server = spawn_single_listener_connection(
         listener,
         test_dht().await,
         Arc::new(RwLock::new(Ed2kServerState::default())),
         Arc::new(Mutex::new(KadFirewallState::default())),
-        listener_secure_ident(),
+        Arc::clone(&local_ident),
         transfer,
         listener_hello_identity(),
     );
     let mut stream = connect_peer_and_exchange_hello(endpoint, peer.clone()).await;
-    complete_peer_secure_ident_with_listener(&mut stream, &ident, None).await;
+    let probe = read_until_opcode(&mut stream, OP_EMULEPROT, OP_SECIDENTSTATE).await;
+    let (state, challenge) = decode_secident_state(&probe[6..]).unwrap();
+    assert_eq!(state, ED2K_SECURE_IDENT_SIGNATURE_NEEDED);
+    let signature = ident
+        .signature_payload_with_challenge_ip(local_ident.public_key_der(), challenge, None)
+        .unwrap();
+    stream
+        .write_all(&encode_packet(OP_EMULEPROT, OP_SIGNATURE, &signature))
+        .await
+        .unwrap();
     close_hello_session(stream).await;
     server.await.unwrap();
 

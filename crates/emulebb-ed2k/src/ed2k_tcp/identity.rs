@@ -18,9 +18,12 @@ use rsa::{
 };
 use sha1::Sha1;
 
+use crate::ed2k_transfer::Ed2kTransferRuntime;
+
 use super::{
-    ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_KEY_BITS, Ed2kHelloIdentity,
-    Ed2kTransport, OP_EMULEPROT, OP_SECIDENTSTATE, OP_SIGNATURE, encode_packet,
+    ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_KEY_BITS,
+    ED2K_SECURE_IDENT_SIGNATURE_NEEDED, Ed2kHelloIdentity, Ed2kTransport, OP_EMULEPROT,
+    OP_SECIDENTSTATE, OP_SIGNATURE, encode_packet,
 };
 
 /// Stock eMule `MAXPUBKEYSIZE` (`ClientCredits.h`): the secure-ident public-key
@@ -183,7 +186,6 @@ pub(super) struct Ed2kPeerSecureIdentState {
     /// `IS_IDENTIFIED`. Credits must only be attributed when this is true.
     pub(super) peer_ident_verified: bool,
     pub(super) verified_user_hash: Option<[u8; 16]>,
-    pub(super) requested_peer_key: bool,
     /// The peer's advertised secure-ident level (`m_bySupportSecIdent`, the
     /// CT_EMULE_MISCOPTIONS1 sub-field / ET_FEATURES low bits). Drives our
     /// outbound signature version: V2 when bit 0 is clear (V2-only peer, e.g. 2),
@@ -524,8 +526,30 @@ pub(super) fn begin_secure_ident_probe(peer_state: &mut Ed2kPeerSecureIdentState
     peer_state.signature_verification_attempt = None;
     peer_state.peer_signature_received = false;
     peer_state.peer_ident_verified = false;
-    peer_state.requested_peer_key = true;
-    encode_secident_state(ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, challenge_for)
+    let state = if let Some(pinned_key) = &peer_state.pinned_public_key {
+        peer_state.peer_public_key = Some(pinned_key.clone());
+        ED2K_SECURE_IDENT_SIGNATURE_NEEDED
+    } else {
+        ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED
+    };
+    encode_secident_state(state, challenge_for)
+}
+
+/// Challenge the bound user hash using its previously verified public key when available.
+pub(super) fn begin_persisted_secure_ident_probe(
+    peer_state: &mut Ed2kPeerSecureIdentState,
+    transfer_runtime: &Ed2kTransferRuntime,
+    user_hash: Option<[u8; 16]>,
+) -> Vec<u8> {
+    if let Some(user_hash) = user_hash {
+        match transfer_runtime.pinned_secure_ident_public_key(user_hash) {
+            Ok(pinned_key) => peer_state.pinned_public_key = pinned_key,
+            Err(error) => tracing::debug!(
+                "failed to load pinned secure-ident pubkey before challenge: {error:#}"
+            ),
+        }
+    }
+    begin_secure_ident_probe(peer_state)
 }
 
 /// Choose the outbound secure-ident signature variant + challenge IP, mirroring
@@ -565,7 +589,11 @@ pub(super) async fn try_send_secure_ident_signature(
     peer_state: &mut Ed2kPeerSecureIdentState,
     flow: &'static str,
 ) -> Result<bool> {
-    let Some(peer_public_key) = peer_state.peer_public_key.as_deref() else {
+    let Some(peer_public_key) = peer_state
+        .pinned_public_key
+        .as_deref()
+        .or(peer_state.peer_public_key.as_deref())
+    else {
         return Ok(false);
     };
     let Some(challenge) = peer_state.peer_challenge_from else {

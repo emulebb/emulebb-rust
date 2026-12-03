@@ -1,4 +1,5 @@
 use super::*;
+use crate::ed2k_tcp::ED2K_SECURE_IDENT_SIGNATURE_NEEDED;
 
 #[tokio::test]
 async fn download_credits_clear_data_and_split_compressed_data_in_wire_units() {
@@ -23,22 +24,36 @@ async fn assert_small_file_download_credit_bytes(use_compression: bool) {
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
     let peer_public_key = test_peer_secure_ident();
+    // Test a fresh peer on the clear route and a persisted pin on the compressed route.
+    if use_compression {
+        assert!(
+            transfer_runtime
+                .bind_verified_secure_ident([0x42; 16], peer_public_key.public_key_der())
+                .unwrap()
+                .accepted()
+        );
+    }
     let local_ident = test_peer_secure_ident();
     let local_public_key = local_ident.public_key_der().to_vec();
     let payload_for_server = payload.clone();
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
 
-        let challenge =
+        let (state, challenge) =
             start_plain_download_session(&mut stream, peer_addr, &peer_public_key).await;
-        stream
-            .write_all(&encode_packet(
-                OP_EMULEPROT,
-                OP_PUBLICKEY,
-                &peer_public_key.public_key_payload().unwrap(),
-            ))
-            .await
-            .unwrap();
+        if use_compression {
+            assert_eq!(state, ED2K_SECURE_IDENT_SIGNATURE_NEEDED);
+        } else {
+            assert_eq!(state, ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED);
+            stream
+                .write_all(&encode_packet(
+                    OP_EMULEPROT,
+                    OP_PUBLICKEY,
+                    &peer_public_key.public_key_payload().unwrap(),
+                ))
+                .await
+                .unwrap();
+        }
         stream
             .write_all(&encode_packet(
                 OP_EMULEPROT,

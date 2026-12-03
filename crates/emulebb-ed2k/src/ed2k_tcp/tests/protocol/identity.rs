@@ -44,7 +44,6 @@ fn secure_ident_probe_requests_key_and_signature() {
     assert_eq!(request_state, ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED);
     assert_ne!(challenge, 0);
     assert_eq!(state.challenge_for, Some(challenge));
-    assert!(state.requested_peer_key);
 }
 
 #[test]

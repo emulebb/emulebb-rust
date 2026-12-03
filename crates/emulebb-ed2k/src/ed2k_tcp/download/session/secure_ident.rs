@@ -11,7 +11,7 @@ use crate::ed2k_tcp::identity::{PeerSecureIdentVerificationOutcome, secure_ident
 use crate::ed2k_tcp::{
     ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_SIGNATURE_NEEDED,
     Ed2kHelloIdentity, Ed2kSecureIdent, Ed2kTransport, OP_EMULEPROT, OP_PUBLICKEY,
-    begin_secure_ident_probe, decode_public_key_payload, decode_secident_state,
+    begin_persisted_secure_ident_probe, decode_public_key_payload, decode_secident_state,
     decode_signature_payload, dump_ed2k_tcp_download_meta, encode_packet,
     try_send_secure_ident_signature, verify_peer_secure_ident_signature,
 };
@@ -29,6 +29,7 @@ pub(super) async fn handle_secident_state(
     peer_addr: SocketAddr,
     secure_ident: &Ed2kSecureIdent,
     session_state: &mut DownloadSessionState,
+    transfer_runtime: &Ed2kTransferRuntime,
     payload: &[u8],
 ) -> Result<()> {
     let (state, challenge) = decode_secident_state(payload)?;
@@ -56,9 +57,13 @@ pub(super) async fn handle_secident_state(
     )
     .await?
         && state == ED2K_SECURE_IDENT_SIGNATURE_NEEDED
-        && !session_state.peer_secure_ident.requested_peer_key
+        && session_state.peer_secure_ident.challenge_for.is_none()
     {
-        let secure_ident_probe = begin_secure_ident_probe(&mut session_state.peer_secure_ident);
+        let secure_ident_probe = begin_persisted_secure_ident_probe(
+            &mut session_state.peer_secure_ident,
+            transfer_runtime,
+            session_state.peer_user_hash,
+        );
         transport
             .write_all_diagnostic(
                 "native_download",
@@ -69,6 +74,14 @@ pub(super) async fn handle_secident_state(
             .await
             .with_context(|| format!("failed to send fallback OP_SECIDENTSTATE to {peer_addr}"))?;
         session_state.secure_ident_started = true;
+        try_send_secure_ident_signature(
+            transport,
+            peer_addr,
+            secure_ident,
+            &mut session_state.peer_secure_ident,
+            "native_download",
+        )
+        .await?;
     }
     Ok(())
 }

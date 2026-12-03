@@ -35,7 +35,7 @@ use super::super::{
     OP_PREVIEWANSWER, OP_PUBLICIP_ANSWER, OP_PUBLICIP_REQ, OP_PUBLICKEY, OP_QUEUERANK,
     OP_QUEUERANKING, OP_REASKCALLBACKTCP, OP_REQFILENAMEANSWER, OP_REQUESTPREVIEW,
     OP_SECIDENTSTATE, OP_SENDINGPART, OP_SENDINGPART_I64, OP_SETREQFILEID, OP_SIGNATURE,
-    PeerUploadDispatch, PeerUploadFacet, SourceExchangePeer, begin_secure_ident_probe,
+    PeerUploadDispatch, PeerUploadFacet, SourceExchangePeer, begin_persisted_secure_ident_probe,
     build_hello_responses_with_share_policy, decode_aich_file_hash_answer,
     decode_aich_recovery_answer_payload, decode_aich_recovery_request_payload,
     decode_answer_sources_payload, decode_answer_sources2_payload, decode_client_message_payload,
@@ -776,9 +776,11 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     session_state.remote_supports_source_exchange = hello_profile.supports_source_exchange;
                     session_state.remote_supports_source_exchange2 = hello_profile.supports_source_exchange2;
                     if hello_profile.supports_secure_ident
-                        && !session_state.peer_secure_ident.requested_peer_key
+                        && session_state.peer_secure_ident.challenge_for.is_none()
                     {
-                        let secure_ident_probe = begin_secure_ident_probe(&mut session_state.peer_secure_ident);
+                        let secure_ident_probe = begin_persisted_secure_ident_probe(
+                            &mut session_state.peer_secure_ident, transfer_runtime, session_state.peer_user_hash,
+                        );
                         transport
                             .write_all_diagnostic(
                                 "native_download",
@@ -854,9 +856,11 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     session_state.remote_supports_source_exchange2 = hello_profile.supports_source_exchange2;
                     if send_initial_requests
                         && hello_profile.supports_secure_ident
-                        && !session_state.peer_secure_ident.requested_peer_key
+                        && session_state.peer_secure_ident.challenge_for.is_none()
                     {
-                        let secure_ident_probe = begin_secure_ident_probe(&mut session_state.peer_secure_ident);
+                        let secure_ident_probe = begin_persisted_secure_ident_probe(
+                            &mut session_state.peer_secure_ident, transfer_runtime, session_state.peer_user_hash,
+                        );
                         transport
                             .write_all_diagnostic(
                                 "native_download",
@@ -968,6 +972,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         peer_addr,
                         secure_ident,
                         &mut session_state,
+                        transfer_runtime,
                         &packet.payload,
                     )
                     .await?;

@@ -15,7 +15,7 @@ use crate::ed2k_transfer::{Ed2kTransferRuntime, Ed2kUploadPeerIdentity};
 
 use super::super::super::dump::dump_ed2k_tcp_listener_meta;
 use super::super::super::identity::{
-    Ed2kPeerSecureIdentState, begin_secure_ident_probe, decode_public_key_payload,
+    Ed2kPeerSecureIdentState, begin_persisted_secure_ident_probe, decode_public_key_payload,
     decode_secident_state, decode_signature_payload, try_send_secure_ident_signature,
     verify_peer_secure_ident_signature,
 };
@@ -32,6 +32,8 @@ pub(super) async fn handle_secident_state(
     peer_addr: SocketAddr,
     secure_ident: &Arc<Ed2kSecureIdent>,
     peer_secure_ident: &mut Ed2kPeerSecureIdentState,
+    transfer_runtime: &Ed2kTransferRuntime,
+    user_hash: Option<[u8; 16]>,
     payload: &[u8],
 ) -> Result<()> {
     let (state, challenge) = decode_secident_state(payload)?;
@@ -64,14 +66,23 @@ pub(super) async fn handle_secident_state(
     )
     .await?
         && state == ED2K_SECURE_IDENT_SIGNATURE_NEEDED
-        && !peer_secure_ident.requested_peer_key
+        && peer_secure_ident.challenge_for.is_none()
     {
-        let request = begin_secure_ident_probe(peer_secure_ident);
+        let request =
+            begin_persisted_secure_ident_probe(peer_secure_ident, transfer_runtime, user_hash);
         peer_secure_ident.pending_signature = true;
         transport
             .write_all_diagnostic("listener", peer_addr, "secure_ident_probe", &request)
             .await
             .with_context(|| format!("failed to send fallback OP_SECIDENTSTATE to {peer_addr}"))?;
+        try_send_secure_ident_signature(
+            transport,
+            peer_addr,
+            secure_ident,
+            peer_secure_ident,
+            "listener",
+        )
+        .await?;
     }
     Ok(())
 }

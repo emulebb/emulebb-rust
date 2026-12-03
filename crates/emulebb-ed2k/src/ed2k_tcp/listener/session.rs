@@ -50,7 +50,7 @@ use super::super::hello::{
     decode_emule_info_profile, decode_hello_answer_profile, decode_hello_profile,
     encode_emule_info_answer, encode_hello_request_with_share_policy,
 };
-use super::super::identity::{Ed2kPeerSecureIdentState, begin_secure_ident_probe};
+use super::super::identity::{Ed2kPeerSecureIdentState, begin_persisted_secure_ident_probe};
 use super::super::{
     ED2K_CONNECTION_IDLE_TIMEOUT, EMULE_CRYPT_SUPPORTS, Ed2kHelloIdentity,
     Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher, Ed2kSecureIdent, Ed2kTransport,
@@ -681,8 +681,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 // SUI level + our HighID IP for V1/V2 outbound signature selection.
                 peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
                 peer_secure_ident.our_external_ip = reachability.get();
-                if hello_profile.supports_secure_ident && !peer_secure_ident.requested_peer_key {
-                    let request = begin_secure_ident_probe(&mut peer_secure_ident);
+                if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
+                    let request = begin_persisted_secure_ident_probe(
+                        &mut peer_secure_ident, transfer_runtime, peer_upload_identity.user_hash,
+                    );
                     transport
                         .write_all_diagnostic(
                             "listener",
@@ -714,7 +716,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     let mut connection_state = DownloadConnectionState::from_inbound_hello(
                         &hello_profile,
                         &peer_secure_ident,
-                        peer_secure_ident.requested_peer_key,
+                        peer_secure_ident.challenge_for.is_some(),
                     );
                     let mut file_index = 0_usize;
                     while let Some(download) = callback_session.current().map_err(|error| {
@@ -789,7 +791,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             send_initial_requests: true,
                             source_exchange_allowed: true,
                             initial_hello_complete: true,
-                            initial_secure_ident_started: peer_secure_ident.requested_peer_key,
+                            initial_secure_ident_started: peer_secure_ident.challenge_for.is_some(),
                             peer_user_hash: Some(hello_profile.identity.user_hash),
                             peer_connect_options: Some(hello_profile.connect_options),
                             connection_state: Some(&mut connection_state),
@@ -889,8 +891,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 }
                 peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
                 peer_secure_ident.our_external_ip = reachability.get();
-                if hello_profile.supports_secure_ident && !peer_secure_ident.requested_peer_key {
-                    let request = begin_secure_ident_probe(&mut peer_secure_ident);
+                if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
+                    let request = begin_persisted_secure_ident_probe(
+                        &mut peer_secure_ident, transfer_runtime, peer_upload_identity.user_hash,
+                    );
                     transport
                         .write_all_diagnostic(
                             "listener",
@@ -1250,6 +1254,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     peer_addr,
                     secure_ident,
                     &mut peer_secure_ident,
+                    transfer_runtime,
+                    peer_upload_identity.user_hash,
                     &packet.payload,
                 )
                 .await?;
