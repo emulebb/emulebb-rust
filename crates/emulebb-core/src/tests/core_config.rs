@@ -573,7 +573,9 @@ async fn network_config_hydrates_kad_publish_cache() {
         note_publishes: Vec::new(),
     };
     metadata_store
-        .replace_kad_publish_cache(&metadata_from_publish_snapshot(&snapshot).unwrap())
+        .replace_kad_publish_cache(
+            &emulebb_index::metadata_from_publish_snapshot(&snapshot).unwrap(),
+        )
         .unwrap();
 
     let mut network = test_network_config_with_store(
@@ -706,6 +708,7 @@ async fn status_reports_live_dht_runtime_kad_contacts() {
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::clone(&kad_firewall),
         reachability: Arc::new(parking_lot::Mutex::new(reachability)),
         nat: Arc::new(NatManager::default()),
@@ -866,6 +869,7 @@ async fn server_disconnect_waits_for_supervisor_retirement_ack() {
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
         reachability: Arc::new(parking_lot::Mutex::new(reachability)),
         nat: Arc::new(NatManager::default()),
@@ -937,6 +941,7 @@ async fn full_disconnect_waits_for_server_supervisor_retirement() {
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
         reachability: Arc::new(parking_lot::Mutex::new(
             core.ed2k_reachability_authority.begin_runtime(),
@@ -1495,6 +1500,7 @@ async fn final_kad_capture_survives_timed_out_network_cleanup() {
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: false,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
         reachability: Arc::new(parking_lot::Mutex::new(
             core.ed2k_reachability_authority.begin_runtime(),
@@ -1587,6 +1593,7 @@ async fn network_kademlia_disabled_reports_kad_stopped_even_with_ed2k_runtime() 
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
         reachability: Arc::new(parking_lot::Mutex::new(
             core.ed2k_reachability_authority.begin_runtime(),

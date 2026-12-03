@@ -511,6 +511,7 @@ async fn callback_preparation_dispatches_udp_routes_without_hydration_or_udp_rea
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
         reachability: Arc::new(parking_lot::Mutex::new(
             core.ed2k_reachability_authority.begin_runtime(),

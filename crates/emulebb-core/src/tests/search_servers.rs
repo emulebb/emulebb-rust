@@ -1306,6 +1306,7 @@ async fn install_test_server_plan_runtime(
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
         reachability: Arc::new(parking_lot::Mutex::new(
             core.ed2k_reachability_authority.begin_runtime(),
@@ -1664,6 +1665,7 @@ async fn explicit_server_connect_targets_running_server_loop() {
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
         reachability: Arc::new(parking_lot::Mutex::new(
             core.ed2k_reachability_authority.begin_runtime(),
@@ -1763,6 +1765,7 @@ async fn explicit_server_connect_to_live_endpoint_is_idempotent() {
         dht,
         callback_sessions: ed2k_callback_session_channel().0,
         kad_persistence_finished: true,
+        kad_publish_cache_checkpoint: None,
         kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
         reachability: Arc::new(parking_lot::Mutex::new(
             core.ed2k_reachability_authority.begin_runtime(),

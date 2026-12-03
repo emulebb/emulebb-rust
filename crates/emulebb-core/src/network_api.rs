@@ -873,15 +873,27 @@ impl EmulebbCore {
                 ),
             ));
         }
+        let mut kad_publish_cache_checkpoint = None;
         if kad_network_enabled
             && let Some(kad_local_store) = self.kad_local_store.as_ref().map(Arc::clone)
         {
             let kad_snoop_queue = self.kad_snoop_queue.as_ref().map(Arc::clone);
+            let checkpoint = Arc::new(kad_publish_cache::KadPublishCacheCheckpoint::new(
+                Arc::clone(&self.kad_publish_cache_writer),
+            ));
+            if network.kad_local_store.enabled {
+                tasks.push(tokio::spawn(Arc::clone(&checkpoint).run(
+                    Arc::clone(&kad_local_store),
+                    self.metadata_store.clone(),
+                    Arc::clone(&shutdown),
+                )));
+                kad_publish_cache_checkpoint = Some(Arc::clone(&checkpoint));
+            }
             tasks.push(tokio::spawn(run_kad_local_store_loop(
                 KadLocalStoreRuntime {
                     dht: dht.clone(),
                     local_store: kad_local_store,
-                    metadata_store: self.metadata_store.clone(),
+                    publish_cache_checkpoint: checkpoint,
                     snoop_queue: kad_snoop_queue.as_ref().map(Arc::clone),
                     ed2k_listener: Arc::clone(&ed2k_listener),
                     server_state: Arc::clone(&server_state),
@@ -1151,6 +1163,7 @@ impl EmulebbCore {
             dht,
             callback_sessions,
             kad_persistence_finished: false,
+            kad_publish_cache_checkpoint,
             kad_firewall: Arc::clone(&kad_firewall),
             reachability,
             nat,
@@ -1237,21 +1250,36 @@ impl EmulebbCore {
 
         // Snapshot after senders have stopped while the retired DHT still owns
         // routing data. A failed snapshot must not skip NAT or task cleanup.
-        let persisted = async {
-            if !runtime.kad_persistence_finished {
-                let persistence = self
-                    .persistence_owner
-                    .owner(&self.metadata_store, &self.state)?;
-                persistence.finish_kad(&runtime.dht).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        if let Err(error) = persisted {
+        if !runtime.kad_persistence_finished
+            && let Err(error) = self.finish_runtime_kad_persistence(&runtime).await
+        {
             tracing::warn!(%error, "failed to persist Kad during VPN Guard retirement");
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), runtime.nat.stop()).await;
         self.finish_disconnected_download_tasks().await;
+    }
+
+    async fn finish_runtime_kad_persistence(&self, runtime: &Ed2kRuntime) -> Result<()> {
+        let publish_result = if let (Some(checkpoint), Some(local_store)) =
+            (&runtime.kad_publish_cache_checkpoint, &self.kad_local_store)
+        {
+            checkpoint.finish(local_store, &self.metadata_store).await
+        } else {
+            Ok(())
+        };
+        // WHY: A publish-cache failure must leave routing its own final save attempt.
+        let routing_result = self
+            .persistence_owner
+            .owner(&self.metadata_store, &self.state)?
+            .finish_kad(&runtime.dht)
+            .await;
+        if let Err(error) = routing_result {
+            if let Err(cache_error) = publish_result {
+                tracing::warn!(%cache_error, "Kad publish cache final checkpoint failed");
+            }
+            return Err(error.into());
+        }
+        publish_result
     }
 
     /// Finish the final Kad snapshot while its source runtime is still owned.
@@ -1260,10 +1288,7 @@ impl EmulebbCore {
         if let Some(runtime) = runtime.as_mut()
             && !runtime.kad_persistence_finished
         {
-            let persistence = self
-                .persistence_owner
-                .owner(&self.metadata_store, &self.state)?;
-            persistence.finish_kad(&runtime.dht).await?;
+            self.finish_runtime_kad_persistence(runtime).await?;
             runtime.kad_persistence_finished = true;
         }
         Ok(())

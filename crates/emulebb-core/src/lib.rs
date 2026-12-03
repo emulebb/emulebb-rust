@@ -72,8 +72,7 @@ use emulebb_ed2k::{
 #[cfg(test)]
 use emulebb_ed2k::{MappingExposure, TransportProtocol};
 use emulebb_index::{
-    FileIndex, IndexedFile, KadLocalStore, SnoopEntry, SnoopQueue, metadata_from_publish_snapshot,
-    publish_snapshot_from_metadata,
+    FileIndex, IndexedFile, KadLocalStore, SnoopEntry, SnoopQueue, publish_snapshot_from_metadata,
 };
 #[cfg(test)]
 use emulebb_index::{KadLocalStoreConfig, SnoopQueueConfig, SnoopQueueFamilyCounts};
@@ -192,6 +191,7 @@ mod kad_hello;
 mod kad_passive_replay;
 mod kad_persistence;
 mod kad_public_search;
+mod kad_publish_cache;
 mod kad_publish_diagnostics;
 mod kad_publish_schedule;
 mod kad_routing_maintenance;
@@ -400,6 +400,7 @@ struct Ed2kRuntime {
     callback_sessions: Ed2kCallbackSessionHandle,
     /// Final Kad snapshot has completed before network teardown.
     kad_persistence_finished: bool,
+    kad_publish_cache_checkpoint: Option<Arc<kad_publish_cache::KadPublishCacheCheckpoint>>,
     /// Shared Kad firewall verification state, read by `kad_status` to report the
     /// real UDP-firewall verdict (oracle `CUDPFirewallTester::IsFirewalledUDP`).
     kad_firewall: Arc<Mutex<KadFirewallState>>,
@@ -491,6 +492,7 @@ pub struct EmulebbCore {
     server_mutation_gate: Arc<Mutex<()>>,
     ed2k_network: Option<Arc<Ed2kNetworkConfig>>,
     kad_local_store: Option<Arc<Mutex<KadLocalStore>>>,
+    kad_publish_cache_writer: Arc<kad_publish_cache::KadPublishCacheWriter>,
     kad_snoop_queue: Option<Arc<Mutex<SnoopQueue>>>,
     ed2k_runtime: Arc<Mutex<Option<Ed2kRuntime>>>,
     ed2k_startup_serial: Arc<Mutex<()>>,
@@ -812,6 +814,7 @@ impl EmulebbCore {
             server_mutation_gate: Arc::new(Mutex::new(())),
             ed2k_network: ed2k_network.map(Arc::new),
             kad_local_store,
+            kad_publish_cache_writer: Arc::default(),
             kad_snoop_queue,
             ed2k_runtime: Arc::new(Mutex::new(None)),
             ed2k_startup_serial: Arc::new(Mutex::new(())),
@@ -5496,7 +5499,7 @@ fn configured_kad_bootstrap_endpoints_text(endpoints: &[String]) -> Option<Strin
 struct KadLocalStoreRuntime {
     dht: DhtNode,
     local_store: Arc<Mutex<KadLocalStore>>,
-    metadata_store: MetadataStore,
+    publish_cache_checkpoint: Arc<kad_publish_cache::KadPublishCacheCheckpoint>,
     snoop_queue: Option<Arc<Mutex<SnoopQueue>>>,
     ed2k_listener: Arc<TcpListener>,
     server_state: Arc<RwLock<Ed2kServerState>>,
@@ -6318,22 +6321,26 @@ async fn handle_kad_local_store_packet(
             }
             let load = {
                 let mut store = local_store.lock().await;
+                if !runtime.publish_cache_checkpoint.accepts_publications() {
+                    return Ok(());
+                }
                 // The publisher IP feeds the FT_PUBLISHINFO publish-diversity /
                 // anti-spam trust accounting (oracle CKeyEntry m_uIP tracking).
                 let publisher_ip = match from.ip() {
                     IpAddr::V4(ip) => ip,
                     IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
                 };
-                store.record_keyword_publish_batch(
+                let load = store.record_keyword_publish_batch(
                     req.target,
                     &req.entries,
                     publisher_ip,
                     Utc::now(),
-                )
+                );
+                if network.kad_local_store.enabled {
+                    runtime.publish_cache_checkpoint.mark_dirty();
+                }
+                load
             };
-            if network.kad_local_store.enabled {
-                persist_kad_publish_cache(&runtime.metadata_store, local_store).await;
-            }
             let _ = dht
                 .send_reply(
                     reply,
@@ -6369,19 +6376,25 @@ async fn handle_kad_local_store_packet(
             }
             let load = if let IpAddr::V4(source_ip) = from.ip() {
                 let mut store = local_store.lock().await;
-                store.record_source_publish(
+                if !runtime.publish_cache_checkpoint.accepts_publications() {
+                    return Ok(());
+                }
+                let load = store.record_source_publish(
                     req.target,
                     req.publisher_id,
                     source_ip,
                     from.port(),
                     &req.tags,
                     Utc::now(),
-                )
+                );
+                if load.is_some() {
+                    runtime.publish_cache_checkpoint.mark_dirty();
+                }
+                load
             } else {
                 None
             };
             if let Some(load) = load {
-                persist_kad_publish_cache(&runtime.metadata_store, local_store).await;
                 let _ = dht
                     .send_reply(
                         reply,
@@ -6409,18 +6422,24 @@ async fn handle_kad_local_store_packet(
             }
             let load = if let IpAddr::V4(publisher_ip) = from.ip() {
                 let mut store = local_store.lock().await;
-                store.record_notes_publish(
+                if !runtime.publish_cache_checkpoint.accepts_publications() {
+                    return Ok(());
+                }
+                let load = store.record_notes_publish(
                     req.target,
                     req.publisher_id,
                     publisher_ip,
                     &req.tags,
                     Utc::now(),
-                )
+                );
+                if load.is_some() {
+                    runtime.publish_cache_checkpoint.mark_dirty();
+                }
+                load
             } else {
                 None
             };
             if let Some(load) = load {
-                persist_kad_publish_cache(&runtime.metadata_store, local_store).await;
                 let _ = dht
                     .send_reply(
                         reply,
@@ -6999,18 +7018,6 @@ async fn handle_kad_callback_req(
             "Kad CALLBACK_REQ from {from} matched buddy {buddy_tcp_addr} but no held buddy socket \
              is attached yet; dropping (buddy will reconnect)"
         );
-    }
-}
-
-async fn persist_kad_publish_cache(
-    metadata_store: &MetadataStore,
-    local_store: &Arc<Mutex<KadLocalStore>>,
-) {
-    let snapshot = local_store.lock().await.publish_snapshot(Utc::now());
-    let result = metadata_from_publish_snapshot(&snapshot)
-        .and_then(|cache| metadata_store.replace_kad_publish_cache(&cache));
-    if let Err(error) = result {
-        tracing::warn!("failed to persist Kad publish cache: {error:#}");
     }
 }
 

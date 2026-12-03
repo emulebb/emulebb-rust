@@ -1,6 +1,6 @@
 use super::*;
 use emulebb_kad_dht::SourceResult;
-use emulebb_kad_proto::{PublishSourceReq, TagName};
+use emulebb_kad_proto::{PublishEntry, PublishKeyReq, PublishNotesReq, PublishSourceReq, TagName};
 use tokio::net::UdpSocket;
 
 #[test]
@@ -58,7 +58,7 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
     let runtime = KadLocalStoreRuntime {
         dht,
         local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
-        metadata_store: core.metadata_store.clone(),
+        publish_cache_checkpoint: Arc::default(),
         snoop_queue: None,
         ed2k_listener: Arc::new(listener),
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
@@ -310,7 +310,7 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
     let runtime = KadLocalStoreRuntime {
         dht,
         local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
-        metadata_store: core.metadata_store.clone(),
+        publish_cache_checkpoint: Arc::default(),
         snoop_queue: None,
         ed2k_listener: Arc::new(TcpListener::bind(bind_addr).await.unwrap()),
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
@@ -438,7 +438,7 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
     let runtime = KadLocalStoreRuntime {
         dht,
         local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
-        metadata_store: core.metadata_store.clone(),
+        publish_cache_checkpoint: Arc::default(),
         snoop_queue: None,
         ed2k_listener: Arc::new(TcpListener::bind(bind_addr).await.unwrap()),
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
@@ -464,12 +464,35 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
         .unwrap();
     let file_size = 2_097_152;
     let file_hash = Ed2kHash::from_bytes(target.to_be_bytes());
+    let checkpoint = Arc::clone(&runtime.publish_cache_checkpoint);
+    let local_store = Arc::clone(&runtime.local_store);
     // Poll the production store loop first so it has subscribed before the
     // socket sends the first publication.
     tokio::join!(
         biased;
         run_kad_local_store_loop(runtime, Arc::clone(&shutdown)),
         async {
+            let tags = vec![
+                Tag::new_short(tag_name::FILENAME, TagValue::String("Sample Title".into())),
+                Tag::new_short(tag_name::FILESIZE, TagValue::U32(file_size as u32)),
+            ];
+            for publish in [
+                KadPacket::PublishKeyReq(PublishKeyReq {
+                    target,
+                    entries: vec![PublishEntry { hash: file_hash, tags: tags.clone() }],
+                }),
+                KadPacket::PublishNotesReq(PublishNotesReq {
+                    target,
+                    publisher_id: NodeId::from_bytes([0x42; 16]),
+                    tags,
+                }),
+            ] {
+                peer.send_to(&publish.encode().unwrap(), dht_addr).await.unwrap();
+                let response = receive_kad_response(&peer, dht_addr).await;
+                assert!(matches!(response, KadPacket::PublishRes(reply) if reply.target == target));
+                let received = inbound.recv().await.unwrap();
+                assert_eq!(received.from, observed_addr);
+            }
             for (id, relay, udp_port, allowed) in [
                 (1, allowed_relay, Some(advertised_port), true),
                 (2, allowed_relay, None, true),
@@ -539,7 +562,14 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
             };
             assert_eq!(reply.target, target);
             assert_eq!(reply.results.len(), 3);
+            assert_eq!(
+                core.metadata_store.load_kad_publish_cache().unwrap(),
+                emulebb_metadata::MetadataKadPublishCache::default()
+            );
+            checkpoint.finish(&local_store, &core.metadata_store).await.unwrap();
             let cache = core.metadata_store.load_kad_publish_cache().unwrap();
+            assert_eq!(cache.keyword_publishes.len(), 1);
+            assert_eq!(cache.note_publishes.len(), 1);
             assert_eq!(cache.source_publishes.len(), 3);
             for (id, expected_port) in [
                 (1, advertised_port),
