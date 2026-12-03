@@ -280,6 +280,10 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
 
+      - name: Configure the second loopback peer for Kad callback tests
+        # macOS requires an assigned address for both peers' real socket binds.
+        run: sudo /sbin/ifconfig lo0 inet 127.0.0.2 netmask 255.255.255.255 alias
+
       - name: Rust build/test gate
         env:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
