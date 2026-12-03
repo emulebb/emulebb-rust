@@ -714,12 +714,25 @@ fn file_identifier_relaxed_match_tolerates_missing_optional_fields() {
 
 #[test]
 fn file_identifier_rejects_mandatory_option_bits() {
+    use crate::ed2k_tcp::Ed2kFileIdentifierError;
+
     // Descriptor bit 3 (unknown MANDATORY option) invalidates the identifier
     // (oracle ReadIdentifier aborts on byMOpt > 0). Note 0x08 alone also lacks
     // the MD4 bit; 0x09 isolates the mandatory-option rejection.
     let mut payload = vec![0x09];
     payload.extend_from_slice(&[0x11; 16]);
-    assert!(super::Ed2kFileIdentifier::decode(&payload).is_err());
+    assert!(matches!(
+        super::Ed2kFileIdentifier::decode(&payload),
+        Err(Ed2kFileIdentifierError::UnsupportedDescriptor(0x09))
+    ));
+    assert!(matches!(
+        super::Ed2kFileIdentifier::decode(&[0]),
+        Err(Ed2kFileIdentifierError::MissingMd4)
+    ));
+    assert!(matches!(
+        super::Ed2kFileIdentifier::decode(&[1]),
+        Err(Ed2kFileIdentifierError::Truncated(_))
+    ));
 }
 
 #[test]

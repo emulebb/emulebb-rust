@@ -13,6 +13,7 @@
 //! stock tolerance rules instead of being used to broaden product scope.
 
 use std::{
+    fmt,
     net::{Ipv4Addr, SocketAddr},
     str::FromStr,
     sync::Arc,
@@ -556,6 +557,32 @@ struct Ed2kFileIdentifier {
     aich_root: Option<[u8; 20]>,
 }
 
+#[derive(Debug)]
+enum Ed2kFileIdentifierError {
+    UnsupportedDescriptor(u8),
+    MissingMd4,
+    Truncated(&'static str),
+}
+
+impl fmt::Display for Ed2kFileIdentifierError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedDescriptor(descriptor) => {
+                write!(
+                    formatter,
+                    "unsupported ED2K FileIdentifier descriptor 0x{descriptor:02X}"
+                )
+            }
+            Self::MissingMd4 => {
+                formatter.write_str("ED2K FileIdentifier missing mandatory MD4 hash")
+            }
+            Self::Truncated(field) => write!(formatter, "short ED2K FileIdentifier {field}"),
+        }
+    }
+}
+
+impl std::error::Error for Ed2kFileIdentifierError {}
+
 impl Ed2kFileIdentifier {
     const INCLUDE_MD4: u8 = 1 << 0;
     const INCLUDE_SIZE: u8 = 1 << 1;
@@ -610,12 +637,12 @@ impl Ed2kFileIdentifier {
         }
     }
 
-    fn decode(payload: &[u8]) -> Result<(Self, &[u8])> {
+    fn decode(payload: &[u8]) -> Result<(Self, &[u8]), Ed2kFileIdentifierError> {
         let Some((&descriptor, mut rest)) = payload.split_first() else {
-            anyhow::bail!("short ED2K FileIdentifier descriptor");
+            return Err(Ed2kFileIdentifierError::Truncated("descriptor"));
         };
         if descriptor & Self::MANDATORY_OPTION_BITS != 0 {
-            anyhow::bail!("unsupported ED2K FileIdentifier descriptor 0x{descriptor:02X}");
+            return Err(Ed2kFileIdentifierError::UnsupportedDescriptor(descriptor));
         }
         if descriptor & Self::PLAIN_OPTION_BITS != 0 {
             tracing::debug!(
@@ -623,17 +650,17 @@ impl Ed2kFileIdentifier {
             );
         }
         if descriptor & Self::INCLUDE_MD4 == 0 {
-            anyhow::bail!("ED2K FileIdentifier missing mandatory MD4 hash");
+            return Err(Ed2kFileIdentifierError::MissingMd4);
         }
         if rest.len() < 16 {
-            anyhow::bail!("short ED2K FileIdentifier MD4 hash");
+            return Err(Ed2kFileIdentifierError::Truncated("MD4 hash"));
         }
         let file_hash = Ed2kHash::from_bytes(rest[..16].try_into().unwrap());
         rest = &rest[16..];
 
         let file_size = if descriptor & Self::INCLUDE_SIZE != 0 {
             if rest.len() < 8 {
-                anyhow::bail!("short ED2K FileIdentifier size");
+                return Err(Ed2kFileIdentifierError::Truncated("size"));
             }
             let value = u64::from_le_bytes(rest[..8].try_into().unwrap());
             rest = &rest[8..];
@@ -644,7 +671,7 @@ impl Ed2kFileIdentifier {
 
         let aich_root = if descriptor & Self::INCLUDE_AICH != 0 {
             if rest.len() < 20 {
-                anyhow::bail!("short ED2K FileIdentifier AICH root");
+                return Err(Ed2kFileIdentifierError::Truncated("AICH root"));
             }
             let mut root = [0u8; 20];
             root.copy_from_slice(&rest[..20]);

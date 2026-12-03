@@ -571,6 +571,16 @@ async fn listener_refuses_filename_part_count_mismatches_and_keeps_connection() 
                 });
             assert_eq!(refused, encode_file_req_ans_nofil(&hash));
 
+            if opcode == OP_MULTIPACKET_EXT2 {
+                let mut unsupported = vec![
+                    Ed2kFileIdentifier::INCLUDE_MD4 | Ed2kFileIdentifier::MANDATORY_OPTION_BITS,
+                ];
+                unsupported.extend_from_slice(&hash.0);
+                unsupported.push(OP_SETREQFILEID);
+                let mut requests = encode_packet(protocol, opcode, &unsupported);
+                requests.extend(encode_packet(protocol, opcode, &[0, OP_SETREQFILEID]));
+                stream.write_all(&requests).await.unwrap();
+            }
             stream.write_all(&request(3)).await.unwrap();
             let accepted = tokio::time::timeout(Duration::from_secs(5), read_packet(&mut stream))
                 .await

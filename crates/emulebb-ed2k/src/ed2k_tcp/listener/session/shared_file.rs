@@ -12,9 +12,9 @@ use crate::{
     ed2k_server::Ed2kFoundSourceKey,
     ed2k_string::Ed2kStringEncoding,
     ed2k_tcp::{
-        ED2K_SOURCE_EXCHANGE2_VERSION, Ed2kFileIdentifier, Ed2kTransport, OP_AICHFILEHASHREQ,
-        OP_MULTIPACKET_EXT, OP_REQUESTFILENAME, OP_REQUESTSOURCES, OP_REQUESTSOURCES2,
-        OP_SETREQFILEID,
+        ED2K_SOURCE_EXCHANGE2_VERSION, Ed2kFileIdentifier, Ed2kFileIdentifierError, Ed2kTransport,
+        OP_AICHFILEHASHREQ, OP_MULTIPACKET_EXT, OP_REQUESTFILENAME, OP_REQUESTSOURCES,
+        OP_REQUESTSOURCES2, OP_SETREQFILEID,
     },
     ed2k_transfer::{
         ED2K_LEGACY_FILE_SIZE_MAX, ED2K_PART_SIZE, Ed2kSharedEntry, Ed2kTransferRuntime,
@@ -148,7 +148,19 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_ext2_request(
     source_exchange_throttle: &mut SourceExchangeResponseThrottle,
 ) -> Result<Option<Ed2kHash>> {
     let peer_addr = requester.peer_addr;
-    let (requested_identifier, mut remaining) = Ed2kFileIdentifier::decode(payload)?;
+    let (requested_identifier, mut remaining) = match Ed2kFileIdentifier::decode(payload) {
+        Ok(decoded) => decoded,
+        Err(
+            error @ (Ed2kFileIdentifierError::UnsupportedDescriptor(_)
+            | Ed2kFileIdentifierError::MissingMd4),
+        ) => {
+            // WHY: Stock ignores an unsupported EXT2 file identifier for this
+            // request. TCP has already consumed the frame.
+            tracing::debug!(%peer_addr, %error, "ignoring eD2K EXT2 request");
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
     let requested = requested_identifier.file_hash;
     let Some(shared) = transfer_runtime
         .local_file_request_entry(&requested)
