@@ -165,15 +165,24 @@ fn encode_part_status(part_status: Option<&[bool]>, file_size: Option<u64>) -> V
     out
 }
 
-/// Decodes a `partstatus` field, returning the bitmap (`None` when count is 0)
-/// and the remaining bytes.
-fn decode_part_status(buf: &[u8], suffix_len: usize) -> Result<(Option<Vec<bool>>, &[u8], bool)> {
+struct DecodedPartStatus<'a> {
+    bitmap: Option<Vec<bool>>,
+    tail: &'a [u8],
+    compact: bool,
+}
+
+/// Decodes the bitmap, its layout, and the remaining bytes.
+fn decode_part_status(buf: &[u8], suffix_len: usize) -> Result<DecodedPartStatus<'_>> {
     if buf.len() < 2 {
         bail!("short reask partstatus header");
     }
     let count = usize::from(u16::from_le_bytes([buf[0], buf[1]]));
     if count == 0 {
-        return Ok((None, &buf[2..], false));
+        return Ok(DecodedPartStatus {
+            bitmap: None,
+            tail: &buf[2..],
+            compact: false,
+        });
     }
     let mut bitfield_len = count.div_ceil(8);
     // A virtual EOF bit may require a separate byte in the wide stock
@@ -190,7 +199,11 @@ fn decode_part_status(buf: &[u8], suffix_len: usize) -> Result<(Option<Vec<bool>
     let bitmap = (0..count.min(bitfield_len * 8))
         .map(|index| (bitfield[index / 8] >> (index % 8)) & 1 == 1)
         .collect();
-    Ok((Some(bitmap), &buf[end..], compact))
+    Ok(DecodedPartStatus {
+        bitmap: Some(bitmap),
+        tail: &buf[end..],
+        compact,
+    })
 }
 
 /// Encodes the `OP_DIRECTCALLBACKREQ` body
@@ -264,15 +277,15 @@ pub(crate) fn decode_reask_file_ping_state(
                 return Ok((None, None));
             }
         }
-        let (bitmap, tail, _) = decode_part_status(rest, size_of::<u16>())?;
-        part_status = bitmap;
+        let decoded = decode_part_status(rest, size_of::<u16>())?;
+        part_status = decoded.bitmap;
         if let (Some(parts), Some(file_size)) = (&mut part_status, file_size) {
             let physical_parts = file_size.div_ceil(crate::ed2k_transfer::ED2K_PART_SIZE);
             if let Ok(physical_parts) = usize::try_from(physical_parts) {
                 parts.truncate(physical_parts);
             }
         }
-        rest = tail;
+        rest = decoded.tail;
     }
     let mut complete_source_count = None;
     if sender_udp_version > 2 {
@@ -311,11 +324,11 @@ pub(crate) fn encode_reask_ack(
 pub(crate) fn decode_reask_ack(body: &[u8], peer_udp_version: u8) -> Result<ReaskAck> {
     let mut rest = body;
     let part_status = if peer_udp_version > 3 {
-        let (bitmap, tail, compact) = decode_part_status(rest, size_of::<u16>())?;
-        rest = tail;
-        match bitmap {
+        let decoded = decode_part_status(rest, size_of::<u16>())?;
+        rest = decoded.tail;
+        match decoded.bitmap {
             None => ReaskAckPartStatus::CompleteSource,
-            Some(parts) if compact => ReaskAckPartStatus::CompactBitmap(parts),
+            Some(parts) if decoded.compact => ReaskAckPartStatus::CompactBitmap(parts),
             Some(parts) => ReaskAckPartStatus::Bitmap(parts),
         }
     } else {
@@ -427,19 +440,19 @@ mod tests {
         assert_eq!(encoded[0..2], 10u16.to_le_bytes());
         assert_eq!(encoded[2], 0b0000_1011);
         assert_eq!(encoded[3], 0b0000_0010);
-        let (decoded, rest, compact) = decode_part_status(&encoded, 0).unwrap();
-        assert!(!compact);
-        assert_eq!(decoded.unwrap(), parts);
-        assert!(rest.is_empty());
+        let decoded = decode_part_status(&encoded, 0).unwrap();
+        assert!(!decoded.compact);
+        assert_eq!(decoded.bitmap.unwrap(), parts);
+        assert!(decoded.tail.is_empty());
     }
 
     #[test]
     fn part_status_none_is_u16_zero() {
         assert_eq!(encode_part_status(None, None), vec![0, 0]);
-        let (decoded, rest, compact) = decode_part_status(&[0, 0, 0xAB], 0).unwrap();
-        assert!(!compact);
-        assert!(decoded.is_none());
-        assert_eq!(rest, &[0xAB]);
+        let decoded = decode_part_status(&[0, 0, 0xAB], 0).unwrap();
+        assert!(!decoded.compact);
+        assert!(decoded.bitmap.is_none());
+        assert_eq!(decoded.tail, &[0xAB]);
     }
 
     #[test]

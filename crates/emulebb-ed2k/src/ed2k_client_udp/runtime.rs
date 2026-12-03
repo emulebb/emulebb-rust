@@ -590,10 +590,6 @@ pub async fn run_ed2k_udp_reask_loop(
     debug!("ed2k udp reask loop stopped");
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat protocol or runtime boundary"
-)]
 async fn process_answer_callback_tcp(
     dht: &DhtNode,
     transfer_runtime: &Ed2kTransferRuntime,
