@@ -60,12 +60,12 @@ env:
   RELEASE_PLATFORM_PROFILE: ${{ inputs.platform_profile || 'full' }}
   RELEASE_CHANNEL: ${{ inputs.channel || (startsWith(github.ref, 'refs/tags/rust-v') && 'beta') || 'candidate' }}
   # WHY: the prepared image attestation binds this Builder source to this digest.
-  EMULEBB_BUILD_REF: eb0d7fe3688fa4a8c64e87f5e7fd2a81bb2a0369
-  EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:9b647deb477f26a2bf7ccfc61615328f4cc1d53291d6081e92db7dfc793d83f6
-  EMULEBB_BUILD_TESTS_REF: 584a74de4fbb96eac3b1f09a27b6a73cb729fd20
-  EMULEBB_TOOLING_REF: c19ce203d8ea150472dea7cb268ac4fc506af306
+  EMULEBB_BUILD_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
+  EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:815088214f406e5252557dff0373b530c6dc87d1b8bc3f977a7738f321adfe0f
+  EMULEBB_BUILD_TESTS_REF: 1c7518b771d8447d29ce190b2c552ee0dd36857d
+  EMULEBB_TOOLING_REF: 6a5bc2e484f4faab08d0bd32d7b5949d534f5868
   # The signed APK producer assembles its runtime proofs from its own checkout.
-  EMULEBB_RELEASE_VALIDATOR_REF: 65a4c4ab6eea37c24e1316e3c85e7d0bd93e70bb
+  EMULEBB_RELEASE_VALIDATOR_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
   EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF: e80f23dc347bdcf1070f9b74e83be53ea21e95f2
   EMULEBB_APK_BUILD_REF: 55e972b473eeeb91214c03d4c22a055f60aa8ea8
   EMULEBB_APK_BUILD_TESTS_REF: 973e38a120e1013f828429bdf1cbed01d81454af
