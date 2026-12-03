@@ -8,7 +8,7 @@ fn with_obfuscation(mut identity: Ed2kHelloIdentity) -> Ed2kHelloIdentity {
 #[tokio::test]
 async fn listener_negotiates_udp_reask_reply_obfuscation_over_clear_tcp() {
     use crate::ed2k_client_udp::{
-        InboundReaskMessage, OP_FILENOTFOUND, OP_REASKACK, ReaskFilePing,
+        InboundReaskMessage, OP_FILENOTFOUND, OP_REASKACK, encode_reask_file_ping,
         parse_inbound_reask_datagram,
     };
 
@@ -42,15 +42,12 @@ async fn listener_negotiates_udp_reask_reply_obfuscation_over_clear_tcp() {
         let public_ip = [192, 0, 2, 1];
         let missing = Ed2kHash::from_bytes([0x73; 16]);
         for (file_hash, opcode) in [(file.file_hash, OP_REASKACK), (missing, OP_FILENOTFOUND)] {
-            let ping = ReaskFilePing {
-                file_hash,
-                part_status: None,
-                complete_source_count: None,
-            };
+            let ping = encode_reask_file_ping(None, &file_hash, None, 0, 4);
             let reply = runtime
                 .transfer_runtime
                 .reask_reciprocity_reply(&ping, peer_udp, public_ip)
                 .await
+                .unwrap()
                 .expect("reply to waiting peer");
             assert_eq!(reply.opcode, opcode);
             assert_eq!(reply.obfuscated, obfuscation_enabled);
@@ -65,16 +62,9 @@ async fn listener_negotiates_udp_reask_reply_obfuscation_over_clear_tcp() {
         let unknown = SocketAddr::from(([192, 0, 2, 2], 4666));
         let reply = runtime
             .transfer_runtime
-            .reask_reciprocity_reply(
-                &ReaskFilePing {
-                    file_hash: missing,
-                    part_status: None,
-                    complete_source_count: None,
-                },
-                unknown,
-                public_ip,
-            )
+            .reask_reciprocity_reply(&missing.0, unknown, public_ip)
             .await
+            .unwrap()
             .expect("file-not-found for unknown peer");
         assert_eq!(reply.bytes, [OP_EMULEPROT, OP_FILENOTFOUND]);
 

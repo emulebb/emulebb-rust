@@ -519,7 +519,6 @@ pub async fn run_ed2k_udp_reask_loop(
                         buddy_token,
                         dest,
                         &forwarded_reask,
-                        udp_version,
                     )
                     .await,
                     #[cfg(feature = "packet-diagnostics")]
@@ -604,27 +603,19 @@ async fn process_answer_callback_tcp(
     buddy_token: OutboundBuddyToken,
     dest: SocketAddr,
     forwarded_reask: &[u8],
-    udp_version: u8,
 ) {
     if !buddy_registry.is_current_outbound(buddy_token) {
         debug!("ed2k udp reask: ignoring OP_REASKCALLBACKTCP from replaced outbound buddy link");
         return;
     }
-    match super::codec::decode_reask_file_ping(forwarded_reask, udp_version) {
-        Ok(ping) => {
-            super::buddy_relay::answer_buddy_relayed_reask(
-                dht,
-                transfer_runtime,
-                our_public_ip,
-                dest,
-                ping,
-            )
-            .await;
-        }
-        Err(error) => {
-            debug!("ed2k udp reask: malformed buddy-relayed requester state from {dest}: {error:#}")
-        }
-    }
+    super::buddy_relay::answer_buddy_relayed_reask(
+        dht,
+        transfer_runtime,
+        our_public_ip,
+        dest,
+        forwarded_reask,
+    )
+    .await;
 }
 
 /// Decide the loop->core events for a routed downloader reply. Pure so the
@@ -937,23 +928,27 @@ async fn handle_inbound_datagram(
                     )
                 }
             }
-            ReaskInboundOutcome::AnswerNeeded { ping, from } => {
+            ReaskInboundOutcome::AnswerNeeded { body, from } => {
+                let reply = transfer_runtime
+                    .reask_reciprocity_reply(&body, from, our_public_ip)
+                    .await;
+                let (outcome, reason) = match &reply {
+                    Ok(_) => (
+                        ClientUdpDumpOutcome::Accepted,
+                        Some("answer_needed".to_string()),
+                    ),
+                    Err(error) => parse_error_disposition(&InboundReaskParseError::Malformed {
+                        opcode: Some(super::codec::OP_REASKFILEPING),
+                        detail: error.to_string(),
+                    }),
+                };
                 // Record the accepted request before any reply attempt. The
                 // packet event is the causal receive boundary; emitting it after
                 // the async send inverted request/ACK order in converged traces.
-                super::dump::dump_client_udp_recv(
-                    from,
-                    &our_user_hash,
-                    data,
-                    ClientUdpDumpOutcome::Accepted,
-                    Some("answer_needed".to_string()),
-                );
+                super::dump::dump_client_udp_recv(from, &our_user_hash, data, outcome, reason);
                 // Answer the peer's OP_REASKFILEPING from upload-queue/catalog state.
-                match transfer_runtime
-                    .reask_reciprocity_reply(&ping, from, our_public_ip)
-                    .await
-                {
-                    Some(reply) => {
+                match reply {
+                    Ok(Some(reply)) => {
                         if let Err(err) = send_client_udp_datagram(
                             dht,
                             from,
@@ -966,9 +961,10 @@ async fn handle_inbound_datagram(
                         }
                     }
                     // Deliberate silence (force TCP / file mismatch); nothing to send.
-                    None => {
+                    Ok(None) => {
                         trace!("ed2k udp reask: inbound reask from {from} answered with silence")
                     }
+                    Err(_) => {}
                 }
                 return;
             }

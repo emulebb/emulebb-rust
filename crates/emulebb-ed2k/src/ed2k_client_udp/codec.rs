@@ -236,11 +236,7 @@ pub(crate) fn encode_reask_file_ping(
 /// Decodes an `OP_REASKFILEPING` body. `sender_udp_version` is the *peer's*
 /// advertised UDP version (learned at hello time).
 pub(crate) fn decode_reask_file_ping(body: &[u8], sender_udp_version: u8) -> Result<ReaskFilePing> {
-    if body.len() < 16 {
-        bail!("short OP_REASKFILEPING body ({})", body.len());
-    }
-    let file_hash = Ed2kHash::from_bytes(body[..16].try_into()?);
-    let mut rest = &body[16..];
+    let (file_hash, mut rest) = split_reask_file_ping(body)?;
     let mut part_status = None;
     if sender_udp_version > 3 {
         let (bitmap, tail, _) = decode_part_status(rest, size_of::<u16>())?;
@@ -259,6 +255,13 @@ pub(crate) fn decode_reask_file_ping(body: &[u8], sender_udp_version: u8) -> Res
         part_status,
         complete_source_count,
     })
+}
+
+pub(crate) fn split_reask_file_ping(body: &[u8]) -> Result<(Ed2kHash, &[u8])> {
+    let Some((hash, tail)) = body.split_first_chunk() else {
+        bail!("short OP_REASKFILEPING body ({})", body.len());
+    };
+    Ok((Ed2kHash::from_bytes(*hash), tail))
 }
 
 /// Encodes the `OP_REASKACK` body. `peer_udp_version` is the *downloader's*

@@ -172,28 +172,26 @@ pub(super) async fn answer_buddy_relayed_reask(
     transfer_runtime: &Ed2kTransferRuntime,
     our_public_ip: [u8; 4],
     dest: SocketAddr,
-    ping: super::codec::ReaskFilePing,
+    body: &[u8],
 ) {
-    let file_hash = ping.file_hash;
     match transfer_runtime
-        .reask_reciprocity_reply(&ping, dest, our_public_ip)
+        .reask_reciprocity_reply(body, dest, our_public_ip)
         .await
     {
-        Some(reply) => {
+        Ok(Some(reply)) => {
             if let Err(err) =
                 send_client_udp_datagram(dht, dest, ClientUdpSendRole::BuddyRelayReply, &reply)
                     .await
             {
                 trace!("ed2k udp reask: buddy-relayed reask answer to {dest} failed: {err}");
             } else {
-                trace!(
-                    "ed2k udp reask: answered buddy-relayed reask for {file_hash} over UDP to {dest}"
-                );
+                trace!("ed2k udp reask: answered buddy-relayed reask over UDP to {dest}");
             }
         }
-        None => trace!(
-            "ed2k udp reask: buddy-relayed reask for {file_hash} from {dest} answered with silence"
-        ),
+        Ok(None) => trace!("ed2k udp reask: buddy-relayed reask from {dest} answered with silence"),
+        Err(error) => {
+            trace!("ed2k udp reask: malformed buddy-relayed reask from {dest}: {error:#}")
+        }
     }
 }
 
@@ -452,11 +450,7 @@ mod tests {
             &transfer_runtime,
             bind_ip.octets(),
             destination,
-            super::super::codec::ReaskFilePing {
-                file_hash: file(),
-                part_status: None,
-                complete_source_count: None,
-            },
+            &file().0,
         )
         .await;
 

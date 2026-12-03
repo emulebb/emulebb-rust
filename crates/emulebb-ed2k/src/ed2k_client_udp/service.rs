@@ -71,10 +71,7 @@ pub(crate) enum ReaskInboundOutcome {
     /// An inbound `OP_REASKFILEPING` from a peer queued on us — the caller answers
     /// it via `answer_inbound_reask` + an outbound builder (it holds the
     /// upload-queue state this service intentionally does not).
-    AnswerNeeded {
-        ping: super::codec::ReaskFilePing,
-        from: SocketAddr,
-    },
+    AnswerNeeded { body: Vec<u8>, from: SocketAddr },
     /// An inbound `OP_REASKCALLBACKUDP` — a downloader that cannot reach a
     /// firewalled source over client UDP asked us (as the source's Kad buddy) to
     /// relay its reask. The caller verifies the leading buddy-id against the
@@ -373,6 +370,12 @@ impl ReaskService {
             Ok(frame) => frame,
             Err(error) => return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::Parse(error)),
         };
+        if let Some(body) = frame.reask_file_ping_body() {
+            return ReaskInboundOutcome::AnswerNeeded {
+                body: body.to_vec(),
+                from,
+            };
+        }
         let reply_route = if frame.is_reask_reply() {
             let Some(file_hash) = self.endpoint_index.get(&(ip, port)).copied() else {
                 return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnregisteredEndpoint);
@@ -403,9 +406,7 @@ impl ReaskService {
         };
 
         let (reply, ack_part_status) = match msg {
-            InboundReaskMessage::FilePing(ping) => {
-                return ReaskInboundOutcome::AnswerNeeded { ping, from };
-            }
+            InboundReaskMessage::FilePing(_) => unreachable!("reask requests are passed through"),
             InboundReaskMessage::Ack(ack) => (
                 ReaskReply::Ack {
                     rank: ack.queue_position,

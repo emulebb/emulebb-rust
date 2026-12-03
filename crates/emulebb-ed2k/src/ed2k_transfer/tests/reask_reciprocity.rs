@@ -8,7 +8,7 @@ use emulebb_kad_proto::Ed2kHash;
 
 #[cfg(feature = "packet-diagnostics")]
 use crate::ed2k_client_udp::codec::OP_QUEUEFULL;
-use crate::ed2k_client_udp::codec::{OP_FILENOTFOUND, OP_REASKACK, ReaskFilePing};
+use crate::ed2k_client_udp::codec::{OP_FILENOTFOUND, OP_REASKACK, encode_reask_file_ping};
 use crate::ed2k_client_udp::dispatch::{InboundReaskMessage, parse_inbound_reask_datagram};
 use crate::ed2k_transfer::{Ed2kSharedEntry, Ed2kTransferRuntime, Ed2kUploadPeerIdentity};
 use crate::paths::unique_test_dir;
@@ -96,11 +96,7 @@ async fn reciprocity_uses_unique_ip_fallback_and_refreshes_selected_waiter() {
         .begin_upload_session(reasking_peer(stored_udp_port), &file_hash)
         .await;
 
-    let ping = ReaskFilePing {
-        file_hash,
-        part_status: Some(vec![false, true]),
-        complete_source_count: Some(4),
-    };
+    let ping = encode_reask_file_ping(None, &file_hash, Some(&[false, true]), 4, PEER_UDP_VERSION);
     let remapped_source_port = 4999;
     let from = SocketAddr::new(
         IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
@@ -109,6 +105,7 @@ async fn reciprocity_uses_unique_ip_fallback_and_refreshes_selected_waiter() {
     let reply = runtime
         .reask_reciprocity_reply(&ping, from, OUR_PUBLIC_IP)
         .await
+        .unwrap()
         .expect("unique same-IP waiter should receive an ack");
 
     assert_eq!(reply.opcode, OP_REASKACK);
@@ -157,16 +154,13 @@ async fn reciprocity_is_silent_when_same_ip_fallback_is_ambiguous() {
             .await;
     }
 
-    let ping = ReaskFilePing {
-        file_hash,
-        part_status: Some(vec![true]),
-        complete_source_count: Some(1),
-    };
+    let ping = encode_reask_file_ping(None, &file_hash, Some(&[true]), 1, PEER_UDP_VERSION);
     let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 4999);
     assert!(
         runtime
             .reask_reciprocity_reply(&ping, from, OUR_PUBLIC_IP)
             .await
+            .unwrap()
             .is_none()
     );
     assert!(
@@ -193,15 +187,12 @@ async fn unique_ip_fallback_preserves_encrypted_file_not_found() {
         .begin_upload_session(reasking_peer(4672), &file_hash)
         .await;
 
-    let ping = ReaskFilePing {
-        file_hash,
-        part_status: None,
-        complete_source_count: None,
-    };
+    let ping = file_hash.0;
     let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 4999);
     let reply = runtime
         .reask_reciprocity_reply(&ping, from, OUR_PUBLIC_IP)
         .await
+        .unwrap()
         .expect("unshared file should receive file-not-found");
 
     assert_eq!(reply.opcode, OP_FILENOTFOUND);
@@ -217,57 +208,57 @@ async fn unique_ip_fallback_preserves_encrypted_file_not_found() {
 }
 
 #[tokio::test]
-async fn reciprocity_acks_a_located_waiting_peer_with_its_rank() {
-    let root = unique_test_dir("ed2k-reask-reciprocity-ack");
-    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
-    runtime.configure_upload_queue(one_slot_config()).await;
-    let file_hash = Ed2kHash::from_bytes([0xAB; 16]);
-    runtime
-        .shared_catalog()
-        .write()
-        .await
-        .push(shared_entry(&file_hash));
+async fn reciprocity_uses_the_waiter_version_for_the_request_and_ack() {
+    for version in 1..=4 {
+        let root = unique_test_dir("ed2k-reask-reciprocity-ack");
+        let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        runtime.configure_upload_queue(one_slot_config()).await;
+        let file_hash = Ed2kHash::from_bytes([0xAB; 16]);
+        runtime
+            .shared_catalog()
+            .write()
+            .await
+            .push(shared_entry(&file_hash));
 
-    // One slot: the first peer is granted, our reasker waits at rank 1.
-    let (_granted, _) = runtime
-        .begin_upload_session(upload_peer(1, 0x11, 0x0A00_0001), &file_hash)
-        .await;
-    let peer_udp_port = 4672;
-    let (_waiting, _) = runtime
-        .begin_upload_session(reasking_peer(peer_udp_port), &file_hash)
-        .await;
+        // One slot: the first peer is granted, our reasker waits at rank 1.
+        let (_granted, _) = runtime
+            .begin_upload_session(upload_peer(1, 0x11, 0x0A00_0001), &file_hash)
+            .await;
+        let peer_udp_port = 4672;
+        let mut waiter = reasking_peer(peer_udp_port);
+        waiter.udp_version = version;
+        let (_waiting, _) = runtime.begin_upload_session(waiter, &file_hash).await;
 
-    let ping = ReaskFilePing {
-        file_hash,
-        part_status: Some(vec![true, false, true]),
-        complete_source_count: Some(9),
-    };
-    let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), peer_udp_port);
-    let reply = runtime
-        .reask_reciprocity_reply(&ping, from, OUR_PUBLIC_IP)
-        .await
-        .expect("an ack reply");
+        let ping = encode_reask_file_ping(None, &file_hash, Some(&[true, false, true]), 9, version);
+        let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), peer_udp_port);
+        let reply = runtime
+            .reask_reciprocity_reply(&ping, from, OUR_PUBLIC_IP)
+            .await
+            .unwrap()
+            .expect("an ack reply");
 
-    // The peer parses the obfuscated ack keyed on its own hash + the IP it sees
-    // us as (our public IP); it should read rank 1.
-    assert_eq!(reply.opcode, OP_REASKACK);
-    match parse_inbound_reask_datagram(
-        &reply.bytes,
-        OUR_PUBLIC_IP,
-        &PEER_USER_HASH,
-        PEER_UDP_VERSION,
-    ) {
-        Some(InboundReaskMessage::Ack(ack)) => assert_eq!(ack.queue_position, 1),
-        other => panic!("expected obfuscated Ack, got {other:?}"),
+        // The peer parses the obfuscated ack keyed on its own hash + the IP it sees
+        // us as (our public IP); it should read rank 1.
+        assert_eq!(reply.opcode, OP_REASKACK);
+        match parse_inbound_reask_datagram(&reply.bytes, OUR_PUBLIC_IP, &PEER_USER_HASH, version) {
+            Some(InboundReaskMessage::Ack(ack)) => assert_eq!(ack.queue_position, 1),
+            other => panic!("expected obfuscated Ack, got {other:?}"),
+        }
+
+        let snapshot = runtime.upload_queue_snapshot().await;
+        let reasker = snapshot
+            .iter()
+            .find(|entry| entry.udp_port == Some(peer_udp_port))
+            .expect("reasking waiter");
+        assert_eq!(
+            reasker.requester_part_status,
+            (version == 4).then_some(vec![true, false, true])
+        );
+        assert_eq!(
+            reasker.requester_complete_source_count,
+            (version >= 3).then_some(9)
+        );
     }
-
-    let snapshot = runtime.upload_queue_snapshot().await;
-    let reasker = snapshot
-        .iter()
-        .find(|entry| entry.udp_port == Some(peer_udp_port))
-        .expect("reasking waiter");
-    assert_eq!(reasker.requester_part_status, Some(vec![true, false, true]));
-    assert_eq!(reasker.requester_complete_source_count, Some(9));
 }
 
 /// A servable in-progress partfile entry: not verified-complete, holding the
@@ -303,15 +294,12 @@ async fn reciprocity_acks_a_partfile_share_while_downloading() {
         .begin_upload_session(reasking_peer(peer_udp_port), &file_hash)
         .await;
 
-    let ping = ReaskFilePing {
-        file_hash,
-        part_status: None,
-        complete_source_count: None,
-    };
+    let ping = encode_reask_file_ping(None, &file_hash, None, 0, PEER_UDP_VERSION);
     let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), peer_udp_port);
     let reply = runtime
         .reask_reciprocity_reply(&ping, from, OUR_PUBLIC_IP)
         .await
+        .unwrap()
         .expect("an ack reply for a served partfile");
     assert_eq!(reply.opcode, OP_REASKACK);
     match parse_inbound_reask_datagram(
@@ -331,16 +319,13 @@ async fn reciprocity_replies_file_not_found_for_an_unshared_file() {
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let file_hash = Ed2kHash::from_bytes([0xCD; 16]);
 
-    let ping = ReaskFilePing {
-        file_hash,
-        part_status: None,
-        complete_source_count: None,
-    };
+    let ping = file_hash.0;
     // Unknown sender, file we do not share -> FileNotFound (sent in the clear).
     let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), 4672);
     let reply = runtime
         .reask_reciprocity_reply(&ping, from, OUR_PUBLIC_IP)
         .await
+        .unwrap()
         .expect("a file-not-found reply");
     assert_eq!(reply.opcode, OP_FILENOTFOUND);
     match parse_inbound_reask_datagram(&reply.bytes, OUR_PUBLIC_IP, &[0u8; 16], PEER_UDP_VERSION) {
@@ -408,16 +393,13 @@ async fn reciprocity_is_silent_for_an_unknown_sender_with_room() {
         .await
         .push(shared_entry(&file_hash));
 
-    let ping = ReaskFilePing {
-        file_hash,
-        part_status: None,
-        complete_source_count: None,
-    };
+    let ping = file_hash.0;
     let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50)), 4672);
     assert!(
         runtime
             .reask_reciprocity_reply(&ping, from, OUR_PUBLIC_IP)
             .await
+            .unwrap()
             .is_none()
     );
 }
@@ -446,22 +428,20 @@ async fn diagnostic_queue_pressure_is_exact_one_shot_and_uses_stock_queue_full_f
         receipt.queue_size + 1
     );
 
-    let ping = ReaskFilePing {
-        file_hash,
-        part_status: None,
-        complete_source_count: None,
-    };
+    let ping = file_hash.0;
     let wrong_source = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 51)), 4672);
     assert!(
         runtime
             .reask_reciprocity_reply(&ping, wrong_source, OUR_PUBLIC_IP)
             .await
+            .unwrap()
             .is_none()
     );
 
     let reply = runtime
         .reask_reciprocity_reply(&ping, source, OUR_PUBLIC_IP)
         .await
+        .unwrap()
         .expect("the exact armed source receives queue-full");
     assert_eq!(reply.opcode, OP_QUEUEFULL);
     assert_eq!(reply.bytes, [0xC5, OP_QUEUEFULL]);
@@ -474,6 +454,7 @@ async fn diagnostic_queue_pressure_is_exact_one_shot_and_uses_stock_queue_full_f
         runtime
             .reask_reciprocity_reply(&ping, source, OUR_PUBLIC_IP)
             .await
+            .unwrap()
             .is_none(),
         "the queue-pressure prerequisite is one-shot"
     );

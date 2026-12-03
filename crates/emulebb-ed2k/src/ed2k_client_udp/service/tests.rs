@@ -362,7 +362,7 @@ fn inbound_file_ping_is_handed_back_for_the_caller_to_answer() {
         &file_hash(),
         None,
         0,
-        4,
+        1,
         &OutboundReaskTarget {
             dest_user_hash: OUR_HASH,
             our_public_ip: peer_v4().0.octets(),
@@ -370,8 +370,8 @@ fn inbound_file_ping_is_handed_back_for_the_caller_to_answer() {
         },
     );
     match svc.handle_inbound(&ping, peer_addr(), now) {
-        ReaskInboundOutcome::AnswerNeeded { ping, from } => {
-            assert_eq!(ping.file_hash, file_hash());
+        ReaskInboundOutcome::AnswerNeeded { body, from } => {
+            assert_eq!(body, file_hash().0);
             assert_eq!(from, peer_addr());
         }
         other => panic!("expected AnswerNeeded, got {other:?}"),

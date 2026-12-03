@@ -126,6 +126,10 @@ impl ClientUdpFrame<'_> {
         matches!(self.0[1], OP_REASKACK | OP_QUEUEFULL | OP_FILENOTFOUND)
     }
 
+    pub(super) fn reask_file_ping_body(&self) -> Option<&[u8]> {
+        (self.0[1] == OP_REASKFILEPING).then_some(&self.0[2..])
+    }
+
     pub(super) fn decode(
         &self,
         udp_version: u8,

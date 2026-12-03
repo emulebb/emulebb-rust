@@ -7,8 +7,7 @@
 //! `OP_REASKFILEPING` handler (`ClientUDPSocket.cpp`), where the answer is gated
 //! on `GetWaitingClientByIP_UDP` + the requested `reqfile`.
 //!
-//! Kept off the live path until the reask transport is wire-validated; the
-//! gated [`crate::ed2k_client_udp::runtime`] loop calls this on `AnswerNeeded`.
+//! Direct and buddy-relayed requests share this reply path.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
@@ -18,7 +17,7 @@ use std::{fmt, time::Duration};
 
 use emulebb_kad_proto::Ed2kHash;
 
-use crate::ed2k_client_udp::codec::ReaskFilePing;
+use crate::ed2k_client_udp::codec::{decode_reask_file_ping, split_reask_file_ping};
 use crate::ed2k_client_udp::outbound::ClientUdpDatagram;
 #[cfg(feature = "packet-diagnostics")]
 use crate::ed2k_client_udp::reciprocity::QUEUE_FULL_MARGIN;
@@ -213,17 +212,18 @@ impl Ed2kTransferRuntime {
     /// [`build_reciprocity_reply_packet`].
     pub(crate) async fn reask_reciprocity_reply(
         &self,
-        ping: &ReaskFilePing,
+        body: &[u8],
         from: SocketAddr,
         our_public_ip: [u8; 4],
-    ) -> Option<ClientUdpDatagram> {
+    ) -> anyhow::Result<Option<ClientUdpDatagram>> {
         // IPv4-only client: a non-V4 sender cannot be one of our queued peers.
         let SocketAddr::V4(v4) = from else {
-            return None;
+            return Ok(None);
         };
         let sender_ip = IpAddr::V4(*v4.ip());
         let sender_udp_port = v4.port();
-        let requested_hex = ping.file_hash.to_string();
+        let (file_hash, _) = split_reask_file_ping(body)?;
+        let requested_hex = file_hash.to_string();
 
         // `reqfile != NULL`: we serve the requested file — either a verified
         // complete copy or an in-progress partfile with at least one complete
@@ -237,7 +237,7 @@ impl Ed2kTransferRuntime {
         let serving_entry = {
             let catalog = self.shared_catalog.read().await;
             catalog
-                .index_by_hash(&ping.file_hash)
+                .index_by_hash(&file_hash)
                 .map(|idx| catalog[idx].clone())
                 .filter(Ed2kSharedEntry::is_servable)
         };
@@ -258,12 +258,16 @@ impl Ed2kTransferRuntime {
             // size (thePrefs.GetQueueSize()), not the structural waiting_capacity.
             let queue_size = queue.config().soft_queue_size;
 
-            if let Some(client) = lookup.client()
+            if file_shared
+                && let Some(client) = lookup.client()
                 && client.file_hash.eq_ignore_ascii_case(&requested_hex)
             {
+                // Stock reads extended requester state only for a matching
+                // waiter and uses that client's version for both wire shapes.
+                let ping = decode_reask_file_ping(body, client.udp_version)?;
                 queue.refresh_waiting_reask_state(
                     client,
-                    ping.part_status.clone(),
+                    ping.part_status,
                     ping.complete_source_count,
                     now,
                 );
@@ -277,12 +281,11 @@ impl Ed2kTransferRuntime {
             let mut effective = actual_waiting_user_count;
             if file_shared
                 && matches!(lookup, Ed2kWaitingReaskLookup::Missing)
-                && let Some(fixture) = self.client_udp_queue_pressure.lock().unwrap().consume(
-                    ping.file_hash,
-                    from,
-                    queue_size,
-                    now,
-                )
+                && let Some(fixture) = self
+                    .client_udp_queue_pressure
+                    .lock()
+                    .unwrap()
+                    .consume(file_hash, from, queue_size, now)
             {
                 effective = fixture.effective_waiting_user_count;
                 crate::diag_event::emit(
@@ -328,7 +331,11 @@ impl Ed2kTransferRuntime {
             file_size,
         };
 
-        build_reciprocity_reply_packet(&req, &framing, our_public_ip)
+        Ok(build_reciprocity_reply_packet(
+            &req,
+            &framing,
+            our_public_ip,
+        ))
     }
 
     /// Our downloader-side reask facts for one file: the part-availability bitmap

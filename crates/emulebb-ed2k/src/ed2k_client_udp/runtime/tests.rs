@@ -369,7 +369,6 @@ async fn replaced_buddy_answer_command_sends_no_udp_response() {
         stale,
         destination,
         &forwarded_reask,
-        4,
     )
     .await;
 
