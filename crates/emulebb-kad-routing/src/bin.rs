@@ -104,9 +104,10 @@ impl RoutingBin {
 
             let existing = &mut self.contacts[pos];
             if existing.ip != contact.ip {
-                // WHY: Verification belongs to the old IP. An accepted move
-                // and liveness refresh still require verification at the new IP.
-                existing.verified = false;
+                // WHY: After an address change only fresh proof for the new IP counts.
+                existing.verified = contact.verified;
+            } else {
+                existing.verified |= contact.verified;
             }
             existing.ip = contact.ip;
             existing.udp_port = contact.udp_port;
@@ -314,6 +315,32 @@ mod tests {
         assert_eq!(bin.contacts[0].kad_version, 11);
         assert_eq!(bin.contacts[0].udp_key, KadUdpKey::new(0xAABB_CCDD));
         assert!(!bin.contacts[0].verified);
+    }
+
+    #[test]
+    fn verified_hello_promotes_existing_contact_and_verification_follows_its_ip() {
+        let mut bin = RoutingBin::new();
+        let referral = make_contact(1, "1.2.3.4".parse().unwrap());
+        assert!(bin.try_add(referral.clone()).unwrap());
+
+        let mut hello = referral;
+        hello.received_hello_packet = true;
+        hello.verified = true;
+        assert!(!bin.try_add(hello.clone()).unwrap());
+        assert!(bin.contacts[0].verified);
+
+        hello.verified = false;
+        assert!(!bin.try_add(hello.clone()).unwrap());
+        assert!(bin.contacts[0].verified);
+
+        hello.ip = "1.2.3.5".parse().unwrap();
+        assert!(!bin.try_add(hello.clone()).unwrap());
+        assert!(!bin.contacts[0].verified);
+
+        hello.ip = "1.2.3.6".parse().unwrap();
+        hello.verified = true;
+        assert!(!bin.try_add(hello).unwrap());
+        assert!(bin.contacts[0].verified);
     }
 
     #[test]
