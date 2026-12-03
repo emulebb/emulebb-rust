@@ -13,6 +13,10 @@ on:
         type: choice
         options: ['50000', '100000']
         default: '50000'
+      package_only:
+        description: Validate archive production without starting the overnight campaigns
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       expected_source_sha:
@@ -136,6 +140,7 @@ jobs:
   campaign:
     name: One-CPU ${{ matrix.policy }} persistence campaign
     needs: package
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.package_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 290
     strategy:
