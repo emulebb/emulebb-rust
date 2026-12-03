@@ -1,4 +1,4 @@
-//! Serialized Kad routing operations on the shared persistence coordinator.
+//! Serialized Kad routing and publication cache operations.
 
 use super::*;
 use emulebb_metadata::{MetadataKadPublishChange, MetadataKadPublishFamily};
@@ -17,16 +17,49 @@ pub(crate) enum KadPublishCacheWork {
 
 impl KadPublishCacheWork {
     pub(super) fn apply(&self, store: &MetadataStore) -> anyhow::Result<Option<i64>> {
-        match self {
-            Self::Delta(changes) => store.apply_kad_publish_cache_delta(changes)?,
-            Self::BeginReconciliation => store.begin_kad_publish_reconciliation()?,
-            Self::MarkPage(changes) => store.write_kad_publish_reconciliation_page(changes)?,
-            Self::PrunePage { family, after_id } => {
-                return store.prune_kad_publish_reconciliation_page(*family, *after_id);
-            }
-            Self::FinishReconciliation => store.finish_kad_publish_reconciliation()?,
-        }
-        Ok(None)
+        let started = Instant::now();
+        let (operation, changes, result) = match self {
+            Self::Delta(changes) => (
+                "delta",
+                changes.as_ref(),
+                store.apply_kad_publish_cache_delta(changes).map(|()| None),
+            ),
+            Self::BeginReconciliation => (
+                "begin_reconciliation",
+                &[][..],
+                store.begin_kad_publish_reconciliation().map(|()| None),
+            ),
+            Self::MarkPage(changes) => (
+                "mark_page",
+                changes.as_ref(),
+                store
+                    .write_kad_publish_reconciliation_page(changes)
+                    .map(|()| None),
+            ),
+            Self::PrunePage { family, after_id } => (
+                "prune_page",
+                &[][..],
+                store.prune_kad_publish_reconciliation_page(*family, *after_id),
+            ),
+            Self::FinishReconciliation => (
+                "finish_reconciliation",
+                &[][..],
+                store.finish_kad_publish_reconciliation().map(|()| None),
+            ),
+        };
+        let database_elapsed_us = started.elapsed().as_micros() as u64;
+        tracing::debug!(
+            operation,
+            changes = changes.len(),
+            charged_bytes = changes
+                .iter()
+                .map(MetadataKadPublishChange::payload_bytes)
+                .sum::<usize>(),
+            database_elapsed_us,
+            succeeded = result.is_ok(),
+            "Kad publish cache database work"
+        );
+        result
     }
 }
 
