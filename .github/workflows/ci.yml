@@ -42,6 +42,10 @@ on:
         type: choice
         options: ['50000', '100000']
         default: '50000'
+      package_only:
+        description: Persistence lane only, verify package production without starting campaigns
+        type: boolean
+        default: false
 
 concurrency:
   # Draft cancellation may lag behind the Ready event. Qualify the exact
@@ -93,6 +97,7 @@ jobs:
     with:
       expected_source_sha: ${{ inputs.expected_source_sha }}
       library_files: ${{ inputs.library_files }}
+      package_only: ${{ inputs.package_only }}
 
   change-scope:
     name: Trusted change scope + documentation validation

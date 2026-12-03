@@ -25,6 +25,9 @@ on:
       library_files:
         type: string
         default: '50000'
+      package_only:
+        type: boolean
+        default: false
   schedule:
     - cron: "17 23 * * *"
       timezone: Europe/Berlin
@@ -140,7 +143,7 @@ jobs:
   campaign:
     name: One-CPU ${{ matrix.policy }} persistence campaign
     needs: package
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.package_only }}
+    if: ${{ !inputs.package_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 290
     strategy:
