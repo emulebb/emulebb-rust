@@ -6,12 +6,52 @@ on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled]
   workflow_dispatch:
+    inputs:
+      expected_source_sha:
+        description: Exact pushed Rust commit (40 lowercase hexadecimal characters)
+        required: true
+        type: string
+      lane:
+        description: Ad-hoc validation lane
+        required: true
+        type: choice
+        options: [full, preflight, linux-rest, windows, musl, rest-replay, persistence-qualification]
+        default: full
+      source_sha:
+        description: REST replay only, producer source SHA
+        type: string
+      producer_run_id:
+        description: REST replay only, producer CI run ID
+        type: string
+      producer_attempt:
+        description: REST replay only, exact producer run attempt
+        type: string
+      producer_artifact_id:
+        description: REST replay only, tested Linux x64 daemon artifact ID
+        type: string
+      producer_artifact_sha256:
+        description: REST replay only, producer archive SHA-256
+        type: string
+      scope:
+        description: REST replay proof
+        type: choice
+        options: [full, category-reopen]
+        default: category-reopen
+      library_files:
+        description: Persistence qualification library tier
+        type: choice
+        options: ['50000', '100000']
+        default: '50000'
 
 concurrency:
   # Draft cancellation may lag behind the Ready event. Qualify the exact
   # Ready revision immediately while replacing stale runs within either lane.
-  group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'draft' || 'qualified' }}
-  cancel-in-progress: true
+  # Manual experiments keep their own run, while quick feedback coalesces.
+  group: >-
+    ${{ github.event_name == 'workflow_dispatch' &&
+        format('ci-manual-{0}-{1}-{2}', github.ref, inputs.lane, inputs.lane == 'preflight' && 'latest' || github.run_id) ||
+        format('ci-{0}-{1}', github.ref, github.event_name == 'pull_request' && github.event.pull_request.draft && 'draft' || 'qualified') }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || inputs.lane == 'preflight' }}
 
 permissions:
   contents: read
@@ -21,15 +61,42 @@ env:
   RUST_BACKTRACE: 1
   EMULEBB_BUILD_REF: eb0d7fe3688fa4a8c64e87f5e7fd2a81bb2a0369
   EMULEBB_ANDROID_BUILD_REF: eb0d7fe3688fa4a8c64e87f5e7fd2a81bb2a0369
-  EMULEBB_BUILD_TESTS_REF: 08579cc745911ba5ebc7e517afc778a7b502ace0
+  EMULEBB_BUILD_TESTS_REF: 0d6c629ae36c98b507f2567f101d447fa8dc55db
   EMULEBB_TOOLING_REF: 9e607eed05f67c663c655cb6c0e0b075a099342a
   # Pin the native NAT sources linked by the sys crates.
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
 
 jobs:
+  rest-replay:
+    name: REST OpenAPI replay
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'rest-replay' }}
+    uses: ./.github/workflows/rest-openapi-replay.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      expected_source_sha: ${{ inputs.expected_source_sha }}
+      source_sha: ${{ inputs.source_sha }}
+      producer_run_id: ${{ inputs.producer_run_id }}
+      producer_attempt: ${{ inputs.producer_attempt }}
+      producer_artifact_id: ${{ inputs.producer_artifact_id }}
+      producer_artifact_sha256: ${{ inputs.producer_artifact_sha256 }}
+      scope: ${{ inputs.scope }}
+
+  persistence-qualification:
+    name: Persistence qualification
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'persistence-qualification' }}
+    uses: ./.github/workflows/persistence-qualification.yml
+    permissions:
+      contents: read
+    with:
+      expected_source_sha: ${{ inputs.expected_source_sha }}
+      library_files: ${{ inputs.library_files }}
+
   change-scope:
     name: Trusted change scope + documentation validation
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -112,11 +179,23 @@ jobs:
 
   single-active-pr:
     name: Single active PR
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       pull-requests: read
     steps:
+      - name: Verify the selected manual checkpoint
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/* ]]
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
+
       - name: Enforce one human pull request per author
         if: ${{ github.event_name == 'pull_request' }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -223,9 +302,11 @@ jobs:
   build-linux:
     name: build+test (ubuntu-24.04)
     needs: [single-active-pr, workflow-lint, preflight, change-scope]
-    if: ${{ needs.preflight.result == 'success' && needs.change-scope.outputs.scope == 'full' }}
+    if: ${{ needs.preflight.result == 'success' && needs.change-scope.outputs.scope == 'full' && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'linux-rest') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      daemon_artifact_name: ${{ steps.replay-daemon.outputs.name }}
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
@@ -284,14 +365,20 @@ jobs:
           PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
         run: python tools/rust_quality_gate.py ci-test
 
+      - name: Describe the tested Linux daemon
+        id: replay-daemon
+        shell: bash
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+        run: python -B tools/rest_ci_replay.py produce
+
       - name: Retain tested beta build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: emulebb-rust-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          overwrite: true
+          name: ${{ steps.replay-daemon.outputs.name }}
           path: |
-            ${{ runner.temp }}/emulebb-rust-out/tools/emulebb-rust/bin/
-            !${{ runner.temp }}/emulebb-rust-out/tools/emulebb-rust/bin/*.pdb
+            ${{ runner.temp }}/emulebb-rust-out/tools/emulebb-rust/bin/emulebb-rust
+            ${{ runner.temp }}/emulebb-rust-out/tools/emulebb-rust/bin/rest-replay-producer.json
           if-no-files-found: error
           retention-days: 14
 
@@ -310,7 +397,7 @@ jobs:
   build-test:
     name: build+test (${{ matrix.runner }})
     needs: [single-active-pr, workflow-lint, preflight, change-scope]
-    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) && needs.preflight.result == 'skipped')) }}
+    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) && needs.preflight.result == 'skipped')) && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'windows') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
@@ -318,7 +405,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: ${{ fromJSON((github.event_name == 'pull_request' && github.event.pull_request.draft == true) && '["windows-latest"]' || '["ubuntu-24.04-arm","windows-latest","windows-11-arm"]') }}
+        runner: ${{ fromJSON((github.event_name == 'pull_request' && github.event.pull_request.draft == true) && '["windows-latest"]' || (github.event_name == 'workflow_dispatch' && inputs.lane == 'windows') && '["windows-latest","windows-11-arm"]' || '["ubuntu-24.04-arm","windows-latest","windows-11-arm"]') }}
     steps:
       - name: Checkout emulebb-rust
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -401,7 +488,7 @@ jobs:
   build-musl:
     name: build+test (musl-${{ matrix.architecture }})
     needs: [single-active-pr, workflow-lint, preflight, change-scope]
-    if: ${{ needs.preflight.result == 'success' && needs.change-scope.outputs.scope == 'full' }}
+    if: ${{ needs.preflight.result == 'success' && needs.change-scope.outputs.scope == 'full' && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'musl') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -535,7 +622,7 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-build-tests
-          ref: 08579cc745911ba5ebc7e517afc778a7b502ace0
+          ref: 0d6c629ae36c98b507f2567f101d447fa8dc55db
           path: repos/emulebb-build-tests
 
       - name: Checkout pinned Rust OpenAPI contract
@@ -549,7 +636,7 @@ jobs:
       - name: Download tested Linux daemon
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: emulebb-rust-Linux-X64-${{ github.sha }}
+          name: ${{ needs.build-linux.outputs.daemon_artifact_name }}
           path: ${{ runner.temp }}/emulebb-rust-out/tools/emulebb-rust/bin
 
       - name: Restore daemon execute permission
@@ -593,7 +680,7 @@ jobs:
   quality:
     name: policy + format + WebUI
     needs: [single-active-pr, workflow-lint, change-scope, preflight]
-    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.preflight.result == 'success' || (needs.change-scope.outputs.scope == 'docs' && needs.change-scope.outputs.docs_validated == 'true' && needs.preflight.result == 'skipped')) }}
+    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.preflight.result == 'success' || (needs.change-scope.outputs.scope == 'docs' && needs.change-scope.outputs.docs_validated == 'true' && needs.preflight.result == 'skipped')) && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -749,8 +836,8 @@ jobs:
 
   required-ci:
     # Draft evidence has a separate check context so it cannot satisfy branch protection.
-    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'Draft CI feedback' || 'Required CI' }}
-    if: ${{ always() }}
+    name: ${{ github.event_name == 'workflow_dispatch' && format('Ad-hoc CI ({0})', inputs.lane) || github.event_name == 'pull_request' && github.event.pull_request.draft && 'Draft CI feedback' || 'Required CI' }}
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || (inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification')) }}
     needs: [change-scope, single-active-pr, workflow-lint, preflight, build-linux, build-test, build-musl, rest-openapi, quality, supply-chain, extra-platforms]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -776,6 +863,7 @@ jobs:
           PR_EVENT: ${{ github.event_name == 'pull_request' }}
           DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
           SUPPLY_CHAIN_RESULT: ${{ needs.supply-chain.result }}
+          MANUAL_LANE: ${{ github.event_name == 'workflow_dispatch' && inputs.lane || '' }}
         run: |
           set -euo pipefail
           test "$SCOPE_RESULT" = success
@@ -793,6 +881,26 @@ jobs:
           for result in "$SINGLE_ACTIVE_PR_RESULT" "$WORKFLOW_LINT_RESULT" "$SUPPLY_CHAIN_RESULT"; do
             test "$result" = success
           done
+          if [[ -n "$MANUAL_LANE" ]]; then
+            test "$expected" = success
+            test "$PREFLIGHT_RESULT" = success
+            test "$EXTRA_PLATFORMS_RESULT" = skipped
+            linux=skipped windows=skipped musl=skipped quality=skipped
+            case "$MANUAL_LANE" in
+              full) linux=success windows=success musl=success quality=success ;;
+              preflight) ;;
+              linux-rest) linux=success ;;
+              windows) windows=success ;;
+              musl) musl=success ;;
+              *) exit 1 ;;
+            esac
+            test "$BUILD_LINUX_RESULT" = "$linux"
+            test "$REST_OPENAPI_RESULT" = "$linux"
+            test "$BUILD_TEST_RESULT" = "$windows"
+            test "$BUILD_MUSL_RESULT" = "$musl"
+            test "$QUALITY_RESULT" = "$quality"
+            exit 0
+          fi
           case "$PR_EVENT:$DRAFT_PR" in
             true:true)
               test "$EXTRA_PLATFORMS_RESULT" = skipped

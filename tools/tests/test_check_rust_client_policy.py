@@ -463,7 +463,7 @@ rest-openapi:
   ref: {'a' * 40}
   repository: emulebb/emulebb-tooling
   ref: {'b' * 40}
-  name: emulebb-rust-Linux-X64-${{{{ github.sha }}}}
+  name: ${{{{ needs.build-linux.outputs.daemon_artifact_name }}}}
   run: python repos/emulebb-rust/tools/rust_quality_gate.py rest-openapi
   name: rust-rest-openapi-${{{{ github.sha }}}}
 """

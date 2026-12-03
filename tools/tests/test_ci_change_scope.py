@@ -261,7 +261,13 @@ class TestChangeScope(unittest.TestCase):
             jobs = yaml.safe_load((ROOT / ".github/workflows" / name).read_text())["jobs"]
             job = jobs["change-scope"]
             self.assertEqual(job["permissions"], {"contents": "read"})
-            self.assertNotIn("if", job)
+            if name == "ci.yml":
+                self.assertEqual(job["if"], (
+                    "${{ github.event_name != 'workflow_dispatch' || "
+                    "(inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}"
+                ))
+            else:
+                self.assertNotIn("if", job)
             commands.append(next(step["run"] for step in job["steps"] if step.get("id") == "classify"))
         self.assertEqual(len(set(commands)), 1)
 

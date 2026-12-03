@@ -40,9 +40,12 @@ class CiParityTests(unittest.TestCase):
         jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
         optional = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))["jobs"]
         self.assertEqual(jobs["build-linux"]["runs-on"], "ubuntu-24.04")
+        matrix = jobs["build-test"]["strategy"]["matrix"]["runner"]
+        self.assertIn("""github.event.pull_request.draft == true) && '["windows-latest"]'""", matrix)
         self.assertIn(
-            """&& '["windows-latest"]' || '["ubuntu-24.04-arm","windows-latest","windows-11-arm"]'""",
-            jobs["build-test"]["strategy"]["matrix"]["runner"],
+            """(github.event_name == 'workflow_dispatch' && inputs.lane == 'windows') """
+            """&& '["windows-latest","windows-11-arm"]' || '["ubuntu-24.04-arm","windows-latest","windows-11-arm"]'""",
+            matrix,
         )
         self.assertEqual(set(optional["build-macos"]["strategy"]["matrix"]["runner"]), {"macos-15-intel", "macos-15"})
         self.assertEqual(set(optional["build-android"]["strategy"]["matrix"]["abi"]), {"arm64-v8a", "x86_64"})

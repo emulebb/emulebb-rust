@@ -702,7 +702,6 @@ def check_required_ci_gates(
             ci,
             "complete CI aggregate dependency set",
         ),
-        "if: ${{ always() }}": (ci, "failure-aware CI aggregate evaluation"),
         'test "$result" = success': (ci, "strict CI result verification"),
         '"$BUILD_LINUX_RESULT"': (ci, "Linux build result verification"),
         '"$PREFLIGHT_RESULT"': (ci, "preflight result verification"),
@@ -729,14 +728,38 @@ def check_required_ci_gates(
     optional_jobs = optional_config.get("jobs", {})
     ready = "(github.event_name != 'pull_request' || github.event.pull_request.draft == false)"
     draft = "(github.event_name == 'pull_request' && github.event.pull_request.draft == true)"
-    native_fanout = "${{ needs.preflight.result == 'success' && needs.change-scope.outputs.scope == 'full' }}"
+    manual_lanes = {
+        "build-linux": " || inputs.lane == 'linux-rest'",
+        "build-test": " || inputs.lane == 'windows'",
+        "build-musl": " || inputs.lane == 'musl'",
+        "quality": "",
+    }
+    manual_selection = {
+        job: "(github.event_name != 'workflow_dispatch' || inputs.lane == 'full'" + lane + ")"
+        for job, lane in manual_lanes.items()
+    }
+    normal_ci = (
+        "github.event_name != 'workflow_dispatch' || "
+        "(inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification')"
+    )
+    if jobs.get("single-active-pr", {}).get("if") != f"${{{{ {normal_ci} }}}}":
+        errors.append("CI PR coordination may only be skipped for isolated manual diagnostic lanes")
+    for lane in ("rest-replay", "persistence-qualification"):
+        diagnostic = jobs.get(lane, {})
+        name = "rest-openapi-replay" if lane == "rest-replay" else lane
+        if (diagnostic.get("if") != f"${{{{ github.event_name == 'workflow_dispatch' && inputs.lane == '{lane}' }}}}"
+                or diagnostic.get("uses") != f"./.github/workflows/{name}.yml"
+                or diagnostic.get("with", {}).get("expected_source_sha") != "${{ inputs.expected_source_sha }}"):
+            errors.append(f"CI {lane} must be an isolated reusable job bound to the requested manual SHA")
+    native_fanout = "needs.preflight.result == 'success' && needs.change-scope.outputs.scope == 'full'"
     prerequisites = ("!cancelled() && needs.single-active-pr.result == 'success' && "
                      "needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success'")
     docs_or_preflight = ("(needs.preflight.result == 'success' || (needs.change-scope.outputs.scope == 'docs' && "
                          "needs.change-scope.outputs.docs_validated == 'true' && needs.preflight.result == 'skipped'))")
     draft_fanout = (
         f"${{{{ {prerequisites} && needs.change-scope.outputs.scope == 'full'"
-        f" && (needs.preflight.result == 'success' || ({draft} && needs.preflight.result == 'skipped')) }}}}"
+        f" && (needs.preflight.result == 'success' || ({draft} && needs.preflight.result == 'skipped'))"
+        f" && {manual_selection['build-test']} }}}}"
     )
     for job in ("workflow-lint", "preflight", "build-linux", "build-test", "build-musl", "quality", "supply-chain"):
         needs = jobs.get(job, {}).get("needs", [])
@@ -748,7 +771,9 @@ def check_required_ci_gates(
         elif job in {"preflight", "build-linux", "build-test", "build-musl", "quality"} and "workflow-lint" not in needs:
             errors.append(f"{job} must wait for workflow-lint before expensive validation")
         if job in {"build-linux", "build-test", "build-musl"}:
-            expected = draft_fanout if job == "build-test" else native_fanout
+            expected = draft_fanout if job == "build-test" else (
+                f"${{{{ {native_fanout} && {manual_selection[job]} }}}}"
+            )
             if "preflight" not in needs or jobs[job].get("if") != expected:
                 errors.append(f"{job} must require explicit successful preflight before platform fanout")
     for caller in (jobs.get("preflight", {}), optional_jobs.get("preflight", {})):
@@ -799,6 +824,8 @@ def check_required_ci_gates(
             errors.append(f"optional {name} must report failures without continue-on-error")
     matrix = jobs.get("build-test", {}).get("strategy", {}).get("matrix", {}).get("runner")
     expected_matrix = ("${{ fromJSON(" + draft + " && '[\"windows-latest\"]'"
+                       " || (github.event_name == 'workflow_dispatch' && inputs.lane == 'windows')"
+                       " && '[\"windows-latest\",\"windows-11-arm\"]'"
                        " || '[\"ubuntu-24.04-arm\",\"windows-latest\",\"windows-11-arm\"]') }}")
     if matrix != expected_matrix or jobs.get("build-linux", {}).get("runs-on") != "ubuntu-24.04":
         errors.append("mandatory CI must preserve native Windows/Linux x64 and ARM64 targets")
@@ -813,7 +840,9 @@ def check_required_ci_gates(
         errors.append("Required CI must verify the Ready PR macOS and Android workflow")
     quality = jobs.get("quality", {})
     if ("preflight" not in quality.get("needs", [])
-            or quality.get("if") != f"${{{{ {prerequisites} && {ready} && {docs_or_preflight} }}}}"):
+            or quality.get("if") != (
+                f"${{{{ {prerequisites} && {ready} && {docs_or_preflight} && {manual_selection['quality']} }}}}"
+            )):
         errors.append("CI quality must wait for successful preflight or validated documentation scope")
     optional_native = set(optional_jobs.get("build-macos", {}).get("strategy", {}).get("matrix", {}).get("runner", []))
     if optional_native != {"macos-15-intel", "macos-15"}:
@@ -827,9 +856,10 @@ def check_required_ci_gates(
         ("optional-platforms.yml", optional_jobs, "optional-platform-ci", ("build-macos", "build-android")),
     ):
         scope = workflow_jobs.get("change-scope", {})
-        if (scope.get("permissions") != {"contents": "read"} or scope.get("if")
+        scope_selection = f"${{{{ {normal_ci} }}}}" if filename == "ci.yml" else None
+        if (scope.get("permissions") != {"contents": "read"} or scope.get("if") != scope_selection
                 or scope.get("continue-on-error")):
-            errors.append(f"{filename} must retain unconditional read-only trusted classification")
+            errors.append(f"{filename} must retain read-only trusted classification for protected and ordinary CI")
         classify = next((step for step in scope.get("steps", []) if step.get("id") == "classify"), {})
         command = classify.get("run", "")
         bootstrap_commands.append(command)
@@ -844,13 +874,18 @@ def check_required_ci_gates(
                 ("Draft CI feedback", "Required CI") if filename == "ci.yml"
                 else ("Draft CodeQL scope", "Required CodeQL")
             )
-            expected_name = ("${{ github.event_name == 'pull_request' && github.event.pull_request.draft && "
+            manual_name = (
+                "github.event_name == 'workflow_dispatch' && format('Ad-hoc CI ({0})', inputs.lane) || "
+                if filename == "ci.yml" else ""
+            )
+            expected_name = ("${{ " + manual_name + "github.event_name == 'pull_request' && github.event.pull_request.draft && "
                              f"'{draft_name}' || '{protected_name}' }}}}")
             if aggregate.get("name") != expected_name:
                 errors.append(f"{filename} must keep draft feedback out of the {protected_name} context")
         needs = aggregate.get("needs", [])
         needs = [needs] if isinstance(needs, str) else needs
-        if aggregate.get("if") != "${{ always() }}" or "change-scope" not in needs:
+        aggregate_selection = f"${{{{ always() && ({normal_ci}) }}}}" if filename == "ci.yml" else "${{ always() }}"
+        if aggregate.get("if") != aggregate_selection or "change-scope" not in needs:
             errors.append(f"{filename} aggregate must always evaluate trusted classification")
         steps = aggregate.get("steps", [])
         aggregate_command = steps[0].get("run", "") if steps else ""
@@ -1122,7 +1157,7 @@ def check_live_rest_openapi_ci(workflow_text: str | None = None) -> list[str]:
     required = {
         "rest-openapi:": "live REST/OpenAPI job",
         "needs: build-linux": "dependency on the tested Linux build",
-        "name: emulebb-rust-Linux-X64-${{ github.sha }}": "tested Linux daemon artifact",
+        "name: ${{ needs.build-linux.outputs.daemon_artifact_name }}": "tested Linux daemon artifact",
         "EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out": "external output root",
         "python repos/emulebb-rust/tools/rust_quality_gate.py rest-openapi": "live response conformance command",
         "name: rust-rest-openapi-${{ github.sha }}": "retained conformance evidence",
