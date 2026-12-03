@@ -202,7 +202,7 @@ pub async fn download_files_from_peer(
             peer_addr,
             Ed2kPeerConnectionOrigin::OutboundEstablished,
         );
-        let mut upload_facet = PeerUploadFacet::new(peer_addr, transport.mode.is_obfuscated());
+        let mut upload_facet = PeerUploadFacet::new(peer_addr);
         let _peer_connection_guard = transfer_runtime.register_peer_connection(peer_addr.ip());
         dump_ed2k_tcp_download_meta(peer_addr, Some(transport.mode), "connect_ready", || {
             format!("file_hash={first_file_hash_hex}")

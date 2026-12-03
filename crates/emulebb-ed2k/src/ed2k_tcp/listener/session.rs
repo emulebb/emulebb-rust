@@ -51,6 +51,7 @@ use super::super::hello::{
     encode_emule_info_answer, encode_hello_request_with_share_policy,
 };
 use super::super::identity::{Ed2kPeerSecureIdentState, begin_persisted_secure_ident_probe};
+use super::super::obfuscation::should_obfuscate_client_udp;
 use super::super::{
     ED2K_CONNECTION_IDLE_TIMEOUT, EMULE_CRYPT_SUPPORTS, Ed2kHelloIdentity,
     Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher, Ed2kSecureIdent, Ed2kTransport,
@@ -355,7 +356,6 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     // later changed HELLO on an already-bound session.
     if let Some(grant) = pending_promoted_grant.as_ref() {
         peer_upload_identity = grant.peer.clone();
-        peer_upload_identity.should_crypt = transport.mode.is_obfuscated();
     }
 
     // Every outbound peer session announces itself before entering the shared
@@ -563,7 +563,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     },
                     transfer_runtime,
                     peer_addr,
-                    transport.mode.is_obfuscated(),
+                    response_identity.connect_options,
                     &hello_profile,
                 ) {
                     break Ok(());
@@ -862,7 +862,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     },
                     transfer_runtime,
                     peer_addr,
-                    transport.mode.is_obfuscated(),
+                    response_identity.connect_options,
                     &hello_profile,
                 ) {
                     break Ok(());
@@ -1786,7 +1786,7 @@ pub(in crate::ed2k_tcp) fn apply_peer_hello_profile(
     state: PeerHelloStateRefs<'_>,
     transfer_runtime: &Ed2kTransferRuntime,
     peer_addr: SocketAddr,
-    should_crypt: bool,
+    local_connect_options: u8,
     profile: &DecodedHelloProfile,
 ) -> bool {
     let peer_ban_ip = match peer_addr {
@@ -1846,8 +1846,8 @@ pub(in crate::ed2k_tcp) fn apply_peer_hello_profile(
         .stock_software
         .retain_negotiated_info(previous_identity.stock_software);
     state.upload_identity.firewall_context = previous_identity.firewall_context;
-    // Obfuscate UDP reasks to peers whose TCP session is obfuscated.
-    state.upload_identity.should_crypt = should_crypt;
+    state.upload_identity.should_crypt =
+        should_obfuscate_client_udp(local_connect_options, profile.connect_options);
     state.upload_identity.banned = false;
     true
 }

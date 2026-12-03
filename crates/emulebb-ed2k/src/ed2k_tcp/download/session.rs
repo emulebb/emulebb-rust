@@ -711,7 +711,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             .bind_hello(
                                 transfer_runtime,
                                 peer_addr,
-                                transport.mode.is_obfuscated(),
+                                hello_identity.connect_options,
                                 &hello_profile,
                             )
                             .await
@@ -809,7 +809,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             .bind_hello(
                                 transfer_runtime,
                                 peer_addr,
-                                transport.mode.is_obfuscated(),
+                                hello_identity.connect_options,
                                 &hello_profile,
                             )
                             .await

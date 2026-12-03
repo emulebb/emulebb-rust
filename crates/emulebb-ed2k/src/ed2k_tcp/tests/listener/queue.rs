@@ -6,6 +6,85 @@ fn with_obfuscation(mut identity: Ed2kHelloIdentity) -> Ed2kHelloIdentity {
 }
 
 #[tokio::test]
+async fn listener_negotiates_udp_reask_reply_obfuscation_over_clear_tcp() {
+    use crate::ed2k_client_udp::{
+        InboundReaskMessage, OP_FILENOTFOUND, OP_REASKACK, ReaskFilePing,
+        parse_inbound_reask_datagram,
+    };
+
+    for obfuscation_enabled in [true, false] {
+        let mut local = listener_hello_identity();
+        local.connect_options = emule_connect_options(obfuscation_enabled);
+        let mut runtime = ListenerTestRuntime::new(
+            "ed2k-listener-udp-reask-crypt",
+            local,
+            [0x39; 16],
+            0x1122_3344,
+        )
+        .await;
+        runtime.use_one_slot_upload_queue().await;
+        let file = runtime
+            .seed_verified_upload_file("queued.bin", vec![0x51; 4096])
+            .await;
+        let listener = runtime.spawn_listener_loop();
+        let active = connect_peer_until_upload_accepted(
+            runtime.peer_addr,
+            listener_test_identity(0x61, 0x1111_2222, 4661, 4665),
+            &file.file_hash,
+        )
+        .await;
+        let peer = with_obfuscation(listener_test_identity(0x62, 0x2222_3333, 4662, 4666));
+        let peer_hash = peer.user_hash;
+        let peer_udp = SocketAddr::new(runtime.peer_addr.ip(), peer.udp_port);
+        let waiting =
+            connect_peer_until_queue_rank(runtime.peer_addr, peer, &file.file_hash, 1).await;
+
+        let public_ip = [192, 0, 2, 1];
+        let missing = Ed2kHash::from_bytes([0x73; 16]);
+        for (file_hash, opcode) in [(file.file_hash, OP_REASKACK), (missing, OP_FILENOTFOUND)] {
+            let ping = ReaskFilePing {
+                file_hash,
+                part_status: None,
+                complete_source_count: None,
+            };
+            let reply = runtime
+                .transfer_runtime
+                .reask_reciprocity_reply(&ping, peer_udp, public_ip)
+                .await
+                .expect("reply to waiting peer");
+            assert_eq!(reply.opcode, opcode);
+            assert_eq!(reply.obfuscated, obfuscation_enabled);
+            let message = parse_inbound_reask_datagram(&reply.bytes, public_ip, &peer_hash, 4);
+            match opcode {
+                OP_REASKACK => assert!(
+                    matches!(message, Some(InboundReaskMessage::Ack(ack)) if ack.queue_position == 1)
+                ),
+                _ => assert!(matches!(message, Some(InboundReaskMessage::FileNotFound))),
+            }
+        }
+        let unknown = SocketAddr::from(([192, 0, 2, 2], 4666));
+        let reply = runtime
+            .transfer_runtime
+            .reask_reciprocity_reply(
+                &ReaskFilePing {
+                    file_hash: missing,
+                    part_status: None,
+                    complete_source_count: None,
+                },
+                unknown,
+                public_ip,
+            )
+            .await
+            .expect("file-not-found for unknown peer");
+        assert_eq!(reply.bytes, [OP_EMULEPROT, OP_FILENOTFOUND]);
+
+        drop((active, waiting));
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[tokio::test]
 async fn listener_merges_info_and_infoanswer_into_the_live_reask_identity() {
     use crate::ed2k_tcp::{EMULE_PROTOCOL_VERSION, ET_UDPPORT, ET_UDPVER, TAGTYPE_UINT16};
 

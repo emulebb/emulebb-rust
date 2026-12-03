@@ -234,14 +234,13 @@ impl Ed2kPreparedPeer {
         if let Some(software) = &self.profile.client_software {
             runtime.note_download_source_software(token, peer_addr, software.clone());
         }
-        let mut upload_facet =
-            PeerUploadFacet::new(peer_addr, self.dispatcher.mode.is_obfuscated());
+        let mut upload_facet = PeerUploadFacet::new(peer_addr);
         anyhow::ensure!(
             upload_facet
                 .bind_hello(
                     runtime,
                     peer_addr,
-                    self.dispatcher.mode.is_obfuscated(),
+                    self.hello_identity.connect_options,
                     &self.profile
                 )
                 .await,

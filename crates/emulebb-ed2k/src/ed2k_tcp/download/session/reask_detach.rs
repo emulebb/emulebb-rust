@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use emulebb_kad_proto::Ed2kHash;
 
-use crate::ed2k_tcp::{EMULE_CRYPT_REQUESTS, EMULE_CRYPT_SUPPORTS};
+use crate::ed2k_tcp::obfuscation::should_obfuscate_client_udp;
 
 use super::{DownloadSessionState, Ed2kPeerDownloadOutcome};
 
@@ -117,8 +117,7 @@ fn try_detach_queued_source_for_reask(
     // Stock chooses UDP encryption from HELLO capabilities. The UDP worker
     // checks the current public IP and nonzero peer hash when it sends.
     let peer_connect_options = session_state.peer_connect_options.unwrap_or_default();
-    let should_crypt = local_connect_options & peer_connect_options & EMULE_CRYPT_SUPPORTS != 0
-        && (local_connect_options | peer_connect_options) & EMULE_CRYPT_REQUESTS != 0;
+    let should_crypt = should_obfuscate_client_udp(local_connect_options, peer_connect_options);
     handle.detach(crate::ed2k_client_udp::ReaskDetachArgs {
         job_token,
         file_hash,
@@ -147,6 +146,7 @@ mod tests {
     use crate::ed2k_client_udp::{ReaskCommand, reask_command_channel};
     use crate::ed2k_tcp::download::session::DownloadSessionState;
     use crate::ed2k_tcp::established_peer::EstablishedPeerIdentity;
+    use crate::ed2k_tcp::{EMULE_CRYPT_REQUESTS, EMULE_CRYPT_SUPPORTS};
     use std::net::Ipv4Addr;
     use tokio::time::Instant;
 

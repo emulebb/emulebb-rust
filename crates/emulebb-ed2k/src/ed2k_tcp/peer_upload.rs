@@ -76,9 +76,7 @@ pub(in crate::ed2k_tcp) struct PeerUploadFacet {
 }
 
 impl PeerUploadFacet {
-    pub(in crate::ed2k_tcp) fn new(peer_addr: SocketAddr, transport_is_obfuscated: bool) -> Self {
-        let mut peer_upload_identity = upload_peer_identity_from_socket(peer_addr);
-        peer_upload_identity.should_crypt = transport_is_obfuscated;
+    pub(in crate::ed2k_tcp) fn new(peer_addr: SocketAddr) -> Self {
         Self {
             requested_file_hash: None,
             source_exchange_throttle: SourceExchangeResponseThrottle::default(),
@@ -89,7 +87,7 @@ impl PeerUploadFacet {
             extended_requests_version: 0,
             peer_supports_unicode: false,
             peer_accept_comment_version: 0,
-            peer_upload_identity,
+            peer_upload_identity: upload_peer_identity_from_socket(peer_addr),
             upload_queue: ListenerUploadQueue::new(),
             failed_file_req_count: 0,
             bound_user_hash: None,
@@ -101,7 +99,7 @@ impl PeerUploadFacet {
         &mut self,
         transfer_runtime: &Ed2kTransferRuntime,
         peer_addr: SocketAddr,
-        transport_is_obfuscated: bool,
+        local_connect_options: u8,
         profile: &DecodedHelloProfile,
     ) -> bool {
         let accepted = apply_peer_hello_profile(
@@ -117,7 +115,7 @@ impl PeerUploadFacet {
             },
             transfer_runtime,
             peer_addr,
-            transport_is_obfuscated,
+            local_connect_options,
             profile,
         );
         if accepted {

@@ -296,8 +296,7 @@ impl Ed2kTransportMode {
         }
     }
 
-    /// Whether the session is obfuscated — a proxy for the peer supporting crypt,
-    /// used to decide whether UDP reasks to it should be obfuscated.
+    #[cfg(feature = "packet-diagnostics")]
     pub(crate) const fn is_obfuscated(self) -> bool {
         matches!(self, Self::Obfuscated)
     }
