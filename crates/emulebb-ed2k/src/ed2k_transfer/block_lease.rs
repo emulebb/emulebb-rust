@@ -640,6 +640,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anonymous_source_can_supply_a_block_without_a_rare_reporter_reservation() {
+        let root = crate::paths::unique_test_dir("anonymous-source-block-lease");
+        let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        let size = super::super::ED2K_PART_SIZE * 2;
+        let job = super::super::test_support::admit_download_job(
+            &runtime,
+            emulebb_kad_proto::Ed2kHash::from_bytes([0x63; 16]),
+            "Sample.bin".into(),
+            size,
+        );
+        drop(runtime.ensure_job(&job).await.unwrap());
+        let peer = "192.0.2.1:4662".parse().unwrap();
+        let parts = Arc::new(vec![false, true]);
+        assert!(
+            runtime
+                .download_live_source_rare_opportunity(
+                    job.token,
+                    size,
+                    peer,
+                    [0; 16],
+                    Arc::clone(&parts),
+                    Instant::now(),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(runtime.note_download_source_part_bitmap(
+            job.token,
+            peer,
+            Some([0; 16]),
+            None,
+            parts.as_ref().clone(),
+        ));
+        let lease = runtime
+            .lease_next_download_block(
+                job.token,
+                peer,
+                Some(parts.as_ref()),
+                None,
+                0,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.piece_index(), 1);
+    }
+
+    #[tokio::test]
     async fn block_reservations_apply_scarcity_before_preferred_part_affinity() {
         let root = crate::paths::unique_test_dir("block-lease-scarcity-order");
         let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();

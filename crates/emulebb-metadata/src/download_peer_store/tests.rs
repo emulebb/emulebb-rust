@@ -276,6 +276,54 @@ fn peer_deltas_preserve_chosen_name_and_verified_checkpoint_cannot_replay_old_na
 }
 
 #[test]
+fn placeholder_source_hashes_keep_endpoint_names_and_preserve_a_later_identity() {
+    let store = MetadataStore::in_memory().unwrap();
+    let job = job(&store);
+    let placeholder = "00".repeat(16);
+    for (endpoint, name) in [(1, "First.bin"), (2, "Second.bin")] {
+        let mut hint = source(endpoint, String::new());
+        hint.user_hash = Some(placeholder.clone());
+        let mut observed = observation(name.into());
+        observed.source_ip = Some(hint.ip.clone());
+        observed.user_hash = hint.user_hash.clone();
+        store
+            .apply_download_peer_delta(
+                job.token,
+                &MetadataDownloadPeerDelta::ObserveName {
+                    observation: observed,
+                    source: Some(hint),
+                },
+            )
+            .unwrap();
+    }
+    let rows = store.download_job_sources_after(job.token, 0, 2).unwrap();
+    assert_eq!(rows.len(), 2);
+    for (entry, name) in rows.iter().zip(["First.bin", "Second.bin"]) {
+        assert!(entry.source.user_hash.is_none());
+        assert_eq!(entry.reported_file_names.len(), 1);
+        assert_eq!(entry.reported_file_names[0].raw_name, name);
+        assert!(entry.reported_file_names[0].user_hash.is_none());
+    }
+    let verified = "ab".repeat(16);
+    for hash in [&verified, &placeholder] {
+        let mut hint = source(1, String::new());
+        hint.user_hash = Some(hash.clone());
+        store
+            .apply_download_peer_delta(
+                job.token,
+                &MetadataDownloadPeerDelta::Source {
+                    source: hint,
+                    description_only: false,
+                },
+            )
+            .unwrap();
+    }
+    let rows = store.download_job_sources_after(job.token, 0, 2).unwrap();
+    assert_eq!(rows[0].source.user_hash.as_deref(), Some(verified.as_str()));
+    assert!(rows[1].source.user_hash.is_none());
+}
+
+#[test]
 fn source_windows_are_latest_first_identity_scoped_and_explicit_about_omissions() {
     let store = MetadataStore::in_memory().unwrap();
     let current = job(&store);

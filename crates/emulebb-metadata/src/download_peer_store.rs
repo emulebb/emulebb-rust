@@ -176,6 +176,13 @@ fn source_name_from_row(row: &rusqlite::Row<'_>) -> Result<MetadataTransferFileN
     })
 }
 
+fn decode_source_user_hash(hash: Option<&str>) -> Result<Option<Vec<u8>>> {
+    Ok(hash
+        .map(|hash| crate::store::decode_fixed_hex(hash, 16, "source user hash"))
+        .transpose()?
+        .filter(|hash| hash.as_slice() != [0; 16]))
+}
+
 fn source_name_window(
     conn: &Connection,
     token: JobToken,
@@ -183,11 +190,7 @@ fn source_name_window(
     bytes: &mut usize,
     name_bytes: &mut usize,
 ) -> Result<(Vec<MetadataTransferFileNameObservation>, bool)> {
-    let hash = source
-        .user_hash
-        .as_deref()
-        .map(|value| crate::store::decode_fixed_hex(value, 16, "source user hash"))
-        .transpose()?;
+    let hash = decode_source_user_hash(source.user_hash.as_deref())?;
     let mut stmt = conn.prepare_cached(if hash.is_some() {
         SOURCE_HASH_NAMES_SQL
     } else {
@@ -344,10 +347,6 @@ impl MetadataDownloadPeerDelta {
                         && *observed_at_s >= 0,
                     "invalid peer availability geometry or time"
                 );
-                ensure!(
-                    source.user_hash.is_some(),
-                    "availability requires observed peer identity"
-                );
                 source_bytes(source)? + available_parts.capacity() + 128
             }
             Self::Source { source, .. } | Self::RoutedSource { source, .. } => {
@@ -379,11 +378,7 @@ fn upsert_source(
     description: bool,
     route: Option<MetadataDownloadSourceRoute>,
 ) -> Result<bool> {
-    let hash = source
-        .user_hash
-        .as_deref()
-        .map(|hash| crate::store::decode_fixed_hex(hash, 16, "source user hash"))
-        .transpose()?;
+    let hash = decode_source_user_hash(source.user_hash.as_deref())?;
     let now = crate::store::unix_s();
     if description {
         if source.file_comment.is_empty() && source.file_rating == 0 {
@@ -431,11 +426,7 @@ fn insert_observation(
     token: JobToken,
     value: &MetadataTransferFileNameObservation,
 ) -> Result<()> {
-    let hash = value
-        .user_hash
-        .as_deref()
-        .map(|hash| crate::store::decode_fixed_hex(hash, 16, "source user hash"))
-        .transpose()?;
+    let hash = decode_source_user_hash(value.user_hash.as_deref())?;
     conn.execute("INSERT INTO download_job_file_name_observations(job_id,position,source_ip,source_tcp_port,user_hash,
                     client_software,origin,reporter_endpoint,raw_name,normalized_name,observed_at_s)
                     VALUES(?1,(SELECT coalesce(max(position)+1,0) FROM download_job_file_name_observations WHERE job_id=?1),?2,?3,?4,?5,?6,?7,?8,?9,?10)",

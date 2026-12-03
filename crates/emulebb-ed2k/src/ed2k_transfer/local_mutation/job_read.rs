@@ -863,6 +863,9 @@ impl transfer::Ed2kTransferRuntime {
         available: Arc<Vec<bool>>,
         observed: std::time::Instant,
     ) -> Result<Option<transfer::Ed2kRarePartOpportunity>> {
+        if user_hash == [0; 16] {
+            return Ok(None);
+        }
         ensure!(
             available.len() <= 65534 && available.capacity() <= 65536,
             "unsupported live source geometry"

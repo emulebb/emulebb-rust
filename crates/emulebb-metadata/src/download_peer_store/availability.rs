@@ -68,7 +68,12 @@ pub(super) fn store(
         geometry == Some((i64::try_from(size)?, i64::try_from(parts.len())?)),
         "peer availability contradicts job geometry"
     );
-    upsert_source(tx, token, source, false, None)?;
+    let source_changed = upsert_source(tx, token, source, false, None)?;
+    let Some(user) = decode_source_user_hash(source.user_hash.as_deref())? else {
+        // An anonymous socket can supply its own blocks and keep an endpoint
+        // hint. Its bitmap is not evidence about a distinct durable reporter.
+        return Ok(source_changed);
+    };
     let source_id: i64 = tx.query_row(
         "SELECT id FROM download_job_sources WHERE job_id=?1 AND ip=?2 AND tcp_port=?3
          AND low_client_id IS NULL",
@@ -81,14 +86,6 @@ pub(super) fn store(
             packed[index / 8] |= 1 << (index % 8);
         }
     }
-    let user = crate::store::decode_fixed_hex(
-        source
-            .user_hash
-            .as_deref()
-            .expect("validated observed identity"),
-        16,
-        "observed user hash",
-    )?;
     Ok(tx.execute("INSERT INTO download_job_source_availability(job_id,source_id,execution_generation,session_id,
         observed_user_hash,file_size_bytes,part_count,part_status,observed_at_s)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
@@ -145,6 +142,9 @@ impl MetadataStore {
             query.observed_since_s >= 0 && query.observed_until_s >= query.observed_since_s,
             "invalid scarcity observation interval"
         );
+        if query.user_hash == [0; 16] {
+            return Ok(None);
+        }
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
         let geometry = tx

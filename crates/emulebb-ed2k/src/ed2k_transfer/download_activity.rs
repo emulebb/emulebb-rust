@@ -212,6 +212,7 @@ impl Ed2kTransferRuntime {
         byte_count: u64,
         now: Instant,
     ) {
+        let user_hash = user_hash.filter(|hash| *hash != [0; 16]);
         let Some(_session) = self.active_job_session(token) else {
             return;
         };
@@ -241,10 +242,7 @@ impl Ed2kTransferRuntime {
             });
         entry.endpoint = peer;
         if let Some(user_hash) = user_hash {
-            if entry
-                .user_hash
-                .is_some_and(|previous| previous != user_hash)
-            {
+            if entry.user_hash != Some(user_hash) {
                 entry.part_bitmap = None;
                 entry.part_bitmap_at = None;
             }
@@ -358,6 +356,7 @@ impl Ed2kTransferRuntime {
         our_parts: Option<&[bool]>,
     ) -> bool {
         let (user_hash, connect_options) = identity;
+        let user_hash = user_hash.filter(|hash| *hash != [0; 16]);
         let Some(sessions) = self.active_job_session(token) else {
             return false;
         };
@@ -384,9 +383,8 @@ impl Ed2kTransferRuntime {
             return false;
         }
         entry.endpoint = peer;
-        if user_hash.is_some() {
-            entry.user_hash = user_hash;
-        }
+        // The bitmap belongs to this observation, including when it is anonymous.
+        entry.user_hash = user_hash;
         if connect_options.is_some() {
             entry.connect_options = connect_options;
         }
