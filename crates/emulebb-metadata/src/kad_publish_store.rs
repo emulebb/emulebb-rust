@@ -6,10 +6,22 @@ use crate::{
         KAD_KEYWORD_LOAD_DEFERRAL_LIMIT, MetadataKadKeywordLoadDeferral, MetadataKadKeywordPublish,
         MetadataKadNotePublish, MetadataKadOutboundPublish, MetadataKadOutboundPublishKey,
         MetadataKadOutboundPublishSchedule, MetadataKadPublishCache, MetadataKadPublishChange,
-        MetadataKadPublishKey, MetadataKadSourcePublish,
+        MetadataKadPublishFamily, MetadataKadPublishKey, MetadataKadSourcePublish,
     },
     store::decode_fixed_hex,
 };
+
+const KAD_PUBLISH_RECONCILIATION_PAGE_ROWS: usize = 64;
+
+impl MetadataKadPublishFamily {
+    fn reconciliation_parts(self) -> (&'static str, i64) {
+        match self {
+            Self::Keyword => ("kad_keyword_publishes", 0),
+            Self::Source => ("kad_source_publishes", 1),
+            Self::Note => ("kad_note_publishes", 2),
+        }
+    }
+}
 
 impl super::MetadataStore {
     pub fn replace_kad_publish_cache(&self, cache: &MetadataKadPublishCache) -> Result<()> {
@@ -182,6 +194,98 @@ impl super::MetadataStore {
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Start or restart reconciliation on this store's SQLite connection.
+    pub fn begin_kad_publish_reconciliation(&self) -> Result<()> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS kad_publish_reconciliation_seen (
+                family INTEGER NOT NULL,
+                row_id INTEGER NOT NULL,
+                PRIMARY KEY (family, row_id)
+             ) STRICT, WITHOUT ROWID;
+             DELETE FROM temp.kad_publish_reconciliation_seen;
+             INSERT INTO temp.kad_publish_reconciliation_seen (family, row_id) VALUES (-1, 0);",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Upsert a page and mark the resulting rows in the same transaction.
+    pub fn write_kad_publish_reconciliation_page(
+        &self,
+        changes: &[MetadataKadPublishChange],
+    ) -> Result<()> {
+        anyhow::ensure!(
+            changes.len() <= KAD_PUBLISH_RECONCILIATION_PAGE_ROWS,
+            "Kad publish reconciliation page exceeds {KAD_PUBLISH_RECONCILIATION_PAGE_ROWS} rows"
+        );
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        ensure_kad_publish_reconciliation_active(&tx)?;
+        {
+            let mut mark = tx.prepare_cached(
+                "INSERT INTO temp.kad_publish_reconciliation_seen (family, row_id)
+                 VALUES (?1, ?2) ON CONFLICT(family, row_id) DO NOTHING",
+            )?;
+            for change in changes {
+                let (family, row_id) = upsert_kad_publish_reconciliation_row(&tx, change)?;
+                let (_, family_id) = family.reconciliation_parts();
+                mark.execute(params![family_id, row_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Prune one row-ID page. Start at `i64::MIN` and continue while a cursor is returned.
+    pub fn prune_kad_publish_reconciliation_page(
+        &self,
+        family: MetadataKadPublishFamily,
+        after_id: i64,
+    ) -> Result<Option<i64>> {
+        let (table, family_id) = family.reconciliation_parts();
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        ensure_kad_publish_reconciliation_active(&tx)?;
+        let (count, last_id) = {
+            let mut select = tx.prepare_cached(&format!(
+                "SELECT id FROM main.{table} WHERE id > ?1 ORDER BY id LIMIT ?2"
+            ))?;
+            let mut rows = select.query(params![
+                after_id,
+                i64::try_from(KAD_PUBLISH_RECONCILIATION_PAGE_ROWS)?,
+            ])?;
+            let mut count = 0;
+            let mut last_id = after_id;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                last_id = row.get(0)?;
+            }
+            (count, last_id)
+        };
+        tx.prepare_cached(&format!(
+            "DELETE FROM main.{table} WHERE id > ?1 AND id <= ?2
+             AND NOT EXISTS (
+                SELECT 1 FROM temp.kad_publish_reconciliation_seen
+                WHERE family = ?3 AND row_id = {table}.id
+             )"
+        ))?
+        .execute(params![after_id, last_id, family_id])?;
+        tx.commit()?;
+        Ok((count == KAD_PUBLISH_RECONCILIATION_PAGE_ROWS).then_some(last_id))
+    }
+
+    /// Discard the marks after reconciliation finishes.
+    pub fn finish_kad_publish_reconciliation(&self) -> Result<()> {
+        self.connection()?
+            .execute("DELETE FROM temp.kad_publish_reconciliation_seen", [])?;
         Ok(())
     }
 
@@ -373,6 +477,88 @@ pub(crate) fn delete_kad_outbound_publish_in(
         params![file_hash, kind, keyword],
     )?;
     Ok(())
+}
+
+fn ensure_kad_publish_reconciliation_active(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    // WHY: An unstarted or finished pass must not prune against an empty set.
+    let active = tx
+        .prepare_cached(
+            "SELECT EXISTS (
+                SELECT 1 FROM temp.kad_publish_reconciliation_seen WHERE family = -1 AND row_id = 0
+             )",
+        )?
+        .query_row([], |row| row.get::<_, bool>(0))?;
+    anyhow::ensure!(active, "Kad publish reconciliation is not active");
+    Ok(())
+}
+
+fn upsert_kad_publish_reconciliation_row(
+    tx: &rusqlite::Transaction<'_>,
+    change: &MetadataKadPublishChange,
+) -> Result<(MetadataKadPublishFamily, i64)> {
+    // WHY: An unchanged upsert need not write anything. Look up its real row ID
+    // by the same physical key so it is still marked for this reconciliation.
+    let (family, id) = match change {
+        MetadataKadPublishChange::UpsertKeyword(publish) => {
+            upsert_kad_keyword_publish(tx, publish)?;
+            let id = tx
+                .prepare_cached(
+                    "SELECT id FROM kad_keyword_publishes
+                     WHERE target_node_id = ?1 AND ed2k_hash = ?2 AND size_bytes = ?3",
+                )?
+                .query_row(
+                    params![
+                        decode_fixed_hex(
+                            &publish.target_node_id,
+                            16,
+                            "Kad keyword target node ID"
+                        )?,
+                        decode_fixed_hex(&publish.file_hash, 16, "Kad keyword file hash")?,
+                        publish.size_bytes.to_be_bytes().as_slice(),
+                    ],
+                    |row| row.get(0),
+                )?;
+            (MetadataKadPublishFamily::Keyword, id)
+        }
+        MetadataKadPublishChange::UpsertSource(publish) => {
+            upsert_kad_source_publish(tx, publish)?;
+            let id = tx
+                .prepare_cached(
+                    "SELECT id FROM kad_source_publishes
+                     WHERE target_node_id = ?1 AND source_ip = ?2
+                       AND source_tcp_port = ?3 AND source_udp_port = ?4",
+                )?
+                .query_row(
+                    params![
+                        decode_fixed_hex(&publish.target_node_id, 16, "Kad source target node ID")?,
+                        publish.source_ip,
+                        i64::from(publish.source_tcp_port),
+                        i64::from(publish.source_udp_port),
+                    ],
+                    |row| row.get(0),
+                )?;
+            (MetadataKadPublishFamily::Source, id)
+        }
+        MetadataKadPublishChange::UpsertNote(publish) => {
+            upsert_kad_note_publish(tx, publish)?;
+            let id = tx
+                .prepare_cached(
+                    "SELECT id FROM kad_note_publishes
+                     WHERE target_node_id = ?1 AND publisher_id = ?2 AND publisher_ip = ?3",
+                )?
+                .query_row(
+                    params![
+                        decode_fixed_hex(&publish.target_node_id, 16, "Kad note target node ID")?,
+                        decode_fixed_hex(&publish.publisher_id, 16, "Kad note publisher ID")?,
+                        publish.publisher_ip,
+                    ],
+                    |row| row.get(0),
+                )?;
+            (MetadataKadPublishFamily::Note, id)
+        }
+        _ => anyhow::bail!("Kad publish reconciliation pages only accept upserts"),
+    };
+    Ok((family, id))
 }
 
 fn upsert_kad_keyword_publish(

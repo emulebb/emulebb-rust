@@ -885,7 +885,6 @@ impl EmulebbCore {
                 tasks.push(tokio::spawn(
                     Arc::clone(&checkpoint).run(
                         Arc::clone(&kad_local_store),
-                        self.metadata_store.clone(),
                         self.persistence_owner
                             .owner(&self.metadata_store, &self.state)?,
                         Arc::clone(&shutdown),
@@ -1270,9 +1269,7 @@ impl EmulebbCore {
         let publish_result = if let (Some(checkpoint), Some(local_store)) =
             (&runtime.kad_publish_cache_checkpoint, &self.kad_local_store)
         {
-            checkpoint
-                .finish(local_store, &self.metadata_store, &persistence)
-                .await
+            checkpoint.finish(local_store, &persistence).await
         } else {
             Ok(())
         };

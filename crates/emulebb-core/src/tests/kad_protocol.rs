@@ -566,11 +566,27 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                 core.metadata_store.load_kad_publish_cache().unwrap(),
                 emulebb_metadata::MetadataKadPublishCache::default()
             );
+            let mut stale = {
+                let mut store = local_store.lock().await;
+                let mut snapshot = store.publish_snapshot(Utc::now());
+                store.reconcile_publish_cache();
+                snapshot.source_publishes.remove(0)
+            };
+            stale.target = NodeId::from_bytes([0xA1; 16]);
+            let stale_cache = emulebb_index::KadPublishCacheSnapshot {
+                source_publishes: vec![stale],
+                ..Default::default()
+            };
+            core.metadata_store
+                .replace_kad_publish_cache(
+                    &emulebb_index::metadata_from_publish_snapshot(&stale_cache).unwrap(),
+                )
+                .unwrap();
             let persistence = core
                 .persistence_owner
                 .owner(&core.metadata_store, &core.state)
                 .unwrap();
-            checkpoint.finish(&local_store, &core.metadata_store, &persistence).await.unwrap();
+            checkpoint.finish(&local_store, &persistence).await.unwrap();
             let cache = core.metadata_store.load_kad_publish_cache().unwrap();
             assert_eq!(cache.keyword_publishes.len(), 1);
             assert_eq!(cache.note_publishes.len(), 1);

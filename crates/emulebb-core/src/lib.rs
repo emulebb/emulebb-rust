@@ -757,10 +757,14 @@ impl EmulebbCore {
                 Ok(mut snapshot) => {
                     // WHY: persisted offers were admitted under an earlier
                     // filter. Apply the current policy before serving them.
+                    let loaded_source_count = snapshot.source_publishes.len();
                     snapshot.source_publishes.retain(|source| {
                         !kad_buddy::source_publish_buddy_ips(&source.tags)
                             .any(|ip| network.ip_filter.is_filtered(ip))
                     });
+                    if snapshot.source_publishes.len() != loaded_source_count {
+                        store.reconcile_publish_cache();
+                    }
                     store.merge_publish_snapshot(snapshot, Utc::now());
                 }
                 Err(error) => {

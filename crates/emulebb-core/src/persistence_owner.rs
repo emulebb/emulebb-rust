@@ -24,6 +24,7 @@ mod download_create;
 pub(crate) use download_create::DownloadCreateCommand;
 mod download_patch;
 mod kad;
+pub(crate) use kad::KadPublishCacheWork;
 mod library_metadata;
 mod library_roots;
 mod library_sharing;
@@ -140,7 +141,7 @@ enum Command {
         dht: DhtNode,
         final_snapshot: bool,
     },
-    KadPublishDelta(Arc<[emulebb_metadata::MetadataKadPublishChange]>),
+    KadPublishCache(KadPublishCacheWork),
     KadImport {
         input: KadInput,
         pending_only: bool,
@@ -179,7 +180,7 @@ enum Response {
     KadIdentity(KadNodeId),
     KadAttached(KadAttachGuard),
     KadCheckpointed,
-    KadPublishDeltaApplied,
+    KadPublishCacheWritten(Option<i64>),
     KadImported(Result<usize, String>),
 }
 
@@ -371,7 +372,7 @@ enum DbCommand {
         expected_revision: i64,
         contacts: Vec<KadRoutingContact>,
     },
-    KadPublishDelta(Arc<[emulebb_metadata::MetadataKadPublishChange]>),
+    KadPublishCache(KadPublishCacheWork),
     KadMerge {
         input: KadInput,
         seed: Vec<RoutingSnapshotContact>,
@@ -409,7 +410,7 @@ enum DbResponse {
     KadLoaded(KadRoutingSnapshot),
     KadIdentity(KadNodeId),
     KadReplaced(Option<i64>),
-    KadPublishDeltaApplied,
+    KadPublishCacheWritten(Option<i64>),
     KadMerged(KadMergeOutcome),
 }
 pub(crate) struct DbRequest {
@@ -775,11 +776,11 @@ impl PersistenceOwner {
                     if matches!(
                         &request.command,
                         DbCommand::KadLoad | DbCommand::KadIdentity | DbCommand::KadReplace { .. }
-                            | DbCommand::KadPublishDelta(_)
+                            | DbCommand::KadPublishCache(_)
                     ) {
                         let writing = matches!(
                             &request.command,
-                            DbCommand::KadIdentity | DbCommand::KadReplace { .. } | DbCommand::KadPublishDelta(_)
+                            DbCommand::KadIdentity | DbCommand::KadReplace { .. } | DbCommand::KadPublishCache(_)
                         );
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                             || match &request.command {
@@ -795,9 +796,9 @@ impl PersistenceOwner {
                                 } => store
                                     .checkpoint_kad_routing_snapshot(*expected_revision, contacts)
                                     .map(DbResponse::KadReplaced),
-                                DbCommand::KadPublishDelta(changes) => store
-                                    .apply_kad_publish_cache_delta(changes)
-                                    .map(|()| DbResponse::KadPublishDeltaApplied),
+                                DbCommand::KadPublishCache(work) => work
+                                    .apply(&store)
+                                    .map(DbResponse::KadPublishCacheWritten),
                                 _ => unreachable!(),
                             },
                         ));
@@ -846,7 +847,7 @@ impl PersistenceOwner {
                             | DbCommand::KadLoad
                             | DbCommand::KadIdentity
                             | DbCommand::KadReplace { .. }
-                            | DbCommand::KadPublishDelta(_)
+                            | DbCommand::KadPublishCache(_)
                             | DbCommand::KadMerge { .. } => unreachable!(),
                         };
                         #[cfg(test)]
@@ -905,7 +906,7 @@ impl PersistenceOwner {
                                 | DbCommand::KadLoad
                                 | DbCommand::KadIdentity
                                 | DbCommand::KadReplace { .. }
-                                | DbCommand::KadPublishDelta(_)
+                                | DbCommand::KadPublishCache(_)
                                 | DbCommand::KadMerge { .. } => {
                                     unreachable!()
                                 }
@@ -939,7 +940,7 @@ impl PersistenceOwner {
                             | DbCommand::KadLoad
                             | DbCommand::KadIdentity
                             | DbCommand::KadReplace { .. }
-                            | DbCommand::KadPublishDelta(_)
+                            | DbCommand::KadPublishCache(_)
                             | DbCommand::KadMerge { .. } => unreachable!(),
                         };
                         DbResponse::Friend(friend, recovered)
@@ -1214,7 +1215,7 @@ impl PersistenceOwner {
             | Command::KadIdentity
             | Command::KadAttach(_)
             | Command::KadCheckpoint { .. }
-            | Command::KadPublishDelta(_)
+            | Command::KadPublishCache(_)
             | Command::KadImport { .. } => {
                 unreachable!()
             }
@@ -1460,12 +1461,12 @@ async fn process(
     }
     if matches!(
         &request.command,
-        Command::KadLoad | Command::KadIdentity | Command::KadPublishDelta(_)
+        Command::KadLoad | Command::KadIdentity | Command::KadPublishCache(_)
     ) {
         let command = match std::mem::replace(&mut request.command, Command::KadLoad) {
             Command::KadLoad => DbCommand::KadLoad,
             Command::KadIdentity => DbCommand::KadIdentity,
-            Command::KadPublishDelta(changes) => DbCommand::KadPublishDelta(changes),
+            Command::KadPublishCache(work) => DbCommand::KadPublishCache(work),
             _ => unreachable!(),
         };
         let (response, receive) = oneshot::channel();
@@ -1488,7 +1489,9 @@ async fn process(
                 }))
             }
             DbResponse::KadIdentity(id) => Ok(Response::KadIdentity(id)),
-            DbResponse::KadPublishDeltaApplied => Ok(Response::KadPublishDeltaApplied),
+            DbResponse::KadPublishCacheWritten(cursor) => {
+                Ok(Response::KadPublishCacheWritten(cursor))
+            }
             DbResponse::KadReplaced(_) => Err(PersistenceError::Worker),
             DbResponse::KadMerged(_) => Err(PersistenceError::Worker),
             DbResponse::Settings(_)
@@ -1557,7 +1560,7 @@ async fn process(
             | Command::KadIdentity
             | Command::KadAttach(_)
             | Command::KadCheckpoint { .. }
-            | Command::KadPublishDelta(_)
+            | Command::KadPublishCache(_)
             | Command::KadImport { .. } => {
                 unreachable!()
             }

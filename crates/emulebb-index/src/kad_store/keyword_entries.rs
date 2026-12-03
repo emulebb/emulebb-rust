@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Bound::{Excluded, Unbounded},
     time::Duration,
 };
 
@@ -19,6 +20,7 @@ pub(super) struct KeywordEntries {
     // page order on refresh and break ties when evicting equally old entries.
     buckets: BTreeMap<BucketKey, StoredKeywordPublish>,
     positions: HashMap<KeywordPublishKey, Position>,
+    by_position: BTreeMap<Position, [u8; 16]>,
     by_age: BTreeSet<(DateTime<Utc>, Position, [u8; 16])>,
     next_position: Position,
 }
@@ -31,9 +33,21 @@ impl KeywordEntries {
     }
 
     pub(super) fn in_insertion_order(&self) -> impl Iterator<Item = &StoredKeywordPublish> {
-        let mut entries = self.buckets.iter().collect::<Vec<_>>();
-        entries.sort_unstable_by_key(|((_, position), _)| *position);
-        entries.into_iter().map(|(_, entry)| entry)
+        self.after(None, self.next_position).map(|(_, entry)| entry)
+    }
+
+    pub(super) fn after(
+        &self,
+        cursor: Option<Position>,
+        before: Position,
+    ) -> impl Iterator<Item = (Position, &StoredKeywordPublish)> {
+        self.by_position
+            .range((cursor.map_or(Unbounded, Excluded), Excluded(before)))
+            .map(|(&position, &target)| (position, &self.buckets[&(target, position)]))
+    }
+
+    pub(super) fn next_position(&self) -> Position {
+        self.next_position
     }
 
     pub(super) fn len(&self) -> usize {
@@ -74,6 +88,7 @@ impl KeywordEntries {
         self.next_position += 1;
         self.buckets.insert((target, position), entry);
         self.positions.insert(key, position);
+        self.by_position.insert(position, target);
         self.by_age.insert((observed_at, position, target));
         evicted
     }
@@ -97,6 +112,7 @@ impl KeywordEntries {
         let entry = self.buckets.remove(&(target, position)).unwrap();
         let key = entry.key();
         self.positions.remove(&key);
+        self.by_position.remove(&position);
         Some(key)
     }
 }

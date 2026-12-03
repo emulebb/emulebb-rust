@@ -114,6 +114,14 @@ pub struct MetadataKadNotePublish {
     pub observed_at_s: i64,
 }
 
+/// An inbound Kad publication table reconciled independently by row ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataKadPublishFamily {
+    Keyword,
+    Source,
+    Note,
+}
+
 /// Exact SQLite row identity for an inbound Kad publication.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MetadataKadPublishKey {

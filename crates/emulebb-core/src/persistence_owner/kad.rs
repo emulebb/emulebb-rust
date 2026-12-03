@@ -1,6 +1,34 @@
 //! Serialized Kad routing operations on the shared persistence coordinator.
 
 use super::*;
+use emulebb_metadata::{MetadataKadPublishChange, MetadataKadPublishFamily};
+
+#[derive(Clone)]
+pub(crate) enum KadPublishCacheWork {
+    Delta(Arc<[MetadataKadPublishChange]>),
+    BeginReconciliation,
+    MarkPage(Arc<[MetadataKadPublishChange]>),
+    PrunePage {
+        family: MetadataKadPublishFamily,
+        after_id: i64,
+    },
+    FinishReconciliation,
+}
+
+impl KadPublishCacheWork {
+    pub(super) fn apply(&self, store: &MetadataStore) -> anyhow::Result<Option<i64>> {
+        match self {
+            Self::Delta(changes) => store.apply_kad_publish_cache_delta(changes)?,
+            Self::BeginReconciliation => store.begin_kad_publish_reconciliation()?,
+            Self::MarkPage(changes) => store.write_kad_publish_reconciliation_page(changes)?,
+            Self::PrunePage { family, after_id } => {
+                return store.prune_kad_publish_reconciliation_page(*family, *after_id);
+            }
+            Self::FinishReconciliation => store.finish_kad_publish_reconciliation()?,
+        }
+        Ok(None)
+    }
+}
 
 pub(super) async fn process_runtime(
     db: &mpsc::SyncSender<DbRequest>,
@@ -509,11 +537,17 @@ impl PersistenceOwner {
         }
     }
 
-    pub(crate) async fn persist_kad_publish_delta(
+    pub(crate) async fn persist_kad_publish_cache(
         &self,
-        changes: &Arc<[emulebb_metadata::MetadataKadPublishChange]>,
+        work: &KadPublishCacheWork,
         final_write: bool,
-    ) -> Result<(), PersistenceError> {
+    ) -> Result<Option<i64>, PersistenceError> {
+        let changes = match work {
+            KadPublishCacheWork::Delta(changes) | KadPublishCacheWork::MarkPage(changes) => {
+                changes.as_ref()
+            }
+            _ => &[],
+        };
         let charge = changes.iter().try_fold(FIXED_CHARGE, |charge, change| {
             charge
                 .checked_add(change.payload_bytes())
@@ -526,11 +560,11 @@ impl PersistenceOwner {
             notified.as_mut().enable();
             match self
                 .submit_reserved_inner(charge, final_write, || {
-                    Ok(Command::KadPublishDelta(Arc::clone(changes)))
+                    Ok(Command::KadPublishCache(work.clone()))
                 })
                 .await
             {
-                Ok(Response::KadPublishDeltaApplied) => return Ok(()),
+                Ok(Response::KadPublishCacheWritten(cursor)) => return Ok(cursor),
                 Ok(_) => return Err(PersistenceError::Worker),
                 Err(PersistenceError::Busy) if final_write => notified.await,
                 Err(error) => return Err(error),

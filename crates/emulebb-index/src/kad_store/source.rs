@@ -17,6 +17,7 @@ use super::size_tags::{
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct StoredSourcePublish {
+    pub(super) position: u64,
     pub(super) observed_at: DateTime<Utc>,
     pub(super) target: NodeId,
     pub(super) publisher_id: NodeId,
@@ -187,7 +188,7 @@ pub(super) fn upsert_source_entry(
     entries: &mut Vec<StoredSourcePublish>,
     per_file_capacity: usize,
     capacity: usize,
-    entry: StoredSourcePublish,
+    mut entry: StoredSourcePublish,
     on_change: impl FnOnce(Option<&StoredSourcePublish>, &StoredSourcePublish),
 ) -> AdmissionDisposition {
     if let Some(existing) = entries.iter_mut().find(|candidate| {
@@ -196,6 +197,7 @@ pub(super) fn upsert_source_entry(
             && (candidate.source_tcp_port == entry.source_tcp_port
                 || candidate.source_udp_port == entry.source_udp_port)
     }) {
+        entry.position = existing.position;
         on_change(Some(existing), &entry);
         *existing = entry;
         return AdmissionDisposition::Refreshed;

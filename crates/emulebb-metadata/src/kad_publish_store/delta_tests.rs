@@ -178,3 +178,197 @@ fn kad_publish_delta_keeps_existing_row_ids_and_deletes_exact_keys() {
         [moved_note]
     );
 }
+
+fn reconciliation_keyword(size_bytes: u64) -> MetadataKadPublishChange {
+    MetadataKadPublishChange::UpsertKeyword(MetadataKadKeywordPublish {
+        target_node_id: "00112233445566778899aabbccddeeff".to_string(),
+        file_hash: "11111111111111111111111111111111".to_string(),
+        size_bytes,
+        raw_tags: Vec::new(),
+        publisher_observations: Vec::new(),
+        load: None,
+        observed_at_s: 10,
+    })
+}
+
+#[test]
+fn kad_publish_reconciliation_prunes_bounded_pages_and_clears_marks() {
+    use MetadataKadPublishFamily::{Keyword, Note, Source};
+
+    let store = MetadataStore::in_memory().unwrap();
+    let keywords: Vec<_> = (1..=130).map(reconciliation_keyword).collect();
+    store.apply_kad_publish_cache_delta(&keywords).unwrap();
+    let source = MetadataKadPublishChange::UpsertSource(MetadataKadSourcePublish {
+        target_node_id: "22222222222222222222222222222222".to_string(),
+        publisher_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        file_hash: "99999999999999999999999999999999".to_string(),
+        source_ip: "192.0.2.44".to_string(),
+        source_tcp_port: 4662,
+        source_udp_port: 4672,
+        raw_tags: Vec::new(),
+        load: None,
+        observed_at_s: 10,
+    });
+    let note = MetadataKadNotePublish {
+        target_node_id: "33333333333333333333333333333333".to_string(),
+        publisher_id: "cccccccccccccccccccccccccccccccc".to_string(),
+        publisher_ip: "192.0.2.45".to_string(),
+        file_hash: None,
+        raw_tags: Vec::new(),
+        load: None,
+        observed_at_s: 10,
+    };
+    let retained_note = MetadataKadNotePublish {
+        publisher_ip: "192.0.2.46".to_string(),
+        ..note.clone()
+    };
+    store
+        .apply_kad_publish_cache_delta(&[
+            source.clone(),
+            MetadataKadPublishChange::UpsertNote(note),
+        ])
+        .unwrap();
+
+    store.begin_kad_publish_reconciliation().unwrap();
+    assert!(
+        store
+            .write_kad_publish_reconciliation_page(&keywords[..65])
+            .is_err()
+    );
+    store
+        .write_kad_publish_reconciliation_page(&keywords[..64])
+        .unwrap();
+    store
+        .write_kad_publish_reconciliation_page(&[
+            keywords[129].clone(),
+            source,
+            MetadataKadPublishChange::UpsertNote(retained_note.clone()),
+        ])
+        .unwrap();
+    assert_eq!(
+        store
+            .prune_kad_publish_reconciliation_page(Keyword, i64::MIN)
+            .unwrap(),
+        Some(64)
+    );
+    assert_eq!(store.table_count("kad_keyword_publishes").unwrap(), 130);
+    assert_eq!(
+        store
+            .prune_kad_publish_reconciliation_page(Keyword, 64)
+            .unwrap(),
+        Some(128)
+    );
+    assert_eq!(store.table_count("kad_keyword_publishes").unwrap(), 66);
+    assert_eq!(
+        store
+            .prune_kad_publish_reconciliation_page(Keyword, 128)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .prune_kad_publish_reconciliation_page(Source, i64::MIN)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .prune_kad_publish_reconciliation_page(Note, i64::MIN)
+            .unwrap(),
+        None
+    );
+    let cache = store.load_kad_publish_cache().unwrap();
+    assert_eq!(cache.keyword_publishes.len(), 65);
+    assert_eq!(cache.keyword_publishes.last().unwrap().size_bytes, 130);
+    assert_eq!(cache.source_publishes.len(), 1);
+    assert_eq!(cache.note_publishes, [retained_note]);
+    store.finish_kad_publish_reconciliation().unwrap();
+    assert!(
+        store
+            .prune_kad_publish_reconciliation_page(Keyword, i64::MIN)
+            .is_err()
+    );
+
+    store.begin_kad_publish_reconciliation().unwrap();
+    assert_eq!(
+        store
+            .prune_kad_publish_reconciliation_page(Keyword, i64::MIN)
+            .unwrap(),
+        Some(64)
+    );
+    assert_eq!(
+        store
+            .prune_kad_publish_reconciliation_page(Keyword, 64)
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.table_count("kad_keyword_publishes").unwrap(), 0);
+}
+
+#[test]
+fn kad_publish_reconciliation_retries_pages_after_rollback() {
+    let store = MetadataStore::in_memory().unwrap();
+    store.begin_kad_publish_reconciliation().unwrap();
+    let keep = reconciliation_keyword(1);
+    let invalid = MetadataKadPublishChange::Delete(MetadataKadPublishKey::Keyword {
+        target_node_id: "00112233445566778899aabbccddeeff".to_string(),
+        file_hash: "11111111111111111111111111111111".to_string(),
+        size_bytes: 2,
+    });
+    assert!(
+        store
+            .write_kad_publish_reconciliation_page(&[keep.clone(), invalid])
+            .is_err()
+    );
+    assert_eq!(store.table_count("kad_keyword_publishes").unwrap(), 0);
+    store
+        .apply_kad_publish_cache_delta(&[reconciliation_keyword(2)])
+        .unwrap();
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_keyword_prune BEFORE DELETE ON main.kad_keyword_publishes
+             BEGIN SELECT RAISE(ABORT, 'reject keyword prune'); END;",
+        )
+        .unwrap();
+    let family = MetadataKadPublishFamily::Keyword;
+    let failure = store
+        .prune_kad_publish_reconciliation_page(family, i64::MIN)
+        .unwrap_err();
+    assert!(failure.to_string().contains("reject keyword prune"));
+    assert_eq!(store.table_count("kad_keyword_publishes").unwrap(), 1);
+    store
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER temp.fail_keyword_prune;")
+        .unwrap();
+    assert_eq!(
+        store
+            .prune_kad_publish_reconciliation_page(family, i64::MIN)
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.table_count("kad_keyword_publishes").unwrap(), 0);
+    store
+        .write_kad_publish_reconciliation_page(&[keep])
+        .unwrap();
+    assert_eq!(
+        store
+            .prune_kad_publish_reconciliation_page(family, i64::MIN)
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.table_count("kad_keyword_publishes").unwrap(), 1);
+
+    // An unfinished pass can be restarted without reusing any prior marks.
+    store.begin_kad_publish_reconciliation().unwrap();
+    assert_eq!(
+        store
+            .prune_kad_publish_reconciliation_page(family, i64::MIN)
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.table_count("kad_keyword_publishes").unwrap(), 0);
+    store.finish_kad_publish_reconciliation().unwrap();
+}

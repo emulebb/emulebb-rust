@@ -224,7 +224,7 @@ fn encode_publisher_observations(
             data.extend_from_slice(root);
         }
     }
-    Ok(data)
+    Ok(data.into_boxed_slice().into_vec())
 }
 
 fn decode_publisher_observations(raw: &[u8]) -> Result<Vec<KadKeywordPublisherObservation>> {
@@ -331,7 +331,7 @@ fn encode_tags(tags: &[Tag]) -> Result<Vec<u8>> {
     for tag in tags {
         tag.write_le(&mut cursor)?;
     }
-    Ok(cursor.into_inner())
+    Ok(cursor.into_inner().into_boxed_slice().into_vec())
 }
 
 fn decode_tags(raw: &[u8]) -> Result<Vec<Tag>> {
@@ -391,6 +391,44 @@ mod tests {
         let unnamed = KadKeywordPublisherObservation { name: None, ..vote };
         let encoded = encode_publisher_observations(std::slice::from_ref(&unnamed)).unwrap();
         assert_eq!(decode_publisher_observations(&encoded).unwrap(), [unnamed]);
+    }
+
+    #[test]
+    fn large_keyword_row_retains_only_the_serialized_bytes() {
+        let now = DateTime::from_timestamp(100, 0).unwrap();
+        let name: Arc<str> = Arc::from("x".repeat(MAX_KEYWORD_FILENAME_BYTES));
+        let snapshot = KadKeywordPublishSnapshot {
+            observed_at: now,
+            target: "00112233445566778899aabbccddeeff".parse().unwrap(),
+            file_hash: "11112222333344445555666677778888".parse().unwrap(),
+            tags: vec![
+                Tag::filename("Sample.bin"),
+                Tag::new_short(
+                    tag_name::DESCRIPTION,
+                    TagValue::String("x".repeat(64 * 1024 - 128)),
+                ),
+            ],
+            load: None,
+            publisher_observations: (1..=100u8)
+                .map(|octet| KadKeywordPublisherObservation {
+                    publisher: Ipv4Addr::new(192, 0, 2, octet),
+                    name: Some(Arc::clone(&name)),
+                    first_seen: now,
+                    last_seen: now,
+                    aich_root: Some([octet; 20]),
+                })
+                .collect(),
+        };
+        let row = metadata_keyword_publish(&snapshot).unwrap();
+        assert_eq!(row.raw_tags.capacity(), row.raw_tags.len());
+        assert_eq!(
+            row.publisher_observations.capacity(),
+            row.publisher_observations.len()
+        );
+        assert!(
+            emulebb_metadata::MetadataKadPublishChange::UpsertKeyword(row).payload_bytes()
+                <= 256 * 1024
+        );
     }
 
     #[test]

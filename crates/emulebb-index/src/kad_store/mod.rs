@@ -23,6 +23,7 @@ mod keyword;
 mod keyword_entries;
 mod notes;
 mod publish_journal;
+mod reconciliation;
 mod restrictive_search;
 mod size_tags;
 mod source;
@@ -39,6 +40,9 @@ use notes::{
     upsert_notes_entry,
 };
 use publish_journal::PublishJournal;
+pub use reconciliation::{
+    KadPublishReconcileBounds, KadPublishReconcileCursor, KadPublishReconcilePage,
+};
 use restrictive_search::{
     DEFAULT_RESTRICTIVE_SEARCH_LIMITS, RestrictiveSearch, RestrictiveSearchBudget,
     RestrictiveSearchLimits, RestrictiveSearchStopReason,
@@ -121,16 +125,11 @@ pub struct KadLocalStore {
     keyword_entries: KeywordEntries,
     source_entries: Vec<StoredSourcePublish>,
     notes_entries: Vec<StoredNotesPublish>,
+    next_publish_position: u64,
     /// Live per-keyword-entry publish diversity feeding the `FT_PUBLISHINFO`
     /// search-result tag. Rebuilt from the stored per-publisher observations.
     keyword_tracker: KeywordPublishTracker,
     publish_journal: PublishJournal,
-}
-
-/// One captured cache write. The caller performs SQLite work outside the store lock.
-pub enum KadPublishCacheWrite {
-    Delta(Arc<[MetadataKadPublishChange]>),
-    Reconcile(KadPublishCacheSnapshot),
 }
 
 fn keyword_snapshot(
@@ -171,6 +170,7 @@ impl KadLocalStore {
             keyword_entries: KeywordEntries::default(),
             source_entries: Vec::new(),
             notes_entries: Vec::new(),
+            next_publish_position: 0,
             keyword_tracker: KeywordPublishTracker::default(),
             publish_journal: PublishJournal::default(),
         }
@@ -305,11 +305,13 @@ impl KadLocalStore {
             source_tcp_port,
             source_udp_port,
         );
+        let position = self.allocate_publish_position();
         let disposition = upsert_source_entry(
             &mut self.source_entries,
             self.config.source_per_file_capacity,
             self.config.source_capacity,
             StoredSourcePublish {
+                position,
                 observed_at,
                 target,
                 publisher_id,
@@ -355,11 +357,13 @@ impl KadLocalStore {
             publisher_id,
             publisher_ip,
         );
+        let position = self.allocate_publish_position();
         let disposition = upsert_notes_entry(
             &mut self.notes_entries,
             self.config.notes_per_file_capacity,
             self.config.notes_capacity,
             StoredNotesPublish {
+                position,
                 observed_at,
                 target,
                 publisher_id,
@@ -411,13 +415,18 @@ impl KadLocalStore {
         );
     }
 
-    pub fn take_publish_cache_write(&mut self, now: DateTime<Utc>) -> Option<KadPublishCacheWrite> {
-        if self.publish_journal.take_reconciliation_request() {
-            return Some(KadPublishCacheWrite::Reconcile(self.publish_snapshot(now)));
-        }
-        self.publish_journal
-            .take_batch()
-            .map(KadPublishCacheWrite::Delta)
+    fn allocate_publish_position(&mut self) -> u64 {
+        let position = self.next_publish_position;
+        self.next_publish_position += 1;
+        position
+    }
+
+    pub fn take_publish_cache_reconciliation_request(&mut self) -> bool {
+        self.publish_journal.take_reconciliation_request()
+    }
+
+    pub fn take_publish_cache_delta(&mut self) -> Option<Arc<[MetadataKadPublishChange]>> {
+        self.publish_journal.take_batch()
     }
 
     pub fn retry_publish_cache_delta(&mut self, batch: &[MetadataKadPublishChange]) {
@@ -691,11 +700,13 @@ impl KadLocalStore {
             {
                 continue;
             }
+            let position = self.allocate_publish_position();
             upsert_source_entry(
                 &mut self.source_entries,
                 self.config.source_per_file_capacity,
                 self.config.source_capacity,
                 StoredSourcePublish {
+                    position,
                     observed_at: entry.observed_at,
                     target: entry.target,
                     publisher_id: entry.publisher_id,
@@ -713,11 +724,13 @@ impl KadLocalStore {
             {
                 continue;
             }
+            let position = self.allocate_publish_position();
             upsert_notes_entry(
                 &mut self.notes_entries,
                 self.config.notes_per_file_capacity,
                 self.config.notes_capacity,
                 StoredNotesPublish {
+                    position,
                     observed_at: entry.observed_at,
                     target: entry.target,
                     publisher_id: entry.publisher_id,

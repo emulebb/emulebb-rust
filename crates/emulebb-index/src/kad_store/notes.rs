@@ -15,6 +15,7 @@ use super::size_tags::{stock_first_file_size, stock_first_filename};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct StoredNotesPublish {
+    pub(super) position: u64,
     pub(super) observed_at: DateTime<Utc>,
     pub(super) target: NodeId,
     pub(super) publisher_id: NodeId,
@@ -77,7 +78,7 @@ pub(super) fn upsert_notes_entry(
     entries: &mut Vec<StoredNotesPublish>,
     per_file_capacity: usize,
     capacity: usize,
-    entry: StoredNotesPublish,
+    mut entry: StoredNotesPublish,
     on_change: impl FnOnce(Option<&StoredNotesPublish>, &StoredNotesPublish),
 ) -> AdmissionDisposition {
     if let Some(existing) = entries.iter_mut().find(|candidate| {
@@ -85,6 +86,7 @@ pub(super) fn upsert_notes_entry(
             && (candidate.publisher_ip == entry.publisher_ip
                 || candidate.publisher_id == entry.publisher_id)
     }) {
+        entry.position = existing.position;
         on_change(Some(existing), &entry);
         *existing = entry;
         return AdmissionDisposition::Refreshed;
