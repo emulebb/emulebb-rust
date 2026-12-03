@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,39 @@ import check_release_preflight as PREFLIGHT
 
 
 class ReleasePreflightTests(unittest.TestCase):
+    def test_cli_checks_distinct_apk_producer_and_release_validator(self) -> None:
+        builder, tooling, harness, apk_builder, apk_harness, validator = (
+            Path(name) for name in ("builder", "tooling", "harness", "apk-builder", "apk-harness", "validator")
+        )
+        args = ["check-release-preflight", "--source-sha", "0" * 40, "--prepared-image", "pinned-image"]
+        for name, path, digit in zip(
+            ("builder", "tooling", "harness", "apk-builder", "apk-harness", "validator"),
+            (builder, tooling, harness, apk_builder, apk_harness, validator),
+            "123456",
+            strict=True,
+        ):
+            args.extend((f"--{name}-repo", str(path), f"--{name}-sha", digit * 40))
+
+        with (
+            patch.object(sys, "argv", args),
+            patch.object(sys, "stdout", new_callable=StringIO) as output,
+            patch.object(PREFLIGHT, "checked_checkout", side_effect=lambda path, sha, label: path) as checkout,
+            patch.object(PREFLIGHT, "check_apk_schema", return_value="emulebb.android.apk-package/1") as apk,
+            patch.object(PREFLIGHT, "check_android_shell_schema", return_value="emulebb.android.native-package/1"),
+            patch.object(PREFLIGHT, "check_openapi_digest", return_value=(Path("openapi.yaml"), "a" * 64)),
+            patch.object(PREFLIGHT, "check_openapi_routes"),
+            patch.object(PREFLIGHT, "check_prepared_builder", return_value={"cryptographicallyVerified": True}),
+        ):
+            PREFLIGHT.main()
+
+        checkout.assert_any_call(apk_builder, "4" * 40, label="Signed APK Builder")
+        checkout.assert_any_call(validator, "6" * 40, label="Package release validator")
+        apk.assert_called_once_with(builder, producer=(apk_builder, "4" * 40), harness=(apk_harness, "5" * 40),
+                                    validator=(validator, "6" * 40))
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt["apkBuilderSha"], "4" * 40)
+        self.assertEqual(receipt["validatorSha"], "6" * 40)
+
     def test_openapi_digest_binds_exact_tooling_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
