@@ -86,7 +86,7 @@ use emulebb_kad_dht::{SearchResult as KadSearchResult, SourceResult};
 use emulebb_kad_proto::tag_name;
 use emulebb_kad_proto::{
     CallbackReq, Ed2kHash, FindBuddyReq, FindBuddyRes, HelloResAck, KAD_VERSION, KadPacket, NodeId,
-    PublishRes, Tag, TagValue, packet::ContactEntry,
+    PublishRes, Tag, TagValue, constants::KADEMLIA_VERSION2_47A, packet::ContactEntry,
 };
 #[cfg(test)]
 use emulebb_kad_proto::{
@@ -5945,6 +5945,8 @@ async fn handle_kad_local_store_packet(
         return Ok(());
     }
     match packet {
+        KadPacket::HelloReq(ref req) if req.version < KADEMLIA_VERSION2_47A => return Ok(()),
+        KadPacket::HelloRes(ref res) if res.version < KADEMLIA_VERSION2_47A => return Ok(()),
         KadPacket::HelloReq(req) => {
             // Oracle Process_KADEMLIA2_HELLO_REQ: request the ACK (three-way
             // handshake to verify the remote's IP) only when the contact was

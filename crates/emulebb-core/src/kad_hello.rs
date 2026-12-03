@@ -134,7 +134,6 @@ pub(crate) fn build_kad_hello_request_tags(
     explicit_udp_port: Option<u16>,
     udp_firewalled: bool,
     tcp_firewalled: bool,
-    request_ack: bool,
     contact_version: u8,
 ) -> Vec<Tag> {
     let mut tags = Vec::new();
@@ -143,7 +142,7 @@ pub(crate) fn build_kad_hello_request_tags(
         explicit_udp_port,
         udp_firewalled,
         tcp_firewalled,
-        request_ack,
+        false,
         contact_version,
     );
     tags
@@ -168,7 +167,6 @@ pub(crate) async fn build_kad_hello_request(
     server_state: &Arc<RwLock<Ed2kServerState>>,
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
     reachability: &ExternalReachability,
-    request_ack: bool,
     contact_version: u8,
 ) -> Result<HelloReq> {
     let bind_addr = dht.bind_addr()?;
@@ -192,7 +190,6 @@ pub(crate) async fn build_kad_hello_request(
             kad_explicit_udp_port(dht, &firewall, bind_addr.port()),
             firewall.udp_verified && !firewall.udp_open,
             tcp_firewalled,
-            request_ack,
             contact_version,
         ),
     })
@@ -523,12 +520,11 @@ mod tests {
         // Stock advertises TAG_SOURCEUPORT whenever on the intern Kad port
         // (!GetUseExternKadPort), independent of the firewall verdict. A firewalled
         // node therefore still emits SOURCEUPORT (plus KADMISCOPTIONS).
-        for build in [
-            build_kad_hello_request_tags as fn(Option<u16>, bool, bool, bool, u8) -> Vec<Tag>,
-            build_kad_hello_response_tags,
+        for tags in [
+            build_kad_hello_request_tags(Some(4672), true, true, KAD_VERSION),
+            build_kad_hello_response_tags(Some(4672), true, true, false, KAD_VERSION),
         ] {
             // A v8+ contact receives KADMISCOPTIONS; SOURCEUPORT is version-independent.
-            let tags = build(Some(4672), true, true, false, KAD_VERSION);
             use emulebb_kad_proto::TagName::Short;
             assert!(
                 tags.iter()

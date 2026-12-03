@@ -74,6 +74,30 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
         reask_handle: Arc::clone(&core.ed2k_reask_handle),
         network,
     };
+    let peer = UdpSocket::bind(bind_addr).await.unwrap();
+    for version in [0, 1] {
+        let hello = KadPacket::HelloReq(emulebb_kad_proto::HelloReq {
+            node_id: NodeId::from_bytes([0x76; 16]),
+            tcp_port: 4662,
+            version,
+            tags: Vec::new(),
+        });
+        peer.send_to(&hello.encode().unwrap(), dht_addr)
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        handle_kad_local_store_packet(&runtime, received, &mut JoinSet::new())
+            .await
+            .unwrap();
+        assert!(runtime.dht.routing_contacts().await.is_empty());
+        assert!(matches!(
+            peer.try_recv_from(&mut [0; 2048]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
     let request = KadPacket::BootstrapReq.encode().unwrap();
     for (expected, listener) in [
         (tcp_addr, runtime.ed2k_listener.as_ref()),
@@ -104,7 +128,6 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
         assert_eq!(accepted_from, connection.local_addr().unwrap());
     }
 
-    let peer = UdpSocket::bind(bind_addr).await.unwrap();
     let external_udp = peer.local_addr().unwrap().port();
     let public_ip = Ipv4Addr::new(198, 51, 100, 27);
     let helper = "203.0.113.8".parse().unwrap();
@@ -140,7 +163,6 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
             &runtime.server_state,
             &runtime.kad_firewall,
             &runtime.reachability,
-            false,
             KAD_VERSION,
         )
         .await
@@ -176,6 +198,32 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
         assert_eq!(hello.tcp_port, mapped_addr.port());
         assert_udp_tag(&hello.tags);
     }
+
+    let legacy = KadPacket::HelloReq(emulebb_kad_proto::HelloReq {
+        node_id: NodeId::from_bytes([0x76; 16]),
+        tcp_port: 4662,
+        version: KADEMLIA_VERSION2_47A,
+        tags: Vec::new(),
+    });
+    peer.send_to(&legacy.encode().unwrap(), dht_addr)
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    handle_kad_local_store_packet(&runtime, received, &mut JoinSet::new())
+        .await
+        .unwrap();
+    let KadPacket::HelloRes(response) = receive_kad_response(&peer, dht_addr).await else {
+        panic!("Kad v2 must still receive a clear HELLO response");
+    };
+    assert!(
+        !response
+            .tags
+            .iter()
+            .any(|tag| tag.name == TagName::Short(tag_name::KADMISCOPTIONS))
+    );
 
     let mut request = build_kad_find_buddy_request(
         runtime.dht.own_id(),
@@ -584,7 +632,7 @@ fn source_publish_tags_direct_callback_sets_type_6_and_callback_bit() {
 
 #[test]
 fn kad_hello_request_tags_advertise_source_udp_port_when_verified_open() {
-    let tags = build_kad_hello_request_tags(Some(41000), false, false, false, KAD_VERSION);
+    let tags = build_kad_hello_request_tags(Some(41000), false, false, KAD_VERSION);
 
     assert_eq!(
         tags,
@@ -593,16 +641,14 @@ fn kad_hello_request_tags_advertise_source_udp_port_when_verified_open() {
 }
 
 #[test]
-fn kad_hello_request_tags_emit_source_port_and_misc_bits_additively() {
-    // Oracle SendMyDetails writes SOURCEUPORT (intern port) AND KADMISCOPTIONS
-    // (firewalled/ack) together, not one or the other.
-    let tags = build_kad_hello_request_tags(Some(41000), true, false, true, KAD_VERSION);
+fn kad_hello_request_tags_emit_source_port_and_firewall_bits_without_ack() {
+    let tags = build_kad_hello_request_tags(Some(41000), true, true, KAD_VERSION);
 
     assert_eq!(
         tags,
         vec![
             Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(41000)),
-            Tag::new_short(tag_name::KADMISCOPTIONS, TagValue::U8(0x05)),
+            Tag::new_short(tag_name::KADMISCOPTIONS, TagValue::U8(0x03)),
         ]
     );
 }
@@ -613,22 +659,23 @@ fn kad_hello_tags_omit_misc_options_toward_pre_v8_contacts() {
     // byKadVersion >= KADEMLIA_VERSION8_49b. A v7 (or older) contact that
     // would otherwise get the ACK/firewall bits receives SOURCEUPORT only;
     // it is IP-verified via a PING / legacy challenge instead.
-    for build in [
-        build_kad_hello_request_tags as fn(Option<u16>, bool, bool, bool, u8) -> Vec<Tag>,
-        build_kad_hello_response_tags,
-    ] {
-        assert_eq!(
-            build(Some(41000), true, true, true, 7),
-            vec![Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(41000))],
-            "pre-v8 contact must not receive KADMISCOPTIONS"
-        );
-        // v8 exactly is the first version that receives it.
-        assert!(
-            build(Some(41000), true, true, true, 8)
-                .iter()
-                .any(|tag| tag.name == emulebb_kad_proto::TagName::Short(tag_name::KADMISCOPTIONS))
-        );
-    }
+    let port = Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(41000));
+    assert_eq!(
+        build_kad_hello_request_tags(Some(41000), true, true, 7),
+        [port.clone()]
+    );
+    assert_eq!(
+        build_kad_hello_response_tags(Some(41000), true, true, true, 7),
+        [port]
+    );
+    assert_eq!(
+        build_kad_hello_request_tags(Some(41000), true, true, 8).len(),
+        2
+    );
+    assert_eq!(
+        build_kad_hello_response_tags(Some(41000), true, true, true, 8).len(),
+        2
+    );
 }
 
 #[test]
@@ -708,11 +755,11 @@ fn hello_res_ack_requested_only_for_typed_mutations_and_unverified_key() {
 fn kad_hello_request_tags_emit_only_misc_bits_when_on_extern_port() {
     // When we advertise our extern Kad port (GetUseExternKadPort), the oracle
     // omits SOURCEUPORT but still emits KADMISCOPTIONS while firewalled.
-    let tags = build_kad_hello_request_tags(None, true, false, true, KAD_VERSION);
+    let tags = build_kad_hello_request_tags(None, true, false, KAD_VERSION);
 
     assert_eq!(
         tags,
-        vec![Tag::new_short(tag_name::KADMISCOPTIONS, TagValue::U8(0x05))]
+        vec![Tag::new_short(tag_name::KADMISCOPTIONS, TagValue::U8(0x01))]
     );
 }
 

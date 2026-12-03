@@ -30,7 +30,7 @@ use emulebb_ed2k::{
     reachability::ExternalReachability,
 };
 use emulebb_kad_dht::{DhtNode, RpcWorkClass};
-use emulebb_kad_proto::{KadPacket, NodeId};
+use emulebb_kad_proto::{KadPacket, NodeId, constants::KADEMLIA_VERSION2_47A};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock};
 
@@ -398,8 +398,6 @@ async fn run_small_timer_sweep(
             server_state,
             kad_firewall,
             reachability,
-            // Request an ACK so a successful re-probe can re-verify the contact.
-            true,
             // The contact's version gates the KADMISCOPTIONS tag (v8+ only).
             probe.kad_version,
         )
@@ -483,7 +481,7 @@ async fn revalidate_probe(
     let addr = SocketAddr::new(IpAddr::V4(contact.ip), contact.udp_port);
     if contact.is_dead()
         || !contact.is_expired_at(now)
-        || contact.kad_version < 2
+        || contact.kad_version < KADEMLIA_VERSION2_47A
         || local_ip == Some(addr.ip())
     {
         return None;
