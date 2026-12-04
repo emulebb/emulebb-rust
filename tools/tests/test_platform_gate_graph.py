@@ -32,23 +32,26 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(release["jobs"]["optional-fedora"]["with"], {
             "version": "${{ needs.prepare.outputs.release_version }}",
             "channel": "${{ inputs.channel || 'candidate' }}",
+            "source_sha": "${{ needs.prepare.outputs.source_sha }}",
+            "allow_failure": True,
         })
-        self.assertEqual(job["env"]["EXPECTED_SOURCE_SHA"], "${{ github.workflow_sha }}")
+        self.assertEqual(job["env"]["EXPECTED_SOURCE_SHA"], "${{ inputs.source_sha || github.workflow_sha }}")
+        self.assertEqual(job["continue-on-error"], "${{ inputs.allow_failure }}")
         checkouts = {step["with"]["path"]: step["with"] for step in job["steps"]
                      if step.get("uses", "").startswith("actions/checkout@")}
         self.assertEqual(checkouts["rust"], {
-            "path": "rust", "ref": "${{ github.workflow_sha }}", "persist-credentials": False,
+            "path": "rust", "ref": "${{ env.EXPECTED_SOURCE_SHA }}", "persist-credentials": False,
         })
         for path, repo, pin in (
-            ("builder", "emulebb-build", "EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF"),
+            ("builder", "emulebb-build", None),
             ("harness", "emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF"),
             ("tooling", "emulebb-tooling", "EMULEBB_TOOLING_REF"),
         ):
             with self.subTest(path=path):
-                self.assertRegex(release["env"][pin], r"^[0-9a-f]{40}$")
+                revision = release["env"][pin] if pin else "e80f23dc347bdcf1070f9b74e83be53ea21e95f2"
                 self.assertEqual(checkouts[path], {
                     "path": path, "repository": f"emulebb/{repo}",
-                    "ref": release["env"][pin], "persist-credentials": False,
+                    "ref": revision, "persist-credentials": False,
                 })
 
     @unittest.skipUnless(BASH and shutil.which("git"), "Git and Bash are required")
@@ -99,11 +102,25 @@ class TestPlatformGraph(unittest.TestCase):
         })
         self.assertEqual(set(release["assemble-candidate"]["needs"]), {
             "prepare", "native-package-smoke", "musl-package", "image-native-validation", "android-package",
-            "android-apk-package", "android-apk-admission", "android-apk-qualification", "optional-fedora",
+            "android-apk-package", "android-apk-admission", "android-apk-qualification",
         })
         self.assertNotIn("needs.optional-fedora.result", release["assemble-candidate"]["if"])
-        self.assertIn("!inputs.publish", release["optional-fedora"]["if"])
-        self.assertIn("github.event_name != 'push'", release["optional-fedora"]["if"])
+        self.assertIn("inputs.channel == 'nightly' && inputs.publish", release["optional-fedora"]["if"])
+        optional = release["optional-distributions"]
+        self.assertEqual(optional["needs"], ["prepare", "assemble-candidate"])
+        self.assertEqual(optional["permissions"], {"actions": "read", "contents": "read"})
+        self.assertRegex(optional["with"]["builder_ref"], r"^[0-9a-f]{40}$")
+        self.assertEqual(optional["uses"].rpartition("@")[2], optional["with"]["builder_ref"])
+        self.assertEqual(optional["with"]["base_candidate_artifact_id"], "${{ needs.assemble-candidate.outputs.artifact_id }}")
+        self.assertEqual(optional["with"]["base_candidate_manifest_sha256"], "${{ needs.assemble-candidate.outputs.candidate_sha256 }}")
+        self.assertEqual(optional["with"]["base_candidate_source_sha"], "${{ needs.prepare.outputs.source_sha }}")
+        seal = release["seal-distributions"]
+        self.assertEqual(set(seal["needs"]), {"prepare", "assemble-candidate", "optional-distributions", "optional-fedora"})
+        self.assertIn("!cancelled()", seal["if"])
+        self.assertNotIn("needs.optional-distributions.result", seal["if"])
+        self.assertNotIn("needs.optional-fedora.result", seal["if"])
+        self.assertIn("inputs.channel == 'nightly' && needs.seal-distributions.result == 'success'",
+                      release["publish-image"]["if"])
         self.assertEqual(set(release["image-candidate"]["needs"]), {"prepare", "native-package", "musl-package"})
         self.assertEqual(release["native-package-smoke"]["needs"], ["prepare", "native-package"])
         for name in ("optional-macos-package", "optional-macos-smoke"):

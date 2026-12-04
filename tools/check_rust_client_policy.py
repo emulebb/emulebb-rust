@@ -1259,7 +1259,7 @@ def check_release_control_trust(
     for filename, supplied, jobs in (
         ("release.yml", workflow_text, ("prepare", "verify-source", "native-package", "musl-package", "android-package",
                                        "image-candidate", "native-package-smoke",
-                                       "image-native-validation", "assemble-candidate", "publish-image",
+                                       "image-native-validation", "assemble-candidate", "seal-distributions", "publish-image",
                                        "publish-native", "publish-nightly-channel", "cleanup-nightlies")),
         ("nightly.yml", nightly_text, ("prepare", "verify-source")),
     ):
@@ -1444,7 +1444,9 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
             "name: emulebb-rust-image-archive-": "separate exact OCI archive retention",
         },
         "publish-image": {
-            "needs: [prepare, image-candidate, assemble-candidate]": "complete-candidate-before-image-publication ordering",
+            "needs: [prepare, image-candidate, assemble-candidate, seal-distributions]": "complete-candidate-before-image-publication ordering",
+            "inputs.channel == 'nightly' && needs.seal-distributions.result == 'success'": "Nightly publication requires sealing",
+            "needs.seal-distributions.outputs.candidate_sha256": "image publication binds the sealed Nightly manifest",
             "name: emulebb-rust-release-candidate": "final public candidate download",
             "pattern: emulebb-rust-image-archive-*": "both tested OCI archives",
             "release_publish.py publish-images": "exact OCI archive import through the verified publication helper",
@@ -1735,7 +1737,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     if any("continue-on-error" in step for step in steps):
         errors.append("Android developer packaging steps must not waive failures")
     expected_needs = ["prepare", "native-package-smoke", "musl-package", "image-native-validation", "android-package",
-                      "android-apk-package", "android-apk-admission", "android-apk-qualification", "optional-fedora"]
+                      "android-apk-package", "android-apk-admission", "android-apk-qualification"]
     if assemble.get("needs") != expected_needs:
         errors.append("Candidate assembly must retain every native/image/Android prerequisite")
     expected_condition = """${{ !cancelled() && !inputs.android_api28_candidate && needs.prepare.result == 'success' &&
@@ -1911,7 +1913,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
             or apk_assembly[0].get("working-directory") != "emulebb-apk-build"
             or assembly_steps.index(apk_producer[0]) >= assembly_steps.index(apk_assembly[0])):
         errors.append("APK runtime evidence assembly must run from the exact signed APK producer revision")
-    for name in ("assemble-candidate", "publish-image", "publish-native"):
+    for name in ("assemble-candidate", "seal-distributions", "publish-image", "publish-native"):
         steps = jobs.get(name, {}).get("steps", [])
         readers = [step for step in steps if step.get("with", {}).get("path") == "emulebb-build"]
         if len(readers) != 1 or readers[0]["with"].get("ref") != "${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}":
@@ -1945,7 +1947,9 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "${{ runner.temp }}/emulebb-rust-out/release/": "external release assets",
         "assemble-emulebb-rust-release-ci": "verified release assembly",
         "native-package-smoke:": "isolated package lifecycle job",
-        "needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, optional-fedora]": "candidate dependency on native lifecycle, nightly Android evidence, and terminal optional Fedora result",
+        "needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]": "base candidate dependency on native lifecycle and nightly Android evidence",
+        "needs: [prepare, assemble-candidate, optional-distributions, optional-fedora]": "sealing waits for optional qualification",
+        "python -B emulebb-rust/tools/release_publish.py extend-candidate": "sealing independently verifies and extends the exact base candidate",
         "assemble-candidate:": "non-publishing candidate assembly job",
         "ref: ${{ github.workflow_sha }}": "trusted release-control checkout",
         "candidate-manifest": "candidate revision and evidence manifest",

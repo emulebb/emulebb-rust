@@ -9,6 +9,11 @@ on:
       channel:
         required: true
         type: string
+      source_sha:
+        type: string
+      allow_failure:
+        type: boolean
+        default: false
 
       retained_diagnostic:
         type: boolean
@@ -24,6 +29,7 @@ permissions:
 jobs:
   installed-rpm:
     if: ${{ !inputs.retained_diagnostic }}
+    continue-on-error: ${{ inputs.allow_failure }}
     name: Fedora RPM lifecycle (${{ matrix.machine }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -40,7 +46,7 @@ jobs:
     env:
       RELEASE_VERSION: ${{ inputs.version }}
       RELEASE_CHANNEL: ${{ inputs.channel }}
-      EXPECTED_SOURCE_SHA: ${{ github.workflow_sha }}
+      EXPECTED_SOURCE_SHA: ${{ inputs.source_sha || github.workflow_sha }}
       MACHINE: ${{ matrix.machine }}
       ARCH: ${{ matrix.arch }}
       FEDORA_IMAGE: fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
@@ -48,7 +54,7 @@ jobs:
       - name: Checkout exact Rust source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ env.EXPECTED_SOURCE_SHA }}
           path: rust
           persist-credentials: false
       - &fedora-builder-checkout

@@ -189,19 +189,6 @@ jobs:
       EMULEBB_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.EMULEBB_ANDROID_KEYSTORE_PASSWORD }}
       EMULEBB_ANDROID_KEY_PASSWORD: ${{ secrets.EMULEBB_ANDROID_KEY_PASSWORD }}
 
-  distribution-candidates:
-    name: Build optional distribution candidates
-    needs: [prepare, package]
-    # WHY: use only a published release's exact bytes. Optional packages cannot
-    # delay, replace, or invalidate the verified nightly assets.
-    if: ${{ needs.package.result == 'success' && (github.event_name == 'schedule' || inputs.publish) }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
-    permissions:
-      contents: read
-    with:
-      release_version: ${{ needs.prepare.outputs.version }}
-      builder_ref: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
-
   fedora-retained-diagnostic:
     name: Rehearse Fedora RPMs from the original Nightly GNU payloads
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.fedora_retained_diagnostic }}
