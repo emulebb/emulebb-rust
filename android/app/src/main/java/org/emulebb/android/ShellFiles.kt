@@ -1,6 +1,8 @@
 package org.emulebb.android
 
+import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Environment
 import org.json.JSONObject
@@ -10,17 +12,25 @@ import java.security.SecureRandom
 
 internal object ShellFiles {
     fun profile(context: Context) = File(context.filesDir, "profile")
-    fun hasRequiredStorageAccess() =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+    fun isTelevision(context: Context) =
+        context.getSystemService(UiModeManager::class.java)?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+
+    fun usesAppManagedStorage(context: Context) =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.R || isTelevision(context)
+
+    fun hasRequiredStorageAccess(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || isTelevision(context)) return true
+        return Environment.isExternalStorageManager()
+    }
 
     private fun payloadRoot(context: Context): File {
         val external = context.getExternalFilesDir(null)
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return external ?: context.filesDir
+        if (usesAppManagedStorage(context)) return external ?: context.filesDir
         return external ?: error("Payload storage is unavailable")
     }
 
     private fun exchangeRoot(context: Context): File {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return payloadRoot(context)
+        if (usesAppManagedStorage(context)) return payloadRoot(context)
         return File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "eMuleBB")
     }
 

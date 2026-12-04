@@ -231,7 +231,7 @@ class DaemonService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (!ShellFiles.hasRequiredStorageAccess()) {
+        if (!ShellFiles.hasRequiredStorageAccess(this)) {
             fail("All-files access is required. Open the app to grant it.")
             return START_NOT_STICKY
         }
@@ -307,7 +307,7 @@ class DaemonService : Service() {
         override fun run() {
             if (destroyed) return
             try {
-                if (!ShellFiles.hasRequiredStorageAccess() && desired.get()) {
+                if (!ShellFiles.hasRequiredStorageAccess(this@DaemonService) && desired.get()) {
                     restartForNetwork = false
                     error = "All-files access was revoked; stopping the daemon"
                     setDesired(false)

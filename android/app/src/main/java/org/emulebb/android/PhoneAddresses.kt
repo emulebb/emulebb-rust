@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
+import java.net.Inet4Address
 
 /** Read-only addresses from Android's current network inventory. */
 internal class PhoneAddresses(
@@ -63,6 +64,16 @@ internal class PhoneAddresses(
         callback = null
         networks.clear()
     }
+
+    fun localHosts(): List<String> = networks.values.flatMap { (caps, properties) ->
+        if (caps == null || (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) return@flatMap emptyList()
+        properties?.linkAddresses.orEmpty().mapNotNull { link ->
+            val address = link.address
+            if (address is Inet4Address && !address.isLoopbackAddress && !address.isAnyLocalAddress &&
+                !address.isMulticastAddress) address.hostAddress else null
+        }
+    }.distinct().sorted()
 
     private fun refresh() {
         val addresses = networks.values.flatMap { (caps, properties) ->

@@ -3,6 +3,7 @@ package org.emulebb.android
 import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.AlertDialog
 import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipDescription
@@ -25,6 +26,7 @@ import android.os.PersistableBundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
+import android.text.method.PasswordTransformationMethod
 import android.view.View
 import android.view.WindowManager
 import android.view.WindowInsets
@@ -56,6 +58,7 @@ class MainActivity : Activity() {
     private var exitAfterStop = false
     private lateinit var phoneAddresses: PhoneAddresses
     private lateinit var wanAddress: TextView
+    private var tvWebuiAddresses: TextView? = null
     private lateinit var status: TextView
     private lateinit var error: TextView
     private lateinit var networkWait: TextView
@@ -127,6 +130,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val television = ShellFiles.isTelevision(this)
         pendingStop = savedInstanceState?.getString("pendingStop")
         exitAfterStop = savedInstanceState?.getBoolean("exitAfterStop") == true
         // The setup screen deliberately shows credentials; keep them out of
@@ -158,9 +162,11 @@ class MainActivity : Activity() {
         error = label("")
         networkWait = label("", R.id.network_wait_status)
         val localAddresses = label("LAN and interface addresses\nNone", R.id.local_addresses)
+        if (television) tvWebuiAddresses = label("")
         wanAddress = label("WAN IPv4  Unknown", R.id.wan_address)
         phoneAddresses = PhoneAddresses(requireNotNull(getSystemService(ConnectivityManager::class.java)), handler) {
             localAddresses.show(it)
+            updateTelevisionWebui()
         }
         permissions = label("")
         pending = label("", R.id.pending_link)
@@ -170,7 +176,7 @@ class MainActivity : Activity() {
             pendingLinkError = ""
             updatePendingLink()
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !television) {
             button("Grant all-files access", R.id.grant_all_files_access) {
                 launchSettings(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
             }
@@ -195,6 +201,17 @@ class MainActivity : Activity() {
         bind = edit("REST bind address", R.id.bind_addr).apply { setText("0.0.0.0:20017") }
         label("API key")
         key = edit("API key", R.id.api_key)
+        if (television) {
+            key.transformationMethod = PasswordTransformationMethod.getInstance()
+            button("Show API key") {
+                if (!busy && key.text.isNotEmpty()) {
+                    val dialog = AlertDialog.Builder(this).setTitle("API key")
+                        .setMessage(key.text.toString()).setPositiveButton("Close", null).create()
+                    dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    dialog.show()
+                }
+            }
+        }
         button("Copy API key", R.id.copy_api_key) {
             val clip = ClipData.newPlainText("eMuleBB API key", key.text.toString())
             clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
@@ -208,6 +225,12 @@ class MainActivity : Activity() {
         start = button("Start", R.id.start_service) { saveSettings(true) }
         stop = button("Stop daemon", R.id.stop_service) { requestStop(exit = false) }
         stopAndExit = button("Stop daemon & exit app", R.id.stop_service_and_exit) { requestStop(exit = true) }
+        if (television) {
+            panel.removeView(start)
+            panel.removeView(stop)
+            panel.addView(start, 2)
+            panel.addView(stop, 3)
+        }
         open = button("Open WebUI", R.id.open_webui) {
             address?.let { endpoint ->
                 try {
@@ -226,8 +249,9 @@ class MainActivity : Activity() {
         }
         label("Share version, service and Android details with recent app and daemon logs. The ZIP includes only share-safe log fields.")
         shareDiagnostics = button("Share diagnostics", R.id.share_diagnostics) { shareDiagnosticReport() }
-        label("Client settings, sharing, transfers and diagnostics are available in the WebUI. Copy the API key into its sign-in screen.")
-        val storageNote = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "All-files access is required."
+        label(if (television) "Enter the API key when the WebUI asks you to sign in."
+            else "Client settings, sharing, transfers and diagnostics are available in the WebUI. Copy the API key into its sign-in screen.")
+        val storageNote = if (!ShellFiles.usesAppManagedStorage(this)) "All-files access is required."
             else "This version uses app-managed storage."
         label("Continuous operation uses battery and network traffic. $storageNote Notifications and battery exemption are recommended.")
         val scroll = ScrollView(this).apply { addView(panel) }
@@ -357,7 +381,7 @@ class MainActivity : Activity() {
 
     private fun saveSettings(andStart: Boolean) {
         if (busy || !serviceStatusKnown || !confirmedStopped || pendingStop != null) return
-        if (andStart && !ShellFiles.hasRequiredStorageAccess()) {
+        if (andStart && !ShellFiles.hasRequiredStorageAccess(this)) {
             error.text = "Grant all-files access before starting"
             return
         }
@@ -426,6 +450,26 @@ class MainActivity : Activity() {
         stop.isEnabled = serviceStatusKnown && pendingStop == null && !confirmedStopped
         stopAndExit.isEnabled = serviceStatusKnown && pendingStop == null && (!busy || !confirmedStopped)
         open.isEnabled = pendingStop == null && phase == "Running" && address != null
+        updateTelevisionWebui()
+    }
+
+    private fun updateTelevisionWebui() {
+        val label = tvWebuiAddresses ?: return
+        val endpoint = address.takeIf { pendingStop == null && phase == "Running" }
+        if (endpoint == null) {
+            label.show("")
+            return
+        }
+        val host = endpoint.substringBeforeLast(':')
+        val port = endpoint.substringAfterLast(':')
+        val lan = phoneAddresses.localHosts()
+        val hosts = when (host) {
+            "0.0.0.0" -> lan
+            in lan -> listOf(host)
+            else -> emptyList()
+        }
+        label.show(if (hosts.isEmpty()) "WebUI is running. No LAN address is available for its current bind address."
+            else hosts.joinToString("\n", prefix = "Open WebUI on another device\n") { "http://$it:$port/" })
     }
 
     private fun queryStatus() {
@@ -440,8 +484,8 @@ class MainActivity : Activity() {
             val local = Build.VERSION.SDK_INT < 37 || checkSelfPermission(DaemonService.LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
             val restricted = requireNotNull(getSystemService(ActivityManager::class.java)).isBackgroundRestricted
             val files = when {
-                Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> "app-managed"
-                ShellFiles.hasRequiredStorageAccess() -> "allowed"
+                ShellFiles.usesAppManagedStorage(this@MainActivity) -> "app-managed"
+                ShellFiles.hasRequiredStorageAccess(this@MainActivity) -> "allowed"
                 else -> "required"
             }
             permissions.show("Files: $files; local network: ${if (local) "allowed" else "required"}; notifications: ${if (notifications) "allowed" else "disabled"}; battery exemption: ${if (exemption) "allowed" else "disabled"}; background restriction: ${if (restricted) "enabled" else "disabled"}")
