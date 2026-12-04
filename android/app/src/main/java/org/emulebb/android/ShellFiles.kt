@@ -49,7 +49,8 @@ internal object ShellFiles {
     }
 
     fun hasRequiredStorageAccess(context: Context) =
-        usesAppManagedStorage(context) || Environment.isExternalStorageManager()
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+            usesAppManagedStorage(context) || Environment.isExternalStorageManager()
 
     private fun payloadRoot(context: Context) = context.getExternalFilesDir(null) ?: context.filesDir
 
