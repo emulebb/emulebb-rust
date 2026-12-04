@@ -63,6 +63,9 @@ class MainActivity : Activity() {
     private lateinit var error: TextView
     private lateinit var networkWait: TextView
     private lateinit var permissions: TextView
+    private lateinit var storagePaths: TextView
+    private var grantAllFiles: Button? = null
+    private var chooseAppStorage: Button? = null
     private lateinit var pending: TextView
     private lateinit var linkError: TextView
     private lateinit var discardLink: Button
@@ -176,9 +179,12 @@ class MainActivity : Activity() {
             pendingLinkError = ""
             updatePendingLink()
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !television) {
-            button("Grant all-files access", R.id.grant_all_files_access) {
-                launchSettings(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+        if (ShellFiles.offersAllFilesAccess()) {
+            grantAllFiles = button("Grant all-files access", R.id.grant_all_files_access) {
+                selectStorage(appManaged = false)
+            }
+            chooseAppStorage = button("Use app storage", R.id.use_app_storage) {
+                selectStorage(appManaged = true)
             }
         }
         button("Allow notifications", R.id.allow_notifications) {
@@ -221,7 +227,7 @@ class MainActivity : Activity() {
         regenerate = button("Regenerate API key") { key.setText(ShellFiles.newKey()) }
         save = button("Save settings", R.id.save_settings) { saveSettings(false) }
         label("Starting enables the eD2K/Kad peer service; new profiles connect automatically. Incoming files are shared automatically.")
-        label("New-profile folders:\nCompleted and shared: ${ShellFiles.defaultIncoming(this)}\nAdditional sharing: ${ShellFiles.defaultShared(this)}\nIncomplete files stay in app-managed storage. Manage current folders in WebUI Settings and Sharing; changes are preserved.", R.id.storage_paths)
+        storagePaths = label("", R.id.storage_paths)
         start = button("Start", R.id.start_service) { saveSettings(true) }
         stop = button("Stop daemon", R.id.stop_service) { requestStop(exit = false) }
         stopAndExit = button("Stop daemon & exit app", R.id.stop_service_and_exit) { requestStop(exit = true) }
@@ -230,6 +236,14 @@ class MainActivity : Activity() {
             panel.removeView(stop)
             panel.addView(start, 2)
             panel.addView(stop, 3)
+            grantAllFiles?.let {
+                panel.removeView(it)
+                panel.addView(it, 4)
+            }
+            chooseAppStorage?.let {
+                panel.removeView(it)
+                panel.addView(it, 5)
+            }
         }
         open = button("Open WebUI", R.id.open_webui) {
             address?.let { endpoint ->
@@ -251,9 +265,7 @@ class MainActivity : Activity() {
         shareDiagnostics = button("Share diagnostics", R.id.share_diagnostics) { shareDiagnosticReport() }
         label(if (television) "Enter the API key when the WebUI asks you to sign in."
             else "Client settings, sharing, transfers and diagnostics are available in the WebUI. Copy the API key into its sign-in screen.")
-        val storageNote = if (!ShellFiles.usesAppManagedStorage(this)) "All-files access is required."
-            else "This version uses app-managed storage."
-        label("Continuous operation uses battery and network traffic. $storageNote Notifications and battery exemption are recommended.")
+        label("Continuous operation uses battery and network traffic. Notifications and battery exemption are recommended.")
         val scroll = ScrollView(this).apply { addView(panel) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
@@ -379,10 +391,23 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun selectStorage(appManaged: Boolean) {
+        try {
+            if (!ShellFiles.hasProfileDatabase(this)) ShellFiles.chooseStorage(this, appManaged)
+            if (!appManaged && !ShellFiles.hasRequiredStorageAccess(this)) {
+                launchSettings(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+            }
+        } catch (_: Exception) {
+            error.show("Cannot save storage choice")
+        }
+        updateControls()
+    }
+
     private fun saveSettings(andStart: Boolean) {
         if (busy || !serviceStatusKnown || !confirmedStopped || pendingStop != null) return
         if (andStart && !ShellFiles.hasRequiredStorageAccess(this)) {
-            error.text = "Grant all-files access before starting"
+            error.text = if (ShellFiles.hasProfileDatabase(this)) "Restore all-files access before starting"
+                else "Grant all-files access or choose Use app storage before starting"
             return
         }
         if (andStart && Build.VERSION.SDK_INT >= 37 && checkSelfPermission(DaemonService.LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED) {
@@ -397,6 +422,9 @@ class MainActivity : Activity() {
         setup.execute {
             try {
                 ShellFiles.saveSettings(this, bindValue, keyValue, ShellFiles.prepareWebui(this))
+                if (andStart && !ShellFiles.hasProfileDatabase(this)) {
+                    ShellFiles.chooseStorage(this, ShellFiles.usesAppManagedStorage(this))
+                }
                 handler.post {
                     if (!isDestroyed) {
                         busy = false
@@ -450,7 +478,24 @@ class MainActivity : Activity() {
         stop.isEnabled = serviceStatusKnown && pendingStop == null && !confirmedStopped
         stopAndExit.isEnabled = serviceStatusKnown && pendingStop == null && (!busy || !confirmedStopped)
         open.isEnabled = pendingStop == null && phase == "Running" && address != null
+        updateStorageControls(stopped)
         updateTelevisionWebui()
+    }
+
+    private fun updateStorageControls(stopped: Boolean) {
+        val initialized = ShellFiles.hasProfileDatabase(this)
+        val appManaged = ShellFiles.usesAppManagedStorage(this)
+        grantAllFiles?.apply {
+            visibility = if (!initialized || !appManaged) View.VISIBLE else View.GONE
+            isEnabled = !busy && stopped && (appManaged || !ShellFiles.hasRequiredStorageAccess(this@MainActivity))
+        }
+        chooseAppStorage?.apply {
+            visibility = if (initialized) View.GONE else View.VISIBLE
+            isEnabled = !busy && stopped && !appManaged
+        }
+        val mode = if (appManaged) "App storage" else "Shared storage"
+        storagePaths.show(if (initialized) "Storage: $mode. See current folders in WebUI Settings and Sharing."
+            else "Storage: $mode\nNew-profile Incoming: ${ShellFiles.defaultIncoming(this)}\nAdditional sharing: ${ShellFiles.defaultShared(this)}\nIncomplete files stay in app storage.")
     }
 
     private fun updateTelevisionWebui() {

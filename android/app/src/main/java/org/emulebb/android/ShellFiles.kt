@@ -5,8 +5,10 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Environment
+import android.system.Os
 import org.json.JSONObject
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.RandomAccessFile
 import java.security.SecureRandom
 
@@ -15,19 +17,41 @@ internal object ShellFiles {
     fun isTelevision(context: Context) =
         context.getSystemService(UiModeManager::class.java)?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
 
-    fun usesAppManagedStorage(context: Context) =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.R || isTelevision(context)
+    fun offersAllFilesAccess() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 
-    fun hasRequiredStorageAccess(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || isTelevision(context)) return true
-        return Environment.isExternalStorageManager()
+    fun hasProfileDatabase(context: Context) = File(profile(context), "emulebb-rust-metadata.db").isFile
+
+    private fun storageChoice(context: Context) = File(context.filesDir, "storage-choice")
+
+    fun usesAppManagedStorage(context: Context): Boolean {
+        if (!offersAllFilesAccess()) return true
+        return try {
+            when (storageChoice(context).readText()) {
+                "app" -> true
+                "shared" -> false
+                else -> error("Invalid storage choice")
+            }
+        } catch (_: FileNotFoundException) {
+            isTelevision(context) && hasProfileDatabase(context)
+        }
     }
 
-    private fun payloadRoot(context: Context): File {
-        val external = context.getExternalFilesDir(null)
-        if (usesAppManagedStorage(context)) return external ?: context.filesDir
-        return external ?: error("Payload storage is unavailable")
+    fun chooseStorage(context: Context, appManaged: Boolean) {
+        check(!hasProfileDatabase(context)) { "Change existing profile folders in the WebUI" }
+        // The service reads from another process. Publish only a complete choice.
+        val staged = File.createTempFile("storage-choice-", ".tmp", context.filesDir)
+        try {
+            staged.writeText(if (appManaged) "app" else "shared")
+            Os.rename(staged.absolutePath, storageChoice(context).absolutePath)
+        } finally {
+            staged.delete()
+        }
     }
+
+    fun hasRequiredStorageAccess(context: Context) =
+        usesAppManagedStorage(context) || Environment.isExternalStorageManager()
+
+    private fun payloadRoot(context: Context) = context.getExternalFilesDir(null) ?: context.filesDir
 
     private fun exchangeRoot(context: Context): File {
         if (usesAppManagedStorage(context)) return payloadRoot(context)
@@ -90,9 +114,11 @@ internal object ShellFiles {
 
     fun start(context: Context) {
         val payload = payloadRoot(context)
+        val exchange = exchangeRoot(context)
         NativeBridge.call("start", "profile_dir" to profile(context).absolutePath,
             "transfer_root" to File(payload, "transfers").absolutePath,
-            "incoming_dir" to defaultIncoming(context).absolutePath, "shared_dir" to defaultShared(context).absolutePath)
+            "incoming_dir" to File(exchange, "Incoming").absolutePath,
+            "shared_dir" to File(exchange, "Shared").absolutePath)
     }
 
     fun browserUrl(address: String): String {
