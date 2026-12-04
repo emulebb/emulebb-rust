@@ -1405,10 +1405,13 @@ def check_nightly_coordination(
     guard = next((step for step in jobs.get("prepare", {}).get("steps", [])
                   if step.get("name") == "Require an exclusively unpublished APK candidate request"), {})
     expected = "needs.prepare.outputs.should_build == 'true' && needs.verify-source.result == 'success'"
+    # GitHub validates the full reusable job graph's ceiling before applying guards.
+    caller_ceiling = {"contents": "write", "actions": "read", "packages": "write",
+                      "attestations": "write", "id-token": "write"}
     if (jobs.get("package", {}).get("if") != f"${{{{ !inputs.android_api28_candidate && {expected} }}}}"
             or apk.get("if") != f"${{{{ inputs.android_api28_candidate && {expected} }}}}"
             or apk.get("needs") != ["prepare", "verify-source"] or apk.get("uses") != "./.github/workflows/release.yml"
-            or apk.get("permissions") != {"contents": "read", "actions": "read"}
+            or apk.get("permissions") != caller_ceiling
             or apk.get("with") != {"release_version": "${{ needs.prepare.outputs.version }}",
                                   "source_ref": "${{ needs.prepare.outputs.sha }}", "channel": "nightly",
                                   "publish": False, "android_api28_candidate": True}
@@ -1418,7 +1421,7 @@ def check_nightly_coordination(
                 "EMULEBB_ANDROID_KEYSTORE_BASE64", "EMULEBB_ANDROID_KEY_ALIAS",
                 "EMULEBB_ANDROID_KEYSTORE_PASSWORD", "EMULEBB_ANDROID_KEY_PASSWORD",
             )}):
-        errors.append("Nightly API 28 APK qualification must use the isolated, unpublished read-only release call")
+        errors.append("Nightly API 28 APK qualification must use the isolated unpublished release call and exact reusable permission ceiling")
     return errors
 
 
@@ -1704,7 +1707,8 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     """Keep compile-only developer bundles source-bound and nightly-required."""
     text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8") \
         if workflow_text is None else workflow_text
-    jobs = yaml.safe_load(text).get("jobs", {})
+    workflow = yaml.safe_load(text)
+    jobs = workflow.get("jobs", {})
     android = jobs.get("android-package", {})
     assemble = jobs.get("assemble-candidate", {})
     errors = []
@@ -1751,7 +1755,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
                  if step.get("with", {}).get("pattern") == "emulebb-rust-android-developer-payload-*"]
     if len(downloads) != 1 or downloads[0].get("if") != "${{ inputs.channel == 'nightly' }}":
         errors.append("Candidate assembly must download Android developer bundles exactly for nightly")
-    authorities = yaml.safe_load(text).get("env", {})
+    authorities = workflow.get("env", {})
     for key in ("EMULEBB_RELEASE_VALIDATOR_REF", "EMULEBB_APK_BUILD_REF", "EMULEBB_APK_BUILD_TESTS_REF",
                 "EMULEBB_APK_API28_BUILD_REF", "EMULEBB_APK_API28_HARNESS_REF"):
         if re.fullmatch(r"[0-9a-f]{40}", str(authorities.get(key, ""))) is None:
@@ -1786,6 +1790,12 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     }:
         errors.append("Signed APK producer must expose exact package digests, upload ID and producing attempt")
     api28_assemble = jobs.get("assemble-android-api28-candidate", {})
+    for name in ("prepare", "verify-source", "android-package", "android-apk-package", "android-apk-admission",
+                 "android-apk-qualification", "assemble-android-api28-candidate"):
+        # A job's explicit permissions replace the workflow defaults.
+        permissions = jobs.get(name, {}).get("permissions", workflow.get("permissions"))
+        if permissions not in ({"contents": "read"}, {"contents": "read", "actions": "read"}):
+            errors.append(f"API 28 release job {name} must have only read-only contents and optional actions access")
     for job in (admission, qualify, assemble, api28_assemble):
         downloads = [step.get("with", {}) for step in job.get("steps", [])
                      if step.get("uses", "").startswith("actions/download-artifact@")]

@@ -21,6 +21,19 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
     def test_current_android_release_graph_passes_policy(self):
         self.assertEqual(POLICY.check_release_android_packages(self.text), [])
 
+    def test_api28_child_permissions_remain_read_only_under_the_caller_ceiling(self):
+        for job in ("prepare", "verify-source", "android-package", "android-apk-package", "android-apk-admission",
+                    "android-apk-qualification", "assemble-android-api28-candidate"):
+            with self.subTest(job=job):
+                workflow = deepcopy(self.workflow)
+                workflow["jobs"][job]["permissions"] = {"contents": "read", "packages": "write"}
+                errors = POLICY.check_release_android_packages(yaml.safe_dump(workflow))
+                self.assertTrue(any(f"API 28 release job {job} must have only read-only" in error for error in errors))
+        workflow = deepcopy(self.workflow)
+        workflow["permissions"]["contents"] = "write"
+        errors = POLICY.check_release_android_packages(yaml.safe_dump(workflow))
+        self.assertTrue(any("API 28 release job android-apk-package" in error for error in errors))
+
     def test_each_failed_prerequisite_remains_blocking_and_nightly_skip_is_not_success(self):
         # Mutate the actual workflow condition, rather than simulate an Actions runner.
         condition = self.jobs["assemble-candidate"]["if"]

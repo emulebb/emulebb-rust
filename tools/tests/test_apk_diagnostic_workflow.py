@@ -187,7 +187,18 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
         self.assertNotEqual(evaluate(self.workflow["concurrency"]["group"], requested), "rust-nightly")
         job = self.jobs["android-api28-candidate"]
         self.assertEqual(job["needs"], ["prepare", "verify-source"])
-        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
+        self.assertEqual(job["permissions"], self.jobs["package"]["permissions"])
+        release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        self.assertEqual(release["permissions"], {"contents": "read"})
+        levels = {"none": 0, "read": 1, "write": 2}
+        for child in release["jobs"].values():
+            for scope, level in child.get("permissions", release["permissions"]).items():
+                self.assertGreaterEqual(levels[job["permissions"].get(scope, "none")], levels[level])
+        for name in ("verify-source", "android-package", "android-apk-package", "android-apk-admission",
+                     "android-apk-qualification", "assemble-android-api28-candidate"):
+            permissions = release["jobs"][name].get("permissions", release["permissions"])
+            self.assertTrue(set(permissions) <= {"contents", "actions"})
+            self.assertTrue(all(level == "read" for level in permissions.values()))
         self.assertIs(job["with"]["publish"], False)
         self.assertIs(job["with"]["android_api28_candidate"], True)
         gate = self.jobs["prepare"]["steps"][0]

@@ -615,6 +615,20 @@ class TestNightlyCoordination(unittest.TestCase):
     def test_current_workflow_selects_one_daily_green_main_nightly(self) -> None:
         self.assertEqual(CHECKER.check_nightly_coordination(), [])
 
+    def test_api28_requires_exact_caller_permission_ceiling(self) -> None:
+        import yaml
+
+        workflow = yaml.safe_load((CHECKER.ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8"))
+        permissions = workflow["jobs"]["android-api28-candidate"]["permissions"]
+        for scope, access in (("packages", "read"), ("actions", "write"), ("issues", "write")):
+            with self.subTest(scope=scope):
+                original = permissions.copy()
+                permissions[scope] = access
+                errors = CHECKER.check_nightly_coordination(workflow_text=yaml.safe_dump(workflow))
+                self.assertTrue(any("exact reusable permission ceiling" in error for error in errors))
+                permissions.clear()
+                permissions.update(original)
+
     def test_rejects_unwired_or_unbounded_nightly_coordination(self) -> None:
         errors = CHECKER.check_nightly_coordination(
             workflow_text="name: Nightly\n",

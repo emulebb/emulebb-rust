@@ -169,9 +169,14 @@ jobs:
     needs: [prepare, verify-source]
     if: ${{ inputs.android_api28_candidate && needs.prepare.outputs.should_build == 'true' && needs.verify-source.result == 'success' }}
     uses: ./.github/workflows/release.yml
+    # GitHub validates every reusable child job's permission ceiling before
+    # evaluating job guards. release.yml still supplies read-only job defaults.
     permissions:
-      contents: read
+      contents: write
       actions: read
+      packages: write
+      attestations: write
+      id-token: write
     with:
       release_version: ${{ needs.prepare.outputs.version }}
       source_ref: ${{ needs.prepare.outputs.sha }}
