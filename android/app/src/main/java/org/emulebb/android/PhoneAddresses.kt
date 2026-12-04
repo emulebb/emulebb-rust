@@ -5,6 +5,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import android.os.Handler
 
 /** Read-only addresses from Android's current network inventory. */
@@ -43,7 +44,17 @@ internal class PhoneAddresses(
             }
         }
         callback = listener
-        connectivity.registerNetworkCallback(NetworkRequest.Builder().clearCapabilities().build(), listener, handler)
+        val request = NetworkRequest.Builder().apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                clearCapabilities()
+            } else {
+                // WHY: Older builders start with these capabilities and cannot clear them as a group.
+                removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+                removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            }
+        }
+        connectivity.registerNetworkCallback(request.build(), listener, handler)
         refresh()
     }
 

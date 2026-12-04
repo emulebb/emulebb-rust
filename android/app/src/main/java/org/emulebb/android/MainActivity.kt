@@ -227,13 +227,17 @@ class MainActivity : Activity() {
         label("Share version, service and Android details with recent app and daemon logs. The ZIP includes only share-safe log fields.")
         shareDiagnostics = button("Share diagnostics", R.id.share_diagnostics) { shareDiagnosticReport() }
         label("Client settings, sharing, transfers and diagnostics are available in the WebUI. Copy the API key into its sign-in screen.")
-        label("Continuous operation uses battery and network traffic. All-files access is required; notifications and battery exemption are recommended.")
+        val storageNote = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "All-files access is required."
+            else "This version uses app-managed storage."
+        label("Continuous operation uses battery and network traffic. $storageNote Notifications and battery exemption are recommended.")
         val scroll = ScrollView(this).apply { addView(panel) }
-        window.setDecorFitsSystemWindows(false)
-        scroll.setOnApplyWindowInsetsListener { view, insets ->
-            val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            scroll.setOnApplyWindowInsetsListener { view, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
         }
         setContentView(scroll)
         scroll.requestApplyInsets()
