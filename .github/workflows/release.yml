@@ -76,12 +76,12 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:815088214f406e5252557dff0373b530c6dc87d1b8bc3f977a7738f321adfe0f
-  EMULEBB_BUILD_TESTS_REF: 1c7518b771d8447d29ce190b2c552ee0dd36857d
-  EMULEBB_TOOLING_REF: 6a5bc2e484f4faab08d0bd32d7b5949d534f5868
+  EMULEBB_BUILD_TESTS_REF: b6deea66b0a691b0255fe1a2267c44daa58db559
+  EMULEBB_TOOLING_REF: 45aca2a04704af26ddbbb30807a9f9a7e4d11a06
   # The signed APK producer assembles its runtime proofs from its own checkout.
-  EMULEBB_RELEASE_VALIDATOR_REF: 527773377da0923aa9669cf3e1ad0b3d7f0fad0e
+  EMULEBB_RELEASE_VALIDATOR_REF: 13087574288362d5b4a6a8736305e0838fd9d51e
   EMULEBB_APK_BUILD_REF: fe1a4dea46c60768c90341d448d57078a31b26c8
-  EMULEBB_APK_BUILD_TESTS_REF: d45cd2122d178874d2992665bfd61e02454773ed
+  EMULEBB_APK_BUILD_TESTS_REF: b6deea66b0a691b0255fe1a2267c44daa58db559
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
@@ -1244,6 +1244,8 @@ jobs:
       version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ inputs.channel || 'candidate' }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
+      harness_ref: b6deea66b0a691b0255fe1a2267c44daa58db559
+      tooling_ref: 45aca2a04704af26ddbbb30807a9f9a7e4d11a06
       allow_failure: true
 
   assemble-candidate:
@@ -1475,13 +1477,13 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions) }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@527773377da0923aa9669cf3e1ad0b3d7f0fad0e
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@13087574288362d5b4a6a8736305e0838fd9d51e
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 527773377da0923aa9669cf3e1ad0b3d7f0fad0e
+      builder_ref: 13087574288362d5b4a6a8736305e0838fd9d51e
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1490,14 +1492,14 @@ jobs:
     name: Qualify NAS Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@527773377da0923aa9669cf3e1ad0b3d7f0fad0e
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@13087574288362d5b4a6a8736305e0838fd9d51e
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 527773377da0923aa9669cf3e1ad0b3d7f0fad0e
-      harness_ref: 1c7518b771d8447d29ce190b2c552ee0dd36857d
+      builder_ref: 13087574288362d5b4a6a8736305e0838fd9d51e
+      harness_ref: b6deea66b0a691b0255fe1a2267c44daa58db559
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1506,14 +1508,14 @@ jobs:
     name: Qualify Scoop on native Windows x64 and ARM64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@527773377da0923aa9669cf3e1ad0b3d7f0fad0e
+    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@13087574288362d5b4a6a8736305e0838fd9d51e
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 527773377da0923aa9669cf3e1ad0b3d7f0fad0e
-      harness_ref: 1c7518b771d8447d29ce190b2c552ee0dd36857d
+      builder_ref: 13087574288362d5b4a6a8736305e0838fd9d51e
+      harness_ref: b6deea66b0a691b0255fe1a2267c44daa58db559
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
