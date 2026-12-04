@@ -119,6 +119,11 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertIn("!cancelled()", seal["if"])
         self.assertNotIn("needs.optional-distributions.result", seal["if"])
         self.assertNotIn("needs.optional-fedora.result", seal["if"])
+        for pattern in ("emulebb-rust-qualified-fedora-*", "emulebb-rust-qualified-distro-*"):
+            download = next(step for step in seal["steps"] if step.get("with", {}).get("pattern") == pattern)
+            self.assertTrue(download["with"]["merge-multiple"])
+            self.assertTrue(download["with"]["path"].endswith("/qualified-distributions"))
+            self.assertNotIn("continue-on-error", download)
         self.assertIn("inputs.channel == 'nightly' && needs.seal-distributions.result == 'success'",
                       release["publish-image"]["if"])
         self.assertEqual(set(release["image-candidate"]["needs"]), {"prepare", "native-package", "musl-package"})

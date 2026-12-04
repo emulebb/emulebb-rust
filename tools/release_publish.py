@@ -386,8 +386,14 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
 
     distributions = data.get("optionalDistributions", {})
     optional_downloads = {
+        "alpine-x86_64": (("Alpine x86_64 · guest smoke", stem + "linux-x86_64-alpine.apk"),),
+        "alpine-aarch64": (("Alpine aarch64 · guest smoke", stem + "linux-aarch64-alpine.apk"),),
+        "arch": (("Arch Linux x86_64 · guest smoke", stem + "linux-x86_64-arch.pkg.tar.zst"),),
+        "arch-arm": (("Arch Linux ARM aarch64 · guest smoke", stem + "linux-aarch64-arch.pkg.tar.zst"),),
         "fedora": (("Fedora x86_64", stem + "linux-x86_64.rpm"),
                    ("Fedora aarch64", stem + "linux-aarch64.rpm")),
+        "fedora-x86_64": (("Fedora x86_64", stem + "linux-x86_64.rpm"),),
+        "fedora-aarch64": (("Fedora aarch64", stem + "linux-aarch64.rpm"),),
         "macos-universal2": (("macOS Universal2 · Intel and Apple Silicon", stem + "macos-universal2.dmg"),),
         "nas": (("NAS · Docker Compose", stem + "nas-compose.zip"),),
         "openwrt": (("OpenWrt x86_64 · guest smoke", stem + "linux-x86_64-openwrt.apk"),),
@@ -399,7 +405,14 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             for label, name in downloads:
                 if name not in names:
                     raise RuntimeError(f"Verified optional distribution is missing its download: {name}")
-                groups.setdefault("Additional packages", []).append((label, link(name)))
+                download = link(name)
+                if lane in {"alpine-x86_64", "alpine-aarch64"}:
+                    key = f"emulebb-rust-{lane}.rsa.pub"
+                    if key not in names:
+                        raise RuntimeError(f"Verified optional distribution is missing its signing key: {key}")
+                    download += " · " + link(key, "APK signing key")
+                    payloads.add(key)
+                groups.setdefault("Additional packages", []).append((label, download))
                 payloads.add(name)
 
     lines = ["<!-- emulebb-release-downloads:start -->", "## Downloads", ""]

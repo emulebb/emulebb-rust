@@ -78,7 +78,7 @@ env:
   EMULEBB_BUILD_TESTS_REF: 1c7518b771d8447d29ce190b2c552ee0dd36857d
   EMULEBB_TOOLING_REF: 6a5bc2e484f4faab08d0bd32d7b5949d534f5868
   # The signed APK producer assembles its runtime proofs from its own checkout.
-  EMULEBB_RELEASE_VALIDATOR_REF: 836350daa5fc295e198a45f3b4fa1a7c4e84fa8b
+  EMULEBB_RELEASE_VALIDATOR_REF: 527773377da0923aa9669cf3e1ad0b3d7f0fad0e
   EMULEBB_APK_BUILD_REF: 55e972b473eeeb91214c03d4c22a055f60aa8ea8
   EMULEBB_APK_BUILD_TESTS_REF: 1c7518b771d8447d29ce190b2c552ee0dd36857d
   EMULEBB_APK_API28_BUILD_REF: fe1a4dea46c60768c90341d448d57078a31b26c8
@@ -1478,13 +1478,13 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions) }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@836350daa5fc295e198a45f3b4fa1a7c4e84fa8b
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@527773377da0923aa9669cf3e1ad0b3d7f0fad0e
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 836350daa5fc295e198a45f3b4fa1a7c4e84fa8b
+      builder_ref: 527773377da0923aa9669cf3e1ad0b3d7f0fad0e
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1528,19 +1528,18 @@ jobs:
           artifact-ids: ${{ needs.assemble-candidate.outputs.artifact_id }}
           path: ${{ runner.temp }}/emulebb-rust-out/base-candidate
       - *candidate-archives
+      # Each uploaded archive contains its own lane directory, including a single match.
       - name: Download independently qualified Fedora artifacts
-        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: emulebb-rust-qualified-fedora-*
           merge-multiple: true
-          path: ${{ runner.temp }}/emulebb-rust-out/qualified-distributions/fedora
-      - name: Download qualified distribution bundles individually
-        continue-on-error: true
+          path: ${{ runner.temp }}/emulebb-rust-out/qualified-distributions
+      - name: Download qualified distribution bundles
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: emulebb-rust-qualified-distro-*
-          merge-multiple: false
+          merge-multiple: true
           path: ${{ runner.temp }}/emulebb-rust-out/qualified-distributions
       - name: Admit exact passing packages before sealing the release
         id: candidate

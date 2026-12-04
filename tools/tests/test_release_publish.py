@@ -566,12 +566,13 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
 
     def test_qualified_extra_packages_are_direct_release_downloads(self) -> None:
-        suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "macos-universal2.dmg", "linux-aarch64-openwrt.apk",
-                    "scoop.json")
+        suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "linux-x86_64-arch.pkg.tar.zst",
+                    "linux-aarch64-alpine.apk", "macos-universal2.dmg", "linux-aarch64-openwrt.apk", "scoop.json")
         data = self.inventory(suffixes)
         data.update(channel="nightly", optionalDistributions={
-            "fedora": {}, "macos-universal2": {}, "openwrt-arm64": {}, "scoop": {},
+            "alpine-aarch64": {}, "arch": {}, "fedora": {}, "macos-universal2": {}, "openwrt-arm64": {}, "scoop": {},
         })
+        data["artifacts"].append({"name": "emulebb-rust-alpine-aarch64.rsa.pub"})
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
         self.assertIn("### Additional packages", rendered)
         self.assertIn("[Additional packages](#additional-packages)", rendered)
@@ -580,9 +581,21 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         for suffix in suffixes:
             self.assertEqual(rendered.count(f"/emulebb-rust-v{self.version}-{suffix})"), 1)
         self.assertNotIn("nas-compose.zip", rendered)
+        self.assertEqual(rendered.count("/emulebb-rust-alpine-aarch64.rsa.pub)"), 1)
         data["artifacts"].pop()
+        with self.assertRaisesRegex(RuntimeError, "missing its signing key"):
+            PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        data["artifacts"].append({"name": "emulebb-rust-alpine-aarch64.rsa.pub"})
+        data["artifacts"].pop(-2)
         with self.assertRaisesRegex(RuntimeError, "missing its download"):
             PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+
+    def test_one_qualified_fedora_architecture_can_publish_independently(self) -> None:
+        data = self.inventory(("linux-aarch64.rpm",))
+        data.update(channel="nightly", optionalDistributions={"fedora-aarch64": {}})
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        self.assertIn("Fedora aarch64", rendered)
+        self.assertNotIn("Fedora x86_64", rendered)
 
     def test_unpublished_candidate_uses_exact_local_urls_without_hosted_provenance(self) -> None:
         data = self.inventory(("windows-x64.zip", "android-universal.apk", "ubuntu-multiarch.oci.tar"))
