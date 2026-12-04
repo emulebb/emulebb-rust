@@ -727,6 +727,21 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             self.assertEqual((notes.read_bytes(), (root / "SHA256SUMS").read_bytes()), finalized)
             self.assertEqual(notes.read_text(encoding="utf-8").count("## Downloads\n"), 1)
 
+    def test_summary_reports_included_and_omitted_optional_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            summary = Path(temporary) / "summary.md"
+            PUBLISH.write_distribution_summary(summary, {
+                "nas": "admitted",
+                "scoop": "Wrong file <digest>|ABI\nAdditional detail",
+                "openwrt": "no qualified artifacts",
+                "fedora": "no qualified artifacts",
+            })
+            content = summary.read_text(encoding="utf-8")
+            self.assertIn("| nas | Included |", content)
+            self.assertIn("| scoop | Omitted | Wrong file &lt;digest&gt;&#124;ABI Additional detail |", content)
+            self.assertIn("| openwrt | Omitted | No passing bundle was retained.", content)
+            self.assertNotIn("| fedora |", content)
+
     def test_extension_uses_exact_base_and_exposes_only_a_successful_final_candidate(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import html
 import importlib
 import os
 import hashlib
@@ -542,8 +543,9 @@ def release_finalization_lock(release_dir: Path):
 
 def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
                                qualified_distributions_dir: Path | None = None,
-                               base_manifest_sha256: str | None = None) -> None:
+                               base_manifest_sha256: str | None = None) -> dict[str, str]:
     """Serialize validation, final public-byte changes, candidate creation and recovery."""
+    result = {}
     with release_finalization_lock(release_dir):
         if qualified_distributions_dir is not None:
             if owner.candidate_path(release_dir, context).exists():
@@ -556,11 +558,12 @@ def finalize_release_candidate(owner, *, release_dir: Path, context, archives_di
         _finalize_release_candidate(
             owner, release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity,
         )
+    return result
 
 
 def extend_release_candidate(owner, *, base_release_dir: Path, base_manifest_sha256: str,
                              qualified_distributions_dir: Path, release_dir: Path, context,
-                             archives_dir: Path, archive_identity) -> None:
+                             archives_dir: Path, archive_identity) -> dict[str, str]:
     """Verify and extend a private copy of the base candidate before publication."""
     if SHA256_RE.fullmatch(base_manifest_sha256) is None:
         raise RuntimeError("Release extension requires the exact base candidate manifest SHA-256")
@@ -582,12 +585,34 @@ def extend_release_candidate(owner, *, base_release_dir: Path, base_manifest_sha
             owner.verify_candidate(release_dir=staged, context=context, archives_dir=archives_dir,
                                    archive_identity=archive_identity)
             manifest.unlink()
-            finalize_release_candidate(
+            result = finalize_release_candidate(
                 owner, release_dir=staged, context=context, archives_dir=archives_dir,
                 archive_identity=archive_identity, qualified_distributions_dir=qualified_distributions_dir,
                 base_manifest_sha256=base_manifest_sha256,
             )
             staged.rename(release_dir)
+    return result
+
+
+def write_distribution_summary(path: Path, results: dict[str, str]) -> None:
+    """Report the actual admission outcomes after the candidate has been sealed."""
+    lines = ["## Nightly package qualification", "",
+             "| Package lane | Outcome | Evidence |", "| --- | --- | --- |"]
+    for lane, result in sorted(results.items()):
+        if lane == "fedora" and result == "no qualified artifacts":
+            # Current Nightly qualifies the two Fedora architectures separately.
+            continue
+        if result == "admitted":
+            outcome, detail = "Included", "Exact package and required runtime proofs verified"
+        elif result == "no qualified artifacts":
+            outcome, detail = "Omitted", "No passing bundle was retained. See the lane job for its result."
+        else:
+            outcome = "Omitted"
+            detail = html.escape(" ".join(result.split())).replace("|", "&#124;")
+        lines.append(f"| {lane} | {outcome} | {detail} |")
+    lines.extend(("", "Homebrew, AUR, WinGet, Chocolatey, and F-Droid have separate catalog qualification.", ""))
+    with path.open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write("\n".join(lines) + "\n")
 
 
 def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity) -> None:
@@ -872,6 +897,7 @@ def build_parser() -> argparse.ArgumentParser:
             candidate.add_argument("--base-release-dir", required=True, type=Path)
             candidate.add_argument("--base-manifest-sha256", required=True)
             candidate.add_argument("--qualified-distributions-dir", required=True, type=Path)
+            candidate.add_argument("--summary-output", type=Path)
         if command == "publish-images":
             candidate.add_argument("--assembled-candidate-sha256", required=True)
         if command == "release-assets":
@@ -947,12 +973,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 finalize_release_candidate(owner, **common)
                 data = json.loads(path.read_text(encoding="utf-8"))
             elif args.command == "extend-candidate":
-                extend_release_candidate(
+                results = extend_release_candidate(
                     owner, **common, base_release_dir=args.base_release_dir,
                     base_manifest_sha256=args.base_manifest_sha256,
                     qualified_distributions_dir=args.qualified_distributions_dir.resolve(),
                 )
                 data = json.loads(path.read_text(encoding="utf-8"))
+                if args.summary_output is not None:
+                    write_distribution_summary(args.summary_output, results)
             else:
                 data = owner.verify_candidate(**common)
         else:

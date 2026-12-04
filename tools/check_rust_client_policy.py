@@ -1946,7 +1946,7 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "assemble-emulebb-rust-release-ci": "verified release assembly",
         "native-package-smoke:": "isolated package lifecycle job",
         "needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]": "base candidate dependency on native lifecycle and nightly Android evidence",
-        "needs: [prepare, assemble-candidate, optional-distributions, optional-fedora]": "sealing waits for optional qualification",
+        "needs: [prepare, assemble-candidate, optional-distributions, optional-fedora, optional-nas, optional-scoop]": "sealing waits for optional qualification",
         "python -B emulebb-rust/tools/release_publish.py extend-candidate": "sealing independently verifies and extends the exact base candidate",
         "assemble-candidate:": "non-publishing candidate assembly job",
         "ref: ${{ github.workflow_sha }}": "trusted release-control checkout",

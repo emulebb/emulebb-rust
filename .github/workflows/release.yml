@@ -1472,7 +1472,7 @@ jobs:
   optional-distributions:
     name: Qualify optional packages from the exact base Nightly
     needs: [prepare, assemble-candidate]
-    if: >-
+    if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions) }}
     uses: emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@527773377da0923aa9669cf3e1ad0b3d7f0fad0e
@@ -1486,9 +1486,41 @@ jobs:
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
 
+  optional-nas:
+    name: Qualify NAS Compose on native amd64 and arm64
+    needs: [prepare, assemble-candidate]
+    if: *prepublication-optional-condition
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@527773377da0923aa9669cf3e1ad0b3d7f0fad0e
+    permissions:
+      contents: read
+      actions: read
+    with:
+      release_version: ${{ needs.prepare.outputs.release_version }}
+      builder_ref: 527773377da0923aa9669cf3e1ad0b3d7f0fad0e
+      harness_ref: 1c7518b771d8447d29ce190b2c552ee0dd36857d
+      base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
+      base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
+      base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
+
+  optional-scoop:
+    name: Qualify Scoop on native Windows x64 and ARM64
+    needs: [prepare, assemble-candidate]
+    if: *prepublication-optional-condition
+    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@527773377da0923aa9669cf3e1ad0b3d7f0fad0e
+    permissions:
+      contents: read
+      actions: read
+    with:
+      release_version: ${{ needs.prepare.outputs.release_version }}
+      builder_ref: 527773377da0923aa9669cf3e1ad0b3d7f0fad0e
+      harness_ref: 1c7518b771d8447d29ce190b2c552ee0dd36857d
+      base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
+      base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
+      base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
+
   seal-distributions:
     name: Seal base candidate and qualified optional packages
-    needs: [prepare, assemble-candidate, optional-distributions, optional-fedora]
+    needs: [prepare, assemble-candidate, optional-distributions, optional-fedora, optional-nas, optional-scoop]
     # An individual optional job may fail after other lanes have retained proof.
     if: >-
       ${{ !cancelled() && needs.prepare.result == 'success' &&
@@ -1551,7 +1583,7 @@ jobs:
             --release-dir "$OUTPUT_ROOT/release/rust-v$RELEASE_VERSION" --archives-dir "$OUTPUT_ROOT/artifacts" \
             --build-repo emulebb-build --producer-build-repo emulebb-image-build \
             --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests \
-            --github-output "$GITHUB_OUTPUT"
+            --github-output "$GITHUB_OUTPUT" --summary-output "$GITHUB_STEP_SUMMARY"
       - name: Retain the exact public release candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
