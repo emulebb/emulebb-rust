@@ -33,8 +33,6 @@ class TestPlatformGraph(unittest.TestCase):
             "version": "${{ needs.prepare.outputs.release_version }}",
             "channel": "${{ inputs.channel || 'candidate' }}",
             "source_sha": "${{ needs.prepare.outputs.source_sha }}",
-            "harness_ref": release["env"]["EMULEBB_BUILD_TESTS_REF"],
-            "tooling_ref": release["env"]["EMULEBB_TOOLING_REF"],
             "allow_failure": True,
         })
         self.assertEqual(job["env"]["EXPECTED_SOURCE_SHA"], "${{ inputs.source_sha || github.workflow_sha }}")
@@ -42,7 +40,7 @@ class TestPlatformGraph(unittest.TestCase):
         checkouts = {step["with"]["path"]: step["with"] for step in job["steps"]
                      if step.get("uses", "").startswith("actions/checkout@")}
         self.assertEqual(checkouts["rust"], {
-            "path": "rust", "ref": "${{ env.EXPECTED_SOURCE_SHA }}", "persist-credentials": False,
+            "path": "rust", "ref": "${{ github.workflow_sha }}", "persist-credentials": False,
         })
         for path, repo, pin in (
             ("builder", "emulebb-build", None),
@@ -50,12 +48,7 @@ class TestPlatformGraph(unittest.TestCase):
             ("tooling", "emulebb-tooling", "EMULEBB_TOOLING_REF"),
         ):
             with self.subTest(path=path):
-                if path == "harness":
-                    revision = "${{ inputs.harness_ref || '1c7518b771d8447d29ce190b2c552ee0dd36857d' }}"
-                elif path == "tooling":
-                    revision = "${{ inputs.tooling_ref || '6a5bc2e484f4faab08d0bd32d7b5949d534f5868' }}"
-                else:
-                    revision = release["env"][pin] if pin else "e80f23dc347bdcf1070f9b74e83be53ea21e95f2"
+                revision = release["env"][pin] if pin else "e80f23dc347bdcf1070f9b74e83be53ea21e95f2"
                 self.assertEqual(checkouts[path], {
                     "path": path, "repository": f"emulebb/{repo}",
                     "ref": revision, "persist-credentials": False,

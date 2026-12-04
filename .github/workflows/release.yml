@@ -77,7 +77,7 @@ env:
   EMULEBB_BUILD_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:815088214f406e5252557dff0373b530c6dc87d1b8bc3f977a7738f321adfe0f
   EMULEBB_BUILD_TESTS_REF: 6826b1de52941baf5a1f944ab4c88e9e9f6a0535
-  EMULEBB_TOOLING_REF: ecb355f94ca2c4ed4a270b92fc1f430f9c0789b6
+  EMULEBB_TOOLING_REF: 459f0d74dfc02c3735d388b9475a1471495d0a9c
   # The signed APK producer assembles its runtime proofs from its own checkout.
   EMULEBB_RELEASE_VALIDATOR_REF: ff2b500d16ba261a1e091b3e2f579a1faa634f09
   EMULEBB_APK_BUILD_REF: fe1a4dea46c60768c90341d448d57078a31b26c8
@@ -244,14 +244,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ needs.prepare.outputs.apk_build_ref }}
+          ref: ${{ env.EMULEBB_APK_BUILD_REF }}
           path: .ci/emulebb-apk-builder
           persist-credentials: false
       - name: Checkout the signed APK Harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ needs.prepare.outputs.apk_harness_ref }}
+          ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
           path: .ci/emulebb-apk-harness
           persist-credentials: false
       - name: Checkout the release validator
@@ -796,7 +796,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ needs.prepare.outputs.apk_build_ref }}
+          ref: ${{ env.EMULEBB_APK_BUILD_REF }}
           path: .ci/emulebb-build
           persist-credentials: false
       - &apk-checkout-tooling
@@ -920,7 +920,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ needs.prepare.outputs.apk_harness_ref }}
+          ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
           path: .ci/emulebb-build-tests
           persist-credentials: false
       - *apk-python
@@ -1244,8 +1244,6 @@ jobs:
       version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ inputs.channel || 'candidate' }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
-      harness_ref: 6826b1de52941baf5a1f944ab4c88e9e9f6a0535
-      tooling_ref: ecb355f94ca2c4ed4a270b92fc1f430f9c0789b6
       allow_failure: true
 
   assemble-candidate:

@@ -1327,8 +1327,6 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                "path": path, "persist-credentials": False}
         for path, (repo, pin) in repositories.items()
     }
-    expected_checkouts[".ci/emulebb-apk-builder"]["ref"] = "${{ needs.prepare.outputs.apk_build_ref }}"
-    expected_checkouts[".ci/emulebb-apk-harness"]["ref"] = "${{ needs.prepare.outputs.apk_harness_ref }}"
     if checkout_refs != expected_checkouts:
         errors.append("Release input preflight must check out the exact native and signed APK source roles")
     commands = [step.get("run", "") for step in steps]
@@ -1781,7 +1779,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     }
     if checkout_refs != {
         ".ci/release-control": {"ref": "${{ github.workflow_sha }}", "path": ".ci/release-control", "persist-credentials": False},
-        ".ci/emulebb-build-tests": {"repository": "emulebb/emulebb-build-tests", "ref": "${{ needs.prepare.outputs.apk_harness_ref }}",
+        ".ci/emulebb-build-tests": {"repository": "emulebb/emulebb-build-tests", "ref": "${{ env.EMULEBB_APK_BUILD_TESTS_REF }}",
                                     "path": ".ci/emulebb-build-tests", "persist-credentials": False},
     }:
         errors.append("APK admission must use the exact clean release-control and pinned runtime Harness checkouts")
