@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import html
 import importlib
 import os
 import hashlib
@@ -302,13 +303,15 @@ def candidate_owner(args: argparse.Namespace):
 
 def candidate_context(args: argparse.Namespace, owner):
     apk = {}
+    if args.apk_universal_api28 not in {"true", "false"} or (args.apk_universal_api28 == "true" and args.channel != "nightly"):
+        raise RuntimeError("API 28 APK candidate mode requires a Nightly release")
     if args.channel == "nightly":
         if not all((args.apk_build_ref, args.apk_harness_ref, args.apk_signer_sha256, args.apk_harness_repo, args.apk_version_code)):
             raise RuntimeError("Nightly APK validation requires explicit source, signer, version code and Harness authorities")
         harness = checked_checkout(args.apk_harness_repo, args.apk_harness_ref, label="APK Harness")
         apk = {"apk_sources": owner.ApkSourceContext(args.apk_build_ref, args.apk_harness_ref),
                "apk_signer_sha256": args.apk_signer_sha256, "apk_harness_root": harness,
-               "apk_version_code": args.apk_version_code}
+               "apk_version_code": args.apk_version_code, "apk_universal_api28": args.apk_universal_api28 == "true"}
     return owner.CandidateContext(
         version=args.release_version, channel=args.channel,
         source={"emulebbRust": args.source_sha, "emulebbBuild": args.emulebb_build_ref,
@@ -376,7 +379,9 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     apk = stem + "android-universal.apk"
     if apk in names:
         apk_heading = native_heading if nightly else "Android application"
-        groups.setdefault(apk_heading, []).append(("Android 12+ · ARM64 and x86_64", link(apk, "Signed universal APK")))
+        apk_platform = ("Android 9+ · ARMv7, ARM64 and x86_64" if data.get("apkUniversalApi28") is True
+                        else "Android 12+ · ARM64 and x86_64")
+        groups.setdefault(apk_heading, []).append((apk_platform, link(apk, "Signed universal APK")))
         payloads.add(apk)
     native_archive = re.compile(re.escape(stem) + r"android-([a-z0-9_]+(?:-[a-z0-9_]+)*)\.tar\.zst")
     android = [(match[1], name) for name in sorted(names) if (match := native_archive.fullmatch(name))]
@@ -386,17 +391,33 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
 
     distributions = data.get("optionalDistributions", {})
     optional_downloads = {
+        "alpine-x86_64": (("Alpine x86_64 · guest smoke", stem + "linux-x86_64-alpine.apk"),),
+        "alpine-aarch64": (("Alpine aarch64 · guest smoke", stem + "linux-aarch64-alpine.apk"),),
+        "arch": (("Arch Linux x86_64 · guest smoke", stem + "linux-x86_64-arch.pkg.tar.zst"),),
+        "arch-arm": (("Arch Linux ARM aarch64 · guest smoke", stem + "linux-aarch64-arch.pkg.tar.zst"),),
         "fedora": (("Fedora x86_64", stem + "linux-x86_64.rpm"),
                    ("Fedora aarch64", stem + "linux-aarch64.rpm")),
-        "nas": (("NAS · Docker Compose", stem + "nas-compose.zip"),),
-        "scoop": (("Windows · Scoop", stem + "scoop.json"),),
+        "fedora-x86_64": (("Fedora x86_64", stem + "linux-x86_64.rpm"),),
+        "fedora-aarch64": (("Fedora aarch64", stem + "linux-aarch64.rpm"),),
+        "macos-universal2": (("macOS Universal2 · Intel and Apple Silicon", stem + "macos-universal2.dmg"),),
+        "nas": (("Generic NAS · Docker Compose · native amd64 and arm64 smoke", stem + "nas-compose.zip"),),
+        "openwrt": (("OpenWrt x86_64 · guest smoke", stem + "linux-x86_64-openwrt.apk"),),
+        "openwrt-arm64": (("OpenWrt aarch64 · guest smoke", stem + "linux-aarch64-openwrt.apk"),),
+        "scoop": (("Windows · Scoop · x64 and ARM64 clean install and lifecycle smoke", stem + "scoop.json"),),
     }
     for lane, downloads in optional_downloads.items():
         if lane in distributions:
             for label, name in downloads:
                 if name not in names:
                     raise RuntimeError(f"Verified optional distribution is missing its download: {name}")
-                groups.setdefault("Additional packages", []).append((label, link(name)))
+                download = link(name)
+                if lane in {"alpine-x86_64", "alpine-aarch64"}:
+                    key = f"emulebb-rust-{lane}.rsa.pub"
+                    if key not in names:
+                        raise RuntimeError(f"Verified optional distribution is missing its signing key: {key}")
+                    download += " · " + link(key, "APK signing key")
+                    payloads.add(key)
+                groups.setdefault("Additional packages", []).append((label, download))
                 payloads.add(name)
 
     lines = ["<!-- emulebb-release-downloads:start -->", "## Downloads", ""]
@@ -436,8 +457,13 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             lines.extend(f"| {platform} | {downloads} |" for platform, downloads in rows)
             lines.append("")
             if nightly and heading == native_heading and apk in names:
+                if data.get("apkUniversalApi28") is True:
+                    lines.append("The signed APK passed fresh-profile x86_64 emulator qualification on APIs 28–37. "
+                                 "ARMv7 and ARM64 libraries passed static checks.")
+                else:
+                    lines.append("The Android APK passed emulator runtime qualification.")
                 lines.extend((
-                    "The Android APK passed emulator runtime qualification. Start its foreground service manually, including after reboot. "
+                    "Start its foreground service manually, including after reboot. "
                     f"See the [Android installation guide]({docs}GUIDE-DOWNLOADS-PLATFORMS/#android-application).",
                     "",
                 ))
@@ -455,14 +481,8 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         lines.append("")
     if nightly:
         build_run = f"https://github.com/{repository}/actions/runs/{workflow['runId']}#artifacts"
-        candidates = ["WinGet", "Chocolatey", "Arch", "Alpine", "OpenWrt", "Universal2", "F-Droid"]
-        candidates.extend(label for lane, label in (("scoop", "Scoop"), ("fedora", "Fedora RPM"), ("nas", "NAS"))
-                          if lane not in distributions)
         lines.extend((
-            "### Optional GitHub builds", "",
-            "| Packages | GitHub Actions downloads |", "|---|---|",
-            f"| {', '.join(candidates)} | [Build artifacts for this nightly]({build_run}) |",
-            "", "Successful candidate builds appear after the release is published. GitHub Actions artifacts expire.", "",
+            f"[Build and qualification logs]({build_run})", "",
         ))
 
     lines.extend(("### Verification and supporting files", ""))
@@ -522,20 +542,77 @@ def release_finalization_lock(release_dir: Path):
 
 
 def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
-                               qualified_distributions_dir: Path | None = None) -> None:
+                               qualified_distributions_dir: Path | None = None,
+                               base_manifest_sha256: str | None = None) -> dict[str, str]:
     """Serialize validation, final public-byte changes, candidate creation and recovery."""
+    result = {}
     with release_finalization_lock(release_dir):
         if qualified_distributions_dir is not None:
             if owner.candidate_path(release_dir, context).exists():
                 raise RuntimeError("Candidate manifest already exists and cannot be rewritten")
             if not qualified_distributions_dir.is_dir() or qualified_distributions_dir.is_relative_to(release_dir):
                 raise RuntimeError("Qualified distributions need a separate staged evidence directory")
-            print(json.dumps({"optionalDistributions": owner.admit_optional_distributions(
-                release_dir, qualified_distributions_dir, context,
-            )}, sort_keys=True))
+            options = {} if base_manifest_sha256 is None else {"base_manifest_sha256": base_manifest_sha256}
+            result = owner.admit_optional_distributions(release_dir, qualified_distributions_dir, context, **options)
+            print(json.dumps({"optionalDistributions": result}, sort_keys=True))
         _finalize_release_candidate(
             owner, release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity,
         )
+    return result
+
+
+def extend_release_candidate(owner, *, base_release_dir: Path, base_manifest_sha256: str,
+                             qualified_distributions_dir: Path, release_dir: Path, context,
+                             archives_dir: Path, archive_identity) -> dict[str, str]:
+    """Verify and extend a private copy of the base candidate before publication."""
+    if SHA256_RE.fullmatch(base_manifest_sha256) is None:
+        raise RuntimeError("Release extension requires the exact base candidate manifest SHA-256")
+    if base_release_dir.is_symlink() or not base_release_dir.is_dir():
+        raise RuntimeError("Release extension requires a real base candidate directory")
+    base_release_dir = base_release_dir.resolve()
+    if release_dir.resolve().is_relative_to(base_release_dir):
+        raise RuntimeError("Final candidate output must be outside the base candidate directory")
+    release_dir.parent.mkdir(parents=True, exist_ok=True)
+    with release_finalization_lock(release_dir):
+        if release_dir.exists() or release_dir.is_symlink():
+            raise RuntimeError("Final candidate output already exists")
+        with tempfile.TemporaryDirectory(prefix=".extend-release-", dir=release_dir.parent) as temporary:
+            staged = Path(temporary) / "candidate"
+            shutil.copytree(base_release_dir, staged, symlinks=True)
+            manifest = owner.candidate_path(staged, context)
+            if manifest.is_symlink() or not manifest.is_file() or _sha256(manifest) != base_manifest_sha256:
+                raise RuntimeError("Base candidate differs from the assembled manifest")
+            owner.verify_candidate(release_dir=staged, context=context, archives_dir=archives_dir,
+                                   archive_identity=archive_identity)
+            manifest.unlink()
+            result = finalize_release_candidate(
+                owner, release_dir=staged, context=context, archives_dir=archives_dir,
+                archive_identity=archive_identity, qualified_distributions_dir=qualified_distributions_dir,
+                base_manifest_sha256=base_manifest_sha256,
+            )
+            staged.rename(release_dir)
+    return result
+
+
+def write_distribution_summary(path: Path, results: dict[str, str]) -> None:
+    """Report the actual admission outcomes after the candidate has been sealed."""
+    lines = ["## Nightly package qualification", "",
+             "| Package lane | Outcome | Evidence |", "| --- | --- | --- |"]
+    for lane, result in sorted(results.items()):
+        if lane == "fedora" and result == "no qualified artifacts":
+            # Current Nightly qualifies the two Fedora architectures separately.
+            continue
+        if result == "admitted":
+            outcome, detail = "Included", "Exact package and required runtime proofs verified"
+        elif result == "no qualified artifacts":
+            outcome, detail = "Omitted", "No passing bundle was retained. See the lane job for its result."
+        else:
+            outcome = "Omitted"
+            detail = html.escape(" ".join(result.split())).replace("|", "&#124;")
+        lines.append(f"| {lane} | {outcome} | {detail} |")
+    lines.extend(("", "Homebrew, AUR, WinGet, Chocolatey, and F-Droid have separate catalog qualification.", ""))
+    with path.open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write("\n".join(lines) + "\n")
 
 
 def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity) -> None:
@@ -779,7 +856,8 @@ def build_parser() -> argparse.ArgumentParser:
     identity.add_argument("--github-output", required=True, type=Path)
     identity.add_argument("--source-root", type=Path, default=ROOT,
                          help="Read Cargo metadata from this candidate directory as data.")
-    for command in ("candidate-manifest", "verify-candidate", "verify-public-candidate", "release-assets", "publish-images"):
+    for command in ("candidate-manifest", "extend-candidate", "verify-candidate", "verify-public-candidate",
+                    "release-assets", "publish-images"):
         candidate = subparsers.add_parser(command, help="strict source-bound release evidence control")
         candidate.add_argument("--release-dir", required=True, type=Path)
         candidate.add_argument("--platform-profile", choices=("full", "windows-linux"),
@@ -803,9 +881,11 @@ def build_parser() -> argparse.ArgumentParser:
                                   "apk-signer-sha256": "EMULEBB_ANDROID_SIGNER_SHA256"}.items():
             candidate.add_argument("--" + flag, default=os.environ.get(environment))
         candidate.add_argument("--apk-version-code", type=int, default=os.environ.get("EMULEBB_ANDROID_VERSION_CODE"))
+        candidate.add_argument("--apk-universal-api28", choices=("true", "false"),
+                               default=os.environ.get("EMULEBB_APK_UNIVERSAL_API28", "false"))
         candidate.add_argument("--apk-harness-repo", type=Path)
         candidate.add_argument("--github-output", type=Path)
-        if command in {"candidate-manifest", "verify-candidate", "publish-images"}:
+        if command in {"candidate-manifest", "extend-candidate", "verify-candidate", "publish-images"}:
             candidate.add_argument("--archives-dir", required=True, type=Path)
             candidate.add_argument("--harness-repo", required=True, type=Path)
         else:
@@ -813,6 +893,11 @@ def build_parser() -> argparse.ArgumentParser:
         if command == "candidate-manifest":
             candidate.add_argument("--output", required=True, type=Path)
             candidate.add_argument("--qualified-distributions-dir", type=Path)
+        if command == "extend-candidate":
+            candidate.add_argument("--base-release-dir", required=True, type=Path)
+            candidate.add_argument("--base-manifest-sha256", required=True)
+            candidate.add_argument("--qualified-distributions-dir", required=True, type=Path)
+            candidate.add_argument("--summary-output", type=Path)
         if command == "publish-images":
             candidate.add_argument("--assembled-candidate-sha256", required=True)
         if command == "release-assets":
@@ -869,7 +954,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             stream.write(f"version={version}\n")
         print(version)
         return 0
-    if args.command in {"candidate-manifest", "verify-candidate", "verify-public-candidate", "release-assets", "publish-images"}:
+    if args.command in {"candidate-manifest", "extend-candidate", "verify-candidate", "verify-public-candidate",
+                        "release-assets", "publish-images"}:
         if args.command in {"release-assets", "publish-images"} and args.platform_profile != "full":
             raise RuntimeError("Publication requires the full platform profile")
         owner = candidate_owner(args)
@@ -877,7 +963,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         release_dir = args.release_dir.resolve()
         path = owner.candidate_path(release_dir, context)
         common = {"release_dir": release_dir, "context": context}
-        if args.command in {"candidate-manifest", "verify-candidate", "publish-images"}:
+        if args.command in {"candidate-manifest", "extend-candidate", "verify-candidate", "publish-images"}:
             common.update(archives_dir=args.archives_dir.resolve(), archive_identity=archive_identity_reader(args))
             if args.command == "candidate-manifest":
                 if args.output.resolve() != path.resolve():
@@ -886,6 +972,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     common["qualified_distributions_dir"] = args.qualified_distributions_dir.resolve()
                 finalize_release_candidate(owner, **common)
                 data = json.loads(path.read_text(encoding="utf-8"))
+            elif args.command == "extend-candidate":
+                results = extend_release_candidate(
+                    owner, **common, base_release_dir=args.base_release_dir,
+                    base_manifest_sha256=args.base_manifest_sha256,
+                    qualified_distributions_dir=args.qualified_distributions_dir.resolve(),
+                )
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if args.summary_output is not None:
+                    write_distribution_summary(args.summary_output, results)
             else:
                 data = owner.verify_candidate(**common)
         else:

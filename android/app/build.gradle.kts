@@ -66,6 +66,11 @@ abstract class EmulebbRuntimeInventory : DefaultTask() {
     }
 }
 
+val tvDevelopment = providers.gradleProperty("emulebbTvDevelopment").orElse("false").map { it.toBooleanStrict() }
+val universalApi28 = providers.gradleProperty("emulebbUniversalApi28").orElse("false").map { it.toBooleanStrict() }
+val expandedAbis = tvDevelopment.get() || universalApi28.get()
+require(!tvDevelopment.get() || !universalApi28.get()) { "Select one API 28 APK build mode" }
+
 android {
     namespace = "org.emulebb.android"
     compileSdk { version = release(37) { minorApiLevel = 2 } }
@@ -73,11 +78,14 @@ android {
     ndkVersion = "30.0.16248370"
     defaultConfig {
         applicationId = "org.emulebb.android"
-        minSdk = 31
+        minSdk = if (expandedAbis) 28 else 31
         targetSdk = 37
         versionCode = providers.gradleProperty("emulebbVersionCode").get().toInt()
         versionName = providers.gradleProperty("emulebbVersionName").get()
-        ndk { abiFilters.addAll(listOf("arm64-v8a", "x86_64")) }
+        ndk {
+            abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
+            if (expandedAbis) abiFilters.add("armeabi-v7a")
+        }
     }
     buildFeatures { buildConfig = true }
     compileOptions {
@@ -104,6 +112,9 @@ val stageAssets = tasks.register<StageAssets>("stageAssets") {
 }
 androidComponents.onVariants { variant ->
     variant.sources.assets?.addGeneratedSourceDirectory(stageAssets, StageAssets::outputDirectory)
+}
+androidComponents.beforeVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    if (tvDevelopment.get()) variant.enable = false
 }
 
 val inventoryVariant = providers.gradleProperty("emulebbRuntimeVariant").orElse("release")

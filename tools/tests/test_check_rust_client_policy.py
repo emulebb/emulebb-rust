@@ -582,7 +582,7 @@ class TestReleaseControlTrust(unittest.TestCase):
         for filename, keyword, jobs in (
             ("release.yml", "workflow_text", ("prepare", "verify-source", "native-package", "musl-package", "android-package",
                                              "image-candidate", "native-package-smoke",
-                                             "image-native-validation", "assemble-candidate", "publish-image",
+                                             "image-native-validation", "assemble-candidate", "seal-distributions", "publish-image",
                                              "publish-native", "publish-nightly-channel", "cleanup-nightlies")),
             ("nightly.yml", "nightly_text", ("prepare", "verify-source")),
         ):
@@ -615,13 +615,27 @@ class TestNightlyCoordination(unittest.TestCase):
     def test_current_workflow_selects_one_daily_green_main_nightly(self) -> None:
         self.assertEqual(CHECKER.check_nightly_coordination(), [])
 
+    def test_api28_requires_exact_caller_permission_ceiling(self) -> None:
+        import yaml
+
+        workflow = yaml.safe_load((CHECKER.ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8"))
+        permissions = workflow["jobs"]["android-api28-candidate"]["permissions"]
+        for scope, access in (("packages", "read"), ("actions", "write"), ("issues", "write")):
+            with self.subTest(scope=scope):
+                original = permissions.copy()
+                permissions[scope] = access
+                errors = CHECKER.check_nightly_coordination(workflow_text=yaml.safe_dump(workflow))
+                self.assertTrue(any("exact reusable permission ceiling" in error for error in errors))
+                permissions.clear()
+                permissions.update(original)
+
     def test_rejects_unwired_or_unbounded_nightly_coordination(self) -> None:
         errors = CHECKER.check_nightly_coordination(
             workflow_text="name: Nightly\n",
             helper_text="def metadata(): pass\n",
         )
 
-        self.assertEqual(len(errors), 9)
+        self.assertEqual(len(errors), 10)
         self.assertTrue(any("workflow revision selection" in error for error in errors))
         self.assertTrue(any("daily publication guard" in error for error in errors))
 
@@ -632,7 +646,7 @@ class TestReleaseImagePromotion(unittest.TestCase):
 
     def test_rejects_image_publication_before_complete_candidate_validation(self) -> None:
         workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        workflow = workflow.replace("needs: [prepare, image-candidate, assemble-candidate]",
+        workflow = workflow.replace("needs: [prepare, image-candidate, assemble-candidate, seal-distributions]",
                                     "needs: [prepare, image-candidate]", 1)
         errors = CHECKER.check_release_image_promotion(workflow)
         self.assertTrue(any("complete-candidate-before-image-publication" in error for error in errors))
@@ -926,7 +940,9 @@ package-emulebb-rust-ci --release-version 0.1.0-beta.2 --target-os ${{ matrix.os
 validate-emulebb-rust-image-ci
 path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v0.1.0-beta.2
 assemble-emulebb-rust-release-ci
-needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, optional-fedora]
+needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]
+needs: [prepare, assemble-candidate, optional-distributions, optional-fedora, optional-nas, optional-scoop]
+python -B emulebb-rust/tools/release_publish.py extend-candidate
 assemble-candidate:
 ref: ${{ github.workflow_sha }}
 candidate-manifest

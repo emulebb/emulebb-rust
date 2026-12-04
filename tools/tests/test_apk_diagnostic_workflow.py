@@ -42,6 +42,8 @@ def evaluate(expression, values, event="workflow_dispatch"):
     def visit(node):
         if isinstance(node, ast.Constant):
             return node.value
+        if isinstance(node, ast.Name) and node.id in {"false", "true"}:
+            return node.id == "true"
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return not visit(node.operand)
         if isinstance(node, ast.BoolOp):
@@ -83,7 +85,7 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
         self.assertEqual(self.jobs["verify-source"]["needs"], "prepare")
         self.assertEqual(self.jobs["package"]["needs"], ["prepare", "verify-source"])
         self.assertEqual(self.jobs["package"]["if"],
-                         "${{ needs.prepare.outputs.should_build == 'true' && needs.verify-source.result == 'success' }}")
+                         "${{ !inputs.android_api28_candidate && needs.prepare.outputs.should_build == 'true' && needs.verify-source.result == 'success' }}")
         self.assertEqual(self.jobs["package"]["uses"], "./.github/workflows/release.yml")
 
     def test_diagnostics_do_not_hold_the_normal_publication_concurrency_lock(self):
@@ -142,17 +144,64 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
         self.assertNotIn("needs", self.diagnostic)
         self.assertNotIn("secrets", self.diagnostic)
         self.assertNotIn("uses", self.diagnostic)
-        self.assertEqual(set(self.jobs), {"prepare", "verify-source", "package", "distribution-candidates", "apk-diagnostic"})
-        distribution = self.jobs["distribution-candidates"]
-        self.assertEqual(distribution["needs"], ["prepare", "package"])
-        self.assertEqual(distribution["permissions"], {"contents": "read"})
-        self.assertEqual(distribution["uses"].rpartition("@")[2], distribution["with"]["builder_ref"])
+        self.assertEqual(set(self.jobs), {"prepare", "verify-source", "package", "android-api28-candidate",
+                                         "apk-diagnostic", "fedora-retained-diagnostic"})
         for step in self.diagnostic["steps"]:
             self.assertNotIn("continue-on-error", step)
             self.assertNotIn("EMULEBB_ANDROID_KEYSTORE", str(step))
             self.assertNotIn("secrets.", str(step))
         # Existing release jobs depend solely on the original prepare/source gates.
         self.assertNotIn("apk-diagnostic", str(self.jobs["package"]))
+
+    def test_retained_fedora_diagnostic_closes_other_paths_and_rejects_conflicts(self):
+        name = "fedora_retained_diagnostic"
+        job = self.jobs["fedora-retained-diagnostic"]
+        self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
+        self.assertNotIn("secrets", job)
+        self.assertTrue(selected(job["if"], {name: True}))
+        self.assertFalse(selected(job["if"], {name: True}, "schedule"))
+        self.assertFalse(selected(job["if"], {}))
+        self.assertNotEqual(evaluate(self.workflow["concurrency"]["group"], {name: True}), "rust-nightly")
+        self.assertFalse(selected(job["with"]["diagnostic_conflict"], {name: True, "diagnostic_image": "none"}))
+        for mode in (*FIELDS, "publish", "rehearse_optional_distributions", "android_api28_candidate"):
+            values = {name: True, mode: VALID.get(mode, True)}
+            with self.subTest(mode=mode):
+                self.assertFalse(selected(self.jobs["prepare"]["if"], values))
+                self.assertFalse(selected(self.diagnostic["if"], values))
+                self.assertTrue(selected(job["with"]["diagnostic_conflict"], values))
+        fedora = yaml.safe_load((ROOT / ".github/workflows/release-fedora.yml").read_text(encoding="utf-8"))["jobs"]
+        self.assertTrue(selected(fedora["installed-rpm"]["if"], {}))
+        self.assertFalse(selected(fedora["installed-rpm"]["if"], {"retained_diagnostic": True}))
+        production_smoke = next(step for step in fedora["installed-rpm"]["steps"] if "Build and exercise" in step["name"])
+        self.assertTrue(any(step is production_smoke for step in fedora["retained-diagnostic"]["steps"]))
+
+
+    def test_api28_candidate_has_a_distinct_gate_and_admits_no_publication(self):
+        requested = {"android_api28_candidate": True, **VALID}
+        self.assertTrue(selected(self.jobs["prepare"]["if"], requested))
+        self.assertFalse(selected(self.diagnostic["if"], requested))
+        self.assertNotEqual(evaluate(self.workflow["concurrency"]["group"], requested), "rust-nightly")
+        job = self.jobs["android-api28-candidate"]
+        self.assertEqual(job["needs"], ["prepare", "verify-source"])
+        self.assertEqual(job["permissions"], self.jobs["package"]["permissions"])
+        release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        self.assertEqual(release["permissions"], {"contents": "read"})
+        levels = {"none": 0, "read": 1, "write": 2}
+        for child in release["jobs"].values():
+            for scope, level in child.get("permissions", release["permissions"]).items():
+                self.assertGreaterEqual(levels[job["permissions"].get(scope, "none")], levels[level])
+        for name in ("verify-source", "android-package", "android-apk-package", "android-apk-admission",
+                     "android-apk-qualification", "assemble-android-api28-candidate"):
+            permissions = release["jobs"][name].get("permissions", release["permissions"])
+            self.assertTrue(set(permissions) <= {"contents", "actions"})
+            self.assertTrue(all(level == "read" for level in permissions.values()))
+        self.assertIs(job["with"]["publish"], False)
+        self.assertIs(job["with"]["android_api28_candidate"], True)
+        gate = self.jobs["prepare"]["steps"][0]
+        conflict = gate["env"]["CONFLICTING_MODE"]
+        self.assertFalse(selected(conflict, {"diagnostic_image": "none"}))
+        for name in (*FIELDS, "publish", "rehearse_optional_distributions"):
+            self.assertTrue(selected(conflict, {name: VALID.get(name, True)}))
 
     def test_executor_and_original_source_authorities_are_separate(self):
         constants = self.workflow["env"]

@@ -3,6 +3,7 @@ package org.emulebb.android
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
+import android.os.Build
 
 /** Android's Active apps Stop kills the process without any service callback. */
 internal object ServiceRecovery {
@@ -11,6 +12,7 @@ internal object ServiceRecovery {
     fun mayResume(context: Context): Boolean {
         val prefs = context.getSharedPreferences(DaemonService.PREFERENCES, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(DaemonService.DESIRED, false)) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return true
         val started = prefs.getLong(LAST_EXPLICIT_START, 0)
         val exits = requireNotNull(context.getSystemService(ActivityManager::class.java))
             .getHistoricalProcessExitReasons(context.packageName, 0, 0)
