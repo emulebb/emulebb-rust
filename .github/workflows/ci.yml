@@ -404,7 +404,8 @@ jobs:
     needs: [single-active-pr, workflow-lint, preflight, change-scope]
     if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) && needs.preflight.result == 'skipped')) && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'windows') }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # Cold x64 Windows can reach 45 minutes before the VPN egress gate and uploads finish.
+    timeout-minutes: ${{ matrix.runner == 'windows-latest' && 60 || 45 }}
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     strategy:
