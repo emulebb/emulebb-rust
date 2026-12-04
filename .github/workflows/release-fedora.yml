@@ -109,7 +109,8 @@ jobs:
               /tmp/qualifier/bin/python -m pip install -r "$rust/tools/requirements-ci.txt" click==8.4.1 pydantic==2.14.3 psutil==7.2.2
               git config --global --add safe.directory "$rust"
               git config --global --add safe.directory "$harness"
-              directory=$(/tmp/qualifier/bin/python -B -c "from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_fedora_candidate; print(prepare_fedora_candidate(Path(\"/output\"), Path(\"/output/inputs\"), os.environ[\"RELEASE_VERSION\"], os.environ[\"MACHINE\"]))")
+              /tmp/qualifier/bin/python -B -c "from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_fedora_candidate; directory = prepare_fedora_candidate(Path(\"/output\"), Path(\"/output/inputs\"), os.environ[\"RELEASE_VERSION\"], os.environ[\"MACHINE\"]); Path(\"/tmp/fedora-candidate-directory\").write_text(str(directory), encoding=\"utf-8\")"
+              directory=$(cat /tmp/fedora-candidate-directory)
               report="$directory/emulebb-rust-v$RELEASE_VERSION-distribution-fedora-$MACHINE-smoke.json"
               /tmp/qualifier/bin/python -B "$harness/scripts/smoke-rust-release-package.py" \
                 --release-dir "$directory" --release-version "$RELEASE_VERSION" --rust-repo "$rust" \
