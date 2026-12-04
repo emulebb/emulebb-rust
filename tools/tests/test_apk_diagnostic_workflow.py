@@ -145,7 +145,7 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
         self.assertNotIn("secrets", self.diagnostic)
         self.assertNotIn("uses", self.diagnostic)
         self.assertEqual(set(self.jobs), {"prepare", "verify-source", "package", "android-api28-candidate",
-                                         "distribution-candidates", "apk-diagnostic"})
+                                         "distribution-candidates", "apk-diagnostic", "fedora-retained-diagnostic"})
         distribution = self.jobs["distribution-candidates"]
         self.assertEqual(distribution["needs"], ["prepare", "package"])
         self.assertEqual(distribution["permissions"], {"contents": "read"})
@@ -156,6 +156,29 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
             self.assertNotIn("secrets.", str(step))
         # Existing release jobs depend solely on the original prepare/source gates.
         self.assertNotIn("apk-diagnostic", str(self.jobs["package"]))
+
+    def test_retained_fedora_diagnostic_closes_other_paths_and_rejects_conflicts(self):
+        name = "fedora_retained_diagnostic"
+        job = self.jobs["fedora-retained-diagnostic"]
+        self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
+        self.assertNotIn("secrets", job)
+        self.assertTrue(selected(job["if"], {name: True}))
+        self.assertFalse(selected(job["if"], {name: True}, "schedule"))
+        self.assertFalse(selected(job["if"], {}))
+        self.assertNotEqual(evaluate(self.workflow["concurrency"]["group"], {name: True}), "rust-nightly")
+        self.assertFalse(selected(job["with"]["diagnostic_conflict"], {name: True, "diagnostic_image": "none"}))
+        for mode in (*FIELDS, "publish", "rehearse_optional_distributions", "android_api28_candidate"):
+            values = {name: True, mode: VALID.get(mode, True)}
+            with self.subTest(mode=mode):
+                self.assertFalse(selected(self.jobs["prepare"]["if"], values))
+                self.assertFalse(selected(self.diagnostic["if"], values))
+                self.assertTrue(selected(job["with"]["diagnostic_conflict"], values))
+        fedora = yaml.safe_load((ROOT / ".github/workflows/release-fedora.yml").read_text(encoding="utf-8"))["jobs"]
+        self.assertTrue(selected(fedora["installed-rpm"]["if"], {}))
+        self.assertFalse(selected(fedora["installed-rpm"]["if"], {"retained_diagnostic": True}))
+        production_smoke = next(step for step in fedora["installed-rpm"]["steps"] if "Build and exercise" in step["name"])
+        self.assertTrue(any(step is production_smoke for step in fedora["retained-diagnostic"]["steps"]))
+
 
     def test_api28_candidate_has_a_distinct_gate_and_admits_no_publication(self):
         requested = {"android_api28_candidate": True, **VALID}

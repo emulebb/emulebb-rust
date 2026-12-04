@@ -22,6 +22,10 @@ on:
         description: "Qualify optional distributions on an unpublished Nightly run"
         type: boolean
         default: false
+      fedora_retained_diagnostic:
+        description: "Replay the original 66932609 GNU payloads in Fedora 45 without publication"
+        type: boolean
+        default: false
       android_api28_candidate:
         description: "Qualify the signed API 28 universal APK in Actions only"
         type: boolean
@@ -50,7 +54,8 @@ on:
 
 concurrency:
   group: >-
-    ${{ inputs.android_api28_candidate && format('rust-nightly-android-api28-{0}', github.ref) ||
+    ${{ inputs.fedora_retained_diagnostic && format('rust-nightly-fedora-retained-{0}', github.ref) ||
+        inputs.android_api28_candidate && format('rust-nightly-android-api28-{0}', github.ref) ||
         (inputs.diagnostic_run_id || inputs.diagnostic_source_sha ||
          inputs.diagnostic_manifest_sha256 ||
          (inputs.diagnostic_image && inputs.diagnostic_image != 'none')) &&
@@ -74,9 +79,10 @@ jobs:
     name: Derive immutable nightly metadata
     # Any diagnostic input closes the normal release path, even when incomplete.
     if: >-
-      ${{ inputs.android_api28_candidate || (!inputs.diagnostic_run_id && !inputs.diagnostic_source_sha &&
+      ${{ !inputs.fedora_retained_diagnostic && (inputs.android_api28_candidate ||
+          (!inputs.diagnostic_run_id && !inputs.diagnostic_source_sha &&
           !inputs.diagnostic_manifest_sha256 &&
-          (!inputs.diagnostic_image || inputs.diagnostic_image == 'none')) }}
+          (!inputs.diagnostic_image || inputs.diagnostic_image == 'none'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -191,10 +197,27 @@ jobs:
       release_version: ${{ needs.prepare.outputs.version }}
       builder_ref: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
 
+  fedora-retained-diagnostic:
+    name: Rehearse Fedora RPMs from the original Nightly GNU payloads
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.fedora_retained_diagnostic }}
+    uses: ./.github/workflows/release-fedora.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      version: 0.1.0-beta.2.nightly.20261204.g66932609
+      channel: nightly
+      retained_diagnostic: true
+      diagnostic_conflict: >-
+        ${{ inputs.publish || inputs.rehearse_optional_distributions || inputs.android_api28_candidate ||
+            inputs.diagnostic_run_id != '' || inputs.diagnostic_source_sha != '' ||
+            inputs.diagnostic_manifest_sha256 != '' ||
+            (inputs.diagnostic_image != '' && inputs.diagnostic_image != 'none') }}
+
   apk-diagnostic:
     name: Read-only original APK diagnostic replay
     if: >-
-      ${{ github.event_name == 'workflow_dispatch' && !inputs.android_api28_candidate &&
+      ${{ github.event_name == 'workflow_dispatch' && !inputs.fedora_retained_diagnostic && !inputs.android_api28_candidate &&
           (inputs.diagnostic_run_id || inputs.diagnostic_source_sha ||
            inputs.diagnostic_manifest_sha256 ||
            (inputs.diagnostic_image && inputs.diagnostic_image != 'none')) }}
