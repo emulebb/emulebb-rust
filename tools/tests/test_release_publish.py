@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import sys
 import subprocess
 import tarfile
@@ -565,6 +566,15 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertIn("[Build and qualification logs]", rendered)
         self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
 
+    def test_nightly_android_api28_and_optional_download_labels_describe_qualified_targets(self) -> None:
+        data = self.inventory(("android-universal.apk", "scoop.json", "nas-compose.zip"))
+        data.update(channel="nightly", apkUniversalApi28=True, optionalDistributions={"scoop": {}, "nas": {}})
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        for text in ("Android 9+ · ARMv7, ARM64 and x86_64", "fresh-profile x86_64 emulator qualification on APIs 28–37",
+                     "ARMv7 and ARM64 libraries passed static checks", "native amd64 and arm64 smoke",
+                     "x64 and ARM64 clean install and lifecycle smoke"):
+            self.assertIn(text, rendered)
+
     def test_qualified_extra_packages_are_direct_release_downloads(self) -> None:
         suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "linux-x86_64-arch.pkg.tar.zst",
                     "linux-aarch64-alpine.apk", "macos-universal2.dmg", "linux-aarch64-openwrt.apk", "scoop.json")
@@ -1001,12 +1011,13 @@ class TestCandidateControl(unittest.TestCase):
     def test_apk_authorities_are_independent_of_native_sources_and_reader(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            args = PUBLISH.build_parser().parse_args([
-                "verify-public-candidate", *self.common(root), "--verified-candidate-sha256", "a" * 64,
-                "--apk-build-ref", "9" * 40, "--apk-harness-ref", "a" * 40,
-                "--apk-signer-sha256", "b" * 64, "--apk-version-code", "216000001",
-                "--apk-harness-repo", str(root / "apk-harness"),
-            ])
+            with mock.patch.dict(os.environ, {"EMULEBB_APK_UNIVERSAL_API28": "true"}):
+                args = PUBLISH.build_parser().parse_args([
+                    "verify-public-candidate", *self.common(root), "--verified-candidate-sha256", "a" * 64,
+                    "--apk-build-ref", "9" * 40, "--apk-harness-ref", "a" * 40,
+                    "--apk-signer-sha256", "b" * 64, "--apk-version-code", "216000001",
+                    "--apk-harness-repo", str(root / "apk-harness"),
+                ])
             args.channel = "nightly"
             owner = mock.Mock()
             with mock.patch.object(PUBLISH, "checked_checkout", return_value=root / "apk-harness") as checked:
@@ -1018,6 +1029,7 @@ class TestCandidateControl(unittest.TestCase):
             owner.ApkSourceContext.assert_called_once_with("9" * 40, "a" * 40)
             self.assertEqual(values["apk_version_code"], 216000001)
             self.assertEqual(values["apk_signer_sha256"], "b" * 64)
+            self.assertIs(values["apk_universal_api28"], True)
             args.apk_harness_ref = ""
             with self.assertRaisesRegex(RuntimeError, "explicit source"):
                 PUBLISH.candidate_context(args, owner)

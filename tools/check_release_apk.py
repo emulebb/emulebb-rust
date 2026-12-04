@@ -58,9 +58,12 @@ def expected_workflow(environment: Mapping[str, str], source_sha: str, producer_
             or any(re.fullmatch(r"[1-9][0-9]{0,19}", counter) is None for counter in (run_id, attempt, producer_attempt))
             or int(producer_attempt) > int(attempt)):
         raise RuntimeError("APK admission requires this GitHub run and a valid producer attempt")
-    if universal_api28 and (environment.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
-                            or environment.get("GITHUB_REF_TYPE") != "branch"):
-        raise RuntimeError("API 28 APK admission requires a manual branch qualification run")
+    event = environment.get("GITHUB_EVENT_NAME")
+    if universal_api28 and (
+        environment.get("GITHUB_REF_TYPE") != "branch"
+        or (event != "workflow_dispatch" and (event != "schedule" or environment.get("GITHUB_REF") != "refs/heads/main"))
+    ):
+        raise RuntimeError("API 28 APK admission requires a manual branch run or scheduled main Nightly")
     return {"repository": repository, "runId": run_id, "workflowSha": source_sha, "runAttempt": producer_attempt}
 
 

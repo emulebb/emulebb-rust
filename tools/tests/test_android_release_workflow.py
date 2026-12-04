@@ -71,13 +71,14 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
                 self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
 
     def test_apk_api_and_authority_mutations_are_rejected(self):
-        for mutation in ("api", "source", "certificate", "version", "reader", "apk-assembler", "apk-pin", "authority", "waiver"):
+        for mutation in ("api", "source", "certificate", "version", "reader", "apk-assembler", "apk-pin",
+                         "authority", "reader-mode", "assembly-mode", "waiver"):
             workflow = deepcopy(self.workflow)
             job = workflow["jobs"]["android-apk-qualification"]
             step = next(step for step in job["steps"] if "qualify-rust-android-apk-ci" in step.get("run", ""))
             if mutation == "api":
                 matrix = job["strategy"]["matrix"]
-                matrix["image"] = matrix["image"].replace(',"apk37"', "")
+                matrix["image"].remove("apk28")
             elif mutation == "source":
                 step["env"]["EXPECTED_SOURCE_SHA"] = "${{ github.sha }}"
             elif mutation == "certificate":
@@ -98,12 +99,18 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
                 producer["with"]["ref"] = "${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}"
             elif mutation == "authority":
                 workflow["env"].pop("EMULEBB_APK_BUILD_REF")
+            elif mutation == "reader-mode":
+                workflow["env"]["EMULEBB_APK_UNIVERSAL_API28"] = "false"
+            elif mutation == "assembly-mode":
+                assembler = next(step for step in workflow["jobs"]["assemble-candidate"]["steps"]
+                                 if "assemble-rust-android-apk-evidence-ci" in step.get("run", ""))
+                assembler["run"] = assembler["run"].replace(" --universal-api28", "")
             else:
                 job["continue-on-error"] = True
             with self.subTest(mutation=mutation):
                 self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
 
-    def test_api28_evidence_cannot_enter_the_legacy_release_graph(self):
+    def test_standalone_diagnostic_evidence_cannot_enter_the_ordinary_release_graph(self):
         for mutation in ("assembly-guard", "publication-edge", "write-access", "selector", "older-peer", "universal-flag"):
             with self.subTest(mutation=mutation):
                 workflow = deepcopy(self.workflow)
@@ -118,7 +125,7 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
                     candidate["permissions"]["contents"] = "write"
                 elif mutation == "selector":
                     step = next(step for step in jobs["prepare"]["steps"] if step.get("id") == "apk-authority")
-                    step["env"]["APK_BUILD_REF"] = "${{ env.EMULEBB_APK_API28_BUILD_REF }}"
+                    step["env"]["APK_BUILD_REF"] = "${{ env.EMULEBB_BUILD_REF }}"
                 elif mutation == "older-peer":
                     step = next(step for step in jobs["android-apk-qualification"]["steps"] if step.get("with", {}).get("name") ==
                                 "emulebb-rust-android-developer-payload-x86_64")

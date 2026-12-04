@@ -27,7 +27,7 @@ on:
         type: boolean
         default: false
       android_api28_candidate:
-        description: "Qualify the signed API 28 universal APK in Actions only"
+        description: "Run only the signed Android 9+ APK qualification without publication"
         type: boolean
         default: false
       diagnostic_run_id:

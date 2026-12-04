@@ -302,13 +302,15 @@ def candidate_owner(args: argparse.Namespace):
 
 def candidate_context(args: argparse.Namespace, owner):
     apk = {}
+    if args.apk_universal_api28 not in {"true", "false"} or (args.apk_universal_api28 == "true" and args.channel != "nightly"):
+        raise RuntimeError("API 28 APK candidate mode requires a Nightly release")
     if args.channel == "nightly":
         if not all((args.apk_build_ref, args.apk_harness_ref, args.apk_signer_sha256, args.apk_harness_repo, args.apk_version_code)):
             raise RuntimeError("Nightly APK validation requires explicit source, signer, version code and Harness authorities")
         harness = checked_checkout(args.apk_harness_repo, args.apk_harness_ref, label="APK Harness")
         apk = {"apk_sources": owner.ApkSourceContext(args.apk_build_ref, args.apk_harness_ref),
                "apk_signer_sha256": args.apk_signer_sha256, "apk_harness_root": harness,
-               "apk_version_code": args.apk_version_code}
+               "apk_version_code": args.apk_version_code, "apk_universal_api28": args.apk_universal_api28 == "true"}
     return owner.CandidateContext(
         version=args.release_version, channel=args.channel,
         source={"emulebbRust": args.source_sha, "emulebbBuild": args.emulebb_build_ref,
@@ -376,7 +378,9 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     apk = stem + "android-universal.apk"
     if apk in names:
         apk_heading = native_heading if nightly else "Android application"
-        groups.setdefault(apk_heading, []).append(("Android 12+ · ARM64 and x86_64", link(apk, "Signed universal APK")))
+        apk_platform = ("Android 9+ · ARMv7, ARM64 and x86_64" if data.get("apkUniversalApi28") is True
+                        else "Android 12+ · ARM64 and x86_64")
+        groups.setdefault(apk_heading, []).append((apk_platform, link(apk, "Signed universal APK")))
         payloads.add(apk)
     native_archive = re.compile(re.escape(stem) + r"android-([a-z0-9_]+(?:-[a-z0-9_]+)*)\.tar\.zst")
     android = [(match[1], name) for name in sorted(names) if (match := native_archive.fullmatch(name))]
@@ -395,10 +399,10 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         "fedora-x86_64": (("Fedora x86_64", stem + "linux-x86_64.rpm"),),
         "fedora-aarch64": (("Fedora aarch64", stem + "linux-aarch64.rpm"),),
         "macos-universal2": (("macOS Universal2 · Intel and Apple Silicon", stem + "macos-universal2.dmg"),),
-        "nas": (("NAS · Docker Compose", stem + "nas-compose.zip"),),
+        "nas": (("Generic NAS · Docker Compose · native amd64 and arm64 smoke", stem + "nas-compose.zip"),),
         "openwrt": (("OpenWrt x86_64 · guest smoke", stem + "linux-x86_64-openwrt.apk"),),
         "openwrt-arm64": (("OpenWrt aarch64 · guest smoke", stem + "linux-aarch64-openwrt.apk"),),
-        "scoop": (("Windows · Scoop", stem + "scoop.json"),),
+        "scoop": (("Windows · Scoop · x64 and ARM64 clean install and lifecycle smoke", stem + "scoop.json"),),
     }
     for lane, downloads in optional_downloads.items():
         if lane in distributions:
@@ -452,8 +456,13 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             lines.extend(f"| {platform} | {downloads} |" for platform, downloads in rows)
             lines.append("")
             if nightly and heading == native_heading and apk in names:
+                if data.get("apkUniversalApi28") is True:
+                    lines.append("The signed APK passed fresh-profile x86_64 emulator qualification on APIs 28–37. "
+                                 "ARMv7 and ARM64 libraries passed static checks.")
+                else:
+                    lines.append("The Android APK passed emulator runtime qualification.")
                 lines.extend((
-                    "The Android APK passed emulator runtime qualification. Start its foreground service manually, including after reboot. "
+                    "Start its foreground service manually, including after reboot. "
                     f"See the [Android installation guide]({docs}GUIDE-DOWNLOADS-PLATFORMS/#android-application).",
                     "",
                 ))
@@ -847,6 +856,8 @@ def build_parser() -> argparse.ArgumentParser:
                                   "apk-signer-sha256": "EMULEBB_ANDROID_SIGNER_SHA256"}.items():
             candidate.add_argument("--" + flag, default=os.environ.get(environment))
         candidate.add_argument("--apk-version-code", type=int, default=os.environ.get("EMULEBB_ANDROID_VERSION_CODE"))
+        candidate.add_argument("--apk-universal-api28", choices=("true", "false"),
+                               default=os.environ.get("EMULEBB_APK_UNIVERSAL_API28", "false"))
         candidate.add_argument("--apk-harness-repo", type=Path)
         candidate.add_argument("--github-output", type=Path)
         if command in {"candidate-manifest", "extend-candidate", "verify-candidate", "publish-images"}:
