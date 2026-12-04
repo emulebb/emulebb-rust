@@ -79,7 +79,7 @@ env:
   EMULEBB_BUILD_TESTS_REF: 28d07c687bb6db2fb44053fa45eda8d90d5a6f32
   EMULEBB_TOOLING_REF: 459f0d74dfc02c3735d388b9475a1471495d0a9c
   # The signed APK producer assembles its runtime proofs from its own checkout.
-  EMULEBB_RELEASE_VALIDATOR_REF: 4e8d55196736331a13c60793db5965951042d7f8
+  EMULEBB_RELEASE_VALIDATOR_REF: 657d834008c0ee77d15e2b0382da9f50a55ab987
   EMULEBB_APK_BUILD_REF: 4e8d55196736331a13c60793db5965951042d7f8
   EMULEBB_APK_BUILD_TESTS_REF: 28d07c687bb6db2fb44053fa45eda8d90d5a6f32
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
@@ -1341,7 +1341,7 @@ jobs:
           python-version: "3.15.2"
       - &candidate-python-deps
         name: Install pinned workspace CLI dependencies
-        run: python -m pip install click==8.4.1 pydantic==2.14.3
+        run: python -m pip install -r emulebb-rust/tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3
       - name: Download native payloads
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1709,12 +1709,8 @@ jobs:
           ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
           path: emulebb-apk-tests
           persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.15.2"
-      - name: Install pinned workspace CLI dependencies
-        run: python -m pip install click==8.4.1 pydantic==2.14.3
+      - *candidate-python
+      - *candidate-python-deps
       - name: Download the final public candidate
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1806,12 +1802,8 @@ jobs:
           ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
           path: emulebb-apk-tests
           persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.15.2"
-      - name: Install pinned workspace CLI dependencies
-        run: python -m pip install click==8.4.1 pydantic==2.14.3
+      - *candidate-python
+      - *candidate-python-deps
       - name: Download the exact image-publisher-verified public candidate
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
