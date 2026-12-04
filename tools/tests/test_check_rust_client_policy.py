@@ -621,7 +621,7 @@ class TestNightlyCoordination(unittest.TestCase):
             helper_text="def metadata(): pass\n",
         )
 
-        self.assertEqual(len(errors), 9)
+        self.assertEqual(len(errors), 10)
         self.assertTrue(any("workflow revision selection" in error for error in errors))
         self.assertTrue(any("daily publication guard" in error for error in errors))
 

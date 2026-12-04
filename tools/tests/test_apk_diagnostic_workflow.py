@@ -42,6 +42,8 @@ def evaluate(expression, values, event="workflow_dispatch"):
     def visit(node):
         if isinstance(node, ast.Constant):
             return node.value
+        if isinstance(node, ast.Name) and node.id in {"false", "true"}:
+            return node.id == "true"
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return not visit(node.operand)
         if isinstance(node, ast.BoolOp):
@@ -83,7 +85,7 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
         self.assertEqual(self.jobs["verify-source"]["needs"], "prepare")
         self.assertEqual(self.jobs["package"]["needs"], ["prepare", "verify-source"])
         self.assertEqual(self.jobs["package"]["if"],
-                         "${{ needs.prepare.outputs.should_build == 'true' && needs.verify-source.result == 'success' }}")
+                         "${{ !inputs.android_api28_candidate && needs.prepare.outputs.should_build == 'true' && needs.verify-source.result == 'success' }}")
         self.assertEqual(self.jobs["package"]["uses"], "./.github/workflows/release.yml")
 
     def test_diagnostics_do_not_hold_the_normal_publication_concurrency_lock(self):
@@ -142,7 +144,8 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
         self.assertNotIn("needs", self.diagnostic)
         self.assertNotIn("secrets", self.diagnostic)
         self.assertNotIn("uses", self.diagnostic)
-        self.assertEqual(set(self.jobs), {"prepare", "verify-source", "package", "distribution-candidates", "apk-diagnostic"})
+        self.assertEqual(set(self.jobs), {"prepare", "verify-source", "package", "android-api28-candidate",
+                                         "distribution-candidates", "apk-diagnostic"})
         distribution = self.jobs["distribution-candidates"]
         self.assertEqual(distribution["needs"], ["prepare", "package"])
         self.assertEqual(distribution["permissions"], {"contents": "read"})
@@ -153,6 +156,22 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
             self.assertNotIn("secrets.", str(step))
         # Existing release jobs depend solely on the original prepare/source gates.
         self.assertNotIn("apk-diagnostic", str(self.jobs["package"]))
+
+    def test_api28_candidate_has_a_distinct_gate_and_admits_no_publication(self):
+        requested = {"android_api28_candidate": True, **VALID}
+        self.assertTrue(selected(self.jobs["prepare"]["if"], requested))
+        self.assertFalse(selected(self.diagnostic["if"], requested))
+        self.assertNotEqual(evaluate(self.workflow["concurrency"]["group"], requested), "rust-nightly")
+        job = self.jobs["android-api28-candidate"]
+        self.assertEqual(job["needs"], ["prepare", "verify-source"])
+        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
+        self.assertIs(job["with"]["publish"], False)
+        self.assertIs(job["with"]["android_api28_candidate"], True)
+        gate = self.jobs["prepare"]["steps"][0]
+        conflict = gate["env"]["CONFLICTING_MODE"]
+        self.assertFalse(selected(conflict, {"diagnostic_image": "none"}))
+        for name in (*FIELDS, "publish", "rehearse_optional_distributions"):
+            self.assertTrue(selected(conflict, {name: VALID.get(name, True)}))
 
     def test_executor_and_original_source_authorities_are_separate(self):
         constants = self.workflow["env"]

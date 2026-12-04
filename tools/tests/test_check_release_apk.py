@@ -69,6 +69,17 @@ class ReleaseApkTests(unittest.TestCase):
             with self.subTest(context=context, attempt=attempt), self.assertRaises(RuntimeError):
                 expected_workflow(context, "a" * 40, attempt)
 
+    def test_universal_apk_requires_a_manually_selected_branch(self):
+        environment = {
+            "GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW_SHA": self.workflow["workflowSha"],
+            "GITHUB_REPOSITORY": self.workflow["repository"], "GITHUB_RUN_ID": self.workflow["runId"],
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF_TYPE": "branch",
+        }
+        self.assertEqual(expected_workflow(environment, "a" * 40, "1", universal_api28=True), self.workflow)
+        for overrides in ({"GITHUB_EVENT_NAME": "schedule"}, {"GITHUB_REF_TYPE": "tag"}):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(RuntimeError, "manual branch"):
+                expected_workflow({**environment, **overrides}, "a" * 40, "1", universal_api28=True)
+
 
 if __name__ == "__main__":
     unittest.main()

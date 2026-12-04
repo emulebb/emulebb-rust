@@ -52,6 +52,19 @@ on:
         description: "Qualify optional distributions on this unpublished run"
         type: boolean
         default: false
+      android_api28_candidate:
+        description: "Qualify a signed Android-only candidate without release assembly or publication"
+        type: boolean
+        default: false
+    secrets:
+      EMULEBB_ANDROID_KEYSTORE_BASE64:
+        required: false
+      EMULEBB_ANDROID_KEY_ALIAS:
+        required: false
+      EMULEBB_ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      EMULEBB_ANDROID_KEY_PASSWORD:
+        required: false
 
 permissions:
   contents: read
@@ -69,6 +82,8 @@ env:
   EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF: e80f23dc347bdcf1070f9b74e83be53ea21e95f2
   EMULEBB_APK_BUILD_REF: 55e972b473eeeb91214c03d4c22a055f60aa8ea8
   EMULEBB_APK_BUILD_TESTS_REF: 1c7518b771d8447d29ce190b2c552ee0dd36857d
+  EMULEBB_APK_API28_BUILD_REF: fe1a4dea46c60768c90341d448d57078a31b26c8
+  EMULEBB_APK_API28_HARNESS_REF: 9f99a2ef1ff8939a6954a39fc125e0e72cb19462
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
@@ -84,7 +99,27 @@ jobs:
       release_version: ${{ steps.identity.outputs.version }}
       source_sha: ${{ steps.source.outputs.sha }}
       apk_version_code: ${{ steps.android-code.outputs.apk_version_code }}
+      apk_build_ref: ${{ steps.apk-authority.outputs.build_ref }}
+      apk_harness_ref: ${{ steps.apk-authority.outputs.harness_ref }}
     steps:
+      - name: Scope API 28 APK qualification to unpublished manual Nightly runs
+        if: ${{ inputs.android_api28_candidate }}
+        env:
+          CONFLICTING_MODE: ${{ inputs.publish || inputs.rehearse_optional_distributions || false }}
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF_TYPE" = branch
+          test "$RELEASE_CHANNEL" = nightly
+          test "$RELEASE_PLATFORM_PROFILE" = full
+          test "$CONFLICTING_MODE" = false
+      - name: Select the exact signed APK producer and Harness revisions
+        id: apk-authority
+        env:
+          APK_BUILD_REF: ${{ inputs.android_api28_candidate && env.EMULEBB_APK_API28_BUILD_REF || env.EMULEBB_APK_BUILD_REF }}
+          APK_HARNESS_REF: ${{ inputs.android_api28_candidate && env.EMULEBB_APK_API28_HARNESS_REF || env.EMULEBB_APK_BUILD_TESTS_REF }}
+        run: |
+          [[ "$APK_BUILD_REF" =~ ^[0-9a-f]{40}$ && "$APK_HARNESS_REF" =~ ^[0-9a-f]{40}$ ]]
+          printf 'build_ref=%s\nharness_ref=%s\n' "$APK_BUILD_REF" "$APK_HARNESS_REF" >> "$GITHUB_OUTPUT"
       - name: Scope optional distribution rehearsals to unpublished builds
         if: ${{ inputs.rehearse_optional_distributions }}
         env:
@@ -144,6 +179,7 @@ jobs:
         id: android-code
         run: python tools/release_publish.py android-version-code --github-output "$GITHUB_OUTPUT"
       - name: Generate and preflight immutable-source release documents
+        if: ${{ !inputs.android_api28_candidate }}
         env:
           RELEASE_VERSION: ${{ steps.identity.outputs.version }}
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
@@ -154,6 +190,7 @@ jobs:
           --channel "$RELEASE_CHANNEL" --source-sha "$SOURCE_SHA"
           --source-root .ci/candidate --previous-ref "$PREVIOUS_REF" --output-dir "$RELEASE_DOCS_DIR"
       - name: Retain preflighted release documents
+        if: ${{ !inputs.android_api28_candidate }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: emulebb-rust-release-documents
@@ -209,14 +246,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ env.EMULEBB_APK_BUILD_REF }}
+          ref: ${{ needs.prepare.outputs.apk_build_ref }}
           path: .ci/emulebb-apk-builder
           persist-credentials: false
       - name: Checkout the signed APK Harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
+          ref: ${{ needs.prepare.outputs.apk_harness_ref }}
           path: .ci/emulebb-apk-harness
           persist-credentials: false
       - name: Checkout the release validator
@@ -231,14 +268,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
           EXPECTED_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          APK_BUILD_REF: ${{ needs.prepare.outputs.apk_build_ref }}
+          APK_HARNESS_REF: ${{ needs.prepare.outputs.apk_harness_ref }}
         run: >-
           python -B tools/check_release_preflight.py --source-sha "$EXPECTED_SOURCE_SHA"
           --builder-repo .ci/emulebb-build --builder-sha "$EMULEBB_BUILD_REF"
           --harness-repo .ci/emulebb-build-tests --harness-sha "$EMULEBB_BUILD_TESTS_REF"
           --tooling-repo .ci/emulebb-tooling --tooling-sha "$EMULEBB_TOOLING_REF"
           --prepared-image "$EMULEBB_LINUX_PREPARED_IMAGE"
-          --apk-builder-repo .ci/emulebb-apk-builder --apk-builder-sha "$EMULEBB_APK_BUILD_REF"
-          --apk-harness-repo .ci/emulebb-apk-harness --apk-harness-sha "$EMULEBB_APK_BUILD_TESTS_REF"
+          --apk-builder-repo .ci/emulebb-apk-builder --apk-builder-sha "$APK_BUILD_REF"
+          --apk-harness-repo .ci/emulebb-apk-harness --apk-harness-sha "$APK_HARNESS_REF"
           --validator-repo .ci/emulebb-release-validator --validator-sha "$EMULEBB_RELEASE_VALIDATOR_REF"
       - name: Verify required checks on the exact source commit
         env:
@@ -248,6 +287,7 @@ jobs:
 
   native-package:
     name: ${{ matrix.os }}-${{ matrix.arch }} package
+    if: ${{ !inputs.android_api28_candidate }}
     needs: [prepare, verify-source]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -502,6 +542,7 @@ jobs:
 
   musl-package:
     name: Static musl ${{ matrix.architecture }}
+    if: ${{ !inputs.android_api28_candidate }}
     needs: [prepare, verify-source]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -757,7 +798,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ env.EMULEBB_APK_BUILD_REF }}
+          ref: ${{ needs.prepare.outputs.apk_build_ref }}
           path: .ci/emulebb-build
           persist-credentials: false
       - &apk-checkout-tooling
@@ -835,7 +876,7 @@ jobs:
           python -B -m emule_workspace package-rust-android-apk-ci \
             --release-version "$RELEASE_VERSION" --channel nightly --expected-source-sha "$EXPECTED_SOURCE_SHA" \
             --expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256" --version-code "$EMULEBB_ANDROID_VERSION_CODE" \
-            --github-output "$GITHUB_OUTPUT"
+            --github-output "$GITHUB_OUTPUT" ${{ inputs.android_api28_candidate && '--universal-api28' || '' }}
           printf 'producer_attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Retain exact signed APK payload
         id: payload
@@ -881,7 +922,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
+          ref: ${{ needs.prepare.outputs.apk_harness_ref }}
           path: .ci/emulebb-build-tests
           persist-credentials: false
       - *apk-python
@@ -898,18 +939,21 @@ jobs:
           APK_MANIFEST_SHA256: ${{ needs.android-apk-package.outputs.manifest_sha256 }}
           APK_SHA256: ${{ needs.android-apk-package.outputs.apk_sha256 }}
           APK_PRODUCER_ATTEMPT: ${{ needs.android-apk-package.outputs.producer_attempt }}
+          APK_BUILD_REF: ${{ needs.prepare.outputs.apk_build_ref }}
+          APK_HARNESS_REF: ${{ needs.prepare.outputs.apk_harness_ref }}
           EXPECTED_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
           EMULEBB_ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.apk_version_code }}
         run: >-
           python -B .ci/release-control/tools/check_release_apk.py
           --payload "$APK_PAYLOAD" --harness-repo .ci/emulebb-build-tests
-          --harness-sha "$EMULEBB_APK_BUILD_TESTS_REF" --source-sha "$EXPECTED_SOURCE_SHA"
-          --builder-sha "$EMULEBB_APK_BUILD_REF" --tooling-sha "$EMULEBB_TOOLING_REF"
+          --harness-sha "$APK_HARNESS_REF" --source-sha "$EXPECTED_SOURCE_SHA"
+          --builder-sha "$APK_BUILD_REF" --tooling-sha "$EMULEBB_TOOLING_REF"
           --miniupnp-sha "$MINIUPNP_REF" --pcpnatpmp-sha "$PCPNATPMP_REF"
           --manifest-sha256 "$APK_MANIFEST_SHA256" --apk-sha256 "$APK_SHA256"
           --signer-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256" --version-code "$EMULEBB_ANDROID_VERSION_CODE"
           --release-version "$RELEASE_VERSION" --producer-attempt "$APK_PRODUCER_ATTEMPT"
+          ${{ inputs.android_api28_candidate && '--universal-api28' || '' }}
 
   android-apk-qualification:
     name: Android application runtime (${{ matrix.image }})
@@ -920,7 +964,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [apk31, apk32, apk33, apk34, apk35, apk36, apk37]
+        image: ${{ fromJSON(inputs.android_api28_candidate && '["apk28","apk29","apk30","apk31","apk32","apk33","apk34","apk35","apk36","apk37"]' || '["apk31","apk32","apk33","apk34","apk35","apk36","apk37"]') }}
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.apk_version_code }}
@@ -947,6 +991,7 @@ jobs:
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
       - *apk-download
       - name: Download the same-source native x86_64 peer archive
+        if: ${{ !contains(fromJSON('["apk28","apk29","apk30"]'), matrix.image) }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: emulebb-rust-android-developer-payload-x86_64
@@ -959,15 +1004,25 @@ jobs:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
           EXPECTED_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-        run: >-
-          python -B -m emule_workspace qualify-rust-android-apk-ci --image ${{ matrix.image }}
-          --apk-payload "$EMULEBB_WORKSPACE_OUTPUT_ROOT/apk-input"
-          --apk-manifest-name "emulebb-rust-v$RELEASE_VERSION-android-universal.apk.manifest.json"
-          --apk-manifest-sha256 "$APK_MANIFEST_SHA256" --apk-source-sha "$EXPECTED_SOURCE_SHA"
-          --expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256" --apk-version-code "$EMULEBB_ANDROID_VERSION_CODE"
-          --release-version "$RELEASE_VERSION" --peer-artifacts "$EMULEBB_WORKSPACE_OUTPUT_ROOT/peer-input"
-          --peer-build-ref "$EMULEBB_BUILD_REF" --apk-build-ref "$EMULEBB_APK_BUILD_REF"
-          --apk-harness-ref "$EMULEBB_APK_BUILD_TESTS_REF" --soak-seconds 60 --github-output "$GITHUB_OUTPUT"
+          APK_BUILD_REF: ${{ needs.prepare.outputs.apk_build_ref }}
+          APK_HARNESS_REF: ${{ needs.prepare.outputs.apk_harness_ref }}
+          APK_IMAGE: ${{ matrix.image }}
+          UNIVERSAL_API28: ${{ inputs.android_api28_candidate || false }}
+        run: |
+          set -euo pipefail
+          options=()
+          if [[ "$UNIVERSAL_API28" = true ]]; then options+=(--universal-api28); fi
+          case "$APK_IMAGE" in
+            apk28|apk29|apk30) test "$UNIVERSAL_API28" = true ;;
+            *) options+=(--peer-artifacts "$EMULEBB_WORKSPACE_OUTPUT_ROOT/peer-input" --peer-build-ref "$EMULEBB_BUILD_REF" --soak-seconds 60) ;;
+          esac
+          python -B -m emule_workspace qualify-rust-android-apk-ci --image "$APK_IMAGE" \
+            --apk-payload "$EMULEBB_WORKSPACE_OUTPUT_ROOT/apk-input" \
+            --apk-manifest-name "emulebb-rust-v$RELEASE_VERSION-android-universal.apk.manifest.json" \
+            --apk-manifest-sha256 "$APK_MANIFEST_SHA256" --apk-source-sha "$EXPECTED_SOURCE_SHA" \
+            --expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256" --apk-version-code "$EMULEBB_ANDROID_VERSION_CODE" \
+            --release-version "$RELEASE_VERSION" --apk-build-ref "$APK_BUILD_REF" \
+            --apk-harness-ref "$APK_HARNESS_REF" --github-output "$GITHUB_OUTPUT" "${options[@]}"
       - name: Retain sanitized API-specific proof
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1196,7 +1251,7 @@ jobs:
   assemble-candidate:
     name: Assemble verified application, native and container candidate
     if: >-
-      ${{ !cancelled() && needs.prepare.result == 'success' &&
+      ${{ !cancelled() && !inputs.android_api28_candidate && needs.prepare.result == 'success' &&
           needs.native-package-smoke.result == 'success' &&
           needs.musl-package.result == 'success' &&
           needs.image-native-validation.result == 'success' &&
@@ -1430,6 +1485,65 @@ jobs:
         with:
           name: emulebb-rust-release-candidate
           path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/*
+          if-no-files-found: error
+          retention-days: 30
+
+  assemble-android-api28-candidate:
+    name: Retain the signed API 28 APK and all ten emulator proofs in Actions
+    if: ${{ inputs.android_api28_candidate }}
+    needs: [prepare, android-apk-package, android-apk-admission, android-apk-qualification]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      EMULEBB_RUST_REPO: ${{ github.workspace }}
+      EMULEBB_TOOLING_REPO: ${{ github.workspace }}/.ci/emulebb-tooling
+      EMULEBB_TESTS_REPO: ${{ github.workspace }}/.ci/emulebb-build-tests
+      MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
+      PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+      EMULEBB_ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.apk_version_code }}
+    steps:
+      - *apk-checkout-source
+      - *apk-checkout-build
+      - *apk-checkout-tooling
+      - *apk-checkout-miniupnp
+      - *apk-checkout-pcp
+      - *apk-checkout-harness
+      - *apk-python
+      - *apk-python-dependencies
+      - *apk-download
+      - name: Download separate API 28–37 proofs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: emulebb-rust-android-apk-proof-*
+          merge-multiple: false
+          path: ${{ runner.temp }}/emulebb-rust-out/apk-evidence
+      - name: Bind all ten proofs to the single signed APK
+        working-directory: .ci/emulebb-build
+        env:
+          APK_MANIFEST_SHA256: ${{ needs.android-apk-package.outputs.manifest_sha256 }}
+          APK_BUILD_REF: ${{ needs.prepare.outputs.apk_build_ref }}
+          APK_HARNESS_REF: ${{ needs.prepare.outputs.apk_harness_ref }}
+          EXPECTED_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
+          APK_PAYLOAD: ${{ runner.temp }}/emulebb-rust-out/apk-input
+        run: >-
+          python -B -m emule_workspace assemble-rust-android-apk-evidence-ci --universal-api28
+          --apk-payload "$APK_PAYLOAD"
+          --apk-manifest-name "emulebb-rust-v$RELEASE_VERSION-android-universal.apk.manifest.json"
+          --apk-manifest-sha256 "$APK_MANIFEST_SHA256" --apk-source-sha "$EXPECTED_SOURCE_SHA"
+          --expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256" --apk-version-code "$EMULEBB_ANDROID_VERSION_CODE"
+          --release-version "$RELEASE_VERSION" --apk-build-ref "$APK_BUILD_REF" --apk-harness-ref "$APK_HARNESS_REF"
+          --evidence-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/apk-evidence" --release-dir "$APK_PAYLOAD"
+      - name: Retain the unpublished Android candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emulebb-rust-android-api28-candidate
+          path: ${{ runner.temp }}/emulebb-rust-out/apk-input/*
           if-no-files-found: error
           retention-days: 30
 

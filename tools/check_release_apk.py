@@ -47,7 +47,8 @@ def check_apk_identity(
         raise RuntimeError("Signed APK does not match the producer's independent payload digest")
 
 
-def expected_workflow(environment: Mapping[str, str], source_sha: str, producer_attempt: str) -> dict[str, str]:
+def expected_workflow(environment: Mapping[str, str], source_sha: str, producer_attempt: str, *,
+                      universal_api28: bool = False) -> dict[str, str]:
     """Require the same hosted run and the exact successful material-producing attempt."""
     run_id = environment.get("GITHUB_RUN_ID", "")
     attempt = environment.get("GITHUB_RUN_ATTEMPT", "")
@@ -57,6 +58,9 @@ def expected_workflow(environment: Mapping[str, str], source_sha: str, producer_
             or any(re.fullmatch(r"[1-9][0-9]{0,19}", counter) is None for counter in (run_id, attempt, producer_attempt))
             or int(producer_attempt) > int(attempt)):
         raise RuntimeError("APK admission requires this GitHub run and a valid producer attempt")
+    if universal_api28 and (environment.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+                            or environment.get("GITHUB_REF_TYPE") != "branch"):
+        raise RuntimeError("API 28 APK admission requires a manual branch qualification run")
     return {"repository": repository, "runId": run_id, "workflowSha": source_sha, "runAttempt": producer_attempt}
 
 
@@ -76,6 +80,7 @@ def main() -> None:
     parser.add_argument("--release-version", required=True)
     parser.add_argument("--version-code", type=int, required=True)
     parser.add_argument("--producer-attempt", required=True)
+    parser.add_argument("--universal-api28", action="store_true")
     args = parser.parse_args()
 
     materials = {
@@ -87,7 +92,7 @@ def main() -> None:
                    for digest in (args.manifest_sha256, args.apk_sha256, args.signer_sha256))
             or not 1 <= args.version_code <= 2_100_000_000):
         raise RuntimeError("APK admission requires immutable source, checksum and release inputs")
-    workflow = expected_workflow(os.environ, args.source_sha, args.producer_attempt)
+    workflow = expected_workflow(os.environ, args.source_sha, args.producer_attempt, universal_api28=args.universal_api28)
     checked_checkout(ROOT, args.source_sha, label="APK admission release control")
     version = resolve_release_version(requested_version=args.release_version, channel="nightly",
                                       ref_name="", ref_type="", cargo_version=workspace_version())
@@ -101,9 +106,10 @@ def main() -> None:
     admit = runpy.run_path(str(owner)).get("admit_payload")
     if not callable(admit):
         raise RuntimeError("The selected Harness does not export signed APK admission")
+    contract = {"universal_api28": True} if args.universal_api28 else {}
     value = admit(args.payload, f"emulebb-rust-v{version}-android-universal.apk.manifest.json",
                   source_sha=args.source_sha, manifest_sha256=args.manifest_sha256,
-                  expected_cert_sha256=args.signer_sha256)
+                  expected_cert_sha256=args.signer_sha256, **contract)
     check_apk_identity(value, materials=materials, version=version, code=args.version_code,
                        apk_sha256=args.apk_sha256, workflow=workflow)
     sbom_name = f"emulebb-rust-v{version}-android-universal.sbom.spdx.json"

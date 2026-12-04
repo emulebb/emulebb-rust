@@ -22,6 +22,10 @@ on:
         description: "Qualify optional distributions on an unpublished Nightly run"
         type: boolean
         default: false
+      android_api28_candidate:
+        description: "Qualify the signed API 28 universal APK in Actions only"
+        type: boolean
+        default: false
       diagnostic_run_id:
         description: "Optional original Nightly run for read-only APK replay"
         required: false
@@ -46,7 +50,8 @@ on:
 
 concurrency:
   group: >-
-    ${{ (inputs.diagnostic_run_id || inputs.diagnostic_source_sha ||
+    ${{ inputs.android_api28_candidate && format('rust-nightly-android-api28-{0}', github.ref) ||
+        (inputs.diagnostic_run_id || inputs.diagnostic_source_sha ||
          inputs.diagnostic_manifest_sha256 ||
          (inputs.diagnostic_image && inputs.diagnostic_image != 'none')) &&
         format('rust-nightly-android-diagnostic-{0}-{1}', github.ref, inputs.diagnostic_image) || 'rust-nightly' }}
@@ -69,9 +74,9 @@ jobs:
     name: Derive immutable nightly metadata
     # Any diagnostic input closes the normal release path, even when incomplete.
     if: >-
-      ${{ !inputs.diagnostic_run_id && !inputs.diagnostic_source_sha &&
+      ${{ inputs.android_api28_candidate || (!inputs.diagnostic_run_id && !inputs.diagnostic_source_sha &&
           !inputs.diagnostic_manifest_sha256 &&
-          (!inputs.diagnostic_image || inputs.diagnostic_image == 'none') }}
+          (!inputs.diagnostic_image || inputs.diagnostic_image == 'none')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -80,6 +85,14 @@ jobs:
       previous_ref: ${{ steps.metadata.outputs.previous_ref }}
       should_build: ${{ steps.metadata.outputs.should_build }}
     steps:
+      - name: Require an exclusively unpublished APK candidate request
+        if: ${{ inputs.android_api28_candidate }}
+        env:
+          CONFLICTING_MODE: ${{ inputs.publish || inputs.rehearse_optional_distributions || inputs.diagnostic_run_id || inputs.diagnostic_source_sha || inputs.diagnostic_manifest_sha256 || (inputs.diagnostic_image && inputs.diagnostic_image != 'none') || false }}
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF_TYPE" = branch
+          test "$CONFLICTING_MODE" = false
       - name: Require main for Nightly publication
         if: ${{ github.event_name == 'schedule' || inputs.publish }}
         run: |
@@ -128,7 +141,7 @@ jobs:
   package:
     name: Build and optionally publish nightly
     needs: [prepare, verify-source]
-    if: ${{ needs.prepare.outputs.should_build == 'true' && needs.verify-source.result == 'success' }}
+    if: ${{ !inputs.android_api28_candidate && needs.prepare.outputs.should_build == 'true' && needs.verify-source.result == 'success' }}
     uses: ./.github/workflows/release.yml
     permissions:
       contents: write
@@ -144,6 +157,26 @@ jobs:
       publish: ${{ github.event_name == 'schedule' || inputs.publish }}
       rehearse_optional_distributions: ${{ inputs.rehearse_optional_distributions || false }}
     secrets: inherit
+
+  android-api28-candidate:
+    name: Qualify unpublished signed API 28 APK
+    needs: [prepare, verify-source]
+    if: ${{ inputs.android_api28_candidate && needs.prepare.outputs.should_build == 'true' && needs.verify-source.result == 'success' }}
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      release_version: ${{ needs.prepare.outputs.version }}
+      source_ref: ${{ needs.prepare.outputs.sha }}
+      channel: nightly
+      publish: false
+      android_api28_candidate: true
+    secrets:
+      EMULEBB_ANDROID_KEYSTORE_BASE64: ${{ secrets.EMULEBB_ANDROID_KEYSTORE_BASE64 }}
+      EMULEBB_ANDROID_KEY_ALIAS: ${{ secrets.EMULEBB_ANDROID_KEY_ALIAS }}
+      EMULEBB_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.EMULEBB_ANDROID_KEYSTORE_PASSWORD }}
+      EMULEBB_ANDROID_KEY_PASSWORD: ${{ secrets.EMULEBB_ANDROID_KEY_PASSWORD }}
 
   distribution-candidates:
     name: Build optional distribution candidates
@@ -161,7 +194,7 @@ jobs:
   apk-diagnostic:
     name: Read-only original APK diagnostic replay
     if: >-
-      ${{ github.event_name == 'workflow_dispatch' &&
+      ${{ github.event_name == 'workflow_dispatch' && !inputs.android_api28_candidate &&
           (inputs.diagnostic_run_id || inputs.diagnostic_source_sha ||
            inputs.diagnostic_manifest_sha256 ||
            (inputs.diagnostic_image && inputs.diagnostic_image != 'none')) }}

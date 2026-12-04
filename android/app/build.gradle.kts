@@ -67,6 +67,9 @@ abstract class EmulebbRuntimeInventory : DefaultTask() {
 }
 
 val tvDevelopment = providers.gradleProperty("emulebbTvDevelopment").orElse("false").map { it.toBooleanStrict() }
+val universalApi28 = providers.gradleProperty("emulebbUniversalApi28").orElse("false").map { it.toBooleanStrict() }
+val expandedAbis = tvDevelopment.get() || universalApi28.get()
+require(!tvDevelopment.get() || !universalApi28.get()) { "Select one API 28 APK build mode" }
 
 android {
     namespace = "org.emulebb.android"
@@ -75,13 +78,13 @@ android {
     ndkVersion = "30.0.16248370"
     defaultConfig {
         applicationId = "org.emulebb.android"
-        minSdk = if (tvDevelopment.get()) 28 else 31
+        minSdk = if (expandedAbis) 28 else 31
         targetSdk = 37
         versionCode = providers.gradleProperty("emulebbVersionCode").get().toInt()
         versionName = providers.gradleProperty("emulebbVersionName").get()
         ndk {
             abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
-            if (tvDevelopment.get()) abiFilters.add("armeabi-v7a")
+            if (expandedAbis) abiFilters.add("armeabi-v7a")
         }
     }
     buildFeatures { buildConfig = true }

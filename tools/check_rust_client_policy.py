@@ -1298,9 +1298,9 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
             or gate.get("permissions") != {"contents": "read", "actions": "read"}):
         errors.append("Release input preflight must be unconditional and read-only after release preparation")
     producers = {
-        "native-package": None,
+        "native-package": "${{ !inputs.android_api28_candidate }}",
         "optional-macos-package": "${{ needs.prepare.outputs.platform_profile == 'windows-linux' }}",
-        "musl-package": None,
+        "musl-package": "${{ !inputs.android_api28_candidate }}",
         "android-package": "${{ inputs.channel == 'nightly' }}",
         "android-apk-package": "${{ inputs.channel == 'nightly' }}",
     }
@@ -1327,6 +1327,8 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                "path": path, "persist-credentials": False}
         for path, (repo, pin) in repositories.items()
     }
+    expected_checkouts[".ci/emulebb-apk-builder"]["ref"] = "${{ needs.prepare.outputs.apk_build_ref }}"
+    expected_checkouts[".ci/emulebb-apk-harness"]["ref"] = "${{ needs.prepare.outputs.apk_harness_ref }}"
     if checkout_refs != expected_checkouts:
         errors.append("Release input preflight must check out the exact native and signed APK source roles")
     commands = [step.get("run", "") for step in steps]
@@ -1342,13 +1344,15 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                 '--harness-repo .ci/emulebb-build-tests --harness-sha "$EMULEBB_BUILD_TESTS_REF"',
                 '--tooling-repo .ci/emulebb-tooling --tooling-sha "$EMULEBB_TOOLING_REF"',
                 '--prepared-image "$EMULEBB_LINUX_PREPARED_IMAGE"',
-                '--apk-builder-repo .ci/emulebb-apk-builder --apk-builder-sha "$EMULEBB_APK_BUILD_REF"',
-                '--apk-harness-repo .ci/emulebb-apk-harness --apk-harness-sha "$EMULEBB_APK_BUILD_TESTS_REF"',
+                '--apk-builder-repo .ci/emulebb-apk-builder --apk-builder-sha "$APK_BUILD_REF"',
+                '--apk-harness-repo .ci/emulebb-apk-harness --apk-harness-sha "$APK_HARNESS_REF"',
                 '--validator-repo .ci/emulebb-release-validator --validator-sha "$EMULEBB_RELEASE_VALIDATOR_REF"',
             )) or preflight.get("env") != {
                 "EXPECTED_SOURCE_SHA": "${{ needs.prepare.outputs.source_sha }}",
                 "EMULEBB_WORKSPACE_ROOT": "${{ github.workspace }}",
                 "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+                "APK_BUILD_REF": "${{ needs.prepare.outputs.apk_build_ref }}",
+                "APK_HARNESS_REF": "${{ needs.prepare.outputs.apk_harness_ref }}",
             }):
         errors.append("Release input preflight must verify policy and pinned inputs before waiting for source checks")
     return errors
@@ -1390,11 +1394,32 @@ def check_nightly_coordination(
             "existing-version publication rejection",
         ),
     }
-    return [
+    errors = [
         f"nightly coordination is missing {description}"
         for fragment, (source, description) in required.items()
         if fragment not in source
     ]
+    nightly = yaml.safe_load(workflow)
+    jobs = nightly.get("jobs", {})
+    apk = jobs.get("android-api28-candidate", {})
+    guard = next((step for step in jobs.get("prepare", {}).get("steps", [])
+                  if step.get("name") == "Require an exclusively unpublished APK candidate request"), {})
+    expected = "needs.prepare.outputs.should_build == 'true' && needs.verify-source.result == 'success'"
+    if (jobs.get("package", {}).get("if") != f"${{{{ !inputs.android_api28_candidate && {expected} }}}}"
+            or apk.get("if") != f"${{{{ inputs.android_api28_candidate && {expected} }}}}"
+            or apk.get("needs") != ["prepare", "verify-source"] or apk.get("uses") != "./.github/workflows/release.yml"
+            or apk.get("permissions") != {"contents": "read", "actions": "read"}
+            or apk.get("with") != {"release_version": "${{ needs.prepare.outputs.version }}",
+                                  "source_ref": "${{ needs.prepare.outputs.sha }}", "channel": "nightly",
+                                  "publish": False, "android_api28_candidate": True}
+            or guard.get("if") != "${{ inputs.android_api28_candidate }}" or "continue-on-error" in guard
+            or 'test "$CONFLICTING_MODE" = false' not in guard.get("run", "")
+            or apk.get("secrets") != {key: f"${{{{ secrets.{key} }}}}" for key in (
+                "EMULEBB_ANDROID_KEYSTORE_BASE64", "EMULEBB_ANDROID_KEY_ALIAS",
+                "EMULEBB_ANDROID_KEYSTORE_PASSWORD", "EMULEBB_ANDROID_KEY_PASSWORD",
+            )}):
+        errors.append("Nightly API 28 APK qualification must use the isolated, unpublished read-only release call")
+    return errors
 
 
 def check_release_image_promotion(workflow_text: str | None = None) -> list[str]:
@@ -1709,7 +1734,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
                       "android-apk-package", "android-apk-admission", "android-apk-qualification", "optional-fedora"]
     if assemble.get("needs") != expected_needs:
         errors.append("Candidate assembly must retain every native/image/Android prerequisite")
-    expected_condition = """${{ !cancelled() && needs.prepare.result == 'success' &&
+    expected_condition = """${{ !cancelled() && !inputs.android_api28_candidate && needs.prepare.result == 'success' &&
         needs.native-package-smoke.result == 'success' && needs.musl-package.result == 'success' &&
         needs.image-native-validation.result == 'success' &&
         (needs.android-package.result == 'success' ||
@@ -1727,7 +1752,8 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     if len(downloads) != 1 or downloads[0].get("if") != "${{ inputs.channel == 'nightly' }}":
         errors.append("Candidate assembly must download Android developer bundles exactly for nightly")
     authorities = yaml.safe_load(text).get("env", {})
-    for key in ("EMULEBB_RELEASE_VALIDATOR_REF", "EMULEBB_APK_BUILD_REF", "EMULEBB_APK_BUILD_TESTS_REF"):
+    for key in ("EMULEBB_RELEASE_VALIDATOR_REF", "EMULEBB_APK_BUILD_REF", "EMULEBB_APK_BUILD_TESTS_REF",
+                "EMULEBB_APK_API28_BUILD_REF", "EMULEBB_APK_API28_HARNESS_REF"):
         if re.fullmatch(r"[0-9a-f]{40}", str(authorities.get(key, ""))) is None:
             errors.append(f"APK release requires explicit immutable {key}")
     if re.fullmatch(r"[0-9a-f]{64}", str(authorities.get("EMULEBB_ANDROID_SIGNER_SHA256", ""))) is None:
@@ -1748,7 +1774,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     }
     if checkout_refs != {
         ".ci/release-control": {"ref": "${{ github.workflow_sha }}", "path": ".ci/release-control", "persist-credentials": False},
-        ".ci/emulebb-build-tests": {"repository": "emulebb/emulebb-build-tests", "ref": "${{ env.EMULEBB_APK_BUILD_TESTS_REF }}",
+        ".ci/emulebb-build-tests": {"repository": "emulebb/emulebb-build-tests", "ref": "${{ needs.prepare.outputs.apk_harness_ref }}",
                                     "path": ".ci/emulebb-build-tests", "persist-credentials": False},
     }:
         errors.append("APK admission must use the exact clean release-control and pinned runtime Harness checkouts")
@@ -1759,7 +1785,8 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         "producer_attempt": "${{ steps.apk.outputs.producer_attempt }}", "artifact_id": "${{ steps.payload.outputs.artifact-id }}",
     }:
         errors.append("Signed APK producer must expose exact package digests, upload ID and producing attempt")
-    for job in (admission, qualify, assemble):
+    api28_assemble = jobs.get("assemble-android-api28-candidate", {})
+    for job in (admission, qualify, assemble, api28_assemble):
         downloads = [step.get("with", {}) for step in job.get("steps", [])
                      if step.get("uses", "").startswith("actions/download-artifact@")]
         exact = "${{ needs.android-apk-package.outputs.artifact_id }}"
@@ -1774,12 +1801,53 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         "EXPECTED_SOURCE_SHA": "${{ needs.prepare.outputs.source_sha }}",
         "RELEASE_VERSION": "${{ needs.prepare.outputs.release_version }}",
         "EMULEBB_ANDROID_VERSION_CODE": "${{ needs.prepare.outputs.apk_version_code }}",
+        "APK_BUILD_REF": "${{ needs.prepare.outputs.apk_build_ref }}",
+        "APK_HARNESS_REF": "${{ needs.prepare.outputs.apk_harness_ref }}",
     }
     if (len(admission_commands) != 1 or admission_commands[0].get("if")
             or any(admission_commands[0].get("env", {}).get(name) != value for name, value in expected_admission_env.items())):
         errors.append("APK admission must verify independent producer and prepared release inputs")
-    if qualify.get("strategy", {}).get("matrix") != {"image": ["apk31", "apk32", "apk33", "apk34", "apk35", "apk36", "apk37"]}:
-        errors.append("APK runtime qualification must cover exactly Android APIs 31 through 37")
+    legacy_images = json.dumps([f"apk{api}" for api in range(31, 38)], separators=(",", ":"))
+    universal_images = json.dumps([f"apk{api}" for api in range(28, 38)], separators=(",", ":"))
+    matrix = f"${{{{ fromJSON(inputs.android_api28_candidate && '{universal_images}' || '{legacy_images}') }}}}"
+    if qualify.get("strategy", {}).get("matrix") != {"image": matrix}:
+        errors.append("APK runtime qualification must cover APIs 31–37 by default and APIs 28–37 only for the unpublished candidate")
+    authorities_step = next((step for step in jobs.get("prepare", {}).get("steps", []) if step.get("id") == "apk-authority"), {})
+    prepared = jobs.get("prepare", {}).get("outputs", {})
+    if (authorities_step.get("env") != {
+        "APK_BUILD_REF": "${{ inputs.android_api28_candidate && env.EMULEBB_APK_API28_BUILD_REF || env.EMULEBB_APK_BUILD_REF }}",
+        "APK_HARNESS_REF": "${{ inputs.android_api28_candidate && env.EMULEBB_APK_API28_HARNESS_REF || env.EMULEBB_APK_BUILD_TESTS_REF }}",
+    } or prepared.get("apk_build_ref") != "${{ steps.apk-authority.outputs.build_ref }}"
+            or prepared.get("apk_harness_ref") != "${{ steps.apk-authority.outputs.harness_ref }}"
+            or "continue-on-error" in authorities_step or "if" in authorities_step
+            or '''printf 'build_ref=%s\\nharness_ref=%s\\n' "$APK_BUILD_REF" "$APK_HARNESS_REF" >> "$GITHUB_OUTPUT"'''
+            not in authorities_step.get("run", "")):
+        errors.append("APK sources must use separate exact pins for the unpublished API 28 candidate")
+    guard = next((step for step in jobs.get("prepare", {}).get("steps", [])
+                  if step.get("name") == "Scope API 28 APK qualification to unpublished manual Nightly runs"), {})
+    if (guard.get("if") != "${{ inputs.android_api28_candidate }}" or "continue-on-error" in guard
+            or guard.get("env") != {"CONFLICTING_MODE": "${{ inputs.publish || inputs.rehearse_optional_distributions || false }}"}
+            or any(fragment not in guard.get("run", "") for fragment in (
+                'test "$GITHUB_EVENT_NAME" = workflow_dispatch', 'test "$GITHUB_REF_TYPE" = branch',
+                'test "$RELEASE_CHANNEL" = nightly', 'test "$RELEASE_PLATFORM_PROFILE" = full',
+                'test "$CONFLICTING_MODE" = false',
+            ))):
+        errors.append("The reusable release must refuse API 28 qualification outside an unpublished manual Nightly")
+    api28_steps = api28_assemble.get("steps", [])
+    if (api28_assemble.get("if") != "${{ inputs.android_api28_candidate }}"
+            or api28_assemble.get("needs") != ["prepare", "android-apk-package", "android-apk-admission", "android-apk-qualification"]
+            or api28_assemble.get("permissions") != {"contents": "read"}
+            or "continue-on-error" in api28_assemble
+            or any("continue-on-error" in step for step in api28_steps)
+            or any("assemble-android-api28-candidate" in job.get("needs", ()) for job in jobs.values())
+            or not any("assemble-rust-android-apk-evidence-ci --universal-api28" in step.get("run", "") for step in api28_steps)
+            or not any(step.get("with", {}).get("name") == "emulebb-rust-android-api28-candidate"
+                       and step["with"].get("if-no-files-found") == "error" for step in api28_steps)):
+        errors.append("Unpublished Android assembly must retain only its own exact signed APK and complete guest evidence")
+    peer_downloads = [step for step in qualify.get("steps", []) if step.get("with", {}).get("name") ==
+                      "emulebb-rust-android-developer-payload-x86_64"]
+    if len(peer_downloads) != 1 or peer_downloads[0].get("if") != "${{ !contains(fromJSON('[\"apk28\",\"apk29\",\"apk30\"]'), matrix.image) }}":
+        errors.append("Only modern APK guests may consume the same-source x86_64 peer")
     for job in (package, admission, qualify):
         if job.get("if") != "${{ inputs.channel == 'nightly' }}" or "continue-on-error" in job:
             errors.append("APK jobs must be nightly-required without failure waivers")
@@ -1789,20 +1857,25 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         (package, "package-rust-android-apk-ci", ('--expected-source-sha "$EXPECTED_SOURCE_SHA"',
             '--expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
             '--version-code "$EMULEBB_ANDROID_VERSION_CODE"',
+            "${{ inputs.android_api28_candidate && '--universal-api28' || '' }}",
             'printf \'producer_attempt=%s\\n\' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"')),
         (admission, "tools/check_release_apk.py", ('--source-sha "$EXPECTED_SOURCE_SHA"',
             '--payload "$APK_PAYLOAD" --harness-repo .ci/emulebb-build-tests',
-            '--harness-sha "$EMULEBB_APK_BUILD_TESTS_REF"', '--signer-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
-            '--builder-sha "$EMULEBB_APK_BUILD_REF"', '--tooling-sha "$EMULEBB_TOOLING_REF"',
+            '--harness-sha "$APK_HARNESS_REF"', '--signer-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
+            '--builder-sha "$APK_BUILD_REF"', '--tooling-sha "$EMULEBB_TOOLING_REF"',
             '--miniupnp-sha "$MINIUPNP_REF"', '--pcpnatpmp-sha "$PCPNATPMP_REF"',
             '--manifest-sha256 "$APK_MANIFEST_SHA256"', '--apk-sha256 "$APK_SHA256"',
             '--version-code "$EMULEBB_ANDROID_VERSION_CODE"', '--release-version "$RELEASE_VERSION"',
-            '--producer-attempt "$APK_PRODUCER_ATTEMPT"')),
+            '--producer-attempt "$APK_PRODUCER_ATTEMPT"',
+            "${{ inputs.android_api28_candidate && '--universal-api28' || '' }}")),
         (qualify, "qualify-rust-android-apk-ci", ('--apk-source-sha "$EXPECTED_SOURCE_SHA"',
             '--apk-manifest-sha256 "$APK_MANIFEST_SHA256"',
             '--expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
             '--apk-version-code "$EMULEBB_ANDROID_VERSION_CODE"',
-            '--apk-build-ref "$EMULEBB_APK_BUILD_REF"', '--apk-harness-ref "$EMULEBB_APK_BUILD_TESTS_REF"')),
+            '--apk-build-ref "$APK_BUILD_REF"', '--apk-harness-ref "$APK_HARNESS_REF"',
+            'if [[ "$UNIVERSAL_API28" = true ]]; then options+=(--universal-api28); fi',
+            'apk28|apk29|apk30) test "$UNIVERSAL_API28" = true ;;',
+            '--peer-artifacts "$EMULEBB_WORKSPACE_OUTPUT_ROOT/peer-input" --peer-build-ref "$EMULEBB_BUILD_REF" --soak-seconds 60')),
     ):
         commands = [step for step in job.get("steps", []) if command in step.get("run", "")]
         if len(commands) != 1 or any(fragment not in commands[0]["run"] for fragment in fragments):

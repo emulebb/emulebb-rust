@@ -63,7 +63,8 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
             job = workflow["jobs"]["android-apk-qualification"]
             step = next(step for step in job["steps"] if "qualify-rust-android-apk-ci" in step.get("run", ""))
             if mutation == "api":
-                job["strategy"]["matrix"]["image"].pop()
+                matrix = job["strategy"]["matrix"]
+                matrix["image"] = matrix["image"].replace(',"apk37"', "")
             elif mutation == "source":
                 step["env"]["EXPECTED_SOURCE_SHA"] = "${{ github.sha }}"
             elif mutation == "certificate":
@@ -87,6 +88,31 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
             else:
                 job["continue-on-error"] = True
             with self.subTest(mutation=mutation):
+                self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
+
+    def test_api28_evidence_cannot_enter_the_legacy_release_graph(self):
+        for mutation in ("assembly-guard", "publication-edge", "write-access", "selector", "older-peer", "universal-flag"):
+            with self.subTest(mutation=mutation):
+                workflow = deepcopy(self.workflow)
+                jobs = workflow["jobs"]
+                candidate = jobs["assemble-android-api28-candidate"]
+                if mutation == "assembly-guard":
+                    jobs["assemble-candidate"]["if"] = jobs["assemble-candidate"]["if"].replace(
+                        " !inputs.android_api28_candidate &&", "")
+                elif mutation == "publication-edge":
+                    jobs["publish-image"]["needs"].append("assemble-android-api28-candidate")
+                elif mutation == "write-access":
+                    candidate["permissions"]["contents"] = "write"
+                elif mutation == "selector":
+                    step = next(step for step in jobs["prepare"]["steps"] if step.get("id") == "apk-authority")
+                    step["env"]["APK_BUILD_REF"] = "${{ env.EMULEBB_APK_API28_BUILD_REF }}"
+                elif mutation == "older-peer":
+                    step = next(step for step in jobs["android-apk-qualification"]["steps"] if step.get("with", {}).get("name") ==
+                                "emulebb-rust-android-developer-payload-x86_64")
+                    step.pop("if")
+                else:
+                    step = next(step for step in candidate["steps"] if "assemble-rust-android-apk-evidence-ci" in step.get("run", ""))
+                    step["run"] = step["run"].replace(" --universal-api28", "")
                 self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
 
     def test_source_identity_and_exact_two_abis_cannot_be_removed(self):
