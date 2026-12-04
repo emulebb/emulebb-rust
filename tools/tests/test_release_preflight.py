@@ -39,6 +39,7 @@ class ReleasePreflightTests(unittest.TestCase):
             patch.object(PREFLIGHT, "check_android_shell_schema", return_value="emulebb.android.native-package/1"),
             patch.object(PREFLIGHT, "check_openapi_digest", return_value=(Path("openapi.yaml"), "a" * 64)),
             patch.object(PREFLIGHT, "check_openapi_routes"),
+            patch.object(PREFLIGHT, "check_apk_peer_profile") as seed_peer,
             patch.object(PREFLIGHT, "check_prepared_builder", return_value={"cryptographicallyVerified": True}),
         ):
             PREFLIGHT.main()
@@ -47,6 +48,7 @@ class ReleasePreflightTests(unittest.TestCase):
         checkout.assert_any_call(validator, "6" * 40, label="Package release validator")
         apk.assert_called_once_with(builder, producer=(apk_builder, "4" * 40), harness=(apk_harness, "5" * 40),
                                     validator=(validator, "6" * 40))
+        seed_peer.assert_called_once_with(PREFLIGHT.ROOT, apk_harness, Path("openapi.yaml"))
         receipt = json.loads(output.getvalue())
         self.assertEqual(receipt["apkBuilderSha"], "4" * 40)
         self.assertEqual(receipt["validatorSha"], "6" * 40)

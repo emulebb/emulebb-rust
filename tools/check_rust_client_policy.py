@@ -1017,7 +1017,7 @@ def check_workflow_job_timeouts(
             "single-active-pr": 5,
             "change-scope": 5,
             "workflow-lint": 10,
-            "build-test": 45,
+            "build-test": "${{ matrix.runner == 'windows-latest' && 60 || 45 }}",
             "build-musl": 45,
             "rest-openapi": 15,
             "quality": 30,

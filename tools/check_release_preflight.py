@@ -52,6 +52,40 @@ def check_openapi_routes(source: Path, harness: Path, contract: Path) -> None:
     ], check=True, env=environment, timeout=60)
 
 
+def check_apk_peer_profile(source: Path, harness: Path, contract: Path) -> None:
+    """Seed the signed APK's CLI peer before any Android emulator starts."""
+    script = """
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+sys.path.insert(0, sys.argv[1])
+from emule_test_harness.android_apk_peer import PREFIX, production_peer
+
+class ProfileSeeded(Exception):
+    pass
+
+def stop_at_guest_creation(*arguments):
+    if arguments[:-1] != (*PREFIX, "shell", "mkdir", "-m", "700"):
+        raise RuntimeError("Unexpected guest action before CLI peer profile creation")
+    raise ProfileSeeded
+
+peer = {"files": {"emulebb-rust": {"sha256": "0" * 64}}}
+with TemporaryDirectory() as directory:
+    try:
+        with production_peer(stop_at_guest_creation, peer, adb="", child={},
+                             report_dir=Path(directory), rust_source=Path(sys.argv[2]),
+                             bind_ip="127.0.0.1"):
+            raise RuntimeError("APK peer preflight reached guest execution")
+    except ProfileSeeded:
+        pass
+"""
+    environment = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    environment["EMULEBB_REST_OPENAPI_CONTRACT_PATH"] = str(contract)
+    subprocess.run([sys.executable, "-I", "-B", "-c", script, str(harness), str(source)],
+                   check=True, env=environment, timeout=60)
+
+
 def builder_module(builder: Path, name: str):
     sys.path.insert(0, str(builder))
     try:
@@ -143,6 +177,7 @@ def main() -> None:
     shell_schema = check_android_shell_schema(builder, validator)
     contract, openapi_sha256 = check_openapi_digest(source, tooling)
     check_openapi_routes(source, harness, contract)
+    check_apk_peer_profile(source, apk_harness, contract)
     attestation = check_prepared_builder(builder, args.builder_sha, args.prepared_image)
     print(json.dumps({
         "sourceSha": args.source_sha, "toolingSha": args.tooling_sha, "harnessSha": args.harness_sha,
