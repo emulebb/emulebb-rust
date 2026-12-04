@@ -5,7 +5,9 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import android.os.Handler
+import java.net.Inet4Address
 
 /** Read-only addresses from Android's current network inventory. */
 internal class PhoneAddresses(
@@ -43,7 +45,17 @@ internal class PhoneAddresses(
             }
         }
         callback = listener
-        connectivity.registerNetworkCallback(NetworkRequest.Builder().clearCapabilities().build(), listener, handler)
+        val request = NetworkRequest.Builder().apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                clearCapabilities()
+            } else {
+                // WHY: Older builders start with these capabilities and cannot clear them as a group.
+                removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+                removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            }
+        }
+        connectivity.registerNetworkCallback(request.build(), listener, handler)
         refresh()
     }
 
@@ -52,6 +64,16 @@ internal class PhoneAddresses(
         callback = null
         networks.clear()
     }
+
+    fun localHosts(): List<String> = networks.values.flatMap { (caps, properties) ->
+        if (caps == null || (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) return@flatMap emptyList()
+        properties?.linkAddresses.orEmpty().mapNotNull { link ->
+            val address = link.address
+            if (address is Inet4Address && !address.isLoopbackAddress && !address.isAnyLocalAddress &&
+                !address.isMulticastAddress) address.hostAddress else null
+        }
+    }.distinct().sorted()
 
     private fun refresh() {
         val addresses = networks.values.flatMap { (caps, properties) ->

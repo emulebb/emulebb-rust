@@ -3,6 +3,7 @@ package org.emulebb.android
 import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.AlertDialog
 import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipDescription
@@ -16,7 +17,6 @@ import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Build
-import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -26,6 +26,7 @@ import android.os.PersistableBundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
+import android.text.method.PasswordTransformationMethod
 import android.view.View
 import android.view.WindowManager
 import android.view.WindowInsets
@@ -57,10 +58,14 @@ class MainActivity : Activity() {
     private var exitAfterStop = false
     private lateinit var phoneAddresses: PhoneAddresses
     private lateinit var wanAddress: TextView
+    private var tvWebuiAddresses: TextView? = null
     private lateinit var status: TextView
     private lateinit var error: TextView
     private lateinit var networkWait: TextView
     private lateinit var permissions: TextView
+    private lateinit var storagePaths: TextView
+    private var grantAllFiles: Button? = null
+    private var chooseAppStorage: Button? = null
     private lateinit var pending: TextView
     private lateinit var linkError: TextView
     private lateinit var discardLink: Button
@@ -128,6 +133,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val television = ShellFiles.isTelevision(this)
         pendingStop = savedInstanceState?.getString("pendingStop")
         exitAfterStop = savedInstanceState?.getBoolean("exitAfterStop") == true
         // The setup screen deliberately shows credentials; keep them out of
@@ -159,9 +165,11 @@ class MainActivity : Activity() {
         error = label("")
         networkWait = label("", R.id.network_wait_status)
         val localAddresses = label("LAN and interface addresses\nNone", R.id.local_addresses)
+        if (television) tvWebuiAddresses = label("")
         wanAddress = label("WAN IPv4  Unknown", R.id.wan_address)
         phoneAddresses = PhoneAddresses(requireNotNull(getSystemService(ConnectivityManager::class.java)), handler) {
             localAddresses.show(it)
+            updateTelevisionWebui()
         }
         permissions = label("")
         pending = label("", R.id.pending_link)
@@ -171,8 +179,13 @@ class MainActivity : Activity() {
             pendingLinkError = ""
             updatePendingLink()
         }
-        button("Grant all-files access", R.id.grant_all_files_access) {
-            launchSettings(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+        if (ShellFiles.offersAllFilesAccess()) {
+            grantAllFiles = button("Grant all-files access", R.id.grant_all_files_access) {
+                selectStorage(appManaged = false)
+            }
+            chooseAppStorage = button("Use app storage", R.id.use_app_storage) {
+                selectStorage(appManaged = true)
+            }
         }
         button("Allow notifications", R.id.allow_notifications) {
             if (Build.VERSION.SDK_INT >= 33) {
@@ -194,6 +207,17 @@ class MainActivity : Activity() {
         bind = edit("REST bind address", R.id.bind_addr).apply { setText("0.0.0.0:20017") }
         label("API key")
         key = edit("API key", R.id.api_key)
+        if (television) {
+            key.transformationMethod = PasswordTransformationMethod.getInstance()
+            button("Show API key") {
+                if (!busy && key.text.isNotEmpty()) {
+                    val dialog = AlertDialog.Builder(this).setTitle("API key")
+                        .setMessage(key.text.toString()).setPositiveButton("Close", null).create()
+                    dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    dialog.show()
+                }
+            }
+        }
         button("Copy API key", R.id.copy_api_key) {
             val clip = ClipData.newPlainText("eMuleBB API key", key.text.toString())
             clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
@@ -203,10 +227,24 @@ class MainActivity : Activity() {
         regenerate = button("Regenerate API key") { key.setText(ShellFiles.newKey()) }
         save = button("Save settings", R.id.save_settings) { saveSettings(false) }
         label("Starting enables the eD2K/Kad peer service; new profiles connect automatically. Incoming files are shared automatically.")
-        label("New-profile folders:\nCompleted and shared: ${ShellFiles.defaultIncoming()}\nAdditional sharing: ${ShellFiles.defaultShared()}\nIncomplete files stay in app-managed storage. Manage current folders in WebUI Settings and Sharing; changes are preserved.", R.id.storage_paths)
+        storagePaths = label("", R.id.storage_paths)
         start = button("Start", R.id.start_service) { saveSettings(true) }
         stop = button("Stop daemon", R.id.stop_service) { requestStop(exit = false) }
         stopAndExit = button("Stop daemon & exit app", R.id.stop_service_and_exit) { requestStop(exit = true) }
+        if (television) {
+            panel.removeView(start)
+            panel.removeView(stop)
+            panel.addView(start, 2)
+            panel.addView(stop, 3)
+            grantAllFiles?.let {
+                panel.removeView(it)
+                panel.addView(it, 4)
+            }
+            chooseAppStorage?.let {
+                panel.removeView(it)
+                panel.addView(it, 5)
+            }
+        }
         open = button("Open WebUI", R.id.open_webui) {
             address?.let { endpoint ->
                 try {
@@ -225,14 +263,17 @@ class MainActivity : Activity() {
         }
         label("Share version, service and Android details with recent app and daemon logs. The ZIP includes only share-safe log fields.")
         shareDiagnostics = button("Share diagnostics", R.id.share_diagnostics) { shareDiagnosticReport() }
-        label("Client settings, sharing, transfers and diagnostics are available in the WebUI. Copy the API key into its sign-in screen.")
-        label("Continuous operation uses battery and network traffic. All-files access is required; notifications and battery exemption are recommended.")
+        label(if (television) "Enter the API key when the WebUI asks you to sign in."
+            else "Client settings, sharing, transfers and diagnostics are available in the WebUI. Copy the API key into its sign-in screen.")
+        label("Continuous operation uses battery and network traffic. Notifications and battery exemption are recommended.")
         val scroll = ScrollView(this).apply { addView(panel) }
-        window.setDecorFitsSystemWindows(false)
-        scroll.setOnApplyWindowInsetsListener { view, insets ->
-            val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            scroll.setOnApplyWindowInsetsListener { view, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
         }
         setContentView(scroll)
         scroll.requestApplyInsets()
@@ -350,10 +391,23 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun selectStorage(appManaged: Boolean) {
+        try {
+            if (!ShellFiles.hasProfileDatabase(this)) ShellFiles.chooseStorage(this, appManaged)
+            if (!appManaged && !ShellFiles.hasRequiredStorageAccess(this)) {
+                launchSettings(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+            }
+        } catch (_: Exception) {
+            error.show("Cannot save storage choice")
+        }
+        updateControls()
+    }
+
     private fun saveSettings(andStart: Boolean) {
         if (busy || !serviceStatusKnown || !confirmedStopped || pendingStop != null) return
-        if (andStart && !Environment.isExternalStorageManager()) {
-            error.text = "Grant all-files access before starting"
+        if (andStart && !ShellFiles.hasRequiredStorageAccess(this)) {
+            error.text = if (ShellFiles.hasProfileDatabase(this)) "Restore all-files access before starting"
+                else "Grant all-files access or choose Use app storage before starting"
             return
         }
         if (andStart && Build.VERSION.SDK_INT >= 37 && checkSelfPermission(DaemonService.LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED) {
@@ -368,6 +422,9 @@ class MainActivity : Activity() {
         setup.execute {
             try {
                 ShellFiles.saveSettings(this, bindValue, keyValue, ShellFiles.prepareWebui(this))
+                if (andStart && !ShellFiles.hasProfileDatabase(this)) {
+                    ShellFiles.chooseStorage(this, ShellFiles.usesAppManagedStorage(this))
+                }
                 handler.post {
                     if (!isDestroyed) {
                         busy = false
@@ -421,6 +478,43 @@ class MainActivity : Activity() {
         stop.isEnabled = serviceStatusKnown && pendingStop == null && !confirmedStopped
         stopAndExit.isEnabled = serviceStatusKnown && pendingStop == null && (!busy || !confirmedStopped)
         open.isEnabled = pendingStop == null && phase == "Running" && address != null
+        updateStorageControls(stopped)
+        updateTelevisionWebui()
+    }
+
+    private fun updateStorageControls(stopped: Boolean) {
+        val initialized = ShellFiles.hasProfileDatabase(this)
+        val appManaged = ShellFiles.usesAppManagedStorage(this)
+        grantAllFiles?.apply {
+            visibility = if (!initialized || !appManaged) View.VISIBLE else View.GONE
+            isEnabled = !busy && stopped && (appManaged || !ShellFiles.hasRequiredStorageAccess(this@MainActivity))
+        }
+        chooseAppStorage?.apply {
+            visibility = if (initialized) View.GONE else View.VISIBLE
+            isEnabled = !busy && stopped && !appManaged
+        }
+        val mode = if (appManaged) "App storage" else "Shared storage"
+        storagePaths.show(if (initialized) "Storage: $mode. See current folders in WebUI Settings and Sharing."
+            else "Storage: $mode\nNew-profile Incoming: ${ShellFiles.defaultIncoming(this)}\nAdditional sharing: ${ShellFiles.defaultShared(this)}\nIncomplete files stay in app storage.")
+    }
+
+    private fun updateTelevisionWebui() {
+        val label = tvWebuiAddresses ?: return
+        val endpoint = address.takeIf { pendingStop == null && phase == "Running" }
+        if (endpoint == null) {
+            label.show("")
+            return
+        }
+        val host = endpoint.substringBeforeLast(':')
+        val port = endpoint.substringAfterLast(':')
+        val lan = phoneAddresses.localHosts()
+        val hosts = when (host) {
+            "0.0.0.0" -> lan
+            in lan -> listOf(host)
+            else -> emptyList()
+        }
+        label.show(if (hosts.isEmpty()) "WebUI is running. No LAN address is available for its current bind address."
+            else hosts.joinToString("\n", prefix = "Open WebUI on another device\n") { "http://$it:$port/" })
     }
 
     private fun queryStatus() {
@@ -434,7 +528,12 @@ class MainActivity : Activity() {
             val exemption = requireNotNull(getSystemService(PowerManager::class.java)).isIgnoringBatteryOptimizations(packageName)
             val local = Build.VERSION.SDK_INT < 37 || checkSelfPermission(DaemonService.LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
             val restricted = requireNotNull(getSystemService(ActivityManager::class.java)).isBackgroundRestricted
-            permissions.show("Files: ${if (Environment.isExternalStorageManager()) "allowed" else "required"}; local network: ${if (local) "allowed" else "required"}; notifications: ${if (notifications) "allowed" else "disabled"}; battery exemption: ${if (exemption) "allowed" else "disabled"}; background restriction: ${if (restricted) "enabled" else "disabled"}")
+            val files = when {
+                ShellFiles.usesAppManagedStorage(this@MainActivity) -> "app-managed"
+                ShellFiles.hasRequiredStorageAccess(this@MainActivity) -> "allowed"
+                else -> "required"
+            }
+            permissions.show("Files: $files; local network: ${if (local) "allowed" else "required"}; notifications: ${if (notifications) "allowed" else "disabled"}; battery exemption: ${if (exemption) "allowed" else "disabled"}; background restriction: ${if (restricted) "enabled" else "disabled"}")
             handler.postDelayed(this, 1_000)
         }
     }

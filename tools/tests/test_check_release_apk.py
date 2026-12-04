@@ -69,6 +69,23 @@ class ReleaseApkTests(unittest.TestCase):
             with self.subTest(context=context, attempt=attempt), self.assertRaises(RuntimeError):
                 expected_workflow(context, "a" * 40, attempt)
 
+    def test_universal_apk_admits_manual_branch_and_scheduled_main(self):
+        environment = {
+            "GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW_SHA": self.workflow["workflowSha"],
+            "GITHUB_REPOSITORY": self.workflow["repository"], "GITHUB_RUN_ID": self.workflow["runId"],
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF_TYPE": "branch",
+        }
+        for event, ref in (("workflow_dispatch", "refs/heads/feature"), ("workflow_dispatch", "refs/heads/main"),
+                           ("schedule", "refs/heads/main")):
+            with self.subTest(event=event, ref=ref):
+                context = {**environment, "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref}
+                self.assertEqual(expected_workflow(context, "a" * 40, "1", universal_api28=True), self.workflow)
+        for overrides in ({"GITHUB_EVENT_NAME": "schedule"},
+                          {"GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": "refs/heads/feature"},
+                          {"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_REF_TYPE": "tag"}):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(RuntimeError, "manual branch run or scheduled main"):
+                expected_workflow({**environment, **overrides}, "a" * 40, "1", universal_api28=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,22 @@ on:
       channel:
         required: true
         type: string
+      source_sha:
+        type: string
+      harness_ref:
+        type: string
+      tooling_ref:
+        type: string
+      allow_failure:
+        type: boolean
+        default: false
+
+      retained_diagnostic:
+        type: boolean
+        default: false
+      diagnostic_conflict:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,6 +32,8 @@ permissions:
 
 jobs:
   installed-rpm:
+    if: ${{ !inputs.retained_diagnostic }}
+    continue-on-error: ${{ inputs.allow_failure }}
     name: Fedora RPM lifecycle (${{ matrix.machine }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -32,7 +50,7 @@ jobs:
     env:
       RELEASE_VERSION: ${{ inputs.version }}
       RELEASE_CHANNEL: ${{ inputs.channel }}
-      EXPECTED_SOURCE_SHA: ${{ github.workflow_sha }}
+      EXPECTED_SOURCE_SHA: ${{ inputs.source_sha || github.workflow_sha }}
       MACHINE: ${{ matrix.machine }}
       ARCH: ${{ matrix.arch }}
       FEDORA_IMAGE: fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
@@ -40,28 +58,31 @@ jobs:
       - name: Checkout exact Rust source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ env.EXPECTED_SOURCE_SHA }}
           path: rust
           persist-credentials: false
-      - name: Checkout pinned Builder
+      - &fedora-builder-checkout
+        name: Checkout pinned Builder
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
           ref: e80f23dc347bdcf1070f9b74e83be53ea21e95f2
           path: builder
           persist-credentials: false
-      - name: Checkout pinned package harness
+      - &fedora-harness-checkout
+        name: Checkout pinned package harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 1c7518b771d8447d29ce190b2c552ee0dd36857d
+          ref: ${{ inputs.harness_ref || '1c7518b771d8447d29ce190b2c552ee0dd36857d' }}
           path: harness
           persist-credentials: false
-      - name: Checkout pinned API contract
+      - &fedora-tooling-checkout
+        name: Checkout pinned API contract
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
-          ref: 6a5bc2e484f4faab08d0bd32d7b5949d534f5868
+          ref: ${{ inputs.tooling_ref || '6a5bc2e484f4faab08d0bd32d7b5949d534f5868' }}
           path: tooling
           persist-credentials: false
       - name: Download the source-bound GNU payload
@@ -69,35 +90,41 @@ jobs:
         with:
           name: emulebb-rust-native-payload-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/emulebb-rust-fedora/inputs
-      - name: Build and exercise the installed RPM with the native package harness
+      - &fedora-installed-smoke
+        name: Build and exercise the installed RPM with the native package harness
         shell: bash
         env:
           OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-fedora
+          SMOKE_PLATFORM: ${{ matrix.machine == 'aarch64' && 'ARM64' || 'x64' }}
         run: |
           set -euo pipefail
           test "$(git -C rust rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
           test "$(uname -m)" = "$MACHINE"
           docker run --rm --init \
-            -e RELEASE_VERSION -e RELEASE_CHANNEL -e EXPECTED_SOURCE_SHA -e MACHINE -e ARCH \
+            -e RELEASE_VERSION -e RELEASE_CHANNEL -e EXPECTED_SOURCE_SHA -e MACHINE -e SMOKE_PLATFORM \
             -e GITHUB_ACTIONS -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT -e GITHUB_WORKFLOW_SHA \
+            -e EMULEBB_WORKSPACE_ROOT=/workspace \
             -e EMULEBB_WORKSPACE_OUTPUT_ROOT=/output \
-            -e EMULEBB_REST_OPENAPI_CONTRACT_PATH=/tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/rust,target=/rust,readonly" \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/builder,target=/builder,readonly" \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/harness,target=/harness,readonly" \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/tooling,target=/tooling,readonly" \
+            -e EMULEBB_REST_OPENAPI_CONTRACT_PATH=/workspace/repos/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/rust,target=/workspace/repos/emulebb-rust,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/builder,target=/workspace/repos/emulebb-build,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/harness,target=/workspace/repos/emulebb-build-tests,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/tooling,target=/workspace/repos/emulebb-tooling,readonly" \
             --mount "type=bind,source=$OUTPUT_ROOT,target=/output" \
-            -w /builder "$FEDORA_IMAGE" bash -euo pipefail -c '
+            -w /workspace/repos/emulebb-build "$FEDORA_IMAGE" bash -euo pipefail -c '
               dnf -qy install --setopt=install_weak_deps=False rpm-build dpkg python3-pip git desktop-file-utils appstream
               python3 -m venv /tmp/qualifier
-              /tmp/qualifier/bin/python -m pip install -r /rust/tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3 psutil==7.2.2
-              git config --global --add safe.directory /rust
-              git config --global --add safe.directory /harness
-              directory=$(/tmp/qualifier/bin/python -B -c "from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_fedora_candidate; print(prepare_fedora_candidate(Path(\"/output\"), Path(\"/output/inputs\"), os.environ[\"RELEASE_VERSION\"], os.environ[\"MACHINE\"]))")
+              rust=/workspace/repos/emulebb-rust
+              harness=/workspace/repos/emulebb-build-tests
+              /tmp/qualifier/bin/python -m pip install -r "$rust/tools/requirements-ci.txt" click==8.4.1 pydantic==2.14.3 psutil==7.2.2
+              git config --global --add safe.directory "$rust"
+              git config --global --add safe.directory "$harness"
+              /tmp/qualifier/bin/python -B -c "from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_fedora_candidate; directory = prepare_fedora_candidate(Path(\"/output\"), Path(\"/output/inputs\"), os.environ[\"RELEASE_VERSION\"], os.environ[\"MACHINE\"]); Path(\"/tmp/fedora-candidate-directory\").write_text(str(directory), encoding=\"utf-8\")"
+              directory=$(cat /tmp/fedora-candidate-directory)
               report="$directory/emulebb-rust-v$RELEASE_VERSION-distribution-fedora-$MACHINE-smoke.json"
-              /tmp/qualifier/bin/python -B /harness/scripts/smoke-rust-release-package.py \
-                --release-dir "$directory" --release-version "$RELEASE_VERSION" --rust-repo /rust \
-                --target-os linux --platform "$ARCH" --linux-install rpm \
+              /tmp/qualifier/bin/python -B "$harness/scripts/smoke-rust-release-package.py" \
+                --release-dir "$directory" --release-version "$RELEASE_VERSION" --rust-repo "$rust" \
+                --target-os linux --platform "$SMOKE_PLATFORM" --linux-install rpm \
                 --expected-source-sha "$EXPECTED_SOURCE_SHA" --expected-channel "$RELEASE_CHANNEL" \
                 --verify-profile-ownership --report-path "$report"
               mkdir /output/qualified
@@ -105,10 +132,156 @@ jobs:
               chmod a+rx /output/qualified
               chmod a+r /output/qualified/*
             '
-      - name: Retain RPM bytes and native lifecycle report
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752d3646cd9 # v7.0.2
+      - name: Put the RPM and proof in a lane-specific directory
+        env:
+          OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-fedora
+        run: |
+          mkdir "$OUTPUT_ROOT/qualified-distributions"
+          mv "$OUTPUT_ROOT/qualified" "$OUTPUT_ROOT/qualified-distributions/emulebb-rust-qualified-fedora-$MACHINE"
+      - name: Upload qualified Fedora package and lifecycle report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: emulebb-rust-qualified-fedora-${{ matrix.machine }}
-          path: ${{ runner.temp }}/emulebb-rust-fedora/qualified/*
+          path: ${{ runner.temp }}/emulebb-rust-fedora/qualified-distributions/
+          if-no-files-found: error
+          retention-days: 30
+
+  retained-diagnostic:
+    name: Retained Fedora RPM diagnostic (${{ matrix.machine }})
+    if: ${{ inputs.retained_diagnostic }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            machine: x86_64
+            arch: x64
+            deb: amd64
+            artifact: '15825807827'
+            archive_sha: c978d19d316a830fe2ae05224d2221e0cda21d6c8ab1e57b92c5dc2c76e6478d
+            deb_sha: 4f4efbae718df14160e964f9459fc7b0c855f99477509a7791bfc3ed7b5db29b
+          - runner: ubuntu-24.04-arm
+            machine: aarch64
+            arch: arm64
+            deb: arm64
+            artifact: '15826205006'
+            archive_sha: 1fe2a36b3bcb14d0472c3d4c8573991b61cdd9d7ec89827ce1e99df72b391e11
+            deb_sha: a644925bc1d923ab8dcad54e49030b826336760a337efe644eef38296266f55d
+    env:
+      RELEASE_VERSION: 0.1.0-beta.2.nightly.20261204.g66932609
+      RELEASE_CHANNEL: nightly
+      EXPECTED_SOURCE_SHA: 66932609fbe75b4f4cfb78c3f9e0d6ef8d60e06e
+      PRODUCER_RUN: '47302877981'
+      PRODUCER_ATTEMPT: '1'
+      MACHINE: ${{ matrix.machine }}
+      ARCH: ${{ matrix.arch }}
+      FEDORA_IMAGE: fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+    steps:
+      - name: Require a manual and exclusive Fedora diagnostic request
+        env:
+          CONFLICTING_MODE: ${{ inputs.diagnostic_conflict }}
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = emulebb/emulebb-rust
+          test "$GITHUB_REF_TYPE" = branch
+          test "$CONFLICTING_MODE" = false
+      - name: Checkout exact Rust source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-rust
+          ref: ${{ env.EXPECTED_SOURCE_SHA }}
+          path: rust
+          persist-credentials: false
+      - *fedora-builder-checkout
+      - *fedora-harness-checkout
+      - *fedora-tooling-checkout
+      - name: Admit the exact retained native GNU package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ matrix.artifact }}
+          ARCHIVE_SHA: ${{ matrix.archive_sha }}
+          DEB_SHA: ${{ matrix.deb_sha }}
+          DEB_ARCH: ${{ matrix.deb }}
+        run: |
+          test -n "$GH_TOKEN"
+          api="repos/emulebb/emulebb-rust/actions"
+          gh api "$api/runs/$PRODUCER_RUN/attempts/$PRODUCER_ATTEMPT" | jq -e \
+            --arg run "$PRODUCER_RUN" --arg attempt "$PRODUCER_ATTEMPT" --arg sha "$EXPECTED_SOURCE_SHA" '
+              .id == ($run | tonumber) and .run_attempt == ($attempt | tonumber)
+              and .head_sha == $sha and .workflow_id == 374105749 and .head_branch == "main"
+              and .path == ".github/workflows/nightly.yml" and .event == "workflow_dispatch"
+              and .status == "completed" and .conclusion == "success"
+              and .repository.full_name == "emulebb/emulebb-rust"
+              and .head_repository.full_name == "emulebb/emulebb-rust"
+            ' >/dev/null
+          gh api "$api/artifacts/$ARTIFACT" | jq -e --arg id "$ARTIFACT" --arg run "$PRODUCER_RUN" \
+            --arg arch "$ARCH" --arg digest "sha256:$ARCHIVE_SHA" --arg sha "$EXPECTED_SOURCE_SHA" '
+              .id == ($id | tonumber) and .workflow_run.id == ($run | tonumber)
+              and .name == ("emulebb-rust-native-payload-linux-" + $arch)
+              and .workflow_run.head_sha == $sha and .digest == $digest and .expired == false
+            ' >/dev/null
+          archive="$RUNNER_TEMP/gnu.zip"
+          gh api "$api/artifacts/$ARTIFACT/zip" > "$archive"
+          printf '%s  %s\n' "$ARCHIVE_SHA" "$archive" | sha256sum --check --strict
+          python3 -B - "$archive" "$RUNNER_TEMP/emulebb-rust-fedora/inputs" <<'PY'
+          import hashlib
+          import json
+          import os
+          import stat
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          destination = Path(sys.argv[2])
+          version = os.environ["RELEASE_VERSION"]
+          deb = f"emulebb-rust-v{version}-linux-{os.environ['DEB_ARCH']}.deb"
+          source = os.environ["EXPECTED_SOURCE_SHA"]
+          workflow = {"repository": "emulebb/emulebb-rust", "runId": os.environ["PRODUCER_RUN"],
+                      "runAttempt": os.environ["PRODUCER_ATTEMPT"], "workflowSha": source}
+          names = (deb, deb + ".manifest.json", deb + ".sbom.spdx.json")
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              for name in names:
+                  entries = [member for member in archive.infolist() if member.filename == name]
+                  if (len(entries) != 1 or entries[0].is_dir() or entries[0].file_size > 128 * 1024**2
+                          or stat.S_IFMT(entries[0].external_attr >> 16) not in (0, stat.S_IFREG)):
+                      raise SystemExit("Missing, duplicate or invalid native package member")
+              manifest = json.loads(archive.read(names[1]))
+              if (manifest["asset"] != deb or manifest["sha256"] != os.environ["DEB_SHA"]
+                      or manifest["version"] != version or manifest["platform"] != "linux-" + os.environ["MACHINE"]
+                      or manifest["source"]["emulebbRust"]["commit"] != source
+                      or manifest["workflow"] != workflow or manifest["origin"] != "github-actions"
+                      or manifest["sourceDirty"] is not False or manifest["sbom"] != names[2]):
+                  raise SystemExit("Native package manifest does not match original Nightly")
+              with archive.open(deb) as stream:
+                  if hashlib.file_digest(stream, "sha256").hexdigest() != os.environ["DEB_SHA"]:
+                      raise SystemExit("Native DEB differs from the original lifecycle receipt")
+              with archive.open(names[2]) as stream:
+                  if hashlib.file_digest(stream, "sha256").hexdigest() != manifest["sbomSha256"]:
+                      raise SystemExit("Native SBOM differs from its manifest")
+              destination.mkdir(parents=True)
+              archive.extractall(destination, members=names)
+          receipt = {"kind": "retained-fedora-diagnostic", "publishable": False, "sourceSha": source,
+                     "producer": workflow, "artifactId": os.environ["ARTIFACT"], "archiveSha256": os.environ["ARCHIVE_SHA"],
+                     "debSha256": os.environ["DEB_SHA"], "architecture": os.environ["MACHINE"]}
+          (destination.parent / "replay.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          PY
+      - name: Check the native input and pinned Fedora release
+        env:
+          OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-fedora
+          DEB_ARCH: ${{ matrix.deb }}
+        run: |
+          test "$(uname -m)" = "$MACHINE"
+          test "$(dpkg-deb -f "$OUTPUT_ROOT"/inputs/*.deb Architecture)" = "$DEB_ARCH"
+          test "$(docker run --rm "$FEDORA_IMAGE" rpm -E %fedora)" = 45
+      - *fedora-installed-smoke
+      - name: Retain RPM bytes and native lifecycle report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: retained-gnu-fedora-diagnostic-${{ matrix.machine }}
+          path: |
+            ${{ runner.temp }}/emulebb-rust-fedora/qualified/*
+            ${{ runner.temp }}/emulebb-rust-fedora/replay.json
           if-no-files-found: error
           retention-days: 30

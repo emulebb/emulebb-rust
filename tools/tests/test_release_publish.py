@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import sys
 import subprocess
 import tarfile
@@ -558,27 +559,53 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                             "#additional-packages", "Windows ARM64"):
             self.assertNotIn(unavailable, rendered)
 
-    def test_nightly_links_to_candidate_builds_from_the_same_run(self) -> None:
+    def test_nightly_links_to_qualification_from_the_same_run(self) -> None:
         data = self.inventory(("windows-x64.zip",))
         data["channel"] = "nightly"
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
-        self.assertIn("| Packages | GitHub Actions downloads |", rendered)
+        self.assertIn("[Build and qualification logs]", rendered)
         self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
 
+    def test_nightly_android_api28_and_optional_download_labels_describe_qualified_targets(self) -> None:
+        data = self.inventory(("android-universal.apk", "scoop.json", "nas-compose.zip"))
+        data.update(channel="nightly", apkUniversalApi28=True, optionalDistributions={"scoop": {}, "nas": {}})
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        for text in ("Android 9+ · ARMv7, ARM64 and x86_64", "fresh-profile x86_64 emulator qualification on APIs 28–37",
+                     "ARMv7 and ARM64 libraries passed static checks", "native amd64 and arm64 smoke",
+                     "x64 and ARM64 clean install and lifecycle smoke"):
+            self.assertIn(text, rendered)
+
     def test_qualified_extra_packages_are_direct_release_downloads(self) -> None:
-        suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "scoop.json")
+        suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "linux-x86_64-arch.pkg.tar.zst",
+                    "linux-aarch64-alpine.apk", "macos-universal2.dmg", "linux-aarch64-openwrt.apk", "scoop.json")
         data = self.inventory(suffixes)
-        data.update(channel="nightly", optionalDistributions={"fedora": {}, "scoop": {}})
+        data.update(channel="nightly", optionalDistributions={
+            "alpine-aarch64": {}, "arch": {}, "fedora": {}, "macos-universal2": {}, "openwrt-arm64": {}, "scoop": {},
+        })
+        data["artifacts"].append({"name": "emulebb-rust-alpine-aarch64.rsa.pub"})
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
         self.assertIn("### Additional packages", rendered)
         self.assertIn("[Additional packages](#additional-packages)", rendered)
-        self.assertNotIn(", Fedora RPM,", rendered)
+        self.assertIn("OpenWrt aarch64 · guest smoke", rendered)
+        self.assertNotIn("OpenWrt x86_64", rendered)
         for suffix in suffixes:
             self.assertEqual(rendered.count(f"/emulebb-rust-v{self.version}-{suffix})"), 1)
         self.assertNotIn("nas-compose.zip", rendered)
+        self.assertEqual(rendered.count("/emulebb-rust-alpine-aarch64.rsa.pub)"), 1)
         data["artifacts"].pop()
+        with self.assertRaisesRegex(RuntimeError, "missing its signing key"):
+            PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        data["artifacts"].append({"name": "emulebb-rust-alpine-aarch64.rsa.pub"})
+        data["artifacts"].pop(-2)
         with self.assertRaisesRegex(RuntimeError, "missing its download"):
             PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+
+    def test_one_qualified_fedora_architecture_can_publish_independently(self) -> None:
+        data = self.inventory(("linux-aarch64.rpm",))
+        data.update(channel="nightly", optionalDistributions={"fedora-aarch64": {}})
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        self.assertIn("Fedora aarch64", rendered)
+        self.assertNotIn("Fedora x86_64", rendered)
 
     def test_unpublished_candidate_uses_exact_local_urls_without_hosted_provenance(self) -> None:
         data = self.inventory(("windows-x64.zip", "android-universal.apk", "ubuntu-multiarch.oci.tar"))
@@ -699,6 +726,66 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             )
             self.assertEqual((notes.read_bytes(), (root / "SHA256SUMS").read_bytes()), finalized)
             self.assertEqual(notes.read_text(encoding="utf-8").count("## Downloads\n"), 1)
+
+    def test_summary_reports_included_and_omitted_optional_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            summary = Path(temporary) / "summary.md"
+            PUBLISH.write_distribution_summary(summary, {
+                "nas": "admitted",
+                "scoop": "Wrong file <digest>|ABI\nAdditional detail",
+                "openwrt": "no qualified artifacts",
+                "fedora": "no qualified artifacts",
+            })
+            content = summary.read_text(encoding="utf-8")
+            self.assertIn("| nas | Included |", content)
+            self.assertIn("| scoop | Omitted | Wrong file &lt;digest&gt;&#124;ABI Additional detail |", content)
+            self.assertIn("| openwrt | Omitted | No passing bundle was retained.", content)
+            self.assertNotIn("| fedora |", content)
+
+    def test_extension_uses_exact_base_and_exposes_only_a_successful_final_candidate(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base = root / "base"
+            base.mkdir()
+            original = b'{"base":true}\n'
+            manifest = "candidate.json"
+            (base / manifest).write_bytes(original)
+            final = root / "release"
+            proof = root / "proof"
+            owner = mock.Mock()
+            context, archive_identity = object(), object()
+            owner.candidate_path.side_effect = lambda directory, _: directory / manifest
+            digest = hashlib.sha256(original).hexdigest()
+
+            def verify(**arguments):
+                staged = arguments["release_dir"]
+                self.assertNotEqual(staged, base)
+                self.assertEqual((staged / manifest).read_bytes(), original)
+                self.assertFalse(final.exists())
+
+            def seal(_owner, **arguments):
+                staged = arguments["release_dir"]
+                self.assertFalse((staged / manifest).exists())
+                self.assertEqual(arguments["base_manifest_sha256"], digest)
+                self.assertEqual(arguments["qualified_distributions_dir"], proof)
+                self.assertFalse(final.exists())
+                (staged / manifest).write_bytes(b'{"final":true}\n')
+
+            owner.verify_candidate.side_effect = verify
+            arguments = dict(owner=owner, base_release_dir=base, qualified_distributions_dir=proof, release_dir=final,
+                             context=context, archives_dir=root / "archives", archive_identity=archive_identity)
+            with mock.patch.object(PUBLISH, "finalize_release_candidate", side_effect=seal) as finalize:
+                with self.assertRaisesRegex(RuntimeError, "differs from the assembled manifest"):
+                    PUBLISH.extend_release_candidate(**arguments, base_manifest_sha256="0" * 64)
+                owner.verify_candidate.assert_not_called()
+                finalize.side_effect = RuntimeError("sealing failed")
+                with self.assertRaisesRegex(RuntimeError, "sealing failed"):
+                    PUBLISH.extend_release_candidate(**arguments, base_manifest_sha256=digest)
+                self.assertFalse(final.exists())
+                finalize.side_effect = seal
+                PUBLISH.extend_release_candidate(**arguments, base_manifest_sha256=digest)
+            self.assertEqual((base / manifest).read_bytes(), original)
+            self.assertEqual((final / manifest).read_bytes(), b'{"final":true}\n')
 
     def test_write_and_pre_candidate_failures_restore_original_pair_for_retry(self) -> None:
         for fault in ("notes-replace", "checksum-write", "checksum-replace", "pre-candidate", "partial-candidate",
@@ -939,12 +1026,13 @@ class TestCandidateControl(unittest.TestCase):
     def test_apk_authorities_are_independent_of_native_sources_and_reader(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            args = PUBLISH.build_parser().parse_args([
-                "verify-public-candidate", *self.common(root), "--verified-candidate-sha256", "a" * 64,
-                "--apk-build-ref", "9" * 40, "--apk-harness-ref", "a" * 40,
-                "--apk-signer-sha256", "b" * 64, "--apk-version-code", "216000001",
-                "--apk-harness-repo", str(root / "apk-harness"),
-            ])
+            with mock.patch.dict(os.environ, {"EMULEBB_APK_UNIVERSAL_API28": "true"}):
+                args = PUBLISH.build_parser().parse_args([
+                    "verify-public-candidate", *self.common(root), "--verified-candidate-sha256", "a" * 64,
+                    "--apk-build-ref", "9" * 40, "--apk-harness-ref", "a" * 40,
+                    "--apk-signer-sha256", "b" * 64, "--apk-version-code", "216000001",
+                    "--apk-harness-repo", str(root / "apk-harness"),
+                ])
             args.channel = "nightly"
             owner = mock.Mock()
             with mock.patch.object(PUBLISH, "checked_checkout", return_value=root / "apk-harness") as checked:
@@ -956,6 +1044,7 @@ class TestCandidateControl(unittest.TestCase):
             owner.ApkSourceContext.assert_called_once_with("9" * 40, "a" * 40)
             self.assertEqual(values["apk_version_code"], 216000001)
             self.assertEqual(values["apk_signer_sha256"], "b" * 64)
+            self.assertIs(values["apk_universal_api28"], True)
             args.apk_harness_ref = ""
             with self.assertRaisesRegex(RuntimeError, "explicit source"):
                 PUBLISH.candidate_context(args, owner)
