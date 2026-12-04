@@ -1,6 +1,7 @@
 package org.emulebb.android
 
 import android.content.Context
+import android.os.Build
 import android.os.Environment
 import org.json.JSONObject
 import java.io.File
@@ -9,9 +10,22 @@ import java.security.SecureRandom
 
 internal object ShellFiles {
     fun profile(context: Context) = File(context.filesDir, "profile")
-    fun publicRoot() = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "eMuleBB")
-    fun defaultIncoming() = File(publicRoot(), "Incoming")
-    fun defaultShared() = File(publicRoot(), "Shared")
+    fun hasRequiredStorageAccess() =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+
+    private fun payloadRoot(context: Context): File {
+        val external = context.getExternalFilesDir(null)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return external ?: context.filesDir
+        return external ?: error("Payload storage is unavailable")
+    }
+
+    private fun exchangeRoot(context: Context): File {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return payloadRoot(context)
+        return File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "eMuleBB")
+    }
+
+    fun defaultIncoming(context: Context) = File(exchangeRoot(context), "Incoming")
+    fun defaultShared(context: Context) = File(exchangeRoot(context), "Shared")
 
     fun newKey(): String = ByteArray(32).also { SecureRandom().nextBytes(it) }
         .joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -65,10 +79,10 @@ internal object ShellFiles {
     }
 
     fun start(context: Context) {
-        val external = context.getExternalFilesDir(null) ?: error("Payload storage is unavailable")
+        val payload = payloadRoot(context)
         NativeBridge.call("start", "profile_dir" to profile(context).absolutePath,
-            "transfer_root" to File(external, "transfers").absolutePath,
-            "incoming_dir" to defaultIncoming().absolutePath, "shared_dir" to defaultShared().absolutePath)
+            "transfer_root" to File(payload, "transfers").absolutePath,
+            "incoming_dir" to defaultIncoming(context).absolutePath, "shared_dir" to defaultShared(context).absolutePath)
     }
 
     fun browserUrl(address: String): String {

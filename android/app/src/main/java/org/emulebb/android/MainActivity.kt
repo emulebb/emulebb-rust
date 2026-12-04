@@ -16,7 +16,6 @@ import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Build
-import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -171,8 +170,10 @@ class MainActivity : Activity() {
             pendingLinkError = ""
             updatePendingLink()
         }
-        button("Grant all-files access", R.id.grant_all_files_access) {
-            launchSettings(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            button("Grant all-files access", R.id.grant_all_files_access) {
+                launchSettings(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+            }
         }
         button("Allow notifications", R.id.allow_notifications) {
             if (Build.VERSION.SDK_INT >= 33) {
@@ -203,7 +204,7 @@ class MainActivity : Activity() {
         regenerate = button("Regenerate API key") { key.setText(ShellFiles.newKey()) }
         save = button("Save settings", R.id.save_settings) { saveSettings(false) }
         label("Starting enables the eD2K/Kad peer service; new profiles connect automatically. Incoming files are shared automatically.")
-        label("New-profile folders:\nCompleted and shared: ${ShellFiles.defaultIncoming()}\nAdditional sharing: ${ShellFiles.defaultShared()}\nIncomplete files stay in app-managed storage. Manage current folders in WebUI Settings and Sharing; changes are preserved.", R.id.storage_paths)
+        label("New-profile folders:\nCompleted and shared: ${ShellFiles.defaultIncoming(this)}\nAdditional sharing: ${ShellFiles.defaultShared(this)}\nIncomplete files stay in app-managed storage. Manage current folders in WebUI Settings and Sharing; changes are preserved.", R.id.storage_paths)
         start = button("Start", R.id.start_service) { saveSettings(true) }
         stop = button("Stop daemon", R.id.stop_service) { requestStop(exit = false) }
         stopAndExit = button("Stop daemon & exit app", R.id.stop_service_and_exit) { requestStop(exit = true) }
@@ -352,7 +353,7 @@ class MainActivity : Activity() {
 
     private fun saveSettings(andStart: Boolean) {
         if (busy || !serviceStatusKnown || !confirmedStopped || pendingStop != null) return
-        if (andStart && !Environment.isExternalStorageManager()) {
+        if (andStart && !ShellFiles.hasRequiredStorageAccess()) {
             error.text = "Grant all-files access before starting"
             return
         }
@@ -434,7 +435,12 @@ class MainActivity : Activity() {
             val exemption = requireNotNull(getSystemService(PowerManager::class.java)).isIgnoringBatteryOptimizations(packageName)
             val local = Build.VERSION.SDK_INT < 37 || checkSelfPermission(DaemonService.LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
             val restricted = requireNotNull(getSystemService(ActivityManager::class.java)).isBackgroundRestricted
-            permissions.show("Files: ${if (Environment.isExternalStorageManager()) "allowed" else "required"}; local network: ${if (local) "allowed" else "required"}; notifications: ${if (notifications) "allowed" else "disabled"}; battery exemption: ${if (exemption) "allowed" else "disabled"}; background restriction: ${if (restricted) "enabled" else "disabled"}")
+            val files = when {
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> "app-managed"
+                ShellFiles.hasRequiredStorageAccess() -> "allowed"
+                else -> "required"
+            }
+            permissions.show("Files: $files; local network: ${if (local) "allowed" else "required"}; notifications: ${if (notifications) "allowed" else "disabled"}; battery exemption: ${if (exemption) "allowed" else "disabled"}; background restriction: ${if (restricted) "enabled" else "disabled"}")
             handler.postDelayed(this, 1_000)
         }
     }

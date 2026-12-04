@@ -17,7 +17,6 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import android.os.Bundle
 import android.os.Build
-import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -208,12 +207,17 @@ class DaemonService : Service() {
         stopFailures = 0
         statusFailures = 0
         try {
-            val foregroundType = if (Build.VERSION.SDK_INT >= 34) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            val startingNotice = notification("Starting")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val foregroundType = if (Build.VERSION.SDK_INT >= 34) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE
+                }
+                startForeground(NOTICE, startingNotice, foregroundType)
             } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE
+                startForeground(NOTICE, startingNotice)
             }
-            startForeground(NOTICE, notification("Starting"), foregroundType)
             notifiedPhase = "Starting"
         } catch (failure: Exception) {
             // Promotion happens before native startup. A platform/AppOp denial
@@ -227,7 +231,7 @@ class DaemonService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (!Environment.isExternalStorageManager()) {
+        if (!ShellFiles.hasRequiredStorageAccess()) {
             fail("All-files access is required. Open the app to grant it.")
             return START_NOT_STICKY
         }
@@ -303,7 +307,7 @@ class DaemonService : Service() {
         override fun run() {
             if (destroyed) return
             try {
-                if (!Environment.isExternalStorageManager() && desired.get()) {
+                if (!ShellFiles.hasRequiredStorageAccess() && desired.get()) {
                     restartForNetwork = false
                     error = "All-files access was revoked; stopping the daemon"
                     setDesired(false)
