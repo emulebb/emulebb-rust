@@ -128,12 +128,13 @@ jobs:
               chmod a+rx /output/qualified
               chmod a+r /output/qualified/*
             '
-      - name: Put the RPM and proof in a lane-specific directory
+      - name: Copy the RPM and proof into a lane-specific directory
         env:
           OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-fedora
         run: |
-          mkdir "$OUTPUT_ROOT/qualified-distributions"
-          mv "$OUTPUT_ROOT/qualified" "$OUTPUT_ROOT/qualified-distributions/emulebb-rust-qualified-fedora-$MACHINE"
+          destination="$OUTPUT_ROOT/qualified-distributions/emulebb-rust-qualified-fedora-$MACHINE"
+          mkdir -p "$destination"
+          cp "$OUTPUT_ROOT"/qualified/* "$destination/"
       - name: Upload qualified Fedora package and lifecycle report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
