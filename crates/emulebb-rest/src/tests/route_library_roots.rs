@@ -33,6 +33,98 @@ async fn request(
 }
 
 #[tokio::test]
+async fn storage_view_reports_each_configured_root_with_all_its_roles() {
+    let fixture = unique_test_dir("storage-capacity");
+    let profile = fixture.join("profile");
+    let temp = fixture.join("temp");
+    let incoming = fixture.join("incoming");
+    let shared = fixture.join("library");
+    let web = fixture.join("web");
+    for directory in [&profile, &temp, &incoming, &shared, &web] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    let core = Arc::new(
+        EmulebbCore::new_with_network("test", FileIndex::in_memory().unwrap(), &temp, None)
+            .unwrap()
+            .with_profile_dir(profile.clone())
+            .with_incoming_dir(incoming.clone()),
+    );
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: Some(web.clone()),
+        },
+    );
+    let (status, _, _) = request(
+        &app,
+        "POST",
+        "/api/v1/library/roots",
+        Some(json!({"path": shared})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = request(
+        &app,
+        "POST",
+        "/api/v1/categories",
+        Some(json!({
+            "name": "TV", "tempDir": temp, "destinationDir": shared,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/storage")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        request(&app, "GET", "/api/v1/storage?path=unexpected", None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let (status, _, value) = request(&app, "GET", "/api/v1/storage", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let locations = value["data"]["locations"].as_array().unwrap();
+    for (path, kinds) in [
+        (&profile, &["profile"][..]),
+        (&temp, &["temp", "categoryTemp"]),
+        (&incoming, &["incoming"]),
+        (&shared, &["shared", "categoryIncoming"]),
+        (&web, &["webUi"]),
+    ] {
+        let path = emulebb_ed2k::long_path::normal_path_display(path);
+        let matches: Vec<_> = locations.iter().filter(|row| row["path"] == path).collect();
+        assert_eq!(matches.len(), 1, "{path}");
+        let entry = matches[0];
+        let total = entry["totalBytes"].as_u64().unwrap();
+        assert!(total > 0);
+        assert!(entry["availableBytes"].as_u64().unwrap() <= total);
+        for kind in kinds {
+            let role = entry["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|role| role["kind"] == *kind)
+                .unwrap();
+            if kind.starts_with("category") {
+                assert_eq!(role["name"], "TV");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn root_resources_preserve_identity_ownership_and_independent_watch_policy() {
     let temp = unique_test_dir("library-root-resources");
     let incoming = temp.join("incoming");

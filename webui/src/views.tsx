@@ -5,6 +5,7 @@ import { SearchLocalLabels } from "./searchLocalEvidence";
 import { LibraryTags } from "./libraryTags";
 import { clearEd2kHandoff, isEd2kFileLink, readEd2kHandoff } from "./ed2kHandoff";
 import { useRefreshRead } from "./useRefreshRead";
+import { DiagnosticsStorage } from "./diagnosticsStorage";
 import {
   Ban,
   Clipboard,
@@ -3157,6 +3158,7 @@ export function DiagnosticsView(props: {
               : `CPU average over ${(resources.cpuSampleIntervalMs / 1000).toFixed(1)} s.`}`}
         </p>
       </section>
+      <DiagnosticsStorage client={props.client} />
       <section class="view-grid">
         <Metric label="Process" value={String(diagnostics.processId ?? "n/a")} />
         <Metric label="Known Files" value={String(diagnostics.knownFileCount ?? 0)} />

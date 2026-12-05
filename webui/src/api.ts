@@ -94,6 +94,20 @@ export type ServerStatus = {
   [key: string]: unknown;
 };
 
+export type StorageRole = {
+  kind: "profile" | "temp" | "incoming" | "shared" | "categoryTemp" | "categoryIncoming" | "webUi" | "diagnostics";
+  name?: string;
+};
+
+export type StorageLocation = {
+  path: string;
+  roles: StorageRole[];
+  totalBytes: number | null;
+  availableBytes: number | null;
+};
+
+export type StorageStatus = { locations: StorageLocation[] };
+
 export type RuntimeDiagnostics = {
   processId?: number;
   processResources?: ProcessResources;

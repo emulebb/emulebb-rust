@@ -597,6 +597,7 @@ fn route_query_fields(
         | ("GET", "/api/v1/status")
         | ("GET", "/api/v1/stats")
         | ("GET", "/api/v1/diagnostics")
+        | ("GET", "/api/v1/storage")
         | ("GET", "/api/v1/network")
         | ("GET", "/api/v1/nat")
         | ("POST", "/api/v1/nat/operations/refresh")

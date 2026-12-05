@@ -123,6 +123,8 @@ mod direct_download_runtime;
 mod discovery_fetch;
 mod discovery_fetch_bound;
 mod disk_guard;
+mod storage_paths;
+pub use storage_paths::StoragePaths;
 mod download_admission;
 #[cfg(feature = "persistence-qualification")]
 #[doc(hidden)]

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/preact";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { RestClient } from "../../src/api";
@@ -97,6 +97,50 @@ describe("DiagnosticsView", () => {
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:diagnostic-bundle");
     expect(downloadedFileName).toBe("emulebb-rust-diagnostic-bundle-1792931696.json");
     expect(screen.getByText(`Downloaded: ${downloadedFileName}`)).toBeInTheDocument();
+  });
+
+  it("loads storage separately, keeps configured paths distinct, and retains the last reading on refresh failure", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    let respond!: (response: Response) => void;
+    fetch.mockReturnValueOnce(new Promise((resolve) => { respond = resolve; }));
+    fetch.mockRejectedValueOnce(new Error("Mount timed out"));
+    const client = new RestClient({ fetch });
+
+    render(<DiagnosticsView app={{}} capabilities={{}} runtimeDiagnostics={null}
+      eventStreamStatus={{ mode: "polling", enabled: false, connected: false, reconnectAttempts: 0, pollIntervalMs: 1000, retryIntervalMs: 1000 }}
+      client={client} run={async (operation) => { await operation(); }} />);
+
+    const storage = within(screen.getByRole("region", { name: "Storage" }));
+    const refresh = storage.getByRole("button", { name: "Refresh storage" });
+    expect(screen.getByRole("heading", { name: "Daemon resources" })).toBeInTheDocument();
+    expect(storage.getByRole("status")).toHaveTextContent("Loading storage");
+    expect(refresh).toBeDisabled();
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledWith("/api/v1/storage", expect.objectContaining({ method: "GET" }));
+    respond(Response.json({ data: { locations: [{
+      path: "/srv/downloads", roles: [{ kind: "incoming" }, { kind: "categoryTemp", name: "Film" }],
+      totalBytes: 2 ** 31, availableBytes: 0
+    }, {
+      path: "/srv/shared", roles: [{ kind: "shared" }], totalBytes: 2 ** 31, availableBytes: 0
+    }, {
+      path: "/mnt/offline", roles: [{ kind: "categoryIncoming", name: "Music" }],
+      totalBytes: null, availableBytes: null
+    }] } }));
+
+    const table = within(await storage.findByRole("table", { name: "Storage locations" }));
+    expect(table.getByRole("row", { name: /srv\/downloads/ })).toHaveTextContent("Incoming downloads, Category temp · Film");
+    expect(table.getByRole("row", { name: /srv\/shared/ })).toHaveTextContent("Shared files");
+    expect(table.getAllByText("0 B")).toHaveLength(2);
+    expect(table.getAllByText("2.0 GiB")).toHaveLength(2);
+    expect(table.getAllByText("Unavailable")).toHaveLength(2);
+    expect(table.getByRole("row", { name: /mnt\/offline/ })).toHaveTextContent("Category incoming · Music");
+
+    fireEvent.click(refresh);
+    expect(await storage.findByRole("alert")).toHaveTextContent("Mount timed out");
+    expect(storage.getByRole("alert")).toHaveTextContent("Showing the last successful reading");
+    expect(table.getByText("/srv/downloads")).toBeInTheDocument();
+    expect(refresh).toBeEnabled();
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it("runs explicit crash and shutdown actions directly without typing or dialogs", async () => {

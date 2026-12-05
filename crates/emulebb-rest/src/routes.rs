@@ -50,6 +50,8 @@ pub fn router_with_shutdown(
         shutdown,
         process_resources: Arc::default(),
         diagnostic_capture: Arc::new(tokio::sync::Semaphore::new(1)),
+        storage_probe: Arc::new(tokio::sync::Semaphore::new(1)),
+        web_root_dir: config.web_root_dir.clone(),
     };
     let health_router = Router::new()
         .route("/healthz", get(health))
@@ -61,6 +63,7 @@ pub fn router_with_shutdown(
         .route("/api/v1/events/status", get(event_status))
         .route("/api/v1/app/shutdown", post(shutdown_app))
         .route("/api/v1/diagnostics", get(diagnostics))
+        .route("/api/v1/storage", get(storage))
         .route(
             "/api/v1/diagnostics/bundles",
             post(capture_diagnostic_bundle),
