@@ -51,13 +51,21 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
                 self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
 
     def test_pre_emulator_admission_cannot_be_bypassed_or_use_unqualified_artifacts(self):
-        for fault in ("runtime-edge", "wrong-harness", "wrong-archive", "self-expected-digest", "secrets", "waiver"):
+        for fault in ("runtime-edge", "wrong-harness", "wrong-archive", "self-expected-digest", "secrets", "waiver",
+                      "peer-edge", "foreign-peer-run", "peer-check-removed"):
             with self.subTest(fault=fault):
                 workflow = deepcopy(self.workflow)
                 jobs = workflow["jobs"]
                 admission = jobs["android-apk-admission"]
                 if fault == "runtime-edge":
                     jobs["android-apk-qualification"]["needs"].remove("android-apk-admission")
+                elif fault == "peer-edge":
+                    admission["needs"].remove("android-package")
+                elif fault == "foreign-peer-run":
+                    admission["steps"][-2]["with"]["run-id"] = 321
+                elif fault == "peer-check-removed":
+                    admission["steps"][-1]["run"] = admission["steps"][-1]["run"].replace(
+                        '--peer-payload "$PEER_PAYLOAD" --peer-builder-sha "$EMULEBB_BUILD_REF"', "")
                 elif fault == "wrong-harness":
                     admission["steps"][1]["with"]["ref"] = "${{ env.EMULEBB_BUILD_TESTS_REF }}"
                 elif fault == "wrong-archive":

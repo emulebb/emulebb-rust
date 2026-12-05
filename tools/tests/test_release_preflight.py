@@ -50,6 +50,7 @@ class ReleasePreflightTests(unittest.TestCase):
                                     validator=(validator, "6" * 40))
         seed_peer.assert_called_once_with(PREFLIGHT.ROOT, apk_harness, Path("openapi.yaml"))
         receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt["apkPeerProfileSeed"], "passed")
         self.assertEqual(receipt["apkBuilderSha"], "4" * 40)
         self.assertEqual(receipt["validatorSha"], "6" * 40)
 

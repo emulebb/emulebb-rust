@@ -1769,8 +1769,9 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     qualify = jobs.get("android-apk-qualification", {})
     if package.get("needs") != ["prepare", "verify-source"]:
         errors.append("Signed APK packaging must require exact-source qualification")
-    if admission.get("needs") != ["prepare", "android-apk-package"] or admission.get("permissions") != {"contents": "read"}:
-        errors.append("APK admission must require prepared release inputs and the exact signed payload with read-only access")
+    if (admission.get("needs") != ["prepare", "android-apk-package", "android-package"]
+            or admission.get("permissions") != {"contents": "read"}):
+        errors.append("APK admission must require the signed payload and native peer with read-only access")
     if "secrets." in json.dumps(admission):
         errors.append("APK admission must not receive secrets")
     admission_steps = admission.get("steps", [])
@@ -1805,8 +1806,18 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         if sum(step.get("artifact-ids") == exact and step.get("merge-multiple") is True
                and not {"name", "pattern", "github-token", "repository", "run-id"} & set(step) for step in downloads) != 1:
             errors.append("APK admission, runtime and assembly must each download the single exact producer artifact ID")
+    admission_peers = [step for step in admission_steps if step.get("with", {}).get("name") ==
+                       "emulebb-rust-android-developer-payload-x86_64"]
+    if (len(admission_peers) != 1 or admission_peers[0].get("if") or not
+            admission_peers[0].get("uses", "").startswith("actions/download-artifact@")
+            or admission_peers[0]["with"] != {
+                "name": "emulebb-rust-android-developer-payload-x86_64",
+                "path": "${{ runner.temp }}/emulebb-rust-out/peer-input",
+            }):
+        errors.append("APK admission must download the exact same-run x86_64 peer before emulator fan-out")
     admission_commands = [step for step in admission_steps if "tools/check_release_apk.py" in step.get("run", "")]
     expected_admission_env = {
+        "PEER_PAYLOAD": "${{ runner.temp }}/emulebb-rust-out/peer-input",
         "APK_MANIFEST_SHA256": "${{ needs.android-apk-package.outputs.manifest_sha256 }}",
         "APK_SHA256": "${{ needs.android-apk-package.outputs.apk_sha256 }}",
         "APK_PRODUCER_ATTEMPT": "${{ needs.android-apk-package.outputs.producer_attempt }}",
@@ -1869,7 +1880,8 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
             '"$GITHUB_OUTPUT" --universal-api28',
             'printf \'producer_attempt=%s\\n\' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"')),
         (admission, "tools/check_release_apk.py", ('--source-sha "$EXPECTED_SOURCE_SHA"',
-            '--payload "$APK_PAYLOAD" --harness-repo .ci/emulebb-build-tests',
+            '--payload "$APK_PAYLOAD"', '--harness-repo .ci/emulebb-build-tests',
+            '--peer-payload "$PEER_PAYLOAD" --peer-builder-sha "$EMULEBB_BUILD_REF"',
             '--harness-sha "$APK_HARNESS_REF"', '--signer-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
             '--builder-sha "$APK_BUILD_REF"', '--tooling-sha "$EMULEBB_TOOLING_REF"',
             '--miniupnp-sha "$MINIUPNP_REF"', '--pcpnatpmp-sha "$PCPNATPMP_REF"',
