@@ -48,7 +48,7 @@ release's `SHA256SUMS` before installing.
 | **Alpine Linux** | x86_64, ARM64 | Alpine APK package and matching signing key |
 | **OpenWrt** | x86_64, ARM64 | OpenWrt APK for the corresponding firmware target |
 | **macOS** | Intel, Apple Silicon | Thin DMG for either CPU, or one Universal2 DMG |
-| **Android phones, Android TV, and Fire OS** | ARMv7, ARM64, x86_64 | One signed universal APK for Android API 28+, including compatible NVIDIA SHIELD and Fire TV devices |
+| **Android phones, Android TV, and Fire OS** | ARMv7, ARM64, x86_64 | One signed universal APK for Android 9 and newer (API level 28+), including compatible NVIDIA SHIELD and Fire TV devices |
 | **Android command line** | ARM64, x86_64 | Native shell tar/zstd archive |
 | **Docker and generic NAS** | Linux amd64, arm64 | Ubuntu or Alpine OCI image, or the Docker Compose NAS bundle |
 
