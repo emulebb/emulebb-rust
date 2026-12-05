@@ -2,7 +2,29 @@
 
 use crate::{Category, EmulebbCore, shared_directories::root_descriptors};
 use anyhow::Result;
-use std::{collections::BTreeSet, path::PathBuf};
+use emulebb_ed2k::disk_space;
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+pub struct StorageCapacity {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+impl StorageCapacity {
+    /// Read a configured directory's filesystem capacity on a blocking worker.
+    #[must_use]
+    pub fn probe(path: &Path) -> Option<Self> {
+        let directory = disk_space::volume_probe_directory(path)?;
+        let space = disk_space::volume_space(&directory)?;
+        Some(Self {
+            total_bytes: space.total_bytes,
+            available_bytes: space.available_bytes,
+        })
+    }
+}
 
 pub struct StoragePaths {
     pub profile: PathBuf,

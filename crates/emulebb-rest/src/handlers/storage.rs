@@ -9,9 +9,8 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use emulebb_core::StoragePaths;
+use emulebb_core::{StorageCapacity, StoragePaths, normal_path_display};
 use emulebb_diagnostics::{PROFILE_LOG_DIRECTORY_NAME, configured_writer_directory};
-use emulebb_ed2k::{disk_space, long_path::normal_path_display};
 use serde::Serialize;
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
@@ -102,12 +101,11 @@ fn measure(directories: BTreeMap<PathBuf, Vec<Role>>) -> Storage {
     let locations = directories
         .into_iter()
         .map(|(path, roles)| {
-            let stats = disk_space::volume_probe_directory(&path)
-                .and_then(|directory| disk_space::volume_space(&directory));
+            let stats = StorageCapacity::probe(&path);
             Location {
                 path: normal_path_display(&path),
                 roles,
-                total_bytes: stats.map(|space| space.total_bytes),
+                total_bytes: stats.as_ref().map(|space| space.total_bytes),
                 available_bytes: stats.map(|space| space.available_bytes),
             }
         })

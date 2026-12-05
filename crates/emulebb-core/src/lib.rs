@@ -124,7 +124,7 @@ mod discovery_fetch;
 mod discovery_fetch_bound;
 mod disk_guard;
 mod storage_paths;
-pub use storage_paths::StoragePaths;
+pub use storage_paths::{StorageCapacity, StoragePaths};
 mod download_admission;
 #[cfg(feature = "persistence-qualification")]
 #[doc(hidden)]

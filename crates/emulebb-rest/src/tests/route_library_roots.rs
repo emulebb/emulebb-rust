@@ -103,7 +103,7 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
         (&shared, &["shared", "categoryIncoming"]),
         (&web, &["webUi"]),
     ] {
-        let path = emulebb_ed2k::long_path::normal_path_display(path);
+        let path = emulebb_core::normal_path_display(path);
         let matches: Vec<_> = locations.iter().filter(|row| row["path"] == path).collect();
         assert_eq!(matches.len(), 1, "{path}");
         let entry = matches[0];
