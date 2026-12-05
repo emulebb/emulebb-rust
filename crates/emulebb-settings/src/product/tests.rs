@@ -67,6 +67,26 @@ fn startup_resolves_only_default_modes_before_validation() {
 }
 
 #[test]
+fn storage_reserve_overrides_survive_lower_automatic_defaults() {
+    let saved = SavedSettings::decode_overrides(
+        br#"{"storage":{"minFreeProfileBytes":1073741824,"minFreeTempBytes":5368709120}}"#,
+    )
+    .unwrap();
+    let resolved = saved.resolved().unwrap();
+    assert_eq!(resolved.storage.min_free_profile_bytes.value, 1073741824);
+    assert_eq!(resolved.storage.min_free_temp_bytes.value, 5368709120);
+    assert_eq!(resolved.storage.min_free_incoming_bytes.value, 0);
+    let lowered = resolved
+        .with_value(key("storage.minFreeTempBytes"), &json!(33554432))
+        .unwrap();
+    assert_eq!(lowered.storage.min_free_temp_bytes.value, 33554432);
+    let reset = lowered
+        .with_value(key("storage.minFreeTempBytes"), &json!(0))
+        .unwrap();
+    assert_eq!(reset.storage.min_free_temp_bytes.mode, ValueMode::Default);
+}
+
+#[test]
 fn validation_diagnostics_name_all_fields_without_echoing_input_values() {
     let mut values = SettingsValues::default();
     values.network.nickname = "Private Sample Value\n".into();

@@ -15,15 +15,27 @@
 
 use std::path::Path;
 
-/// Stable key for the filesystem volume containing `path` (or its nearest
-/// existing ancestor). Unlike [`physical_disk_key`], distinct volumes on one
-/// physical disk remain distinct because their free-space pools differ.
-pub(crate) fn volume_key(path: &Path) -> String {
-    let anchor = nearest_existing_ancestor(path).unwrap_or(path);
+/// Stable key for the filesystem volume containing an existing probe directory.
+/// Unlike [`physical_disk_key`], distinct volumes on one physical disk remain
+/// distinct because their free-space pools differ.
+pub(crate) fn volume_key(anchor: &Path) -> String {
+    #[cfg(target_os = "android")]
+    if let Some(identity) = emulebb_ed2k::disk_space::android_volume_identity(anchor) {
+        return format!("android-storage:{identity}");
+    }
+    native_volume_key(anchor)
+}
+
+fn native_volume_key(anchor: &Path) -> String {
     #[cfg(windows)]
     {
         windows_volume_mount_path(anchor)
-            .map(|mount| format!("vol:{}", mount.to_string_lossy().to_ascii_lowercase()))
+            .map(|mount| {
+                // Local drive letters and mounted folders can expose the same pool.
+                let name = windows_volume_device_path(&mount)
+                    .unwrap_or_else(|| mount.to_string_lossy().into_owned());
+                format!("vol:{}", name.to_ascii_lowercase())
+            })
             .or_else(|| drive_letter(anchor).map(|letter| format!("vol:{letter}:")))
             .unwrap_or_else(|| format!("vol:{}", anchor.to_string_lossy().to_ascii_lowercase()))
     }
@@ -40,6 +52,7 @@ pub(crate) fn volume_key(path: &Path) -> String {
     }
 }
 
+#[cfg(unix)]
 fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
     let mut candidate = Some(path);
     while let Some(current) = candidate {
@@ -80,7 +93,7 @@ pub(crate) fn physical_disk_key(path: &Path) -> String {
     {
         // WHY: every absolute Unix path starts at `/`. Its first component
         // cannot distinguish mounted filesystems for independent hash workers.
-        volume_key(path)
+        native_volume_key(nearest_existing_ancestor(path).unwrap_or(path))
     }
     #[cfg(not(any(windows, unix)))]
     {

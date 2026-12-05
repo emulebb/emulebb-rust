@@ -104,7 +104,9 @@ export function SettingsView(props: {
       <p>Apply an explicit settings update or restart the daemon to try again.</p>
     </div>}
     {ready && groups.map((group) => <div class="settings-control-section" key={group} data-settings-section={group} tabIndex={-1}>
-      <h3>{group[0].toUpperCase() + group.slice(1)}</h3><div class="settings-grid">
+      <h3>{group[0].toUpperCase() + group.slice(1)}</h3>
+      {group === "storage" && <p>Enter 0 to size the free-space reserve automatically for each volume, or enter a positive number of bytes for a fixed reserve.</p>}
+      <div class="settings-grid">
         {fields.filter((field) => field.key.startsWith(group + ".")).map((field) => <SettingEditor key={field.key} field={field}
           draft={draft[field.key]} busy={busy} error={errors.get(field.key) ?? issues[field.key]}
           running={settingAt(snapshot.data.effective, field.key) as SettingsValue}
@@ -197,11 +199,16 @@ function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: 
   saved: SettingsValue; schema: Record<string, unknown>; onChange: (draft: SettingDraft) => void }) {
   const { field, draft } = props;
   const label = settingLabel(field.key);
+  const volumeReserve = ["storage.minFreeProfileBytes", "storage.minFreeTempBytes", "storage.minFreeIncomingBytes"].includes(field.key);
   const disabled = props.busy || draft.mode === "default" || draft.unset;
   const list = ["dnsServers", "natBackends", "ipv4Cidrs"].includes(field.rule.kind);
   const values = Array.isArray(props.schema.enum) ? props.schema.enum.filter((item): item is string => typeof item === "string") : [];
-  const valueLabel = (value: SettingsValue) => field.rule.kind === "wireIdentity" && value === "emulebbRust" ? "eMuleBB Rust"
-    : field.rule.kind === "wireIdentity" && value === "stockEmule072a" ? "Stock eMule 0.72a" : displayValue(value);
+  const valueLabel = (value: SettingsValue) => {
+    if (volumeReserve && value === 0) return "Automatic";
+    if (field.rule.kind === "wireIdentity" && value === "emulebbRust") return "eMuleBB Rust";
+    if (field.rule.kind === "wireIdentity" && value === "stockEmule072a") return "Stock eMule 0.72a";
+    return displayValue(value);
+  };
   const change = (text: string) => props.onChange({ ...draft, text });
   return <fieldset class="setting-editor" disabled={props.busy}>
     <legend>{label} {field.application === "restart" && <span class="setting-badge">Restart</span>}</legend>
@@ -220,7 +227,7 @@ function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: 
         onChange={(event) => change(event.currentTarget.value)}>{values.map((value) => <option value={value} key={value}>{valueLabel(value)}</option>)}</select></label>
       : <label><span>{label}</span><input class="form-control" aria-label={label} aria-invalid={props.error ? "true" : "false"}
         inputMode={field.rule.kind === "integer" ? "numeric" : "text"} disabled={disabled} value={draft.text} onInput={(event) => change(event.currentTarget.value)} /></label>}
-    <small>Default: {valueLabel(field.defaultValue)}{field.unit !== "none" && ` · ${field.unit}`}</small>
+    <small>Default: {valueLabel(field.defaultValue)}{field.unit !== "none" && !volumeReserve && ` · ${field.unit}`}</small>
     {JSON.stringify(props.running) !== JSON.stringify(props.saved) && <small>Running: {valueLabel(props.running)}</small>}
     {props.error && <span class="field-error" role="alert">{props.error}</span>}
   </fieldset>;

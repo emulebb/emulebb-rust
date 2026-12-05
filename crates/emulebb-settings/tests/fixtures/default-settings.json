@@ -213,15 +213,15 @@
     },
     "minFreeIncomingBytes": {
       "mode": "default",
-      "value": 5368709120
+      "value": 0
     },
     "minFreeProfileBytes": {
       "mode": "default",
-      "value": 1073741824
+      "value": 0
     },
     "minFreeTempBytes": {
       "mode": "default",
-      "value": 5368709120
+      "value": 0
     },
     "tempDirectory": {
       "mode": "default",

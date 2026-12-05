@@ -8,6 +8,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, ServerInfo, VpnGuardConfig};
+#[cfg(target_os = "android")]
+pub use emulebb_ed2k::disk_space::register_android_volume_lookup;
 use emulebb_ed2k::{
     NatConfig, config::Ed2kRuntimeConfig, detect_interfaces, ed2k_tcp::Ed2kSecureIdent,
     ipfilter::IpFilter,

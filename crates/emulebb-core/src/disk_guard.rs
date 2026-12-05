@@ -5,58 +5,94 @@ use emulebb_ed2k::{disk_space, ed2k_transfer::StorageSpaceReservation};
 use emulebb_metadata::{DownloadIntent, DownloadJobStorageFailure, JobToken};
 use std::{collections::HashMap, path::PathBuf};
 
+const MIB: u64 = 1024 * 1024;
+const MIN_AUTOMATIC_FLOOR: u64 = 64 * MIB;
+const MAX_AUTOMATIC_FLOOR: u64 = 1024 * MIB;
+
 #[derive(Debug)]
 struct ProtectedVolume {
-    probe_path: PathBuf,
+    space: Option<disk_space::VolumeSpace>,
     reserved_bytes: u64,
     free_floor_bytes: u64,
+    automatic_floor: bool,
     required: bool,
 }
 fn reserve_on_volume_key(
     volumes: &mut HashMap<String, ProtectedVolume>,
     key: String,
-    path: PathBuf,
+    space: Option<disk_space::VolumeSpace>,
     bytes: u64,
     floor: u64,
 ) {
     let volume = volumes.entry(key).or_insert(ProtectedVolume {
-        probe_path: path,
+        space,
         reserved_bytes: 0,
         free_floor_bytes: 0,
+        automatic_floor: false,
         required: false,
     });
+    volume.space = volume
+        .space
+        .zip(space)
+        .map(|(previous, current)| disk_space::VolumeSpace {
+            available_bytes: previous.available_bytes.min(current.available_bytes),
+            total_bytes: previous.total_bytes.min(current.total_bytes),
+        });
     volume.reserved_bytes = volume.reserved_bytes.saturating_add(bytes);
     volume.free_floor_bytes = volume.free_floor_bytes.max(floor);
+    volume.automatic_floor |= floor == 0;
 }
-fn volume_is_insufficient(available: Option<u64>, reserved: u64, floor: u64) -> bool {
-    available.is_none_or(|available| available < reserved.saturating_add(floor))
+
+fn volume_meets_reservation(available: u64, reserved: u64, floor: u64) -> bool {
+    available
+        .checked_sub(reserved)
+        .is_some_and(|unreserved| unreserved >= floor)
+}
+
+fn volume_floor_bytes(total_bytes: u64, fixed_floor: u64, automatic: bool) -> u64 {
+    if automatic {
+        // WHY: total capacity keeps the reserve stable as downloads consume free space.
+        fixed_floor.max((total_bytes / 100).clamp(MIN_AUTOMATIC_FLOOR, MAX_AUTOMATIC_FLOOR))
+    } else {
+        fixed_floor
+    }
 }
 /// Runs only inside the native filesystem owner. Volume identification may
 /// touch unavailable mounts, so it cannot execute on an async Core worker.
 fn sufficient_storage(input: &[StorageSpaceReservation]) -> bool {
     let mut volumes = HashMap::new();
+    let mut probes = HashMap::new();
     for item in input {
-        let key = volume_key(&item.path);
-        reserve_on_volume_key(
-            &mut volumes,
-            key.clone(),
-            item.path.clone(),
-            item.bytes,
-            item.floor,
-        );
+        let probe = probes.entry(&item.path).or_insert_with(|| {
+            let anchor = disk_space::volume_probe_directory(&item.path)?;
+            Some((volume_key(&anchor), disk_space::volume_space(&anchor)))
+        });
+        let Some((key, space)) = probe else {
+            if item.required {
+                return false;
+            }
+            continue;
+        };
+        reserve_on_volume_key(&mut volumes, key.clone(), *space, item.bytes, item.floor);
         if item.required {
-            volumes.get_mut(&key).expect("inserted volume").required = true;
+            volumes.get_mut(key).expect("inserted volume").required = true;
         }
     }
     volumes
         .values()
         .filter(|volume| volume.required)
         .all(|volume| {
-            !volume_is_insufficient(
-                disk_space::available_space(&volume.probe_path),
-                volume.reserved_bytes,
-                volume.free_floor_bytes,
-            )
+            volume.space.is_some_and(|space| {
+                volume_meets_reservation(
+                    space.available_bytes,
+                    volume.reserved_bytes,
+                    volume_floor_bytes(
+                        space.total_bytes,
+                        volume.free_floor_bytes,
+                        volume.automatic_floor,
+                    ),
+                )
+            })
         })
 }
 impl EmulebbCore {
@@ -161,11 +197,32 @@ impl EmulebbCore {
 mod tests {
     use super::*;
     #[test]
-    fn aggregate_reservation_honors_floor_and_unknown_space_fails_closed() {
-        assert!(volume_is_insufficient(None, u64::MAX, u64::MAX));
-        assert!(!volume_is_insufficient(Some(150), 100, 50));
-        assert!(volume_is_insufficient(Some(149), 100, 50));
-        assert!(volume_is_insufficient(Some(u64::MAX - 1), u64::MAX, 1));
+    fn aggregate_reservation_honors_floor_and_overflow_fails_closed() {
+        assert!(volume_meets_reservation(150, 100, 50));
+        assert!(!volume_meets_reservation(149, 100, 50));
+        assert!(!volume_meets_reservation(u64::MAX - 1, u64::MAX, 1));
+        assert!(!volume_meets_reservation(u64::MAX, u64::MAX, 1));
+    }
+
+    #[test]
+    fn automatic_floors_scale_with_capacity_and_honor_fixed_overrides() {
+        assert_eq!(volume_floor_bytes(512 * MIB, 0, true), 64 * MIB);
+        assert_eq!(
+            volume_floor_bytes(8 * 1024 * MIB, 0, true),
+            8 * 1024 * MIB / 100
+        );
+        assert_eq!(volume_floor_bytes(1024 * 1024 * MIB, 0, true), 1024 * MIB);
+        assert_eq!(
+            volume_floor_bytes(8 * 1024 * MIB, 200 * MIB, true),
+            200 * MIB
+        );
+        assert_eq!(
+            volume_floor_bytes(8 * 1024 * MIB, 32 * MIB, false),
+            32 * MIB
+        );
+        let floor = volume_floor_bytes(8 * 1024 * MIB, 0, true);
+        assert!(volume_meets_reservation(512 * MIB, 300 * MIB, floor));
+        assert!(!volume_meets_reservation(350 * MIB, 300 * MIB, floor));
     }
 
     #[test]
@@ -174,21 +231,30 @@ mod tests {
         reserve_on_volume_key(
             &mut volumes,
             "shared".to_string(),
-            PathBuf::from("profile"),
+            Some(disk_space::VolumeSpace {
+                available_bytes: 500,
+                total_bytes: 1000,
+            }),
             0,
-            10,
+            0,
         );
         reserve_on_volume_key(
             &mut volumes,
             "shared".to_string(),
-            PathBuf::from("transfers"),
+            Some(disk_space::VolumeSpace {
+                available_bytes: 400,
+                total_bytes: 900,
+            }),
             100,
             50,
         );
         reserve_on_volume_key(
             &mut volumes,
             "incoming".to_string(),
-            PathBuf::from("incoming"),
+            Some(disk_space::VolumeSpace {
+                available_bytes: 300,
+                total_bytes: 500,
+            }),
             200,
             40,
         );
@@ -196,8 +262,12 @@ mod tests {
         assert_eq!(volumes.len(), 2);
         assert_eq!(volumes["shared"].reserved_bytes, 100);
         assert_eq!(volumes["shared"].free_floor_bytes, 50);
+        assert!(volumes["shared"].automatic_floor);
+        assert_eq!(volumes["shared"].space.unwrap().available_bytes, 400);
+        assert_eq!(volumes["shared"].space.unwrap().total_bytes, 900);
         assert_eq!(volumes["incoming"].reserved_bytes, 200);
         assert_eq!(volumes["incoming"].free_floor_bytes, 40);
+        assert!(!volumes["incoming"].automatic_floor);
     }
 
     #[test]
