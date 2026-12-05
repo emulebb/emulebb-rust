@@ -41,6 +41,7 @@ release's `SHA256SUMS` before installing.
 | Where you run it | CPU | What to download |
 | --- | --- | --- |
 | **Windows** | x64, ARM64 | Portable ZIP or Scoop manifest |
+| **Windows 10 (32-bit)** | x86 | Portable ZIP when the Nightly release notes list a qualified x86 build |
 | **Debian and Ubuntu** | x86_64, ARM64 | DEB or AppImage |
 | **Portable Linux** | x86_64, ARM64 | Static musl tar/zstd archive |
 | **Fedora** | x86_64, ARM64 | RPM |
@@ -50,7 +51,7 @@ release's `SHA256SUMS` before installing.
 | **macOS** | Intel, Apple Silicon | Thin DMG for either CPU, or one Universal2 DMG |
 | **Android phones, Android TV, and Fire OS** | ARMv7, ARM64, x86_64 | One signed universal APK for Android 9 and newer (API level 28+), including compatible NVIDIA SHIELD and Fire TV devices |
 | **Android command line** | ARM64, x86_64 | Native shell tar/zstd archive |
-| **Docker and generic NAS** | Linux amd64, arm64 | Ubuntu or Alpine OCI image, or the Docker Compose NAS bundle |
+| **Docker and generic NAS** | Linux amd64, arm64 | OCI image or Docker Compose bundle listed in the Nightly release notes |
 
 **Install and run.** Follow the
 [platform guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/)
@@ -65,9 +66,12 @@ guest smoke tests and the Android shell archives' compile and ELF checks.
 
 **Run in a container.** Pull
 [ghcr.io/emulebb/emulebb-rust](https://github.com/emulebb/emulebb-rust/pkgs/container/emulebb-rust)
-using an immutable digest or choose a published version tag. The moving
-aliases are `nightly`, `nightly-ubuntu`, and `nightly-alpine`. The NAS bundle
-uses Docker Compose on Linux amd64 or arm64.
+using an immutable digest or choose a published version tag. Check the Nightly
+release notes for the base image behind `nightly`. When Debian becomes the
+default, the moving aliases will be `nightly` and `nightly-debian` for Debian
+and `nightly-alpine` for Alpine. Published Ubuntu version tags and the last
+`nightly-ubuntu` image will remain available. The NAS bundle uses Docker Compose
+on Linux amd64 or arm64.
 [Direct and Gluetun Compose setup](packaging/docker/SETUP.md)
 
 ## What you can do
