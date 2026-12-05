@@ -116,16 +116,20 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(optional["with"]["base_candidate_source_sha"], "${{ needs.prepare.outputs.source_sha }}")
         seal = release["seal-distributions"]
         self.assertEqual(set(seal["needs"]), {
-            "prepare", "assemble-candidate", "optional-distributions", "optional-fedora", "optional-nas", "optional-scoop",
+            "prepare", "assemble-candidate", "optional-distributions", "optional-fedora",
+            "optional-nas", "optional-compose", "optional-scoop",
         })
-        for name in ("optional-nas", "optional-scoop"):
+        for name in ("optional-nas", "optional-compose", "optional-gluetun-controlled", "optional-scoop"):
             job = release[name]
             self.assertEqual(job["permissions"], optional["permissions"])
             self.assertEqual(job["if"], optional["if"])
             self.assertEqual(job["needs"], optional["needs"])
             self.assertNotIn(f"needs.{name}.result", seal["if"])
             self.assertEqual(job["uses"].rpartition("@")[2], job["with"]["builder_ref"])
-            self.assertEqual({k: v for k, v in job["with"].items() if k != "harness_ref"}, optional["with"])
+            self.assertEqual({k: v for k, v in job["with"].items() if k not in {"harness_ref", "distribution"}},
+                             optional["with"])
+        self.assertEqual(release["optional-compose"]["with"]["distribution"], "compose")
+        self.assertEqual(release["optional-gluetun-controlled"]["with"]["distribution"], "gluetun")
         self.assertIn("!cancelled()", seal["if"])
         self.assertNotIn("needs.optional-distributions.result", seal["if"])
         self.assertNotIn("needs.optional-fedora.result", seal["if"])
