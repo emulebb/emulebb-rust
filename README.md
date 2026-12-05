@@ -31,9 +31,44 @@
 channel. Prebuilt packages need no Rust toolchain.
 [GPL-2.0-only](LICENSE)
 
-The [roadmap](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/#roadmap)
-starts with Client qualification, then adds a persistent eD2K/Kad indexer
-and focused Arr integration.
+## Downloads and platforms
+
+Run eMuleBB on a desktop, a Linux server or NAS, or an Android phone or TV.
+The [Nightly release notes](https://github.com/emulebb/emulebb-rust/releases)
+list download links by platform and CPU. Check your asset against the
+release's `SHA256SUMS` before installing.
+
+| Where you run it | CPU | What to download |
+| --- | --- | --- |
+| **Windows** | x64, ARM64 | Portable ZIP or Scoop manifest |
+| **Debian and Ubuntu** | x86_64, ARM64 | DEB or AppImage |
+| **Portable Linux** | x86_64, ARM64 | Static musl tar/zstd archive |
+| **Fedora** | x86_64, ARM64 | RPM |
+| **Arch Linux** | x86_64 | Pacman package |
+| **Alpine Linux** | x86_64, ARM64 | Alpine APK package and matching signing key |
+| **OpenWrt** | x86_64, ARM64 | OpenWrt APK for the corresponding firmware target |
+| **macOS** | Intel, Apple Silicon | Thin DMG for either CPU, or one Universal2 DMG |
+| **Android phones, Android TV, and Fire OS** | ARMv7, ARM64, x86_64 | One signed universal APK for Android API 28+, including compatible NVIDIA SHIELD and Fire TV devices |
+| **Android command line** | ARM64, x86_64 | Native shell tar/zstd archive |
+| **Docker and generic NAS** | Linux amd64, arm64 | Ubuntu or Alpine OCI image, or the Docker Compose NAS bundle |
+
+**Install and run.** Follow the
+[platform guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/)
+for profile paths, storage access, and 24/7 operation. The macOS DMGs are
+unsigned and unnotarized. On Android, open the app and start its foreground
+service after installation or reboot.
+
+**Choose by evidence.** The Android APK passed on x86_64 emulators across
+API 28–37. The release notes identify qualification for each asset, including
+guest smoke tests and the Android shell archives' compile and ELF checks.
+[Android, SHIELD and Fire OS tracking](https://github.com/emulebb/emulebb-rust/issues/226)
+
+**Run in a container.** Pull
+[ghcr.io/emulebb/emulebb-rust](https://github.com/emulebb/emulebb-rust/pkgs/container/emulebb-rust)
+using an immutable digest or choose a published version tag. The moving
+aliases are `nightly`, `nightly-ubuntu`, and `nightly-alpine`. The NAS bundle
+uses Docker Compose on Linux amd64 or arm64.
+[Direct and Gluetun Compose setup](packaging/docker/SETUP.md)
 
 ## What you can do
 
@@ -59,34 +94,6 @@ and focused Arr integration.
 </td>
 </tr>
 </table>
-
-## Downloads and platforms
-
-Choose a runnable asset from the [nightly releases](https://github.com/emulebb/emulebb-rust/releases),
-then compare its exact filename against that release's `SHA256SUMS`.
-The [platform run guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/)
-owns installation commands, profile paths, requirements and qualification scope.
-
-| Platform | Choose | Install and run |
-| --- | --- | --- |
-| Windows | x64 or ARM64 ZIP | [Extract and launch](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#windows-x64-and-arm64) |
-| Linux | x64 or ARM64 DEB, AppImage or static-musl tar/zstd | [Choose a Linux variant](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#linux) |
-| macOS | Intel or Apple Silicon DMG | [Copy and launch the app](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#macos-intel-and-apple-silicon) |
-| Docker / OCI | Linux amd64 or arm64; Ubuntu or Alpine | [Run with persistent volumes](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#containers) |
-| Android APK | Universal ARM64 + x86_64; Android 12+ | [Permissions, manual Start and WebUI](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#android-application) |
-| Native Android shell | ARM64 or x86_64 tar/zstd | [Shell setup and qualification](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#termux-native-shell) |
-
-The macOS app is unsigned and not notarized. For containers, both
-[`ghcr.io/emulebb/emulebb-rust`](https://github.com/emulebb/emulebb-rust/pkgs/container/emulebb-rust)
-variants publish versioned tags and moving `nightly` / `nightly-ubuntu` /
-`nightly-alpine` aliases; there is no `latest` tag.
-
-**Android.** Choose the signed APK for the app and start its foreground service
-manually, including after reboot. Published APK qualification covers Android
-API 31–37 emulators. The two native shell archives target API 28 and carry
-compile and ELF validation. Termux, Fire OS, broader physical-device coverage,
-and 24-hour continuous operation remain open qualification items.
-[Android qualification details](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/active/items/RUST-FEAT-056/)
 
 ## Get started
 

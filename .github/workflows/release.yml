@@ -1052,7 +1052,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [ubuntu, alpine]
+        variant: [debian, alpine]
     permissions:
       contents: read
       packages: read
@@ -1107,8 +1107,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Download GNU Linux inputs for Ubuntu
-        if: matrix.variant == 'ubuntu'
+      - name: Download GNU Linux inputs for Debian
+        if: matrix.variant == 'debian'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: emulebb-rust-native-payload-linux-*
@@ -1157,7 +1157,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [ubuntu, alpine]
+        variant: [debian, alpine]
         architecture: [amd64, arm64]
         include:
           - {architecture: amd64, runner: ubuntu-24.04}
@@ -1395,12 +1395,12 @@ jobs:
           pattern: emulebb-rust-image-archive-*
           merge-multiple: true
           path: ${{ runner.temp }}/emulebb-rust-out/artifacts
-      - name: Download both native Ubuntu proofs
+      - name: Download both native Debian proofs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: emulebb-rust-image-native-proof-ubuntu-*
+          pattern: emulebb-rust-image-native-proof-debian-*
           merge-multiple: true
-          path: ${{ runner.temp }}/emulebb-rust-out/image-evidence/ubuntu
+          path: ${{ runner.temp }}/emulebb-rust-out/image-evidence/debian
       - name: Download both native Alpine proofs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1415,7 +1415,7 @@ jobs:
           RELEASE_DIR: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
         run: |
           set -euo pipefail
-          for variant in ubuntu alpine; do
+          for variant in debian alpine; do
             python -B -m emule_workspace assemble-emulebb-rust-image-evidence-ci \
               --archive "$EMULEBB_WORKSPACE_OUTPUT_ROOT/artifacts/emulebb-rust-v$RELEASE_VERSION-$variant-multiarch.oci.tar" \
               --evidence-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/image-evidence/$variant" \
@@ -1680,7 +1680,7 @@ jobs:
       id-token: write
     outputs:
       candidate_sha256: ${{ steps.published.outputs.candidate_sha256 }}
-      ubuntu_digest: ${{ steps.published.outputs.ubuntu_digest }}
+      debian_digest: ${{ steps.published.outputs.debian_digest }}
       alpine_digest: ${{ steps.published.outputs.alpine_digest }}
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
@@ -1751,11 +1751,11 @@ jobs:
           --release-dir "$RELEASE_DIR" --archives-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/artifacts"
           --build-repo emulebb-build --producer-build-repo emulebb-image-build --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests
           --assembled-candidate-sha256 "$ASSEMBLED_CANDIDATE_SHA" --github-output "$GITHUB_OUTPUT"
-      - name: Attest the published Ubuntu digest
+      - name: Attest the published Debian digest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/emulebb/emulebb-rust
-          subject-digest: ${{ steps.published.outputs.ubuntu_digest }}
+          subject-digest: ${{ steps.published.outputs.debian_digest }}
           push-to-registry: true
           create-storage-record: false
       - name: Attest the published Alpine digest
@@ -1899,7 +1899,7 @@ jobs:
       - name: Recheck source and immutable versions, then promote only bound digests
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          UBUNTU_DIGEST: ${{ needs.publish-image.outputs.ubuntu_digest }}
+          DEBIAN_DIGEST: ${{ needs.publish-image.outputs.debian_digest }}
           ALPINE_DIGEST: ${{ needs.publish-image.outputs.alpine_digest }}
         run: python -B tools/release_publish.py promote-nightly
 

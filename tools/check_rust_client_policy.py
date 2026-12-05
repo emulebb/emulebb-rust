@@ -1437,7 +1437,7 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
 
     requirements = {
         "image-candidate": {
-            "variant: [ubuntu, alpine]": "both container variant builds",
+            "variant: [debian, alpine]": "both container variant builds",
             "package-emulebb-rust-image-ci": "canonical provenance-bearing OCI production",
             "--control-rust-repo": "trusted OCI reader",
             "name: emulebb-rust-image-archive-": "separate exact OCI archive retention",
@@ -1453,9 +1453,9 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
             "--archives-dir": "actual OCI archive byte verification",
             "--harness-repo": "pinned OCI platform identity reader",
             "candidate_sha256:": "verified public candidate output",
-            "ubuntu_digest:": "verified Ubuntu digest output",
+            "debian_digest:": "verified Debian digest output",
             "alpine_digest:": "verified Alpine digest output",
-            "subject-digest: ${{ steps.published.outputs.ubuntu_digest }}": "Ubuntu digest attestation",
+            "subject-digest: ${{ steps.published.outputs.debian_digest }}": "Debian digest attestation",
             "subject-digest: ${{ steps.published.outputs.alpine_digest }}": "Alpine digest attestation",
             "push-to-registry: true": "registry provenance retention",
         },
@@ -1478,7 +1478,7 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
             "needs: [prepare, publish-image, publish-native]": "release-before-channel ordering",
             "inputs.channel == 'nightly'": "nightly-only channel gate",
             "release_publish.py promote-nightly": "bound-digest floating-channel promotion",
-            "needs.publish-image.outputs.ubuntu_digest": "verified Ubuntu channel input",
+            "needs.publish-image.outputs.debian_digest": "verified Debian channel input",
             "needs.publish-image.outputs.alpine_digest": "verified Alpine channel input",
         },
         "cleanup-nightlies": {
@@ -1543,7 +1543,7 @@ def check_release_image_security(
 
     native = job_body("image-native-validation")
     required = {
-        "variant: [ubuntu, alpine]": "both image variants",
+        "variant: [debian, alpine]": "both image variants",
         "architecture: [amd64, arm64]": "both image CPUs",
         "architecture: amd64, runner: ubuntu-24.04}": "native AMD64 runner",
         "architecture: arm64, runner: ubuntu-24.04-arm}": "native ARM64 runner",
@@ -1571,7 +1571,7 @@ def check_release_image_security(
             errors.append(f".github/workflows/release.yml musl-package is missing {description}")
     assemble = job_body("assemble-candidate")
     for fragment in ("assemble-emulebb-rust-image-evidence-ci",
-                     "pattern: emulebb-rust-image-native-proof-ubuntu-*",
+                     "pattern: emulebb-rust-image-native-proof-debian-*",
                      "pattern: emulebb-rust-image-native-proof-alpine-*"):
         if fragment not in assemble:
             errors.append(".github/workflows/release.yml must carry both native image security sets through candidate assembly")
@@ -1584,7 +1584,7 @@ def check_release_image_security(
     if min(positions) < 0 or not max(positions[:2]) < positions[2] < positions[3]:
         errors.append(".github/workflows/release.yml must checksum the final evidence and documentation before writing the candidate")
     for supplied, filename, pattern, label in (
-        (dockerfile_text, "Dockerfile", r"ghcr\.io/linuxserver/baseimage-ubuntu:resolute", "Ubuntu Resolute"),
+        (dockerfile_text, "Dockerfile", r"ghcr\.io/linuxserver/baseimage-debian:trixie", "Debian 13 (Trixie)"),
         (alpine_text, "Dockerfile.alpine", r"ghcr\.io/linuxserver/baseimage-alpine:3\.24", "Alpine 3.24"),
     ):
         recipe = supplied if supplied is not None else (ROOT / "packaging/docker" / filename).read_text(encoding="utf-8")

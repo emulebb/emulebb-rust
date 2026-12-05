@@ -192,9 +192,9 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
                              "${{ fromJSON(needs.prepare.outputs.native_matrix) }}")
         self.assertEqual({row["architecture"] for row in self.jobs["musl-package"]["strategy"]["matrix"]["include"]},
                          {"amd64", "arm64"})
-        self.assertEqual(self.jobs["image-candidate"]["strategy"]["matrix"]["variant"], ["ubuntu", "alpine"])
+        self.assertEqual(self.jobs["image-candidate"]["strategy"]["matrix"]["variant"], ["debian", "alpine"])
         images = self.jobs["image-native-validation"]["strategy"]["matrix"]
-        self.assertEqual(images["variant"], ["ubuntu", "alpine"])
+        self.assertEqual(images["variant"], ["debian", "alpine"])
         self.assertEqual({row["architecture"] for row in images["include"]}, {"amd64", "arm64"})
         self.assertEqual(self.text.count("smoke-rust-release-package.py"), 1)
         smoke = next(step["run"] for step in self.jobs["native-package-smoke"]["steps"]

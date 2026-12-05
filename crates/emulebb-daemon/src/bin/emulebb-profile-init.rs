@@ -2,11 +2,14 @@
 
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
-    use std::path::Path;
+    use std::{env, path::Path};
+
+    let gluetun_dns = env::var_os("EMULEBB_GLUETUN_DNS");
     emulebb_daemon::container_profile::initialize(
         Path::new("/config/emulebb-rust"),
         Path::new("/data/incoming"),
         Path::new("/data/temp"),
+        gluetun_dns.as_deref(),
     )
 }
 

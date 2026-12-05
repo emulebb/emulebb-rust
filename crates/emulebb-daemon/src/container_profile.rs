@@ -1,21 +1,24 @@
 //! Package-owned fresh-profile staging. Existing final profiles are never edited.
 
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
+    net::SocketAddrV4,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
-use emulebb_settings::product::ValueMode;
+use emulebb_metadata::MetadataStore;
+use emulebb_settings::product::{ValueMode, VpnMode};
 use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    OfflineSettingsOperation, PROFILE_METADATA_FILE, PROFILE_SETTINGS_FILE, ProfileLease,
-    host_bootstrap,
+    DEFAULT_BOOTSTRAP_SETTINGS, DaemonBootstrapSettings, OfflineSettingsOperation,
+    PROFILE_METADATA_FILE, PROFILE_SETTINGS_FILE, ProfileLease, host_bootstrap,
     offline_settings::{PreparedOperation, open_owned_settings},
 };
 
@@ -40,7 +43,12 @@ struct Installation {
 /// Finish only owned first-run work. No networking, daemon startup, package SQL,
 /// runtime overrides or edits to an existing final profile occur here.
 /// The package must supply an existing durable profile parent (the /config mount).
-pub fn initialize(profile: &Path, incoming: &Path, temporary: &Path) -> Result<()> {
+pub fn initialize(
+    profile: &Path,
+    incoming: &Path,
+    temporary: &Path,
+    gluetun_dns: Option<&OsStr>,
+) -> Result<()> {
     ensure!(
         profile.is_absolute() && incoming.is_absolute() && temporary.is_absolute(),
         "container profile and storage paths must be absolute"
@@ -48,9 +56,10 @@ pub fn initialize(profile: &Path, incoming: &Path, temporary: &Path) -> Result<(
     let Some(installation) = Installation::begin(profile)? else {
         return Ok(());
     };
+    let gluetun_dns = gluetun_dns.map(parse_gluetun_dns).transpose()?;
     installation.create_stage()?;
     let lease = ProfileLease::acquire(&installation.stage, false)?;
-    prepare_stage(&lease, incoming, temporary)?;
+    prepare_stage(&lease, incoming, temporary, gluetun_dns)?;
     sync_stage(lease.directory())?;
     // WHY: keeping the profile lease across rename prevents another offline
     // writer from changing the prepared database between close and publication.
@@ -206,12 +215,32 @@ fn final_exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn prepare_stage(lease: &ProfileLease, incoming: &Path, temporary: &Path) -> Result<()> {
+fn parse_gluetun_dns(value: &OsStr) -> Result<SocketAddrV4> {
+    value
+        .to_str()
+        .context("EMULEBB_GLUETUN_DNS must be UTF-8")?
+        .parse()
+        .context("EMULEBB_GLUETUN_DNS must be an IPv4 endpoint with a port")
+}
+
+fn prepare_stage(
+    lease: &ProfileLease,
+    incoming: &Path,
+    temporary: &Path,
+    gluetun_dns: Option<SocketAddrV4>,
+) -> Result<()> {
     // Reject redirected database/bootstrap files before either owner opens them.
     stage_data_files(lease.directory())?;
     let settings = lease.directory().join(PROFILE_SETTINGS_FILE);
     if !settings.try_exists()? {
-        crate::create_default_profile_bootstrap(lease.directory(), &settings)?;
+        let mut bootstrap: DaemonBootstrapSettings = toml::from_str(DEFAULT_BOOTSTRAP_SETTINGS)
+            .context("invalid canonical bootstrap template")?;
+        bootstrap.rest.api_key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        host_bootstrap::publish(
+            lease.directory(),
+            &toml::to_string(&bootstrap)?,
+            host_bootstrap::Publication::Create,
+        )?;
     }
     host_bootstrap::read(lease.directory())?.context("profile bootstrap is missing")?;
     let store = open_owned_settings(lease)?;
@@ -229,20 +258,48 @@ fn prepare_stage(lease: &ProfileLease, incoming: &Path, temporary: &Path) -> Res
         ),
     ] {
         if mode == ValueMode::Default {
-            PreparedOperation::parse(&OfflineSettingsOperation::Set {
-                key: key.to_owned(),
-                value: value
+            set_offline(
+                &store,
+                key,
+                value
                     .to_str()
-                    .context("container storage path must be UTF-8")?
-                    .to_owned(),
-            })?
-            .execute(&store)?;
+                    .context("container storage path must be UTF-8")?,
+            )?;
+        }
+    }
+    if let Some(dns) = gluetun_dns {
+        let lookup = saved.network.hostname_lookup;
+        // Set prerequisites first. The settings command validates each edit.
+        if lookup.dns_servers.value.as_slice() != [dns] {
+            set_offline(
+                &store,
+                "network.hostnameLookup.dnsServers",
+                &serde_json::to_string(&[dns])?,
+            )?;
+        }
+        if !lookup.enabled.value {
+            set_offline(&store, "network.hostnameLookup.enabled", "true")?;
+        }
+        if saved.network.p2p.bind_interface.value.as_deref() != Some("tun0") {
+            set_offline(&store, "network.p2p.bindInterface", "tun0")?;
+        }
+        if saved.security.vpn_guard.mode.value != VpnMode::Block {
+            set_offline(&store, "security.vpnGuard.mode", "block")?;
         }
     }
     store.load_app_settings()?;
     // The only connection closes before sync and directory publication. No
     // runtime projection creates roots or resolves relative values in staging.
     drop(store);
+    Ok(())
+}
+
+fn set_offline(store: &MetadataStore, key: &str, value: &str) -> Result<()> {
+    PreparedOperation::parse(&OfflineSettingsOperation::Set {
+        key: key.to_owned(),
+        value: value.to_owned(),
+    })?
+    .execute(store)?;
     Ok(())
 }
 
