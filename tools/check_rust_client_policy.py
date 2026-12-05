@@ -1032,7 +1032,7 @@ def check_workflow_job_timeouts(
         },
         "codeql.yml": {"change-scope": 5, "analyze": 30, "required-codeql": 5},
         "fuzz.yml": {"parser-fuzz": 30},
-        "nightly.yml": {"prepare": 10, "verify-source": 10},
+        "nightly.yml": {"prepare": 30, "verify-source": 10},
         "release.yml": {
             "prepare": 10,
             "verify-source": 15,
@@ -1383,7 +1383,8 @@ def check_nightly_coordination(
         'source_sha = git_output("rev-parse", "HEAD").lower()': (
             helper, "checked-out workflow revision selection",
         ),
-        "wait_for_source_checks(repository, source_sha)": (helper, "exact-source qualification"),
+        "wait_for_source_checks(repository, source_sha, timeout_seconds=SCHEDULED_CHECK_WAIT_SECONDS)": (
+            helper, "bounded scheduled exact-source qualification"),
         "except SourceChecksNotReady as error": (helper, "explicit source-not-ready handling"),
         '"skip_reason": skip_reason': (helper, "visible scheduled skip reason"),
         "def published_nightly_for_date(": (helper, "daily publication guard"),

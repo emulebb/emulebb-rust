@@ -49,7 +49,7 @@ on:
         description: "Replay one original APK on an isolated guest; never eligible for publication"
         required: false
         type: choice
-        options: [none, apk31, apk32, apk33, apk34, apk35, apk36, apk37]
+        options: [none, apk31, apk32, apk33, apk34, apk35, apk36, apk37, apk36-recovery]
         default: none
 
 concurrency:
@@ -67,8 +67,8 @@ permissions:
   contents: read
 
 env:
-  EMULEBB_APK_DIAGNOSTIC_BUILD_REF: 09b46ae60aa8d497531ab4d73bb77d1055c7f5b7
-  EMULEBB_APK_DIAGNOSTIC_HARNESS_REF: c6c63083dbc9fed0ec14efbd1350df89f388faa7
+  EMULEBB_APK_DIAGNOSTIC_BUILD_REF: 146d5513b0fb357a1d99f44c00a938b882ac125a
+  EMULEBB_APK_DIAGNOSTIC_HARNESS_REF: 905eb395237430127ddb59e09189de3fdc93c88f
   EMULEBB_APK_DIAGNOSTIC_TOOLING_REF: 556d1c2f99ec5e2881d6f35fbf60e7288b0c99e1
   EMULEBB_APK_DIAGNOSTIC_MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   EMULEBB_APK_DIAGNOSTIC_PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
@@ -84,7 +84,7 @@ jobs:
           !inputs.diagnostic_manifest_sha256 &&
           (!inputs.diagnostic_image || inputs.diagnostic_image == 'none'))) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.metadata.outputs.version }}
       sha: ${{ steps.metadata.outputs.sha }}
@@ -121,6 +121,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python tools/nightly_release.py metadata --force "${{ github.event_name == 'workflow_dispatch' && inputs.force || false }}" --publish "${{ github.event_name == 'schedule' || inputs.publish }}" --scheduled "${{ github.event_name == 'schedule' }}" --github-output "$GITHUB_OUTPUT"
+
+      - name: Explain scheduled Nightly skips
+        if: ${{ github.event_name == 'schedule' && steps.metadata.outputs.should_build == 'false' }}
+        env:
+          NIGHTLY_SOURCE: ${{ steps.metadata.outputs.sha }}
+          NIGHTLY_SKIP_REASON: ${{ steps.metadata.outputs.skip_reason }}
+        run: |
+          reason=${NIGHTLY_SKIP_REASON:-No new source or an existing Nightly for today.}
+          printf '### Scheduled Nightly skipped\n\nSource %s\n\n%s\n' "$NIGHTLY_SOURCE" "$reason" >> "$GITHUB_STEP_SUMMARY"
 
   verify-source:
     name: Require green exact-source checks
@@ -241,7 +250,7 @@ jobs:
               "PRODUCER_RUN_ID": r"[1-9][0-9]*",
               "PRODUCER_SOURCE_SHA": r"[0-9a-f]{40}",
               "APK_MANIFEST_SHA256": r"[0-9a-f]{64}",
-              "DIAGNOSTIC_IMAGE": r"apk3[1-7]",
+              "DIAGNOSTIC_IMAGE": r"(?:apk3[1-7]|apk36-recovery)",
           }
           if os.environ.get("DIAGNOSTIC_PUBLISH") != "false" or any(
               re.fullmatch(pattern, os.environ.get(name, "")) is None

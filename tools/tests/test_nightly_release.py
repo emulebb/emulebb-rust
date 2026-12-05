@@ -114,7 +114,7 @@ class TestNightlyMetadata(unittest.TestCase):
 
 
 class TestScheduledWorkflowSource(unittest.TestCase):
-    def metadata(self, *, scheduled=True, qualification_error=None, force=False, publish=True, tags="", releases=()):
+    def metadata(self, *, scheduled=True, qualification_error=None, force=False, publish=True, tags="", releases=(), live=None):
         source, previous = "a" * 40, "b" * 40
 
         def git(*arguments, **_kwargs):
@@ -122,6 +122,8 @@ class TestScheduledWorkflowSource(unittest.TestCase):
                 return source
             if arguments[0] == "tag":
                 return tags
+            if arguments == ("ls-remote", "--exit-code", "origin", "refs/heads/main"):
+                return f"{live or source}\trefs/heads/main"
             if arguments == ("rev-parse", "rust-v0.1.0-beta.2^{commit}"):
                 return previous
             self.fail(f"Unexpected metadata Git read: {arguments}")
@@ -146,6 +148,13 @@ class TestScheduledWorkflowSource(unittest.TestCase):
             "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, deadline=mock.ANY,
         )
         version.assert_called_once_with("a" * 40)
+
+    def test_scheduled_nightly_skips_if_main_moves_during_qualification(self):
+        values, verify, _ = self.metadata(live="f" * 40)
+        self.assertEqual(values["sha"], "a" * 40)
+        self.assertEqual(values["should_build"], "false")
+        self.assertIn("no longer the live main", values["skip_reason"])
+        verify.assert_called_once()
 
     def test_unqualified_checkout_skips_without_selecting_an_older_source(self):
         reason = "Required CI latest workflow attempt must complete successfully"

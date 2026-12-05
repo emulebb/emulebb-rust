@@ -65,7 +65,7 @@ env:
   RUST_BACKTRACE: 1
   EMULEBB_BUILD_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
   EMULEBB_ANDROID_BUILD_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
-  EMULEBB_BUILD_TESTS_REF: 1c7518b771d8447d29ce190b2c552ee0dd36857d
+  EMULEBB_BUILD_TESTS_REF: 905eb395237430127ddb59e09189de3fdc93c88f
   EMULEBB_TOOLING_REF: 6a5bc2e484f4faab08d0bd32d7b5949d534f5868
   # Pin the native NAT sources linked by the sys crates.
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
@@ -628,7 +628,7 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-build-tests
-          ref: 1c7518b771d8447d29ce190b2c552ee0dd36857d
+          ref: 905eb395237430127ddb59e09189de3fdc93c88f
           path: repos/emulebb-build-tests
 
       - name: Checkout pinned Rust OpenAPI contract

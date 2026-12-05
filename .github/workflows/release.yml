@@ -79,7 +79,7 @@ env:
   EMULEBB_BUILD_TESTS_REF: 28d07c687bb6db2fb44053fa45eda8d90d5a6f32
   EMULEBB_TOOLING_REF: 459f0d74dfc02c3735d388b9475a1471495d0a9c
   # The signed APK producer assembles its runtime proofs from its own checkout.
-  EMULEBB_RELEASE_VALIDATOR_REF: 657d834008c0ee77d15e2b0382da9f50a55ab987
+  EMULEBB_RELEASE_VALIDATOR_REF: 146d5513b0fb357a1d99f44c00a938b882ac125a
   EMULEBB_APK_BUILD_REF: 4e8d55196736331a13c60793db5965951042d7f8
   EMULEBB_APK_BUILD_TESTS_REF: 1782e8aa19a7b3f1b8470a8f1516d04a91ec9f8f
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
@@ -1475,13 +1475,13 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions) }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@657d834008c0ee77d15e2b0382da9f50a55ab987
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@146d5513b0fb357a1d99f44c00a938b882ac125a
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 657d834008c0ee77d15e2b0382da9f50a55ab987
+      builder_ref: 146d5513b0fb357a1d99f44c00a938b882ac125a
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1490,13 +1490,13 @@ jobs:
     name: Qualify NAS Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@657d834008c0ee77d15e2b0382da9f50a55ab987
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@146d5513b0fb357a1d99f44c00a938b882ac125a
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 657d834008c0ee77d15e2b0382da9f50a55ab987
+      builder_ref: 146d5513b0fb357a1d99f44c00a938b882ac125a
       harness_ref: 28d07c687bb6db2fb44053fa45eda8d90d5a6f32
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -1506,13 +1506,13 @@ jobs:
     name: Qualify Scoop on native Windows x64 and ARM64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@657d834008c0ee77d15e2b0382da9f50a55ab987
+    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@146d5513b0fb357a1d99f44c00a938b882ac125a
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 657d834008c0ee77d15e2b0382da9f50a55ab987
+      builder_ref: 146d5513b0fb357a1d99f44c00a938b882ac125a
       harness_ref: 28d07c687bb6db2fb44053fa45eda8d90d5a6f32
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -1750,12 +1750,14 @@ jobs:
           subject-name: ghcr.io/emulebb/emulebb-rust
           subject-digest: ${{ steps.published.outputs.ubuntu_digest }}
           push-to-registry: true
+          create-storage-record: false
       - name: Attest the published Alpine digest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/emulebb/emulebb-rust
           subject-digest: ${{ steps.published.outputs.alpine_digest }}
           push-to-registry: true
+          create-storage-record: false
 
   publish-native:
     name: Publish verified native release assets

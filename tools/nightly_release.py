@@ -18,6 +18,7 @@ from typing import Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPOSITORY = "emulebb/emulebb-rust"
+SCHEDULED_CHECK_WAIT_SECONDS = 25 * 60
 PROMOTED_BETA_RE = re.compile(r"\d+\.\d+\.\d+-beta\.\d+")
 NIGHTLY_VERSION_RE = re.compile(
     r"(?P<base>\d+\.\d+\.\d+-beta\.\d+)\.nightly\."
@@ -290,7 +291,12 @@ def metadata(
     skip_reason = ""
     if scheduled and should_build:
         try:
-            wait_for_source_checks(repository, source_sha)
+            wait_for_source_checks(repository, source_sha, timeout_seconds=SCHEDULED_CHECK_WAIT_SECONDS)
+            live = git_output("ls-remote", "--exit-code", "origin", "refs/heads/main").split()
+            if len(live) != 2 or live[1] != "refs/heads/main" or not re.fullmatch(r"[0-9a-f]{40}", live[0]):
+                raise RuntimeError("Could not identify the live Nightly main revision")
+            if live[0] != source_sha:
+                raise SourceChecksNotReady("Scheduled source is no longer the live main revision")
         except SourceChecksNotReady as error:
             should_build = False
             skip_reason = str(error)
@@ -685,8 +691,8 @@ def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "
 def wait_for_source_checks(repository: str, sha: str, *, platform_profile: str = "full",
                            allow_pr_platform_checks: bool = False,
                            timeout_seconds: float = 480, interval_seconds: float = 30) -> dict[str, dict[str, int]]:
-    """Wait within the existing job budget, re-reading exact latest attempts each time."""
-    if not 0 <= timeout_seconds <= 480 or not 0 < interval_seconds <= 60:
+    """Wait within the selected job budget, re-reading exact latest attempts each time."""
+    if not 0 <= timeout_seconds <= SCHEDULED_CHECK_WAIT_SECONDS or not 0 < interval_seconds <= 60:
         raise RuntimeError("Source qualification wait must be bounded within the workflow job budget")
     deadline = time.monotonic() + timeout_seconds
     while True:
