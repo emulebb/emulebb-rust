@@ -99,7 +99,7 @@ fn forced_parent_sync_failures()
     PATHS.get_or_init(Default::default)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "freebsd")))]
 pub(super) fn force_parent_sync_failure(path: &Path) {
     forced_parent_sync_failures()
         .lock()

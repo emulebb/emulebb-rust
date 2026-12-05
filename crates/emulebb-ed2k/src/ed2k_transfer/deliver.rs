@@ -449,12 +449,11 @@ impl Ed2kTransferRuntime {
                 })
                 .await?;
 
-            let installation = match self
+            match self
                 .install_delivery_payload(&staging_path, &target_path, guard)
-                .await
+                .await?
             {
-                Ok(outcome) => outcome,
-                Err(error) if error.downcast_ref::<AtomicMoveUnsupported>().is_some() => {
+                InstallOutcome::DirectCopyRequired => {
                     let direct = self
                         .publish_direct_copy(token, &attempt, verified_staging, expected, guard)
                         .await?;
@@ -464,9 +463,6 @@ impl Ed2kTransferRuntime {
                     self.clear_delivery_attempt(token, &attempt).await?;
                     continue;
                 }
-                Err(error) => return Err(error),
-            };
-            match installation {
                 InstallOutcome::Installed => {
                     #[cfg(test)]
                     run_after_publish_move_hook(&target_path);
@@ -695,13 +691,24 @@ impl Ed2kTransferRuntime {
         target: &Path,
         guard: &ScopedLockGuard<JobId>,
     ) -> Result<InstallOutcome> {
+        // UFS can update the renamed inode's ctime when soft updates retire
+        // the staging name, after verification has captured the fingerprint.
+        // Publish to an exclusively created inode so that staging cleanup
+        // cannot invalidate the final file's verified identity.
+        if cfg!(target_os = "freebsd") {
+            return Ok(InstallOutcome::DirectCopyRequired);
+        }
         let staging = long_path(staging);
         let target = long_path(target);
         tracing::info!("publishing delivery payload");
         self.run_delivery_io(guard, move || {
-            match move_path_no_replace_retained(&staging, &target)? {
-                NoReplaceMoveOutcome::Moved => Ok(InstallOutcome::Installed),
-                NoReplaceMoveOutcome::AlreadyExists => Ok(InstallOutcome::AlreadyExists),
+            match move_path_no_replace_retained(&staging, &target) {
+                Ok(NoReplaceMoveOutcome::Moved) => Ok(InstallOutcome::Installed),
+                Ok(NoReplaceMoveOutcome::AlreadyExists) => Ok(InstallOutcome::AlreadyExists),
+                Err(error) if error.downcast_ref::<AtomicMoveUnsupported>().is_some() => {
+                    Ok(InstallOutcome::DirectCopyRequired)
+                }
+                Err(error) => Err(error),
             }
         })
         .await
@@ -910,23 +917,13 @@ impl Ed2kTransferRuntime {
                     "delivery staging identity changed for attempt {}",
                     attempt.attempt_id
                 );
-                let installation = match self
+                match self
                     .install_delivery_payload(&attempt.staging_path, &attempt.target_path, guard)
-                    .await
+                    .await?
                 {
-                    Ok(outcome) => outcome,
-                    Err(error) if error.downcast_ref::<AtomicMoveUnsupported>().is_some() => {
+                    InstallOutcome::DirectCopyRequired => {
                         if let Some(published) = self
-                            .publish_direct_copy(
-                                token,
-                                &attempt,
-                                verified_staging,
-                                DeliveryPayloadIdentity {
-                                    size: manifest.file_size,
-                                    hash: expected_hash,
-                                },
-                                guard,
-                            )
+                            .publish_direct_copy(token, &attempt, verified_staging, expected, guard)
                             .await?
                         {
                             return self
@@ -944,9 +941,6 @@ impl Ed2kTransferRuntime {
                         self.clear_delivery_attempt(token, &attempt).await?;
                         return Ok(());
                     }
-                    Err(error) => return Err(error),
-                };
-                match installation {
                     InstallOutcome::Installed => {
                         #[cfg(test)]
                         run_after_publish_move_hook(&attempt.target_path);
@@ -1206,12 +1200,12 @@ async fn deliver_payload_file(
         stage_delivery_payload(source, &staging_path, expected_size).await?;
         let _ = verify_delivery_fingerprint(&staging_path, expected_size, expected_hash).await?;
         match install_staged_payload(&staging_path, &target_path).await? {
-            InstallOutcome::Installed => {
+            NoReplaceMoveOutcome::Moved => {
                 let _ =
                     verify_delivery_fingerprint(&target_path, expected_size, expected_hash).await?;
                 return Ok(target_path);
             }
-            InstallOutcome::AlreadyExists => remove_if_exists(&staging_path).await?,
+            NoReplaceMoveOutcome::AlreadyExists => remove_if_exists(&staging_path).await?,
         }
     }
     anyhow::bail!(
@@ -1394,7 +1388,7 @@ fn after_publish_move_hooks() -> &'static Mutex<HashMap<PathBuf, AfterPublishMov
     HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, not(target_os = "freebsd")))]
 pub(super) fn set_after_publish_move_hook(target_path: &Path, hook: AfterPublishMoveHook) {
     after_publish_move_hooks()
         .lock()
@@ -1448,6 +1442,7 @@ fn open_staging_file_without_follow(path: &Path) -> std::io::Result<File> {
 enum InstallOutcome {
     Installed,
     AlreadyExists,
+    DirectCopyRequired,
 }
 
 fn stage_delivery_payload_blocking(source: &Path, staging_path: &Path, size: u64) -> Result<()> {
@@ -1529,8 +1524,11 @@ async fn stage_delivery_payload(source: &Path, staging_path: &Path, size: u64) -
 /// Publish a staged file without replacing a pre-existing destination. The
 /// platform move is atomic within the shared parent directory and preserves the
 /// staged object's native identity at the final path.
-async fn install_staged_payload(staging_path: &Path, target_path: &Path) -> Result<InstallOutcome> {
-    match move_path_no_replace(staging_path, target_path)
+async fn install_staged_payload(
+    staging_path: &Path,
+    target_path: &Path,
+) -> Result<NoReplaceMoveOutcome> {
+    move_path_no_replace(staging_path, target_path)
         .await
         .with_context(|| {
             format!(
@@ -1538,10 +1536,7 @@ async fn install_staged_payload(staging_path: &Path, target_path: &Path) -> Resu
                 staging_path.display(),
                 target_path.display()
             )
-        })? {
-        NoReplaceMoveOutcome::Moved => Ok(InstallOutcome::Installed),
-        NoReplaceMoveOutcome::AlreadyExists => Ok(InstallOutcome::AlreadyExists),
-    }
+        })
 }
 
 #[cfg(test)]

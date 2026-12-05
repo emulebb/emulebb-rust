@@ -11,7 +11,7 @@ use md4::{Digest, Md4};
 use uuid::Uuid;
 
 use super::super::deliver::pause_after_direct_create;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "freebsd")))]
 use super::super::deliver::set_after_publish_move_hook;
 use super::super::deliver::set_before_fingerprint_remove_hook;
 use super::super::delivery_tombstone::set_before_move_hook;
@@ -292,14 +292,16 @@ fn assert_complete_deletion_recovery(
 }
 
 #[tokio::test]
-async fn unsupported_atomic_move_uses_verified_exclusive_copy() {
+async fn exclusive_copy_publishes_a_verified_shareable_output() {
     let root = unique_test_dir("ed2k-direct-delivery");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let hash = ingest_completed(&runtime, &root, "Sample.bin").await;
     let payload = fs::read(runtime.payload_path(hash.token.job_id).unwrap()).unwrap();
     let incoming = root.join("incoming");
     let target = incoming.join("Sample.bin");
-    force_unsupported_move(&target);
+    if !cfg!(target_os = "freebsd") {
+        force_unsupported_move(&target);
+    }
     assert_eq!(
         runtime
             .materialize_completed_payload(hash.token, &incoming)
@@ -308,6 +310,13 @@ async fn unsupported_atomic_move_uses_verified_exclusive_copy() {
         Ed2kDeliveryOutcome::Delivered(target.clone())
     );
     assert_eq!(fs::read(&target).unwrap(), payload);
+    let (registered, _) = runtime
+        .register_delivered_local_content(hash.token)
+        .await
+        .unwrap();
+    assert_eq!(registered, fs::canonicalize(&target).unwrap());
+    let manifest = runtime.manifest(hash.token).await.unwrap();
+    assert_eq!(manifest.delivery_ownership, Ed2kDeliveryOwnership::Owned);
     assert!(runtime.payload_path(hash.token.job_id).unwrap().exists());
     assert!(
         !runtime
@@ -317,6 +326,7 @@ async fn unsupported_atomic_move_uses_verified_exclusive_copy() {
     );
 }
 
+#[cfg(not(target_os = "freebsd"))]
 #[tokio::test]
 async fn recovery_after_directory_sync_failure_keeps_the_original_name() {
     let root = unique_test_dir("ed2k-publish-parent-sync-failure");
@@ -799,7 +809,7 @@ async fn staged_attempt_does_not_adopt_byte_identical_foreign_target() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "freebsd")))]
 #[tokio::test]
 async fn publication_rehash_rejects_equal_length_mutation_after_move() {
     let root = unique_test_dir("ed2k-deliver-post-move-mutation");
