@@ -1516,8 +1516,17 @@ async fn vpn_guard_revokes_peer_only_runtime_before_waiting_for_its_lock() {
     );
 
     core.update_vpn_guard_binding(false);
-    let rebound = tokio::net::UdpSocket::bind(addr).await.unwrap();
-    assert_eq!(rebound.local_addr().unwrap(), addr);
+    // Check the revoked socket while holding the runtime lock. Rebinding an
+    // ephemeral address would also depend on other tests and the OS allocator.
+    let closed = old_dht.bind_addr().unwrap_err();
+    let socket_error = std::error::Error::source(&closed)
+        .and_then(std::error::Error::source)
+        .and_then(|cause| cause.downcast_ref::<std::io::Error>());
+    assert_eq!(
+        socket_error.map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotConnected),
+        "{closed}"
+    );
     assert!(old_dht.send_raw_datagram(addr, b"retired").await.is_err());
     assert!(core.ed2k_reachability.get().is_none());
     assert!(active.listener_task.as_ref().unwrap().0.is_cancelled());
