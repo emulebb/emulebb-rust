@@ -217,7 +217,7 @@ fn move_path_no_replace_blocking(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 fn move_path_no_replace_blocking(
     source: &Path,
     destination: &Path,
@@ -230,9 +230,22 @@ fn move_path_no_replace_blocking(
         io::Error::new(io::ErrorKind::InvalidInput, "destination path contains NUL")
     })?;
     // SAFETY: both paths are NUL-terminated and valid for the duration of the
-    // call. RENAME_EXCL makes publication atomic without clobbering.
+    // call. The exclusive flag makes publication atomic without clobbering.
+    #[cfg(target_os = "macos")]
     let result =
         unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "freebsd")]
+    // SAFETY: both C strings remain valid and RENAME_NOREPLACE prevents the
+    // kernel from replacing an existing file or directory.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
     if result == 0 {
         return Ok(NoReplaceMoveOutcome::Moved);
     }
@@ -294,6 +307,7 @@ fn move_path_no_replace_blocking(
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
+    target_os = "freebsd",
     windows
 )))]
 fn move_path_no_replace_blocking(
@@ -339,5 +353,30 @@ mod tests {
         );
         assert_eq!(std::fs::read(&source).unwrap(), b"second");
         assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn freebsd_no_replace_renames_directories_without_clobbering_empty_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let owned = root.path().join("owned");
+        let tombstone = root.path().join("tombstone");
+        std::fs::create_dir(&owned).unwrap();
+        std::fs::write(owned.join("marker"), b"owned").unwrap();
+        std::fs::create_dir(&tombstone).unwrap();
+        assert_eq!(
+            move_path_no_replace_retained(&owned, &tombstone).unwrap(),
+            NoReplaceMoveOutcome::AlreadyExists
+        );
+        assert_eq!(std::fs::read(owned.join("marker")).unwrap(), b"owned");
+        assert!(tombstone.read_dir().unwrap().next().is_none());
+
+        std::fs::remove_dir(&tombstone).unwrap();
+        assert_eq!(
+            move_path_no_replace_retained(&owned, &tombstone).unwrap(),
+            NoReplaceMoveOutcome::Moved
+        );
+        assert!(!owned.exists());
+        assert_eq!(std::fs::read(tombstone.join("marker")).unwrap(), b"owned");
     }
 }
