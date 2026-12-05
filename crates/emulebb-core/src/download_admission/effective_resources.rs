@@ -29,11 +29,11 @@ fn process_memory_limit(ram: u64) -> Option<u64> {
     }
     // SAFETY: The successful getrlimit call initialized limit.
     let limit = unsafe { limit.assume_init() }.rlim_cur;
-    Some(if limit == libc::RLIM_INFINITY {
-        ram
-    } else {
-        u128::from(ram).min(u128::from(limit)) as u64
-    })
+    if limit == libc::RLIM_INFINITY {
+        return Some(ram);
+    }
+    // rlim_t is signed on FreeBSD and unsigned on Linux.
+    u64::try_from(i128::from(ram).min(i128::from(limit))).ok()
 }
 
 #[cfg(target_os = "linux")]
