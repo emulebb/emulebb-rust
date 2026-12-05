@@ -142,6 +142,15 @@ class TestPlatformGraph(unittest.TestCase):
                       release["publish-image"]["if"])
         self.assertEqual(set(release["image-candidate"]["needs"]), {"prepare", "native-package", "musl-package"})
         self.assertEqual(release["native-package-smoke"]["needs"], ["prepare", "native-package"])
+        x86 = release["optional-windows-x86-package"]
+        self.assertEqual(x86["strategy"]["matrix"]["include"], [
+            {"os": "windows", "arch": "x86", "slug": "windows-x86", "runner": "windows-2025"},
+        ])
+        self.assertEqual(x86["env"]["NATIVE_PAYLOAD_PREFIX"], "emulebb-rust-port-candidate")
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        self.assertEqual(x86["env"]["EMULEBB_BUILD_REF"], workflow["env"]["EMULEBB_RELEASE_VALIDATOR_REF"])
+        self.assertEqual(x86["steps"], release["native-package"]["steps"])
+        self.assertNotIn("optional-windows-x86-package", seal["needs"])
         for name in ("optional-macos-package", "optional-macos-smoke"):
             self.assertIn("platform_profile == 'windows-linux'", release[name]["if"])
             self.assertEqual({row["os"] for row in release[name]["strategy"]["matrix"]["include"]}, {"macos"})

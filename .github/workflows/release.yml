@@ -79,7 +79,7 @@ env:
   EMULEBB_BUILD_TESTS_REF: 93c6f4352472d66af114db770307e1168f4659af
   EMULEBB_TOOLING_REF: 459f0d74dfc02c3735d388b9475a1471495d0a9c
   # The signed APK producer assembles its runtime proofs from its own checkout.
-  EMULEBB_RELEASE_VALIDATOR_REF: e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
+  EMULEBB_RELEASE_VALIDATOR_REF: &distribution-builder-ref e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
   EMULEBB_APK_BUILD_REF: 4e8d55196736331a13c60793db5965951042d7f8
   EMULEBB_APK_BUILD_TESTS_REF: 1782e8aa19a7b3f1b8470a8f1516d04a91ec9f8f
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
@@ -332,6 +332,24 @@ jobs:
       - name: Install pinned Rust
         if: matrix.os != 'linux'
         uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
+      - name: Provision MSVC x86 target and pinned NASM
+        if: matrix.os == 'windows' && matrix.arch == 'x86'
+        shell: pwsh
+        run: |
+          rustup target add --toolchain 1.98.1 i686-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust i686 target installation failed' }
+          $installer = Join-Path $env:RUNNER_TEMP 'nasm-2.16.03-installer-x64.exe'
+          $destination = Join-Path $env:RUNNER_TEMP 'nasm-2.16.03'
+          $uri = 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-installer-x64.exe'
+          Invoke-WebRequest -Uri $uri -OutFile $installer
+          $actual = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne '657e1252676cfb26a008835c20a760f731c8e0414469a4ed0f83f0fb059cdd35') { throw 'NASM installer checksum differs' }
+          $extractor = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+          & $extractor e -y "-o$destination" $installer 'nasm.exe' -r
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $destination 'nasm.exe') -PathType Leaf)) {
+            throw 'NASM extraction failed'
+          }
+          $destination | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -479,6 +497,33 @@ jobs:
           path: ${{ runner.temp }}/emulebb-rust-out/evidence/package-smoke-${{ matrix.slug }}-failure.json
           if-no-files-found: ignore
           retention-days: 30
+
+  optional-windows-x86-package:
+    name: Package the Windows 10 x86 Nightly candidate
+    needs: [prepare, verify-source]
+    if: >-
+      ${{ !inputs.android_api28_candidate && inputs.channel == 'nightly' &&
+          needs.prepare.outputs.platform_profile == 'full' &&
+          (inputs.publish || inputs.rehearse_optional_distributions) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    continue-on-error: true
+    strategy:
+      matrix:
+        include:
+          - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
+    env:
+      NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
+      EMULEBB_BUILD_REF: *distribution-builder-ref
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      EMULEBB_RUST_REPO: ${{ github.workspace }}
+      EMULEBB_TOOLING_REPO: ${{ github.workspace }}/.ci/emulebb-tooling
+      MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
+      PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
+    # The hosted x64 build yields the exact guest test input. Windows 10 x86
+    # lifecycle proof is required before admission into the public candidate.
+    steps: *native-package-steps
 
   optional-macos-package:
     if: ${{ needs.prepare.outputs.platform_profile == 'windows-linux' }}

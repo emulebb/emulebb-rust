@@ -36,7 +36,11 @@ fn main() {
             .define("MINIUPNPC_GET_SRC_ADDR", None)
             .define("_BSD_SOURCE", None)
             .define("_DEFAULT_SOURCE", None);
-        if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() != Some("macos") {
+        // FreeBSD hides BSD networking declarations when X/Open mode is set.
+        if !matches!(
+            env::var("CARGO_CFG_TARGET_OS").as_deref(),
+            Ok("macos" | "freebsd")
+        ) {
             build.define("_XOPEN_SOURCE", Some("600"));
         }
         if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("netbsd") {
