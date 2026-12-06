@@ -666,7 +666,7 @@ async fn inbound_callback_claim_is_scoped_to_the_server_route() {
         .unwrap()
         .expect("other server's same-client-id ticket must remain pending");
     assert_eq!(
-        other_server_session.current().unwrap().unwrap().file_hash,
+        other_server_session.current().unwrap().unwrap().0.file_hash,
         other_server_hash
     );
     other_server_session.finish().unwrap();
@@ -818,8 +818,25 @@ async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
             .await
             .unwrap();
         read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_STARTUPLOADREQ).await;
-        stream.write_all(&encode_accept_upload_req()).await.unwrap();
 
+        let source = crate::ed2k_transfer::DownloadRouteSource::ServerLowId {
+            server: server_endpoint,
+            client_id: peer_client_id,
+        };
+        use crate::ed2k_transfer::DownloadConnectionRoute;
+        assert_eq!(
+            runtime
+                .transfer_runtime
+                .download_connection_route(second_hash_job.token, source),
+            DownloadConnectionRoute::ServerCallback
+        );
+        assert_eq!(
+            runtime
+                .transfer_runtime
+                .download_connection_route(first_hash_job.token, source),
+            DownloadConnectionRoute::Idle
+        );
+        stream.write_all(&encode_accept_upload_req()).await.unwrap();
         let mut recovery_sent = false;
         loop {
             let packet = read_packet(&mut stream).await;
@@ -1061,13 +1078,13 @@ async fn inbound_ticketed_callback_peer_close_consumes_current_and_retains_a4af_
         })
         .unwrap()
         .expect("fresh dispatch must admit the retained callback tail");
-    let captured = retry_session.current().unwrap().unwrap();
+    let (captured, _) = retry_session.current().unwrap().unwrap();
     assert_eq!(
         captured.file_hash, second_hash,
         "the closed session's current file was acknowledged, but its A4AF tail must survive"
     );
     retry_session.acknowledge_download(&captured).unwrap();
-    let captured = retry_session.current().unwrap().unwrap();
+    let (captured, _) = retry_session.current().unwrap().unwrap();
     assert_eq!(
         captured.file_hash, retry_hash,
         "new retry work must follow the retained tail"

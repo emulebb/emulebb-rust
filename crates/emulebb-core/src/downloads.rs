@@ -286,11 +286,27 @@ impl EmulebbCore {
         row: emulebb_metadata::MetadataDownloadSourceEntry,
         live_text_bytes: &mut usize,
     ) -> Result<crate::DownloadSource> {
+        use emulebb_ed2k::ed2k_transfer::DownloadRouteSource;
+        let route_key = match row.route {
+            Some(emulebb_metadata::MetadataDownloadSourceRoute::ServerLowId {
+                client_id,
+                server,
+            }) => Some(DownloadRouteSource::ServerLowId {
+                server: server.into(),
+                client_id,
+            }),
+            _ => row.source.ip.parse().ok().map(|ip| {
+                DownloadRouteSource::Endpoint(std::net::SocketAddr::new(ip, row.source.tcp_port))
+            }),
+        };
         let banned = self.ed2k_transfers.ban_store().is_banned(
             crate::parse_ban_ip(&row.source.ip),
             crate::parse_ban_hash(row.source.user_hash.as_deref()).as_ref(),
         );
         let mut source = crate::download_source_from_record(hash, row, banned, parts);
+        if let Some(key) = route_key {
+            source.connection_route = self.ed2k_transfers.download_connection_route(token, key);
+        }
         if !source.banned
             && let Ok(endpoint) = source.endpoint.parse()
         {

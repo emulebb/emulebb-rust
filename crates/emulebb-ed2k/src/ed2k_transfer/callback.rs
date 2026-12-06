@@ -8,11 +8,11 @@ use std::{
 };
 
 use super::{
-    ED2K_CALLBACK_TICKET_MAX_LIFETIME, Ed2kCallbackClaim, Ed2kCallbackClaimError,
-    Ed2kCallbackClaimToken, Ed2kCallbackDispatchOutcome, Ed2kCallbackDispatchPermit,
-    Ed2kCallbackDownload, Ed2kCallbackHelloIdentity, Ed2kCallbackPeer, Ed2kCallbackPreparationId,
-    Ed2kCallbackReservation, Ed2kCallbackRoute, Ed2kCallbackTicketError, Ed2kCallbackTicketId,
-    Ed2kCallbackTicketRequest, Ed2kTransferRuntime,
+    DownloadConnectionRoute, DownloadRouteSource, ED2K_CALLBACK_TICKET_MAX_LIFETIME,
+    Ed2kCallbackClaim, Ed2kCallbackClaimError, Ed2kCallbackClaimToken, Ed2kCallbackDispatchOutcome,
+    Ed2kCallbackDispatchPermit, Ed2kCallbackDownload, Ed2kCallbackHelloIdentity, Ed2kCallbackPeer,
+    Ed2kCallbackPreparationId, Ed2kCallbackReservation, Ed2kCallbackRoute, Ed2kCallbackTicketError,
+    Ed2kCallbackTicketId, Ed2kCallbackTicketRequest, Ed2kTransferRuntime,
 };
 
 const CALLBACK_TICKET_CAPACITY: usize = 1_024;
@@ -161,6 +161,7 @@ impl Drop for Ed2kCallbackDispatchGuard {
 #[derive(Debug)]
 struct CallbackSessionToken {
     generation: u64,
+    route: DownloadConnectionRoute,
 }
 
 /// Exclusive ownership of one admitted callback peer's pending file set.
@@ -876,6 +877,7 @@ impl CallbackTicketStore {
         };
         let token = claim.token;
         let ticket_ids = token.ticket_ids.iter().copied().collect::<HashSet<_>>();
+        let mut route = None;
         for ticket in self
             .tickets
             .iter_mut()
@@ -889,6 +891,22 @@ impl CallbackTicketStore {
             else {
                 unreachable!("token validity requires every ticket to be leased")
             };
+            // WHY: an unsent reservation can join the work but cannot explain
+            // the incoming socket. Overlapping dispatch mechanisms are ambiguous.
+            if prior_state != CallbackTicketReadyState::Reserved {
+                let observed = match ticket.route {
+                    Ed2kCallbackRoute::Server { .. } => DownloadConnectionRoute::ServerCallback,
+                    Ed2kCallbackRoute::KadBuddy { .. } => DownloadConnectionRoute::KadBuddyCallback,
+                    Ed2kCallbackRoute::DirectUdp { .. } => {
+                        DownloadConnectionRoute::DirectUdpCallback
+                    }
+                };
+                route = Some(match route {
+                    None => observed,
+                    Some(existing) if existing == observed => observed,
+                    Some(_) => DownloadConnectionRoute::Unknown,
+                });
+            }
             if hello.user_hash != [0; 16] && ticket.peer.expected_user_hash.is_none() {
                 ticket.peer.expected_user_hash = Some(hello.user_hash);
             }
@@ -899,6 +917,7 @@ impl CallbackTicketStore {
         }
         Ok(Some(CallbackSessionToken {
             generation: token.generation,
+            route: route.unwrap_or(DownloadConnectionRoute::Unknown),
         }))
     }
 
@@ -906,7 +925,8 @@ impl CallbackTicketStore {
         &mut self,
         token: &CallbackSessionToken,
         now: Instant,
-    ) -> Result<Option<Ed2kCallbackDownload>, Ed2kCallbackClaimError> {
+    ) -> Result<Option<(Ed2kCallbackDownload, Option<DownloadRouteSource>)>, Ed2kCallbackClaimError>
+    {
         self.reap(now);
         if !self.session_token_is_current(token) {
             return Err(Ed2kCallbackClaimError::StaleClaim);
@@ -921,7 +941,23 @@ impl CallbackTicketStore {
                         if generation == token.generation
                 )
             })
-            .find_map(|ticket| ticket.downloads.first().cloned()))
+            .find_map(|ticket| {
+                let download = ticket.downloads.first()?.clone();
+                let source = match ticket.route {
+                    Ed2kCallbackRoute::Server { server_endpoint } => {
+                        Some(DownloadRouteSource::ServerLowId {
+                            server: server_endpoint,
+                            client_id: ticket.peer.client_id,
+                        })
+                    }
+                    // An incoming TCP socket has an ephemeral remote port.
+                    // Attribute it to the candidate that requested the callback.
+                    _ => download.source.ip.parse().ok().map(|ip| {
+                        DownloadRouteSource::Endpoint(SocketAddr::new(ip, download.source.tcp_port))
+                    }),
+                };
+                Some((download, source))
+            }))
     }
 
     fn acknowledge_session_download(
@@ -1132,8 +1168,18 @@ fn fallback_match_key(
 }
 
 impl Ed2kCallbackSessionClaim {
+    pub(crate) fn connection_route(&self) -> DownloadConnectionRoute {
+        self.token
+            .as_ref()
+            .expect("live callback claim owns a token")
+            .route
+    }
+
     /// Return the next peer-centric callback download without consuming it.
-    pub(crate) fn current(&self) -> Result<Option<Ed2kCallbackDownload>, Ed2kCallbackClaimError> {
+    pub(crate) fn current(
+        &self,
+    ) -> Result<Option<(Ed2kCallbackDownload, Option<DownloadRouteSource>)>, Ed2kCallbackClaimError>
+    {
         let token = self
             .token
             .as_ref()
@@ -2076,9 +2122,27 @@ mod tests {
             .claim_callback_session_at(hello(Some(server), 17, [0x55; 16]), now)
             .unwrap()
             .unwrap();
-        assert_eq!(claim.current().unwrap(), Some(download(&metadata, 1)));
+        let key = DownloadRouteSource::ServerLowId {
+            server,
+            client_id: 17,
+        };
+        assert_eq!(
+            claim.connection_route(),
+            DownloadConnectionRoute::ServerCallback
+        );
+        assert_eq!(
+            claim.current().unwrap(),
+            Some((download(&metadata, 1), Some(key)))
+        );
         claim.acknowledge_download(&download(&metadata, 1)).unwrap();
-        assert_eq!(claim.current().unwrap(), Some(download(&metadata, 2)));
+        assert_eq!(
+            claim.current().unwrap(),
+            Some((download(&metadata, 2), Some(key)))
+        );
+        assert_eq!(
+            claim.connection_route(),
+            DownloadConnectionRoute::ServerCallback
+        );
         drop(claim);
 
         let tickets = runtime.callback_tickets.lock().unwrap();
@@ -2106,7 +2170,9 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            store.session_current(&token, now + CALLBACK_CLAIM_LEASE),
+            store
+                .session_current(&token, now + CALLBACK_CLAIM_LEASE)
+                .map(|work| work.map(|(download, _)| download)),
             Ok(Some(download(&metadata, 1)))
         );
     }
@@ -2149,7 +2215,7 @@ mod tests {
                 .claim_session(hello(Some(server), 17, [0x55; 16]), now)
                 .unwrap()
                 .unwrap();
-            let captured = store.session_current(&owner, now).unwrap().unwrap();
+            let (captured, _) = store.session_current(&owner, now).unwrap().unwrap();
             let mut replacement = request;
             if replace_job_id {
                 replacement.download.job_token.job_id = emulebb_metadata::JobId::new(99).unwrap();
@@ -2165,7 +2231,10 @@ mod tests {
                 .acknowledge_session_download(&owner, &captured, now)
                 .unwrap();
             assert_eq!(
-                store.session_current(&owner, now).unwrap(),
+                store
+                    .session_current(&owner, now)
+                    .unwrap()
+                    .map(|(download, _)| download),
                 Some(expected.clone())
             );
             store.finish_session(&owner, now).unwrap();
@@ -2191,19 +2260,25 @@ mod tests {
             .claim_session(hello(None, 999, [0x44; 16]), now)
             .unwrap()
             .unwrap();
-        let captured = store.session_current(&owner, now).unwrap().unwrap();
+        let (captured, _) = store.session_current(&owner, now).unwrap().unwrap();
         store
             .acknowledge_session_download(&owner, &captured, now)
             .unwrap();
         assert_eq!(
-            store.session_current(&owner, now).unwrap(),
+            store
+                .session_current(&owner, now)
+                .unwrap()
+                .map(|(download, _)| download),
             Some(expected.clone())
         );
         store
             .acknowledge_session_download(&owner, &captured, now)
             .unwrap();
         assert_eq!(
-            store.session_current(&owner, now).unwrap(),
+            store
+                .session_current(&owner, now)
+                .unwrap()
+                .map(|(download, _)| download),
             Some(expected.clone())
         );
         store.finish_session(&owner, now).unwrap();
@@ -2232,7 +2307,9 @@ mod tests {
             Ok(Ed2kCallbackReservation::Joined { .. })
         ));
         assert_eq!(
-            store.session_current(&token, now),
+            store
+                .session_current(&token, now)
+                .map(|work| work.map(|(download, _)| download)),
             Ok(Some(download(&metadata, 2)))
         );
         store.finish_session(&token, now).unwrap();
@@ -2363,14 +2440,18 @@ mod tests {
             Ok(Ed2kCallbackReservation::Joined { .. })
         ));
         assert_eq!(
-            store.session_current(&owner, now),
+            store
+                .session_current(&owner, now)
+                .map(|work| work.map(|(download, _)| download)),
             Ok(Some(download(&metadata, 1)))
         );
         store
             .acknowledge_session_download(&owner, &download(&metadata, 1), now)
             .unwrap();
         assert_eq!(
-            store.session_current(&owner, now),
+            store
+                .session_current(&owner, now)
+                .map(|work| work.map(|(download, _)| download)),
             Ok(Some(download(&metadata, 2)))
         );
         store.finish_session(&owner, now).unwrap();
@@ -2543,7 +2624,9 @@ mod tests {
             Ok(Ed2kCallbackReservation::Dispatch(_))
         ));
         assert_eq!(
-            store.session_current(&owner, now),
+            store
+                .session_current(&owner, now)
+                .map(|work| work.map(|(download, _)| download)),
             Ok(Some(download(&metadata, 1)))
         );
     }

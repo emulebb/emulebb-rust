@@ -68,6 +68,7 @@ import {
   Status,
   DownloadSource,
   DownloadDiscoverySource,
+  DownloadConnectionRoute,
   Upload,
   VpnGuardStatus,
   CURSOR_EXPIRED,
@@ -314,6 +315,19 @@ export function downloadDiscoveryLabel(source: DownloadSource): string {
   return source.discoverySource ? downloadDiscoveryLabels[source.discoverySource] : "Unknown";
 }
 
+const downloadConnectionLabels: Record<DownloadConnectionRoute, string> = {
+  idle: "Idle",
+  unknown: "Unknown",
+  directTcp: "Direct TCP",
+  serverCallback: "eD2K server callback",
+  kadBuddyCallback: "Kad buddy callback",
+  directUdpCallback: "Direct UDP callback",
+};
+
+export function downloadConnectionLabel(source: DownloadSource): string {
+  return downloadConnectionLabels[source.connectionRoute];
+}
+
 /** Share download navigation, reads and mutations between the two layouts. */
 export function useDownloads(props: DownloadsViewProps, options?: {
   initialView: string; onSelectionChange: () => void;
@@ -488,7 +502,7 @@ export function DownloadsView(props: DownloadsViewProps) {
       </dl> : detailError ? <div class="notice alert alert-danger" role="alert">{detailError}</div>
         : <p role="status">Loading download details…</p>}
       <div class="workflow-sections">
-        <DownloadEvidence<DownloadSource> path={`downloads/${selectedId}/sources`} label="Sources" client={props.client} refreshGeneration={props.refreshGeneration} render={(sources) => <TableScroll label="Download sources"><table class="table table-vcenter card-table"><thead><tr><th>Source</th><th>Discovered via</th><th>State</th><th>Rate</th><th>Reported names</th><th>Actions</th></tr></thead><tbody>
+        <DownloadEvidence<DownloadSource> path={`downloads/${selectedId}/sources`} label="Sources" client={props.client} refreshGeneration={props.refreshGeneration} render={(sources) => <TableScroll label="Download sources"><table class="table table-vcenter card-table"><thead><tr><th>Source</th><th>Discovered via</th><th>Connection route</th><th>State</th><th>Rate</th><th>Reported names</th><th>Actions</th></tr></thead><tbody>
           {sources.map((source) => {
             const peer = source.clientId ?? "";
             const path = `downloads/${selectedId}/sources/${encodeSegment(peer)}/operations`;
@@ -496,7 +510,7 @@ export function DownloadsView(props: DownloadsViewProps) {
             const canBrowse = Boolean(peer && (source.viewSharedFiles || source.sharedFilesRequestPending || reachableRememberedSource));
             const browseTitle = !canBrowse ? "Shared-file browsing unavailable" : source.sharedFilesRequestPending ? "View browse progress" : "Browse shared files";
             return <tr key={peer}>
-            <td>{source.userName ?? peer}</td><td>{downloadDiscoveryLabel(source)}</td><td><StatusPill value={source.downloadState ?? "unknown"} /></td><td>{formatRate(source.downloadRateBytesPerSecond)}</td>
+            <td>{source.userName ?? peer}</td><td>{downloadDiscoveryLabel(source)}</td><td>{downloadConnectionLabel(source)}</td><td><StatusPill value={source.downloadState ?? "unknown"} /></td><td>{formatRate(source.downloadRateBytesPerSecond)}</td>
             <td>{(source.reportedFileNames ?? []).map((name) => name.normalizedName).join(", ")}{source.reportedFileNamesHasMore ? " …" : ""}</td>
             <td><div class="row-actions"><Action title={browseTitle} icon={<Search size={15} />} disabled={!canBrowse} onClick={() => setBrowse((previous) => ({
               path: `${path}/browse`, peer: source.userName || peer, request: (previous?.request ?? 0) + 1,
@@ -504,7 +518,7 @@ export function DownloadsView(props: DownloadsViewProps) {
               <Action title="Add friend" icon={<UserPlus size={15} />} onClick={() => void props.run(() => props.client.post(`${path}/add-friend`), "Friend added")} />
               <Action title="Remove source" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.post(`${path}/remove`), "Source removed")} />
               <Action title="Ban" icon={<Ban size={15} />} onClick={() => void props.run(() => props.client.post(`${path}/ban`), "Source banned")} /></div></td>
-          </tr>; })}{sources.length === 0 && <EmptyRow colSpan={6} text="No sources for this download." />}
+          </tr>; })}{sources.length === 0 && <EmptyRow colSpan={7} text="No sources for this download." />}
         </tbody></table></TableScroll>}>
           {browse && <SourceBrowsePanel key={`${browse.path}:${browse.request}`} path={browse.path} peer={browse.peer} client={props.client} close={() => setBrowse(null)} />}
         </DownloadEvidence>

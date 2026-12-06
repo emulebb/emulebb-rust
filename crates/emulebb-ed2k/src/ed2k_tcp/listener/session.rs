@@ -712,13 +712,14 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     }
                 };
                 if let Some(mut callback_session) = callback_session {
+                    let connection_route = callback_session.connection_route();
                     let mut connection_state = DownloadConnectionState::from_inbound_hello(
                         &hello_profile,
                         &peer_secure_ident,
                         peer_secure_ident.challenge_for.is_some(),
                     );
                     let mut file_index = 0_usize;
-                    while let Some(download) = callback_session.current().map_err(|error| {
+                    while let Some((download, callback_source)) = callback_session.current().map_err(|error| {
                         anyhow::anyhow!(
                             "failed to read callback session work for {peer_addr}: {error:?}"
                         )
@@ -780,6 +781,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             drive_download_session(DownloadSessionOptions {
                             dispatcher: &mut transport,
                             peer_addr,
+                            connection_route,
+                            route_source: callback_source,
                             hello_identity: response_identity.clone(),
                             secure_ident: secure_ident.as_ref(),
                             transfer_runtime,

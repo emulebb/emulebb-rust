@@ -128,10 +128,12 @@ pub(crate) use completion_rehash::mark_final_rehash_pending;
 pub use deliver::Ed2kDeliveryOutcome;
 use download_activity::{Ed2kDownloadActivity, Ed2kSourceActivity};
 pub use download_activity::{Ed2kLiveSource, Ed2kLiveSourceStats, Ed2kObservedSourceCounts};
+mod download_route;
 use download_coordinator::{
     DEFAULT_CONNECTION_WINDOW, DEFAULT_REASK_PACING_INTERVAL, Ed2kDownloadCoordinator,
 };
 pub use download_coordinator::{Ed2kDownloadCoordinatorConfig, MAX_SOURCES_FILE_UDP};
+pub use download_route::{DownloadConnectionRoute, DownloadRouteSource};
 use download_throttle::Ed2kDownloadThrottle;
 pub use download_throttle::Ed2kDownloadThrottleReservation;
 pub use duplicate::{
@@ -408,6 +410,7 @@ pub struct Ed2kTransferRuntime {
     /// to surface sourcesTransferring/partsAvailable and live transfer-source
     /// detail. In-memory only (live session state, never persisted).
     download_sources: Arc<StdMutex<HashMap<JobToken, HashMap<String, Ed2kSourceActivity>>>>,
+    download_routes: download_route::DownloadRoutes,
     /// Cross-connection download-source anti-abuse counters (queue-rank flood
     /// bad requests plus OP_OUTOFPARTREQS cooldown/quarantine state). MFC keeps
     /// these on its long-lived client object; Rust keeps the equivalent bounded
@@ -984,6 +987,7 @@ impl Ed2kTransferRuntime {
             aich_persist_barrier: Arc::new(StdMutex::new(None)),
             download_activity: Arc::new(StdMutex::new(HashMap::new())),
             download_sources: Arc::new(StdMutex::new(HashMap::new())),
+            download_routes: download_route::DownloadRoutes::default(),
             download_abuse: Arc::new(parking_lot::Mutex::new(
                 download_abuse::DownloadAbuseTracker::default(),
             )),

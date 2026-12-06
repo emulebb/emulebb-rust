@@ -1,5 +1,6 @@
 use super::piece_store::Ed2kIncompletePayloadFailure;
 use super::test_support::admit_download_job;
+use super::{DownloadConnectionRoute, DownloadRouteSource};
 use super::{
     ED2K_EMBLOCK_SIZE, ED2K_PART_SIZE, Ed2kResumeManifest, Ed2kTransferRuntime, Ed2kTransferState,
     LocalIngestProgressStage, PAYLOAD_FILE_NAME, is_unresolved_ed2k_display_name, new_transfer_job,
@@ -150,6 +151,69 @@ async fn source_diagnostic_stats_borrow_software_and_keep_execution_identity() {
     assert!(
         runtime.with_live_download_source_stats(job.token, "192.0.2.38:4662", |source| source
             .is_none())
+    );
+    runtime.drain_local_mutations().await.unwrap();
+}
+
+#[tokio::test]
+async fn download_connection_route_tracks_exact_job_and_latest_active_socket() {
+    let root = unique_test_dir("download-route-ownership");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let job = admit_download_job(
+        &runtime,
+        Ed2kHash::from_bytes([0x37; 16]),
+        "Sample.bin".into(),
+        ED2K_PART_SIZE + 1,
+    );
+    let peer = "192.0.2.37:4662".parse().unwrap();
+    let key = DownloadRouteSource::Endpoint(peer);
+    let callback_key = DownloadRouteSource::ServerLowId {
+        server: "203.0.113.1:4661".parse().unwrap(),
+        client_id: 17,
+    };
+    assert_eq!(
+        runtime.download_connection_route(job.token, key),
+        DownloadConnectionRoute::Idle
+    );
+    let callback = runtime.register_download_connection_route(
+        job.token,
+        callback_key,
+        DownloadConnectionRoute::ServerCallback,
+    );
+    assert_eq!(
+        runtime.download_connection_route(job.token, callback_key),
+        DownloadConnectionRoute::ServerCallback
+    );
+    let previous = runtime.register_download_connection_route(
+        job.token,
+        key,
+        DownloadConnectionRoute::KadBuddyCallback,
+    );
+    let fallback = runtime.register_download_connection_route(
+        job.token,
+        key,
+        DownloadConnectionRoute::DirectTcp,
+    );
+    drop(callback);
+    drop(previous);
+    assert_eq!(
+        runtime.download_connection_route(job.token, callback_key),
+        DownloadConnectionRoute::Idle
+    );
+    assert_eq!(
+        runtime.download_connection_route(job.token, key),
+        DownloadConnectionRoute::DirectTcp
+    );
+    let mut replacement = job.token;
+    replacement.generation += 1;
+    assert_eq!(
+        runtime.download_connection_route(replacement, key),
+        DownloadConnectionRoute::Idle
+    );
+    drop(fallback);
+    assert_eq!(
+        runtime.download_connection_route(job.token, key),
+        DownloadConnectionRoute::Idle
     );
     runtime.drain_local_mutations().await.unwrap();
 }

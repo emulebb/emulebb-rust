@@ -240,6 +240,8 @@ pub(in crate::ed2k_tcp) struct DownloadSessionOptions<'a> {
     pub(in crate::ed2k_tcp) job_token: emulebb_metadata::JobToken,
     pub(in crate::ed2k_tcp) dispatcher: &'a mut Ed2kPeerDispatcher,
     pub(in crate::ed2k_tcp) peer_addr: SocketAddr,
+    pub(in crate::ed2k_tcp) connection_route: crate::ed2k_transfer::DownloadConnectionRoute,
+    pub(in crate::ed2k_tcp) route_source: Option<crate::ed2k_transfer::DownloadRouteSource>,
     pub(in crate::ed2k_tcp) hello_identity: Ed2kHelloIdentity,
     pub(in crate::ed2k_tcp) secure_ident: &'a Ed2kSecureIdent,
     pub(in crate::ed2k_tcp) transfer_runtime: &'a Ed2kTransferRuntime,
@@ -287,6 +289,8 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
         job_token,
         dispatcher: transport,
         peer_addr,
+        connection_route,
+        route_source,
         hello_identity,
         secure_ident,
         transfer_runtime,
@@ -361,6 +365,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
 
     let session_result = async {
         let mut first_read_poll = None;
+        let mut active_route = None;
         loop {
             if manifest.completed || manifest.final_rehash_pending {
                 return Ok(Ed2kPeerDownloadOutcome::Completed);
@@ -372,6 +377,16 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     redundant_peer = redundant_peer.is_cancelled(),
                     "download peer cancelled before request scheduling");
                 return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
+            }
+            if session_state.hello_complete
+                && active_route.is_none()
+                && let Some(source) = route_source
+            {
+                active_route = Some(transfer_runtime.register_download_connection_route(
+                    job_token,
+                    source,
+                    connection_route,
+                ));
             }
 
             if prepared_metadata.is_empty() {

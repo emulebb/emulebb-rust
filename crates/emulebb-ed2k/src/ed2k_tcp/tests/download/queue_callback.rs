@@ -81,6 +81,8 @@ async fn callback_session_with_completed_hello_starts_upload_flow() {
         job_token: file_hash_job.token,
         dispatcher: &mut transport,
         peer_addr: remote_addr,
+        connection_route: crate::ed2k_transfer::DownloadConnectionRoute::DirectTcp,
+        route_source: None,
         hello_identity: Ed2kHelloIdentity {
             advertisement: Default::default(),
             user_hash: [0x11; 16],

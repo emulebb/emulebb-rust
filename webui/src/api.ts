@@ -196,9 +196,11 @@ export type DownloadEvent = {
 );
 
 export type DownloadDiscoverySource = "serverTcp" | "serverUdp" | "kad" | "sourceExchange" | "searchResult" | "fileLink";
+export type DownloadConnectionRoute = "idle" | "unknown" | "directTcp" | "serverCallback" | "kadBuddyCallback" | "directUdpCallback";
 
 export type DownloadSource = {
   discoverySource: DownloadDiscoverySource | null;
+  connectionRoute: DownloadConnectionRoute;
   clientId?: string;
   userName?: string;
   userHash?: string | null;

@@ -23,6 +23,7 @@ fn populated_download_source() -> DownloadSource {
     DownloadSource {
         client_id: "0102030405060708090a0b0c0d0e0f10".to_string(),
         discovery_source: Some(emulebb_metadata::DownloadDiscoverySource::ServerUdp),
+        connection_route: emulebb_ed2k::ed2k_transfer::DownloadConnectionRoute::DirectTcp,
         // Internal-only fields that must never leak into the contract JSON.
         hash: "00112233445566778899aabbccddeeff".to_string(),
         ip: "192.0.2.10".to_string(),
@@ -62,6 +63,7 @@ fn download_source_serializes_only_contract_keys() {
     let expected: BTreeSet<String> = [
         "clientId",
         "discoverySource",
+        "connectionRoute",
         "userName",
         "userHash",
         "address",
@@ -85,6 +87,7 @@ fn download_source_serializes_only_contract_keys() {
     .collect();
     assert_eq!(keys, expected, "DownloadSource emitted non-contract keys");
     assert_eq!(value["discoverySource"], "serverUdp");
+    assert_eq!(value["connectionRoute"], "directTcp");
     let mut unknown = populated_download_source();
     unknown.discovery_source = None;
     assert_eq!(

@@ -13,6 +13,7 @@ import {
   DownloadEvidence,
   SourceCountPair,
   downloadDiscoveryLabel,
+  downloadConnectionLabel,
   normalizeSearchQuery,
   queueSearchResult,
   searchQueryValidationError,
@@ -209,6 +210,7 @@ export function MobileDownloads(props: DownloadsViewProps) {
             : <ul class="phone-list">{sources.map((source) => <li key={`${source.clientId}:${source.address}:${source.port}`}>
               <strong>{source.userName ?? source.clientId}</strong>
               <div>Discovered via {downloadDiscoveryLabel(source)}</div>
+              <div>Connection route {downloadConnectionLabel(source)}</div>
             </li>)}</ul>} />
         <button type="button" onClick={() => {
           if (downloads.details) downloads.remove(downloads.details, false);
