@@ -77,7 +77,7 @@ use crate::{
     paths::unique_test_dir,
 };
 use emulebb_kad_dht::{DhtConfig, DhtNode};
-use emulebb_kad_proto::{Ed2kHash, NodeId};
+use emulebb_kad_proto::{Ed2kHash, FirewallUdp, KadPacket, NodeId};
 use flate2::Decompress;
 use hex::decode;
 use md4::{Digest, Md4};
@@ -100,6 +100,18 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Mutex, RwLock},
 };
+
+async fn read_firewall_udp_reply(socket: &tokio::net::UdpSocket) -> FirewallUdp {
+    let mut datagram = [0; 64];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut datagram))
+        .await
+        .expect("missing Kad UDP firewall reply")
+        .unwrap();
+    match KadPacket::decode(&datagram[..len]).unwrap() {
+        KadPacket::FirewallUdp(reply) => reply,
+        other => panic!("unexpected Kad reply: {other:?}"),
+    }
+}
 
 fn peer_signature_payload() -> Vec<u8> {
     let mut payload = vec![0xAA; 49];

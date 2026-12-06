@@ -12,7 +12,7 @@ use tokio::{
 use tracing::{debug, info};
 
 use emulebb_kad_dht::DhtNode;
-use emulebb_kad_proto::{Ed2kHash, FirewallUdp, KadPacket, NodeId};
+use emulebb_kad_proto::{Ed2kHash, NodeId};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -1342,7 +1342,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         request.sender_udp_key
                     ),
                 );
-                reply_with_firewall_udp(dht, peer_addr.ip(), request).await?;
+                super::super::reply_with_firewall_udp(
+                    dht, peer_addr.ip(), request, upload_queue.is_attached(),
+                ).await;
             }
             (OP_EMULEPROT, OP_KAD_FWTCPCHECK_ACK) => {
                 // A helper we asked (via KADEMLIA2_FIREWALLED2_REQ) connected back
@@ -1848,57 +1850,6 @@ pub(in crate::ed2k_tcp) fn apply_peer_hello_profile(
         should_obfuscate_client_udp(local_connect_options, profile.connect_options);
     state.upload_identity.banned = false;
     true
-}
-
-pub(crate) async fn reply_with_firewall_udp(
-    dht: &DhtNode,
-    peer_ip: IpAddr,
-    request: FirewallCheckUdpRequest,
-) -> Result<()> {
-    if request.internal_udp_port == 0 {
-        return Ok(());
-    }
-
-    let ports = if request.external_udp_port != 0
-        && request.external_udp_port != request.internal_udp_port
-    {
-        vec![request.internal_udp_port, request.external_udp_port]
-    } else {
-        vec![request.internal_udp_port]
-    };
-
-    let error_code = match peer_ip {
-        IpAddr::V4(ip) => {
-            if dht
-                .routing_contacts()
-                .await
-                .iter()
-                .any(|contact| contact.ip == ip)
-            {
-                1u8
-            } else {
-                0u8
-            }
-        }
-        IpAddr::V6(_) => 1,
-    };
-
-    for port in ports.into_iter().filter(|port| *port != 0) {
-        let target = SocketAddr::new(peer_ip, port);
-        if request.sender_udp_key != 0 {
-            dht.register_peer_key(target, request.sender_udp_key);
-        }
-        dht.send_packet(
-            target,
-            &KadPacket::FirewallUdp(FirewallUdp {
-                error_code,
-                udp_port: port,
-            }),
-        )
-        .await
-        .with_context(|| format!("failed to send KADEMLIA2_FIREWALLUDP to {target}"))?;
-    }
-    Ok(())
 }
 
 /// Build the firewalled-LowID callback admission context (master

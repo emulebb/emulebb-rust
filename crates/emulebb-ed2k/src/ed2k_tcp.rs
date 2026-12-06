@@ -120,6 +120,7 @@ pub use download::{
 };
 pub(crate) use dump::dump_ed2k_tcp_download_meta;
 pub use established_peer::Ed2kEstablishedPeerContext;
+pub(crate) use established_peer::reply_with_firewall_udp;
 pub use firewall_helper::emule_connect_options;
 pub(crate) use firewall_helper::is_connection_shutdown_error;
 pub use firewall_helper::send_kad_firewall_tcp_ack;
@@ -153,7 +154,6 @@ pub(in crate::ed2k_tcp) use identity::{
     credit_accrual_allowed, decode_public_key_payload, decode_secident_state,
     decode_signature_payload, try_send_secure_ident_signature, verify_peer_secure_ident_signature,
 };
-pub(crate) use listener::reply_with_firewall_udp;
 pub use listener::{
     Ed2kCallbackDispatchError, Ed2kCallbackSessionHandle, Ed2kCallbackSessionInbox,
     Ed2kCallbackSessionOrigin, Ed2kCallbackSessionRequest, Ed2kListenerOptions,

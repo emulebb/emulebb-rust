@@ -1498,9 +1498,9 @@ async fn firewall_udp_reply_ignores_zero_internal_port_like_stock() {
             external_udp_port,
             sender_udp_key: 0xAABB_CCDD,
         },
+        false,
     )
-    .await
-    .unwrap();
+    .await;
 
     let mut buf = [0u8; 64];
     let recv = tokio::time::timeout(Duration::from_millis(150), udp.recv_from(&mut buf)).await;
@@ -1508,6 +1508,70 @@ async fn firewall_udp_reply_ignores_zero_internal_port_like_stock() {
         recv.is_err(),
         "zero internal port must suppress all UDP replies"
     );
+}
+
+#[tokio::test]
+async fn firewall_udp_reply_marks_an_attached_uploader_as_biased() {
+    let mut runtime = ListenerTestRuntime::new(
+        "kad-fwcheck-upload-relationship",
+        listener_hello_identity(),
+        [0x42; 16],
+        0x1234_5678,
+    )
+    .await;
+    runtime.set_kad_running(true);
+    runtime.use_one_slot_upload_queue().await;
+    let file = runtime
+        .seed_verified_upload_file("shared.bin", vec![0x48; 128])
+        .await;
+    let listener = runtime.spawn_listener_connections(1);
+    let mut peer = connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
+    let internal = tokio::net::UdpSocket::bind((test_bind_ip(), 0))
+        .await
+        .unwrap();
+    let external = tokio::net::UdpSocket::bind((test_bind_ip(), 0))
+        .await
+        .unwrap();
+    let request = FirewallCheckUdpRequest {
+        internal_udp_port: internal.local_addr().unwrap().port(),
+        external_udp_port: external.local_addr().unwrap().port(),
+        sender_udp_key: 0,
+    };
+    let packet = encode_packet(OP_EMULEPROT, OP_FWCHECKUDPREQ, &request.encode());
+    peer.write_all(&packet).await.unwrap();
+    for (socket, port) in [
+        (&internal, request.internal_udp_port),
+        (&external, request.external_udp_port),
+    ] {
+        assert_eq!(
+            read_firewall_udp_reply(socket).await,
+            FirewallUdp {
+                error_code: 0,
+                udp_port: port
+            }
+        );
+    }
+
+    peer.write_all(&encode_start_upload_req(&file.file_hash))
+        .await
+        .unwrap();
+    read_until_opcode(&mut peer, OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ).await;
+    peer.write_all(&packet).await.unwrap();
+    for (socket, port) in [
+        (&internal, request.internal_udp_port),
+        (&external, request.external_udp_port),
+    ] {
+        assert_eq!(
+            read_firewall_udp_reply(socket).await,
+            FirewallUdp {
+                error_code: 1,
+                udp_port: port
+            }
+        );
+    }
+
+    drop(peer);
+    listener.await.unwrap();
 }
 
 #[tokio::test]

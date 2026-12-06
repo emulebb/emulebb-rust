@@ -290,7 +290,7 @@ async fn handle_firewall_helper_packet(
                         )
                     },
                 );
-                reply_with_firewall_udp(dht, context.helper_addr.ip(), request).await?;
+                reply_with_firewall_udp(dht, context.helper_addr.ip(), request, false).await;
                 return Ok(true);
             }
             return Ok(false);

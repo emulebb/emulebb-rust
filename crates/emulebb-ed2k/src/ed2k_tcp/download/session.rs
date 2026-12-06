@@ -19,20 +19,21 @@ use crate::{
 use super::super::browse::{BrowseIdentity, PeerOrBrowse, read_peer_or_browse};
 use super::super::codec::SourceExchangeAnswerError;
 use super::super::established_peer::{
-    handle_established_kad_callback, record_established_kad_firewall_ack,
+    handle_established_kad_callback, record_established_kad_firewall_ack, reply_with_firewall_udp,
     tolerates_unknown_established_opcode,
 };
 use super::super::{
     DecodedEmuleInfoProfile, Ed2kEstablishedPeerContext, Ed2kFileIdentifier, Ed2kHelloIdentity,
-    Ed2kPeerDispatcher, Ed2kPeerUploadContext, Ed2kSecureIdent, OP_ACCEPTUPLOADREQ, OP_AICHANSWER,
-    OP_AICHFILEHASHANS, OP_AICHREQUEST, OP_ANSWERSOURCES, OP_ANSWERSOURCES2, OP_ASKSHAREDDENIEDANS,
-    OP_ASKSHAREDDIRS, OP_ASKSHAREDDIRSANS, OP_ASKSHAREDFILES, OP_ASKSHAREDFILESANSWER,
-    OP_ASKSHAREDFILESDIR, OP_ASKSHAREDFILESDIRANS, OP_BUDDYPING, OP_BUDDYPONG, OP_CALLBACK,
-    OP_CANCELTRANSFER, OP_CHANGE_CLIENT_ID, OP_CHANGE_SLOT, OP_CHATCAPTCHAREQ, OP_CHATCAPTCHARES,
-    OP_COMPRESSEDPART, OP_COMPRESSEDPART_I64, OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER,
-    OP_EMULEPROT, OP_END_OF_DOWNLOAD, OP_FILEDESC, OP_FILEREQANSNOFIL, OP_FILESTATUS,
-    OP_HASHSETANSWER, OP_HASHSETANSWER2, OP_HELLO, OP_HELLOANSWER, OP_KAD_FWTCPCHECK_ACK,
-    OP_MESSAGE, OP_MULTIPACKETANSWER, OP_MULTIPACKETANSWER_EXT2, OP_OUTOFPARTREQS, OP_PORTTEST,
+    Ed2kPeerDispatcher, Ed2kPeerUploadContext, Ed2kSecureIdent, FirewallCheckUdpRequest,
+    OP_ACCEPTUPLOADREQ, OP_AICHANSWER, OP_AICHFILEHASHANS, OP_AICHREQUEST, OP_ANSWERSOURCES,
+    OP_ANSWERSOURCES2, OP_ASKSHAREDDENIEDANS, OP_ASKSHAREDDIRS, OP_ASKSHAREDDIRSANS,
+    OP_ASKSHAREDFILES, OP_ASKSHAREDFILESANSWER, OP_ASKSHAREDFILESDIR, OP_ASKSHAREDFILESDIRANS,
+    OP_BUDDYPING, OP_BUDDYPONG, OP_CALLBACK, OP_CANCELTRANSFER, OP_CHANGE_CLIENT_ID,
+    OP_CHANGE_SLOT, OP_CHATCAPTCHAREQ, OP_CHATCAPTCHARES, OP_COMPRESSEDPART, OP_COMPRESSEDPART_I64,
+    OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_END_OF_DOWNLOAD,
+    OP_FILEDESC, OP_FILEREQANSNOFIL, OP_FILESTATUS, OP_FWCHECKUDPREQ, OP_HASHSETANSWER,
+    OP_HASHSETANSWER2, OP_HELLO, OP_HELLOANSWER, OP_KAD_FWTCPCHECK_ACK, OP_MESSAGE,
+    OP_MULTIPACKETANSWER, OP_MULTIPACKETANSWER_EXT2, OP_OUTOFPARTREQS, OP_PORTTEST,
     OP_PREVIEWANSWER, OP_PUBLICIP_ANSWER, OP_PUBLICIP_REQ, OP_PUBLICKEY, OP_QUEUERANK,
     OP_QUEUERANKING, OP_REASKCALLBACKTCP, OP_REQFILENAMEANSWER, OP_REQUESTPREVIEW,
     OP_SECIDENTSTATE, OP_SENDINGPART, OP_SENDINGPART_I64, OP_SETREQFILEID, OP_SIGNATURE,
@@ -1087,6 +1088,13 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         false
                     };
                     notify::handle_kad_firewall_tcp_ack(transport, peer_addr, accepted);
+                }
+                (OP_EMULEPROT, OP_FWCHECKUDPREQ) => {
+                    if let Some(context) = established_context {
+                        let request = FirewallCheckUdpRequest::decode(&packet.payload)?;
+                        // This peer owns the established download connection for the job.
+                        reply_with_firewall_udp(&context.dht, peer_addr.ip(), request, true).await;
+                    }
                 }
                 (OP_EMULEPROT, OP_BUDDYPING) | (OP_EMULEPROT, OP_BUDDYPONG) => {
                     notify::handle_buddy_ping_pong(transport, peer_addr, packet.opcode);
