@@ -967,11 +967,17 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
         stream.write_all(&id_change).await.unwrap();
 
         let mut ident = vec![0; 22];
-        ident.extend_from_slice(&1u32.to_le_bytes());
+        ident.extend_from_slice(&2u32.to_le_bytes());
         super::super::tag_codec::push_short_string_tag(
             &mut ident,
             ST_SERVERNAME,
-            "Named server",
+            "Named café",
+            crate::ed2k_string::Ed2kStringEncoding::Utf8,
+        );
+        super::super::tag_codec::push_short_string_tag(
+            &mut ident,
+            ST_DESCRIPTION,
+            "Unicode café",
             crate::ed2k_string::Ed2kStringEncoding::Utf8,
         );
         let mut frame = encode_packet(OP_SERVERIDENT, &ident, false).unwrap();
@@ -1034,8 +1040,8 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
         .unwrap();
     assert!(matches!(
         events.try_recv().unwrap(),
-        Ed2kServerListEvent::MetadataUpdated { endpoint, name: Some(name), .. }
-            if endpoint == directory_key && name == "Named server"
+        Ed2kServerListEvent::MetadataUpdated { endpoint, name: Some(name), description: Some(description), .. }
+            if endpoint == directory_key && name == "Named café" && description == "Unicode café"
     ));
     session
         .send_packet(

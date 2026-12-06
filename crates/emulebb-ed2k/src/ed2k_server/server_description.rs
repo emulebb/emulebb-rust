@@ -152,13 +152,13 @@ mod tests {
         push_string_tag(
             &mut payload,
             ST_SERVERNAME,
-            "Example Server",
+            "Example café",
             Ed2kStringEncoding::Utf8,
         );
         push_string_tag(
             &mut payload,
             ST_DESCRIPTION,
-            "Example Description",
+            "Description é",
             Ed2kStringEncoding::Utf8,
         );
         push_string_tag(
@@ -183,8 +183,8 @@ mod tests {
             decoded.response_format,
             Ed2kServerDescriptionResponseFormat::Tagged
         );
-        assert_eq!(decoded.name.as_deref(), Some("Example Server"));
-        assert_eq!(decoded.description.as_deref(), Some("Example Description"));
+        assert_eq!(decoded.name.as_deref(), Some("Example café"));
+        assert_eq!(decoded.description.as_deref(), Some("Description é"));
         assert_eq!(decoded.dynamic_host.as_deref(), Some("server.example.test"));
         assert_eq!(decoded.version.as_deref(), Some("17.06"));
         assert_eq!(decoded.auxiliary_ports, vec![4661, 4662]);

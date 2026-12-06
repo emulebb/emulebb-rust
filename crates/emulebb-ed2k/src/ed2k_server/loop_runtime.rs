@@ -2183,7 +2183,7 @@ mod tests {
         let winning_server = tokio::spawn(async move {
             let mut stream = accept_login(winning_listener).await;
             loser_sent_rx.await.unwrap();
-            send_pre_login_metadata(&mut stream, "Winning server", "1.0", "winner.example").await;
+            send_pre_login_metadata(&mut stream, "Winning café", "1.0", "winner.example").await;
             establish_login_with_id(&mut stream, winning_id).await;
             drain_until_closed(stream).await;
         });
@@ -2215,7 +2215,7 @@ mod tests {
             Some(Ed2kServerListEvent::MetadataUpdated {
                 endpoint: winning_endpoint.to_string(),
                 udp_evidence: None,
-                name: Some("Winning server".to_string()),
+                name: Some("Winning café".to_string()),
                 description: None,
                 dynamic_host: None,
                 version: None,
@@ -2239,7 +2239,7 @@ mod tests {
         timeout(Duration::from_secs(2), async {
             loop {
                 let state = runtime.state.read().await;
-                if state.server_name.as_deref() == Some("Winning server") {
+                if state.server_name.as_deref() == Some("Winning café") {
                     assert_eq!(state.server_version.as_deref(), Some("1.0"));
                     assert_eq!(state.server_dynamic_host.as_deref(), Some("winner.example"));
                     break;

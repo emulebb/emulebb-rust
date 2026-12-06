@@ -107,7 +107,7 @@ mod tests {
         data.extend_from_slice(&1u32.to_le_bytes()); // one server
         data.extend_from_slice(&[45, 82, 80, 155]); // ip 45.82.80.155
         data.extend_from_slice(&5687u16.to_le_bytes()); // port
-        let name_tag = short_string_name_tag("Lugd");
+        let name_tag = short_string_name_tag("Example café");
         data.extend_from_slice(&1u32.to_le_bytes()); // tagcount
         data.extend_from_slice(&name_tag);
 
@@ -115,7 +115,7 @@ mod tests {
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].ip, Ipv4Addr::new(45, 82, 80, 155));
         assert_eq!(servers[0].port, 5687);
-        assert_eq!(servers[0].name.as_deref(), Some("Lugd"));
+        assert_eq!(servers[0].name.as_deref(), Some("Example café"));
     }
 
     fn entry(ip: [u8; 4], port: u16) -> Vec<u8> {
