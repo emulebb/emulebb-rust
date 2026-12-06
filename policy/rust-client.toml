@@ -40,7 +40,9 @@ conflict_precedence = "stock-wire-protocol"
 [authority_scope]
 operational_limits = "emulebb-mfc applies only where a tracked mapping names the exact non-wire default or ceiling"
 io_behavior = "emulebb-mfc applies only where a tracked mapping names the exact disk or network I/O outcome"
-amule_role = "interoperability evidence and optimization inspiration only; never implicit authority"
+amule_role = "primary compatibility and direction reference for shared extensions, with stock wire precedence"
+emuleai_role = "soft reference for specific techniques and corroboration"
+emule_qt_role = "selective interoperability reference for shared eD2K and Kad behavior"
 
 [contracts]
 api_namespace = "/api/v1"
