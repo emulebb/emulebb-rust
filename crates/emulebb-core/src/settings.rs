@@ -130,10 +130,8 @@ impl EmulebbCore {
         );
         self.download_attempts
             .apply_concurrency_limit(values.transfers.max_concurrent_downloads);
-        if self.apply_forward_dns_settings(&values.network.hostname_lookup.dns_servers)
-            && let Err(error) = self.refresh_ed2k_server_connect_plan().await
-        {
-            tracing::warn!(%error, "could not refresh the eD2K server plan after DNS update");
+        if self.apply_forward_dns_settings(&values.network.hostname_lookup.dns_servers) {
+            self.refresh_ed2k_server_connect_plan().await;
         }
     }
 }

@@ -466,7 +466,7 @@ impl EmulebbCore {
         if let Some(endpoint) = endpoint {
             let _ = parse_server_endpoint(endpoint)?;
         }
-        let mut config = self.effective_ed2k_config(&network.ed2k).await?;
+        let mut config = self.effective_ed2k_config(&network.ed2k).await;
         config.egress_route = network.egress_route.clone();
         if config.server_entries.is_empty() && config.server_endpoints.is_empty() {
             anyhow::bail!("ED2K connect requires at least one configured server");

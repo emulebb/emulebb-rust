@@ -1045,7 +1045,7 @@ impl EmulebbCore {
                 };
                 (network, None)
             };
-        let mut config = self.effective_ed2k_config(&network.ed2k).await?;
+        let mut config = self.effective_ed2k_config(&network.ed2k).await;
         if global_egress.is_some() {
             // Keep the route coupled to its source and verdict as server data loads.
             config.egress_route = network.egress_route.clone();
@@ -1260,7 +1260,7 @@ impl EmulebbCore {
         let Some(network) = admitted.as_deref() else {
             return Ok(Some("queued"));
         };
-        let config = self.effective_ed2k_config(&network.ed2k).await?;
+        let config = self.effective_ed2k_config(&network.ed2k).await;
         if !self.check_download_storage_space(job_token).await? {
             return Ok(None);
         }
@@ -2548,7 +2548,7 @@ impl EmulebbCore {
         include_remembered: bool,
     ) -> Result<Vec<Ed2kFoundSource>> {
         let cancel = CancellationToken::new();
-        let config = self.effective_ed2k_config(&network.ed2k).await?;
+        let config = self.effective_ed2k_config(&network.ed2k).await;
         let mut sources = Vec::new();
         let background_search = self.connected_ed2k_search_session().await;
         let preferred_endpoint = background_search

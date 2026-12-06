@@ -168,7 +168,7 @@ impl EmulebbCore {
                     )
                     .await
                 } else {
-                    let config = self.effective_ed2k_config(&network.ed2k).await?;
+                    let config = self.effective_ed2k_config(&network.ed2k).await;
                     self.send_ed2k_server_callback(
                         network,
                         &target,
