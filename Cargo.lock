@@ -669,7 +669,6 @@ version = "0.1.0-beta.2"
 dependencies = [
  "anyhow",
  "axum",
- "chrono",
  "clap",
  "embed-manifest",
  "emulebb-core",
@@ -690,6 +689,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "time",
  "tokio",
  "tokio-rustls",
  "toml",
@@ -703,11 +703,11 @@ dependencies = [
 name = "emulebb-diagnostics"
 version = "0.1.0-beta.2"
 dependencies = [
- "chrono",
  "fs4",
  "serde",
  "serde_json",
  "tempfile",
+ "time",
  "tracing",
  "uuid",
 ]

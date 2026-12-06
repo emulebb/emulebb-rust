@@ -27,10 +27,10 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-#[cfg(any(feature = "enabled", test))]
-use chrono::SecondsFormat;
 use serde::Serialize;
 use serde_json::Value;
+#[cfg(any(feature = "enabled", test))]
+use time::{OffsetDateTime, macros::format_description};
 #[cfg(any(feature = "enabled", test))]
 use tracing::warn;
 #[cfg(feature = "enabled")]
@@ -628,7 +628,11 @@ impl SegmentedEventWriter {
         let record = DiagEventRecord {
             schema: DIAG_EVENT_SCHEMA,
             client: "rust",
-            ts: chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            ts: OffsetDateTime::now_utc()
+                .format(format_description!(
+                    "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+                ))
+                .map_err(|_| ())?,
             run_id: &self.run_id,
             process_id: self.process_id,
             segment_id: self.active_segment_id,
@@ -1098,6 +1102,15 @@ mod tests {
         let records = read_records(root.path());
         assert_eq!(records.len(), 3);
         assert_eq!(records[0]["schema"], DIAG_EVENT_SCHEMA);
+        let timestamp = records[0]["ts"].as_str().unwrap();
+        assert_eq!(timestamp.len(), 24);
+        assert_eq!(&timestamp[19..20], ".");
+        assert!(
+            timestamp[20..23]
+                .bytes()
+                .all(|digit| digit.is_ascii_digit())
+        );
+        assert!(timestamp.ends_with('Z'));
         assert_eq!(records[0]["runId"], "testrun");
         assert_eq!(records[0]["processId"], 42);
         assert_eq!(records[0]["segmentId"], 0);

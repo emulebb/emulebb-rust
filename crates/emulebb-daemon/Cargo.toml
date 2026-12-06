@@ -47,7 +47,6 @@ persistence-qualification = ["emulebb-core/persistence-qualification"]
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
-chrono.workspace = true
 emulebb-diagnostics = { path = "../emulebb-diagnostics" }
 emulebb-core = { path = "../emulebb-core" }
 emulebb-ed2k = { path = "../emulebb-ed2k" }
@@ -62,6 +61,7 @@ rusqlite = { workspace = true, features = ["limits"] }
 reqwest = { workspace = true, features = ["rustls", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
+time = { workspace = true, features = ["formatting", "parsing"] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml.workspace = true
 tempfile.workspace = true
