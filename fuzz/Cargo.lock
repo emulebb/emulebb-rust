@@ -440,7 +440,6 @@ version = "0.1.0-beta.2"
 dependencies = [
  "async-trait",
  "bytes",
- "chrono",
  "emulebb-diagnostics",
  "emulebb-kad-proto",
  "md5",
@@ -451,6 +450,7 @@ dependencies = [
  "sha2",
  "socket2",
  "thiserror",
+ "time",
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
