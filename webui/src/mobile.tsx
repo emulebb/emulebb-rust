@@ -6,6 +6,7 @@ import type { Appearance, AppearancePreference } from "./appearance";
 import { UpdateWarning } from "./components";
 import { formatBytes, formatExactSearchBytes, formatProgress } from "./format";
 import { SearchLocalDetails, SearchLocalLabels } from "./searchLocalEvidence";
+import { searchDownloadKey, searchDownloadOutcomeLabels } from "./searchDownloads";
 import { pathForRoute, type AppRoute, type Tab } from "./routes";
 import {
   DownloadStateLabel,
@@ -263,7 +264,7 @@ export function MobileSearch(props: SearchViewProps) {
     {!results && (props.readError ? <p role="alert">{props.readError}</p> : props.selectedSearchId && <p>Loading results…</p>)}
     {results?.length === 0 && <p>No results.</p>}
     {results?.map((result) => {
-      const status = props.downloadStatus.get(result.hash.toLowerCase());
+      const status = props.downloadStatus.get(searchDownloadKey(props.selectedSearchId ?? "", result.id));
       return <article class="phone-card phone-list" key={result.id}>
         <strong>{result.displayName ?? result.hash}</strong>
         <SearchLocalLabels local={result.local} />
@@ -271,7 +272,7 @@ export function MobileSearch(props: SearchViewProps) {
         <div class="phone-card-meta">
           <span title={result.sizeBytes === null ? undefined : result.sizeBytes + " bytes"}>{result.sizeBytes === null ? "Unknown size" : formatExactSearchBytes(result.sizeBytes)}</span>
           <span title="Reported complete and partial source estimates from one search observation">Seeds / Peers <SourceCountPair counts={result.reportedSourceCounts} /></span>
-          {typeof status === "string" ? <span class="phone-queued">Queued</span>
+          {typeof status === "object" ? <span class="phone-queued">{searchDownloadOutcomeLabels[status.outcome]}</span>
             : <button type="button" class="phone-primary" disabled={typeof status === "symbol" || !props.selectedSearchId}
               onClick={() => void queueSearchResult(props, result)}>{typeof status === "symbol" ? "Queuing…" : "Download"}</button>}
         </div>

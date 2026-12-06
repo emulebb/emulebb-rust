@@ -2,6 +2,10 @@ import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ReportedNameTooltip, SearchObservations } from "./searchObservations";
 import { SearchLocalLabels } from "./searchLocalEvidence";
+import {
+  searchDownloadKey, searchDownloadOutcomeLabels,
+  type AcceptedSearchDownload, type SearchDownloadOutcome, type SearchDownloadStatus
+} from "./searchDownloads";
 import { LibraryTags } from "./libraryTags";
 import { clearEd2kHandoff, isEd2kFileLink, readEd2kHandoff } from "./ed2kHandoff";
 import { useRefreshRead } from "./useRefreshRead";
@@ -642,8 +646,11 @@ export type SearchViewProps = {
   selectedSearch: SearchItem | null;
   resultPage: CursorPage<SearchResult> | null;
   readError?: string;
-  downloadStatus: ReadonlyMap<string, string | symbol>;
-  queueDownload: (hash: string, create: (signal: AbortSignal) => Promise<DownloadSummary>) => Promise<void>;
+  downloadStatus: ReadonlyMap<string, SearchDownloadStatus>;
+  queueDownload: (
+    key: string,
+    create: (signal: AbortSignal) => Promise<AcceptedSearchDownload>
+  ) => Promise<SearchDownloadOutcome | undefined>;
   resultCursor: string | null;
   sessionCursor: string | null;
   sessionNextCursor: string | null;
@@ -670,32 +677,28 @@ export function queueSearchResult(
   if (!searchId) return;
   return props.run(
     () => requestSearchDownload(props, result, searchId, category, paused),
-    "Download queued"
+    "Download request accepted"
   );
 }
 
 async function requestSearchDownload(
   props: Pick<SearchViewProps, "client" | "queueDownload">,
-  result: Pick<SearchResult, "id" | "hash">, searchId: string, category: string, paused: boolean, offerRedownload = true
+  result: Pick<SearchResult, "id">, searchId: string, category: string, paused: boolean, offerRedownload = true
 ) {
-  let created = true;
-  await props.queueDownload(result.hash, async (signal) => {
+  const outcome = await props.queueDownload(searchDownloadKey(searchId, result.id), async (signal) => {
     const path = `searches/${searchId}/results/${result.id}/download`;
-    const body = (redownload: boolean) => ({
+    const create = (redownload: boolean) => props.client.postWithStatus<DownloadSummary>(path, {
       intent: paused ? "stopped" : "started", category: category || null, redownload
-    });
-    if (offerRedownload) {
-      return createDownloadWithChoice((redownload) => props.client.post<DownloadSummary>(path, body(redownload), signal));
-    }
-    const reply = await props.client.postWithStatus<DownloadSummary>(path, body(false), signal);
-    created = reply.status === 201;
-    return reply.data;
+    }, signal);
+    const reply = offerRedownload ? await createDownloadWithChoice(create) : await create(false);
+    return { jobId: reply.data.id, outcome: reply.status === 201 ? "queued" : "existing" };
   });
-  return created;
+  if (!outcome) throw new OperationCancelledError();
+  return outcome;
 }
 
 const SEARCH_BATCH_SELECTION_LIMIT = 200;
-type SelectedSearchResult = Pick<SearchResult, "id" | "hash" | "displayName">;
+type SelectedSearchResult = Pick<SearchResult, "id" | "displayName">;
 type SearchBatchOutcome = { id: string; name: string; status: string };
 
 const searchTypeIcons = {
@@ -748,19 +751,19 @@ export function SearchView(props: SearchViewProps) {
   const selectedSummary = props.searches.find((search) => search.id === props.selectedSearchId);
   const displayedSearch = selectedSearch ?? selectedSummary;
   const results = props.resultPage?.data ?? [];
-  const selectedResults = selection?.session === props.selectedSearchId ? selection?.results : undefined;
-  const eligibleResults = new Map<string, SearchResult>();
-  for (const result of results) {
-    const hash = result.hash.toLowerCase();
-    if (!props.downloadStatus.has(hash) && !eligibleResults.has(hash)) eligibleResults.set(hash, result);
+  const resultStatus = (id: string) => props.downloadStatus.get(searchDownloadKey(props.selectedSearchId ?? "", id));
+  const selectedResults = new Map(selection?.session === props.selectedSearchId ? selection?.results : undefined);
+  for (const id of selectedResults.keys()) {
+    if (resultStatus(id)) selectedResults.delete(id);
   }
+  const eligibleResults = results.filter((result) => !resultStatus(result.id));
   const toggleBatchResult = (result: SearchResult) => {
     const session = props.selectedSearchId;
     if (!session) return;
     const next = new Map(selectedResults);
     if (next.has(result.id)) next.delete(result.id);
     else if (next.size < SEARCH_BATCH_SELECTION_LIMIT) {
-      next.set(result.id, { id: result.id, hash: result.hash, displayName: result.displayName });
+      next.set(result.id, { id: result.id, displayName: result.displayName });
     }
     setSelection({ session, results: next });
   };
@@ -768,7 +771,8 @@ export function SearchView(props: SearchViewProps) {
     const searchId = props.selectedSearchId;
     if (!searchId || batchController.current) return;
     // Snapshot exact claim IDs and names before a refresh or sort changes the page.
-    const requested = [...batch];
+    const requested = [...batch].slice(0, SEARCH_BATCH_SELECTION_LIMIT);
+    const keepSelection = new Map<string, SelectedSearchResult>();
     const controller = new AbortController();
     batchController.current = controller;
     setBatchRunning(true);
@@ -781,20 +785,24 @@ export function SearchView(props: SearchViewProps) {
           if (controller.signal.aborted) return;
           let status: string;
           try {
-            const created = await requestSearchDownload(props, result, searchId, category, paused, false);
-            if (created) queued++;
-            status = created ? "Queued" : "Already in downloads";
+            const outcome = await requestSearchDownload(props, result, searchId, category, paused, false);
+            if (outcome === "queued") queued++;
+            status = searchDownloadOutcomeLabels[outcome];
           } catch (caught) {
-            if (caught instanceof OperationCancelledError) status = "Already in downloads";
-            else if (caught instanceof RestError && caught.code === "LOCAL_CONTENT_CHOICE_REQUIRED") status = "Already recorded locally";
+            if (caught instanceof RestError && caught.code === "LOCAL_CONTENT_CHOICE_REQUIRED") status = "Already recorded locally";
             else if (caught instanceof RestError && caught.status === 404) status = "Result no longer available";
-            else status = errorMessage(caught);
+            else {
+              status = errorMessage(caught);
+              if (!(caught instanceof RestError && caught.code === "DOWNLOAD_CONFLICT")) {
+                keepSelection.set(result.id, result);
+              }
+            }
           }
           rows.push({ id: result.id, name: result.displayName, status });
         }
         if (!controller.signal.aborted) {
           setBatchStatus({ session: searchId, queued, rows });
-          setSelection((current) => current?.session === searchId ? null : current);
+          setSelection((current) => current && current.session !== searchId ? current : { session: searchId, results: keepSelection });
         }
       }, "");
     } finally {
@@ -1084,10 +1092,10 @@ export function SearchView(props: SearchViewProps) {
                 <input class="form-check-input" type="checkbox" checked={paused} onInput={(event) => setPaused(event.currentTarget.checked)} />
                 Queue paused
               </label>
-          <button class="btn" type="button" disabled={batchRunning || !props.selectedSearchId || !(selectedResults?.size || eligibleResults.size)}
-            onClick={() => void downloadBatch((selectedResults?.size ? selectedResults : eligibleResults).values())}>
+          <button class="btn" type="button" disabled={batchRunning || !props.selectedSearchId || !(selectedResults.size || eligibleResults.length)}
+            onClick={() => void downloadBatch(selectedResults.size ? selectedResults.values() : eligibleResults)}>
             <Download size={15} aria-hidden="true" />
-            {selectedResults?.size ? `Download selected (${selectedResults.size})` : "Download this page"}
+            {selectedResults.size ? `Download selected (${selectedResults.size})` : "Download this page"}
           </button>
         </div>
       </div>
@@ -1115,14 +1123,14 @@ export function SearchView(props: SearchViewProps) {
           <tbody>
             {results.map((result) => {
               const mediaSummary = searchResultMediaSummary(result.media);
-              const downloadStatus = props.downloadStatus.get(result.hash.toLowerCase());
+              const downloadStatus = resultStatus(result.id);
               return (
               <tr key={result.id}>
                 <td><input class="form-check-input" type="checkbox"
                   aria-label={`Select ${result.displayName}`}
-                  checked={selectedResults?.has(result.id) ?? false}
-                  disabled={batchRunning || !props.selectedSearchId ||
-                    (selectedResults?.size === SEARCH_BATCH_SELECTION_LIMIT && !selectedResults.has(result.id))}
+                  checked={selectedResults.has(result.id)}
+                  disabled={batchRunning || !props.selectedSearchId || Boolean(downloadStatus) ||
+                    (selectedResults.size === SEARCH_BATCH_SELECTION_LIMIT && !selectedResults.has(result.id))}
                   onChange={() => toggleBatchResult(result)} /></td>
                 <td class="search-result-name-cell">
                   <ReportedNameTooltip client={props.client} session={props.selectedSearchId}
@@ -1149,7 +1157,7 @@ export function SearchView(props: SearchViewProps) {
                   }}><Info size={15} aria-hidden="true" /></button></td>
                 <td><code class="search-result-hash">{result.hash}</code></td>
                 <td>
-                  {typeof downloadStatus === "string" ? <span class="badge bg-success-lt">Queued</span> : <button class="btn btn-icon btn-outline-secondary icon-button"
+                  {typeof downloadStatus === "object" ? <span class="badge bg-success-lt">{searchDownloadOutcomeLabels[downloadStatus.outcome]}</span> : <button class="btn btn-icon btn-outline-secondary icon-button"
                     type="button"
                     title="Download this result"
                     aria-label={typeof downloadStatus === "symbol" ? "Queuing…" : "Download"}

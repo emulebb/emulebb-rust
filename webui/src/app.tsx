@@ -1,6 +1,7 @@
 import { LibraryView } from "./libraryFiles";
 import type { ComponentChildren } from "preact";
 import { AppIdentity } from "./AppIdentity";
+import { useSearchDownloads } from "./searchDownloads";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { type Appearance } from "./appearance";
 import {
@@ -253,37 +254,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [refreshGeneration, setRefreshGeneration] = useState(0);
   const [eventStreamStatus, setEventStreamStatus] = useState<EventStreamStatus>(pollingEventStreamStatus);
   const session = useRef(new AbortController());
-  const downloadRequests = useRef(new Map<string, string | symbol>());
-  const [downloadStatus, setDownloadStatus] = useState<ReadonlyMap<string, string | symbol>>(downloadRequests.current);
-
-  const updateDownloadStatus = useCallback((hash: string, status?: string | symbol) => {
-    const next = new Map(downloadRequests.current);
-    if (status === undefined) next.delete(hash);
-    else next.set(hash, status);
-    downloadRequests.current = next;
-    setDownloadStatus(next);
-  }, []);
-
-  const queueSearchDownload = useCallback(async (
-    hash: string, create: (signal: AbortSignal) => Promise<DownloadSummary>
-  ) => {
-    const key = hash.toLowerCase();
-    if (downloadRequests.current.has(key)) throw new OperationCancelledError();
-    const pending = Symbol();
-    const signal = session.current.signal;
-    updateDownloadStatus(key, pending);
-    try {
-      const job = await create(signal);
-      if (!signal.aborted) updateDownloadStatus(key, job.id);
-    } finally {
-      if (downloadRequests.current.get(key) === pending) updateDownloadStatus(key);
-    }
-  }, [updateDownloadStatus]);
-
-  const forgetDownload = useCallback((job: DownloadSummary) => {
-    const key = job.hash.toLowerCase();
-    if (downloadRequests.current.get(key) === job.id) updateDownloadStatus(key);
-  }, [updateDownloadStatus]);
+  const searchDownloads = useSearchDownloads();
 
   const resetProtectedState = useCallback(() => {
     setSnapshot(null);
@@ -729,8 +700,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const resetSession = () => {
     session.current.abort();
     session.current = new AbortController();
-    downloadRequests.current = new Map();
-    setDownloadStatus(downloadRequests.current);
+    searchDownloads.reset();
     setAuthState("checking");
     resetProtectedState();
   };
@@ -837,8 +807,8 @@ export function App({ appearance }: { appearance: Appearance }) {
     selectedSearch,
     resultPage: searchResults?.key === searchResultKey ? searchResults.page : null,
     readError: (searchError?.key === searchResultKey ? searchError.message : "") || searchSessionsError,
-    downloadStatus,
-    queueDownload: queueSearchDownload,
+    downloadStatus: searchDownloads.status,
+    queueDownload: (key, create) => searchDownloads.queue(key, sessionSignal, () => create(sessionSignal)),
     resultCursor: selectedSearchCursor,
     sessionCursor: searchSessionCursor,
     sessionNextCursor: searchSessionNextCursor,
@@ -883,7 +853,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   };
   const downloadsProps = {
     categories, client, run, refreshGeneration,
-    onDownloadRemoved: (job: DownloadSummary) => { if (!sessionSignal.aborted) forgetDownload(job); }
+    onDownloadRemoved: (job: DownloadSummary) => { if (!sessionSignal.aborted) searchDownloads.forget(job.id); }
   };
   const authForm = (
     <section class="auth-card card" aria-labelledby="auth-title">
