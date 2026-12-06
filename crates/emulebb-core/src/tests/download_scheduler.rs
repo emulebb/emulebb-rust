@@ -1,6 +1,60 @@
 use super::*;
 
 #[tokio::test]
+async fn direct_download_reports_leases_that_never_get_a_socket() {
+    let (runtime, secure, hash_hex, name, size, token) =
+        completed_ed2k_transfer_runtime("direct-local-connection-cap").await;
+    runtime.apply_download_coordinator_config(
+        emulebb_ed2k::ed2k_transfer::Ed2kDownloadCoordinatorConfig {
+            max_connections: 1,
+            max_connections_per_window: 0,
+            ..Default::default()
+        },
+    );
+    let permit = match runtime.try_admit_source_connection() {
+        Ed2kSourceConnectionAdmission::Admitted { permit, .. } => permit,
+        _ => panic!("initial admission refused"),
+    };
+    let source = direct_test_source(
+        hash_hex.parse().unwrap(),
+        Ipv4Addr::new(192, 0, 2, 1),
+        41001,
+    );
+    let endpoint = source_endpoint_key(&source);
+    let options = direct_download_options(
+        token,
+        Arc::clone(&runtime),
+        Arc::clone(&secure),
+        hash_hex.clone(),
+        name.clone(),
+        size,
+        vec![source.clone()],
+    );
+    let outcome = run_ed2k_direct_downloads(options, |_, _, _, _, _, _, _, _, _| async {
+        panic!("a source whose local connection slot was refused must not dial")
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.undialed_endpoints, HashSet::from([endpoint]));
+    drop(permit);
+
+    let hash = source.file_hash;
+    let options =
+        direct_download_options(token, runtime, secure, hash_hex, name, size, vec![source]);
+    let outcome = run_ed2k_direct_downloads(options, move |_, _, _, _, _, _, _, _, _| async move {
+        Ok(Ed2kPeerDownloadReport::single(
+            token,
+            hash,
+            Ed2kPeerDownloadOutcome::AcceptedButIncomplete,
+        ))
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.accepted_incomplete_peers, 1);
+    assert!(outcome.undialed_endpoints.is_empty());
+}
+
+#[tokio::test]
 async fn prepared_execution_reuses_a_full_connection_budget_and_deduplicates_the_peer() {
     let (runtime, secure, hash_hex, name, size, token) =
         completed_ed2k_transfer_runtime("prepared-core-budget").await;

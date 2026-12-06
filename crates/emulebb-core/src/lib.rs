@@ -1466,6 +1466,26 @@ impl EmulebbCore {
                     .iter()
                     .map(source_endpoint_key)
                     .collect::<Vec<_>>();
+                // Capture each ordinary lease before spawning any peer. Only this
+                // reservation may reclaim its cooldown if socket admission never ran.
+                let ordinary_leases = {
+                    let state = self.state.lock().await;
+                    candidate_direct_sources
+                        .iter()
+                        .filter_map(|source| {
+                            let endpoint = source_endpoint_key(source);
+                            if state.active_download_peer_endpoints.get(&endpoint)
+                                != Some(&job_token)
+                            {
+                                return None;
+                            }
+                            let lease = state
+                                .download_source_registry
+                                .source_lease_id(source, &transfer.hash)?;
+                            Some((source, lease))
+                        })
+                        .collect::<Vec<_>>()
+                };
                 let a4af_alternates = Arc::new(
                     self.a4af_alternate_download_files(
                         &transfer.hash,
@@ -1584,10 +1604,33 @@ impl EmulebbCore {
                     Ok(outcome) => outcome.detached_reask_endpoints.iter().copied().collect(),
                     Err(_) => std::collections::HashSet::new(),
                 };
+                if let Ok(outcome) = &outcome {
+                    for (source, lease) in ordinary_leases {
+                        if outcome
+                            .undialed_endpoints
+                            .contains(&source_endpoint_key(source))
+                        {
+                            tracing::trace!(target: "emulebb_core::download_preparation", job_id = %job_token.job_id, "settling undialed direct source lease");
+                            self.finish_download_probe_lease(
+                                job_token,
+                                source,
+                                &transfer.hash,
+                                lease,
+                                true,
+                            )
+                            .await;
+                        }
+                    }
+                }
                 let endpoints_to_release: Vec<(Ipv4Addr, u16)> = leased_endpoints
                     .iter()
                     .copied()
                     .filter(|endpoint| !detached_endpoints.contains(endpoint))
+                    .filter(|endpoint| {
+                        !outcome
+                            .as_ref()
+                            .is_ok_and(|outcome| outcome.undialed_endpoints.contains(endpoint))
+                    })
                     .filter(|endpoint| {
                         prepared_reservation.as_ref().is_none_or(|reservation| {
                             source_endpoint_key(&reservation.source) != *endpoint

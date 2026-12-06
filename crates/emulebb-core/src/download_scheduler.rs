@@ -413,7 +413,7 @@ impl EmulebbCore {
                             Some(ready)
                         },
                         Err(error) => {
-                            tracing::warn!(job_id = %token.job_id, %error, "download source preparation deferred");
+                            tracing::warn!(job_id = %token.job_id, error = %format_args!("{error:#}"), "download source preparation deferred");
                             None
                         }
                     }

@@ -38,32 +38,39 @@ fn answer(request: &[u8], truncated: bool) -> Vec<u8> {
     response.to_vec().unwrap()
 }
 
-#[tokio::test]
-async fn uses_the_explicit_server_for_udp_and_truncated_tcp_retry() {
-    let mut retries = 0;
-    let (udp, tcp, server) = loop {
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let SocketAddr::V4(server) = udp.local_addr().unwrap() else {
-            unreachable!("IPv4 fixture");
-        };
-        match TcpListener::bind(server).await {
-            Ok(tcp) => break (udp, tcp, server),
+async fn bind_dns_fixture() -> (UdpSocket, TcpListener, SocketAddrV4) {
+    let mut last_error = None;
+    // The Windows UDP allocator can return consecutive ports in a TCP-excluded
+    // range. Fall back to explicit loopback candidates after trying the OS allocator.
+    for port in [0; 8].into_iter().chain(30_000..30_032) {
+        let pair = async {
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).await?;
+            let SocketAddr::V4(server) = udp.local_addr()? else {
+                unreachable!("IPv4 fixture");
+            };
+            let tcp = TcpListener::bind(server).await?;
+            Ok::<_, io::Error>((udp, tcp, server))
+        }
+        .await;
+        match pair {
+            Ok(sockets) => return sockets,
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
                 ) =>
             {
-                // Windows can reserve different ephemeral ranges for each transport.
-                retries += 1;
-                assert!(
-                    retries < 16,
-                    "could not reserve matching UDP and TCP ports: {error}"
-                );
+                last_error = Some(error);
             }
-            Err(error) => panic!("could not bind DNS fixture TCP listener: {error}"),
+            Err(error) => panic!("could not bind DNS fixture: {error}"),
         }
-    };
+    }
+    panic!("could not reserve matching UDP and TCP ports: {last_error:?}");
+}
+
+#[tokio::test]
+async fn uses_the_explicit_server_for_udp_and_truncated_tcp_retry() {
+    let (udp, tcp, server) = bind_dns_fixture().await;
     let cancel = CancellationToken::new();
     let resolver = BoundDnsResolver::build(binding(), &[server], &cancel).unwrap();
     let serve = async {
