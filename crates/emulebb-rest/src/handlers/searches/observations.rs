@@ -73,13 +73,11 @@ pub(crate) async fn search_result_observations(
             } else {
                 None
             };
-            let values = page
-                .items
-                .iter()
-                .map(observation_response)
-                .collect::<Vec<_>>();
-            // Keep the SQL reply lease through bounded projection and serialization.
-            resource::page(values, cursor, page.has_more)
+            let values = ProjectedRows::new(&page.items, observation_response);
+            resource::library_reply_json(
+                &reply,
+                &resource::page_document(values, cursor, page.has_more, None),
+            )
         }
         Err(error) => super::super::persistence::persistence_error(error),
     }

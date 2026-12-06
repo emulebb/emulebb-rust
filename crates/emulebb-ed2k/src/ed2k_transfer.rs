@@ -83,7 +83,10 @@ mod ingest;
 mod local_mutation;
 pub use local_mutation::StorageSpaceReservation;
 pub use local_mutation::capacity::{TransferPersistenceLimits, UploadReadPermit};
-pub use local_mutation::{LocalMutationError, read_result::RetainedRead};
+pub use local_mutation::{
+    LocalMutationError,
+    read_result::{RetainedRead, encode_bounded_json},
+};
 mod manifest;
 mod media_metadata;
 mod metadata;

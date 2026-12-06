@@ -4,6 +4,7 @@ use crate::ErrorCode;
 use crate::envelope::api_error;
 use axum::{
     Json,
+    body::{Body, Bytes},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -51,13 +52,27 @@ pub(super) fn retained_json<T, U: Serialize>(
     document: &U,
 ) -> Response {
     match owner.serialize_json_ref(document) {
-        Ok(bytes) => (
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
-            axum::body::Body::from(axum::body::Bytes::from_owner(bytes)),
-        )
-            .into_response(),
+        Ok(bytes) => wire_json(Bytes::from_owner(bytes)),
         Err(error) => super::persistence::persistence_error(error),
     }
+}
+
+pub(super) fn library_reply_json<T, U: Serialize>(
+    owner: &emulebb_core::LibraryReply<T>,
+    document: &U,
+) -> Response {
+    match owner.serialize_json_ref(document) {
+        Ok(bytes) => wire_json(bytes),
+        Err(error) => super::persistence::persistence_error(error.into()),
+    }
+}
+
+fn wire_json(bytes: Bytes) -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        Body::from(bytes),
+    )
+        .into_response()
 }
 pub(super) fn settings_item<T: Serialize>(
     data: T,

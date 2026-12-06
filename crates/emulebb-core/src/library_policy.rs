@@ -1,6 +1,8 @@
 //! Shared bounded library selections and retained public replies.
-use crate::persistence_owner::ByteLease;
+use crate::persistence_owner::{ByteLease, PersistenceError};
 use anyhow::{Result, ensure};
+use bytes::Bytes;
+use emulebb_ed2k::ed2k_transfer::{LocalMutationError, encode_bounded_json};
 use serde::{Serialize, Serializer};
 
 pub(crate) const RESULT_BYTES: usize = 64 * 1024;
@@ -45,6 +47,33 @@ impl<T> LibraryReply<T> {
             value: project(self.value),
             lease: self.lease,
         }
+    }
+
+    /// Retain separately admitted wire bytes until the last body clone drops.
+    pub fn serialize_json_ref(&self, document: &impl Serialize) -> Result<Bytes, PersistenceError> {
+        let (value, lease) = encode_bounded_json(document, self.lease.output_limit(), |bytes| {
+            self.lease.reserve_output(bytes).map_err(Into::into)
+        })
+        .map_err(|error| {
+            if let Some(error) = error.downcast_ref::<PersistenceError>() {
+                return error.clone();
+            }
+            if matches!(
+                error.downcast_ref::<LocalMutationError>(),
+                Some(LocalMutationError::TooLarge)
+            ) {
+                return PersistenceError::TooLarge;
+            }
+            tracing::warn!(%error, "failed to encode a retained JSON response");
+            PersistenceError::Storage("could not encode the response".into())
+        })?;
+        Ok(Bytes::from_owner(LibraryReply { value, lease }))
+    }
+}
+
+impl AsRef<[u8]> for LibraryReply<Box<[u8]>> {
+    fn as_ref(&self) -> &[u8] {
+        &self.value
     }
 }
 

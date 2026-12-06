@@ -73,20 +73,10 @@ impl<T> RetainedRead<T> {
         &self,
         value: &U,
     ) -> anyhow::Result<RetainedRead<Box<[u8]>>> {
-        let mut length = EncodedLength {
-            length: 0,
-            limit: self.lease.transient_limit(),
-        };
-        serde_json::to_writer(&mut length, value)?;
-        // WHY: escaped text can expand sixfold. Reserve the simultaneous output
-        // before allocating it; reusing only the input lease undercounts backing.
-        let output_lease = self.lease.reserve_result(length.length)?;
-        let mut encoded = vec![0u8; length.length].into_boxed_slice();
-        let mut remaining = encoded.as_mut();
-        // A stateful serializer cannot grow this fixed slice beyond admission.
-        serde_json::to_writer(&mut remaining, value)?;
-        anyhow::ensure!(remaining.is_empty(), "read encoding length changed");
-        Ok(RetainedRead::new(encoded, output_lease))
+        let (encoded, lease) = encode_bounded_json(value, self.lease.transient_limit(), |bytes| {
+            self.lease.reserve_result(bytes).map_err(Into::into)
+        })?;
+        Ok(RetainedRead::new(encoded, lease))
     }
 }
 
@@ -159,19 +149,44 @@ impl super::LocalMutationRegistry {
     }
 }
 
-/// Count without backing allocation, rejecting output larger than the entire
-/// existing registry budget before an encoded buffer can be allocated.
+/// Size a stable JSON document and reserve its backing before allocating it.
+/// The caller retains the reservation alongside the returned bytes.
+pub fn encode_bounded_json<L>(
+    value: &impl serde::Serialize,
+    limit: usize,
+    reserve: impl FnOnce(usize) -> anyhow::Result<L>,
+) -> anyhow::Result<(Box<[u8]>, L)> {
+    let mut length = EncodedLength {
+        length: Some(0),
+        limit,
+    };
+    let measured = serde_json::to_writer(&mut length, value);
+    let length = length.length.ok_or(super::LocalMutationError::TooLarge)?;
+    measured?;
+    // Escaped text can expand sixfold. Reserve simultaneous output separately.
+    let lease = reserve(length)?;
+    let mut encoded = vec![0u8; length].into_boxed_slice();
+    let mut remaining = encoded.as_mut();
+    // A stateful serializer cannot grow this fixed slice beyond admission.
+    serde_json::to_writer(&mut remaining, value)?;
+    anyhow::ensure!(remaining.is_empty(), "read encoding length changed");
+    Ok((encoded, lease))
+}
+
 struct EncodedLength {
-    length: usize,
+    length: Option<usize>,
     limit: usize,
 }
 impl std::io::Write for EncodedLength {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.length = self
-            .length
-            .checked_add(bytes.len())
-            .filter(|&length| length <= self.limit)
-            .ok_or_else(|| std::io::Error::other(super::LocalMutationError::TooLarge))?;
+        self.length = self.length.and_then(|length| {
+            length
+                .checked_add(bytes.len())
+                .filter(|&length| length <= self.limit)
+        });
+        if self.length.is_none() {
+            return Err(std::io::Error::other(super::LocalMutationError::TooLarge));
+        }
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {

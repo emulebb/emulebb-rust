@@ -269,6 +269,28 @@ pub(crate) struct ByteLease {
     bytes: usize,
 }
 
+impl ByteLease {
+    pub(crate) fn output_limit(&self) -> usize {
+        MAX_BYTES - self.bytes
+    }
+
+    pub(crate) fn reserve_output(&self, bytes: usize) -> Result<Self, PersistenceError> {
+        if bytes > self.output_limit() {
+            return Err(PersistenceError::TooLarge);
+        }
+        let mut quota = self.quota.lock().map_err(|_| PersistenceError::Worker)?;
+        quota.bytes = quota
+            .bytes
+            .checked_add(bytes)
+            .filter(|&total| total <= MAX_BYTES)
+            .ok_or(PersistenceError::Busy)?;
+        Ok(Self {
+            quota: Arc::clone(&self.quota),
+            bytes,
+        })
+    }
+}
+
 struct KadInput {
     bytes: Vec<u8>,
     _ingress: ByteLease,
