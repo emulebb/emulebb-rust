@@ -389,8 +389,27 @@ class CiEnvironmentTests(unittest.TestCase):
 
     def test_conformance_inputs_match_the_workflow_checkouts(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        shared_pins = {
+            "emulebb-build-tests": "EMULEBB_BUILD_TESTS_REF",
+            "emulebb-tooling": "EMULEBB_TOOLING_REF",
+        }
+        selected = {}
         for step in workflow["jobs"]["rest-openapi"]["steps"]:
             inputs = step.get("with", {})
             name = inputs.get("repository", "").removeprefix("emulebb/")
-            if name in ENV.TOOLCHAIN["inputs"]:
-                self.assertEqual(inputs["ref"], ENV.TOOLCHAIN["inputs"][name])
+            if name in shared_pins:
+                variable = shared_pins[name]
+                self.assertEqual(inputs["ref"], f"${{{{ env.{variable} }}}}")
+                selected[name] = workflow["env"][variable]
+        self.assertEqual(selected, {name: ENV.TOOLCHAIN["inputs"][name] for name in shared_pins})
+
+    def test_other_openapi_workflows_select_the_toolchain_contract(self):
+        expected = ENV.TOOLCHAIN["inputs"]["emulebb-tooling"]
+        for filename, variable in (
+            ("release.yml", "EMULEBB_TOOLING_REF"),
+            ("optional-platforms.yml", "EMULEBB_TOOLING_REF"),
+            ("persistence-qualification.yml", "TOOLING_REF"),
+        ):
+            with self.subTest(workflow=filename):
+                workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8"))
+                self.assertEqual(workflow["env"][variable], expected)

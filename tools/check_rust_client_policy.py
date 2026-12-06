@@ -1150,7 +1150,7 @@ def check_scheduled_fuzz_ci(workflow_text: str | None = None) -> list[str]:
 
 
 def check_live_rest_openapi_ci(workflow_text: str | None = None) -> list[str]:
-    """Keep the live Rust response/OpenAPI gate attached to tested Linux bytes."""
+    """Keep live conformance and the Linux producer on the same immutable inputs."""
 
     workflow = ROOT / ".github" / "workflows" / "ci.yml"
     text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
@@ -1167,14 +1167,31 @@ def check_live_rest_openapi_ci(workflow_text: str | None = None) -> list[str]:
         for fragment, description in required.items()
         if fragment not in text
     ]
-    for repository in ("emulebb/emulebb-build-tests", "emulebb/emulebb-tooling"):
-        checkout = re.compile(
-            rf"repository:\s*{re.escape(repository)}\s+ref:\s*([0-9a-f]+)",
-            re.MULTILINE,
-        ).search(text)
-        if checkout is None or not action_ref_is_immutable(checkout.group(1)):
+    workflow_config = yaml.safe_load(text) or {}
+    live = workflow_config.get("jobs", {}).get("rest-openapi", {})
+    env = workflow_config.get("env", {})
+    inputs = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))["inputs"]
+    for name, variable in (
+        ("emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF"),
+        ("emulebb-tooling", "EMULEBB_TOOLING_REF"),
+    ):
+        repository = f"emulebb/{name}"
+        pin = env.get(variable)
+        if not isinstance(pin, str) or not action_ref_is_immutable(pin) or pin != inputs[name]:
+            errors.append(f".github/workflows/ci.yml {variable} must match the pinned CI toolchain input")
+        checkouts = [
+            step for step in live.get("steps", [])
+            if step.get("uses", "").startswith("actions/checkout@")
+            and step.get("with", {}).get("repository") == repository
+        ]
+        if (
+            len(checkouts) != 1
+            or checkouts[0]["with"].get("ref") != f"${{{{ env.{variable} }}}}"
+            or variable in live.get("env", {})
+            or variable in checkouts[0].get("env", {})
+        ):
             errors.append(
-                f".github/workflows/ci.yml must pin {repository} by full commit SHA"
+                f".github/workflows/ci.yml live conformance must use the shared {variable} for {repository}"
             )
     return errors
 

@@ -454,20 +454,17 @@ class TestLiveRestOpenApiCi(unittest.TestCase):
     def test_current_workflow_keeps_live_openapi_gate(self) -> None:
         self.assertEqual(CHECKER.check_live_rest_openapi_ci(), [])
 
-    def test_accepts_tested_artifact_and_pinned_support_repositories(self) -> None:
-        workflow = f"""
-rest-openapi:
-  needs: build-linux
-  EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{{{ runner.temp }}}}/emulebb-rust-out
-  repository: emulebb/emulebb-build-tests
-  ref: {'a' * 40}
-  repository: emulebb/emulebb-tooling
-  ref: {'b' * 40}
-  name: ${{{{ needs.build-linux.outputs.daemon_artifact_name }}}}
-  run: python repos/emulebb-rust/tools/rust_quality_gate.py rest-openapi
-  name: rust-rest-openapi-${{{{ github.sha }}}}
-"""
-        self.assertEqual(CHECKER.check_live_rest_openapi_ci(workflow), [])
+    def test_rejects_an_immutable_ref_different_from_the_toolchain(self) -> None:
+        current = (CHECKER.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = re.sub(r"(?m)^(  EMULEBB_TOOLING_REF: )\w+$", lambda match: match[1] + "a" * 40, current)
+        errors = CHECKER.check_live_rest_openapi_ci(workflow)
+        self.assertTrue(any("EMULEBB_TOOLING_REF must match" in error for error in errors))
+
+    def test_rejects_a_separate_live_checkout_pin(self) -> None:
+        current = (CHECKER.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = current.replace("ref: ${{ env.EMULEBB_TOOLING_REF }}", "ref: " + "a" * 40)
+        errors = CHECKER.check_live_rest_openapi_ci(workflow)
+        self.assertTrue(any("must use the shared EMULEBB_TOOLING_REF" in error for error in errors))
 
     def test_rejects_missing_gate_and_mutable_support_refs(self) -> None:
         workflow = """
@@ -480,7 +477,7 @@ ref: main
 
         self.assertGreaterEqual(len(errors), 8)
         self.assertTrue(any("live REST/OpenAPI job" in error for error in errors))
-        self.assertTrue(any("must pin emulebb/emulebb-build-tests" in error for error in errors))
+        self.assertTrue(any("must use the shared EMULEBB_BUILD_TESTS_REF" in error for error in errors))
 
 
 class TestReleaseCiGate(unittest.TestCase):

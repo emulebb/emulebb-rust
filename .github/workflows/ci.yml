@@ -66,7 +66,7 @@ env:
   EMULEBB_BUILD_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
   EMULEBB_ANDROID_BUILD_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
   EMULEBB_BUILD_TESTS_REF: 905eb395237430127ddb59e09189de3fdc93c88f
-  EMULEBB_TOOLING_REF: 19df3066cb4c2b59f1371ea18b60eca497347faa
+  EMULEBB_TOOLING_REF: 4fe3422779a04ce7ce0d19df29a305caa7152dfe
   # Pin the native NAT sources linked by the sys crates.
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
@@ -628,7 +628,7 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-build-tests
-          ref: 905eb395237430127ddb59e09189de3fdc93c88f
+          ref: ${{ env.EMULEBB_BUILD_TESTS_REF }}
           path: repos/emulebb-build-tests
 
       - name: Checkout pinned Rust OpenAPI contract
@@ -636,7 +636,7 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-tooling
-          ref: 19df3066cb4c2b59f1371ea18b60eca497347faa
+          ref: ${{ env.EMULEBB_TOOLING_REF }}
           path: repos/emulebb-tooling
 
       - name: Download tested Linux daemon
