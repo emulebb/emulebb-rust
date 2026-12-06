@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt, fs,
     future::Future,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -3590,8 +3590,15 @@ struct KadSharedPublishOutcome {
     file_hashes: Vec<String>,
     /// Keyword term and the canonical target used by the completed store request.
     keyword: Option<(String, NodeId)>,
+    source: Option<KadSourcePublishCompletion>,
     started_at: Instant,
     result: Result<PublishAttemptStats, KadSharedPublishError>,
+}
+
+#[derive(Debug)]
+struct KadSourcePublishCompletion {
+    attempt: kad_publish_schedule::SourcePublishAttempt,
+    relay: Option<CancellationToken>,
 }
 
 #[derive(Debug)]
@@ -3885,27 +3892,38 @@ fn mark_kad_keyword_publish_started(
 /// MFC advances Kad publish timers when the store search starts, not when ACKs
 /// arrive. Marking at admission avoids timeout-heavy targets being retried every
 /// publish tick and starving the rotating scan.
-fn mark_kad_file_publish_started(
+fn mark_kad_source_publish_started(
     metadata_store: &MetadataStore,
     schedule: &mut kad_publish_schedule::KadPublishSchedule,
     file_hash: &str,
-    key: MetadataKadOutboundPublishKey,
     started_at: Instant,
     published_at_ms: i64,
-    buddy_ip: Option<Ipv4Addr>,
+    buddy_endpoint: Option<SocketAddrV4>,
+) -> kad_publish_schedule::SourcePublishAttempt {
+    let attempt = schedule.mark_source_published(file_hash, started_at, buddy_endpoint);
+    persist_kad_outbound_publish(
+        metadata_store,
+        file_hash,
+        &MetadataKadOutboundPublishKey::Source,
+        published_at_ms,
+    );
+    attempt
+}
+
+fn mark_kad_notes_publish_started(
+    metadata_store: &MetadataStore,
+    schedule: &mut kad_publish_schedule::KadPublishSchedule,
+    file_hash: &str,
+    started_at: Instant,
+    published_at_ms: i64,
 ) {
-    match &key {
-        MetadataKadOutboundPublishKey::Keyword(_) => {
-            unreachable!("keyword publishes must use mark_kad_keyword_publish_started");
-        }
-        MetadataKadOutboundPublishKey::Source => {
-            schedule.mark_source_published(file_hash, started_at, buddy_ip);
-        }
-        MetadataKadOutboundPublishKey::Notes => {
-            schedule.mark_notes_published(file_hash, started_at);
-        }
-    }
-    persist_kad_outbound_publish(metadata_store, file_hash, &key, published_at_ms);
+    schedule.mark_notes_published(file_hash, started_at);
+    persist_kad_outbound_publish(
+        metadata_store,
+        file_hash,
+        &MetadataKadOutboundPublishKey::Notes,
+        published_at_ms,
+    );
 }
 
 /// Roll back a Kad publish clock that was advanced at admission when the store
@@ -4136,8 +4154,11 @@ async fn publish_kad_due_shared_files(
             buddy.outgoing_publication_lease(),
         )
     };
-    let source_publish_buddy_ip = match source_publish_reachability {
-        Some(SourcePublishReachability::BuddyRelay { buddy_ip, .. }) => Some(buddy_ip),
+    let source_publish_buddy_endpoint = match source_publish_reachability {
+        Some(SourcePublishReachability::BuddyRelay {
+            buddy_ip,
+            buddy_kad_port,
+        }) => Some(SocketAddrV4::new(buddy_ip, buddy_kad_port)),
         _ => None,
     };
     let own_kad_id = runtime.dht.own_id();
@@ -4288,7 +4309,7 @@ async fn publish_kad_due_shared_files(
         };
         let keyword_due = due_keyword.is_some();
         let source_due = source_publish_reachability.is_some()
-            && schedule.source_due(&entry.file_hash, now, source_publish_buddy_ip);
+            && schedule.source_due(&entry.file_hash, now, source_publish_buddy_endpoint);
         let notes_due =
             kad_publish_schedule::file_has_publishable_note(&entry.comment, entry.rating)
                 && schedule.notes_due(&entry.file_hash, now);
@@ -4353,14 +4374,13 @@ async fn publish_kad_due_shared_files(
                 let file_hash_text = entry.file_hash.clone();
                 let fanout = network.kad_publish_contact_fanout;
                 let started_at = now;
-                mark_kad_file_publish_started(
+                let attempt = mark_kad_source_publish_started(
                     &runtime.metadata_store,
                     schedule,
                     &file_hash_text,
-                    MetadataKadOutboundPublishKey::Source,
                     started_at,
                     unix_time_millis(),
-                    source_publish_buddy_ip,
+                    source_publish_buddy_endpoint,
                 );
                 runtime.file_publication.source_started(&file_hash_text);
                 available_publish_starts = available_publish_starts.saturating_sub(1);
@@ -4375,7 +4395,7 @@ async fn publish_kad_due_shared_files(
                         fanout,
                         buddy_lease.clone(),
                     );
-                    let result = if let Some(lease) = buddy_lease {
+                    let result = if let Some(lease) = buddy_lease.as_ref() {
                         tokio::select! {
                             biased;
                             () = lease.cancelled() => Err(DhtError::SearchBusy),
@@ -4388,6 +4408,10 @@ async fn publish_kad_due_shared_files(
                         kind: KadSharedPublishKind::Source,
                         file_hashes: vec![file_hash_text],
                         keyword: None,
+                        source: Some(KadSourcePublishCompletion {
+                            attempt,
+                            relay: buddy_lease,
+                        }),
                         started_at,
                         result: match result {
                             Ok(stats) => Ok(stats),
@@ -4481,6 +4505,7 @@ async fn publish_kad_due_shared_files(
                             kind: KadSharedPublishKind::Keyword,
                             file_hashes: keyword_file_hashes,
                             keyword: Some((keyword, keyword_hash)),
+                            source: None,
                             started_at,
                             result: match result {
                                 Ok(stats) => Ok(stats),
@@ -4531,14 +4556,12 @@ async fn publish_kad_due_shared_files(
                 let file_hash_text = entry.file_hash.clone();
                 let fanout = network.kad_publish_contact_fanout;
                 let started_at = now;
-                mark_kad_file_publish_started(
+                mark_kad_notes_publish_started(
                     &runtime.metadata_store,
                     schedule,
                     &file_hash_text,
-                    MetadataKadOutboundPublishKey::Notes,
                     started_at,
                     unix_time_millis(),
-                    None,
                 );
                 available_publish_starts = available_publish_starts.saturating_sub(1);
                 active_counts.started(KadSharedPublishKind::Notes);
@@ -4556,6 +4579,7 @@ async fn publish_kad_due_shared_files(
                         kind: KadSharedPublishKind::Notes,
                         file_hashes: vec![file_hash_text],
                         keyword: None,
+                        source: None,
                         started_at,
                         result: match result {
                             Ok(stats) => Ok(stats),
@@ -4711,7 +4735,23 @@ async fn drain_completed_kad_publish_tasks(
         let primary_file_hash = outcome.file_hashes.first().cloned().unwrap_or_default();
         let keyword = outcome.keyword.as_ref().map(|(term, _)| term.as_str());
         active_counts.finished(outcome.kind);
-        match outcome.result {
+        let result = if outcome.kind == KadSharedPublishKind::Source {
+            let Some(source) = outcome.source else {
+                continue;
+            };
+            if !schedule.owns_source_attempt(&primary_file_hash, source.attempt) {
+                continue;
+            }
+            // A relay can retire after the publish task queues its outcome.
+            if source.relay.is_some_and(|lease| lease.is_cancelled()) {
+                Err(KadSharedPublishError::Busy)
+            } else {
+                outcome.result
+            }
+        } else {
+            outcome.result
+        };
+        match result {
             Ok(stats) => match outcome.kind {
                 KadSharedPublishKind::Keyword => {
                     let batch_acknowledged = stats.fully_acked_keyword_contacts > 0;
