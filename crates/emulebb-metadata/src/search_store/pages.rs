@@ -2,7 +2,10 @@
 mod local_evidence;
 mod sorted;
 use super::*;
-use crate::{MetadataSearchHeader, MetadataSearchPage, MetadataSearchResultHeader};
+use crate::{
+    MetadataSearchHeader, MetadataSearchObservationScope, MetadataSearchPage,
+    MetadataSearchResultHeader,
+};
 use rusqlite::Row;
 
 const PAGE_ITEMS: usize = 200;
@@ -46,6 +49,17 @@ fn observation_sql() -> String {
         JOIN content_claims c ON c.id=o.claim_id
         WHERE m.session_id=?1 AND m.claim_id=?2 AND m.observation_id>?3
         ORDER BY m.observation_id LIMIT ?4",
+        crate::content_observation_store::COLUMNS
+    )
+}
+
+fn note_observation_sql() -> String {
+    format!(
+        "SELECT {},o.first_seen_at_s,o.last_seen_at_s,o.observation_count
+        FROM content_claim_observations o INDEXED BY content_claim_note_observations_page_idx
+        JOIN content_claims c ON c.id=o.claim_id
+        WHERE o.claim_id=?1 AND o.id>?2 AND o.origin = 'kad' AND o.publisher_id IS NOT NULL
+        ORDER BY o.id LIMIT ?3",
         crate::content_observation_store::COLUMNS
     )
 }
@@ -245,12 +259,46 @@ impl super::super::MetadataStore {
         after: i64,
         limit: usize,
     ) -> Result<Option<MetadataSearchPage<MetadataSearchResultObservation>>> {
+        self.search_observation_page(
+            session_id,
+            claim_id,
+            after,
+            limit,
+            MetadataSearchObservationScope::Membership,
+        )
+    }
+
+    pub fn search_result_notes_page(
+        &self,
+        session_id: i64,
+        claim_id: i64,
+        after: i64,
+        limit: usize,
+    ) -> Result<Option<MetadataSearchPage<MetadataSearchResultObservation>>> {
+        self.search_observation_page(
+            session_id,
+            claim_id,
+            after,
+            limit,
+            MetadataSearchObservationScope::Notes,
+        )
+    }
+
+    fn search_observation_page(
+        &self,
+        session_id: i64,
+        claim_id: i64,
+        after: i64,
+        limit: usize,
+        scope: MetadataSearchObservationScope,
+    ) -> Result<Option<MetadataSearchPage<MetadataSearchResultObservation>>> {
         let count = limit_value(limit)?;
         ensure!(
             session_id > 0 && claim_id > 0 && after >= 0,
             "invalid search observation page identity"
         );
         let conn = self.connection()?;
+        let conn = conn.unchecked_transaction()?;
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM search_results WHERE session_id=?1 AND claim_id=?2)",
             params![session_id, claim_id],
@@ -259,8 +307,19 @@ impl super::super::MetadataStore {
         if !exists {
             return Ok(None);
         }
-        let mut statement = conn.prepare(&observation_sql())?;
-        let mut rows = statement.query(params![session_id, claim_id, after, count])?;
+        let sql = match scope {
+            MetadataSearchObservationScope::Membership => observation_sql(),
+            MetadataSearchObservationScope::Notes => note_observation_sql(),
+        };
+        let mut statement = conn.prepare_cached(&sql)?;
+        let mut rows = match scope {
+            MetadataSearchObservationScope::Membership => {
+                statement.query(params![session_id, claim_id, after, count])?
+            }
+            MetadataSearchObservationScope::Notes => {
+                statement.query(params![claim_id, after, count])?
+            }
+        };
         Ok(Some(collect_page(
             &mut rows,
             limit,

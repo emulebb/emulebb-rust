@@ -1112,6 +1112,8 @@ CREATE TABLE content_claim_observations (
     UNIQUE(claim_id, fingerprint)
 ) STRICT;
 CREATE UNIQUE INDEX content_claim_observations_page_idx ON content_claim_observations(claim_id, id);
+CREATE INDEX content_claim_note_observations_page_idx ON content_claim_observations(claim_id, id)
+    WHERE origin = 'kad' AND publisher_id IS NOT NULL;
 
 CREATE TABLE search_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0),

@@ -178,12 +178,12 @@ pub use schema::{SCHEMA_ID, SCHEMA_SQL, SCHEMA_VERSION};
 pub use search_model::{
     MetadataResolvedSearchMethod, MetadataSearchData, MetadataSearchDownloadSeed,
     MetadataSearchHeader, MetadataSearchLocalEvidence, MetadataSearchNameQuality,
-    MetadataSearchNameVote, MetadataSearchPage, MetadataSearchProjection,
-    MetadataSearchPublication, MetadataSearchResultFields, MetadataSearchResultHeader,
-    MetadataSearchResultObservation, MetadataSearchResultSort, MetadataSearchResultSummary,
-    MetadataSearchResultsQuery, MetadataSearchSortOrder, MetadataSearchSpec, MetadataSearchStatus,
-    MetadataSearchTransition, MetadataSearchTransitionReceipt, MetadataSortedSearchResults,
-    MissingSearchParent,
+    MetadataSearchNameVote, MetadataSearchObservationScope, MetadataSearchPage,
+    MetadataSearchProjection, MetadataSearchPublication, MetadataSearchResultFields,
+    MetadataSearchResultHeader, MetadataSearchResultObservation, MetadataSearchResultSort,
+    MetadataSearchResultSummary, MetadataSearchResultsQuery, MetadataSearchSortOrder,
+    MetadataSearchSpec, MetadataSearchStatus, MetadataSearchTransition,
+    MetadataSearchTransitionReceipt, MetadataSortedSearchResults, MissingSearchParent,
 };
 pub use search_store::normalized_search_query;
 pub use shared_membership_store::ObservedRootChanged;

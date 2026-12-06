@@ -190,7 +190,16 @@ pub struct MetadataSearchProjection {
     pub name_votes: Vec<MetadataSearchNameVote>,
 }
 
-/// Session-local occurrence accounting alongside immutable corpus references.
+/// Select session membership or retained corpus notes for one exact result claim.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataSearchObservationScope {
+    #[default]
+    Membership,
+    Notes,
+}
+
+/// An immutable observation with occurrence accounting for the selected scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataSearchResultObservation {
     pub observation: crate::MetadataContentObservation,

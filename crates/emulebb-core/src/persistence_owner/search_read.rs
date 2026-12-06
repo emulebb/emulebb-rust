@@ -1,9 +1,9 @@
 //! Indexed search reads share the bounded SQL owner and retain their reply charge.
 use super::*;
 use emulebb_metadata::{
-    MetadataSearchDownloadSeed, MetadataSearchHeader, MetadataSearchPage,
-    MetadataSearchResultHeader, MetadataSearchResultObservation, MetadataSearchResultsQuery,
-    MetadataSortedSearchResults,
+    MetadataSearchDownloadSeed, MetadataSearchHeader, MetadataSearchObservationScope,
+    MetadataSearchPage, MetadataSearchResultHeader, MetadataSearchResultObservation,
+    MetadataSearchResultsQuery, MetadataSortedSearchResults,
 };
 
 pub(super) enum Query {
@@ -27,6 +27,7 @@ pub(super) enum Query {
         claim: i64,
         after: i64,
         limit: usize,
+        scope: MetadataSearchObservationScope,
     },
     Seed {
         session: i64,
@@ -78,6 +79,7 @@ impl Query {
                 claim,
                 after,
                 limit,
+                ..
             } => *session > 0 && *claim > 0 && page(*after, *limit),
         }
     }
@@ -204,6 +206,7 @@ impl PersistenceOwner {
         claim: i64,
         after: i64,
         limit: usize,
+        scope: MetadataSearchObservationScope,
     ) -> Result<
         crate::LibraryReply<Option<MetadataSearchPage<MetadataSearchResultObservation>>>,
         PersistenceError,
@@ -214,6 +217,7 @@ impl PersistenceOwner {
                 claim,
                 after,
                 limit,
+                scope,
             })
             .await?;
         let Value::Observations(value) = reply.value else {
@@ -246,9 +250,15 @@ pub(super) fn load(store: &MetadataStore, query: &Query) -> anyhow::Result<Value
             claim,
             after,
             limit,
-        } => Value::Observations(
-            store.search_result_observations_page(*session, *claim, *after, *limit)?,
-        ),
+            scope,
+        } => Value::Observations(match scope {
+            MetadataSearchObservationScope::Membership => {
+                store.search_result_observations_page(*session, *claim, *after, *limit)?
+            }
+            MetadataSearchObservationScope::Notes => {
+                store.search_result_notes_page(*session, *claim, *after, *limit)?
+            }
+        }),
         Query::Seed { session, claim } => {
             Value::Seed(store.search_download_seed(*session, *claim)?)
         }

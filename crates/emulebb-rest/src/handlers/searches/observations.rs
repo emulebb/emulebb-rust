@@ -1,17 +1,25 @@
-//! Session-scoped raw provenance, independent of summary browsing.
+//! Raw provenance for a selected result, independent of summary browsing.
 
 use super::super::resource;
 use super::*;
 use crate::ErrorCode;
 use axum::response::Response;
-use emulebb_metadata::MetadataSearchResultObservation;
+use emulebb_metadata::{MetadataSearchObservationScope, MetadataSearchResultObservation};
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct ObservationQuery {
+    limit: Option<usize>,
+    cursor: Option<String>,
+    scope: MetadataSearchObservationScope,
+}
 
 pub(crate) async fn search_result_observations(
     State(state): State<RestState>,
     Path((session, claim)): Path<(String, String)>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let query = match parse_optional_query::<super::browse::Paging>(raw.as_deref()) {
+    let query = match parse_optional_query::<ObservationQuery>(raw.as_deref()) {
         Ok(value) => value,
         Err(error) => return *error,
     };
@@ -24,15 +32,26 @@ pub(crate) async fn search_result_observations(
     let (Some(session), Some(claim)) = (identity(&session), identity(&claim)) else {
         return resource::invalid("search and result IDs must be positive decimal i64 strings");
     };
-    let scope = format!("search-observations:{session}:{claim}");
-    let (limit, after) = match query.resolve(&scope) {
+    let cursor_scope = match query.scope {
+        MetadataSearchObservationScope::Membership => {
+            format!("search-observations:{session}:{claim}")
+        }
+        MetadataSearchObservationScope::Notes => {
+            format!("search-observations:{session}:{claim}:notes")
+        }
+    };
+    let paging = super::browse::Paging {
+        limit: query.limit,
+        cursor: query.cursor,
+    };
+    let (limit, after) = match paging.resolve(&cursor_scope) {
         Ok(value) => value,
         Err(error) => return *error,
     };
     let after = after.unwrap_or(0);
     match state
         .core
-        .search_result_observations_page(session, claim, after, limit)
+        .search_result_observations_page(session, claim, after, limit, query.scope)
         .await
     {
         Ok(reply) => {
@@ -47,7 +66,7 @@ pub(crate) async fn search_result_observations(
             let cursor = if page.has_more {
                 page.items.last().map(|row| {
                     resource::encode_cursor(
-                        &scope,
+                        &cursor_scope,
                         &row.observation.receipt.observation_id.to_string(),
                     )
                 })

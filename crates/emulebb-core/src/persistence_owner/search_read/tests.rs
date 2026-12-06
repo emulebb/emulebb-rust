@@ -83,7 +83,13 @@ async fn search_pages_and_selected_reads_retain_their_individual_byte_charges() 
     assert_eq!(usage(&owner), (0, 512 * 1024));
     drop(result);
     let observations = owner
-        .search_result_observations_page(session, claim, 0, 1)
+        .search_result_observations_page(
+            session,
+            claim,
+            0,
+            1,
+            MetadataSearchObservationScope::Membership,
+        )
         .await
         .unwrap();
     assert_eq!(observations.value().as_ref().unwrap().items.len(), 1);

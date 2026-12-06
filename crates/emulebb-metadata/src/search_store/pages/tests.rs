@@ -508,6 +508,15 @@ fn late_pages_seek_indexes_with_one_hundred_thousand_sessions_results_and_varian
             "{sql}"
         );
     }
+    let mut note_seek = conn.prepare(&note_observation_sql()).unwrap();
+    assert!(!note_seek.exists([1, 0, 6]).unwrap());
+    assert_eq!(
+        note_seek.get_status(rusqlite::StatementStatus::FullscanStep),
+        0
+    );
+    assert_eq!(note_seek.get_status(rusqlite::StatementStatus::Sort), 0);
+    assert!(note_seek.get_status(rusqlite::StatementStatus::VmStep) < 1000);
+
     let mut delete = conn
         .prepare("DELETE FROM search_sessions WHERE id=1")
         .unwrap();

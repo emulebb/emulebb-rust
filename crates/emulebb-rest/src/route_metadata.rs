@@ -664,7 +664,7 @@ fn route_query_fields_for_parameterized(
     path: &str,
 ) -> Option<&'static [&'static str]> {
     const NONE: &[&str] = &[];
-    const SEARCH_OBSERVATIONS: &[&str] = &["limit", "cursor"];
+    const SEARCH_OBSERVATIONS: &[&str] = &["limit", "cursor", "scope"];
     const LIBRARY_TAGS: &[&str] = &["limit", "cursor"];
     const SEARCH_RESULTS: &[&str] = &["limit", "cursor", "sort", "order"];
 

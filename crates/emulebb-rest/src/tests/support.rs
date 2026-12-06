@@ -43,11 +43,19 @@ pub(crate) fn test_search_router() -> Router {
 }
 
 pub(crate) fn test_search_core(files: &[IndexedFile]) -> Arc<EmulebbCore> {
+    test_search_core_with_seed(files, |_| {})
+}
+
+pub(crate) fn test_search_core_with_seed(
+    files: &[IndexedFile],
+    seed: impl FnOnce(&emulebb_metadata::MetadataStore),
+) -> Arc<EmulebbCore> {
     let runtime_dir = unique_test_dir("search-core");
     let index = FileIndex::open(runtime_dir.join("metadata.sqlite")).unwrap();
     if !files.is_empty() {
         seed_recorded_search(&index.metadata_store(), files);
     }
+    seed(&index.metadata_store());
     Arc::new(
         EmulebbCore::new_with_network(
             "test",
