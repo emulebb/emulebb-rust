@@ -1,8 +1,12 @@
 //! REST-facing P2P bind status derivation.
 
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use emulebb_ed2k::{
@@ -14,6 +18,8 @@ use emulebb_ed2k::{
 use emulebb_settings::product::NetworkHostnameLookupValues;
 
 use crate::{EmulebbCore, VpnGuardStatus, hostname_lookup::HostNameLookupContext, vpn_guard};
+
+const P2P_RECOVERY_RETRY: Duration = Duration::from_secs(10);
 
 /// REST-facing snapshot of the configured and resolved P2P network binding.
 #[derive(Debug, Clone, Default)]
@@ -357,21 +363,53 @@ impl EmulebbCore {
         }))
     }
 
-    /// Retire stopped generations while local control and route observation continue.
+    /// Replace a revoked runtime only after the current binding and guard admit it.
     pub async fn run_vpn_guard_p2p_revocations(&self) {
         let mut changes = self.vpn_guard_egress.subscribe();
+        let mut recovery = None;
+        let mut retry_at = Instant::now();
         loop {
-            let retiring = changes
-                .borrow_and_update()
-                .p2p
-                .as_ref()
-                .filter(|p2p| p2p.cancel.is_cancelled())
-                .map(|p2p| Arc::clone(&p2p.cancel));
-            if let Some(retiring) = retiring {
-                self.retire_vpn_guard_runtime(&retiring).await;
+            let (retiring, route_ready) = {
+                let state = changes.borrow_and_update();
+                let retiring = state
+                    .p2p
+                    .as_ref()
+                    .filter(|p2p| p2p.cancel.is_cancelled())
+                    .map(|p2p| Arc::clone(&p2p.cancel));
+                let route_ready = state.p2p.is_none()
+                    && self.current_p2p_network(&state).is_some_and(|network| {
+                        !vpn_guard::status(network, self.ed2k_reachability.get(), &state.report)
+                            .startup_blocked
+                    });
+                (retiring, route_ready)
+            };
+            if let Some(retiring) = retiring
+                && let Some(previous) = self.retire_vpn_guard_runtime(&retiring).await
+            {
+                recovery = Some(previous);
+                retry_at = Instant::now();
+                continue;
             }
-            if changes.changed().await.is_err() {
-                return;
+            if route_ready
+                && Instant::now() >= retry_at
+                && let Some(previous) = recovery.as_ref()
+            {
+                match self.recover_peer_runtime(previous).await {
+                    Ok(()) => recovery = None,
+                    Err(error) => {
+                        tracing::warn!(%error, "selected-route P2P recovery deferred");
+                        retry_at = Instant::now() + P2P_RECOVERY_RETRY;
+                    }
+                }
+                continue;
+            }
+            tokio::select! {
+                change = changes.changed() => {
+                    if change.is_err() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep_until(retry_at), if route_ready && recovery.is_some() => {}
             }
         }
     }

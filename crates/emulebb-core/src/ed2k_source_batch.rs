@@ -599,7 +599,7 @@ mod tests {
             ed2k_direct_callback_last_sent: HashMap::new(),
             shared_directories: Vec::new(),
             monitor_shared_hashes: HashMap::new(),
-            kad_running: false,
+            kad_requested: false,
             last_source_count_emit_at: None,
         }
     }

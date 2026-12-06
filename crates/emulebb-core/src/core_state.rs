@@ -241,7 +241,8 @@ pub(crate) struct CoreState {
         HashMap<crate::ed2k_sources::Ed2kDirectCallbackKey, Instant>,
     pub(crate) shared_directories: Vec<emulebb_metadata::MetadataSharedDirectoryRoot>,
     pub(crate) monitor_shared_hashes: HashMap<PathBuf, MonitoredSharedFile>,
-    pub(crate) kad_running: bool,
+    /// Operator or startup intent, retained while the bound peer transport recovers.
+    pub(crate) kad_requested: bool,
     /// Last time the periodic `sched:source_count` snapshot was emitted, so the
     /// download-source picture is throttled to roughly the MFC snapshot cadence
     /// instead of firing on every source-acquisition round.

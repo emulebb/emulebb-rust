@@ -43,14 +43,14 @@ impl EmulebbCore {
 
     /// Network/lifecycle state never waits for SQLite, including VPN monitoring.
     pub async fn status(&self) -> Status {
-        let kad_running = self.state.lock().await.kad_running;
+        let kad_requested = self.state.lock().await.kad_requested;
 
         Status {
             lifecycle: AppLifecycle {
                 state: self.lifecycle_state_name().to_string(),
             },
             uptime_secs: self.started_at.elapsed().as_secs(),
-            kad: self.kad_status(kad_running).await,
+            kad: self.kad_status(kad_requested).await,
             ed2k: self.ed2k_status().await,
             indexing: IndexingStatus {
                 enabled: true,

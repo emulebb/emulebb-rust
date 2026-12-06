@@ -6,8 +6,9 @@ use crate::{EmulebbCore, KadNode, NetworkStatus};
 
 impl EmulebbCore {
     pub async fn set_kad_running(&self, running: bool) {
-        self.state.lock().await.kad_running = running;
-        if let Some(runtime) = self.ed2k_runtime.lock().await.as_ref() {
+        let runtime = self.ed2k_runtime.lock().await;
+        self.state.lock().await.kad_requested = running;
+        if let Some(runtime) = runtime.as_ref() {
             let mut firewall = runtime.kad_firewall.lock().await;
             runtime.dht.set_running(running);
             if !running {

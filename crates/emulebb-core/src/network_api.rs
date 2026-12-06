@@ -21,6 +21,19 @@ pub(super) struct PendingEd2kStartup {
     nat: Option<Arc<NatManager>>,
 }
 
+struct PeerRuntimeStart {
+    network: Ed2kNetworkConfig,
+    mode: Ed2kServerConnectMode,
+    kad_enabled: bool,
+    server_enabled: bool,
+}
+
+pub(super) struct PeerRuntimeRecovery {
+    mode: Ed2kServerConnectMode,
+    server_enabled: bool,
+    stop_generation: u64,
+}
+
 impl PendingEd2kStartup {
     pub(super) fn is_active(&self) -> bool {
         !self.cancel.is_cancelled()
@@ -40,11 +53,20 @@ impl Drop for StartupRegistration<'_> {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(crate) enum KadStartupPhase {
+    InitialNat,
+    BeforeAttach,
+    #[default]
+    AfterAttach,
+}
+
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct KadStartupGate {
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
-    pub pause_nat: bool,
+    pub phase: KadStartupPhase,
 }
 
 const P2P_LISTENER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -126,21 +148,24 @@ impl Ed2kStartupCandidate {
             .writer()
     }
 
-    async fn rollback(mut self, startup_error: anyhow::Error) -> anyhow::Error {
+    async fn stop_uninstalled(mut self) -> Result<()> {
         if let Some(reachability) = self.reachability.as_mut() {
             reachability.retire();
         }
-        if let Some(nat) = self.nat.as_ref()
-            && let Err(cleanup_error) = nat.stop().await
-        {
+        match self.nat.take() {
+            Some(nat) => nat.stop().await,
+            None => Ok(()),
+        }
+    }
+
+    async fn rollback(self, startup_error: anyhow::Error) -> anyhow::Error {
+        if let Err(cleanup_error) = self.stop_uninstalled().await {
             tracing::warn!(
                 %cleanup_error,
                 %startup_error,
                 "ED2K startup rollback could not stop NAT cleanly"
             );
         }
-        self.nat.take();
-        self.reachability.take();
         startup_error
     }
 
@@ -391,7 +416,7 @@ impl EmulebbCore {
         // Master parity (kad/recheck_firewall -> PostWebGuiInteraction): the recheck
         // request is "queued" whenever Kad is running, independent of whether the
         // live ed2k networking runtime is up (the GUI accepts the interaction post).
-        let mut status = kad_status_from_running(self.state.lock().await.kad_running);
+        let mut status = kad_status_from_running(self.state.lock().await.kad_requested);
         status.operation_queued = Some(status.running);
         status.already_running = Some(false);
         status
@@ -466,8 +491,7 @@ impl EmulebbCore {
         if let Some(endpoint) = endpoint {
             let _ = parse_server_endpoint(endpoint)?;
         }
-        let mut config = self.effective_ed2k_config(&network.ed2k).await;
-        config.egress_route = network.egress_route.clone();
+        let config = self.bound_ed2k_config(&network).await;
         if config.server_entries.is_empty() && config.server_endpoints.is_empty() {
             anyhow::bail!("ED2K connect requires at least one configured server");
         }
@@ -476,8 +500,6 @@ impl EmulebbCore {
             None if automatic_connection => Ed2kServerConnectMode::Automatic,
             None => Ed2kServerConnectMode::Manual,
         };
-        let next_connect_plan = Ed2kServerConnectPlan::new(config.clone(), connect_mode);
-
         // WHY: router I/O can take seconds. Serialize competing starts here
         // and keep runtime status and disconnect independent of the wait.
         let _start_serial = self.ed2k_startup_serial.lock().await;
@@ -491,6 +513,7 @@ impl EmulebbCore {
                 !self.vpn_guard_status().startup_blocked,
                 "P2P startup blocked by VPN Guard"
             );
+            let next_connect_plan = Ed2kServerConnectPlan::new(config, connect_mode);
             runtime.server_control.enable();
             let same_live_endpoint = if let Some(endpoint) = endpoint {
                 let requested_endpoint = endpoint.parse::<SocketAddr>().ok();
@@ -529,34 +552,115 @@ impl EmulebbCore {
         }
 
         if initial_generation.is_some() && kad_network_enabled {
-            self.state.lock().await.kad_running = true;
+            self.state.lock().await.kad_requested = true;
         }
+        self.start_new_peer_runtime(
+            runtime_guard,
+            PeerRuntimeStart {
+                network,
+                mode: connect_mode,
+                kad_enabled: kad_network_enabled,
+                server_enabled: true,
+            },
+        )
+        .await
+    }
+
+    async fn bound_ed2k_config(
+        &self,
+        network: &Ed2kNetworkConfig,
+    ) -> emulebb_ed2k::config::Ed2kRuntimeConfig {
+        let mut config = self.effective_ed2k_config(&network.ed2k).await;
+        config.egress_route = network.egress_route.clone();
+        config
+    }
+
+    pub(super) async fn recover_peer_runtime(&self, recovery: &PeerRuntimeRecovery) -> Result<()> {
+        let settings = self.effective_settings().await?.network;
+        let network = self
+            .admitted_ed2k_network()
+            .context("P2P recovery has no admitted local route")?;
+        let _start_serial = self.ed2k_startup_serial.lock().await;
+        let runtime_guard = self.ed2k_runtime.lock().await;
+        if runtime_guard.is_some() {
+            return Ok(());
+        }
+        let server_enabled = recovery.server_enabled
+            && self.initial_p2p_generation() == recovery.stop_generation
+            && settings.ed2k_enabled;
+        if !server_enabled && !(settings.kad_enabled && self.state.lock().await.kad_requested) {
+            return Ok(());
+        }
+        self.start_new_peer_runtime(
+            runtime_guard,
+            PeerRuntimeStart {
+                network: network.as_ref().clone(),
+                mode: recovery.mode.clone(),
+                kad_enabled: settings.kad_enabled,
+                server_enabled,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn start_new_peer_runtime(
+        &self,
+        runtime_guard: tokio::sync::MutexGuard<'_, Option<Ed2kRuntime>>,
+        startup: PeerRuntimeStart,
+    ) -> Result<NetworkStatus> {
         let cancel = Arc::new(CancellationToken::new());
-        let vpn_registration = self.register_guarded_p2p(&network, &cancel)?;
+        let vpn_registration = self.register_guarded_p2p(&startup.network, &cancel)?;
         *self.ed2k_startup.lock() = Some(PendingEd2kStartup {
             cancel: (*cancel).clone(),
             nat: None,
         });
         let _registration = StartupRegistration(&self.ed2k_startup);
         drop(runtime_guard);
-        tokio::select! {
+        let result = tokio::select! {
             biased;
-            () = cancel.cancelled() => anyhow::bail!("P2P startup cancelled"),
-            result = self.start_ed2k_runtime(
-                network, config, next_connect_plan, kad_network_enabled, &cancel, vpn_registration,
-            ) => result,
+            () = cancel.cancelled() => None,
+            result = self.start_ed2k_runtime(startup, &cancel, vpn_registration) => Some(result),
+        };
+        if let Some(result) = result {
+            return result;
+        }
+        // The next start can reuse the internal port. A dropped gateway future
+        // can still own a native request or grant until its manager settles.
+        let nat = self
+            .ed2k_startup
+            .lock()
+            .as_ref()
+            .and_then(|startup| startup.nat.clone());
+        if let Some(nat) = nat
+            && let Err(error) = nat.stop().await
+        {
+            tracing::warn!(%error, "cancelled P2P startup could not finish NAT retirement");
+        }
+        anyhow::bail!("P2P startup cancelled")
+    }
+
+    #[cfg(test)]
+    async fn pause_kad_startup(&self, phase: KadStartupPhase) {
+        let gate = self.kad_startup_gate.lock().unwrap().clone();
+        if let Some(gate) = gate.filter(|gate| gate.phase == phase) {
+            gate.entered.notify_one();
+            gate.release.notified().await;
         }
     }
 
     async fn start_ed2k_runtime(
         &self,
-        network: Ed2kNetworkConfig,
-        config: emulebb_ed2k::config::Ed2kRuntimeConfig,
-        next_connect_plan: Ed2kServerConnectPlan,
-        kad_network_enabled: bool,
+        startup: PeerRuntimeStart,
         cancel: &CancellationToken,
         vpn_registration: Option<network_binding::VpnP2pRegistration>,
     ) -> Result<NetworkStatus> {
+        let PeerRuntimeStart {
+            network,
+            mode,
+            kad_enabled: kad_network_enabled,
+            server_enabled,
+        } = startup;
         ensure!(
             !self.vpn_guard_status().startup_blocked,
             "P2P startup blocked by VPN Guard"
@@ -674,13 +778,7 @@ impl EmulebbCore {
             let initial_reconcile =
                 tokio::time::timeout(ED2K_NAT_INITIAL_RECONCILE_TIMEOUT, async {
                     #[cfg(test)]
-                    {
-                        let gate = self.kad_startup_gate.lock().unwrap().clone();
-                        if let Some(gate) = gate.filter(|gate| gate.pause_nat) {
-                            gate.entered.notify_one();
-                            gate.release.notified().await;
-                        }
-                    }
+                    self.pause_kad_startup(KadStartupPhase::InitialNat).await;
                     startup_candidate.nat().start().await
                 })
                 .await;
@@ -738,18 +836,14 @@ impl EmulebbCore {
                     .context("read eD2K TCP bound address")?,
                 kad_udp: dht.bind_addr().context("read Kad UDP bound address")?,
             };
+            #[cfg(test)]
+            self.pause_kad_startup(KadStartupPhase::BeforeAttach).await;
             let handoff = persistence
                 .attach_kad(&dht)
                 .await
                 .context("attach Kad persistence before eD2K startup")?;
             #[cfg(test)]
-            {
-                let gate = self.kad_startup_gate.lock().unwrap().clone();
-                if let Some(gate) = gate.filter(|gate| !gate.pause_nat) {
-                    gate.entered.notify_one();
-                    gate.release.notified().await;
-                }
-            }
+            self.pause_kad_startup(KadStartupPhase::AfterAttach).await;
             Ok::<_, anyhow::Error>((dht, ed2k_listener, local_endpoints, handoff))
         }
         .await;
@@ -757,13 +851,24 @@ impl EmulebbCore {
             Ok(prerequisites) => prerequisites,
             Err(error) => return Err(startup_candidate.rollback(error).await),
         };
+        // Hold the runtime slot across the directory snapshot and publication.
+        // A publisher either updates the state before this snapshot or sees
+        // the installed slot when it refreshes the plan.
         let mut runtime_guard = self.ed2k_runtime.lock().await;
-        let kad_running = self.state.lock().await.kad_running;
+        let config = self.bound_ed2k_config(&network).await;
+        let kad_running = kad_network_enabled && self.state.lock().await.kad_requested;
         if cancel.is_cancelled() || self.vpn_guard_status().startup_blocked {
             drop(runtime_guard);
             return Err(startup_candidate
                 .rollback(anyhow::anyhow!("P2P startup no longer admitted"))
                 .await);
+        }
+        let server_enabled = server_enabled
+            && (!config.server_entries.is_empty() || !config.server_endpoints.is_empty());
+        if !server_enabled && !kad_running {
+            drop(runtime_guard);
+            startup_candidate.stop_uninstalled().await?;
+            return Ok(ed2k_stopped_status());
         }
         let (nat, reachability) = startup_candidate.install();
         let reachability = Arc::new(parking_lot::Mutex::new(reachability));
@@ -821,7 +926,8 @@ impl EmulebbCore {
         // "Reconnect now" signal: the NAT watcher fires it when the
         // external port changes (UPnP ready / remapped) so the server loop re-logs
         // in with the new HighID callback port instead of waiting for a reconnect.
-        let (server_control, server_control_rx) = ed2k_server_control_channel(true);
+        let (server_control, server_control_rx) = ed2k_server_control_channel(server_enabled);
+        let next_connect_plan = Ed2kServerConnectPlan::new(config.clone(), mode);
         let (server_connect_plan, server_connect_plan_rx) =
             tokio::sync::watch::channel(next_connect_plan);
         // NAT publishes directly after each grant. Only server re-login remains
@@ -1203,16 +1309,23 @@ impl EmulebbCore {
     /// server reconnect.
     pub async fn disconnect_ed2k_server(&self) -> Result<NetworkStatus> {
         let runtime_guard = self.ed2k_runtime.lock().await;
-        if let Some(runtime) = runtime_guard.as_ref() {
-            tokio::time::timeout(
-                ED2K_SERVER_RETIRE_TIMEOUT,
-                runtime.server_control.disable_and_wait(),
-            )
-            .await
-            .context("timed out waiting for ED2K server session retirement")?
-            .context("failed to retire ED2K server session")?;
-        }
         self.cancel_p2p_startup();
+        if let Some(runtime) = runtime_guard.as_ref() {
+            if runtime.shutdown.load(Ordering::Acquire) {
+                runtime.server_control.disable();
+            } else {
+                let retired = tokio::time::timeout(
+                    ED2K_SERVER_RETIRE_TIMEOUT,
+                    runtime.server_control.disable_and_wait(),
+                )
+                .await;
+                if !runtime.shutdown.load(Ordering::Acquire) {
+                    retired
+                        .context("timed out waiting for ED2K server session retirement")?
+                        .context("failed to retire ED2K server session")?;
+                }
+            }
+        }
         drop(runtime_guard);
         Ok(self.ed2k_status().await)
     }
@@ -1226,9 +1339,12 @@ impl EmulebbCore {
     }
 
     /// Drain the exact retired generation after its socket and task fence has closed.
-    pub(crate) async fn retire_vpn_guard_runtime(&self, cancel: &Arc<CancellationToken>) {
+    pub(super) async fn retire_vpn_guard_runtime(
+        &self,
+        cancel: &Arc<CancellationToken>,
+    ) -> Option<PeerRuntimeRecovery> {
         let _startup = self.ed2k_startup_serial.lock().await;
-        let mut runtime = {
+        let (mut runtime, recovery) = {
             let mut slot = self.ed2k_runtime.lock().await;
             if !slot.as_ref().is_some_and(|runtime| {
                 runtime
@@ -1236,9 +1352,15 @@ impl EmulebbCore {
                     .as_ref()
                     .is_some_and(|guard| guard.owns(cancel))
             }) {
-                return;
+                return None;
             }
-            slot.take().expect("verified the retiring runtime")
+            let runtime = slot.take().expect("verified the retiring runtime");
+            let recovery = PeerRuntimeRecovery {
+                mode: runtime.server_connect_plan.borrow().mode().clone(),
+                server_enabled: runtime.server_control.is_enabled(),
+                stop_generation: self.initial_p2p_generation(),
+            };
+            (runtime, recovery)
         };
         let _abort_listener = AbortNetworkOnDrop(
             runtime
@@ -1248,7 +1370,6 @@ impl EmulebbCore {
                 .collect(),
         );
         *self.ed2k_reask_handle.lock().unwrap() = None;
-        self.state.lock().await.kad_running = false;
         tracing::warn!("VPN Guard retired the shared P2P runtime");
 
         drain_p2p_listener(runtime.listener_task.take()).await;
@@ -1264,8 +1385,13 @@ impl EmulebbCore {
         {
             tracing::warn!(%error, "failed to persist Kad during VPN Guard retirement");
         }
-        let _ = tokio::time::timeout(Duration::from_secs(2), runtime.nat.stop()).await;
+        // Let the old gateway owner finish releasing grants before a replacement
+        // reuses its internal ports, including NAT-PMP's address-and-port key.
+        if let Err(error) = runtime.nat.stop().await {
+            tracing::warn!(%error, "revoked P2P runtime could not finish NAT retirement");
+        }
         self.finish_disconnected_download_tasks().await;
+        Some(recovery)
     }
 
     async fn finish_runtime_kad_persistence(&self, runtime: &Ed2kRuntime) -> Result<()> {
@@ -1322,6 +1448,7 @@ impl EmulebbCore {
         let runtime = {
             let mut slot = self.ed2k_runtime.lock().await;
             self.cancel_p2p_startup();
+            self.state.lock().await.kad_requested = false;
             slot.take()
         };
         if let Some(runtime) = runtime {

@@ -64,7 +64,7 @@ pub(crate) fn load_core_state(
         ed2k_direct_callback_last_sent: HashMap::new(),
         shared_directories,
         monitor_shared_hashes: HashMap::new(),
-        kad_running: false,
+        kad_requested: false,
         last_source_count_emit_at: None,
     })
 }

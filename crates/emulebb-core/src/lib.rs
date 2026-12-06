@@ -3340,7 +3340,7 @@ impl EmulebbCore {
         }
     }
 
-    async fn kad_status(&self, manual_running: bool) -> NetworkStatus {
+    async fn kad_status(&self, requested: bool) -> NetworkStatus {
         if !self
             .state
             .lock()
@@ -3352,12 +3352,16 @@ impl EmulebbCore {
         {
             return kad_status_from_running(false);
         }
-        if !manual_running {
+        if !requested
+            || (self.ed2k_network.is_some()
+                && (self.admitted_ed2k_network().is_none()
+                    || self.vpn_guard_status().startup_blocked))
+        {
             return kad_status_from_running(false);
         }
         let runtime_snapshot = {
             let Ok(runtime_guard) = self.ed2k_runtime.try_lock() else {
-                return kad_starting_status(manual_running);
+                return kad_starting_status(requested);
             };
             runtime_guard
                 .as_ref()
@@ -3365,9 +3369,9 @@ impl EmulebbCore {
         };
         let Some((dht, kad_firewall)) = runtime_snapshot else {
             return if self.p2p_start_is_pending() {
-                kad_starting_status(manual_running)
+                kad_starting_status(requested)
             } else {
-                kad_status_from_running(manual_running)
+                kad_status_from_running(self.ed2k_network.is_none() && requested)
             };
         };
         let contact_count = dht.routing_table_size() as u32;
