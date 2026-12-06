@@ -69,6 +69,39 @@ async fn loopback_dns_servers_are_rejected_before_publishing_settings() {
 }
 
 #[tokio::test]
+async fn hostname_lookup_settings_retire_active_resolution_generations() {
+    let core = core();
+    assert!(core.hostname_lookup_context().is_none());
+    core.update_settings(&patch(
+        "1",
+        json!({"network":{"hostnameLookup":{"enabled":true,"dnsServers":["192.0.2.53:53"]}}}),
+    ))
+    .await
+    .unwrap();
+    let first = core.hostname_lookup_context().unwrap();
+    assert_eq!(first.dns_servers[0], "192.0.2.53:53".parse().unwrap());
+
+    core.update_settings(&patch(
+        "2",
+        json!({"network":{"hostnameLookup":{"dnsServers":["198.51.100.53:53"]}}}),
+    ))
+    .await
+    .unwrap();
+    assert!(first.generation.is_cancelled());
+    let second = core.hostname_lookup_context().unwrap();
+    assert_eq!(second.dns_servers[0], "198.51.100.53:53".parse().unwrap());
+
+    core.update_settings(&patch(
+        "3",
+        json!({"network":{"hostnameLookup":{"enabled":false}}}),
+    ))
+    .await
+    .unwrap();
+    assert!(second.generation.is_cancelled());
+    assert!(core.hostname_lookup_context().is_none());
+}
+
+#[tokio::test]
 async fn concurrent_same_revision_writers_commit_only_one_whole_candidate() {
     let core = core();
     let a = patch(

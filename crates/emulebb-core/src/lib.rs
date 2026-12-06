@@ -817,15 +817,9 @@ impl EmulebbCore {
             .unwrap_or_else(|| transfer_root.clone());
         let ed2k_reachability_authority = Arc::new(ReachabilityRuntimeAuthority::new());
         let ed2k_reachability = ed2k_reachability_authority.reader();
-        let egress_state = vpn_guard::EgressProbeState::with_forward_dns(
+        let egress_state = vpn_guard::EgressProbeState::with_hostname_lookup(
             ed2k_network.as_ref(),
-            core_state
-                .settings
-                .values()
-                .network
-                .hostname_lookup
-                .dns_servers
-                .clone(),
+            core_state.settings.values().network.hostname_lookup.clone(),
         );
         Ok(Self {
             started_at: Instant::now(),

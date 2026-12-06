@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use emulebb_ed2k::NetworkInterface;
 use emulebb_ed2k::public_ip_probe::BoundProbeResult;
-use emulebb_settings::product::is_public_ipv4_range_only;
+use emulebb_settings::product::{NetworkHostnameLookupValues, is_public_ipv4_range_only};
 
 use crate::{Ed2kNetworkConfig, VpnGuardConfig, VpnGuardProbeStatus, VpnGuardStatus};
 
@@ -29,7 +29,7 @@ pub(crate) struct EgressProbeState {
     generation: u64,
     pub(crate) report: EgressProbeReport,
     pub(crate) binding_cancel: CancellationToken,
-    pub(crate) dns_servers: Vec<std::net::SocketAddrV4>,
+    pub(crate) hostname_lookup: NetworkHostnameLookupValues,
     /// Revokes standalone sockets even when there is no shared P2P runtime.
     pub(crate) standalone_p2p_cancel: CancellationToken,
     pub(crate) p2p: Option<GuardedP2p>,

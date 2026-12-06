@@ -10,11 +10,11 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
-use emulebb_settings::product::NetworkHostnameLookupValues;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
+use tokio_util::sync::CancellationToken;
 
-use crate::{EmulebbCore, HostNameResolution, ServerInfo};
+use crate::{Ed2kNetworkConfig, EmulebbCore, HostNameResolution, ServerInfo};
 
 static DNS_QUERY_ID: AtomicU16 = AtomicU16::new(1);
 
@@ -94,13 +94,36 @@ impl HostNameEntry {
 
 #[derive(Debug, Default)]
 pub(crate) struct HostNameLookupCache {
-    entries: parking_lot::Mutex<BTreeMap<Ipv4Addr, HostNameEntry>>,
+    state: parking_lot::Mutex<HostNameCacheState>,
+}
+
+#[derive(Debug, Default)]
+struct HostNameCacheState {
+    generation: CancellationToken,
+    entries: BTreeMap<Ipv4Addr, HostNameEntry>,
+}
+
+pub(crate) struct HostNameLookupContext {
+    pub(crate) dns_servers: Vec<SocketAddrV4>,
+    pub(crate) network: Option<Arc<Ed2kNetworkConfig>>,
+    pub(crate) generation: CancellationToken,
 }
 
 impl HostNameLookupCache {
+    pub(crate) fn generation(&self) -> CancellationToken {
+        self.state.lock().generation.clone()
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut state = self.state.lock();
+        state.generation.cancel();
+        *state = HostNameCacheState::default();
+    }
+
     pub(crate) fn snapshot(&self, ip: Ipv4Addr) -> HostNameResolution {
-        self.entries
+        self.state
             .lock()
+            .entries
             .get(&ip)
             .map(HostNameEntry::to_resolution)
             .unwrap_or_else(|| HostNameResolution {
@@ -111,33 +134,57 @@ impl HostNameLookupCache {
             })
     }
 
-    fn queue_candidates(&self, ips: Vec<Ipv4Addr>, max_count: usize) -> Vec<Ipv4Addr> {
-        let mut entries = self.entries.lock();
+    fn queue_candidates(
+        &self,
+        generation: &CancellationToken,
+        ips: Vec<Ipv4Addr>,
+        max_count: usize,
+    ) -> Vec<Ipv4Addr> {
+        let mut state = self.state.lock();
+        if generation.is_cancelled() {
+            return Vec::new();
+        }
         let mut queued = Vec::new();
         for ip in ips {
             if queued.len() >= max_count {
                 break;
             }
-            if entries.get(&ip).is_some_and(HostNameEntry::fresh) {
+            if state.entries.get(&ip).is_some_and(HostNameEntry::fresh) {
                 continue;
             }
-            entries.insert(ip, HostNameEntry::queued());
+            state.entries.insert(ip, HostNameEntry::queued());
             queued.push(ip);
         }
         queued
     }
 
-    fn set_blocked(&self, ips: Vec<Ipv4Addr>, error: String) {
-        let mut entries = self.entries.lock();
+    fn set_blocked(&self, generation: &CancellationToken, ips: Vec<Ipv4Addr>, error: String) {
+        let mut state = self.state.lock();
+        if generation.is_cancelled() {
+            return;
+        }
         for ip in ips {
-            entries.insert(ip, HostNameEntry::blocked(error.clone()));
+            state
+                .entries
+                .insert(ip, HostNameEntry::blocked(error.clone()));
         }
     }
 
-    fn set_result(&self, ip: Ipv4Addr, result: Result<Option<String>>, ttl_secs: u64) {
-        self.entries
-            .lock()
-            .insert(ip, HostNameEntry::from_result(result, ttl_secs));
+    fn set_result(
+        &self,
+        generation: &CancellationToken,
+        ip: Ipv4Addr,
+        result: Result<Option<String>>,
+        ttl_secs: u64,
+    ) {
+        let mut state = self.state.lock();
+        // WHY: retirement and publication share this lock so an old DNS reply
+        // cannot repopulate the cache after the binding or resolver changes.
+        if !generation.is_cancelled() {
+            state
+                .entries
+                .insert(ip, HostNameEntry::from_result(result, ttl_secs));
+        }
     }
 }
 
@@ -149,14 +196,7 @@ pub(crate) async fn run_hostname_lookup_loop(core: EmulebbCore, shutdown: Arc<At
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(values) = core.effective_settings().await else {
-            continue;
-        };
-        let settings = values.network.hostname_lookup;
-        if !settings.enabled {
-            continue;
-        }
-        run_hostname_lookup_tick(&core, &settings).await;
+        run_hostname_lookup_tick(&core).await;
     }
 }
 
@@ -166,20 +206,32 @@ fn hostname_lookup_interval(interval_secs: u64) -> tokio::time::Interval {
     tick
 }
 
-async fn run_hostname_lookup_tick(core: &EmulebbCore, settings: &NetworkHostnameLookupValues) {
+async fn run_hostname_lookup_tick(core: &EmulebbCore) {
+    let Some(HostNameLookupContext {
+        dns_servers,
+        network,
+        generation,
+    }) = core.hostname_lookup_context()
+    else {
+        return;
+    };
+    let cache = &core.hostname_lookup_cache;
     let ips = core.hostname_lookup_candidate_ips().await;
-    let queued = core.hostname_lookup_cache.queue_candidates(ips, 32);
+    let queued = cache.queue_candidates(&generation, ips, 32);
     if queued.is_empty() {
         return;
     }
-    let Some(network) = core.admitted_ed2k_network() else {
-        core.hostname_lookup_cache
-            .set_blocked(queued, "P2P network binding is not configured".to_string());
+    let Some(network) = network else {
+        cache.set_blocked(
+            &generation,
+            queued,
+            "P2P network binding is not configured".to_string(),
+        );
         return;
     };
-    let dns_servers = &settings.dns_servers;
     if dns_servers.is_empty() {
-        core.hostname_lookup_cache.set_blocked(
+        cache.set_blocked(
+            &generation,
             queued,
             "network.hostnameLookup.dnsServers is empty".to_string(),
         );
@@ -192,14 +244,17 @@ async fn run_hostname_lookup_tick(core: &EmulebbCore, settings: &NetworkHostname
     {
         Ok(index) => index,
         Err(error) => {
-            core.hostname_lookup_cache
-                .set_blocked(queued, error.to_string());
+            cache.set_blocked(&generation, queued, error.to_string());
             return;
         }
     };
     for ip in queued {
-        let result = reverse_lookup(ip, bind_ip, bind_if_index, dns_servers).await;
-        core.hostname_lookup_cache.set_result(ip, result, 86_400);
+        let result = tokio::select! {
+            biased;
+            _ = generation.cancelled() => return,
+            result = reverse_lookup(ip, bind_ip, bind_if_index, &dns_servers) => result,
+        };
+        cache.set_result(&generation, ip, result, 86_400);
     }
 }
 
@@ -434,8 +489,33 @@ fn read_dns_name(bytes: &[u8], offset: &mut usize) -> Result<String> {
 mod tests {
     use std::net::Ipv4Addr;
 
-    use super::{build_ptr_query, candidate_ips_from_servers, parse_ptr_response};
+    use super::{
+        HostNameLookupCache, build_ptr_query, candidate_ips_from_servers, parse_ptr_response,
+    };
     use crate::ServerInfo;
+
+    #[test]
+    fn retired_hostname_lookup_generation_cannot_publish_or_block_new_work() {
+        let cache = HostNameLookupCache::default();
+        let ip = Ipv4Addr::new(192, 0, 2, 8);
+        let retired = cache.generation();
+        cache.set_blocked(&retired, vec![ip], "waiting for an interface".into());
+        assert!(cache.queue_candidates(&retired, vec![ip], 32).is_empty());
+
+        cache.invalidate();
+        assert!(retired.is_cancelled());
+        assert_eq!(cache.snapshot(ip).host_name_status, "unknown");
+        let current = cache.generation();
+        assert_eq!(cache.queue_candidates(&current, vec![ip], 32), vec![ip]);
+        cache.set_result(&retired, ip, Ok(Some("old.example.invalid".into())), 60);
+        cache.set_blocked(&retired, vec![ip], "stale binding".into());
+        assert_eq!(cache.snapshot(ip).host_name_status, "queued");
+        cache.set_result(&current, ip, Ok(Some("new.example.invalid".into())), 60);
+        assert_eq!(
+            cache.snapshot(ip).host_name.as_deref(),
+            Some("new.example.invalid")
+        );
+    }
 
     #[test]
     fn hostname_resolution_serializes_nullable_calendar_seconds() {

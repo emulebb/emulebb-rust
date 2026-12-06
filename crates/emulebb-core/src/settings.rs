@@ -130,7 +130,7 @@ impl EmulebbCore {
         );
         self.download_attempts
             .apply_concurrency_limit(values.transfers.max_concurrent_downloads);
-        if self.apply_forward_dns_settings(&values.network.hostname_lookup.dns_servers) {
+        if self.apply_hostname_lookup_settings(&values.network.hostname_lookup) {
             self.refresh_ed2k_server_connect_plan().await;
         }
     }

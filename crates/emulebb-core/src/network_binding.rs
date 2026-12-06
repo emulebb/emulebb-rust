@@ -1,9 +1,6 @@
 //! REST-facing P2P bind status derivation.
 
-use std::{
-    net::SocketAddrV4,
-    sync::{Arc, atomic::Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -14,8 +11,9 @@ use emulebb_ed2k::{
     detect_interfaces,
     networking::{EgressBinding, EgressRoute},
 };
+use emulebb_settings::product::NetworkHostnameLookupValues;
 
-use crate::{EmulebbCore, VpnGuardStatus, vpn_guard};
+use crate::{EmulebbCore, VpnGuardStatus, hostname_lookup::HostNameLookupContext, vpn_guard};
 
 /// REST-facing snapshot of the configured and resolved P2P network binding.
 #[derive(Debug, Clone, Default)]
@@ -56,12 +54,12 @@ impl CurrentP2pBinding {
 }
 
 impl vpn_guard::EgressProbeState {
-    pub(crate) fn with_forward_dns(
+    pub(crate) fn with_hostname_lookup(
         network: Option<&crate::Ed2kNetworkConfig>,
-        dns_servers: Vec<SocketAddrV4>,
+        hostname_lookup: NetworkHostnameLookupValues,
     ) -> Self {
         let mut state = Self::default();
-        state.dns_servers = dns_servers;
+        state.hostname_lookup = hostname_lookup;
         if let Some(network) = network.filter(|network| {
             !matches!(
                 network.egress_route,
@@ -85,11 +83,11 @@ impl vpn_guard::EgressProbeState {
         }
         let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
         let discovered;
-        let servers = if self.dns_servers.is_empty() {
+        let servers = if self.hostname_lookup.dns_servers.is_empty() {
             discovered = selected_interface_nameservers(&binding);
             &discovered
         } else {
-            &self.dns_servers
+            &self.hostname_lookup.dns_servers
         };
         if servers.is_empty() {
             tracing::info!(
@@ -209,6 +207,7 @@ impl EmulebbCore {
 
     fn invalidate_binding_probe(&self, state: &mut vpn_guard::EgressProbeState) {
         state.invalidate();
+        self.hostname_lookup_cache.invalidate();
         if let Some(network) = self.current_p2p_network(state) {
             let mut network = network.as_ref().clone();
             state.assign_forward_dns(&mut network);
@@ -216,17 +215,37 @@ impl EmulebbCore {
         }
     }
 
-    pub(crate) fn apply_forward_dns_settings(&self, servers: &[SocketAddrV4]) -> bool {
+    pub(crate) fn hostname_lookup_context(&self) -> Option<HostNameLookupContext> {
+        self.persistence_owner.check_coherent_state().ok()?;
+        let state = self.vpn_guard_egress.borrow();
+        state
+            .hostname_lookup
+            .enabled
+            .then(|| HostNameLookupContext {
+                dns_servers: state.hostname_lookup.dns_servers.clone(),
+                network: self.current_p2p_network(&state).cloned(),
+                generation: self.hostname_lookup_cache.generation(),
+            })
+    }
+
+    pub(crate) fn apply_hostname_lookup_settings(
+        &self,
+        settings: &NetworkHostnameLookupValues,
+    ) -> bool {
         self.vpn_guard_egress.send_if_modified(|state| {
-            if state.dns_servers == servers {
+            if &state.hostname_lookup == settings {
                 return false;
             }
-            state.dns_servers = servers.to_vec();
-            if let Some(network) = self.current_p2p_network(state).cloned()
+            let dns_changed = state.hostname_lookup.dns_servers != settings.dns_servers;
+            state.hostname_lookup = settings.clone();
+            if dns_changed
+                && let Some(network) = self.current_p2p_network(state).cloned()
                 && network.egress_route != EgressRoute::DirectSystemRoute
             {
                 self.invalidate_binding_probe(state);
                 self.revoke_guarded_p2p_if_blocked(&network, state);
+            } else {
+                self.hostname_lookup_cache.invalidate();
             }
             true
         })
@@ -717,7 +736,8 @@ mod tests {
         );
         network.egress_route = EgressRoute::StrictInterface;
         let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
-        let mut state = vpn_guard::EgressProbeState::with_forward_dns(Some(&network), vec![]);
+        let mut state =
+            vpn_guard::EgressProbeState::with_hostname_lookup(Some(&network), Default::default());
         let retired = state.binding.dns_for(&binding).unwrap();
 
         state.invalidate();
