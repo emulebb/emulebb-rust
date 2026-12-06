@@ -939,7 +939,7 @@ impl Ed2kTransferRuntime {
                                 .await;
                         }
                         self.clear_delivery_attempt(token, &attempt).await?;
-                        return Ok(());
+                        Ok(())
                     }
                     InstallOutcome::Installed => {
                         #[cfg(test)]
