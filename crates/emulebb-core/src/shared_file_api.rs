@@ -1,4 +1,5 @@
 use super::*;
+use crate::persistence_owner::ignore_rules::IgnoreRuleRequest;
 use crate::shared_file_publication::TrackedPublishPhase;
 use emulebb_ed2k::ed2k_server::{Ed2kOfferFilePublishPhase, Ed2kOfferFilesPublication};
 
@@ -356,56 +357,53 @@ impl EmulebbCore {
         reload_progress_snapshot(self)
     }
 
-    pub fn shared_file_ignores(&self) -> Result<SharedFileIgnores> {
-        let custom = self
-            .metadata_store
-            .shared_file_ignore_patterns()?
-            .into_iter()
-            .map(|pattern| SharedFileIgnorePattern { pattern })
-            .collect();
-        let disabled = self
-            .metadata_store
-            .disabled_shared_default_ignore_rules()?
-            .into_iter()
-            .collect::<HashSet<_>>();
-        Ok(SharedFileIgnores {
-            custom,
-            defaults: shared_file_ignore_rules(&disabled),
-        })
+    pub async fn shared_file_ignores(&self) -> Result<LibraryReply<SharedFileIgnores>> {
+        self.apply_shared_ignore_rule(IgnoreRuleRequest::List).await
     }
 
-    pub async fn add_shared_file_ignore_pattern(&self, pattern: &str) -> Result<SharedFileIgnores> {
+    pub async fn add_shared_file_ignore_pattern(
+        &self,
+        pattern: &str,
+    ) -> Result<LibraryReply<SharedFileIgnores>> {
         crate::shared_directories::validate_shared_file_ignore_pattern(pattern)?;
-        self.metadata_store
-            .add_shared_file_ignore_pattern(pattern)?;
-        self.reload_shared_directories_detached().await?;
-        self.shared_file_ignores()
+        self.apply_shared_ignore_rule(IgnoreRuleRequest::Add(pattern.into()))
+            .await
     }
 
     pub async fn remove_shared_file_ignore_pattern(
         &self,
         pattern: &str,
-    ) -> Result<SharedFileIgnores> {
+    ) -> Result<LibraryReply<SharedFileIgnores>> {
         crate::shared_directories::validate_shared_file_ignore_pattern(pattern)?;
-        self.metadata_store
-            .remove_shared_file_ignore_pattern(pattern)?;
-        self.reload_shared_directories_detached().await?;
-        self.shared_file_ignores()
+        self.apply_shared_ignore_rule(IgnoreRuleRequest::Remove(pattern.into()))
+            .await
     }
 
     pub async fn set_shared_file_ignore_rule_enabled(
         &self,
         rule_key: &str,
         enabled: bool,
-    ) -> Result<SharedFileIgnores> {
+    ) -> Result<LibraryReply<SharedFileIgnores>> {
         ensure!(
             is_shared_file_ignore_rule(rule_key),
             "unknown shared-file ignore rule"
         );
-        self.metadata_store
-            .set_shared_default_ignore_rule_enabled(rule_key, enabled)?;
-        self.reload_shared_directories_detached().await?;
-        self.shared_file_ignores()
+        self.apply_shared_ignore_rule(IgnoreRuleRequest::SetDefault {
+            key: rule_key.into(),
+            enabled,
+        })
+        .await
+    }
+
+    async fn apply_shared_ignore_rule(
+        &self,
+        request: IgnoreRuleRequest,
+    ) -> Result<LibraryReply<SharedFileIgnores>> {
+        Ok(self
+            .persistence_owner
+            .owner(&self.metadata_store, &self.state)?
+            .ignore_rules(self, request)
+            .await?)
     }
 
     /// Create one canonical root without replacing the configured collection.

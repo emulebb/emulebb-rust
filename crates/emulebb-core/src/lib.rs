@@ -343,7 +343,6 @@ pub use shared_directories::{
 };
 use shared_directories::{
     is_shared_file_ignore_rule, load_shared_file_ignore_policy, reload_progress_snapshot,
-    shared_file_ignore_rules,
 };
 
 mod network_status_defaults;

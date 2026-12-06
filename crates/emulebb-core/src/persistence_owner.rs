@@ -25,6 +25,7 @@ pub(crate) use download_create::DownloadCreateCommand;
 mod download_patch;
 mod kad;
 pub(crate) use kad::KadPublishCacheWork;
+pub(crate) mod ignore_rules;
 mod library_metadata;
 mod library_roots;
 mod library_sharing;
@@ -63,6 +64,7 @@ pub enum PersistenceError {
     Worker,
     CommittedAfterWorkerFailure,
     CommittedPublicationFailed,
+    CommittedReplyTooLarge,
     CommitUnknown,
 }
 
@@ -80,9 +82,10 @@ impl std::fmt::Display for PersistenceError {
             Self::CommittedPublicationFailed => {
                 f.write_str("persistence committed but derived publication did not complete")
             }
-            Self::CommitUnknown => {
-                f.write_str("persistence outcome is unknown after a worker failure")
+            Self::CommittedReplyTooLarge => {
+                f.write_str("persistence committed but the response exceeds the payload limit")
             }
+            Self::CommitUnknown => f.write_str("persistence commit outcome is unknown"),
         }
     }
 }
@@ -131,6 +134,7 @@ enum Command {
     SearchTransition(search_transition::Transition),
     SearchRead(search_read::Query),
     LibraryTags(crate::LibraryTagRequest),
+    IgnoreRules(ignore_rules::IgnoreRuleCommand),
     LibrarySharing(library_sharing::SharingCommand),
     LibraryMetadata(library_metadata::MetadataCommand),
     Downloads(download::DownloadCommand),
@@ -163,6 +167,7 @@ enum Response {
     LibraryTags(
         Result<crate::LibraryReply<crate::LibraryTagValue>, emulebb_metadata::LibraryTagError>,
     ),
+    IgnoreRules(Option<crate::LibraryReply<crate::SharedFileIgnores>>),
     LibrarySharing(crate::LibraryReply<Vec<crate::LibrarySharingOutcome>>),
     LibraryMetadata(bool),
     Downloads(crate::DownloadControlBatch),
@@ -384,6 +389,7 @@ enum DbCommand {
         projection: Option<emulebb_metadata::MetadataSearchProjection>,
     },
     LibraryTags(crate::LibraryTagRequest),
+    IgnoreRules(ignore_rules::IgnoreRuleRequest),
     KadLoad,
     KadIdentity,
     KadReplace {
@@ -425,6 +431,7 @@ enum DbResponse {
     Friend(Friend, bool),
     Category(category::CategoryWrite),
     LibraryTags(library_tags::Outcome),
+    IgnoreRules(bool, Option<emulebb_metadata::SharedIgnoreSnapshot>),
     KadLoaded(KadRoutingSnapshot),
     KadIdentity(KadNodeId),
     KadReplaced(Option<i64>),
@@ -720,6 +727,21 @@ impl PersistenceOwner {
                         let _ = response.send(result);
                         continue;
                     }
+                    if matches!(&request.command, DbCommand::IgnoreRules(_)) {
+                        let DbRequest { command, response } = request;
+                        let DbCommand::IgnoreRules(command) = command else { unreachable!() };
+                        let writing = command.writes();
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            ignore_rules::execute(&store, command)
+                        }));
+                        let result = match outcome {
+                            Ok(value) => value.map(|(changed, rules)| DbResponse::IgnoreRules(changed, rules)),
+                            Err(_) if writing => Err(PersistenceError::CommitUnknown),
+                            Err(_) => Err(PersistenceError::Worker),
+                        };
+                        let _ = response.send(result);
+                        continue;
+                    }
                     if matches!(&request.command, DbCommand::Servers(_)) {
                         let DbRequest { command, response } = request;
                         let DbCommand::Servers(command) = command else { unreachable!() };
@@ -873,7 +895,7 @@ impl PersistenceOwner {
                             | DbCommand::SearchCreate(_)
                             | DbCommand::SearchRemove(_)
                             | DbCommand::SearchStop(_)
-                            | DbCommand::ContentObservations { .. } | DbCommand::LibraryTags(_)
+                            | DbCommand::ContentObservations { .. } | DbCommand::LibraryTags(_) | DbCommand::IgnoreRules(_)
                             | DbCommand::Servers(_)
                             | DbCommand::Category(_)
                             | DbCommand::KadLoad
@@ -932,7 +954,7 @@ impl PersistenceOwner {
                             | DbCommand::SearchCreate(_)
                             | DbCommand::SearchRemove(_)
                             | DbCommand::SearchStop(_)
-                            | DbCommand::ContentObservations { .. } | DbCommand::LibraryTags(_)
+                            | DbCommand::ContentObservations { .. } | DbCommand::LibraryTags(_) | DbCommand::IgnoreRules(_)
                             | DbCommand::Servers(_)
                             | DbCommand::Category(_)
                                 | DbCommand::KadLoad
@@ -966,7 +988,7 @@ impl PersistenceOwner {
                             | DbCommand::SearchCreate(_)
                             | DbCommand::SearchRemove(_)
                             | DbCommand::SearchStop(_)
-                            | DbCommand::ContentObservations { .. } | DbCommand::LibraryTags(_)
+                            | DbCommand::ContentObservations { .. } | DbCommand::LibraryTags(_) | DbCommand::IgnoreRules(_)
                             | DbCommand::Servers(_)
                             | DbCommand::Category(_)
                             | DbCommand::KadLoad
@@ -1255,6 +1277,7 @@ impl PersistenceOwner {
             | Command::SearchSessions(_)
             | Command::ContentObservations(_)
             | Command::LibraryTags(_)
+            | Command::IgnoreRules(_)
             | Command::LibrarySharing(_)
             | Command::Servers(_)
             | Command::LibraryMetadata(_)
@@ -1500,6 +1523,15 @@ async fn process(
         )
         .await;
     }
+    if matches!(&request.command, Command::IgnoreRules(_)) {
+        return ignore_rules::process(
+            db,
+            request,
+            #[cfg(test)]
+            publication_gate,
+        )
+        .await;
+    }
     if matches!(&request.command, Command::Category(_)) {
         return category::process(
             state,
@@ -1563,7 +1595,8 @@ async fn process(
             | DbResponse::Friend(..)
             | DbResponse::Servers(..)
             | DbResponse::Category(..)
-            | DbResponse::LibraryTags(..) => Err(PersistenceError::Worker),
+            | DbResponse::LibraryTags(..)
+            | DbResponse::IgnoreRules(..) => Err(PersistenceError::Worker),
         };
     }
     let prepared = {
@@ -1609,6 +1642,7 @@ async fn process(
             | Command::SearchSessions(_)
             | Command::ContentObservations(_)
             | Command::LibraryTags(_)
+            | Command::IgnoreRules(_)
             | Command::LibrarySharing(_)
             | Command::Servers(_)
             | Command::LibraryMetadata(_)

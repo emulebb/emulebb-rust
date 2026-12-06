@@ -115,6 +115,12 @@ mod tests {
                 "PERSISTENCE_COMMITTED",
                 true,
             ),
+            (
+                PersistenceError::CommittedReplyTooLarge,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PERSISTENCE_COMMITTED",
+                true,
+            ),
         ] {
             let response = persistence_error(error.into());
             assert_eq!(response.status(), status);
