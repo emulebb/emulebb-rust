@@ -30,6 +30,7 @@ pub use snapshot::{
 pub const MAX_SAVED_BYTES: usize = 131_072;
 pub const MAX_PATCH_BYTES: usize = 262_144;
 pub const MAX_SNAPSHOT_BYTES: usize = 524_288;
+pub const MAX_DNS_SERVERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -220,7 +221,7 @@ impl Rule {
     fn list_bounds(self) -> Option<(usize, usize)> {
         match self {
             Self::NatBackends => Some((1, NatBackend::ALL.len())),
-            Self::DnsServers => Some((0, 8)),
+            Self::DnsServers => Some((0, MAX_DNS_SERVERS)),
             Self::Ipv4Cidrs => Some((0, 256)),
             _ => None,
         }
@@ -360,6 +361,13 @@ fn issue(
 fn unicast(ip: Ipv4Addr) -> bool {
     !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
 }
+
+/// Accept endpoints that can be used by an interface-bound DNS resolver.
+pub fn is_dns_server_endpoint(endpoint: SocketAddrV4) -> bool {
+    let ip = *endpoint.ip();
+    // WHY: a local DNS stub can forward outside the application's pinned route.
+    unicast(ip) && !ip.is_loopback() && endpoint.port() != 0
+}
 /// Validate that every address in a configured VPN allowlist range is public IPv4.
 pub fn is_public_ipv4_range_only(network: &Ipv4Net) -> bool {
     let non_public = [
@@ -465,7 +473,7 @@ fn validate_field<T: SettingType>(
                         && match rule {
                             Rule::DnsServers => item
                                 .parse::<SocketAddrV4>()
-                                .is_ok_and(|addr| unicast(*addr.ip()) && addr.port() != 0),
+                                .is_ok_and(is_dns_server_endpoint),
                             Rule::Ipv4Cidrs => item.parse::<Ipv4Net>().is_ok_and(|net| {
                                 net.addr() == net.network() && is_public_ipv4_range_only(&net)
                             }),
@@ -487,7 +495,7 @@ fn validate_field<T: SettingType>(
                 Rule::Path => "Path must be nonempty UTF-8 without NUL.",
                 Rule::Ipv4 => "Address must be unicast IPv4.",
                 Rule::DnsServers => {
-                    "Use at most eight distinct unicast IPv4 resolvers with nonzero ports."
+                    "Use at most eight distinct non-loopback unicast IPv4 resolvers with nonzero ports."
                 }
                 Rule::NatBackends => "Select one or two distinct supported NAT backends.",
                 Rule::Ipv4Cidrs => "Use at most 256 distinct canonical public IPv4 CIDRs.",

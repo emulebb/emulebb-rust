@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use emulebb_settings::product::{MAX_DNS_SERVERS, is_dns_server_endpoint};
 use hickory_resolver::{
     Resolver,
     config::{ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig},
@@ -28,7 +29,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::networking::{EgressBinding, EgressRoute};
 
-const MAX_NAMESERVERS: usize = 8;
 const MAX_IN_FLIGHT_LOOKUPS: usize = 16;
 const DNS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -133,14 +133,10 @@ impl BoundDnsResolver {
         nameservers: &[SocketAddrV4],
         runtime_cancel: &CancellationToken,
     ) -> io::Result<Self> {
-        if nameservers.len() > MAX_NAMESERVERS
-            || nameservers.iter().any(|server| {
-                server.port() == 0
-                    || server.ip().is_unspecified()
-                    || server.ip().is_multicast()
-                    || server.ip().is_loopback()
-                    || server.ip().is_broadcast()
-            })
+        if nameservers.len() > MAX_DNS_SERVERS
+            || nameservers
+                .iter()
+                .any(|&server| !is_dns_server_endpoint(server))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -359,14 +355,12 @@ pub fn selected_interface_nameservers(binding: &EgressBinding) -> Vec<SocketAddr
     };
     let mut servers = Vec::new();
     for &address in adapter.dns_servers() {
-        if let std::net::IpAddr::V4(address) = address
-            && !address.is_unspecified()
-            && !address.is_multicast()
-            && !address.is_loopback()
-            && !address.is_broadcast()
-        {
+        if let std::net::IpAddr::V4(address) = address {
             let server = SocketAddrV4::new(address, 53);
-            if !servers.contains(&server) && servers.len() < MAX_NAMESERVERS {
+            if is_dns_server_endpoint(server)
+                && !servers.contains(&server)
+                && servers.len() < MAX_DNS_SERVERS
+            {
                 servers.push(server);
             }
         }

@@ -45,6 +45,30 @@ async fn invalid_whole_candidate_changes_neither_saved_document_nor_runtime() {
 }
 
 #[tokio::test]
+async fn loopback_dns_servers_are_rejected_before_publishing_settings() {
+    let core = core();
+    let saved = core.metadata_store.load_app_settings().unwrap();
+    let effective = core.effective_settings().await.unwrap();
+    let error = core
+        .update_settings(&patch(
+            "1",
+            json!({"network":{"hostnameLookup":{"dnsServers":["127.0.0.11:53"]}}}),
+        ))
+        .await
+        .err()
+        .unwrap();
+    let Some(SettingsMutationError::Invalid(SettingsError::Validation(issues))) =
+        error.downcast_ref::<SettingsMutationError>()
+    else {
+        panic!("unexpected settings error: {error}");
+    };
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].key.as_str(), "network.hostnameLookup.dnsServers");
+    assert_eq!(core.metadata_store.load_app_settings().unwrap(), saved);
+    assert_eq!(core.effective_settings().await.unwrap(), effective);
+}
+
+#[tokio::test]
 async fn concurrent_same_revision_writers_commit_only_one_whole_candidate() {
     let core = core();
     let a = patch(

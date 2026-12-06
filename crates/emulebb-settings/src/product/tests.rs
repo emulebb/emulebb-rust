@@ -232,6 +232,14 @@ fn lists_addresses_controls_and_canonical_cidrs_use_current_typed_rules() {
         ("network.hostnameLookup.dnsServers", json!(["224.0.0.1:53"])),
         (
             "network.hostnameLookup.dnsServers",
+            json!(["127.0.0.11:53"]),
+        ),
+        (
+            "network.hostnameLookup.dnsServers",
+            json!(["192.0.2.1:53", "127.255.255.254:53"]),
+        ),
+        (
+            "network.hostnameLookup.dnsServers",
             json!(["192.0.2.1:53", "192.0.2.1:53"]),
         ),
         (
