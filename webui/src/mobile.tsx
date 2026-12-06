@@ -1,7 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Download, Ellipsis, Search } from "lucide-preact";
-import type { SearchItem } from "./api";
+import type { DownloadSource, SearchItem } from "./api";
 import type { Appearance, AppearancePreference } from "./appearance";
 import { UpdateWarning } from "./components";
 import { formatBytes, formatExactSearchBytes, formatProgress } from "./format";
@@ -10,7 +10,9 @@ import { searchDownloadKey, searchDownloadOutcomeLabels } from "./searchDownload
 import { pathForRoute, type AppRoute, type Tab } from "./routes";
 import {
   DownloadStateLabel,
+  DownloadEvidence,
   SourceCountPair,
+  downloadDiscoveryLabel,
   normalizeSearchQuery,
   queueSearchResult,
   searchQueryValidationError,
@@ -201,6 +203,13 @@ export function MobileDownloads(props: DownloadsViewProps) {
         {downloads.details.category && <span>Category: {downloads.details.category}</span>}
         {downloads.details.delivery?.path && <span>File: {downloads.details.delivery.path}</span>}
         {downloads.details.failure && <span>{downloads.details.failure.message}</span>}
+        <DownloadEvidence<DownloadSource> key={selectedId} path={`downloads/${selectedId}/sources`}
+          label="Sources" client={props.client} refreshGeneration={props.refreshGeneration}
+          render={(sources) => sources.length === 0 ? <p>No sources for this download.</p>
+            : <ul class="phone-list">{sources.map((source) => <li key={`${source.clientId}:${source.address}:${source.port}`}>
+              <strong>{source.userName ?? source.clientId}</strong>
+              <div>Discovered via {downloadDiscoveryLabel(source)}</div>
+            </li>)}</ul>} />
         <button type="button" onClick={() => {
           if (downloads.details) downloads.remove(downloads.details, false);
         }}>Remove from list</button>

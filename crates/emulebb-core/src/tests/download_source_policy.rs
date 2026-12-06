@@ -332,6 +332,7 @@ async fn named_server_callback_refusal_advances_only_the_matching_download() {
                         buddy_endpoint: None,
                         source_udp_port: None,
                     },
+                    Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
                 )
                 .await
                 .unwrap();
@@ -612,7 +613,11 @@ async fn callback_preparation_dispatches_udp_routes_without_hydration_or_udp_rea
     source.obfuscation_options = None;
     source.user_hash = Some([0x54; 16]);
     core.ed2k_transfers
-        .remember_discovered_source(token, &source)
+        .remember_discovered_source(
+            token,
+            &source,
+            Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
+        )
         .await
         .unwrap();
     let saved = core
@@ -1791,9 +1796,13 @@ async fn remembered_endpoint_pages_do_not_hydrate_jobs_or_cross_generations() {
     let sources: Vec<_> = (1..=300)
         .map(|port| direct_test_source(hash, Ipv4Addr::new(192, 0, 2, 37), port))
         .collect();
-    core.remember_ed2k_sources(job.token, &sources)
-        .await
-        .unwrap();
+    core.remember_ed2k_sources(
+        job.token,
+        &sources,
+        Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
+    )
+    .await
+    .unwrap();
     // A large description must not truncate the fixed-size endpoint pages.
     core.ed2k_transfers
         .remember_source_file_description(
@@ -1845,9 +1854,13 @@ async fn remembered_endpoint_pages_do_not_hydrate_jobs_or_cross_generations() {
     assert!(stale.is_empty());
     let late_source = direct_test_source(hash, Ipv4Addr::new(192, 0, 2, 38), 301);
     assert!(
-        core.remember_ed2k_sources(job.token, &[late_source])
-            .await
-            .is_err()
+        core.remember_ed2k_sources(
+            job.token,
+            &[late_source],
+            Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp)
+        )
+        .await
+        .is_err()
     );
     let current = core
         .ed2k_transfers

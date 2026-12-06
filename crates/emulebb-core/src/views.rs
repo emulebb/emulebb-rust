@@ -204,6 +204,7 @@ pub(crate) fn download_source_from_record(
         .collect();
     DownloadSource {
         client_id,
+        discovery_source: entry.discovery_source,
         hash: hash.to_owned(),
         endpoint: endpoint.clone(),
         connect_options: source.connect_options,

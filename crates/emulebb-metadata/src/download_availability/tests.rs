@@ -326,6 +326,7 @@ fn initial_peers_are_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
     let store = MetadataStore::in_memory().unwrap();
     let epoch = std::sync::atomic::AtomicU64::new(0);
     let peers = MetadataDownloadInitialPeers {
+        discovery_source: None,
         sources: vec![MetadataTransferSource {
             ip: "192.0.2.1".into(),
             tcp_port: 4662,

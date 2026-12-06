@@ -983,6 +983,7 @@ mod tests {
         let (release, gate) = std::sync::mpsc::channel();
         registry.install_publication_gate(reached, gate);
         let peers = MetadataDownloadInitialPeers {
+            discovery_source: None,
             sources: vec![emulebb_metadata::MetadataTransferSource {
                 ip: "192.0.2.9".into(),
                 tcp_port: 4662,

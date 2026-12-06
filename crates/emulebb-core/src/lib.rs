@@ -2544,6 +2544,12 @@ impl EmulebbCore {
         let cancel = CancellationToken::new();
         let config = self.effective_ed2k_config(&network.ed2k).await;
         let mut sources = Vec::new();
+        let mut discovery = HashMap::new();
+        let mut remember_discovery = |reported: &[Ed2kFoundSource], mechanism| {
+            for source in reported {
+                discovery.entry(source.identity_key()).or_insert(mechanism);
+            }
+        };
         let background_search = self.connected_ed2k_search_session().await;
         let preferred_endpoint = background_search
             .as_ref()
@@ -2606,11 +2612,19 @@ impl EmulebbCore {
                                     source_count_after,
                                 );
                                 if result_hash != file_hash {
-                                    self.remember_ed2k_sources(batch_transfer.token, &results)
-                                        .await?;
+                                    self.remember_ed2k_sources(
+                                        batch_transfer.token,
+                                        &results,
+                                        Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
+                                    )
+                                    .await?;
                                 }
                             }
                             if result_hash == file_hash {
+                                remember_discovery(
+                                    &results,
+                                    emulebb_metadata::DownloadDiscoverySource::ServerTcp,
+                                );
                                 merge_download_sources(&mut sources, results);
                             }
                         }
@@ -2709,11 +2723,16 @@ impl EmulebbCore {
                                         self.remember_ed2k_sources(
                                             batch_transfer.token,
                                             &result.sources,
+                                            Some(emulebb_metadata::DownloadDiscoverySource::ServerUdp),
                                         )
                                         .await?;
                                     }
                                 }
                                 if result_hash == file_hash {
+                                    remember_discovery(
+                                        &result.sources,
+                                        emulebb_metadata::DownloadDiscoverySource::ServerUdp,
+                                    );
                                     merge_download_sources(&mut sources, result.sources);
                                 }
                             }
@@ -2743,6 +2762,7 @@ impl EmulebbCore {
             let existing_source_count = sources.len();
             let kad_sources = collect_kad_ed2k_sources(&dht, file_hash, file_size, timeout).await;
             let kad_source_count = kad_sources.len();
+            remember_discovery(&kad_sources, emulebb_metadata::DownloadDiscoverySource::Kad);
             merge_download_sources(&mut sources, kad_sources);
             tracing::debug!(
                 "ED2K Kad source supplement completed file_hash={} existing_source_count={} kad_source_count={} aggregated_source_count={}",
@@ -2797,7 +2817,12 @@ impl EmulebbCore {
             !acquire_ban_store.is_banned(Some(source.ip), source.user_hash.as_ref())
         });
         for source in &sources {
-            self.remember_ed2k_sources(transfer.token, std::slice::from_ref(source))
+            self.ed2k_transfers
+                .remember_discovered_source(
+                    transfer.token,
+                    source,
+                    discovery.get(&source.identity_key()).copied(),
+                )
                 .await?;
         }
         Ok(sources)
@@ -2807,10 +2832,11 @@ impl EmulebbCore {
         &self,
         token: emulebb_metadata::JobToken,
         sources: &[Ed2kFoundSource],
+        discovery_source: Option<emulebb_metadata::DownloadDiscoverySource>,
     ) -> Result<()> {
         for source in sources {
             self.ed2k_transfers
-                .remember_discovered_source(token, source)
+                .remember_discovered_source(token, source, discovery_source)
                 .await?;
         }
         Ok(())

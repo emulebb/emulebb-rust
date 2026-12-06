@@ -1,6 +1,81 @@
 use super::*;
 
 #[test]
+fn discovery_source_is_job_scoped_and_survives_later_route_information() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("metadata.sqlite");
+    let store = MetadataStore::open(&path).unwrap();
+    let first = job(&store);
+    let second = store
+        .admit_download_job(&crate::DownloadJobRequest {
+            file_hash: "46".repeat(16),
+            display_name: "other.bin".into(),
+            expected_size_bytes: Some(16),
+            category_id: None,
+            intent: crate::DownloadIntent::Started,
+            piece_size: 16,
+        })
+        .unwrap()
+        .job;
+    let peer = source(8, String::new());
+    store
+        .apply_download_peer_delta(
+            first.token,
+            &MetadataDownloadPeerDelta::Source {
+                source: peer.clone(),
+                description_only: false,
+            },
+        )
+        .unwrap();
+    for (job, mechanism, route) in [
+        (first.token, DownloadDiscoverySource::Kad, None),
+        (second.token, DownloadDiscoverySource::SourceExchange, None),
+        (
+            first.token,
+            DownloadDiscoverySource::ServerTcp,
+            Some(MetadataDownloadSourceRoute::DirectWithServer(
+                "203.0.113.1:4661".parse().unwrap(),
+            )),
+        ),
+    ] {
+        store
+            .apply_download_peer_delta(
+                job,
+                &MetadataDownloadPeerDelta::DiscoveredSource {
+                    source: peer.clone(),
+                    route,
+                    discovery_source: Some(mechanism),
+                },
+            )
+            .unwrap();
+    }
+    drop(store);
+
+    let reopened = MetadataStore::open(&path).unwrap();
+    let first_rows = reopened
+        .download_job_sources_after(first.token, 0, 10)
+        .unwrap();
+    let second_rows = reopened
+        .download_job_sources_after(second.token, 0, 10)
+        .unwrap();
+    assert_eq!(first_rows.len(), 1);
+    assert_eq!(second_rows.len(), 1);
+    assert_eq!(
+        first_rows[0].discovery_source,
+        Some(DownloadDiscoverySource::Kad)
+    );
+    assert!(matches!(
+        first_rows[0].route,
+        Some(MetadataDownloadSourceRoute::DirectWithServer(_))
+    ));
+    assert_eq!(
+        second_rows[0].discovery_source,
+        Some(DownloadDiscoverySource::SourceExchange)
+    );
+    assert_eq!(second_rows[0].route, None);
+}
+
+#[test]
 fn server_low_id_rows_are_scoped_by_server_and_keep_the_latest_port() {
     let store = MetadataStore::in_memory().unwrap();
     let current = job(&store);
@@ -16,9 +91,10 @@ fn server_low_id_rows_are_scoped_by_server_and_keep_the_latest_port() {
         store
             .apply_download_peer_delta(
                 current.token,
-                &MetadataDownloadPeerDelta::RoutedSource {
+                &MetadataDownloadPeerDelta::DiscoveredSource {
                     source: candidate.clone(),
-                    route,
+                    route: Some(route),
+                    discovery_source: Some(DownloadDiscoverySource::ServerTcp),
                 },
             )
             .unwrap();
@@ -36,9 +112,10 @@ fn server_low_id_rows_are_scoped_by_server_and_keep_the_latest_port() {
     store
         .apply_download_peer_delta(
             current.token,
-            &MetadataDownloadPeerDelta::RoutedSource {
+            &MetadataDownloadPeerDelta::DiscoveredSource {
                 source: candidate,
-                route: callback(server_a),
+                route: Some(callback(server_a)),
+                discovery_source: Some(DownloadDiscoverySource::SourceExchange),
             },
         )
         .unwrap();
@@ -56,6 +133,13 @@ fn server_low_id_rows_are_scoped_by_server_and_keep_the_latest_port() {
     assert_eq!(callbacks[0].tcp_port, 4663);
     assert_eq!(callbacks[1].route, Some(callback(server_b)));
     assert_eq!(callbacks[1].tcp_port, 4662);
+    let rows = store
+        .download_job_sources_after(current.token, 0, 10)
+        .unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| row.discovery_source == Some(DownloadDiscoverySource::ServerTcp))
+    );
 }
 
 #[test]

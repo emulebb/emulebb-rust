@@ -22,6 +22,7 @@ fn object_keys(value: &Value) -> BTreeSet<String> {
 fn populated_download_source() -> DownloadSource {
     DownloadSource {
         client_id: "0102030405060708090a0b0c0d0e0f10".to_string(),
+        discovery_source: Some(emulebb_metadata::DownloadDiscoverySource::ServerUdp),
         // Internal-only fields that must never leak into the contract JSON.
         hash: "00112233445566778899aabbccddeeff".to_string(),
         ip: "192.0.2.10".to_string(),
@@ -60,6 +61,7 @@ fn download_source_serializes_only_contract_keys() {
 
     let expected: BTreeSet<String> = [
         "clientId",
+        "discoverySource",
         "userName",
         "userHash",
         "address",
@@ -82,6 +84,13 @@ fn download_source_serializes_only_contract_keys() {
     .map(|s| s.to_string())
     .collect();
     assert_eq!(keys, expected, "DownloadSource emitted non-contract keys");
+    assert_eq!(value["discoverySource"], "serverUdp");
+    let mut unknown = populated_download_source();
+    unknown.discovery_source = None;
+    assert_eq!(
+        serde_json::to_value(unknown).unwrap()["discoverySource"],
+        Value::Null
+    );
 
     // The six internal-only fields must be absent.
     for forbidden in ["hash", "ip", "tcpPort", "endpoint", "banned", "status"] {

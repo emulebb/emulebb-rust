@@ -10,9 +10,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{
-    JobToken, MetadataDownloadPeerDelta, MetadataDownloadSourceRoute, MetadataLocalShareEntry,
-    MetadataSharedFilePage, MetadataSharedFileQuery, MetadataVerifiedLocalContent,
-    NativeFileFingerprint,
+    DownloadDiscoverySource, JobToken, MetadataDownloadPeerDelta, MetadataDownloadSourceRoute,
+    MetadataLocalShareEntry, MetadataSharedFilePage, MetadataSharedFileQuery,
+    MetadataVerifiedLocalContent, NativeFileFingerprint,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -455,6 +455,7 @@ impl Ed2kTransferRuntime {
         &self,
         token: JobToken,
         source: &Ed2kFoundSource,
+        discovery_source: Option<DownloadDiscoverySource>,
     ) -> Result<()> {
         if source.tcp_port == 0 {
             return Ok(());
@@ -490,18 +491,15 @@ impl Ed2kTransferRuntime {
             file_comment: String::new(),
             file_rating: 0,
         };
-        if let Some(route) = route {
-            self.apply_peer_delta(
-                token,
-                MetadataDownloadPeerDelta::RoutedSource {
-                    source: source_to_metadata(source),
-                    route,
-                },
-            )
-            .await?;
-        } else {
-            self.remember_source(token, source).await?;
-        }
+        self.apply_peer_delta(
+            token,
+            MetadataDownloadPeerDelta::DiscoveredSource {
+                source: source_to_metadata(source),
+                route,
+                discovery_source,
+            },
+        )
+        .await?;
         Ok(())
     }
 

@@ -1152,6 +1152,7 @@ pub struct IpFilterStatus {
 #[serde(rename_all = "camelCase")]
 pub struct DownloadSource {
     pub client_id: String,
+    pub discovery_source: Option<emulebb_metadata::DownloadDiscoverySource>,
     // Internal source identifiers and connection options are omitted from the
     // eMuleBB `DownloadSource` contract. The peer is conveyed via `address`.
     #[serde(skip_serializing)]

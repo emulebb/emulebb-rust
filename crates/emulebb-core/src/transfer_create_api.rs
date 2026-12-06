@@ -1,8 +1,8 @@
 use super::*;
 use emulebb_ed2k::ed2k_transfer::RetainedRead;
 use emulebb_metadata::{
-    DownloadJobRequest, MetadataDownloadInitialPeers, MetadataTransferFileNameObservation,
-    MetadataTransferSource,
+    DownloadDiscoverySource, DownloadJobRequest, MetadataDownloadInitialPeers,
+    MetadataTransferFileNameObservation, MetadataTransferSource,
 };
 
 /// Prepared content and peer evidence; no execution state or storage is allocated.
@@ -38,6 +38,7 @@ impl EmulebbCore {
             } => (hash, name, size_bytes, None, Vec::new()),
         };
         let peers = MetadataDownloadInitialPeers {
+            discovery_source: Some(DownloadDiscoverySource::FileLink),
             sources: sources.into_iter().map(initial_source).collect(),
             observations: Vec::new(),
         };
@@ -129,6 +130,7 @@ impl EmulebbCore {
                 size: seed.size_bytes,
                 aich: None,
                 peers: MetadataDownloadInitialPeers {
+                    discovery_source: Some(DownloadDiscoverySource::SearchResult),
                     sources,
                     observations,
                 },

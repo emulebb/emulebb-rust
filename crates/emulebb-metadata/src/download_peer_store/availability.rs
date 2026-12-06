@@ -68,7 +68,7 @@ pub(super) fn store(
         geometry == Some((i64::try_from(size)?, i64::try_from(parts.len())?)),
         "peer availability contradicts job geometry"
     );
-    let source_changed = upsert_source(tx, token, source, false, None)?;
+    let source_changed = upsert_source(tx, token, source, false, None, None)?;
     let Some(user) = decode_source_user_hash(source.user_hash.as_deref())? else {
         // An anonymous socket can supply its own blocks and keep an endpoint
         // hint. Its bitmap is not evidence about a distinct durable reporter.

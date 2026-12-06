@@ -195,7 +195,10 @@ export type DownloadEvent = {
   | { type: "sync.reset"; reason: "initial" | "reconnect" | "lagged" | "epoch-changed"; missed?: number }
 );
 
+export type DownloadDiscoverySource = "serverTcp" | "serverUdp" | "kad" | "sourceExchange" | "searchResult" | "fileLink";
+
 export type DownloadSource = {
+  discoverySource: DownloadDiscoverySource | null;
   clientId?: string;
   userName?: string;
   userHash?: string | null;

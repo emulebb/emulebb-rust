@@ -61,11 +61,11 @@ pub use download_job_model::{
     JobToken,
 };
 pub use download_peer_store::{
-    MetadataDownloadAvailabilityQuery, MetadataDownloadCommentEntry, MetadataDownloadCommentPage,
-    MetadataDownloadInitialPeers, MetadataDownloadNameEntry, MetadataDownloadPeerChange,
-    MetadataDownloadPeerDelta, MetadataDownloadScarcityQuery, MetadataDownloadSourceAvailability,
-    MetadataDownloadSourceEndpoint, MetadataDownloadSourceEntry, MetadataDownloadSourceRoute,
-    MetadataDownloadSourceSelector,
+    DownloadDiscoverySource, MetadataDownloadAvailabilityQuery, MetadataDownloadCommentEntry,
+    MetadataDownloadCommentPage, MetadataDownloadInitialPeers, MetadataDownloadNameEntry,
+    MetadataDownloadPeerChange, MetadataDownloadPeerDelta, MetadataDownloadScarcityQuery,
+    MetadataDownloadSourceAvailability, MetadataDownloadSourceEndpoint,
+    MetadataDownloadSourceEntry, MetadataDownloadSourceRoute, MetadataDownloadSourceSelector,
 };
 mod identity_model;
 mod identity_store;

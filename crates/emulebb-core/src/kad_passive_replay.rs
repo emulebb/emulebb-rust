@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::Result;
-use emulebb_ed2k::ed2k_transfer::{Ed2kSourceHint, Ed2kTransferRuntime};
+use emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime;
 use emulebb_index::{
     FileIndex, IndexedFile, ScheduledSnoopRequest, SnoopQueue, SnoopQueueFamilyCounts,
 };
@@ -286,15 +286,14 @@ pub(crate) async fn remember_passive_source_results(
         if !source.is_direct_dialable() {
             continue;
         }
-        let hint = Ed2kSourceHint {
-            ip: source.ip.to_string(),
-            tcp_port: source.tcp_port,
-            user_hash: source.user_hash.map(hex::encode),
-            connect_options: source.obfuscation_options,
-            file_comment: String::new(),
-            file_rating: 0,
-        };
-        if let Err(error) = transfer_runtime.remember_source(token, hint).await {
+        if let Err(error) = transfer_runtime
+            .remember_discovered_source(
+                token,
+                &source,
+                Some(emulebb_metadata::DownloadDiscoverySource::Kad),
+            )
+            .await
+        {
             tracing::debug!(
                 file_hash = %result.file_hash,
                 source = %SocketAddr::new(IpAddr::V4(result.ip), result.tcp_port),

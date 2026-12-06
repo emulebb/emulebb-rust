@@ -1179,7 +1179,7 @@ mod tests {
         metadata
             .apply_download_peer_delta(
                 job.token,
-                &MetadataDownloadPeerDelta::RoutedSource {
+                &MetadataDownloadPeerDelta::DiscoveredSource {
                     source: MetadataTransferSource {
                         ip: "203.0.113.9".to_owned(),
                         tcp_port: 4662,
@@ -1188,7 +1188,8 @@ mod tests {
                         file_comment: String::new(),
                         file_rating: 0,
                     },
-                    route: MetadataDownloadSourceRoute::DirectWithServer(server),
+                    route: Some(MetadataDownloadSourceRoute::DirectWithServer(server)),
+                    discovery_source: Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
                 },
             )
             .unwrap();

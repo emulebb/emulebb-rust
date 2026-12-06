@@ -4,6 +4,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use crate::{JobToken, MetadataStore, MetadataTransferFileNameObservation, MetadataTransferSource};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 
 mod availability;
 mod useful;
@@ -25,9 +26,10 @@ pub enum MetadataDownloadPeerDelta {
         source: MetadataTransferSource,
         description_only: bool,
     },
-    RoutedSource {
+    DiscoveredSource {
         source: MetadataTransferSource,
-        route: MetadataDownloadSourceRoute,
+        route: Option<MetadataDownloadSourceRoute>,
+        discovery_source: Option<DownloadDiscoverySource>,
     },
     ObserveName {
         observation: MetadataTransferFileNameObservation,
@@ -49,6 +51,7 @@ pub struct MetadataDownloadSourceEntry {
     pub id: i64,
     pub source: MetadataTransferSource,
     pub route: Option<MetadataDownloadSourceRoute>,
+    pub discovery_source: Option<DownloadDiscoverySource>,
     pub reported_file_names: Vec<MetadataTransferFileNameObservation>,
     pub reported_file_names_has_more: bool,
 }
@@ -89,6 +92,35 @@ pub enum MetadataDownloadSourceRoute {
         client_id: u32,
         server: SocketAddrV4,
     },
+}
+
+/// First known discovery mechanism for a source within one download job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum DownloadDiscoverySource {
+    ServerTcp = 1,
+    ServerUdp = 2,
+    Kad = 3,
+    SourceExchange = 4,
+    SearchResult = 5,
+    FileLink = 6,
+}
+
+impl TryFrom<u8> for DownloadDiscoverySource {
+    type Error = anyhow::Error;
+
+    fn try_from(value: u8) -> Result<Self> {
+        Ok(match value {
+            1 => Self::ServerTcp,
+            2 => Self::ServerUdp,
+            3 => Self::Kad,
+            4 => Self::SourceExchange,
+            5 => Self::SearchResult,
+            6 => Self::FileLink,
+            _ => anyhow::bail!("invalid stored download source discovery mechanism"),
+        })
+    }
 }
 
 fn download_source_route(
@@ -291,6 +323,7 @@ fn observation_bytes(value: &MetadataTransferFileNameObservation) -> Result<usiz
 /// Duplicate admission never modifies the existing job's peer state.
 #[derive(Debug, Clone, Default)]
 pub struct MetadataDownloadInitialPeers {
+    pub discovery_source: Option<DownloadDiscoverySource>,
     pub sources: Vec<MetadataTransferSource>,
     pub observations: Vec<MetadataTransferFileNameObservation>,
 }
@@ -319,7 +352,7 @@ impl MetadataDownloadInitialPeers {
     }
     pub(crate) fn insert(&self, conn: &Connection, token: JobToken) -> Result<()> {
         for source in &self.sources {
-            upsert_source(conn, token, source, false, None)?;
+            upsert_source(conn, token, source, false, None, self.discovery_source)?;
         }
         for observation in &self.observations {
             insert_observation(conn, token, observation)?;
@@ -349,7 +382,7 @@ impl MetadataDownloadPeerDelta {
                 );
                 source_bytes(source)? + available_parts.capacity() + 128
             }
-            Self::Source { source, .. } | Self::RoutedSource { source, .. } => {
+            Self::Source { source, .. } | Self::DiscoveredSource { source, .. } => {
                 source_bytes(source)?
             }
             Self::ObserveName {
@@ -377,6 +410,7 @@ fn upsert_source(
     source: &MetadataTransferSource,
     description: bool,
     route: Option<MetadataDownloadSourceRoute>,
+    discovery_source: Option<DownloadDiscoverySource>,
 ) -> Result<bool> {
     let hash = decode_source_user_hash(source.user_hash.as_deref())?;
     let now = crate::store::unix_s();
@@ -405,20 +439,21 @@ fn upsert_source(
         None => (None, None),
     };
     Ok(conn.execute("INSERT INTO download_job_sources(job_id,ip,tcp_port,user_hash,connect_options,file_comment,file_rating,first_seen_at_s,last_seen_at_s,
-            low_client_id,server_ip,server_port)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10,?11)
+            low_client_id,server_ip,server_port,discovery_source)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10,?11,?12)
         ON CONFLICT DO UPDATE SET
             tcp_port=excluded.tcp_port,
             server_ip=coalesce(excluded.server_ip,download_job_sources.server_ip),
             server_port=coalesce(excluded.server_port,download_job_sources.server_port),
             user_hash=coalesce(excluded.user_hash,download_job_sources.user_hash),
             connect_options=coalesce(excluded.connect_options,download_job_sources.connect_options),
+            discovery_source=coalesce(download_job_sources.discovery_source,excluded.discovery_source),
             file_comment=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0 THEN excluded.file_comment ELSE download_job_sources.file_comment END,
             file_rating=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0 THEN excluded.file_rating ELSE download_job_sources.file_rating END,
             last_seen_at_s=excluded.last_seen_at_s",
         params![token.job_id, source.ip, source.tcp_port, hash, source.connect_options, source.file_comment,
             source.file_rating, now, low_client_id, server.map(|addr| u32::from(*addr.ip())),
-            server.map(|addr| addr.port())])? != 0)
+            server.map(|addr| addr.port()), discovery_source.map(|source| source as u8)])? != 0)
 }
 
 fn insert_observation(
@@ -481,16 +516,18 @@ impl MetadataStore {
             MetadataDownloadPeerDelta::Source {
                 source,
                 description_only,
-            } => upsert_source(&tx, token, source, *description_only, None)?,
-            MetadataDownloadPeerDelta::RoutedSource { source, route } => {
-                upsert_source(&tx, token, source, false, Some(*route))?
-            }
+            } => upsert_source(&tx, token, source, *description_only, None, None)?,
+            MetadataDownloadPeerDelta::DiscoveredSource {
+                source,
+                route,
+                discovery_source,
+            } => upsert_source(&tx, token, source, false, *route, *discovery_source)?,
             MetadataDownloadPeerDelta::ObserveName {
                 observation: value,
                 source,
             } => {
                 if let Some(source) = source {
-                    upsert_source(&tx, token, source, false, None)?;
+                    upsert_source(&tx, token, source, false, None, None)?;
                 }
                 insert_observation(&tx, token, value)?;
                 true
@@ -711,7 +748,7 @@ impl MetadataStore {
         };
         let sql = format!(
             "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.connect_options,s.file_comment,s.file_rating,
-                    s.low_client_id,s.server_ip,s.server_port
+                    s.low_client_id,s.server_ip,s.server_port,s.discovery_source
             FROM download_job_sources s INDEXED BY {index} JOIN download_jobs j ON j.id=s.job_id
             WHERE s.job_id=?1 AND s.id>?2 AND j.execution_generation=?3 AND j.removed_at_s IS NULL
             {predicate} ORDER BY s.id LIMIT ?4"
@@ -757,6 +794,10 @@ impl MetadataStore {
                 id: row.get(0)?,
                 source,
                 route: download_source_route(row, 7)?,
+                discovery_source: row
+                    .get::<_, Option<u8>>(10)?
+                    .map(DownloadDiscoverySource::try_from)
+                    .transpose()?,
                 reported_file_names,
                 reported_file_names_has_more,
             });

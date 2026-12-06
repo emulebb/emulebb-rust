@@ -1951,6 +1951,7 @@ async fn remember_source_exchange_sources(
                     buddy_endpoint: None,
                     source_udp_port: None,
                 },
+                Some(emulebb_metadata::DownloadDiscoverySource::SourceExchange),
             )
             .await?;
     }

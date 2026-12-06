@@ -896,6 +896,7 @@ CREATE TABLE download_job_sources (
     server_ip INTEGER CHECK(server_ip BETWEEN 1 AND 4294967295),
     server_port INTEGER CHECK(server_port BETWEEN 1 AND 65535),
     user_hash BLOB CHECK(user_hash IS NULL OR (length(user_hash) = 16 AND user_hash <> zeroblob(16))),
+    discovery_source INTEGER CHECK(discovery_source IS NULL OR discovery_source BETWEEN 1 AND 6),
     connect_options INTEGER CHECK(connect_options IS NULL OR connect_options BETWEEN 0 AND 255),
     file_comment TEXT NOT NULL DEFAULT '',
     file_rating INTEGER NOT NULL DEFAULT 0 CHECK(file_rating BETWEEN 0 AND 255),
