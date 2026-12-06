@@ -1,8 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
 
-use chrono::{DateTime, TimeDelta, Utc};
 use emulebb_kad_proto::{NodeId, SearchKeyReq, SearchNotesReq, SearchSourceReq};
+use time::{OffsetDateTime, SignedDuration};
 
 use crate::{SnoopEntry, SnoopQueueConfig};
 
@@ -12,8 +12,8 @@ pub struct SnoopQueue {
     config: SnoopQueueConfig,
     entries: HashMap<String, SnoopEntry>,
     replay_feedback: HashMap<String, ReplayFeedback>,
-    recent_general_drains: VecDeque<DateTime<Utc>>,
-    recent_source_drains: VecDeque<DateTime<Utc>>,
+    recent_general_drains: VecDeque<OffsetDateTime>,
+    recent_source_drains: VecDeque<OffsetDateTime>,
 }
 
 /// Outcome of recording one harvested search shape.
@@ -49,14 +49,14 @@ pub struct ScheduledSnoopRequest<Request> {
 struct ReplayFeedback {
     zero_result_streak: u32,
     last_result_count: u32,
-    last_outcome_at: Option<DateTime<Utc>>,
+    last_outcome_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct ReplayCandidate<Request> {
     scheduled: ScheduledSnoopRequest<Request>,
     hit_count: u32,
-    last_seen: DateTime<Utc>,
+    last_seen: OffsetDateTime,
     zero_result_streak: u32,
     last_result_count: u32,
     observed_after_outcome: bool,
@@ -134,7 +134,7 @@ impl SnoopQueue {
     /// Selects the next keyword request eligible for passive drain and marks it as drained.
     pub fn select_next_keyword_request(
         &mut self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Option<ScheduledSnoopRequest<SearchKeyReq>> {
         let family = SnoopFamily::Keyword;
         self.prune_recent_drains(now, family);
@@ -200,7 +200,7 @@ impl SnoopQueue {
     /// Selects the next source request eligible for passive drain and marks it as drained.
     pub fn select_next_source_request(
         &mut self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Option<ScheduledSnoopRequest<SearchSourceReq>> {
         let family = SnoopFamily::Source;
         self.prune_recent_drains(now, family);
@@ -261,7 +261,7 @@ impl SnoopQueue {
     /// Selects the next notes request eligible for passive drain and marks it as drained.
     pub fn select_next_notes_request(
         &mut self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Option<ScheduledSnoopRequest<SearchNotesReq>> {
         let family = SnoopFamily::Notes;
         self.prune_recent_drains(now, family);
@@ -328,7 +328,7 @@ impl SnoopQueue {
     pub fn record_replay_outcome(
         &mut self,
         logical_key: &str,
-        completed_at: DateTime<Utc>,
+        completed_at: OffsetDateTime,
         result_count: usize,
     ) {
         if result_count > 0 {
@@ -381,8 +381,8 @@ impl SnoopQueue {
         (true, 1)
     }
 
-    fn prune_recent_drains(&mut self, now: DateTime<Utc>, family: SnoopFamily) {
-        let cutoff = now - TimeDelta::minutes(10);
+    fn prune_recent_drains(&mut self, now: OffsetDateTime, family: SnoopFamily) {
+        let cutoff = now - SignedDuration::minutes(10);
         let recent_drains = self.recent_drains_mut(family);
         while recent_drains
             .front()
@@ -420,7 +420,7 @@ impl SnoopQueue {
         }
     }
 
-    fn recent_drains_mut(&mut self, family: SnoopFamily) -> &mut VecDeque<DateTime<Utc>> {
+    fn recent_drains_mut(&mut self, family: SnoopFamily) -> &mut VecDeque<OffsetDateTime> {
         match family {
             SnoopFamily::Keyword | SnoopFamily::Notes => &mut self.recent_general_drains,
             SnoopFamily::Source => &mut self.recent_source_drains,
@@ -500,8 +500,8 @@ fn notes_request(entry: &SnoopEntry) -> Option<SearchNotesReq> {
     })
 }
 
-fn seconds(value: u64) -> TimeDelta {
-    TimeDelta::seconds(i64::try_from(value).unwrap_or(i64::MAX))
+fn seconds(value: u64) -> SignedDuration {
+    SignedDuration::seconds(i64::try_from(value).unwrap_or(i64::MAX))
 }
 
 fn decode_hex_bytes(value: &str) -> Result<Vec<u8>, ()> {
@@ -590,12 +590,12 @@ fn notes_candidate_cmp(
 }
 
 fn replay_cooldown_cutoff(
-    default_cutoff: DateTime<Utc>,
-    now: DateTime<Utc>,
+    default_cutoff: OffsetDateTime,
+    now: OffsetDateTime,
     drain_cooldown_secs: u64,
     entry: &SnoopEntry,
     feedback: ReplayFeedback,
-) -> DateTime<Utc> {
+) -> OffsetDateTime {
     let Some(last_outcome_at) = feedback.last_outcome_at else {
         return default_cutoff;
     };

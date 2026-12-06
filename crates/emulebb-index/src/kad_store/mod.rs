@@ -6,12 +6,12 @@
 
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
-use chrono::{DateTime, Utc};
 use emulebb_kad_proto::{
     Ed2kHash, NodeId, PublishEntry, SearchKeyReq, SearchNotesReq, SearchRes, SearchResultEntry,
     SearchSourceReq, Tag,
 };
 use emulebb_metadata::{MetadataKadPublishChange, MetadataKadPublishKey};
+use time::OffsetDateTime;
 
 use crate::kad_publish_snapshot::{
     metadata_keyword_publish, metadata_note_publish, metadata_source_publish,
@@ -186,7 +186,7 @@ impl KadLocalStore {
         target: NodeId,
         entries: &[PublishEntry],
         publisher_ip: Ipv4Addr,
-        observed_at: DateTime<Utc>,
+        observed_at: OffsetDateTime,
     ) -> u8 {
         let mut load = 0;
         if !self.config.enabled {
@@ -254,7 +254,7 @@ impl KadLocalStore {
         }
     }
 
-    fn purge_expired_keywords(&mut self, now: DateTime<Utc>, record_changes: bool) {
+    fn purge_expired_keywords(&mut self, now: OffsetDateTime, record_changes: bool) {
         let tracker = &mut self.keyword_tracker;
         self.keyword_entries
             .purge_expired(self.config.keyword_ttl, now, |key| {
@@ -266,7 +266,7 @@ impl KadLocalStore {
         self.prune_expired_keyword_publishers(now, record_changes);
     }
 
-    fn prune_expired_keyword_publishers(&mut self, now: DateTime<Utc>, record_changes: bool) {
+    fn prune_expired_keyword_publishers(&mut self, now: OffsetDateTime, record_changes: bool) {
         self.keyword_tracker
             .prune_expired(self.config.keyword_ttl, now, |key, tracker| {
                 if record_changes && let Some(entry) = self.keyword_entries.get(key) {
@@ -283,7 +283,7 @@ impl KadLocalStore {
         source_ip: Ipv4Addr,
         source_udp_port: u16,
         tags: &[Tag],
-        observed_at: DateTime<Utc>,
+        observed_at: OffsetDateTime,
     ) -> Option<u8> {
         if !self.config.enabled {
             return None;
@@ -341,7 +341,7 @@ impl KadLocalStore {
         publisher_id: NodeId,
         publisher_ip: Ipv4Addr,
         tags: &[Tag],
-        observed_at: DateTime<Utc>,
+        observed_at: OffsetDateTime,
     ) -> Option<u8> {
         if !self.config.enabled {
             return None;
@@ -385,7 +385,7 @@ impl KadLocalStore {
         Some(disposition.publish_load(load))
     }
 
-    fn purge_expired_sources(&mut self, now: DateTime<Utc>) {
+    fn purge_expired_sources(&mut self, now: OffsetDateTime) {
         purge_expired(
             &mut self.source_entries,
             self.config.source_ttl,
@@ -400,7 +400,7 @@ impl KadLocalStore {
         );
     }
 
-    fn purge_expired_notes(&mut self, now: DateTime<Utc>) {
+    fn purge_expired_notes(&mut self, now: OffsetDateTime) {
         purge_expired(
             &mut self.notes_entries,
             self.config.notes_ttl,
@@ -438,7 +438,7 @@ impl KadLocalStore {
     }
 
     /// Capture expiry at the same cutoff as final cache admission.
-    pub fn expire_publish_cache_at(&mut self, now: DateTime<Utc>) {
+    pub fn expire_publish_cache_at(&mut self, now: OffsetDateTime) {
         self.purge_expired_keywords(now, true);
         self.purge_expired_sources(now);
         self.purge_expired_notes(now);
@@ -449,7 +449,7 @@ impl KadLocalStore {
         sender_id: NodeId,
         request: &SearchKeyReq,
         limit: usize,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Option<SearchRes> {
         self.keyword_search_response_with_limits(
             sender_id,
@@ -465,7 +465,7 @@ impl KadLocalStore {
         sender_id: NodeId,
         request: &SearchKeyReq,
         limit: usize,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         restrictive_limits: RestrictiveSearchLimits,
     ) -> Option<SearchRes> {
         if !self.config.enabled || limit == 0 {
@@ -571,7 +571,7 @@ impl KadLocalStore {
         sender_id: NodeId,
         request: &SearchSourceReq,
         limit: usize,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Option<SearchRes> {
         if !self.config.enabled || limit == 0 {
             return None;
@@ -600,7 +600,7 @@ impl KadLocalStore {
         sender_id: NodeId,
         request: &SearchNotesReq,
         limit: usize,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Option<SearchRes> {
         if !self.config.enabled || limit == 0 {
             return None;
@@ -622,7 +622,7 @@ impl KadLocalStore {
         search_response(sender_id, request.target, results)
     }
 
-    pub fn publish_snapshot(&mut self, now: DateTime<Utc>) -> KadPublishCacheSnapshot {
+    pub fn publish_snapshot(&mut self, now: OffsetDateTime) -> KadPublishCacheSnapshot {
         if !self.config.enabled {
             return KadPublishCacheSnapshot::default();
         }
@@ -648,7 +648,7 @@ impl KadLocalStore {
     pub fn merge_publish_snapshot(
         &mut self,
         snapshot: KadPublishCacheSnapshot,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) {
         if !self.config.enabled {
             return;

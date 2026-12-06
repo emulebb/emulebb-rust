@@ -22,7 +22,7 @@ impl EmulebbCore {
             Option<Arc<crate::persistence_owner::PublicationGate>>,
         >,
     ) -> Result<Search> {
-        let now = Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let mut state = self.state.lock().await;
         match request.method.as_str() {
             "server" | "global" => {

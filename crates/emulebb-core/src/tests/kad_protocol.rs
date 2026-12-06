@@ -140,11 +140,15 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
         .set_fallback_public_ip(public_ip);
     let internal_udp = dht_addr.port();
     for (port, age, expected_tag) in [
-        (external_udp, chrono::Duration::hours(3), Some(internal_udp)),
-        (internal_udp, chrono::Duration::zero(), Some(internal_udp)),
-        (external_udp, chrono::Duration::zero(), None),
+        (
+            external_udp,
+            time::SignedDuration::hours(3),
+            Some(internal_udp),
+        ),
+        (internal_udp, time::SignedDuration::ZERO, Some(internal_udp)),
+        (external_udp, time::SignedDuration::ZERO, None),
     ] {
-        let checked_at = Utc::now() - age;
+        let checked_at = time::OffsetDateTime::now_utc() - age;
         let mut firewall = KadFirewallState::default();
         assert!(firewall.begin_udp_check_for_binding(
             [helper],
@@ -303,7 +307,7 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
     let dht_task = dht.start();
     let legacy_task = legacy.start();
     let mut firewall = KadFirewallState::default();
-    let now = Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     firewall.begin_tcp_recheck(now);
     assert!(firewall.try_begin_tcp_firewall_probe(helper.ip(), now));
     let reachability = core.ed2k_reachability_authority.begin_runtime();
@@ -397,7 +401,7 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
     assert_eq!(firewall.tcp_firewalled(), None);
     assert!(reported_at.is_some());
     assert_eq!(firewall.last_tcp_check_completed_at, reported_at);
-    assert!(firewall.record_tcp_open_ack(helper.ip(), Utc::now()));
+    assert!(firewall.record_tcp_open_ack(helper.ip(), time::OffsetDateTime::now_utc()));
     dht_task.abort();
     legacy_task.abort();
 }
@@ -638,7 +642,7 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
             );
             let mut stale = {
                 let mut store = local_store.lock().await;
-                let mut snapshot = store.publish_snapshot(Utc::now());
+                let mut snapshot = store.publish_snapshot(time::OffsetDateTime::now_utc());
                 store.reconcile_publish_cache();
                 snapshot.source_publishes.remove(0)
             };

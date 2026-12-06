@@ -535,7 +535,7 @@ async fn network_config_hydrates_kad_publish_cache() {
             let ordinal = index as u8 + 3;
             let publisher_id = NodeId::from_bytes([ordinal; 16]);
             emulebb_index::KadSourcePublishSnapshot {
-                observed_at: Utc::now(),
+                observed_at: time::OffsetDateTime::now_utc(),
                 target,
                 publisher_id,
                 source_ip: Ipv4Addr::new(192, 0, 2, ordinal),
@@ -560,7 +560,7 @@ async fn network_config_hydrates_kad_publish_cache() {
         .collect();
     let snapshot = emulebb_index::KadPublishCacheSnapshot {
         keyword_publishes: vec![emulebb_index::KadKeywordPublishSnapshot {
-            observed_at: Utc::now(),
+            observed_at: time::OffsetDateTime::now_utc(),
             target,
             file_hash,
             tags: vec![
@@ -571,8 +571,8 @@ async fn network_config_hydrates_kad_publish_cache() {
             publisher_observations: vec![emulebb_index::KadKeywordPublisherObservation {
                 publisher: Ipv4Addr::new(192, 0, 2, 1),
                 name: Some(Arc::from("Sample Publish Cache.bin")),
-                first_seen: Utc::now(),
-                last_seen: Utc::now(),
+                first_seen: time::OffsetDateTime::now_utc(),
+                last_seen: time::OffsetDateTime::now_utc(),
                 aich_root: Some([0xAB; 20]),
             }],
         }],
@@ -747,7 +747,7 @@ async fn status_reports_live_dht_runtime_kad_contacts() {
     assert_eq!(status.kad.users, None);
     assert_eq!(status.kad.files, None);
 
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let helpers = ["192.0.2.11".parse().unwrap(), "192.0.2.12".parse().unwrap()];
     {
         let mut firewall = kad_firewall.lock().await;
@@ -779,7 +779,7 @@ async fn status_reports_live_dht_runtime_kad_contacts() {
         kad_firewall
             .lock()
             .await
-            .expire_udp_verification_if_stale(now + chrono::Duration::hours(3))
+            .expire_udp_verification_if_stale(now + time::SignedDuration::hours(3))
     );
     assert_eq!(core.status().await.kad.firewalled, None);
 
@@ -1408,7 +1408,7 @@ async fn kad_disconnect_retires_transport_when_publish_cache_flush_fails() {
                 tags: vec![Tag::filename("Sample Title.bin"), Tag::filesize(2048)],
             }],
             Ipv4Addr::LOCALHOST,
-            Utc::now(),
+            time::OffsetDateTime::now_utc(),
         );
     }
     let fault = rusqlite::Connection::open(&database).unwrap();

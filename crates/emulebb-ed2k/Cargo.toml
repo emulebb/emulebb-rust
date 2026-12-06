@@ -30,7 +30,7 @@ fuzzing = []
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
+time.workspace = true
 emulebb-miniupnpc = { path = "../emulebb-miniupnpc" }
 emulebb-pcpnatpmp = { path = "../emulebb-pcpnatpmp" }
 emulebb-diagnostics = { path = "../emulebb-diagnostics" }
@@ -78,6 +78,7 @@ libc.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+time = { workspace = true, features = ["macros"] }
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

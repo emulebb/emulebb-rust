@@ -12,7 +12,6 @@ use std::{
 };
 
 use anyhow::Result;
-use chrono::Utc;
 use emulebb_ed2k::ed2k_transfer::{Ed2kSourceHint, Ed2kTransferRuntime};
 use emulebb_index::{
     FileIndex, IndexedFile, ScheduledSnoopRequest, SnoopQueue, SnoopQueueFamilyCounts,
@@ -22,6 +21,7 @@ use emulebb_kad_dht::{
     SourceResult,
 };
 use emulebb_kad_proto::{Ed2kHash, SearchKeyReq, SearchNotesReq, SearchSourceReq};
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -87,7 +87,7 @@ async fn next_passive_replay_request(
     snoop_queue: &Arc<Mutex<SnoopQueue>>,
 ) -> Option<PassiveReplaySelection> {
     let mut queue = snoop_queue.lock().await;
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     for family in preferred_passive_replay_families(queue.family_counts()) {
         let selected = match family {
             PassiveReplayFamily::Keyword => queue
@@ -113,7 +113,7 @@ async fn next_passive_replay_source_request(
     snoop_queue
         .lock()
         .await
-        .select_next_source_request(Utc::now())
+        .select_next_source_request(OffsetDateTime::now_utc())
 }
 
 async fn run_selected_passive_replay(
@@ -174,10 +174,11 @@ async fn run_selected_passive_replay(
     let Some((logical_key, result_count)) = outcome else {
         return;
     };
-    snoop_queue
-        .lock()
-        .await
-        .record_replay_outcome(&logical_key, Utc::now(), result_count);
+    snoop_queue.lock().await.record_replay_outcome(
+        &logical_key,
+        OffsetDateTime::now_utc(),
+        result_count,
+    );
 }
 
 async fn run_passive_keyword_replay(
@@ -358,7 +359,7 @@ pub(crate) async fn observe_passive_note_results(
             },
             origin: emulebb_metadata::MetadataObservationOrigin::Kad,
             reporter_endpoint: Some(result.reporter_endpoint),
-            observed_at_s: Utc::now().timestamp(),
+            observed_at_s: OffsetDateTime::now_utc().unix_timestamp(),
             metadata: emulebb_metadata::MetadataContentMetadata {
                 name: result.reported_file_name.clone(),
                 publisher_id: Some(result.publisher_id.0),

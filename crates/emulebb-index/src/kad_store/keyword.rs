@@ -8,8 +8,8 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use emulebb_kad_proto::{Ed2kHash, NodeId, Tag, TagName, TagValue, tag_name};
+use time::OffsetDateTime;
 
 use crate::kad_publish_snapshot::{
     KadKeywordPublisherObservation, MAX_KEYWORD_FILENAME_BYTES, MAX_KEYWORD_PUBLISHERS,
@@ -35,11 +35,11 @@ pub(super) type KeywordPublishKey = (NodeId, Ed2kHash, u64);
 struct PublisherFilename {
     name: Arc<str>,
     folded: String,
-    since: DateTime<Utc>,
+    since: OffsetDateTime,
 }
 
 impl PublisherFilename {
-    fn new(name: &str, since: DateTime<Utc>) -> Option<Self> {
+    fn new(name: &str, since: OffsetDateTime) -> Option<Self> {
         (!name.is_empty() && name.len() <= MAX_KEYWORD_FILENAME_BYTES).then(|| Self {
             name: Arc::from(name),
             folded: name.to_lowercase(),
@@ -50,14 +50,14 @@ impl PublisherFilename {
 
 #[derive(Debug, Clone)]
 struct KeywordPublisher {
-    last_seen: DateTime<Utc>,
+    last_seen: OffsetDateTime,
     filename: Option<PublisherFilename>,
     aich_root: Option<[u8; 20]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct KeywordPublisherExpiry {
-    last_seen: DateTime<Utc>,
+    last_seen: OffsetDateTime,
     target: [u8; 16],
     file_hash: [u8; 16],
     size: u64,
@@ -65,7 +65,7 @@ struct KeywordPublisherExpiry {
 }
 
 impl KeywordPublisherExpiry {
-    fn new(key: KeywordPublishKey, ip: Ipv4Addr, last_seen: DateTime<Utc>) -> Self {
+    fn new(key: KeywordPublishKey, ip: Ipv4Addr, last_seen: OffsetDateTime) -> Self {
         let (target, file_hash, size) = key;
         Self {
             last_seen,
@@ -135,7 +135,7 @@ impl KeywordPublishTracker {
         ip: Ipv4Addr,
         filename: Option<&str>,
         aich_root: Option<[u8; 20]>,
-        observed_at: DateTime<Utc>,
+        observed_at: OffsetDateTime,
     ) {
         let observation = KeywordPublisher {
             last_seen: observed_at,
@@ -150,7 +150,7 @@ impl KeywordPublishTracker {
         key: KeywordPublishKey,
         votes: Vec<KadKeywordPublisherObservation>,
         ttl: Duration,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) {
         for vote in votes.into_iter().take(MAX_KEYWORD_PUBLISHERS) {
             if vote.first_seen > vote.last_seen || ttl_expired(vote.last_seen, ttl, now) {
@@ -261,7 +261,7 @@ impl KeywordPublishTracker {
     pub(super) fn prune_expired(
         &mut self,
         ttl: Duration,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         mut on_change: impl FnMut(KeywordPublishKey, &Self),
     ) {
         let mut changed = HashSet::new();
@@ -360,10 +360,8 @@ impl KeywordPublishTracker {
     }
 }
 
-pub(super) fn ttl_expired(observed_at: DateTime<Utc>, ttl: Duration, now: DateTime<Utc>) -> bool {
-    now.signed_duration_since(observed_at)
-        .to_std()
-        .is_ok_and(|age| age >= ttl)
+pub(super) fn ttl_expired(observed_at: OffsetDateTime, ttl: Duration, now: OffsetDateTime) -> bool {
+    now - observed_at >= ttl
 }
 
 fn decrement_subnet_count(counts: &mut HashMap<[u8; 3], u32>, ip: Ipv4Addr) {
@@ -390,7 +388,7 @@ const STOCK_HOT_KEYWORD_REPUBLISH_MARGIN: usize = 5_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct StoredKeywordPublish {
-    pub(super) observed_at: DateTime<Utc>,
+    pub(super) observed_at: OffsetDateTime,
     pub(super) target: NodeId,
     pub(super) file_hash: Ed2kHash,
     pub(super) size: u64,

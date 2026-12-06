@@ -102,7 +102,7 @@ impl EmulebbCore {
                 let fault = emulebb_metadata::DownloadJobStorageFailure::new(
                     "DELIVERY_FAILED",
                     &message,
-                    chrono::Utc::now().timestamp(),
+                    time::OffsetDateTime::now_utc().unix_timestamp(),
                 )?;
                 let outcome = self
                     .ed2k_transfers

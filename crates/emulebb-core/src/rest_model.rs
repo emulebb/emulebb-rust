@@ -8,7 +8,6 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
 };
 
-use chrono::{DateTime, Utc};
 use emulebb_ed2k::{
     NatConfig, config::Ed2kRuntimeConfig, ed2k_tcp::Ed2kSecureIdent, ipfilter::IpFilter,
     normalize_ed2k_file_name,
@@ -17,6 +16,7 @@ use emulebb_index::{KadLocalStoreConfig, SnoopQueueConfig};
 use emulebb_settings::product::VpnMode;
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -133,8 +133,8 @@ pub struct ServerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_name_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(default, with = "chrono::serde::ts_seconds_option")]
-    pub host_name_resolved_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::timestamp::option")]
+    pub host_name_resolved_at: Option<OffsetDateTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_name_error: Option<String>,
 }
@@ -144,8 +144,8 @@ pub struct ServerInfo {
 pub struct HostNameResolution {
     pub host_name: Option<String>,
     pub host_name_status: String,
-    #[serde(default, with = "chrono::serde::ts_seconds_option")]
-    pub host_name_resolved_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::timestamp::option")]
+    pub host_name_resolved_at: Option<OffsetDateTime>,
     pub host_name_error: Option<String>,
 }
 
@@ -156,8 +156,8 @@ pub struct KadNode {
     pub ip: String,
     pub host_name: Option<String>,
     pub host_name_status: String,
-    #[serde(default, with = "chrono::serde::ts_seconds_option")]
-    pub host_name_resolved_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::timestamp::option")]
+    pub host_name_resolved_at: Option<OffsetDateTime>,
     pub host_name_error: Option<String>,
     pub udp_port: u16,
     pub tcp_port: u16,
@@ -171,10 +171,10 @@ pub struct KadNode {
     pub tcp_firewalled: bool,
     pub received_hello_packet: bool,
     pub bootstrap: bool,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub created_at: DateTime<Utc>,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub last_seen: DateTime<Utc>,
+    #[serde(with = "time::serde::timestamp")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::timestamp")]
+    pub last_seen: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -428,10 +428,10 @@ pub struct Search {
     pub status_reason: Option<String>,
     #[serde(default)]
     pub progress: SearchProgress,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub created_at: DateTime<Utc>,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::timestamp")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::timestamp")]
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -512,8 +512,8 @@ pub struct SearchResultObservation {
     pub aich_hash: String,
     pub complete: bool,
     pub directory: String,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub observed_at: DateTime<Utc>,
+    #[serde(with = "time::serde::timestamp")]
+    pub observed_at: OffsetDateTime,
 }
 
 impl SearchResult {
@@ -786,7 +786,7 @@ fn observations_are_equivalent(
 #[cfg(test)]
 mod search_result_name_tests {
     use super::{SearchResult, SearchResultMedia, SearchResultObservation};
-    use chrono::Utc;
+    use time::OffsetDateTime;
 
     fn observation(name: &str, origin: &str) -> SearchResultObservation {
         SearchResultObservation {
@@ -804,7 +804,7 @@ mod search_result_name_tests {
             aich_hash: String::new(),
             complete: false,
             directory: String::new(),
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
         }
     }
 
@@ -962,8 +962,8 @@ pub enum NullableStringField {
 pub struct Friend {
     pub user_hash: String,
     pub name: String,
-    #[serde(default, with = "chrono::serde::ts_seconds_option")]
-    pub last_seen: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::timestamp::option")]
+    pub last_seen: Option<OffsetDateTime>,
     pub address: Option<String>,
     pub port: u16,
 }

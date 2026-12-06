@@ -664,7 +664,7 @@ impl PersistenceOwner {
                         continue;
                     }
                     if let DbCommand::SearchStop(id) = &request.command {
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.stop_search(*id, chrono::Utc::now().timestamp())));
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.stop_search(*id, time::OffsetDateTime::now_utc().unix_timestamp())));
                         let result = match outcome {
                             Ok(Ok(found)) => Ok(DbResponse::SearchMutated(found)),
                             Ok(Err(error)) => {
@@ -914,7 +914,7 @@ impl PersistenceOwner {
                                 DbCommand::Add(friend, fingerprint) => {
                                     let matches = store.friend_matches(
                                         &friend.user_hash, &friend.name, friend.address.as_deref(),
-                                        friend.port, friend.last_seen.map(|time| time.timestamp()),
+                                        friend.port, friend.last_seen.map(|time| time.unix_timestamp()),
                                     )?;
                                     if let (true, Some(fingerprint)) = (matches, fingerprint) {
                                         let mut user_hash = [0; 16];

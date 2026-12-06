@@ -380,7 +380,7 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
     let store = MetadataStore::open(&path).unwrap();
     let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
     let started_at = Instant::now();
-    let published_at_ms = Utc::now().timestamp_millis();
+    let published_at_ms = unix_time_millis();
     let keyword = "ubuntu";
     let sibling = "linux";
     let busy_keyword_hash = Ed2kHash::from_bytes([0x11; 16]).to_string();

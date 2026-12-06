@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// Runtime settings for passive replay scheduling of harvested Kad search requests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,9 +42,12 @@ pub enum SnoopEntry {
         start_position: u16,
         restrictive_payload_hex: Option<String>,
         hit_count: u32,
-        first_seen: DateTime<Utc>,
-        last_seen: DateTime<Utc>,
-        last_drained_at: Option<DateTime<Utc>>,
+        #[serde(with = "time::serde::rfc3339")]
+        first_seen: OffsetDateTime,
+        #[serde(with = "time::serde::rfc3339")]
+        last_seen: OffsetDateTime,
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        last_drained_at: Option<OffsetDateTime>,
     },
     Source {
         logical_key: String,
@@ -52,18 +55,24 @@ pub enum SnoopEntry {
         start_position: u16,
         size: u64,
         hit_count: u32,
-        first_seen: DateTime<Utc>,
-        last_seen: DateTime<Utc>,
-        last_drained_at: Option<DateTime<Utc>>,
+        #[serde(with = "time::serde::rfc3339")]
+        first_seen: OffsetDateTime,
+        #[serde(with = "time::serde::rfc3339")]
+        last_seen: OffsetDateTime,
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        last_drained_at: Option<OffsetDateTime>,
     },
     Notes {
         logical_key: String,
         target: String,
         size: u64,
         hit_count: u32,
-        first_seen: DateTime<Utc>,
-        last_seen: DateTime<Utc>,
-        last_drained_at: Option<DateTime<Utc>>,
+        #[serde(with = "time::serde::rfc3339")]
+        first_seen: OffsetDateTime,
+        #[serde(with = "time::serde::rfc3339")]
+        last_seen: OffsetDateTime,
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        last_drained_at: Option<OffsetDateTime>,
     },
 }
 
@@ -104,7 +113,7 @@ impl SnoopEntry {
     }
 
     #[must_use]
-    pub fn first_seen(&self) -> DateTime<Utc> {
+    pub fn first_seen(&self) -> OffsetDateTime {
         match self {
             SnoopEntry::Keyword { first_seen, .. }
             | SnoopEntry::Source { first_seen, .. }
@@ -112,7 +121,7 @@ impl SnoopEntry {
         }
     }
 
-    pub fn set_first_seen(&mut self, value: DateTime<Utc>) {
+    pub fn set_first_seen(&mut self, value: OffsetDateTime) {
         match self {
             SnoopEntry::Keyword { first_seen, .. }
             | SnoopEntry::Source { first_seen, .. }
@@ -121,7 +130,7 @@ impl SnoopEntry {
     }
 
     #[must_use]
-    pub fn last_seen(&self) -> DateTime<Utc> {
+    pub fn last_seen(&self) -> OffsetDateTime {
         match self {
             SnoopEntry::Keyword { last_seen, .. }
             | SnoopEntry::Source { last_seen, .. }
@@ -129,7 +138,7 @@ impl SnoopEntry {
         }
     }
 
-    pub fn set_last_seen(&mut self, value: DateTime<Utc>) {
+    pub fn set_last_seen(&mut self, value: OffsetDateTime) {
         match self {
             SnoopEntry::Keyword { last_seen, .. }
             | SnoopEntry::Source { last_seen, .. }
@@ -138,7 +147,7 @@ impl SnoopEntry {
     }
 
     #[must_use]
-    pub fn last_drained_at(&self) -> Option<DateTime<Utc>> {
+    pub fn last_drained_at(&self) -> Option<OffsetDateTime> {
         match self {
             SnoopEntry::Keyword {
                 last_drained_at, ..
@@ -152,7 +161,7 @@ impl SnoopEntry {
         }
     }
 
-    pub fn set_last_drained_at(&mut self, value: Option<DateTime<Utc>>) {
+    pub fn set_last_drained_at(&mut self, value: Option<OffsetDateTime>) {
         match self {
             SnoopEntry::Keyword {
                 last_drained_at, ..

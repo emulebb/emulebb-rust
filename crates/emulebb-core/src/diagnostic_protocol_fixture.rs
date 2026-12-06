@@ -7,11 +7,11 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use chrono::Utc;
 use emulebb_ed2k::DiagnosticQueuedSourceReask;
 use emulebb_ed2k::ed2k_server::Ed2kFoundSource;
 use emulebb_kad_proto::{Ed2kHash, NodeId};
 use serde_json::json;
+use time::OffsetDateTime;
 
 use crate::EmulebbCore;
 use crate::ed2k_buddy_reask::register_kad_buddy_source_for_reask;
@@ -259,7 +259,7 @@ impl EmulebbCore {
                 message: "eD2K/Kad runtime is not running".to_string(),
             })?;
         let mut firewall = kad_firewall.lock().await;
-        firewall.prepare_buddy_relay_fixture(Utc::now());
+        firewall.prepare_buddy_relay_fixture(OffsetDateTime::now_utc());
         let state = BuddyRelayEligibilityFixtureState {
             tcp_firewalled: firewall.tcp_firewalled().unwrap_or(true),
             udp_verified: firewall.udp_verified,

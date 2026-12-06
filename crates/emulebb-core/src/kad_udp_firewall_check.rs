@@ -20,7 +20,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use time::OffsetDateTime;
 use tokio::{
     net::TcpListener,
     sync::{Mutex, Notify, RwLock},
@@ -107,7 +107,12 @@ pub(crate) async fn run_kad_udp_firewall_check_loop(options: KadUdpFirewallCheck
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        expire_stale_kad_udp_verification(kad_firewall, reachability_writer, Utc::now()).await;
+        expire_stale_kad_udp_verification(
+            kad_firewall,
+            reachability_writer,
+            OffsetDateTime::now_utc(),
+        )
+        .await;
         if !dht.is_running() || !dht.is_bootstrapped() {
             continue;
         }
@@ -121,7 +126,12 @@ pub(crate) async fn run_kad_udp_firewall_check_loop(options: KadUdpFirewallCheck
                     "Kad UDP firewall-check driver failed: {error:#}"
                 ));
         }
-        expire_stale_kad_udp_verification(kad_firewall, reachability_writer, Utc::now()).await;
+        expire_stale_kad_udp_verification(
+            kad_firewall,
+            reachability_writer,
+            OffsetDateTime::now_utc(),
+        )
+        .await;
     }
 }
 
@@ -191,7 +201,7 @@ async fn run_kad_udp_firewall_check_round(
     while binding_is_current() && tokio::time::Instant::now() < deadline {
         if round_started {
             let firewall = kad_firewall.lock().await;
-            if !firewall.waiting_for_udp_probes(Utc::now()) {
+            if !firewall.waiting_for_udp_probes(OffsetDateTime::now_utc()) {
                 break;
             }
             if !firewall.udp_check_needs_helper() || helpers.peek().is_none() {
@@ -219,7 +229,7 @@ async fn run_kad_udp_firewall_check_round(
                 firewall.begin_udp_check_for_binding(
                     [helper_ip],
                     expected_ports,
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                     binding,
                 )
             };
@@ -295,11 +305,16 @@ async fn run_kad_udp_firewall_check_round(
             firewall.record_udp_check_inconclusive("no fresh UDP firewall-check helpers available");
             return Ok(());
         }
-        firewall.finish_udp_check(Utc::now())
+        firewall.finish_udp_check(OffsetDateTime::now_utc())
     };
     // A success on the external port near the round deadline still gets the
     // full stock grace for a delayed internal-port reply.
-    while binding_is_current() && kad_firewall.lock().await.waiting_for_udp_probes(Utc::now()) {
+    while binding_is_current()
+        && kad_firewall
+            .lock()
+            .await
+            .waiting_for_udp_probes(OffsetDateTime::now_utc())
+    {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     drop(tester_reservations);
@@ -342,7 +357,7 @@ async fn discover_external_udp_port(
     firewall
         .lock()
         .await
-        .begin_external_port_discovery(Utc::now());
+        .begin_external_port_discovery(OffsetDateTime::now_utc());
     for reporter in reporters {
         let response = dht
             .request_packet_with_class(
@@ -355,18 +370,22 @@ async fn discover_external_udp_port(
             .await;
         let mut state = firewall.lock().await;
         if !dht.is_running() || dht.udp_probe_binding() != binding {
-            state.finish_external_port_discovery(Utc::now());
+            state.finish_external_port_discovery(OffsetDateTime::now_utc());
             return 0;
         }
         if let Ok(KadPacket::Pong(pong)) = response {
-            state.record_external_port_candidate(reporter.ip(), pong.udp_port, Utc::now());
+            state.record_external_port_candidate(
+                reporter.ip(),
+                pong.udp_port,
+                OffsetDateTime::now_utc(),
+            );
         }
         if !state.needs_external_port_discovery() {
             return state.external_udp_port_for_request();
         }
     }
     let mut state = firewall.lock().await;
-    state.finish_external_port_discovery(Utc::now());
+    state.finish_external_port_discovery(OffsetDateTime::now_utc());
     state.external_udp_port_for_request()
 }
 
@@ -453,7 +472,7 @@ async fn apply_kad_udp_firewall_check_result(
 async fn expire_stale_kad_udp_verification(
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
     reachability_writer: &RuntimeReachabilityWriter,
-    now: chrono::DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> bool {
     let expired = kad_firewall
         .lock()
@@ -469,13 +488,13 @@ async fn expire_stale_kad_udp_verification(
 #[cfg(test)]
 mod tests {
     use super::{apply_kad_udp_firewall_check_result, expire_stale_kad_udp_verification};
-    use chrono::Utc;
     use emulebb_ed2k::kad_firewall::{KadFirewallState, UdpFirewallCheckSummary};
     use std::sync::Arc;
+    use time::OffsetDateTime;
     use tokio::sync::Mutex;
 
     fn summary(open: bool, external_udp_port: Option<u16>) -> UdpFirewallCheckSummary {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         UdpFirewallCheckSummary {
             open,
             helpers_selected: 2,
@@ -569,7 +588,7 @@ mod tests {
 
     #[tokio::test]
     async fn inconclusive_verdict_preserves_port_until_state_expires() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let helper = "203.0.113.40".parse().unwrap();
         let mut state = KadFirewallState::default();
         assert!(state.begin_udp_check([helper], [4672], now));

@@ -5,8 +5,8 @@
 
 use std::net::Ipv4Addr;
 
-use chrono::{DateTime, Utc};
 use emulebb_kad_proto::{NodeId, Tag, TagName, TagValue, tag_name};
+use time::OffsetDateTime;
 
 use super::entry_store::{
     AdmissionDisposition, TargetedEntry, TimedEntry, oldest_target_entry_index,
@@ -16,7 +16,7 @@ use super::size_tags::{stock_first_file_size, stock_first_filename};
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct StoredNotesPublish {
     pub(super) position: u64,
-    pub(super) observed_at: DateTime<Utc>,
+    pub(super) observed_at: OffsetDateTime,
     pub(super) target: NodeId,
     pub(super) publisher_id: NodeId,
     pub(super) publisher_ip: Ipv4Addr,
@@ -24,7 +24,7 @@ pub(super) struct StoredNotesPublish {
 }
 
 impl TimedEntry for StoredNotesPublish {
-    fn observed_at(&self) -> DateTime<Utc> {
+    fn observed_at(&self) -> OffsetDateTime {
         self.observed_at
     }
 }

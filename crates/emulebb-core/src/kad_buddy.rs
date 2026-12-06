@@ -26,8 +26,8 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
 };
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use emulebb_kad_proto::{Ed2kHash, NodeId, Tag, TagName, TagValue, tag_name};
+use time::{OffsetDateTime, SignedDuration};
 use tokio_util::sync::CancellationToken;
 
 const MAX_RESERVE_BUDDY_OFFERS: usize = 8;
@@ -132,7 +132,7 @@ pub struct IncomingBuddy {
     /// The firewalled client's Kad UDP endpoint (request source address).
     pub udp_addr: SocketAddr,
     /// When the buddy relationship was registered.
-    pub registered_at: DateTime<Utc>,
+    pub registered_at: OffsetDateTime,
 }
 
 /// A buddy we acquired because *we* are firewalled (oracle `RequestBuddy`).
@@ -149,7 +149,7 @@ pub struct OutgoingBuddy {
     /// no trailing byte).
     pub connect_options: u8,
     /// When this buddy was accepted.
-    pub acquired_at: DateTime<Utc>,
+    pub acquired_at: OffsetDateTime,
 }
 
 /// Process-local buddy/callback subsystem state.
@@ -165,12 +165,12 @@ pub struct KadBuddyState {
     reserve_buddy_offers: VecDeque<OutgoingBuddy>,
     publication_cancel: Option<CancellationToken>,
     /// Timestamp of our last buddy search attempt (rate-limiting the search).
-    last_search_at: Option<DateTime<Utc>>,
+    last_search_at: Option<OffsetDateTime>,
     /// Liveness watermark for the [`Self::incoming`] claim: the last time we
     /// either registered it or observed its buddy TCP session attached. Drives
     /// the LOWID-G2 expiry of a claim whose buddy never connects, or whose held
     /// session ended and never returned.
-    incoming_attach_watermark: Option<DateTime<Utc>>,
+    incoming_attach_watermark: Option<OffsetDateTime>,
 }
 
 /// Why an inbound `FINDBUDDY_REQ` was refused (so the caller knows to stay
@@ -261,8 +261,8 @@ impl KadBuddyState {
     pub fn reconcile_incoming_buddy(
         &mut self,
         attached: bool,
-        now: DateTime<Utc>,
-        timeout: ChronoDuration,
+        now: OffsetDateTime,
+        timeout: SignedDuration,
     ) -> bool {
         if self.incoming.is_none() {
             return false;
@@ -364,17 +364,17 @@ impl KadBuddyState {
         true
     }
 
-    fn outgoing_search_is_current(&self, now: DateTime<Utc>) -> bool {
+    fn outgoing_search_is_current(&self, now: OffsetDateTime) -> bool {
         self.last_search_at.is_some_and(|started| {
             now >= started
                 && now - started
-                    < ChronoDuration::seconds(
+                    < SignedDuration::seconds(
                         emulebb_kad_proto::constants::SEARCHFINDBUDDY_LIFETIME_SECS as i64,
                     )
         })
     }
 
-    pub(crate) fn can_establish_outgoing_buddy(&self, now: DateTime<Utc>) -> bool {
+    pub(crate) fn can_establish_outgoing_buddy(&self, now: OffsetDateTime) -> bool {
         self.outgoing_connecting && self.outgoing_search_is_current(now)
     }
 
@@ -382,7 +382,7 @@ impl KadBuddyState {
     pub(crate) fn next_outgoing_buddy_offer(
         &mut self,
         failed_endpoint: SocketAddr,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Option<OutgoingBuddy> {
         if self.outgoing_connecting && self.outgoing_search_is_current(now) {
             while let Some(offer) = self.reserve_buddy_offers.pop_front() {
@@ -446,18 +446,18 @@ impl KadBuddyState {
     /// A buddy is only sought once the firewalled verdict is *verified*, so a
     /// transient status never triggers a search.
     #[must_use]
-    pub fn should_search(&self, need: BuddyNeedInput, now: DateTime<Utc>) -> bool {
+    pub fn should_search(&self, need: BuddyNeedInput, now: OffsetDateTime) -> bool {
         if !need.needs_buddy() || self.outgoing.is_some() || self.outgoing_connecting {
             return false;
         }
         match self.last_search_at {
             None => true,
-            Some(last) => now - last >= ChronoDuration::seconds(FIND_BUDDY_RETRY_SECS),
+            Some(last) => now - last >= SignedDuration::seconds(FIND_BUDDY_RETRY_SECS),
         }
     }
 
     /// Record that a buddy search was started now (rate-limit bookkeeping).
-    pub fn mark_search_started(&mut self, now: DateTime<Utc>) {
+    pub fn mark_search_started(&mut self, now: OffsetDateTime) {
         self.last_search_at = Some(now);
     }
 }
@@ -534,7 +534,7 @@ mod tests {
             buddy_id,
             tcp_addr: addr(5, 4662),
             udp_addr: addr(5, 4672),
-            registered_at: Utc::now(),
+            registered_at: OffsetDateTime::now_utc(),
         }
     }
 
@@ -581,8 +581,8 @@ mod tests {
     fn incoming_claim_expires_when_no_session_attaches() {
         // LOWID-G2 (a): a buddy that never TCP-connects must not hold the slot
         // forever; after the attach window the claim is released and re-answerable.
-        let timeout = ChronoDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS);
-        let t0 = Utc::now();
+        let timeout = SignedDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS);
+        let t0 = OffsetDateTime::now_utc();
         let mut buddy = incoming(NodeId::from_bytes([0x22; 16]));
         buddy.registered_at = t0;
         let mut state = KadBuddyState::new();
@@ -591,7 +591,7 @@ mod tests {
         // Not yet stale: still held.
         assert!(!state.reconcile_incoming_buddy(
             false,
-            t0 + timeout - ChronoDuration::seconds(1),
+            t0 + timeout - SignedDuration::seconds(1),
             timeout
         ));
         assert!(state.has_incoming_buddy());
@@ -613,15 +613,15 @@ mod tests {
         // LOWID-G2 (b): while a buddy TCP session is attached the claim is kept
         // indefinitely; once the held session ends and never returns, the claim is
         // released within one window (measured from the last attached observation).
-        let timeout = ChronoDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS);
-        let t0 = Utc::now();
+        let timeout = SignedDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS);
+        let t0 = OffsetDateTime::now_utc();
         let mut buddy = incoming(NodeId::from_bytes([0x22; 16]));
         buddy.registered_at = t0;
         let mut state = KadBuddyState::new();
         state.accept_incoming_buddy(false, buddy).unwrap();
 
         // Attached far past the original registration: refreshed, never expired.
-        let attached_at = t0 + timeout + ChronoDuration::hours(1);
+        let attached_at = t0 + timeout + SignedDuration::hours(1);
         assert!(!state.reconcile_incoming_buddy(true, attached_at, timeout));
         assert!(state.has_incoming_buddy());
 
@@ -629,7 +629,7 @@ mod tests {
         // is now ancient (watermark tracks the last attached observation).
         assert!(!state.reconcile_incoming_buddy(
             false,
-            attached_at + ChronoDuration::seconds(30),
+            attached_at + SignedDuration::seconds(30),
             timeout
         ));
         assert!(state.has_incoming_buddy());
@@ -644,8 +644,8 @@ mod tests {
         let mut state = KadBuddyState::new();
         assert!(!state.reconcile_incoming_buddy(
             false,
-            Utc::now(),
-            ChronoDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS)
+            OffsetDateTime::now_utc(),
+            SignedDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS)
         ));
     }
 
@@ -684,7 +684,7 @@ mod tests {
             tcp_addr: addr(7, 4662),
             udp_addr: addr(7, 4672),
             connect_options: 0,
-            acquired_at: Utc::now(),
+            acquired_at: OffsetDateTime::now_utc(),
         }
     }
 
@@ -727,7 +727,7 @@ mod tests {
             udp_firewalled_verified: true,
             kad_connected: true,
         };
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut state = KadBuddyState::new();
         assert!(state.should_search(need, now));
 
@@ -777,7 +777,7 @@ mod tests {
             udp_firewalled_verified: true,
             kad_connected: true,
         };
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut state = KadBuddyState::new();
         state.mark_search_started(now);
         state.set_outgoing_buddy(outgoing());
@@ -813,14 +813,14 @@ mod tests {
             udp_firewalled_verified: true,
             kad_connected: true,
         };
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut state = KadBuddyState::new();
         state.mark_search_started(now);
         assert!(!state.should_search(need, now));
         assert!(!state.should_search(
             need,
-            now + ChronoDuration::seconds(FIND_BUDDY_RETRY_SECS - 1)
+            now + SignedDuration::seconds(FIND_BUDDY_RETRY_SECS - 1)
         ));
-        assert!(state.should_search(need, now + ChronoDuration::seconds(FIND_BUDDY_RETRY_SECS)));
+        assert!(state.should_search(need, now + SignedDuration::seconds(FIND_BUDDY_RETRY_SECS)));
     }
 }

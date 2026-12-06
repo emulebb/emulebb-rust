@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use emulebb_kad_proto::NodeId;
+use time::OffsetDateTime;
 
 pub(super) trait TimedEntry {
-    fn observed_at(&self) -> DateTime<Utc>;
+    fn observed_at(&self) -> OffsetDateTime;
 }
 
 pub(super) trait TargetedEntry {
@@ -33,7 +33,7 @@ impl AdmissionDisposition {
 pub(super) fn purge_expired<T>(
     entries: &mut Vec<T>,
     ttl: Duration,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
     mut on_expired: impl FnMut(&T),
 ) where
     T: TimedEntry,

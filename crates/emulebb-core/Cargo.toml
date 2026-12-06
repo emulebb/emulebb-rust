@@ -25,7 +25,7 @@ persistence-qualification = ["emulebb-ed2k/persistence-qualification"]
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
-chrono.workspace = true
+time = { workspace = true, features = ["serde"] }
 data-encoding.workspace = true
 emulebb-ed2k = { path = "../emulebb-ed2k" }
 emulebb-diagnostics = { path = "../emulebb-diagnostics" }

@@ -295,7 +295,8 @@ async fn authenticated_peer_retains_old_credits_without_a_transfer() {
         );
         store.add_peer_credit_delta(&hash, 1_000, 2_000).unwrap();
     }
-    let old = chrono::Utc::now().timestamp() - chrono::Duration::days(200).num_seconds();
+    let old = time::OffsetDateTime::now_utc().unix_timestamp()
+        - time::SignedDuration::days(200).whole_seconds();
     rusqlite::Connection::open(&database)
         .unwrap()
         .execute(
@@ -377,7 +378,7 @@ async fn accepted_inbound_tcp_connection_records_kad_firewall_ack() {
     let helper_ip = runtime.peer_addr.ip();
     {
         let mut firewall = runtime.kad_firewall.lock().await;
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         firewall.begin_tcp_recheck(now);
         assert!(firewall.try_begin_tcp_firewall_probe(helper_ip, now));
         assert!(firewall.last_helper_ip.is_none());

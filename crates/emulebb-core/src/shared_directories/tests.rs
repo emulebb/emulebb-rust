@@ -1752,13 +1752,13 @@ fn clock_test_target() -> ReloadHashTarget {
 async fn scan_calendar_fields_serialize_unix_seconds() {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
     let target = clock_test_target();
-    let before = chrono::Utc::now().timestamp();
+    let before = time::OffsetDateTime::now_utc().unix_timestamp();
     record_hash_queue(&core, std::slice::from_ref(&target));
     record_hash_target_started(&core, &target);
     let active = serde_json::to_value(core.shared_directory_reload_progress()).unwrap();
     record_hash_target_finished(&core, &target, Some(&"11".repeat(16)), None);
     let completed = serde_json::to_value(core.shared_directory_reload_progress()).unwrap();
-    let after = chrono::Utc::now().timestamp();
+    let after = time::OffsetDateTime::now_utc().unix_timestamp();
     let bounds = before.min(after)..=before.max(after);
     for value in [
         &active["startedAt"],

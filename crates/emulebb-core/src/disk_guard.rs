@@ -181,7 +181,7 @@ impl EmulebbCore {
         let failure = DownloadJobStorageFailure::new(
             "STORAGE_SPACE_UNAVAILABLE",
             "protected storage is unavailable or cannot satisfy the free-space reservation",
-            chrono::Utc::now().timestamp(),
+            time::OffsetDateTime::now_utc().unix_timestamp(),
         )?;
         let outcome = self
             .ed2k_transfers

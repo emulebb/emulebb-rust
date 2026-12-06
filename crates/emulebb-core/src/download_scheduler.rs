@@ -831,7 +831,7 @@ impl EmulebbCore {
         let failure = emulebb_metadata::DownloadJobStorageFailure::new(
             code,
             &message,
-            chrono::Utc::now().timestamp().max(0),
+            time::OffsetDateTime::now_utc().unix_timestamp().max(0),
         )
         .expect("bounded failure fields");
         // Keep ownership while fault persistence is refused. Releasing this

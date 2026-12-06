@@ -39,7 +39,7 @@ async fn active_download_applies_callback_but_rejects_outbound_firewall_ack() {
     .unwrap();
     let kad_firewall = Arc::new(Mutex::new(KadFirewallState::default()));
     {
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let mut firewall = kad_firewall.lock().await;
         firewall.begin_tcp_recheck(now);
         assert!(firewall.try_begin_tcp_firewall_probe(peer_addr.ip(), now));

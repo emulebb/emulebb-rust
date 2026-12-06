@@ -9,8 +9,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, Utc};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use time::OffsetDateTime;
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
@@ -22,8 +22,8 @@ static DNS_QUERY_ID: AtomicU16 = AtomicU16::new(1);
 struct HostNameEntry {
     host_name: Option<String>,
     status: String,
-    resolved_at: Option<DateTime<Utc>>,
-    expires_at: Option<DateTime<Utc>>,
+    resolved_at: Option<OffsetDateTime>,
+    expires_at: Option<OffsetDateTime>,
     error: Option<String>,
 }
 
@@ -42,15 +42,15 @@ impl HostNameEntry {
         Self {
             host_name: None,
             status: "blockedByBindPolicy".to_string(),
-            resolved_at: Some(Utc::now()),
+            resolved_at: Some(OffsetDateTime::now_utc()),
             expires_at: None,
             error: Some(error),
         }
     }
 
     fn from_result(result: Result<Option<String>>, ttl_secs: u64) -> Self {
-        let now = Utc::now();
-        let expires_at = now + chrono::Duration::seconds(ttl_secs.max(1) as i64);
+        let now = OffsetDateTime::now_utc();
+        let expires_at = now + time::SignedDuration::seconds(ttl_secs.max(1) as i64);
         match result {
             Ok(Some(host_name)) => Self {
                 host_name: Some(host_name),
@@ -78,7 +78,7 @@ impl HostNameEntry {
 
     fn fresh(&self) -> bool {
         self.expires_at
-            .is_some_and(|expires_at| expires_at > Utc::now())
+            .is_some_and(|expires_at| expires_at > OffsetDateTime::now_utc())
             || self.status == "blockedByBindPolicy"
     }
 
@@ -519,13 +519,17 @@ mod tests {
 
     #[test]
     fn hostname_resolution_serializes_nullable_calendar_seconds() {
-        for seconds in [None, Some(0), Some(1_800_000_000)] {
+        for seconds in [None, Some(-1), Some(0), Some(1_800_000_000)] {
             let resolution = crate::HostNameResolution {
                 host_name: None,
                 host_name_status: "unknown".into(),
                 host_name_error: None,
-                host_name_resolved_at: seconds
-                    .and_then(|time| chrono::DateTime::from_timestamp(time, 123_000_000)),
+                host_name_resolved_at: seconds.map(|time| {
+                    time::OffsetDateTime::from_unix_timestamp_nanos(
+                        i128::from(time) * 1_000_000_000 + 123_000_000,
+                    )
+                    .unwrap()
+                }),
             };
             let json = serde_json::to_value(&resolution).unwrap();
             assert_eq!(
@@ -534,7 +538,9 @@ mod tests {
             );
             let restored: crate::HostNameResolution = serde_json::from_value(json).unwrap();
             assert_eq!(
-                restored.host_name_resolved_at.map(|time| time.timestamp()),
+                restored
+                    .host_name_resolved_at
+                    .map(|time| time.unix_timestamp()),
                 seconds
             );
         }
@@ -543,6 +549,13 @@ mod tests {
         }))
         .unwrap();
         assert!(absent.host_name_resolved_at.is_none());
+        assert!(
+            serde_json::from_value::<crate::HostNameResolution>(serde_json::json!({
+                "hostName":null,"hostNameStatus":"resolved","hostNameError":null,
+                "hostNameResolvedAt":i64::MAX
+            }))
+            .is_err()
+        );
     }
 
     fn server(address: &str, ip: &str, dyn_ip: &str) -> ServerInfo {

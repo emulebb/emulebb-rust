@@ -524,7 +524,7 @@ impl LocalMutationRegistry {
                     .download_useful_source_counts(
                         &tokens,
                         session,
-                        chrono::Utc::now().timestamp().max(0),
+                        time::OffsetDateTime::now_utc().unix_timestamp().max(0),
                         30,
                     )
                     .map(JobReadResult::UsefulSources),
@@ -886,7 +886,7 @@ impl transfer::Ed2kTransferRuntime {
         token: emulebb_metadata::JobToken,
         user_hash: [u8; 16],
     ) -> Result<bool> {
-        let now = chrono::Utc::now().timestamp().max(0);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp().max(0);
         let query = emulebb_metadata::MetadataDownloadScarcityQuery {
             token,
             session_id: self.source_discovery_session,
@@ -922,7 +922,7 @@ impl transfer::Ed2kTransferRuntime {
             available.len() <= 65534 && available.capacity() <= 65536,
             "unsupported live source geometry"
         );
-        let now = chrono::Utc::now().timestamp().max(0);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp().max(0);
         let query = emulebb_metadata::MetadataDownloadScarcityQuery {
             token,
             session_id: self.source_discovery_session,

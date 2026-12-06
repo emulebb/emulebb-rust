@@ -194,7 +194,7 @@ fn tcp_reachability_keeps_ed2k_and_kad_authority_distinct() {
 
 #[tokio::test(start_paused = true)]
 async fn outgoing_buddy_link_completion_wakes_one_reconnect_attempt() {
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let buddy = OutgoingBuddy {
         client_hash: emulebb_kad_proto::Ed2kHash::from_bytes([0x55; 16]),
         tcp_addr: "192.0.2.20:4662".parse().unwrap(),
@@ -383,7 +383,7 @@ async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
                 buddy_id,
                 tcp_addr: firewalled_addr,
                 udp_addr: firewalled_addr,
-                registered_at: Utc::now(),
+                registered_at: time::OffsetDateTime::now_utc(),
             },
         )
         .unwrap();
@@ -429,7 +429,7 @@ async fn kad_callback_req_without_held_socket_does_not_relay() {
                 buddy_id,
                 tcp_addr: firewalled_addr,
                 udp_addr: firewalled_addr,
-                registered_at: Utc::now(),
+                registered_at: time::OffsetDateTime::now_utc(),
             },
         )
         .unwrap();
@@ -511,7 +511,7 @@ fn kad_snoop_entry_builders_preserve_passive_search_shapes() {
         0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05, 0x0c, 0x0b, 0x0a, 0x09, 0x10, 0x0f, 0x0e,
         0x0d,
     ]);
-    let now = Utc::now();
+    let now = time::OffsetDateTime::now_utc();
 
     let keyword = build_keyword_snoop_entry(
         &SearchKeyReq {

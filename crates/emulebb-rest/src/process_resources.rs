@@ -64,7 +64,7 @@ impl RawSample {
         let at = Instant::now();
         Self {
             at,
-            sampled_at: chrono::Utc::now().timestamp(),
+            sampled_at: time::OffsetDateTime::now_utc().unix_timestamp(),
             cpu_time,
             resident_memory_bytes: resident_memory_bytes(),
         }

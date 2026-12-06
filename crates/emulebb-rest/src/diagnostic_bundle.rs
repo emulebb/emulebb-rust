@@ -7,8 +7,8 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use chrono::Utc;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 
 use crate::{
     RestState,
@@ -117,7 +117,7 @@ pub(crate) async fn capture(state: &RestState, max_bytes: usize) -> Result<Box<[
 
     let payload = json!({
         "schema": DIAGNOSTIC_BUNDLE_SCHEMA,
-        "capturedAt": Utc::now().timestamp(),
+        "capturedAt": OffsetDateTime::now_utc().unix_timestamp(),
         "app": app_info_response(state.core.app_info()),
         "status": status,
         "settings": settings,

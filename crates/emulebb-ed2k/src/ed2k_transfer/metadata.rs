@@ -8,13 +8,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::Utc;
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{
     JobToken, MetadataDownloadPeerDelta, MetadataDownloadSourceRoute, MetadataLocalShareEntry,
     MetadataSharedFilePage, MetadataSharedFileQuery, MetadataVerifiedLocalContent,
     NativeFileFingerprint,
 };
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::ed2k_server::Ed2kFoundSource;
@@ -228,7 +228,7 @@ impl Ed2kTransferRuntime {
             reporter_endpoint: reporter_endpoint.map(str::to_owned),
             raw_name: raw_name.to_owned(),
             normalized_name,
-            observed_at_s: Utc::now().timestamp(),
+            observed_at_s: OffsetDateTime::now_utc().unix_timestamp(),
         };
         self.apply_peer_delta(
             token,
@@ -516,8 +516,8 @@ impl Ed2kTransferRuntime {
         available_parts: Vec<bool>,
         observed_at: std::time::Instant,
     ) -> Result<()> {
-        let age = chrono::TimeDelta::from_std(observed_at.elapsed())?;
-        let observed_at_s = (chrono::Utc::now() - age).timestamp().max(0);
+        let age = time::SignedDuration::try_from(observed_at.elapsed())?;
+        let observed_at_s = (OffsetDateTime::now_utc() - age).unix_timestamp().max(0);
         self.apply_peer_delta(
             token,
             emulebb_metadata::MetadataDownloadPeerDelta::Availability {

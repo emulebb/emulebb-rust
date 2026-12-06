@@ -1,10 +1,10 @@
 //! Builders that turn inbound Kad search requests into snoop-queue entries.
 
-use chrono::{DateTime, Utc};
 use emulebb_index::SnoopEntry;
 use emulebb_kad_proto::{SearchKeyReq, SearchNotesReq, SearchSourceReq};
+use time::OffsetDateTime;
 
-pub(crate) fn build_keyword_snoop_entry(req: &SearchKeyReq, now: DateTime<Utc>) -> SnoopEntry {
+pub(crate) fn build_keyword_snoop_entry(req: &SearchKeyReq, now: OffsetDateTime) -> SnoopEntry {
     let restrictive_payload_hex =
         (!req.restrictive_payload.is_empty()).then(|| hex::encode(&req.restrictive_payload));
     SnoopEntry::Keyword {
@@ -19,7 +19,7 @@ pub(crate) fn build_keyword_snoop_entry(req: &SearchKeyReq, now: DateTime<Utc>) 
     }
 }
 
-pub(crate) fn build_source_snoop_entry(req: &SearchSourceReq, now: DateTime<Utc>) -> SnoopEntry {
+pub(crate) fn build_source_snoop_entry(req: &SearchSourceReq, now: OffsetDateTime) -> SnoopEntry {
     SnoopEntry::Source {
         logical_key: source_logical_key(req),
         target: req.target.to_string(),
@@ -32,7 +32,7 @@ pub(crate) fn build_source_snoop_entry(req: &SearchSourceReq, now: DateTime<Utc>
     }
 }
 
-pub(crate) fn build_notes_snoop_entry(req: &SearchNotesReq, now: DateTime<Utc>) -> SnoopEntry {
+pub(crate) fn build_notes_snoop_entry(req: &SearchNotesReq, now: OffsetDateTime) -> SnoopEntry {
     SnoopEntry::Notes {
         logical_key: notes_logical_key(req),
         target: req.target.to_string(),

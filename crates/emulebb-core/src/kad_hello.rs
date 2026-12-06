@@ -15,7 +15,6 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use emulebb_ed2k::{
     ed2k_server::Ed2kServerState,
     ed2k_tcp::{
@@ -30,6 +29,7 @@ use emulebb_kad_proto::{
     Firewalled2Req, FirewalledRes, HelloReq, HelloRes, KAD_VERSION, KadPacket, NodeId, Tag,
     TagValue, constants::KADEMLIA_VERSION8_49B, tag_name,
 };
+use time::OffsetDateTime;
 use tokio::{
     net::{TcpListener, TcpSocket},
     sync::{Mutex, RwLock},
@@ -156,7 +156,7 @@ pub(crate) fn kad_explicit_udp_port(
     internal_port: u16,
 ) -> Option<u16> {
     let external_only = firewall
-        .current_udp_peer_verification(dht.udp_probe_binding(), Utc::now())
+        .current_udp_peer_verification(dht.udp_probe_binding(), OffsetDateTime::now_utc())
         .is_some_and(|proof| proof.external_address.port() != internal_port);
     (!external_only).then_some(internal_port)
 }
@@ -336,7 +336,7 @@ async fn kad_firewalled_request_allowed(
     if kad_firewall
         .lock()
         .await
-        .is_tcp_firewall_check_ip(from.ip(), Utc::now())
+        .is_tcp_firewall_check_ip(from.ip(), OffsetDateTime::now_utc())
     {
         tracing::debug!("ignoring Kad firewalled-check from {from}: TCP firewall-check collision");
         return false;
@@ -590,7 +590,7 @@ mod tests {
         kad_firewall
             .lock()
             .await
-            .add_tcp_firewall_check_ip(IpAddr::V4(peer_ip), Utc::now());
+            .add_tcp_firewall_check_ip(IpAddr::V4(peer_ip), OffsetDateTime::now_utc());
         assert!(
             !kad_firewalled_request_allowed(
                 &reachability,

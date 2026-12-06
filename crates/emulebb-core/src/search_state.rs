@@ -7,6 +7,7 @@ use emulebb_metadata::MetadataStore;
 use emulebb_metadata::{
     MetadataSearchData, MetadataSearchResultFields, MetadataSearchSpec, normalized_search_query,
 };
+use time::OffsetDateTime;
 
 #[cfg(test)]
 pub(crate) fn persist_search(metadata: &MetadataStore, search: &Search) -> Result<()> {
@@ -15,7 +16,7 @@ pub(crate) fn persist_search(metadata: &MetadataStore, search: &Search) -> Resul
     };
 
     let status = MetadataSearchStatus::parse(&search.status).context("invalid search status")?;
-    let updated_at_s = search.updated_at.timestamp();
+    let updated_at_s = search.updated_at.unix_timestamp();
     metadata
         .transition_search(
             search.id.parse().context("invalid search identity")?,
@@ -66,9 +67,9 @@ pub(crate) fn search_to_metadata(search: &Search) -> MetadataSearchData {
         resolved_method: search.resolved_method.clone(),
         status: search.status.clone(),
         status_reason: search.status_reason.clone(),
-        created_at_s: search.created_at.timestamp(),
-        updated_at_s: search.updated_at.timestamp(),
-        completed_at_s: (search.status == "completed").then(|| search.updated_at.timestamp()),
+        created_at_s: search.created_at.unix_timestamp(),
+        updated_at_s: search.updated_at.unix_timestamp(),
+        completed_at_s: (search.status == "completed").then(|| search.updated_at.unix_timestamp()),
     }
 }
 
@@ -151,7 +152,7 @@ pub(crate) async fn publish_search_activity(
 ) {
     let mut state = state.lock().await;
     if let Some(search) = state.searches.get_mut(search_id) {
-        search.updated_at = chrono::Utc::now();
+        search.updated_at = OffsetDateTime::now_utc();
     }
 }
 
@@ -159,7 +160,6 @@ pub(crate) async fn publish_search_activity(
 mod tests {
     use super::*;
     use crate::{SearchProgress, SearchResultMedia, SearchResultObservation, SearchSpec};
-    use chrono::Utc;
 
     #[test]
     fn complete_spec_and_terminal_reason_survive_persistence() {
@@ -181,7 +181,7 @@ mod tests {
             album: "Example Album".to_string(),
             artist: "Example Artist".to_string(),
         };
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut result = SearchResult::from_observation(
             String::new(),
             "audio".to_string(),
@@ -246,7 +246,7 @@ mod tests {
                         media_codec: Some("flac".into()),
                         ..Default::default()
                     },
-                    observed_at_s: now.timestamp(),
+                    observed_at_s: now.unix_timestamp(),
                 }],
                 &emulebb_metadata::MetadataSearchProjection {
                     session_id: search.id.parse().unwrap(),

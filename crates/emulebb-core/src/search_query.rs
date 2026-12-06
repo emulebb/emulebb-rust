@@ -1,9 +1,9 @@
 //! Search-result construction and request-side filtering for the `/api/v1/searches` surface.
 
-use chrono::Utc;
 use emulebb_ed2k::ed2k_server::{Ed2kSearchFile, SearchCriteria};
 use emulebb_kad_dht::SearchResult as KadSearchResult;
 use std::net::SocketAddr;
+use time::OffsetDateTime;
 
 use crate::{
     SearchCreate, SearchResult, SearchResultMedia, SearchResultObservation,
@@ -179,7 +179,7 @@ pub(crate) fn search_result_from_ed2k(
         aich_hash: file.aich_hash.unwrap_or_default(),
         complete: false,
         directory: file.directory.unwrap_or_default(),
-        observed_at: Utc::now(),
+        observed_at: OffsetDateTime::now_utc(),
     };
     SearchResult::from_observation(
         search_id.to_string(),
@@ -217,7 +217,7 @@ pub(crate) fn search_result_from_kad(
         bitrate_kbps: result.media_bitrate_kbps.unwrap_or_default(),
         codec: result.media_codec.unwrap_or_default(),
     };
-    let observed_at = Utc::now();
+    let observed_at = OffsetDateTime::now_utc();
     let reporter_endpoint = result
         .reporter_endpoint
         .map(|endpoint| endpoint.to_string());
@@ -278,7 +278,7 @@ mod tests {
                 aich_hash: String::new(),
                 complete: false,
                 directory: String::new(),
-                observed_at: Utc::now(),
+                observed_at: OffsetDateTime::now_utc(),
             },
         )
     }

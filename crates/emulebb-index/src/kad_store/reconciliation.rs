@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
-use chrono::{DateTime, Utc};
 use emulebb_metadata::MetadataKadPublishChange;
+use time::OffsetDateTime;
 
 use super::{
     KadLocalStore, keyword_snapshot, metadata_keyword_publish, metadata_note_publish,
@@ -21,7 +21,7 @@ pub enum KadPublishReconcileCursor {
 
 #[derive(Clone, Copy)]
 pub struct KadPublishReconcileBounds {
-    cutoff: DateTime<Utc>,
+    cutoff: OffsetDateTime,
     keyword_position: u64,
     source_note_position: u64,
 }
@@ -34,7 +34,7 @@ pub struct KadPublishReconcilePage {
 impl KadLocalStore {
     pub fn publish_reconciliation_bounds(
         &self,
-        cutoff: DateTime<Utc>,
+        cutoff: OffsetDateTime,
     ) -> KadPublishReconcileBounds {
         KadPublishReconcileBounds {
             cutoff,
@@ -166,7 +166,7 @@ mod tests {
         use super::super::source::{StoredSourcePublish, upsert_source_entry};
         use KadPublishReconcileCursor::{Note, Source};
 
-        let now = DateTime::from_timestamp(1_000, 0).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_000).unwrap();
         let mut store = KadLocalStore::new(KadLocalStoreConfig {
             enabled: true,
             ..Default::default()

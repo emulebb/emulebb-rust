@@ -12,7 +12,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Utc;
 pub use discovery_fetch::{
     DiscoveryUrlPolicy, NODES_DAT_MAX_BYTES, SERVER_MET_MAX_BYTES, discovery_client_builder,
     fetch_discovery_bytes,
@@ -97,6 +96,7 @@ use emulebb_metadata::{
 };
 pub use http_client::http_client_builder;
 pub use persistence_owner::PersistenceError;
+use time::OffsetDateTime;
 use tokio::{
     net::TcpListener,
     sync::{Mutex, RwLock},
@@ -792,7 +792,7 @@ impl EmulebbCore {
                     if snapshot.source_publishes.len() != loaded_source_count {
                         store.reconcile_publish_cache();
                     }
-                    store.merge_publish_snapshot(snapshot, Utc::now());
+                    store.merge_publish_snapshot(snapshot, OffsetDateTime::now_utc());
                 }
                 Err(error) => {
                     tracing::warn!("failed to hydrate Kad publish cache from metadata: {error:#}");
@@ -2939,7 +2939,7 @@ impl EmulebbCore {
                 .as_ref()?
                 .lock()
                 .await
-                .publish_snapshot(Utc::now()),
+                .publish_snapshot(OffsetDateTime::now_utc()),
         )
     }
 
@@ -3620,6 +3620,11 @@ impl KadSharedPublishActiveCounts {
     }
 }
 
+fn unix_time_millis() -> i64 {
+    let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    i64::try_from(nanos.div_euclid(1_000_000)).expect("time's date range fits signed milliseconds")
+}
+
 fn kad_shared_publish_kind_cap(kind: KadSharedPublishKind) -> usize {
     match kind {
         KadSharedPublishKind::Keyword => KAD_KEYWORD_PUBLISH_IN_FLIGHT_CAP,
@@ -3656,7 +3661,7 @@ async fn run_kad_shared_file_publish_loop(
         &runtime.metadata_store,
         &mut schedule,
         Instant::now(),
-        Utc::now().timestamp(),
+        OffsetDateTime::now_utc().unix_timestamp(),
     ) {
         tracing::warn!("failed to restore Kad keyword load deferrals: {error:#}");
     }
@@ -3670,7 +3675,7 @@ async fn run_kad_shared_file_publish_loop(
             schedule.prune_keyword_load_deferrals(last_load_deferral_prune);
             if let Err(error) = runtime
                 .metadata_store
-                .prune_kad_keyword_load_deferrals(Utc::now().timestamp())
+                .prune_kad_keyword_load_deferrals(OffsetDateTime::now_utc().unix_timestamp())
             {
                 tracing::warn!("failed to prune Kad keyword load deferrals: {error:#}");
             }
@@ -3761,7 +3766,7 @@ fn hydrate_kad_outbound_publish_schedule(
     metadata_store: &MetadataStore,
     schedule: &mut kad_publish_schedule::KadPublishSchedule,
 ) {
-    let wall_now_s = Utc::now().timestamp();
+    let wall_now_s = OffsetDateTime::now_utc().unix_timestamp();
     let instant_now = Instant::now();
     let persisted = match metadata_store.load_kad_outbound_publish_schedule() {
         Ok(persisted) => persisted,
@@ -3821,7 +3826,7 @@ fn persist_kad_outbound_publish(
             key: key.clone(),
             published_at_s: published_at_ms / 1000,
         },
-        Utc::now().timestamp(),
+        OffsetDateTime::now_utc().unix_timestamp(),
     ) {
         tracing::warn!(
             file_hash,
@@ -4196,7 +4201,7 @@ async fn publish_kad_due_shared_files(
     // to publishing (past the gate / DHT-busy / in-flight-budget short-circuits),
     // so a gate-blocked, DHT-busy or in-flight-full tick never pays for the
     // clone+rank+sort — only the cheap hash read above ran on those ticks.
-    let now_unix_ms = Utc::now().timestamp_millis();
+    let now_unix_ms = unix_time_millis();
     let KadPublishCandidateSets {
         source_scan,
         source_item_count,
@@ -4325,7 +4330,7 @@ async fn publish_kad_due_shared_files(
                     &file_hash_text,
                     MetadataKadOutboundPublishKey::Source,
                     started_at,
-                    Utc::now().timestamp_millis(),
+                    unix_time_millis(),
                     source_publish_buddy_ip,
                 );
                 runtime.file_publication.source_started(&file_hash_text);
@@ -4427,7 +4432,7 @@ async fn publish_kad_due_shared_files(
                         &keyword_file_hashes,
                         &keyword,
                         started_at,
-                        Utc::now().timestamp_millis(),
+                        unix_time_millis(),
                     );
                     runtime
                         .file_publication
@@ -4503,7 +4508,7 @@ async fn publish_kad_due_shared_files(
                     &file_hash_text,
                     MetadataKadOutboundPublishKey::Notes,
                     started_at,
-                    Utc::now().timestamp_millis(),
+                    unix_time_millis(),
                     None,
                 );
                 available_publish_starts = available_publish_starts.saturating_sub(1);
@@ -4690,7 +4695,7 @@ async fn drain_completed_kad_publish_tasks(
                         runtime.file_publication.keyword_finished(
                             &outcome.file_hashes,
                             keyword,
-                            batch_acknowledged.then(|| Utc::now().timestamp()),
+                            batch_acknowledged.then(|| OffsetDateTime::now_utc().unix_timestamp()),
                         );
                     }
                     record_kad_publish_completion(runtime, outcome.kind, published_count, stats);
@@ -4704,7 +4709,7 @@ async fn drain_completed_kad_publish_tasks(
                             *target,
                             stats,
                             Instant::now(),
-                            Utc::now().timestamp(),
+                            OffsetDateTime::now_utc().unix_timestamp(),
                         ) {
                             Ok(true) => tracing::debug!(
                                 keyword = term.as_str(),
@@ -4729,7 +4734,8 @@ async fn drain_completed_kad_publish_tasks(
                 KadSharedPublishKind::Source => {
                     runtime.file_publication.source_finished(
                         &primary_file_hash,
-                        (stats.acked_contacts > 0).then(|| Utc::now().timestamp()),
+                        (stats.acked_contacts > 0)
+                            .then(|| OffsetDateTime::now_utc().unix_timestamp()),
                     );
                     record_kad_publish_completion(runtime, outcome.kind, 1, stats);
                     accumulate_publish_stats(source_totals, stats);
@@ -5698,7 +5704,7 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
             counts,
         );
 
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         {
             let mut state = runtime.kad_buddy.lock().await;
             // Drop buddies we no longer need (became reachable / firewalled),
@@ -5732,7 +5738,7 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
             if state.reconcile_incoming_buddy(
                 buddy_attached,
                 now,
-                chrono::Duration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS),
+                time::SignedDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS),
             ) {
                 tracing::debug!(
                     "released a stale incoming Kad buddy claim (no attached buddy session)"
@@ -6180,7 +6186,7 @@ async fn handle_kad_local_store_packet(
             // externally observed IP (oracle Process_KADEMLIA_FIREWALLED_RES).
             // Accept it only from an IP we actually probed (IsKadFirewallCheckIP)
             // and record it against the active recheck round.
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             let reported_ip = IpAddr::V4(Ipv4Addr::from(res.ip.to_be_bytes()));
             let outcome = {
                 let mut firewall = kad_firewall.lock().await;
@@ -6217,7 +6223,7 @@ async fn handle_kad_local_store_packet(
                     from.ip(),
                     packet.error_code,
                     packet.udp_port,
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                 )
             };
             match outcome {
@@ -6325,7 +6331,7 @@ async fn handle_kad_local_store_packet(
             }
         }
         KadPacket::SearchKeyReq(req) => {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             if let Some(snoop_queue) = snoop_queue {
                 record_kad_snoop_entry(snoop_queue, build_keyword_snoop_entry(&req, now)).await;
             }
@@ -6344,7 +6350,7 @@ async fn handle_kad_local_store_packet(
             send_local_search_response(dht, reply, response).await;
         }
         KadPacket::SearchSourceReq(req) => {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             if let Some(snoop_queue) = snoop_queue {
                 record_kad_snoop_entry(snoop_queue, build_source_snoop_entry(&req, now)).await;
             }
@@ -6363,7 +6369,7 @@ async fn handle_kad_local_store_packet(
             send_local_search_response(dht, reply, response).await;
         }
         KadPacket::SearchNotesReq(req) => {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             if let Some(snoop_queue) = snoop_queue {
                 record_kad_snoop_entry(snoop_queue, build_notes_snoop_entry(&req, now)).await;
             }
@@ -6411,7 +6417,7 @@ async fn handle_kad_local_store_packet(
                     req.target,
                     &req.entries,
                     publisher_ip,
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                 )
             };
             let _ = dht
@@ -6458,7 +6464,7 @@ async fn handle_kad_local_store_packet(
                     source_ip,
                     from.port(),
                     &req.tags,
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                 )
             } else {
                 None
@@ -6499,7 +6505,7 @@ async fn handle_kad_local_store_packet(
                     req.publisher_id,
                     publisher_ip,
                     &req.tags,
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                 )
             } else {
                 None
@@ -6669,7 +6675,7 @@ async fn handle_kad_find_buddy_req(
     // wired (the fwcheck-collision guard covers the main conflicting relationship).
     {
         let firewall = kad_firewall.lock().await;
-        if firewall.is_tcp_firewall_check_ip(from.ip(), Utc::now()) {
+        if firewall.is_tcp_firewall_check_ip(from.ip(), OffsetDateTime::now_utc()) {
             diag_kad_event::buddy_request(
                 diag_kad_event::KadBuddyRequestDecision::TcpFirewallCheckCollision,
                 from,
@@ -6696,7 +6702,7 @@ async fn handle_kad_find_buddy_req(
         buddy_id: req.buddy_id,
         tcp_addr: SocketAddr::new(from.ip(), req.tcp_port),
         udp_addr: from,
-        registered_at: Utc::now(),
+        registered_at: OffsetDateTime::now_utc(),
     };
 
     {
@@ -6796,7 +6802,7 @@ async fn handle_kad_find_buddy_res(
         tcp_addr: SocketAddr::new(from.ip(), res.tcp_port),
         udp_addr: from,
         connect_options: res.connect_options.unwrap_or(0),
-        acquired_at: Utc::now(),
+        acquired_at: OffsetDateTime::now_utc(),
     };
     let cancel = CancellationToken::new();
     {
@@ -6885,7 +6891,8 @@ async fn run_outgoing_buddy_offers(
             current_cancel.take();
             return;
         }
-        let Some(next) = state.next_outgoing_buddy_offer(buddy.tcp_addr, Utc::now()) else {
+        let Some(next) = state.next_outgoing_buddy_offer(buddy.tcp_addr, OffsetDateTime::now_utc())
+        else {
             current_cancel.take();
             return;
         };
@@ -6937,7 +6944,7 @@ async fn authorize_outgoing_buddy(
         || current.as_ref() != Some(cancel)
         || !runtime.dht.is_running()
         || runtime.dht.udp_probe_binding() != binding
-        || !state.can_establish_outgoing_buddy(Utc::now())
+        || !state.can_establish_outgoing_buddy(OffsetDateTime::now_utc())
     {
         return None;
     }
