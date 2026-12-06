@@ -759,6 +759,53 @@ impl transfer::Ed2kTransferRuntime {
             .await
             .map_err(|_| LocalMutationError::Unknown)?
     }
+    /// Retry an authoritative status read under brief persistence contention.
+    /// The operation must be read-only and release its admission on failure.
+    /// Neither the caller nor the operation may hold a job or content guard or
+    /// another result lease across attempts.
+    pub async fn retry_persistence_status_read<T, F>(&self, read: impl Fn() -> F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+        const RETRY_TIMEOUT: Duration = Duration::from_secs(1);
+
+        fn is_busy(error: &anyhow::Error) -> bool {
+            matches!(
+                error.downcast_ref::<LocalMutationError>(),
+                Some(LocalMutationError::Busy)
+            )
+        }
+
+        match read().await {
+            Err(error) if is_busy(&error) => {}
+            result => return result,
+        }
+        // A failed projection can wake a capacity listener by dropping its own
+        // source lease. Pace retries so that this cannot cause a busy loop.
+        // Only one caller waits under saturation, with the usual admission caps.
+        let _waiter = self
+            .local_mutations
+            .status_read_waiter
+            .try_lock()
+            .map_err(|_| LocalMutationError::Busy)?;
+        let deadline = tokio::time::Instant::now() + RETRY_TIMEOUT;
+        loop {
+            let next_attempt = tokio::time::Instant::now() + RETRY_INTERVAL;
+            if next_attempt >= deadline {
+                return Err(LocalMutationError::Busy.into());
+            }
+            tokio::time::sleep_until(next_attempt).await;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(LocalMutationError::Busy.into());
+            }
+            match read().await {
+                Err(error) if is_busy(&error) => {}
+                result => return result,
+            }
+        }
+    }
+
     /// Newest-ID native browsing. The existing owner performs SQLite work and
     /// the returned backing keeps its registry charge until final consumption.
     pub async fn query_download_jobs(

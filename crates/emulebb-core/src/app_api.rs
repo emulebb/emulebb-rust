@@ -65,6 +65,14 @@ impl EmulebbCore {
     pub async fn transfer_stats(
         &self,
     ) -> Result<emulebb_ed2k::ed2k_transfer::RetainedRead<TransferStats>> {
+        self.ed2k_transfers
+            .retry_persistence_status_read(|| self.read_transfer_stats())
+            .await
+    }
+
+    async fn read_transfer_stats(
+        &self,
+    ) -> Result<emulebb_ed2k::ed2k_transfer::RetainedRead<TransferStats>> {
         self.persistence_owner.check_coherent_state()?;
         let mut attempts = self.download_attempts.resource_stats();
         attempts.selected.extend(

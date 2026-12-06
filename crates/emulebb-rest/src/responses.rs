@@ -115,6 +115,7 @@ pub(crate) async fn status_response(state: &RestState) -> Result<Value> {
     let shared_file_count = state.core.shared_catalog_count().await;
     let download_file_count = transfers.total;
     let stats = stats_response(&status, &transfers, &upload_policy, &throughput, &scan);
+    drop(transfers);
     let runtime_diagnostics = runtime_diagnostics_response_with(
         state,
         shared_file_count,
@@ -135,14 +136,14 @@ pub(crate) async fn status_response(state: &RestState) -> Result<Value> {
 }
 
 pub(crate) async fn runtime_diagnostics_response(state: &RestState) -> Result<Value> {
-    let transfers = state.core.transfer_stats().await?;
+    let download_file_count = state.core.transfer_stats().await?.total;
     let upload_policy = state.core.upload_policy_metrics().await;
     let scan = state.core.library_scan();
     let shared_file_count = state.core.shared_catalog_count().await;
     Ok(runtime_diagnostics_response_with(
         state,
         shared_file_count,
-        transfers.total,
+        download_file_count,
         scan.hashing_count,
         scan.reload_progress,
         &upload_policy,

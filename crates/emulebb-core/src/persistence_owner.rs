@@ -196,6 +196,24 @@ impl LeasedKadSnapshot {
     }
 }
 
+struct CommandReceipt {
+    response: oneshot::Receiver<Result<Response, PersistenceError>>,
+    release_complete: oneshot::Receiver<()>,
+    transfers_attach_permit: bool,
+}
+
+impl CommandReceipt {
+    async fn finish(self) -> Result<Response, PersistenceError> {
+        let result = self.response.await.map_err(|_| PersistenceError::Worker)?;
+        if !self.transfers_attach_permit {
+            self.release_complete
+                .await
+                .map_err(|_| PersistenceError::Worker)?;
+        }
+        result
+    }
+}
+
 struct Request {
     command: Command,
     permit: Permit,
@@ -1275,6 +1293,17 @@ impl PersistenceOwner {
         drain_owned: bool,
         make_command: impl FnOnce() -> Result<Command, PersistenceError>,
     ) -> Result<Response, PersistenceError> {
+        self.try_submit_reserved(charge, drain_owned, make_command)?
+            .finish()
+            .await
+    }
+
+    fn try_submit_reserved(
+        &self,
+        charge: usize,
+        drain_owned: bool,
+        make_command: impl FnOnce() -> Result<Command, PersistenceError>,
+    ) -> Result<CommandReceipt, PersistenceError> {
         let (response, receive) = oneshot::channel();
         let (released, release_complete) = oneshot::channel();
         let is_attach;
@@ -1335,13 +1364,11 @@ impl PersistenceOwner {
                 });
             }
         }
-        let result = receive.await.map_err(|_| PersistenceError::Worker)?;
-        if !is_attach {
-            release_complete
-                .await
-                .map_err(|_| PersistenceError::Worker)?;
-        }
-        result
+        Ok(CommandReceipt {
+            response: receive,
+            release_complete,
+            transfers_attach_permit: is_attach,
+        })
     }
     pub(crate) async fn close_and_drain(&self) -> Result<(), PersistenceError> {
         {

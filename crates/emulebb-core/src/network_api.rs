@@ -609,7 +609,10 @@ impl EmulebbCore {
             let persistence = self
                 .persistence_owner
                 .owner(&self.metadata_store, &self.state)?;
-            let kad_node_id = persistence.load_or_create_kad_node_id().await?;
+            let kad_node_id = persistence
+                .load_or_create_kad_node_id()
+                .await
+                .context("load the persistent Kad identity before eD2K startup")?;
             let configured_bootstrap_endpoints_text =
                 configured_kad_bootstrap_endpoints_text(&network.kad_bootstrap_endpoints);
             let kad_bind_if_index = network
@@ -735,7 +738,10 @@ impl EmulebbCore {
                     .context("read eD2K TCP bound address")?,
                 kad_udp: dht.bind_addr().context("read Kad UDP bound address")?,
             };
-            let handoff = persistence.attach_kad(&dht).await?;
+            let handoff = persistence
+                .attach_kad(&dht)
+                .await
+                .context("attach Kad persistence before eD2K startup")?;
             #[cfg(test)]
             {
                 let gate = self.kad_startup_gate.lock().unwrap().clone();

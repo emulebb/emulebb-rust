@@ -600,6 +600,38 @@ async fn explicit_root_continuation_reconciles_each_removed_root() {
 }
 
 #[tokio::test]
+async fn kad_startup_identity_waits_before_enqueuing_on_full_quota() {
+    let (store, _state, owner) = setup();
+    let quota = Arc::clone(&owner.admission.lock().unwrap().quota);
+    let blocked = {
+        let mut usage = quota.lock().unwrap();
+        assert_eq!(usage.bytes, 0);
+        usage.bytes = MAX_BYTES;
+        ByteLease {
+            quota: Arc::clone(&quota),
+            bytes: MAX_BYTES,
+        }
+    };
+    let identity = owner.load_or_create_kad_node_id();
+    let mut identity = std::pin::pin!(identity);
+
+    assert!(
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(identity.as_mut().poll(cx).is_pending())
+        })
+        .await
+    );
+    assert_eq!(usage(&owner), (0, MAX_BYTES));
+    assert!(store.load_local_identity("kad-node-id").unwrap().is_none());
+
+    drop(blocked);
+    let identity = identity.await.unwrap();
+    assert_eq!(owner.load_or_create_kad_node_id().await.unwrap(), identity);
+    assert_eq!(usage(&owner), (0, 0));
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test]
 async fn cancelled_identity_request_completes_before_drain() {
     let (store, state, owner) = setup();
     let held = state.lock().await;

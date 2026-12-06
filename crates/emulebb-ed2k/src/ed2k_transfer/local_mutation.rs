@@ -122,6 +122,7 @@ pub(super) struct LocalMutationRegistry {
     pub(super) residents: Arc<super::resident::ResidentControl>,
     state: Mutex<State>,
     join_gate: tokio::sync::Mutex<()>,
+    status_read_waiter: tokio::sync::Mutex<()>,
     preparation: Arc<std::sync::atomic::AtomicBool>,
     cleanup: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -144,6 +145,7 @@ impl LocalMutationRegistry {
             ))),
             state: Mutex::new(state),
             join_gate: Default::default(),
+            status_read_waiter: Default::default(),
             preparation: Default::default(),
             cleanup: Default::default(),
         }

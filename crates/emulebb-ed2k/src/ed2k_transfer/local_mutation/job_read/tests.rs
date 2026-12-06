@@ -432,6 +432,77 @@ async fn native_queries_preserve_order_filter_and_retained_charge() {
     runtime.local_mutations.seal_and_drain().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn status_reads_retry_projection_without_increasing_capacity() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+    let registry = &runtime.local_mutations;
+    let capacity = Arc::clone(&registry.state.lock().unwrap().capacity);
+    let charge = emulebb_metadata::SERVER_READ_MAX_BYTES;
+    let occupied = capacity
+        .reserve(FALLBACK_TRANSIENT_BYTES - charge, false, false)
+        .unwrap();
+    let projection_attempted = tokio::sync::Notify::new();
+    let status = runtime.retry_persistence_status_read(|| async {
+        let summary = runtime.server_summary(None).await.unwrap();
+        let result = summary.try_project(4096, |summary| Ok(summary.total));
+        projection_attempted.notify_one();
+        result
+    });
+    let mut status = std::pin::pin!(status);
+
+    tokio::select! {
+        biased;
+        result = &mut status => panic!("projection must wait for capacity, got {result:?}"),
+        () = projection_attempted.notified() => {}
+    }
+    assert!(registry.status_read_waiter.try_lock().is_err());
+    assert_eq!(capacity.usage().bytes, FALLBACK_TRANSIENT_BYTES - charge);
+    let busy = runtime
+        .retry_persistence_status_read(|| async {
+            runtime
+                .server_page(Default::default())
+                .await?
+                .try_project(4096, |page| Ok(page.total))
+        })
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        busy.downcast_ref::<LocalMutationError>(),
+        Some(LocalMutationError::Busy)
+    ));
+
+    drop(occupied);
+    let total = status.await.unwrap();
+    assert_eq!(*total, 0);
+    drop(total);
+    registry.seal_and_drain().await.unwrap();
+    assert_eq!(capacity.usage().bytes, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_read_releases_waiter_after_repeated_busy() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+    let registry = &runtime.local_mutations;
+    let attempts = std::cell::Cell::new(0);
+
+    let error = runtime
+        .retry_persistence_status_read(|| {
+            attempts.set(attempts.get() + 1);
+            std::future::ready(Err::<(), _>(LocalMutationError::Busy.into()))
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<LocalMutationError>(),
+        Some(LocalMutationError::Busy)
+    ));
+    assert!((2..=20).contains(&attempts.get()));
+    assert!(registry.status_read_waiter.try_lock().is_ok());
+}
+
 #[tokio::test]
 async fn server_reads_share_capacity_and_release_missing_or_closed_results() {
     let root = tempfile::tempdir().unwrap();

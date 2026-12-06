@@ -44,6 +44,14 @@ fn read_error(error: anyhow::Error) -> anyhow::Error {
 
 impl EmulebbCore {
     pub async fn server_connection_summary(&self) -> Result<RetainedRead<ServerConnectionSummary>> {
+        self.ed2k_transfers
+            .retry_persistence_status_read(|| self.read_server_connection_summary())
+            .await
+    }
+
+    async fn read_server_connection_summary(
+        &self,
+    ) -> Result<RetainedRead<ServerConnectionSummary>> {
         self.persistence_owner.check_coherent_state()?;
         let connection = self.ed2k_server_connection_view().await;
         let endpoint = connection
