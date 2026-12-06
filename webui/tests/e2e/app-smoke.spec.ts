@@ -1351,6 +1351,108 @@ test("shared file metadata form validates rating and priority contract", async (
   expect(JSON.parse(sharedFilePatch?.body ?? "{}")).toEqual({ uploadPriority: "release", comment: "Verified release", rating: 5 });
 });
 
+for (const switchFile of [false, true]) {
+  test(`a delayed Library save preserves ${switchFile ? "the next file's" : "the same file's"} newer draft`, async ({ page }) => {
+    const requests: RecordedApiRequest[] = [];
+    const mock = installMockApi(requests);
+    let releaseSave = () => {};
+    const heldSave = new Promise<void>((resolve) => { releaseSave = resolve; });
+    const submitted: unknown[] = [];
+    await page.route("**/api/v1/**", async (route) => {
+      const request = route.request();
+      if (request.method() === "PATCH" && new URL(request.url()).pathname.startsWith("/api/v1/library/files/")) {
+        submitted.push(request.postDataJSON());
+        await heldSave;
+      }
+      return mock(route);
+    });
+
+    await page.goto("/library");
+    const metadata = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Metadata" }) });
+    const comment = metadata.getByLabel("Comment");
+    const save = metadata.getByRole("button", { name: "Save" });
+    await comment.fill("Submitted first draft");
+    await save.click();
+    await expect.poll(() => submitted.length).toBe(1);
+    await expect(save).toBeDisabled();
+    await save.evaluate((button: HTMLButtonElement) => button.form!.requestSubmit());
+
+    if (switchFile) {
+      await page.getByRole("button", { name: "Next", exact: true }).click();
+      await expect(metadata.getByText("Second Shared Sample.bin", { exact: true })).toBeVisible();
+    }
+    await comment.fill("Keep this newer draft");
+    const detailReads = () => requests.filter((request) => request.method === "GET" && /^library\/files\/[a-f0-9]{32}$/.test(request.path)).length;
+    const readsBeforeAcknowledgement = detailReads();
+    releaseSave();
+
+    await expect(page.getByText("Library file metadata saved for Shared Sample.bin", { exact: true })).toBeVisible();
+    await expect(comment).toHaveValue("Keep this newer draft");
+    await expect(comment).toBeFocused();
+    expect(detailReads()).toBe(readsBeforeAcknowledgement);
+    expect(submitted).toEqual([expect.objectContaining({ comment: "Submitted first draft" })]);
+    expect(requests.filter((request) => request.method === "PATCH").map((request) => request.path))
+      .toEqual(["library/files/ffeeddccbbaa99887766554433221100"]);
+  });
+}
+
+test("Library metadata save failure preserves the draft for retry", async ({ page }) => {
+  const mock = installMockApi([]);
+  const submitted: unknown[] = [];
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    if (request.method() === "PATCH" && new URL(request.url()).pathname.startsWith("/api/v1/library/files/")) {
+      submitted.push(request.postDataJSON());
+      if (submitted.length === 1) return route.fulfill({ status: 503, json: { error: { message: "Try again" } } });
+    }
+    return mock(route);
+  });
+
+  await page.goto("/library");
+  const metadata = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Metadata" }) });
+  const comment = metadata.getByLabel("Comment");
+  const save = metadata.getByRole("button", { name: "Save" });
+  await comment.fill("Retry this draft");
+  await save.click();
+  await expect(page.getByText("Could not save metadata for Shared Sample.bin.", { exact: false })).toBeVisible();
+  await expect(comment).toHaveValue("Retry this draft");
+  await save.click();
+  await expect(page.getByText("Library file metadata saved for Shared Sample.bin", { exact: true })).toBeVisible();
+  expect(submitted).toHaveLength(2);
+  expect(submitted[0]).toMatchObject({ comment: "Retry this draft" });
+  expect(submitted[1]).toEqual(submitted[0]);
+});
+
+test("a Library save acknowledgement from before logout does not show after sign-in", async ({ page }) => {
+  const mock = installMockApi([]);
+  let releaseSave = () => {};
+  const heldSave = new Promise<void>((resolve) => { releaseSave = resolve; });
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    if (request.method() === "PATCH" && new URL(request.url()).pathname.startsWith("/api/v1/library/files/")) {
+      await heldSave;
+    }
+    return mock(route);
+  });
+
+  await page.goto("/library");
+  const metadata = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Metadata" }) });
+  await metadata.getByLabel("Comment").fill("Previous session draft");
+  const submitted = page.waitForRequest((request) => request.method() === "PATCH" && request.url().includes("/api/v1/library/files/"));
+  await metadata.getByRole("button", { name: "Save" }).click();
+  const patch = await submitted;
+  await page.getByRole("button", { name: "Log out", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Connect to the local daemon" })).toBeVisible();
+  await page.getByPlaceholder("X-API-Key").fill("sample-key");
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByText("API key verified")).toBeVisible();
+  const response = page.waitForResponse((candidate) => candidate.request() === patch);
+  releaseSave();
+  expect((await response).status()).toBe(204);
+  await expect(page.getByText("API key verified")).toBeVisible();
+  await expect(page.getByText("Library file metadata saved", { exact: false })).toHaveCount(0);
+});
+
 test("background updates preserve the Library query, page, and selection", async ({ page }) => {
   const requests: RecordedApiRequest[] = [];
   await page.route("**/api/v1/**", installMockApi(requests));

@@ -45,8 +45,9 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
   const [priority, setPriority] = useState("normal");
   const [comment, setComment] = useState("");
   const [rating, setRating] = useState("0");
-  const dirty = useRef(false);
-  const editorHash = useRef("");
+  const editor = useRef({ hash: "", revision: 0, dirty: false });
+  const pendingSaves = useRef(new Set<string>());
+  const [savingHashes, setSavingHashes] = useState<ReadonlySet<string>>(() => new Set());
   const selected = page?.data.find((file) => file.hash === selectedHash) ?? page?.data[0];
   const hash = selected?.hash ?? "";
   const searchError = searchDraft.trim() && [...searchDraft.trim()].length < 3 ? "Enter at least 3 characters to search filenames." : "";
@@ -86,22 +87,55 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
 
   useEffect(() => {
     let current = true;
-    if (editorHash.current !== hash) { dirty.current = false; editorHash.current = hash; setDetail(null); }
+    if (editor.current.hash !== hash) {
+      editor.current = { hash, revision: 0, dirty: false };
+      setDetail(null);
+    }
     setDetailError("");
     if (!hash) { setDetail(null); return; }
+    const draft = editor.current;
+    const revision = draft.revision;
     void props.client.get<LibraryFileDetail>(`library/files/${hash}`).then((value) => {
-      if (!current) return;
+      if (!current || editor.current !== draft) return;
       setDetail(value);
-      if (!dirty.current) { setPriority(value.uploadPriority); setComment(value.comment); setRating(String(value.rating)); }
+      if (!draft.dirty && draft.revision === revision) {
+        setPriority(value.uploadPriority);
+        setComment(value.comment);
+        setRating(String(value.rating));
+      }
     }).catch((caught) => { if (current) { setDetail(null); setDetailError(errorMessage(caught)); } });
     return () => { current = false; };
   }, [props.client, generation, hash]);
 
-  const save = async () => {
+  const markEdited = () => {
+    editor.current.revision += 1;
+    editor.current.dirty = true;
+  };
+  const save = () => {
     const parsed = parseRating(rating);
-    if (!detail || detail.hash !== hash || parsed === null) return;
-    await props.client.patch(`library/files/${hash}`, { uploadPriority: priority, comment, rating: parsed });
-    dirty.current = false; setGeneration((value) => value + 1);
+    if (!selected || detail?.hash !== hash || parsed === null || pendingSaves.current.has(hash)) return;
+    const draft = editor.current;
+    const revision = draft.revision;
+    const name = selected.displayName;
+    const update = { uploadPriority: priority, comment, rating: parsed };
+    pendingSaves.current.add(hash);
+    setSavingHashes(new Set(pendingSaves.current));
+    void props.run(async () => {
+      try {
+        await props.client.patch(`library/files/${hash}`, update);
+        // WHY: a delayed acknowledgement belongs to the submitted editor and draft only.
+        if (editor.current === draft && draft.revision === revision) {
+          draft.revision += 1;
+          draft.dirty = false;
+          setGeneration((value) => value + 1);
+        }
+      } catch (caught) {
+        throw new Error(`Could not save metadata for ${name}. ${errorMessage(caught)}`, { cause: caught });
+      } finally {
+        pendingSaves.current.delete(hash);
+        setSavingHashes(new Set(pendingSaves.current));
+      }
+    }, `Library file metadata saved for ${name}`, { refresh: false });
   };
   const toggleSharing = async () => {
     if (!selected) return;
@@ -144,12 +178,12 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
     <section class="panel card"><div class="section-title"><h2>Metadata</h2><span>{selected?.displayName ?? "No selection"}</span></div>
       {detailError && <p class="field-error">{detailError}</p>}
       {selected && detail?.hash === hash && <><button class="btn" type="button" onClick={() => void props.run(toggleSharing, "Sharing policy saved", { refresh: false })}>{selected.sharingEnabled ? "Disable sharing" : "Enable sharing"}</button>
-        <form class="editor-grid" onSubmit={(event) => { event.preventDefault(); void props.run(save,"Library file metadata saved", { refresh: false }); }}>
-          <label>Upload priority<select class="form-select" value={priority} onInput={(event) => { dirty.current = true; setPriority(event.currentTarget.value); }}>{priorities.map(([value,label]) => <option value={value}>{label}</option>)}</select></label>
-          <label>Rating<input class="form-control" value={rating} inputMode="numeric" aria-invalid={ratingError ? "true" : "false"} onInput={(event) => { dirty.current = true; setRating(event.currentTarget.value); }} /></label>
-          <label class="wide-field">Comment<textarea class="form-control" value={comment} onInput={(event) => { dirty.current = true; setComment(event.currentTarget.value); }} /></label>
+        <form class="editor-grid" onSubmit={(event) => { event.preventDefault(); save(); }}>
+          <label>Upload priority<select class="form-select" value={priority} onInput={(event) => { markEdited(); setPriority(event.currentTarget.value); }}>{priorities.map(([value,label]) => <option value={value}>{label}</option>)}</select></label>
+          <label>Rating<input class="form-control" value={rating} inputMode="numeric" aria-invalid={ratingError ? "true" : "false"} onInput={(event) => { markEdited(); setRating(event.currentTarget.value); }} /></label>
+          <label class="wide-field">Comment<textarea class="form-control" value={comment} onInput={(event) => { markEdited(); setComment(event.currentTarget.value); }} /></label>
           <label class="wide-field">eD2K link<div class="copy-row"><input class="form-control" value={detail.ed2kLink ?? ""} readOnly /><button class="btn" type="button" disabled={!detail.ed2kLink} onClick={() => void navigator.clipboard?.writeText(detail.ed2kLink ?? "")}><Clipboard size={15} />Copy</button></div></label>
-          {ratingError && <p class="field-error">{ratingError}</p>}<button class="btn" type="submit" disabled={Boolean(ratingError)}><Save size={15} />Save</button>
+          {ratingError && <p class="field-error">{ratingError}</p>}<button class="btn" type="submit" disabled={Boolean(ratingError) || savingHashes.has(hash)}><Save size={15} />Save</button>
         </form>
         <h3>Publication</h3><dl class="detail-grid">{[
           { label: "eD2K", lane: detail.publication.ed2k, extra: "", description: "Sent to the connected server; eD2K servers do not acknowledge individual files." },
