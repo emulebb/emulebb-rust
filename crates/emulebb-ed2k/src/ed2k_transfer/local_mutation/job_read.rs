@@ -15,7 +15,7 @@ pub(in crate::ed2k_transfer) enum JobRead {
     VerifiedParts(emulebb_metadata::JobToken),
     Query(emulebb_metadata::DownloadJobQuery),
     Counts,
-    Waiting(Vec<JobId>),
+    TransferStatusCounts(Vec<JobId>),
     UploadFile([u8; 16]),
     UploadFiles(Vec<[u8; 16]>, Arc<super::capacity::UploadReadPermit>),
     ServerPage(emulebb_metadata::MetadataServerQuery),
@@ -31,7 +31,6 @@ pub(in crate::ed2k_transfer) enum JobRead {
         emulebb_metadata::JobToken,
         Option<u64>,
     ),
-    TransferCounts,
     Execution(emulebb_metadata::JobToken),
     SelectExecution(emulebb_metadata::JobToken),
     Sources(emulebb_metadata::JobToken, i64, usize),
@@ -66,7 +65,7 @@ pub(in crate::ed2k_transfer) enum JobReadResult {
     VerifiedParts(Option<RetainedRead<emulebb_metadata::MetadataDownloadVerifiedParts>>),
     Query(RetainedRead<emulebb_metadata::DownloadJobPage>),
     Counts(RetainedRead<emulebb_metadata::DownloadJobCounts>),
-    Waiting(RetainedRead<u64>),
+    TransferStatusCounts(RetainedRead<(u64, emulebb_metadata::MetadataTransferCounts)>),
     UploadFile(Option<RetainedRead<emulebb_metadata::MetadataUploadFileSummary>>),
     UploadFiles(RetainedRead<emulebb_metadata::MetadataUploadFileBatch>),
     ServerPage(RetainedRead<emulebb_metadata::MetadataServerPage>),
@@ -78,7 +77,6 @@ pub(in crate::ed2k_transfer) enum JobReadResult {
     LibraryFileDetail(Option<RetainedRead<emulebb_metadata::MetadataLibraryFileDetail>>),
     LibraryLocations(Option<RetainedRead<emulebb_metadata::MetadataLibraryLocationPage>>),
     Scheduling(Option<transfer::DownloadSchedulingState>),
-    TransferCounts(RetainedRead<emulebb_metadata::MetadataTransferCounts>),
     Execution(Option<transfer::ResidentManifest>),
     Sources(RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceEntry>>),
     SourceAvailability(RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceAvailability>>),
@@ -112,7 +110,7 @@ impl LocalMutationRegistry {
                 );
                 2 * 1024 * 1024 + 4096
             }
-            JobRead::Counts | JobRead::TransferCounts => 4096,
+            JobRead::Counts => 4096,
             JobRead::UploadFile(_) | JobRead::UploadFiles(..) => {
                 emulebb_metadata::UPLOAD_FILE_BATCH_BYTES
             }
@@ -164,11 +162,11 @@ impl LocalMutationRegistry {
                 );
                 emulebb_metadata::LIBRARY_READ_MAX_BYTES
             }
-            JobRead::Waiting(ref ids) => ids
+            JobRead::TransferStatusCounts(ref ids) => ids
                 .capacity()
                 .checked_mul(std::mem::size_of::<JobId>())
                 .and_then(|bytes| bytes.checked_add(4096))
-                .context("waiting download request size overflow")?,
+                .context("transfer status request size overflow")?,
             JobRead::Scheduling(..) => transfer::download_scheduling::WORK_BYTES,
             JobRead::UsefulSources(ref tokens, _) => {
                 ensure!(tokens.len() <= 32, "invalid useful-source page");
@@ -273,9 +271,14 @@ impl LocalMutationRegistry {
                 JobRead::Counts => metadata.download_job_counts().map(|value| {
                     JobReadResult::Counts(RetainedRead::new(value, capacity.take_result()))
                 }),
-                JobRead::Waiting(ids) => metadata.waiting_download_count(&ids).map(|value| {
-                    JobReadResult::Waiting(RetainedRead::new(value, capacity.take_result()))
-                }),
+                JobRead::TransferStatusCounts(ids) => {
+                    metadata.transfer_status_counts(&ids).map(|value| {
+                        JobReadResult::TransferStatusCounts(RetainedRead::new(
+                            value,
+                            capacity.take_result(),
+                        ))
+                    })
+                }
                 JobRead::UploadFiles(hashes, _permit) => {
                     metadata.upload_file_summaries(&hashes).map(|value| {
                         JobReadResult::UploadFiles(RetainedRead::new(value, capacity.take_result()))
@@ -366,9 +369,6 @@ impl LocalMutationRegistry {
                             value.map(|value| RetainedRead::new(value, capacity.take_result())),
                         )
                     }),
-                JobRead::TransferCounts => metadata.transfer_counts().map(|value| {
-                    JobReadResult::TransferCounts(RetainedRead::new(value, capacity.take_result()))
-                }),
                 JobRead::Detail(id) => metadata.download_job_detail(id).map(|value| {
                     JobReadResult::Detail(
                         value.map(|value| RetainedRead::new(value, capacity.take_result())),
@@ -782,27 +782,18 @@ impl transfer::Ed2kTransferRuntime {
         Ok(counts)
     }
 
-    /// Await authoritative dashboard counts on the bounded metadata worker.
-    pub async fn transfer_counts(
+    /// Await authoritative dashboard counts in a single admitted metadata read.
+    pub async fn transfer_status_counts(
         &self,
-    ) -> Result<RetainedRead<emulebb_metadata::MetadataTransferCounts>> {
-        let JobReadResult::TransferCounts(counts) =
-            self.read_job_metadata(JobRead::TransferCounts).await?
+        selected: Vec<JobId>,
+    ) -> Result<RetainedRead<(u64, emulebb_metadata::MetadataTransferCounts)>> {
+        let JobReadResult::TransferStatusCounts(counts) = self
+            .read_job_metadata(JobRead::TransferStatusCounts(selected))
+            .await?
         else {
             unreachable!()
         };
         Ok(counts)
-    }
-
-    /// Fixed-size waiting count with sorted unique IDs from the runtime cohort.
-    /// The request backing shares the existing byte-accounted metadata worker.
-    pub async fn waiting_download_count(&self, selected: Vec<JobId>) -> Result<RetainedRead<u64>> {
-        let JobReadResult::Waiting(count) =
-            self.read_job_metadata(JobRead::Waiting(selected)).await?
-        else {
-            unreachable!()
-        };
-        Ok(count)
     }
 
     pub async fn download_source_endpoints_after(

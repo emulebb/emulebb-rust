@@ -2385,7 +2385,9 @@ pub(crate) const TRANSFER_COUNTS_SQL: &str = "SELECT
     completed-delete_requested_completed
     FROM download_job_counts WHERE id=1";
 
-fn transfer_counts_from_connection(conn: &rusqlite::Connection) -> Result<MetadataTransferCounts> {
+pub(super) fn transfer_counts_from_connection(
+    conn: &rusqlite::Connection,
+) -> Result<MetadataTransferCounts> {
     conn.query_row(TRANSFER_COUNTS_SQL, [], |row| {
         Ok(MetadataTransferCounts {
             total: crate::sql_value::unsigned::<usize>(row, 0)?,

@@ -76,14 +76,13 @@ impl EmulebbCore {
         );
         attempts.selected.sort_unstable();
         attempts.selected.dedup();
-        let waiting = *self
+        let counts = self
             .ed2k_transfers
-            .waiting_download_count(attempts.selected)
+            .transfer_status_counts(attempts.selected)
             .await?;
-        let counts = self.ed2k_transfers.transfer_counts().await?;
         let native = self.ed2k_transfers.download_resource_snapshot();
         self.persistence_owner.check_coherent_state()?;
-        counts.try_project(4096, |counts| {
+        counts.try_project(4096, |(waiting, counts)| {
             Ok(TransferStats {
                 resources: DownloadResources {
                     active: attempts.active,

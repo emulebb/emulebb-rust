@@ -129,6 +129,10 @@ fn dashboard_counters_track_intent_delete_admission_removal_and_rollback() {
         assert_eq!(store.waiting_download_count(&[]).unwrap(), active);
         let expected = crate::MetadataTransferCounts { total, completed };
         assert_eq!(store.transfer_counts().unwrap(), expected);
+        assert_eq!(
+            store.transfer_status_counts(&[]).unwrap(),
+            (active, expected)
+        );
         // Independent row-scan oracle for the existing public membership rules.
         let conn = store.connection().unwrap();
         let actual = conn

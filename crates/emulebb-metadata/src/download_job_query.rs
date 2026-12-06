@@ -3,7 +3,8 @@ use anyhow::{Result, ensure};
 use rusqlite::params;
 
 use crate::download_job_store::{JOB_COLUMNS, JOB_PAGE_BYTES, job_row_bytes, row_job};
-use crate::{DownloadJobRecord, JobId, MetadataStore};
+use crate::transfer_store::transfer_counts_from_connection;
+use crate::{DownloadJobRecord, JobId, MetadataStore, MetadataTransferCounts};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DownloadJobView {
@@ -85,39 +86,58 @@ fn page_sql(query: &DownloadJobQuery) -> String {
     )
 }
 
+fn waiting_download_count_from_connection(
+    conn: &rusqlite::Connection,
+    selected: &[JobId],
+) -> Result<u64> {
+    ensure!(
+        selected.windows(2).all(|pair| pair[0] < pair[1]),
+        "selected download IDs must be sorted and unique"
+    );
+    let mut waiting: u64 = conn.query_row(
+        "SELECT awaiting_execution FROM download_job_counts WHERE id=1",
+        [],
+        |row| crate::sql_value::unsigned(row, 0),
+    )?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1
+             AND removed_at_s IS NULL AND finalized_at_s IS NULL
+             AND delete_requested_at_s IS NULL AND intent='started'
+             AND storage_failure_code IS NULL AND expected_size_bytes IS NOT NULL
+             AND NOT(payload_complete AND NOT final_rehash_pending))",
+    )?;
+    // WHY: eligibility can change while an execution drains. Subtract only
+    // owners that still belong to the counter, rather than the cohort size.
+    for id in selected {
+        if stmt.query_row([id], |row| row.get::<_, bool>(0))? {
+            waiting = waiting
+                .checked_sub(1)
+                .ok_or_else(|| anyhow::anyhow!("incoherent waiting download count"))?;
+        }
+    }
+    Ok(waiting)
+}
+
 impl MetadataStore {
     /// Count queued work without scanning retained jobs. Exclusions are the
     /// sorted, unique runtime attempt/verification cohort, including draining owners.
     /// One SQLite read transaction keeps the summary and exact lookups coherent.
     pub fn waiting_download_count(&self, selected: &[JobId]) -> Result<u64> {
-        ensure!(
-            selected.windows(2).all(|pair| pair[0] < pair[1]),
-            "selected download IDs must be sorted and unique"
-        );
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
-        let mut waiting: u64 = tx.query_row(
-            "SELECT awaiting_execution FROM download_job_counts WHERE id=1",
-            [],
-            |row| crate::sql_value::unsigned(row, 0),
-        )?;
-        let mut stmt = tx.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1
-             AND removed_at_s IS NULL AND finalized_at_s IS NULL
-             AND delete_requested_at_s IS NULL AND intent='started'
-             AND storage_failure_code IS NULL AND expected_size_bytes IS NOT NULL
-             AND NOT(payload_complete AND NOT final_rehash_pending))",
-        )?;
-        // WHY: eligibility can change while an execution drains. Subtract only
-        // owners that still belong to the counter, rather than the cohort size.
-        for id in selected {
-            if stmt.query_row([id], |row| row.get::<_, bool>(0))? {
-                waiting = waiting
-                    .checked_sub(1)
-                    .ok_or_else(|| anyhow::anyhow!("incoherent waiting download count"))?;
-            }
-        }
-        Ok(waiting)
+        waiting_download_count_from_connection(&tx, selected)
+    }
+
+    /// Read the queue and historical counts from the same SQLite snapshot.
+    pub fn transfer_status_counts(
+        &self,
+        selected: &[JobId],
+    ) -> Result<(u64, MetadataTransferCounts)> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        let waiting = waiting_download_count_from_connection(&tx, selected)?;
+        let counts = transfer_counts_from_connection(&tx)?;
+        Ok((waiting, counts))
     }
 
     /// One coherent, byte-bounded read. Subsequent requests are live pages:
