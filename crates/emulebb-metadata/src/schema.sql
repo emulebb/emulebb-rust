@@ -1172,7 +1172,8 @@ CREATE TABLE search_results (
     media_length_seconds INTEGER NOT NULL CHECK(media_length_seconds BETWEEN 0 AND 4294967295),
     media_bitrate_kbps INTEGER NOT NULL CHECK(media_bitrate_kbps BETWEEN 0 AND 4294967295),
     media_codec TEXT NOT NULL,
-    rating INTEGER NOT NULL CHECK(rating BETWEEN 0 AND 5),
+    rating INTEGER CHECK(rating IS NULL OR rating BETWEEN 0 AND 5),
+    rating_sort_key INTEGER GENERATED ALWAYS AS (coalesce(rating,-1)) STORED NOT NULL,
     aich_root BLOB CHECK(aich_root IS NULL OR length(aich_root) = 20),
     complete INTEGER NOT NULL CHECK(complete IN (0, 1)),
     directory TEXT NOT NULL,
@@ -1528,7 +1529,7 @@ CREATE INDEX search_results_sort_name_idx ON search_results(session_id,name,clai
 CREATE INDEX search_results_sort_size_sort_key_idx ON search_results(session_id,size_sort_key,claim_id);
 CREATE INDEX search_results_sort_source_count_idx ON search_results(session_id,source_count,claim_id);
 CREATE INDEX search_results_sort_complete_source_count_idx ON search_results(session_id,complete_source_count,claim_id);
-CREATE INDEX search_results_sort_rating_idx ON search_results(session_id,rating,claim_id);
+CREATE INDEX search_results_sort_rating_sort_key_idx ON search_results(session_id,rating_sort_key,claim_id);
 CREATE INDEX search_results_sort_file_type_idx ON search_results(session_id,file_type,claim_id);
 CREATE INDEX search_results_sort_media_artist_idx ON search_results(session_id,media_artist,claim_id);
 CREATE INDEX search_results_sort_media_album_idx ON search_results(session_id,media_album,claim_id);

@@ -1173,7 +1173,7 @@ export function SearchView(props: SearchViewProps) {
                 <td class="search-result-number">
                   <SourceCountPair counts={result.reportedSourceCounts} />
                 </td>
-                <td class="search-result-number">{(result.rating ?? 0) > 0 ? `${result.rating}/5` : "—"}</td>
+                <td class="search-result-number">{result.rating === null ? "—" : `${result.rating}/5`}</td>
                 <td><SearchType type={result.fileType} /></td>
                 <td><button class="btn btn-icon btn-outline-secondary icon-button" type="button"
                   aria-label="Show result details" title="Show result details" aria-expanded={activeObservation?.claim === result.id}

@@ -81,6 +81,7 @@ for (const width of [320, 390]) {
     const entries: SearchItem[] = [{ id: "7", query: "Existing search", status: "completed", resultCount: 12 }];
     const results: SearchResult[] = Array.from({ length: 12 }, (_, index) => ({
       id: String(index + 1), hash: index.toString(16).padStart(32, "0"), displayName: `Sample result ${index + 1}`, sizeBytes: "1024", sources: 6,
+      rating: null,
       reportedSourceCounts: { completeSources: 2, partialSources: 4 },
       local: emptySearchLocalEvidence
     }));

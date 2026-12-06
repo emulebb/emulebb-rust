@@ -204,7 +204,7 @@ pub(crate) fn persist_projection(
     );
     tx.execute("INSERT INTO search_results(session_id,claim_id,size_sort_key,ed2k_hash,name,source_client_id,source_client_port,
         file_type,media_artist,media_album,media_title,media_length_seconds,media_bitrate_kbps,media_codec,
-        rating,aich_root,complete,directory) SELECT ?1,id,size_sort_key,ed2k_hash,'',NULL,NULL,'Unknown','','','',0,0,'',0,NULL,0,'' FROM content_claims WHERE id=?2
+        rating,aich_root,complete,directory) SELECT ?1,id,size_sort_key,ed2k_hash,'',NULL,NULL,'Unknown','','','',0,0,'',NULL,NULL,0,'' FROM content_claims WHERE id=?2
         ON CONFLICT(session_id,claim_id) DO NOTHING",params![projection.session_id,claim_id])?;
     fields::apply(tx, projection.session_id, claim_id, &projection.fields)?;
     for (receipt, event) in receipts.iter().zip(events) {

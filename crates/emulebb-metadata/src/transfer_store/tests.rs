@@ -3241,7 +3241,7 @@ fn deleting_last_job_preserves_known_file_knowledge_and_search_links() {
                     media_length_seconds: 0,
                     media_bitrate_kbps: 0,
                     media_codec: String::new(),
-                    rating: 0,
+                    rating: None,
                     aich_hash: String::new(),
                     complete: false,
                     directory: String::new(),

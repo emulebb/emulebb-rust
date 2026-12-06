@@ -373,7 +373,7 @@ fn seed_recorded_search(store: &emulebb_metadata::MetadataStore, files: &[Indexe
                         media_length_seconds: 0,
                         media_bitrate_kbps: 0,
                         media_codec: String::new(),
-                        rating: 0,
+                        rating: None,
                         aich_hash: String::new(),
                         complete: false,
                         directory: String::new(),

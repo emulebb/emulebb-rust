@@ -278,7 +278,7 @@ export type SearchResult = {
   media?: SearchResultMedia;
   extension?: string;
   directory?: string;
-  rating?: number;
+  rating: number | null;
   aichHash?: string | null;
   complete?: boolean;
   local: SearchLocalEvidence;

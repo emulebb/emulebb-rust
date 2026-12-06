@@ -453,6 +453,14 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
     let headers = core.search_headers_page(None, 1).await.unwrap();
     let id = headers.value().items[0].id;
     drop(headers);
+    let results = core.search_result_headers_page(id, 0, 1).await.unwrap();
+    let mut rated = results.value().as_ref().unwrap().items[0].clone();
+    drop(results);
+    rated.summary.rating = Some(0);
+    assert_eq!(
+        crate::responses::search_summary_response(id, &rated)["rating"],
+        0
+    );
     let app = router(
         core,
         RestServerSettings {
@@ -476,6 +484,7 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
     assert_eq!(status, StatusCode::OK);
     assert_eq!(first["data"][0]["displayName"], "Alpha.bin");
     assert_eq!(first["data"][0]["sizeBytes"], "9007199254740993");
+    assert_eq!(first["data"][0].get("rating"), Some(&Value::Null));
     let (status, by_size) = request(
         &app,
         "GET",

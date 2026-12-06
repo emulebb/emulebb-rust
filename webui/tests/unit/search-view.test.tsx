@@ -33,7 +33,7 @@ describe("SearchView", () => {
     const resultPage: CursorPage<SearchResult> = {
       data: names.map((name, index) => ({
         id: String(index + 11), hash: (index < 3 ? "1" : String(index)).repeat(32), displayName: name,
-        sizeBytes: name === "Conflicting" ? "2" : "1", reportedSourceCounts: null, local: emptySearchLocalEvidence
+        sizeBytes: name === "Conflicting" ? "2" : "1", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence
       })),
       meta: { apiVersion: "v1", nextCursor: null, hasMore: false }
     };
@@ -93,6 +93,7 @@ describe("SearchView", () => {
 
     };
     const resultPage: CursorPage<SearchResult> = { data: [{ id: "11", hash, displayName: "Sample.bin", sizeBytes: "1",
+      rating: null,
       reportedSourceCounts: null,
       local: { ...emptySearchLocalEvidence, inLibrary: true, lastCancellation: { downloadId: "3", cancelledAt: 100 } } }],
       meta: { apiVersion: "v1", nextCursor: "next", hasMore: true } };
@@ -141,7 +142,7 @@ describe("SearchView", () => {
     confirm.mockRestore();
   });
 
-  it("uses result cursors while distinguishing unknown size from zero", () => {
+  it("uses result cursors while distinguishing unreported sizes and ratings from zero", () => {
     const selectSearchPage = vi.fn();
     const search: SearchItem = {
       id: "7",
@@ -151,8 +152,10 @@ describe("SearchView", () => {
 
     };
     const resultPage: CursorPage<SearchResult> = { data: [
-        { id: "11", hash: "00112233445566778899aabbccddeeff", displayName: "Result 101.bin", sizeBytes: null, reportedSourceCounts: null, local: emptySearchLocalEvidence },
-        { id: "12", hash: "ffeeddccbbaa99887766554433221100", displayName: "Result 102.bin", sizeBytes: "0", reportedSourceCounts: null, local: emptySearchLocalEvidence }
+        { id: "11", hash: "00112233445566778899aabbccddeeff", displayName: "Result 101.bin", sizeBytes: null,
+          rating: null, fileType: "doc", reportedSourceCounts: { completeSources: 1, partialSources: 1 }, local: emptySearchLocalEvidence },
+        { id: "12", hash: "ffeeddccbbaa99887766554433221100", displayName: "Result 102.bin", sizeBytes: "0",
+          rating: 0, fileType: "doc", reportedSourceCounts: { completeSources: 1, partialSources: 1 }, local: emptySearchLocalEvidence }
       ], meta: { apiVersion: "v1", nextCursor: "next", hasMore: true } };
 
     render(
@@ -186,6 +189,8 @@ describe("SearchView", () => {
 
     expect(screen.getByText("Unknown")).toBeInTheDocument();
     expect(screen.getByText("0 B")).toBeInTheDocument();
+    expect(within(screen.getByRole("row", { name: /Result 101\.bin/ })).getByText("—")).toBeVisible();
+    expect(within(screen.getByRole("row", { name: /Result 102\.bin/ })).getByText("0/5")).toBeVisible();
     fireEvent.click(within(screen.getByRole("group", { name: "Search result pages" })).getByRole("button", { name: "First page" }));
     fireEvent.click(within(screen.getByRole("group", { name: "Search result pages" })).getByRole("button", { name: "Next page" }));
 
@@ -337,7 +342,7 @@ describe("SearchView collection control", () => {
     const post = vi.spyOn(client, "post").mockResolvedValue(undefined);
     const onDeleted = vi.fn();
     const search: SearchItem = { id:"9007199254740993",query:"sample",status:"running",resultCount:1 };
-    const page: CursorPage<SearchResult> = {data:[{id:"11",hash:"11".repeat(16),displayName:"Sample.bin",sizeBytes:"4096",reportedSourceCounts:null,local:emptySearchLocalEvidence}],meta:{apiVersion:"v1",nextCursor:null,hasMore:false}};
+    const page: CursorPage<SearchResult> = {data:[{id:"11",hash:"11".repeat(16),displayName:"Sample.bin",sizeBytes:"4096",rating:null,reportedSourceCounts:null,local:emptySearchLocalEvidence}],meta:{apiVersion:"v1",nextCursor:null,hasMore:false}};
     const props = {
       searches:[search],selectedSearch:search,selectedSearchId:search.id,
       resultPage:page,resultCursor:null,sessionCursor:null,sessionNextCursor:null,

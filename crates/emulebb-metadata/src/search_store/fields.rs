@@ -88,7 +88,7 @@ pub(super) fn apply(
         if let Some(root) = super::encode_aich_root(&value.aich_hash)? {
             consider(tx, session, claim, &["aich_root"], q, &[&root])?;
         }
-        tx.execute("UPDATE search_results SET rating=max(rating,?3),complete=max(complete,?4) WHERE session_id=?1 AND claim_id=?2",
+        tx.execute("UPDATE search_results SET rating=coalesce(max(rating,?3),rating,?3),complete=max(complete,?4) WHERE session_id=?1 AND claim_id=?2",
             params![session,claim,value.rating,i64::from(value.complete)])?;
     }
     Ok(())

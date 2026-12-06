@@ -84,7 +84,13 @@ fn every_sort_and_direction_matches_global_order_across_ties_unknown_zero_and_un
         packet.metadata.source_count = Some(n % 3);
         packet.metadata.complete_source_count = Some(n % 2);
         let mut f = fields();
-        f.rating = (n % 3) as u8;
+        let rating = match index % 4 {
+            0 | 3 => None,
+            1 => Some(0),
+            _ => Some(4),
+        };
+        packet.metadata.rating = rating;
+        f.rating = rating;
         f.file_type = if n.is_multiple_of(2) { "doc" } else { "audio" }.into();
         f.media_artist = format!("Artist {}", n % 3);
         f.media_album = format!("Album {}", n % 2);
@@ -153,7 +159,7 @@ fn every_late_sort_seek_uses_its_index_without_scanning_or_sorting_one_hundred_t
     .unwrap();
     conn.execute("INSERT INTO search_results(session_id,claim_id,size_sort_key,ed2k_hash,name,file_type,media_artist,media_album,media_title,
         media_length_seconds,media_bitrate_kbps,media_codec,rating,complete,directory)
-        SELECT ?1,id,size_sort_key,ed2k_hash,'same','doc','same','same','same',1,1,'same',1,0,'' FROM content_claims",[session]).unwrap();
+        SELECT ?1,id,size_sort_key,ed2k_hash,'same','doc','same','same','same',1,1,'same',NULL,0,'' FROM content_claims",[session]).unwrap();
     // Membership must remain a point seek even with 100k conflicting sizes
     // for one hash, or when that entire hash is absent from another session.
     for (id, hash, expected) in [

@@ -33,7 +33,7 @@ for (const [width, theme] of [[1280, "light"], [1280, "dark"], [1440, "light"], 
         case "/api/v1/searches/1":
           return route.fulfill({ json: { data: search } });
         case "/api/v1/searches/1/results":
-          return route.fulfill({ json: { data: [{ id: "11", hash: jobs[0].hash, displayName: longName, sizeBytes: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }], meta } });
+          return route.fulfill({ json: { data: [{ id: "11", hash: jobs[0].hash, displayName: longName, sizeBytes: null, rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }], meta } });
         default:
           return mock(route);
       }
@@ -71,8 +71,8 @@ test("Search marks acknowledged downloads across results and clears the label af
     if (path === "searches/1") return route.fulfill({ json: { data: search } });
     if (path === "searches/1/results") return route.fulfill({ json: {
       data: [
-        { id: "11", hash: job.hash, displayName: "Sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), reportedSourceCounts: null, local: emptySearchLocalEvidence },
-        { id: "12", hash: job.hash.toUpperCase(), displayName: "Other sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), reportedSourceCounts: null, local: emptySearchLocalEvidence }
+        { id: "11", hash: job.hash, displayName: "Sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence },
+        { id: "12", hash: job.hash.toUpperCase(), displayName: "Other sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }
       ],
       meta: pageMeta
     } });
@@ -126,8 +126,8 @@ test("Search marks acknowledged downloads across results and clears the label af
 test("Search refresh keeps results visible and reads once per cadence despite event bursts", async ({ page }) => {
   const search = { id: "1", query: "Sample", status: "running", resultCount: 2 };
   const results = [
-    { id: "11", hash: "11".repeat(16), displayName: "First sample", sizeBytes: "1", reportedSourceCounts: null, local: emptySearchLocalEvidence },
-    { id: "12", hash: "22".repeat(16), displayName: "Second sample", sizeBytes: "2", reportedSourceCounts: null, local: emptySearchLocalEvidence }
+    { id: "11", hash: "11".repeat(16), displayName: "First sample", sizeBytes: "1", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence },
+    { id: "12", hash: "22".repeat(16), displayName: "Second sample", sizeBytes: "2", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }
   ];
   const mock = installMockApi([]);
   let resultReads = 0;
@@ -624,7 +624,7 @@ test("loads a selected search session from a deep link", async ({ page }) => {
       expect(requestUrl.searchParams.get("sort")).toBe("sources");
       expect(requestUrl.searchParams.get("order")).toBe("desc");
       await route.fulfill({ json: { data: [{ id: "13", searchId: "7", hash: "00112233445566778899aabbccddeeff",
-        displayName: "Synthetic Archive.bin", sizeBytes: "4096", sources: 3, fileType: "arc", reportedSourceCounts: null, local: emptySearchLocalEvidence }],
+        displayName: "Synthetic Archive.bin", sizeBytes: "4096", sources: 3, fileType: "arc", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }],
         meta: { apiVersion: "v1", nextCursor: null, hasMore: false } } });
       return;
     }
@@ -779,7 +779,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
               media: { artist: "Example Author", album: "", title: "Linux Guide", lengthSeconds: 0, bitrateKbps: 0, codec: "PDF" },
 
             }]
-          : [{ id: "14", hash: "00112233445566778899AABBCCDDEEFF", displayName: "Older Result.bin", sizeBytes: "4096", sources: 1, reportedSourceCounts: null, local: emptySearchLocalEvidence }]
+          : [{ id: "14", hash: "00112233445566778899AABBCCDDEEFF", displayName: "Older Result.bin", sizeBytes: "4096", sources: 1, rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }]
       } });
       return;
     }

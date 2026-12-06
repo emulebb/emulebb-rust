@@ -204,7 +204,7 @@ mod tests {
                     bitrate_kbps: 1_411,
                     codec: "flac".to_string(),
                 },
-                rating: 0,
+                rating: None,
                 aich_hash: String::new(),
                 complete: false,
                 directory: String::new(),

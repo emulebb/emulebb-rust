@@ -10,7 +10,7 @@ fn column(sort: Sort) -> &'static str {
         Sort::SizeBytes => "size_sort_key",
         Sort::Sources => "source_count",
         Sort::CompleteSources => "complete_source_count",
-        Sort::Rating => "rating",
+        Sort::Rating => "rating_sort_key",
         Sort::FileType => "file_type",
         Sort::Artist => "media_artist",
         Sort::Album => "media_album",

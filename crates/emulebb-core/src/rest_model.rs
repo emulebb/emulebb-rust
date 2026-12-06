@@ -467,7 +467,7 @@ pub struct SearchResult {
     #[serde(default)]
     pub media: SearchResultMedia,
     #[serde(default)]
-    pub rating: u8,
+    pub rating: Option<u8>,
     /// AICH search-result metadata retained for integrity evidence and future
     /// corroboration. The REST response projection exposes this deliberately
     /// as `aichHash`; generic serialization remains private-by-default.
@@ -505,7 +505,7 @@ pub struct SearchResultObservation {
     #[serde(default)]
     pub media: SearchResultMedia,
     #[serde(default)]
-    pub rating: u8,
+    pub rating: Option<u8>,
     /// Exact AICH identity claimed by this observation. The REST projection
     /// exposes it as `aichHash` so conflicting server claims stay inspectable.
     #[serde(default, skip_serializing)]
@@ -585,9 +585,8 @@ impl SearchResult {
         self.rating = self
             .observations
             .iter()
-            .map(|observation| observation.rating)
-            .max()
-            .unwrap_or_default();
+            .filter_map(|observation| observation.rating)
+            .max();
         self.complete = self
             .observations
             .iter()
@@ -759,7 +758,8 @@ pub(crate) fn observation_quality(
         observation.sources,
         observation.complete_sources,
         observation.size_bytes.is_some(),
-        observation.rating,
+        // Keep name and field tie-breaking stable when rating is unreported.
+        observation.rating.unwrap_or_default(),
     )
 }
 
@@ -800,7 +800,7 @@ mod search_result_name_tests {
             source_client_port: None,
             file_type: "doc".to_string(),
             media: SearchResultMedia::default(),
-            rating: 0,
+            rating: None,
             aich_hash: String::new(),
             complete: false,
             directory: String::new(),
@@ -810,11 +810,13 @@ mod search_result_name_tests {
 
     #[test]
     fn search_display_name_uses_normalized_majority_and_retains_raw_observations() {
+        let mut alternate = observation("Wrong.bin", "server");
+        alternate.rating = Some(0);
         let result = SearchResult::from_observations(
             "search".to_string(),
             "doc".to_string(),
             "00112233445566778899aabbccddeeff".to_string(),
-            observation("Wrong.bin", "server"),
+            alternate,
             [
                 observation("Caf%C3%A9.bin", "global"),
                 observation("Cafe\u{301}.bin", "kad"),
@@ -822,6 +824,7 @@ mod search_result_name_tests {
         );
 
         assert_eq!(result.name, "Café.bin");
+        assert_eq!(result.rating, Some(0));
         assert_eq!(result.observations.len(), 3);
         assert!(
             result
