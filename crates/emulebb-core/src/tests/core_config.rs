@@ -749,18 +749,21 @@ async fn status_reports_live_dht_runtime_kad_contacts() {
 
     let now = time::OffsetDateTime::now_utc();
     let helpers = ["192.0.2.11".parse().unwrap(), "192.0.2.12".parse().unwrap()];
+    let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let binding = (None, 0);
     {
         let mut firewall = kad_firewall.lock().await;
-        assert!(firewall.begin_udp_check(helpers, [4672], now));
+        assert!(firewall.begin_udp_check_for_binding(helpers, [4672], now, binding, deadline()));
         firewall.record_firewall_udp_packet(helpers[0], 0, 4672, now);
     }
     assert_eq!(core.status().await.kad.firewalled, Some(false));
-    assert!(
-        kad_firewall
-            .lock()
-            .await
-            .begin_udp_check(helpers, [4672], now)
-    );
+    assert!(kad_firewall.lock().await.begin_udp_check_for_binding(
+        helpers,
+        [4672],
+        now,
+        binding,
+        deadline()
+    ));
     assert_eq!(
         core.status().await.kad.firewalled,
         Some(false),

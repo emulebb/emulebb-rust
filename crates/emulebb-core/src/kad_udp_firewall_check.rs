@@ -223,6 +223,9 @@ async fn run_kad_udp_firewall_check_round(
         };
         {
             let mut firewall = kad_firewall.lock().await;
+            if !binding_is_current() || tokio::time::Instant::now() >= deadline {
+                break;
+            }
             let armed = if round_started {
                 firewall.add_udp_check_helper(helper_ip)
             } else {
@@ -231,6 +234,7 @@ async fn run_kad_udp_firewall_check_round(
                     expected_ports,
                     OffsetDateTime::now_utc(),
                     binding,
+                    deadline,
                 )
             };
             if !armed {
@@ -261,9 +265,10 @@ async fn run_kad_udp_firewall_check_round(
                 timeout: tcp_timeout,
             });
         let result = tokio::select! {
-            result = request_send => result,
-            () = wait_for_udp_check_binding_change(&binding_is_current) => break,
+            biased;
             () = tokio::time::sleep_until(deadline) => break,
+            () = wait_for_udp_check_binding_change(&binding_is_current) => break,
+            result = request_send => result,
         };
         match result {
             Ok(outcome) => {
@@ -591,7 +596,8 @@ mod tests {
         let now = OffsetDateTime::now_utc();
         let helper = "203.0.113.40".parse().unwrap();
         let mut state = KadFirewallState::default();
-        assert!(state.begin_udp_check([helper], [4672], now));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        assert!(state.begin_udp_check_for_binding([helper], [4672], now, (None, 0), deadline));
         let _ = state.record_firewall_udp_packet(helper, 0, 4672, now);
         state.record_udp_check_inconclusive("first inconclusive check");
         state.record_udp_check_inconclusive("second inconclusive check");

@@ -352,7 +352,8 @@ mod tests {
             [helper],
             [4672, 4987],
             now,
-            (Some(public_ip), 3)
+            (Some(public_ip), 3),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         ));
         assert!(matches!(
             firewall.record_firewall_udp_packet(helper, 0, 4987, now),

@@ -17,11 +17,12 @@ use std::{
 };
 
 use time::OffsetDateTime;
+use tokio::time::Instant;
 
 /// Snapshot of one completed UDP firewall-check round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UdpFirewallCheckSummary {
-    /// Whether at least one helper successfully reached our UDP port.
+    /// Whether the round established a verified open verdict.
     pub open: bool,
     /// Number of helper peers that were selected for the round.
     pub helpers_selected: usize,
@@ -89,10 +90,12 @@ const INTERNAL_PORT_PREFERENCE_SECS: i64 = 10;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UdpFirewallCheckRound {
     started_at: OffsetDateTime,
+    deadline: Instant,
     expected_ports: HashSet<u16>,
     internal_udp_port: u16,
     helper_outcomes: HashMap<IpAddr, HelperOutcome>,
-    discovered_external_udp_port: Option<u16>,
+    required_successes: usize,
+    preferred_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,12 +378,14 @@ impl KadFirewallState {
         }
     }
 
-    /// Start a new UDP firewall-check round.
-    pub fn begin_udp_check(
+    /// Start a round whose replies must match the current public IP binding and deadline.
+    pub fn begin_udp_check_for_binding(
         &mut self,
         helper_ips: impl IntoIterator<Item = IpAddr>,
         expected_ports: impl IntoIterator<Item = u16>,
         started_at: OffsetDateTime,
+        binding: (Option<Ipv4Addr>, u64),
+        deadline: Instant,
     ) -> bool {
         let helper_outcomes = helper_ips
             .into_iter()
@@ -406,29 +411,21 @@ impl KadFirewallState {
         // open result.
         self.active_round = Some(UdpFirewallCheckRound {
             started_at,
+            deadline,
             expected_ports: std::iter::once(internal_udp_port)
                 .chain(expected_ports)
                 .collect(),
             internal_udp_port,
             helper_outcomes,
-            discovered_external_udp_port: None,
+            // Expiry makes a verdict unverified but does not erase its history.
+            required_successes: if !self.udp_open && self.udp_verified_at.is_some() {
+                UDP_FIREWALL_CHECK_CLIENTS_TO_ASK
+            } else {
+                1
+            },
+            preferred_port: None,
         });
         self.recent_external_open = None;
-        self.udp_check_binding = None;
-        true
-    }
-
-    /// Start a round whose replies must match the current public IP binding.
-    pub fn begin_udp_check_for_binding(
-        &mut self,
-        helper_ips: impl IntoIterator<Item = IpAddr>,
-        expected_ports: impl IntoIterator<Item = u16>,
-        started_at: OffsetDateTime,
-        binding: (Option<Ipv4Addr>, u64),
-    ) -> bool {
-        if !self.begin_udp_check(helper_ips, expected_ports, started_at) {
-            return false;
-        }
         self.udp_check_binding = Some(binding);
         true
     }
@@ -467,6 +464,9 @@ impl KadFirewallState {
     /// Arm an expected reply immediately before requesting a reserve tester.
     /// A reply from a candidate we have not asked yet remains unsolicited.
     pub fn add_udp_check_helper(&mut self, helper_ip: IpAddr) -> bool {
+        if !self.udp_check_needs_helper() {
+            return false;
+        }
         self.active_round.as_mut().is_some_and(|round| {
             match round.helper_outcomes.entry(helper_ip) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -491,6 +491,7 @@ impl KadFirewallState {
                         HelperOutcome::Pending
                             | HelperOutcome::AwaitingResult
                             | HelperOutcome::TestFailed
+                            | HelperOutcome::Succeeded
                     )
                 })
                 .count()
@@ -557,9 +558,26 @@ impl KadFirewallState {
             }
             return FirewallUdpPacketOutcome::Ignored;
         };
+        if Instant::now() >= round.deadline {
+            return FirewallUdpPacketOutcome::Ignored;
+        }
         let Some(outcome) = round.helper_outcomes.get_mut(&helper_ip) else {
             return FirewallUdpPacketOutcome::Ignored;
         };
+        if *outcome == HelperOutcome::Succeeded {
+            // A helper can send to both ports. Its second packet can improve
+            // the preferred port but cannot add a second vote for recovery.
+            if error_code == 0
+                && incoming_port == round.internal_udp_port
+                && round.preferred_port != Some(incoming_port)
+            {
+                round.preferred_port = Some(incoming_port);
+                self.last_helper_ip = Some(helper_ip.to_string());
+                self.last_reported_port = Some(incoming_port);
+                return FirewallUdpPacketOutcome::Recorded;
+            }
+            return FirewallUdpPacketOutcome::Ignored;
+        }
         // WHY: TCP shutdown can reach us before the helper's UDP probe. Keep
         // the armed helper eligible until the receive window closes.
         if !matches!(
@@ -574,10 +592,21 @@ impl KadFirewallState {
 
         if error_code == 0 && round.expected_ports.contains(&incoming_port) {
             *outcome = HelperOutcome::Succeeded;
-            let external = incoming_port != round.internal_udp_port;
             let internal_udp_port = round.internal_udp_port;
+            if round.preferred_port.is_none() || incoming_port == internal_udp_port {
+                round.preferred_port = Some(incoming_port);
+            }
+            if round
+                .helper_outcomes
+                .values()
+                .filter(|outcome| matches!(outcome, HelperOutcome::Succeeded))
+                .count()
+                < round.required_successes
+            {
+                return FirewallUdpPacketOutcome::Recorded;
+            }
+            let external = round.preferred_port != Some(internal_udp_port);
             let testers = if external {
-                round.discovered_external_udp_port = Some(incoming_port);
                 round
                     .helper_outcomes
                     .iter()
@@ -625,22 +654,6 @@ impl KadFirewallState {
         completed_at: OffsetDateTime,
     ) -> Option<UdpFirewallCheckSummary> {
         let round = self.active_round.as_ref()?;
-        if round
-            .helper_outcomes
-            .values()
-            .all(|outcome| matches!(outcome, HelperOutcome::Succeeded))
-        {
-            return None;
-        }
-
-        if round
-            .helper_outcomes
-            .values()
-            .any(|outcome| matches!(outcome, HelperOutcome::Succeeded))
-        {
-            return self.finalize_udp_round(true, completed_at);
-        }
-
         let no_requests_sent = round
             .helper_outcomes
             .values()
@@ -650,20 +663,26 @@ impl KadFirewallState {
             return None;
         }
 
-        let explicit_failed_helpers = round
+        // A positive recovery vote paired with a completed negative still
+        // leaves the node firewalled. Silence and cancelled tests do not vote.
+        let completed_helpers = round
             .helper_outcomes
             .values()
-            .filter(|outcome| matches!(outcome, HelperOutcome::TestFailed))
+            .filter(|outcome| {
+                matches!(
+                    outcome,
+                    HelperOutcome::TestFailed | HelperOutcome::Succeeded
+                )
+            })
             .count();
-        if explicit_failed_helpers < UDP_FIREWALL_CHECK_CLIENTS_TO_ASK {
+        if completed_helpers < UDP_FIREWALL_CHECK_CLIENTS_TO_ASK {
             self.record_udp_check_inconclusive(
                 "UDP firewall-check timed out without enough helper replies",
             );
             return None;
         }
 
-        self.last_error =
-            Some("UDP firewall-check timed out without a positive result".to_string());
+        self.last_error = Some("UDP firewall-check did not establish an open verdict".to_string());
         self.finalize_udp_round(false, completed_at)
     }
 
@@ -792,13 +811,8 @@ impl KadFirewallState {
             self.last_udp_check_failed_at = Some(completed_at);
         }
 
-        let external_udp_port = if open {
-            round.discovered_external_udp_port
-        } else {
-            None
-        };
-
-        let verified_udp_port = open.then(|| external_udp_port.unwrap_or(round.internal_udp_port));
+        let verified_udp_port = round.preferred_port.filter(|_| open);
+        let external_udp_port = verified_udp_port.filter(|&port| port != round.internal_udp_port);
         self.capture_udp_peer_verification(verified_udp_port, completed_at);
         Some(UdpFirewallCheckSummary {
             open,

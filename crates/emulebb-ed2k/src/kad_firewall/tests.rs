@@ -1,8 +1,36 @@
+use std::net::IpAddr;
+
 use super::{
     ExternalPortDiscoveryOutcome, FirewallUdpPacketOutcome, FirewalledResponseOutcome,
     KadFirewallState,
 };
 use time::{SignedDuration, macros::datetime};
+
+fn begin_test_round(
+    state: &mut KadFirewallState,
+    helpers: impl IntoIterator<Item = IpAddr>,
+    ports: impl IntoIterator<Item = u16>,
+    started_at: time::OffsetDateTime,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    state.begin_udp_check_for_binding(helpers, ports, started_at, (None, 0), deadline)
+}
+
+fn verified_closed_state(started_at: time::OffsetDateTime) -> KadFirewallState {
+    let mut state = KadFirewallState::default();
+    let helpers = [
+        "203.0.113.10".parse().unwrap(),
+        "203.0.113.11".parse().unwrap(),
+    ];
+    assert!(begin_test_round(&mut state, helpers, [41000], started_at));
+    for helper in helpers {
+        state.record_udp_check_request_sent(helper);
+        state.record_helper_test_failed(helper, "helper disconnected during UDP probe");
+    }
+    assert!(!state.finish_udp_check(started_at).unwrap().open);
+    assert!(state.is_udp_firewalled());
+    state
+}
 
 #[test]
 fn udp_round_marks_open_on_matching_port() {
@@ -11,7 +39,12 @@ fn udp_round_marks_open_on_matching_port() {
     let started_at = datetime!(2026-03-22 22:30:00 UTC);
     let observed_at = datetime!(2026-03-22 22:30:05 UTC);
 
-    assert!(state.begin_udp_check([helper], [41000, 51000], started_at));
+    assert!(begin_test_round(
+        &mut state,
+        [helper],
+        [41000, 51000],
+        started_at
+    ));
     let outcome = state.record_firewall_udp_packet(helper, 0, 41000, observed_at);
 
     match outcome {
@@ -40,7 +73,7 @@ fn udp_round_two_stays_open_for_a_consistently_open_node() {
     // Round 1: an open node gets a matching reply and verifies open.
     let r1_start = datetime!(2026-03-22 22:40:00 UTC);
     let r1_reply = datetime!(2026-03-22 22:40:05 UTC);
-    assert!(state.begin_udp_check([helper], [41000], r1_start));
+    assert!(begin_test_round(&mut state, [helper], [41000], r1_start));
     assert!(matches!(
         state.record_firewall_udp_packet(helper, 0, 41000, r1_reply),
         FirewallUdpPacketOutcome::Open(_)
@@ -52,7 +85,7 @@ fn udp_round_two_stays_open_for_a_consistently_open_node() {
     // Round 2 begins: the public verdict stays verified-open for MFC parity, but
     // the active-round flag lets the driver wait without short-circuiting.
     let r2_start = datetime!(2026-03-22 22:41:00 UTC);
-    assert!(state.begin_udp_check([helper], [41000], r2_start));
+    assert!(begin_test_round(&mut state, [helper], [41000], r2_start));
     assert!(state.udp_verified);
     assert!(state.udp_open);
     assert!(state.udp_check_in_progress());
@@ -82,7 +115,7 @@ fn udp_round_remote_errors_preserve_previous_verified_open_verdict() {
 
     let r1_start = datetime!(2026-03-22 22:42:00 UTC);
     let r1_reply = datetime!(2026-03-22 22:42:05 UTC);
-    assert!(state.begin_udp_check([helper_a], [41000], r1_start));
+    assert!(begin_test_round(&mut state, [helper_a], [41000], r1_start));
     assert!(matches!(
         state.record_firewall_udp_packet(helper_a, 0, 41000, r1_reply),
         FirewallUdpPacketOutcome::Open(_)
@@ -93,7 +126,12 @@ fn udp_round_remote_errors_preserve_previous_verified_open_verdict() {
     // closed verdict because both helper outcomes are cancelled.
     let r2_start = datetime!(2026-03-22 22:43:00 UTC);
     let r2_done = datetime!(2026-03-22 22:43:30 UTC);
-    assert!(state.begin_udp_check([helper_a, helper_b], [41000], r2_start));
+    assert!(begin_test_round(
+        &mut state,
+        [helper_a, helper_b],
+        [41000],
+        r2_start
+    ));
     let _ = state.record_firewall_udp_packet(helper_a, 1, 41000, r2_done);
     let _ = state.record_firewall_udp_packet(helper_b, 0, 42000, r2_done);
 
@@ -113,7 +151,7 @@ fn udp_round_timeout_preserves_previous_verified_open_verdict_without_replies() 
 
     let r1_start = datetime!(2026-03-22 22:44:00 UTC);
     let r1_reply = datetime!(2026-03-22 22:44:05 UTC);
-    assert!(state.begin_udp_check([helper], [41000], r1_start));
+    assert!(begin_test_round(&mut state, [helper], [41000], r1_start));
     assert!(matches!(
         state.record_firewall_udp_packet(helper, 0, 41000, r1_reply),
         FirewallUdpPacketOutcome::Open(_)
@@ -123,7 +161,7 @@ fn udp_round_timeout_preserves_previous_verified_open_verdict_without_replies() 
 
     let r2_start = datetime!(2026-03-22 22:45:00 UTC);
     let r2_done = datetime!(2026-03-22 22:45:30 UTC);
-    assert!(state.begin_udp_check([helper], [41000], r2_start));
+    assert!(begin_test_round(&mut state, [helper], [41000], r2_start));
 
     assert!(state.finish_udp_check(r2_done).is_none());
     assert!(state.udp_open);
@@ -146,7 +184,7 @@ fn udp_round_request_failure_plus_one_negative_preserves_previous_verified_open_
 
     let r1_start = datetime!(2026-03-22 22:46:00 UTC);
     let r1_reply = datetime!(2026-03-22 22:46:05 UTC);
-    assert!(state.begin_udp_check([helper_a], [41000], r1_start));
+    assert!(begin_test_round(&mut state, [helper_a], [41000], r1_start));
     assert!(matches!(
         state.record_firewall_udp_packet(helper_a, 0, 41000, r1_reply),
         FirewallUdpPacketOutcome::Open(_)
@@ -154,7 +192,12 @@ fn udp_round_request_failure_plus_one_negative_preserves_previous_verified_open_
 
     let r2_start = datetime!(2026-03-22 22:47:00 UTC);
     let r2_done = datetime!(2026-03-22 22:47:30 UTC);
-    assert!(state.begin_udp_check([helper_a, helper_b], [41000], r2_start));
+    assert!(begin_test_round(
+        &mut state,
+        [helper_a, helper_b],
+        [41000],
+        r2_start
+    ));
     let _ = state.record_firewall_udp_packet(helper_a, 1, 41000, r2_done);
     state.record_helper_request_failed(helper_b, "connect failed");
 
@@ -170,20 +213,25 @@ fn udp_verification_expires_after_two_inconclusive_rounds() {
     let mut state = KadFirewallState::default();
     let helper = "203.0.113.36".parse().unwrap();
     let verified_at = datetime!(2026-03-22 22:48:00 UTC);
-    assert!(state.begin_udp_check([helper], [41000], verified_at));
+    assert!(begin_test_round(&mut state, [helper], [41000], verified_at));
     assert!(matches!(
         state.record_firewall_udp_packet(helper, 0, 41000, verified_at),
         FirewallUdpPacketOutcome::Open(_)
     ));
 
     let first_check = verified_at + SignedDuration::minutes(1);
-    assert!(state.begin_udp_check([helper], [41000], first_check));
+    assert!(begin_test_round(&mut state, [helper], [41000], first_check));
     assert!(state.finish_udp_check(first_check).is_none());
     assert!(!state.expire_udp_verification_if_stale(first_check));
     assert!(state.udp_verified);
 
     let second_check = verified_at + SignedDuration::minutes(2);
-    assert!(state.begin_udp_check([helper], [41000], second_check));
+    assert!(begin_test_round(
+        &mut state,
+        [helper],
+        [41000],
+        second_check
+    ));
     assert!(state.finish_udp_check(second_check).is_none());
     assert!(state.expire_udp_verification_if_stale(second_check));
     assert!(!state.udp_verified);
@@ -199,7 +247,7 @@ fn udp_verification_expires_at_absolute_age_limit() {
     let mut state = KadFirewallState::default();
     let helper = "203.0.113.37".parse().unwrap();
     let verified_at = datetime!(2026-03-22 22:50:00 UTC);
-    assert!(state.begin_udp_check([helper], [41000], verified_at));
+    assert!(begin_test_round(&mut state, [helper], [41000], verified_at));
     assert!(matches!(
         state.record_firewall_udp_packet(helper, 0, 41000, verified_at),
         FirewallUdpPacketOutcome::Open(_)
@@ -244,7 +292,12 @@ fn udp_round_times_out_as_firewalled_after_completed_failed_tests() {
     let started_at = datetime!(2026-03-22 22:31:00 UTC);
     let completed_at = datetime!(2026-03-22 22:31:20 UTC);
 
-    assert!(state.begin_udp_check([helper_a, helper_b], [41000], started_at));
+    assert!(begin_test_round(
+        &mut state,
+        [helper_a, helper_b],
+        [41000],
+        started_at
+    ));
     state.record_udp_check_request_sent(helper_a);
     state.record_udp_check_request_sent(helper_b);
     state.record_helper_test_failed(helper_a, "helper disconnected during UDP probe");
@@ -258,6 +311,144 @@ fn udp_round_times_out_as_firewalled_after_completed_failed_tests() {
 }
 
 #[test]
+fn udp_recovery_requires_two_distinct_testers_and_keeps_the_internal_port_preference() {
+    let started_at = datetime!(2026-03-22 22:32:00 UTC);
+    let mut state = verified_closed_state(started_at - SignedDuration::minutes(1));
+    let first = "203.0.113.20".parse().unwrap();
+    let second = "203.0.113.21".parse().unwrap();
+    let unarmed = "203.0.113.22".parse().unwrap();
+    let binding = (Some("192.0.2.10".parse().unwrap()), 1);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    assert!(state.begin_udp_check_for_binding(
+        [first],
+        [41000, 53000],
+        started_at,
+        binding,
+        deadline
+    ));
+
+    assert_eq!(
+        state.record_firewall_udp_packet(first, 0, 53000, started_at),
+        FirewallUdpPacketOutcome::Recorded
+    );
+    assert_eq!(
+        state.record_firewall_udp_packet(first, 0, 53000, started_at),
+        FirewallUdpPacketOutcome::Ignored
+    );
+    assert_eq!(
+        state.record_firewall_udp_packet(first, 0, 41000, started_at),
+        FirewallUdpPacketOutcome::Recorded
+    );
+    assert_eq!(
+        state.record_firewall_udp_packet(unarmed, 0, 41000, started_at),
+        FirewallUdpPacketOutcome::Ignored
+    );
+    assert!(state.is_udp_firewalled());
+    assert_eq!(state.last_udp_check_succeeded_at, None);
+    assert!(
+        state
+            .current_udp_peer_verification(binding, started_at)
+            .is_none()
+    );
+    assert!(state.udp_check_needs_helper());
+    assert!(state.add_udp_check_helper(second));
+    assert!(!state.add_udp_check_helper(unarmed));
+
+    let outcome = state.record_firewall_udp_packet(second, 0, 53000, started_at);
+    let FirewallUdpPacketOutcome::Open(summary) = outcome else {
+        panic!("expected confirmed UDP recovery, got {outcome:?}");
+    };
+    assert_eq!(summary.helpers_succeeded, 2);
+    assert_eq!(summary.external_udp_port, None);
+    assert_eq!(summary.verified_udp_port, Some(41000));
+    assert!(!state.is_udp_firewalled());
+    assert_eq!(
+        state
+            .current_udp_peer_verification(binding, started_at)
+            .unwrap()
+            .external_address
+            .port(),
+        41000
+    );
+}
+
+#[test]
+fn udp_recovery_does_not_open_at_timeout_with_one_vote() {
+    let started_at = datetime!(2026-03-22 22:32:00 UTC);
+    let first = "203.0.113.20".parse().unwrap();
+    let second = "203.0.113.21".parse().unwrap();
+    for explicit_failure in [false, true] {
+        let mut state = verified_closed_state(started_at - SignedDuration::minutes(1));
+        assert!(begin_test_round(
+            &mut state,
+            [first, second],
+            [41000],
+            started_at
+        ));
+        assert_eq!(
+            state.record_firewall_udp_packet(first, 0, 41000, started_at),
+            FirewallUdpPacketOutcome::Recorded
+        );
+        state.record_udp_check_request_sent(second);
+        if explicit_failure {
+            state.record_helper_test_failed(second, "helper disconnected during UDP probe");
+        }
+        let completed_at = started_at + SignedDuration::seconds(30);
+        let verdict = state.finish_udp_check(completed_at);
+        if explicit_failure {
+            let verdict = verdict.unwrap();
+            assert!(!verdict.open);
+            assert_eq!((verdict.helpers_succeeded, verdict.helpers_failed), (1, 1));
+        } else {
+            assert!(verdict.is_none());
+        }
+        assert!(!state.udp_check_in_progress());
+        assert!(state.is_udp_firewalled());
+        assert_eq!(
+            state.record_firewall_udp_packet(second, 0, 41000, completed_at),
+            FirewallUdpPacketOutcome::Ignored
+        );
+    }
+}
+
+#[test]
+fn udp_recovery_rejects_previous_round_and_late_votes_after_verdict_expiry() {
+    let started_at = datetime!(2026-03-22 22:32:00 UTC);
+    let mut state = verified_closed_state(started_at - SignedDuration::hours(3));
+    assert!(state.expire_udp_verification_if_stale(started_at));
+    let first = "203.0.113.20".parse().unwrap();
+    let second = "203.0.113.21".parse().unwrap();
+    let binding = (Some("192.0.2.10".parse().unwrap()), 1);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    assert!(state.begin_udp_check_for_binding([first], [41000], started_at, binding, deadline));
+    assert_eq!(
+        state.record_firewall_udp_packet(first, 0, 41000, started_at),
+        FirewallUdpPacketOutcome::Recorded
+    );
+    assert!(state.finish_udp_check(started_at).is_none());
+
+    assert!(state.begin_udp_check_for_binding([second], [41000], started_at, binding, deadline));
+    assert_eq!(
+        state.record_firewall_udp_packet(first, 0, 41000, started_at),
+        FirewallUdpPacketOutcome::Ignored
+    );
+    assert_eq!(
+        state.record_firewall_udp_packet(second, 0, 41000, started_at),
+        FirewallUdpPacketOutcome::Recorded
+    );
+    // Expire the receive window independently of the wall clock used for evidence.
+    assert!(state.add_udp_check_helper(first));
+    state.active_round.as_mut().unwrap().deadline = tokio::time::Instant::now();
+    assert_eq!(
+        state.record_firewall_udp_packet(first, 0, 41000, started_at),
+        FirewallUdpPacketOutcome::Ignored
+    );
+    assert!(state.finish_udp_check(started_at).is_none());
+    assert!(!state.udp_open);
+    assert!(!state.udp_verified);
+}
+
+#[test]
 fn udp_round_prefers_a_timely_internal_port_after_external_success() {
     let mut state = KadFirewallState::default();
     let helper_a = "203.0.113.20".parse().unwrap();
@@ -265,7 +456,12 @@ fn udp_round_prefers_a_timely_internal_port_after_external_success() {
     let started_at = datetime!(2026-03-22 22:33:00 UTC);
     let observed_at = datetime!(2026-03-22 22:33:05 UTC);
 
-    assert!(state.begin_udp_check([helper_a, helper_b], [41000, 53000], started_at));
+    assert!(begin_test_round(
+        &mut state,
+        [helper_a, helper_b],
+        [41000, 53000],
+        started_at
+    ));
     state.record_udp_check_request_sent(helper_a);
     state.record_udp_check_request_sent(helper_b);
     state.record_helper_test_failed(helper_a, "helper disconnected after write");
@@ -304,7 +500,12 @@ fn udp_round_does_not_trust_a_single_off_list_port() {
     let started_at = datetime!(2026-03-22 22:34:00 UTC);
     let completed_at = datetime!(2026-03-22 22:34:20 UTC);
 
-    assert!(state.begin_udp_check([helper_a, helper_b], [41000], started_at));
+    assert!(begin_test_round(
+        &mut state,
+        [helper_a, helper_b],
+        [41000],
+        started_at
+    ));
     // Only PONG reporters can establish an external candidate.
     let _ = state.record_firewall_udp_packet(helper_a, 0, 53000, completed_at);
     let _ = state.record_firewall_udp_packet(helper_b, 0, 53000, completed_at);
@@ -321,7 +522,7 @@ fn udp_round_stays_unverified_when_no_tcp_request_can_be_sent() {
     let helper = "203.0.113.12".parse().unwrap();
     let started_at = datetime!(2026-03-22 22:32:00 UTC);
 
-    assert!(state.begin_udp_check([helper], [41000], started_at));
+    assert!(begin_test_round(&mut state, [helper], [41000], started_at));
     state.record_helper_request_failed(helper, "connect failed");
 
     assert!(state.finish_udp_check(started_at).is_none());
@@ -339,7 +540,12 @@ fn udp_round_needs_two_post_request_disconnects_to_verify_closed() {
     let silent = "203.0.113.25".parse().unwrap();
     let started_at = datetime!(2026-03-22 22:35:00 UTC);
 
-    assert!(state.begin_udp_check([disconnected, silent], [41000], started_at));
+    assert!(begin_test_round(
+        &mut state,
+        [disconnected, silent],
+        [41000],
+        started_at
+    ));
     state.record_helper_test_failed(silent, "disconnect before successful request");
     state.record_udp_check_request_sent(silent);
     state.record_udp_check_request_sent(disconnected);
@@ -574,7 +780,8 @@ fn buddy_relay_fixture_prepares_only_reachability_state() {
     let mut state = KadFirewallState::default();
     let prepared_at = datetime!(2026-11-02 12:00:00 UTC);
     state.begin_tcp_recheck(prepared_at - SignedDuration::seconds(1));
-    state.begin_udp_check(
+    begin_test_round(
+        &mut state,
         ["203.0.113.20".parse().unwrap()],
         [41000],
         prepared_at - SignedDuration::seconds(1),

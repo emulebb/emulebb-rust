@@ -155,6 +155,7 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
             [internal_udp, external_udp],
             checked_at,
             runtime.dht.udp_probe_binding(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         ));
         assert!(matches!(
             firewall.record_firewall_udp_packet(helper, 0, port, checked_at),
