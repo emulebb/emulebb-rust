@@ -14,15 +14,14 @@ runtime_claim = "requires smoke or live proof per platform"
 release_gate = "compile/test plus packaged startup, WebUI, local-transfer, and shutdown smoke on Windows/Linux/macOS x64 and ARM64"
 deep_evidence_targets = ["windows-x64", "linux-x64"]
 
-# Per-platform runtime evidence captured for this line. Linux runtime evidence
-# was produced on WSL2 Ubuntu 26.04 (x86_64, rustc 1.96): the workspace builds
-# with no source changes (cross-platform cfg gating already in place) and the
-# daemon boots and serves /api/v1. macOS stays compile/test-viable pending a CI
-# runner; its runtime claim is deferred.
+# Native package smoke for the published 2026-12-05 Nightly at Rust 27d5902a.
+# https://github.com/emulebb/emulebb-rust/releases/tag/rust-v0.1.0-beta.2.nightly.20261205.g27d5902a
+# The receipts cover packaged startup, REST, WebUI assets, local transfer and
+# shutdown. Deeper parity has separate evidence.
 [platform.runtime_evidence]
-windows = "runtime-proven: full cargo test workspace green; daemon REST plus ED2K/Kad cross-client and protocol-combination campaigns"
-linux = "runtime-proven on WSL2 Ubuntu 26.04 x86_64: cargo build workspace green and 651/652 tests pass (incl. in-process ED2K part transfer/hashset/resume and Kad publish/search); daemon boots and serves /api/v1. Known gap: the kad_swarm discovery->ED2K-transfer end-to-end test times out under the WSL virtual network and is under investigation."
-macos = "compile/test-viable target; runtime deferred pending a macOS CI runner"
+windows = "native package smoke passed for x64 and ARM64 ZIPs"
+linux = "native package smoke passed for x64 and ARM64 GNU DEBs, AppImages and musl archives"
+macos = "native package smoke passed for Intel and Apple Silicon DMGs. The Universal2 DMG also passed separate startup and shutdown on both slices"
 
 [protocol]
 address_family = "ipv4-only"
