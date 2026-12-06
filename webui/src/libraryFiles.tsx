@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Clipboard, Save, Search } from "lucide-preact";
 import { CURSOR_EXPIRED, RestError, type CursorPage, type LibraryFile, type LibraryFileDetail, type LibraryRoot, type RestClient } from "./api";
 import { EmptyRow, StatusPill, TableScroll } from "./components";
 import { errorMessage, formatBytes } from "./format";
 import { FileTags } from "./libraryTags";
 import { LibraryLocations } from "./libraryLocations";
+import { useRefreshRead } from "./useRefreshRead";
 import type { RunFunction } from "./views";
 
 const sorts = ["displayName", "sizeBytes", "sessionUploadedBytes", "sessionUploadRequests", "sessionAcceptedUploads",
@@ -18,8 +19,62 @@ function parseRating(value: string): number | null {
   return parsed <= 5 ? parsed : null;
 }
 
+type LibraryPageRead = {
+  client: RestClient;
+  path: string;
+  page: CursorPage<LibraryFile> | null;
+  updatedAt: Date | null;
+  loading: boolean;
+  error: string;
+};
+
+function LibraryMatchingCount({ client, path }: { client: RestClient; path: string }) {
+  const [read, setRead] = useState<{
+    client: RestClient;
+    result: { total: number; updatedAt: Date } | null;
+    loading: boolean;
+    error: string;
+  } | null>(null);
+  const request = useRef<AbortController | null>(null);
+  const current = read?.client === client ? read : null;
+  useLayoutEffect(() => () => {
+    request.current?.abort();
+    request.current = null;
+  }, [client]);
+
+  const count = async () => {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    const previous = current?.result ?? null;
+    setRead({ client, result: previous, loading: true, error: "" });
+    try {
+      const { meta } = await client.getPage<LibraryFile>(path, controller.signal);
+      if (controller.signal.aborted) return;
+      if (meta.total === undefined) throw new Error("The server did not return an exact count.");
+      setRead({ client, result: { total: meta.total, updatedAt: new Date() }, loading: false, error: "" });
+    } catch (caught) {
+      if (!controller.signal.aborted) setRead({ client, result: previous, loading: false, error: errorMessage(caught) });
+    } finally {
+      if (request.current === controller) request.current = null;
+    }
+  };
+
+  return <div class="row-actions">
+    <button class="btn" type="button" disabled={current?.loading} onClick={() => void count()}>
+      {current?.error ? "Retry count" : current?.result ? "Recount matching files" : "Count matching files"}
+    </button>
+    {current?.loading && <span role="status">Counting matching files…</span>}
+    {current?.result && <span role="status">
+      {current.result.total.toLocaleString()} matches as of{" "}
+      <time dateTime={current.result.updatedAt.toISOString()}>{current.result.updatedAt.toLocaleTimeString()}</time>
+    </span>}
+    {current?.error && <span role="alert" class="field-error">{current.error}</span>}
+  </div>;
+}
+
 export function LibraryView(props: { client: RestClient; run: RunFunction }) {
-  const [page, setPage] = useState<CursorPage<LibraryFile> | null>(null);
+  const [pageRead, setPageRead] = useState<LibraryPageRead | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const [history, setHistory] = useState<Array<string | null>>([]);
   const [searchDraft, setSearchDraft] = useState("");
@@ -37,8 +92,6 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
   const [sharing, setSharing] = useState("");
   const [pageSize, setPageSize] = useState(100);
   const [generation, setGeneration] = useState(0);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
   const [selectedHash, setSelectedHash] = useState("");
   const [detail, setDetail] = useState<LibraryFileDetail | null>(null);
   const [detailError, setDetailError] = useState("");
@@ -48,64 +101,91 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
   const editor = useRef({ hash: "", revision: 0, dirty: false });
   const pendingSaves = useRef(new Set<string>());
   const [savingHashes, setSavingHashes] = useState<ReadonlySet<string>>(() => new Set());
+  const filters = new URLSearchParams({ view });
+  if (search) filters.set("q", search);
+  if (tag) filters.set("tag", tag);
+  if (rootId) filters.set("rootId", rootId);
+  if (sharing) filters.set("sharingEnabled", sharing);
+  const pageParams = new URLSearchParams(filters);
+  pageParams.set("limit", String(pageSize));
+  pageParams.set("sort", sort);
+  pageParams.set("order", order);
+  if (cursor) pageParams.set("cursor", cursor);
+  const countParams = new URLSearchParams(filters);
+  countParams.set("limit", "1");
+  countParams.set("countTotal", "true");
+  const pagePath = `library/files?${pageParams}`;
+  const countPath = `library/files?${countParams}`;
+  const currentPage = pageRead?.client === props.client && pageRead.path === pagePath ? pageRead : null;
+  const page = currentPage?.page;
+  const loading = currentPage?.loading ?? true;
+  const error = currentPage?.error ?? "";
   const selected = page?.data.find((file) => file.hash === selectedHash) ?? page?.data[0];
   const hash = selected?.hash ?? "";
   const searchError = searchDraft.trim() && [...searchDraft.trim()].length < 3 ? "Enter at least 3 characters to search filenames." : "";
   const ratingError = parseRating(rating) === null ? "Library file rating must be an integer between 0 and 5." : "";
   const tagError = tagDraft && !/^[A-Za-z0-9-]{1,64}$/.test(tagDraft) ? "Tag names use ASCII letters, digits and hyphens." : "";
-  const reset = () => { setCursor(null); setHistory([]); };
+  const reset = useCallback(() => { setCursor(null); setHistory([]); setSelectedHash(""); }, []);
 
   useEffect(() => {
-    let current = true;
+    const controller = new AbortController();
     setRootsError("");
     const params = new URLSearchParams({ limit: "100" });
     if (rootCursor) params.set("cursor", rootCursor);
-    void props.client.getPage<LibraryRoot>(`library/roots?${params}`).then((value) => {
-      if (current) setRoots(value);
-    }).catch((caught) => { if (current) { setRoots(null); setRootsError(errorMessage(caught)); } });
-    return () => { current = false; };
+    void props.client.getPage<LibraryRoot>(`library/roots?${params}`, controller.signal).then((value) => {
+      if (!controller.signal.aborted) setRoots(value);
+    }).catch((caught) => { if (!controller.signal.aborted) { setRoots(null); setRootsError(errorMessage(caught)); } });
+    return () => controller.abort();
   }, [props.client, rootCursor]);
 
-  useEffect(() => {
-    let current = true;
-    setLoading(true); setError("");
-    const params = new URLSearchParams({ limit: String(pageSize), view, sort, order, countTotal: "true" });
-    if (cursor) params.set("cursor", cursor);
-    if (search) params.set("q", search);
-    if (tag) params.set("tag", tag);
-    if (rootId) params.set("rootId", rootId);
-    if (sharing) params.set("sharingEnabled", sharing);
-    void props.client.getPage<LibraryFile>(`library/files?${params}`).then((value) => {
-      if (current) setPage(value);
-    }).catch((caught) => {
-      if (!current) return;
-      if (caught instanceof RestError && caught.code === CURSOR_EXPIRED && cursor) { setPage(null); reset(); }
-      else { setPage(null); setError(errorMessage(caught)); }
-    }).finally(() => { if (current) setLoading(false); });
-    return () => { current = false; };
-  }, [props.client, generation, cursor, search, view, sort, order, tag, rootId, sharing, pageSize]);
-
-  useEffect(() => {
-    let current = true;
-    if (editor.current.hash !== hash) {
-      editor.current = { hash, revision: 0, dirty: false };
-      setDetail(null);
+  const readPage = useCallback(async (signal: AbortSignal) => {
+    const client = props.client;
+    setPageRead((previous) => previous?.client === client && previous.path === pagePath
+      ? { ...previous, loading: true, error: "" }
+      : { client, path: pagePath, page: null, updatedAt: null, loading: true, error: "" });
+    try {
+      const value = await client.getPage<LibraryFile>(pagePath, signal);
+      if (signal.aborted) return;
+      setPageRead({ client, path: pagePath, page: value, updatedAt: new Date(), loading: false, error: "" });
+      setSelectedHash((previous) => value.data.some((file) => file.hash === previous) ? previous : "");
+    } catch (caught) {
+      if (signal.aborted) return;
+      if (caught instanceof RestError && caught.code === CURSOR_EXPIRED && cursor) {
+        setPageRead(null);
+        reset();
+        return;
+      }
+      setPageRead((previous) => previous?.client === client && previous.path === pagePath
+        ? { ...previous, loading: false, error: errorMessage(caught) }
+        : previous);
     }
+  }, [props.client, pagePath, cursor, reset]);
+  useRefreshRead(readPage, generation);
+
+  useLayoutEffect(() => {
+    editor.current = { hash, revision: 0, dirty: false };
+    setDetail(null);
     setDetailError("");
-    if (!hash) { setDetail(null); return; }
+  }, [props.client, pagePath, hash]);
+
+  const readDetail = useCallback(async (signal: AbortSignal) => {
+    setDetailError("");
     const draft = editor.current;
     const revision = draft.revision;
-    void props.client.get<LibraryFileDetail>(`library/files/${hash}`).then((value) => {
-      if (!current || editor.current !== draft) return;
+    try {
+      const value = await props.client.get<LibraryFileDetail>(`library/files/${hash}`, signal);
+      if (signal.aborted || editor.current !== draft) return;
       setDetail(value);
       if (!draft.dirty && draft.revision === revision) {
         setPriority(value.uploadPriority);
         setComment(value.comment);
         setRating(String(value.rating));
       }
-    }).catch((caught) => { if (current) { setDetail(null); setDetailError(errorMessage(caught)); } });
-    return () => { current = false; };
-  }, [props.client, generation, hash]);
+    } catch (caught) {
+      if (!signal.aborted) { setDetail(null); setDetailError(errorMessage(caught)); }
+    }
+  }, [props.client, hash]);
+  useRefreshRead(hash ? readDetail : null, generation);
 
   const markEdited = () => {
     editor.current.revision += 1;
@@ -148,7 +228,7 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
 
   return <section class="view-stack">
     <section class="panel card">
-      <div class="section-title"><h2>Library</h2><span>{loading ? "Loading…" : `${page?.data.length ?? 0} of ${page?.meta.total?.toLocaleString() ?? "?"}`} · Page {history.length + 1}</span></div>
+      <div class="section-title"><h2>Library</h2><span>{page ? `${page.data.length} on this page · ` : ""}Page {history.length + 1}</span></div>
       <form class="library-files-toolbar" onSubmit={(event) => { event.preventDefault(); if (searchError || tagError) return; setSearch(searchDraft.trim()); setTag(tagDraft); reset(); }}>
         <label class="library-files-search">Search filename<div class="copy-row"><input class="form-control" value={searchDraft} onInput={(event) => setSearchDraft(event.currentTarget.value)} />
           <button class="btn" type="submit" disabled={Boolean(searchError || tagError)}><Search size={15} />Search</button></div>{searchError && <span class="field-error">{searchError}</span>}</label>
@@ -166,14 +246,24 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
         <label>Sharing<select class="form-select" value={sharing} onInput={(event) => { setSharing(event.currentTarget.value); reset(); }}><option value="">All</option><option value="true">Enabled</option><option value="false">Disabled</option></select></label>
         <label>Page size<select class="form-select" value={String(pageSize)} onInput={(event) => { setPageSize(Number(event.currentTarget.value)); reset(); }}>{[50,100,200].map((value) => <option value={value}>{value}</option>)}</select></label>
       </form>
-      {error && <p class="field-error">{error}</p>}
+      <div class="row-actions">
+        <button class="btn" type="button" disabled={loading} onClick={() => setGeneration((value) => value + 1)}>
+          {error ? "Retry page" : "Refresh page"}
+        </button>
+        <LibraryMatchingCount key={countPath} path={countPath} client={props.client} />
+      </div>
+      {loading && <p role="status">{page ? "Refreshing library page…" : "Loading library page…"}</p>}
+      {error && <p role="alert" class="field-error">{error}{currentPage?.updatedAt && <>
+        {" "}Showing the last successful page from{" "}
+        <time dateTime={currentPage.updatedAt.toISOString()}>{currentPage.updatedAt.toLocaleTimeString()}</time>.
+      </>}</p>}
       <TableScroll label="Library files"><table class="table table-vcenter card-table"><thead><tr><th>Name</th><th>Size</th><th>Presence</th><th>Sharing</th><th>Session uploaded</th><th>Lifetime uploaded</th><th>Lifetime requests</th></tr></thead>
         <tbody>{page?.data.map((file) => <tr key={file.hash} class={hash === file.hash ? "selected-row" : ""}>
           <td><button type="button" class="link-button" onClick={() => setSelectedHash(file.hash)}>{file.displayName}</button></td><td>{formatBytes(file.sizeBytes ?? undefined)}</td>
           <td>{file.present ? "Present" : "Unavailable"}</td><td>{file.sharingEnabled ? "Enabled" : "Disabled"}</td><td>{formatBytes(file.sessionUploadedBytes)}</td><td>{formatBytes(file.lifetimeUploadedBytes)}</td><td>{file.lifetimeUploadRequests}</td>
-        </tr>)}{!page?.data.length && <EmptyRow colSpan={7} text={loading ? "Loading library…" : "No library files match the current filters."} />}</tbody></table></TableScroll>
-      <div class="library-files-pagination"><button class="btn" type="button" disabled={!history.length || loading} onClick={() => { const previous = [...history]; setCursor(previous.pop() ?? null); setHistory(previous); }}>Previous</button>
-        <button class="btn" type="button" disabled={!page?.meta.nextCursor || loading} onClick={() => { setHistory((value) => [...value,cursor]); setCursor(page?.meta.nextCursor ?? null); }}>Next</button></div>
+        </tr>)}{!page?.data.length && <EmptyRow colSpan={7} text={loading ? "Loading library…" : error && !page ? "Library page unavailable." : "No library files match the current filters."} />}</tbody></table></TableScroll>
+      <div class="library-files-pagination"><button class="btn" type="button" disabled={!history.length || loading} onClick={() => { const previous = [...history]; setSelectedHash(""); setCursor(previous.pop() ?? null); setHistory(previous); }}>Previous</button>
+        <button class="btn" type="button" disabled={!page?.meta.nextCursor || loading} onClick={() => { setSelectedHash(""); setHistory((value) => [...value,cursor]); setCursor(page?.meta.nextCursor ?? null); }}>Next</button></div>
     </section>
     <section class="panel card"><div class="section-title"><h2>Metadata</h2><span>{selected?.displayName ?? "No selection"}</span></div>
       {detailError && <p class="field-error">{detailError}</p>}
