@@ -14,6 +14,16 @@ use emulebb_ed2k::{
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) fn source_local_capacity_refused(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<emulebb_ed2k::ed2k_transfer::LocalMutationError>(),
+        Some(
+            emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy
+                | emulebb_ed2k::ed2k_transfer::LocalMutationError::Closing
+        )
+    )
+}
+
 #[derive(Clone)]
 pub(crate) struct PreparedSourceReservation {
     pub source: Ed2kFoundSource,
@@ -44,15 +54,7 @@ impl EmulebbCore {
         deferred: bool,
         error: Option<&anyhow::Error>,
     ) {
-        let local_capacity = error.is_some_and(|error| {
-            matches!(
-                error.downcast_ref(),
-                Some(
-                    emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy
-                        | emulebb_ed2k::ed2k_transfer::LocalMutationError::Closing
-                )
-            )
-        });
+        let local_capacity = error.is_some_and(source_local_capacity_refused);
         // WHY: refused availability persistence is our capacity problem, not a
         // failed source. Keep the exact lease fence and ordinary network cooldown.
         self.finish_download_probe_lease(

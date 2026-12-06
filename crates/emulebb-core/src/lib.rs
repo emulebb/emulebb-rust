@@ -1466,8 +1466,8 @@ impl EmulebbCore {
                     .iter()
                     .map(source_endpoint_key)
                     .collect::<Vec<_>>();
-                // Capture each ordinary lease before spawning any peer. Only this
-                // reservation may reclaim its cooldown if socket admission never ran.
+                // Capture each ordinary lease before spawning its peer. Only
+                // that reservation may clear its cooldown after local refusal.
                 let ordinary_leases = {
                     let state = self.state.lock().await;
                     candidate_direct_sources
@@ -1607,10 +1607,10 @@ impl EmulebbCore {
                 if let Ok(outcome) = &outcome {
                     for (source, lease) in ordinary_leases {
                         if outcome
-                            .undialed_endpoints
+                            .local_retry_endpoints
                             .contains(&source_endpoint_key(source))
                         {
-                            tracing::trace!(target: "emulebb_core::download_preparation", job_id = %job_token.job_id, "settling undialed direct source lease");
+                            tracing::trace!(target: "emulebb_core::download_preparation", job_id = %job_token.job_id, "settling locally deferred direct source lease");
                             self.finish_download_probe_lease(
                                 job_token,
                                 source,
@@ -1629,7 +1629,7 @@ impl EmulebbCore {
                     .filter(|endpoint| {
                         !outcome
                             .as_ref()
-                            .is_ok_and(|outcome| outcome.undialed_endpoints.contains(endpoint))
+                            .is_ok_and(|outcome| outcome.local_retry_endpoints.contains(endpoint))
                     })
                     .filter(|endpoint| {
                         prepared_reservation.as_ref().is_none_or(|reservation| {
