@@ -242,6 +242,13 @@ pub struct MetadataSearchPage<T> {
     pub has_more: bool,
 }
 
+#[derive(Debug)]
+pub enum MetadataSortedSearchResults {
+    Page(MetadataSearchPage<MetadataSearchResultHeader>),
+    MissingSession,
+    MissingAnchor,
+}
+
 /// Bounded initial peer/name evidence for one selected claim, not full provenance.
 #[derive(Debug)]
 pub struct MetadataSearchDownloadSeed {

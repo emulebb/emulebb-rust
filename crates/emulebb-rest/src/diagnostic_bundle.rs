@@ -322,9 +322,13 @@ async fn search_snapshots(state: &RestState, max_bytes: usize) -> Result<Value> 
                 limit: MAX_SEARCH_RESULTS_PER_SNAPSHOT,
             })
             .await?;
-        let Some(page) = results.value() else {
+        let page = match results.value() {
+            emulebb_metadata::MetadataSortedSearchResults::Page(page) => page,
             // A session may be deleted between the two bounded reads.
-            continue;
+            emulebb_metadata::MetadataSortedSearchResults::MissingSession => continue,
+            emulebb_metadata::MetadataSortedSearchResults::MissingAnchor => {
+                anyhow::bail!("a first search results page required a cursor anchor");
+            }
         };
         snapshot["results"] = json!({
             "total": header.result_count,

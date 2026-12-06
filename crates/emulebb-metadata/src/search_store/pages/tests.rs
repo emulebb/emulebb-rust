@@ -42,7 +42,7 @@ fn reported_source_counts_keep_pairs_from_the_same_session_and_observation() {
     ingest(session, "sample.bin", (Some(0), Some(0)), 104);
     assert_eq!(read(session), Some((0, 0)));
     ingest(session, "sample.bin", (Some(4), Some(1)), 105);
-    let page = store
+    let crate::MetadataSortedSearchResults::Page(page) = store
         .search_results_page(&crate::MetadataSearchResultsQuery {
             session_id: session,
             after_claim_id: None,
@@ -51,7 +51,9 @@ fn reported_source_counts_keep_pairs_from_the_same_session_and_observation() {
             limit: 10,
         })
         .unwrap()
-        .unwrap();
+    else {
+        panic!("expected a results page");
+    };
     let pair = page.items[0].reported_source_counts.unwrap();
     assert_eq!((pair.complete_sources, pair.partial_sources), (1, 3));
     assert_eq!(read(session), Some((1, 3)));

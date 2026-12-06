@@ -7,6 +7,7 @@ use crate::ErrorCode;
 use axum::response::Response;
 use emulebb_metadata::{
     MetadataSearchResultSort as Sort, MetadataSearchResultsQuery, MetadataSearchSortOrder as Order,
+    MetadataSortedSearchResults,
 };
 use serde::Deserialize;
 
@@ -134,8 +135,17 @@ pub(crate) async fn search_results(
         .await
     {
         Ok(reply) => {
-            let Some(page) = reply.value() else {
-                return missing();
+            let page = match reply.value() {
+                MetadataSortedSearchResults::Page(page) => page,
+                MetadataSortedSearchResults::MissingSession => return missing(),
+                MetadataSortedSearchResults::MissingAnchor => {
+                    return api_error(
+                        StatusCode::CONFLICT,
+                        ErrorCode::CursorExpired,
+                        "search results cursor expired; refresh from the first page",
+                    )
+                    .into_response();
+                }
             };
             let cursor = if page.has_more {
                 page.items

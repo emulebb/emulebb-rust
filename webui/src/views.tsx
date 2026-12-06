@@ -1208,7 +1208,7 @@ export function SearchView(props: SearchViewProps) {
         <div class="form-row subtle-row search-pagination" role="group" aria-label="Search result pages">
           <span>{results.length.toLocaleString()} results on this page · {(displayedSearch?.resultCount ?? 0).toLocaleString()} collected</span>
           <CursorControls cursor={props.resultCursor} nextCursor={props.resultPage?.meta.nextCursor ?? null}
-            loading={props.resultPage === null} change={props.selectSearchPage} />
+            loading={resultLoading} change={props.selectSearchPage} />
         </div>
       )}
       {activeObservation && (

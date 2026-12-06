@@ -3,6 +3,7 @@ use super::*;
 use emulebb_metadata::{
     MetadataSearchDownloadSeed, MetadataSearchHeader, MetadataSearchPage,
     MetadataSearchResultHeader, MetadataSearchResultObservation, MetadataSearchResultsQuery,
+    MetadataSortedSearchResults,
 };
 
 pub(super) enum Query {
@@ -36,6 +37,7 @@ pub(super) enum Value {
     Headers(MetadataSearchPage<MetadataSearchHeader>),
     Header(Option<MetadataSearchHeader>),
     Results(Option<MetadataSearchPage<MetadataSearchResultHeader>>),
+    SortedResults(MetadataSortedSearchResults),
     Result(Option<MetadataSearchResultHeader>),
     Observations(Option<MetadataSearchPage<MetadataSearchResultObservation>>),
     Seed(Option<MetadataSearchDownloadSeed>),
@@ -172,12 +174,9 @@ impl PersistenceOwner {
     pub(crate) async fn search_results_page(
         &self,
         query: MetadataSearchResultsQuery,
-    ) -> Result<
-        crate::LibraryReply<Option<MetadataSearchPage<MetadataSearchResultHeader>>>,
-        PersistenceError,
-    > {
+    ) -> Result<crate::LibraryReply<MetadataSortedSearchResults>, PersistenceError> {
         let reply = self.read_search(Query::SortedResults(query)).await?;
-        let Value::Results(value) = reply.value else {
+        let Value::SortedResults(value) = reply.value else {
             return Err(PersistenceError::Worker);
         };
         Ok(crate::LibraryReply {
@@ -233,7 +232,7 @@ pub(super) fn load(store: &MetadataStore, query: &Query) -> anyhow::Result<Value
             Value::Headers(store.search_headers_page(*before, *limit)?)
         }
         Query::Header(id) => Value::Header(store.search_header(*id)?),
-        Query::SortedResults(query) => Value::Results(store.search_results_page(query)?),
+        Query::SortedResults(query) => Value::SortedResults(store.search_results_page(query)?),
         Query::Results {
             session,
             after,

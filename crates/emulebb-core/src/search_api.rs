@@ -1,7 +1,7 @@
 use super::*;
 use emulebb_metadata::{
     MetadataSearchHeader, MetadataSearchPage, MetadataSearchResultHeader,
-    MetadataSearchResultObservation,
+    MetadataSearchResultObservation, MetadataSortedSearchResults,
 };
 
 impl EmulebbCore {
@@ -194,7 +194,7 @@ impl EmulebbCore {
     pub async fn search_results_page(
         &self,
         query: emulebb_metadata::MetadataSearchResultsQuery,
-    ) -> Result<crate::LibraryReply<Option<MetadataSearchPage<MetadataSearchResultHeader>>>> {
+    ) -> Result<crate::LibraryReply<MetadataSortedSearchResults>> {
         let owner = self
             .persistence_owner
             .owner(&self.metadata_store, &self.state)?;

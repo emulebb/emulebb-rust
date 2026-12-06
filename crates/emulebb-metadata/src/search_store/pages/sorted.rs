@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     MetadataSearchResultSort as Sort, MetadataSearchResultsQuery, MetadataSearchSortOrder as Order,
+    MetadataSortedSearchResults,
 };
 fn column(sort: Sort) -> &'static str {
     match sort {
@@ -68,11 +69,11 @@ fn anchor(
 }
 impl crate::MetadataStore {
     /// Global indexed ordering, with weak live traversal under summary mutations.
-    /// An absent anchor in an existing session yields an empty page.
+    /// Report a missing continuation anchor separately from an empty page.
     pub fn search_results_page(
         &self,
         query: &MetadataSearchResultsQuery,
-    ) -> Result<Option<MetadataSearchPage<MetadataSearchResultHeader>>> {
+    ) -> Result<MetadataSortedSearchResults> {
         let count = limit_value(query.limit)?;
         ensure!(
             query.session_id > 0 && query.after_claim_id.is_none_or(|id| id > 0),
@@ -86,15 +87,12 @@ impl crate::MetadataStore {
             |r| r.get(0),
         )?;
         if !exists {
-            return Ok(None);
+            return Ok(MetadataSortedSearchResults::MissingSession);
         }
         // WHY: a scalar subquery inside a tuple boundary may scan every tie.
         // Resolve one bounded anchor first so SQLite seeks the complete tuple.
         let Some(anchor) = anchor(&conn, query)? else {
-            return Ok(Some(MetadataSearchPage {
-                items: Vec::new(),
-                has_more: false,
-            }));
+            return Ok(MetadataSortedSearchResults::MissingAnchor);
         };
         let mut statement = conn.prepare(&sql(query))?;
         let mut rows = statement.query(params![
@@ -111,7 +109,7 @@ impl crate::MetadataStore {
             result_from_row,
         )?;
         attach_evidence(&conn, query.session_id, &mut page.items)?;
-        Ok(Some(page))
+        Ok(MetadataSortedSearchResults::Page(page))
     }
 }
 #[cfg(test)]

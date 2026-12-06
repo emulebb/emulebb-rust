@@ -182,7 +182,10 @@ async fn sorted_pages_release_anchor_preparation_and_retain_only_the_page_charge
         limit: 1,
     };
     let page = owner.search_results_page(query).await.unwrap();
-    assert_eq!(page.value().as_ref().unwrap().items.len(), 1);
+    let MetadataSortedSearchResults::Page(data) = page.value() else {
+        panic!("expected a results page");
+    };
+    assert_eq!(data.items.len(), 1);
     assert_eq!(usage(&owner), (0, 1024 * 1024));
     drop(page);
     assert_eq!(usage(&owner), (0, 0));

@@ -500,6 +500,30 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(next["data"][0]["displayName"], "Beta.bin");
+    let last_claim = by_size["data"][2]["id"].as_str().unwrap();
+    let terminal = hex::encode(format!("search-results:{id}:displayName:asc|{last_claim}"));
+    let (status, page) = request(
+        &app,
+        "GET",
+        &format!("{path}?sort=displayName&order=asc&cursor={terminal}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["data"], json!([]));
+    assert_eq!(page["meta"]["hasMore"], false);
+    assert!(page["meta"]["nextCursor"].is_null());
+
+    let absent = hex::encode(format!("search-results:{id}:displayName:asc|{}", i64::MAX));
+    let (status, rejected) = request(
+        &app,
+        "GET",
+        &format!("{path}?sort=displayName&order=asc&cursor={absent}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(rejected["error"]["code"], "CURSOR_EXPIRED");
     assert_eq!(
         request(
             &app,
@@ -547,6 +571,21 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
             .0,
         StatusCode::BAD_REQUEST
     );
+    assert_eq!(
+        request(&app, "DELETE", &format!("/api/v1/searches/{id}"), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, missing) = request(
+        &app,
+        "GET",
+        &format!("{path}?sort=displayName&order=asc&cursor={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(missing["error"]["code"], "NOT_FOUND");
 }
 
 #[tokio::test]

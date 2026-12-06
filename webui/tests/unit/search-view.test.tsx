@@ -193,6 +193,23 @@ describe("SearchView", () => {
     expect(selectSearchPage).toHaveBeenNthCalledWith(2, "next");
   });
 
+  it("offers the first page after the current result cursor is rejected", () => {
+    const selectSearchPage = vi.fn();
+    const search: SearchItem = { id: "7", query: "sample", status: "completed", resultCount: 2 };
+    render(<TestSearchView searches={[search]} selectedSearch={search} selectedSearchId={search.id}
+      resultPage={null} resultCursor="expired" readError="Search results cursor expired."
+      sessionCursor={null} sessionNextCursor={null} selectSearchSessionsPage={() => {}}
+      categories={[]} client={new RestClient()} run={async () => {}} selectSearch={() => {}}
+      searchSort="sources" searchOrder="desc" selectSearchSort={() => {}} selectSearchPage={selectSearchPage}
+      onSearchCreated={() => {}} onSearchDeleted={() => {}} onSearchesCleared={() => {}} />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Search results cursor expired.");
+    const pages = within(screen.getByRole("group", { name: "Search result pages" }));
+    expect(pages.getByRole("button", { name: "Next page" })).toBeDisabled();
+    fireEvent.click(pages.getByRole("button", { name: "First page" }));
+    expect(selectSearchPage).toHaveBeenCalledWith(null);
+  });
+
   it("presents search provenance and manages result ordering and sessions", async () => {
     const client = new RestClient();
     const deleteRequest = vi.spyOn(client, "delete").mockResolvedValue({});
