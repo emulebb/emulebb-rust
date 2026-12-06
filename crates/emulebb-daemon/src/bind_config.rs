@@ -73,7 +73,7 @@ pub(crate) enum P2pBindSelection {
     },
     AdmittedInterface {
         key: String,
-        address: Ipv4Addr,
+        address: Option<Ipv4Addr>,
     },
 }
 
@@ -135,6 +135,23 @@ impl DaemonProfile {
 }
 
 impl P2pBindSelection {
+    pub(crate) fn retain_native_selection(&mut self, binding: &EgressBinding) {
+        let EgressRoute::AdmittedInterface(id) = &binding.route else {
+            return;
+        };
+        let address = match self {
+            Self::Automatic | Self::AdmittedInterface { .. } => return,
+            Self::Address(address) => Some(*address),
+            Self::Interface { address, .. } => *address,
+        };
+        // Keep the admitted adapter identity while letting an interface-only
+        // selection follow a new, unambiguous address after a tunnel reconnect.
+        *self = Self::AdmittedInterface {
+            key: id.key().to_owned(),
+            address,
+        };
+    }
+
     pub(crate) fn admit(&self, interfaces: &[NetworkInterface]) -> Result<EgressBinding> {
         match self {
             Self::Automatic => {
@@ -173,7 +190,7 @@ impl P2pBindSelection {
                     .ok_or_else(|| NetworkStartupError::SelectedInterfaceUnavailable {
                         selector: key.clone(),
                     })?;
-                let address = resolve_interface_source(interface, key, Some(*address))?;
+                let address = resolve_interface_source(interface, key, *address)?;
                 admit_interface(interface, address, key)
             }
         }
@@ -309,6 +326,45 @@ mod route_intent_tests {
     use super::*;
     use emulebb_ed2k::{NetworkInterfaceAddress, networking::InterfaceRoutingId};
     use std::sync::Arc;
+
+    #[test]
+    fn retained_interface_follows_renewed_ipv4_only_without_an_explicit_address() {
+        let original = Ipv4Addr::new(192, 0, 2, 10);
+        let renewed = Ipv4Addr::new(192, 0, 2, 11);
+        let interface = |key: &str, index, address: Ipv4Addr| NetworkInterface {
+            name: "tunnel".into(),
+            routing_id: Some(Arc::new(InterfaceRoutingId::new(key.into(), index))),
+            description: None,
+            addresses: vec![NetworkInterfaceAddress {
+                family: InterfaceAddressFamily::Ipv4,
+                address: address.to_string(),
+            }],
+            is_loopback: false,
+            is_vpn_candidate: true,
+            has_default_route: false,
+        };
+        let initial = [interface("native-tunnel", 19, original)];
+        let impostor = [interface("unrelated-tunnel", 19, renewed)];
+        let recovered = [interface("native-tunnel", 24, renewed)];
+        for address in [None, Some(original)] {
+            let mut selection = P2pBindSelection::Interface {
+                selector: "tunnel".into(),
+                address,
+            };
+            let admitted = selection.admit(&initial).unwrap();
+            selection.retain_native_selection(&admitted);
+            assert!(selection.admit(&[]).is_err());
+            assert!(selection.admit(&impostor).is_err());
+            if address.is_some() {
+                assert!(selection.admit(&recovered).is_err());
+                assert_eq!(selection.admit(&initial).unwrap(), admitted);
+            } else {
+                let binding = selection.admit(&recovered).unwrap();
+                assert_eq!(binding.address, renewed);
+                assert_eq!(binding.interface_in(&recovered), Some(&recovered[0]));
+            }
+        }
+    }
 
     #[test]
     fn named_adapter_keeps_its_identity_when_another_adapter_owns_the_same_ipv4() {
