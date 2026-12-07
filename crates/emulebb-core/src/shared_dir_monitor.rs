@@ -952,6 +952,7 @@ pub(crate) enum RootIoRequest {
         NativeFileFingerprint,
     ),
     DirectoryIdentity(PathBuf),
+    FileFingerprint(PathBuf),
     Canonical(Vec<String>),
 }
 
@@ -962,6 +963,7 @@ pub(crate) enum RootIoResult {
     Inspected(Vec<(MetadataSharedDirectoryRoot, bool)>),
     Availability(RootAvailabilityObservation),
     DirectoryIdentity(Option<NativeDirectoryScanIdentity>),
+    FileFingerprint(Option<NativeFileFingerprint>),
     Canonical(Vec<PathBuf>),
 }
 
@@ -1072,6 +1074,10 @@ pub(crate) async fn run_root_io(
             RootIoRequest::DirectoryIdentity(path) => Ok(RootIoResult::DirectoryIdentity(
                 native_directory_scan_identity(&long_path(&path)),
             )),
+            RootIoRequest::FileFingerprint(path) => Ok(RootIoResult::FileFingerprint(
+                emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime::scanned_source_identity(&path)
+                    .and_then(|(_, _, fingerprint)| fingerprint),
+            )),
             RootIoRequest::Canonical(paths) => Ok(RootIoResult::Canonical(
                 paths
                     .iter()
@@ -1084,6 +1090,20 @@ pub(crate) async fn run_root_io(
     let result = slot.as_mut().expect("root snapshot is installed").await;
     slot.take();
     result.map_err(|_| crate::persistence_owner::PersistenceError::Worker)?
+}
+
+async fn monitored_file_fingerprint(
+    core: &EmulebbCore,
+    path: &Path,
+) -> Option<NativeFileFingerprint> {
+    match run_root_io(core, RootIoRequest::FileFingerprint(path.to_path_buf())).await {
+        Ok(RootIoResult::FileFingerprint(fingerprint)) => fingerprint,
+        Ok(_) => unreachable!(),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "watched file fingerprint probe failed");
+            None
+        }
+    }
 }
 
 pub(crate) struct RootAvailabilityObservation {
@@ -1460,10 +1480,7 @@ async fn reconcile_invalidated_shared_source(
         Err(error) => return TargetedRehashOutcome::Retry(error),
     }
 
-    let (_, _file_size, source_fingerprint) =
-        emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime::scanned_source_identity_from_metadata(
-            &key, &metadata,
-        );
+    let source_fingerprint = monitored_file_fingerprint(core, &key).await;
     match core
         .share_native_local_file_with_progress(&key, None, None)
         .await
@@ -2093,10 +2110,7 @@ async fn auto_relocate_monitored_path(core: &EmulebbCore, from: &Path, to: &Path
             return false;
         }
     }
-    let (_, _file_size, source_fingerprint) =
-        emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime::scanned_source_identity_from_metadata(
-            &new_key, &metadata,
-        );
+    let source_fingerprint = monitored_file_fingerprint(core, &new_key).await;
     let identity_unchanged = previous
         .source_fingerprint
         .as_ref()
@@ -2249,8 +2263,8 @@ async fn stop_monitor_locked(core: &EmulebbCore) -> anyhow::Result<()> {
 /// Returns true when the existing metadata read discovers a directory event.
 async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
     let key = monitor_shared_key(path);
-    let metadata = match tokio::fs::metadata(&key).await {
-        Ok(metadata) if metadata.is_file() => metadata,
+    match tokio::fs::metadata(&key).await {
+        Ok(metadata) if metadata.is_file() => {}
         Ok(metadata) if metadata.is_dir() => {
             auto_unshare_monitored_path(core, path).await;
             return true;
@@ -2275,11 +2289,8 @@ async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
             );
             return false;
         }
-    };
-    let (_, _file_size, source_fingerprint) =
-        emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime::scanned_source_identity_from_metadata(
-            &key, &metadata,
-        );
+    }
+    let source_fingerprint = monitored_file_fingerprint(core, &key).await;
     let previous = core
         .state
         .lock()
