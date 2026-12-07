@@ -72,6 +72,7 @@ impl LocalMutationRegistry {
         }
         let token = manifest.token;
         let hash = manifest.file_hash.clone();
+        let progress = runtime.download_progress_observer();
         let metadata = runtime.metadata.clone();
         let locks = Arc::clone(&runtime.content_locks);
         let cache = Arc::clone(&runtime.manifest_cache);
@@ -83,8 +84,10 @@ impl LocalMutationRegistry {
         Self::spawn_unit_reply(&mut state, lease, sender, move |_capacity| {
             let _guard = guard;
             let mut committed = false;
+            let mut content_guard = None;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _content = transfer::store::scoped_lock(&locks, hash).blocking_lock_owned();
+                content_guard =
+                    Some(transfer::store::scoped_lock(&locks, hash).blocking_lock_owned());
                 {
                     let cache = cache.blocking_lock();
                     let current = cache
@@ -165,6 +168,12 @@ impl LocalMutationRegistry {
                 checkpoint.last_persisted_at = Instant::now();
                 Ok(())
             }));
+            if committed && let Some(progress) = progress {
+                progress(token.job_id);
+            }
+            // Stop and remove acquire the content guard but can skip the long
+            // job I/O guard. Publish before either can overtake this checkpoint.
+            drop(content_guard);
             let (result, outcome) = match result {
                 Ok(Ok(())) => (Ok(()), 0),
                 Ok(Err(error)) if committed => {
@@ -188,10 +197,17 @@ mod tests {
     async fn checkpoint_caller_and_first_drain_cancel_after_sql_still_acknowledge_dirty_progress() {
         let root = crate::paths::unique_test_dir("job-progress-owner");
         let metadata = emulebb_metadata::MetadataStore::in_memory().unwrap();
-        let runtime = Arc::new(
+        let (notify, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let runtime =
             transfer::Ed2kTransferRuntime::load_or_create_with_metadata(&root, metadata.clone())
-                .unwrap(),
-        );
+                .unwrap();
+        let locks = Arc::clone(&runtime.content_locks);
+        let runtime = Arc::new(runtime.with_download_progress_observer(Arc::new(move |id| {
+            let serialized = transfer::store::scoped_lock(&locks, "32".repeat(16))
+                .try_lock_owned()
+                .is_none();
+            let _ = notify.send((id, serialized));
+        })));
         let admitted = metadata
             .admit_download_job(&emulebb_metadata::DownloadJobRequest {
                 file_hash: "32".repeat(16),
@@ -281,6 +297,10 @@ mod tests {
                 .dirty_piece_indexes
                 .contains(&0)
         );
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
         caller.abort();
         let _ = caller.await;
         let pending = runtime.local_mutations.signal_next_pending_drain();
@@ -304,6 +324,11 @@ mod tests {
                 .dirty_piece_indexes
                 .is_empty()
         );
+        assert_eq!(observed.try_recv().unwrap(), (job.token.job_id, true));
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
         drop(runtime);
         drop(metadata);
         std::fs::remove_dir_all(root).unwrap();

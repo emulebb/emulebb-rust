@@ -204,6 +204,7 @@ impl Ed2kTransferRuntime {
                     );
                     Ok(())
                 },
+                self.download_progress_observer(),
                 move |_| {
                     // Keep the live verdict with the committed bitmap even
                     // if the session disconnects after SQL accepts the result.

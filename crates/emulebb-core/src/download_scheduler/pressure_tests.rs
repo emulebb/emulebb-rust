@@ -126,6 +126,9 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
     let mut workers = JoinSet::new();
     let mut last = None;
     let waiting = ready.pop().unwrap();
+    let crate::DownloadChanges::Reset { through: baseline } = core.download_changes(None) else {
+        panic!("initial poll must return a baseline");
+    };
     core.admit_ready_downloads(&mut ready, &mut last, &mut workers, &clock, &shutdown)
         .await;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -229,6 +232,13 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
         "output delivery is still held"
     );
     drop(verified);
+    let crate::DownloadChanges::Delta { events, .. } = core.download_changes(Some(&baseline))
+    else {
+        panic!("the active download's progress should remain in history");
+    };
+    assert!(events.iter().any(|event| matches!(event.as_ref(),
+        crate::DownloadEvent::Changed { download_id, .. } if *download_id == selected.job_id
+    )));
     let before_retirement = core
         .ed2k_transfers
         .download_resource_snapshot()

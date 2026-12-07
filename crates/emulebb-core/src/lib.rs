@@ -748,6 +748,11 @@ impl EmulebbCore {
                 &transfer_config,
             )?
         };
+        let download_events = Arc::new(download_events::DownloadEvents::default());
+        let progress_events = Arc::clone(&download_events);
+        let ed2k_transfers = ed2k_transfers.with_download_progress_observer(Arc::new(move |id| {
+            progress_events.changed(id);
+        }));
         if let Some(network) = &ed2k_network {
             server_list::publish_known_server_endpoints(
                 &ed2k_transfers,
@@ -898,7 +903,7 @@ impl EmulebbCore {
             kad_publish_diagnostics: kad_publish_diagnostics::new_shared(),
             hostname_lookup_cache: Arc::new(hostname_lookup::HostNameLookupCache::default()),
             search_queue: Arc::new(parking_lot::Mutex::new(SearchQueue::new())),
-            download_events: Arc::new(download_events::DownloadEvents::default()),
+            download_events,
             persistence_owner: Arc::new(persistence_owner::PersistenceSlot::default()),
             #[cfg(test)]
             kad_startup_gate: Arc::new(std::sync::Mutex::new(None)),

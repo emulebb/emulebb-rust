@@ -80,9 +80,20 @@ mod ich_salvage;
 mod inbound_admission;
 mod ingest;
 mod local_mutation;
-/// Called by the native owner after a durable change, under the content lock.
+/// Called by the native owner after a durable change, before releasing its
+/// job or content guard.
 /// The callback must not reenter the transfer owner.
 pub type DownloadJobChangeObserver = Arc<dyn Fn(emulebb_metadata::JobId) + Send + Sync>;
+
+struct DownloadProgressObserver(DownloadJobChangeObserver);
+
+impl std::fmt::Debug for DownloadProgressObserver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DownloadProgressObserver")
+            .finish_non_exhaustive()
+    }
+}
 
 pub use local_mutation::StorageSpaceReservation;
 pub use local_mutation::capacity::{TransferPersistenceLimits, UploadReadPermit};
@@ -382,6 +393,7 @@ pub struct Ed2kTransferRuntime {
     manifest_cache: Arc<Mutex<resident_table::ResidentCache>>,
     manifest_checkpoint_state:
         Arc<Mutex<resident_table::ResidentTable<JobToken, Ed2kManifestCheckpointState>>>,
+    download_progress_observer: Option<DownloadProgressObserver>,
     /// Process-local download block reservations. Durable manifests describe
     /// bytes which reached the piece store; they never own network work. This
     /// registry therefore disappears on restart and its lease guards release
@@ -982,6 +994,7 @@ impl Ed2kTransferRuntime {
             lifecycle_locks: Arc::new(StdMutex::new(HashMap::new())),
             manifest_cache,
             manifest_checkpoint_state: checkpoint_state,
+            download_progress_observer: None,
             download_block_leases: block_lease::DownloadBlockLeaseRegistry::default(),
             aich_requests: aich_request::AichRequestRegistry::default(),
             aich_salvage_workers: Arc::new(tokio::sync::Semaphore::new(2)),

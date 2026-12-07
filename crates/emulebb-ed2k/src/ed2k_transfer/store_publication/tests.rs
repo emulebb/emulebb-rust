@@ -118,7 +118,14 @@ async fn cancelled_corruption_verdict_still_wakes_an_aich_source_after_commit() 
     use std::{sync::Arc, time::Duration};
 
     let root = crate::paths::unique_test_dir("store-cancelled-recovery-demand");
-    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let (notify, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let runtime = Arc::new(
+        Ed2kTransferRuntime::load_or_create(&root)
+            .unwrap()
+            .with_download_progress_observer(Arc::new(move |id| {
+                let _ = notify.send(id);
+            })),
+    );
     let job = partial_job(&runtime, &[3; 8]).await;
     let token = job.token;
     let master = [2; 20];
@@ -169,6 +176,10 @@ async fn cancelled_corruption_verdict_still_wakes_an_aich_source_after_commit() 
         }
     });
     reached.await.unwrap();
+    assert!(matches!(
+        observed.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
     writer.abort();
     assert!(writer.await.unwrap_err().is_cancelled());
     assert!(source.claim().is_none());
@@ -177,4 +188,14 @@ async fn cancelled_corruption_verdict_still_wakes_an_aich_source_after_commit() 
         .await
         .unwrap();
     assert_eq!(source.claim().unwrap().part, 0);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), observed.recv())
+            .await
+            .unwrap(),
+        Some(token.job_id)
+    );
+    assert!(matches!(
+        observed.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
 }

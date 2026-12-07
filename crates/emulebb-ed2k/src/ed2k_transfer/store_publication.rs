@@ -3,7 +3,8 @@ use super::manifest::manifest_progress_bytes;
 use super::store::ScopedLockGuard;
 use super::transfer_sql::{manifest_from_metadata, manifest_to_metadata};
 use super::{
-    Ed2kManifestCheckpointState, Ed2kResumeManifest, Ed2kTransferRuntime, PieceWriteOutcome,
+    DownloadJobChangeObserver, DownloadProgressObserver, Ed2kManifestCheckpointState,
+    Ed2kResumeManifest, Ed2kTransferRuntime, PieceWriteOutcome,
 };
 use anyhow::{Context, Result, ensure};
 use emulebb_metadata::{JobId, MetadataTransferManifest};
@@ -29,6 +30,19 @@ fn require_payload_authority(
 }
 
 impl Ed2kTransferRuntime {
+    /// Install the observer before sharing this runtime. Progress notifications
+    /// come from the worker that owns a committed publication.
+    pub fn with_download_progress_observer(mut self, observer: DownloadJobChangeObserver) -> Self {
+        self.download_progress_observer = Some(DownloadProgressObserver(observer));
+        self
+    }
+
+    pub(super) fn download_progress_observer(&self) -> Option<DownloadJobChangeObserver> {
+        self.download_progress_observer
+            .as_ref()
+            .map(|observer| Arc::clone(&observer.0))
+    }
+
     /// The caller captures its proposal under this I/O guard. The existing SQL
     /// worker retains it through publication, even after caller cancellation.
     pub(super) async fn store_manifest_unlocked(
@@ -46,8 +60,14 @@ impl Ed2kTransferRuntime {
         manifest: &Ed2kResumeManifest,
         io: ScopedLockGuard<JobId>,
     ) -> Result<()> {
-        self.store_manifest_checked_unlocked(manifest, io, require_payload_authority(manifest))
-            .await
+        self.store_manifest_with_after_commit(
+            manifest,
+            io,
+            require_payload_authority(manifest),
+            self.download_progress_observer(),
+            |_| (),
+        )
+        .await
     }
 
     pub(super) async fn store_part_verdict_unlocked(
@@ -65,6 +85,7 @@ impl Ed2kTransferRuntime {
                     manifest,
                     io,
                     require_payload_authority(manifest),
+                    self.download_progress_observer(),
                     move |_| {
                         if let Some((work, part)) = verdict {
                             work.finish_part(part);
@@ -81,6 +102,7 @@ impl Ed2kTransferRuntime {
                     manifest,
                     io,
                     |_| Ok(()),
+                    self.download_progress_observer(),
                     move |current| {
                         if let Some((work, part)) = verdict {
                             work.record_failure(current, part);
@@ -92,7 +114,16 @@ impl Ed2kTransferRuntime {
             PieceWriteOutcome::AichConflict => {
                 self.store_aich_conflict_unlocked(manifest, io).await?;
             }
-            _ => self.store_manifest_unlocked(manifest, io).await?,
+            _ => {
+                self.store_manifest_with_after_commit(
+                    manifest,
+                    io,
+                    |_| Ok(()),
+                    self.download_progress_observer(),
+                    |_| (),
+                )
+                .await?;
+            }
         }
         Ok(())
     }
@@ -119,7 +150,7 @@ impl Ed2kTransferRuntime {
         io: ScopedLockGuard<JobId>,
         check: impl FnOnce(&emulebb_metadata::MetadataTransferManifest) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        self.store_manifest_with_after_commit(manifest, io, check, |_| {})
+        self.store_manifest_with_after_commit(manifest, io, check, None, |_| ())
             .await
     }
 
@@ -130,6 +161,7 @@ impl Ed2kTransferRuntime {
         manifest: &Ed2kResumeManifest,
         io: ScopedLockGuard<JobId>,
         check: impl FnOnce(&MetadataTransferManifest) -> Result<()> + Send + 'static,
+        progress: Option<DownloadJobChangeObserver>,
         after_commit: impl FnOnce(&Ed2kResumeManifest) -> T + Send + 'static,
     ) -> Result<T> {
         ensure!(
@@ -188,7 +220,7 @@ impl Ed2kTransferRuntime {
             }
             let verdict = after_commit(&current);
             let token = current.token;
-            let progress = manifest_progress_bytes(&current);
+            let progress_bytes = manifest_progress_bytes(&current);
             let mut cache = cache.blocking_lock();
             let mut checkpoints = checkpoints.blocking_lock();
             cache.insert_claimed(token.job_id, current, cache_claim);
@@ -196,12 +228,17 @@ impl Ed2kTransferRuntime {
                 token,
                 Ed2kManifestCheckpointState {
                     revision,
-                    persisted_bytes_written: progress,
+                    persisted_bytes_written: progress_bytes,
                     last_persisted_at: Instant::now(),
                     dirty_piece_indexes,
                 },
                 checkpoint_claim,
             );
+            drop(checkpoints);
+            drop(cache);
+            if let Some(progress) = progress {
+                progress(token.job_id);
+            }
             Ok(verdict)
         })
         .await
