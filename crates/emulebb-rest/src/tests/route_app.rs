@@ -336,6 +336,84 @@ async fn settings_validation_reports_independent_issues_and_preserves_saved_and_
     assert_eq!(core.effective_settings().await.unwrap(), effective);
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn settings_windows_paths_require_profile_relative_or_fully_qualified_forms() {
+    let (app, core, _, sql) = atomic_settings_router();
+    let before = saved_settings_row(&sql);
+    let effective_before = core.effective_settings().await.unwrap();
+    let (status, error) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"1","set":{
+            "storage":{
+                "incomingDirectory":r"\Incoming",
+                "tempDirectory":r"C:Temp"
+            },
+            "security":{"ipFilter":{"filePath":r"\ipfilter.dat"}}
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["code"], "INVALID_ARGUMENT");
+    let issues = error["error"]["details"]["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 3);
+    for key in [
+        "storage.incomingDirectory",
+        "storage.tempDirectory",
+        "security.ipFilter.filePath",
+    ] {
+        assert!(
+            issues.iter().any(|issue| issue["key"] == key),
+            "{key}: {error}"
+        );
+    }
+    assert_eq!(saved_settings_row(&sql), before);
+    assert_eq!(core.effective_settings().await.unwrap(), effective_before);
+
+    let (status, saved) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"1","set":{
+            "storage":{
+                "incomingDirectory":r"media\incoming",
+                "tempDirectory":r"C:\media\temp"
+            },
+            "security":{"ipFilter":{"filePath":r"\\server\share\ipfilter.dat"}}
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["meta"]["settingsRevision"], "2");
+    assert_eq!(
+        saved["data"]["saved"]["storage"]["incomingDirectory"]["value"],
+        r"media\incoming"
+    );
+    assert_eq!(
+        saved["data"]["saved"]["storage"]["tempDirectory"]["value"],
+        r"C:\media\temp"
+    );
+    assert_eq!(
+        saved["data"]["saved"]["security"]["ipFilter"]["filePath"]["value"],
+        r"\\server\share\ipfilter.dat"
+    );
+
+    let volume_path = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Incoming";
+    let (status, saved) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"2","set":{"storage":{"incomingDirectory":volume_path}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["meta"]["settingsRevision"], "3");
+    assert_eq!(
+        saved["data"]["saved"]["storage"]["incomingDirectory"]["value"],
+        volume_path
+    );
+    assert_eq!(core.effective_settings().await.unwrap(), effective_before);
+}
+
 #[tokio::test]
 async fn settings_sql_failure_is_http_500_and_an_explicit_retry_can_commit() {
     let (app, core, _, sql) = atomic_settings_router();

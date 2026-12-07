@@ -411,6 +411,26 @@ fn ipv4_ranges_overlap(
     (first_base & mask) == (second_base & mask)
 }
 
+fn valid_product_path(value: &str) -> bool {
+    if value.is_empty() || value.contains('\0') {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Path};
+
+        let path = Path::new(value);
+        // A Windows rooted or drive-relative path can replace the profile base
+        // when joined even though it is not an absolute path.
+        if !path.is_absolute()
+            && (path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn validate_field<T: SettingType>(
     value: &T,
     key: SettingKey,
@@ -444,9 +464,7 @@ fn validate_field<T: SettingType>(
                 && !v.contains('\0')
                 && (!forbid_controls || !v.chars().any(char::is_control))
         }),
-        Rule::Path => value
-            .as_str()
-            .is_some_and(|v| !v.is_empty() && !v.contains('\0')),
+        Rule::Path => value.as_str().is_some_and(valid_product_path),
         Rule::Ipv4 => value
             .as_str()
             .and_then(|v| v.parse::<Ipv4Addr>().ok())
@@ -491,6 +509,9 @@ fn validate_field<T: SettingType>(
                 Rule::Integer { .. } => "Value is outside the supported integer range or step.",
                 Rule::Text { .. } => {
                     "Text is outside the supported UTF-8 byte bounds or contains forbidden control characters."
+                }
+                Rule::Path if cfg!(windows) => {
+                    "Use nonempty UTF-8 without NUL and a profile-relative or fully qualified Windows path."
                 }
                 Rule::Path => "Path must be nonempty UTF-8 without NUL.",
                 Rule::Ipv4 => "Address must be unicast IPv4.",
