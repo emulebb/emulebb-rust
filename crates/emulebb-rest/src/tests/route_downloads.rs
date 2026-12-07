@@ -344,6 +344,10 @@ async fn maximum_download_size_appears_in_both_native_read_models() {
     let (status, detail) = request(&app, "GET", &format!("/api/v1/downloads/{id}"), None).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["data"]["sizeBytes"], size);
+    assert_eq!(
+        detail["data"]["delivery"],
+        json!({"state":"pending","ownership":"none","path":null,"displayPath":null})
+    );
 
     let (status, page) = request(&app, "GET", "/api/v1/downloads?view=all", None).await;
     assert_eq!(status, StatusCode::OK, "{page}");

@@ -843,7 +843,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
     }
     if (method === "GET" && path === "downloads/2") {
       record();
-      await fulfill({ ...downloadRows[0], payloadVerified: false, delivery: { path: null, state: "pending", ownership: "none" }, failure: null });
+      await fulfill({ ...downloadRows[0], payloadVerified: false, delivery: { path: null, displayPath: null, state: "pending", ownership: "none" }, failure: null });
       return;
     }
     if (method === "GET" && /^downloads\/2\/(sources|parts|comments)$/.test(path)) {

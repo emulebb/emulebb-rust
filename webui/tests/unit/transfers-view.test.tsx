@@ -135,9 +135,11 @@ describe("DownloadsView", () => {
     await waitFor(() => expect(get).toHaveBeenLastCalledWith("downloads/1", expect.any(AbortSignal)));
     fireEvent.click(screen.getByRole("button", { name: "Second copy.bin" }));
     await waitFor(() => expect(get).toHaveBeenLastCalledWith("downloads/2", expect.any(AbortSignal)));
-    second({ ...job("2", "Current detail.bin"), payloadVerified: false, delivery: { path: null, state: "pending", ownership: "none" }, failure: null });
+    const displayPath = String.raw`/downloads/incoming-\xFF/Sample.bin`;
+    second({ ...job("2", "Current detail.bin"), payloadVerified: true, delivery: { path: null, displayPath, state: "delivered", ownership: "owned" }, failure: null });
     await screen.findByText("Current detail.bin", { selector: ".section-title span" });
-    first({ ...job("1", "Stale detail.bin"), payloadVerified: false, delivery: { path: null, state: "pending", ownership: "none" }, failure: null });
+    expect(screen.getByText(displayPath)).toBeVisible();
+    first({ ...job("1", "Stale detail.bin"), payloadVerified: false, delivery: { path: null, displayPath: null, state: "pending", ownership: "none" }, failure: null });
     await waitFor(() => expect(screen.queryByText("Stale detail.bin")).not.toBeInTheDocument());
     expect(screen.getByText("Current detail.bin", { selector: ".section-title span" })).toBeVisible();
   });
@@ -145,7 +147,7 @@ describe("DownloadsView", () => {
   it("keeps selected details visible while an overlapping refresh recovers from failure", async () => {
     const client = new RestClient();
     const download = job("1", "Sample.bin");
-    const detail = { ...download, name: "Loaded detail.bin", payloadVerified: false, delivery: null, failure: null };
+    const detail = { ...download, name: "Loaded detail.bin", payloadVerified: false, delivery: { path: null, displayPath: null, state: "pending", ownership: "none" }, failure: null };
     vi.spyOn(client, "getPage").mockImplementation(async (path) => ({
       data: path.startsWith("downloads?") ? [download] : [],
       meta: { apiVersion: "2.0.0", nextCursor: null, hasMore: false },

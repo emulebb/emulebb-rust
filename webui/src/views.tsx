@@ -496,8 +496,8 @@ export function DownloadsView(props: DownloadsViewProps) {
         <div><dt>Progress</dt><dd>{formatProgress(details)}</dd></div>
         <div><dt>Size</dt><dd>{details.sizeBytes === null ? "Unknown" : formatBytes(details.sizeBytes)}</dd></div>
         <div><dt>Category</dt><dd>{details.category ?? "Uncategorized"}</dd></div>
-        {details.delivery && <div><dt>Delivery</dt><dd>{details.delivery.state === "delivered" ? "Delivered" : "Pending"}
-          {details.delivery.path && <span class="download-delivery-path">{details.delivery.path}</span>}</dd></div>}
+        <div><dt>Delivery</dt><dd>{details.delivery.state === "delivered" ? "Delivered" : "Pending"}
+          {details.delivery.displayPath && <span class="download-delivery-path">{details.delivery.displayPath}</span>}</dd></div>
         {details.failure && <div><dt>Failure</dt><dd>{details.failure.message}</dd></div>}
       </dl> : detailError ? <div class="notice alert alert-danger" role="alert">{detailError}</div>
         : <p role="status">Loading download details…</p>}

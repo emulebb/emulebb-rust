@@ -202,7 +202,7 @@ export function MobileDownloads(props: DownloadsViewProps) {
         <DownloadStateLabel download={downloads.details} />
         <span>{formatProgress(downloads.details)} · {downloads.details.sizeBytes === null ? "Unknown size" : formatBytes(downloads.details.sizeBytes)}</span>
         {downloads.details.category && <span>Category: {downloads.details.category}</span>}
-        {downloads.details.delivery?.path && <span>File: {downloads.details.delivery.path}</span>}
+        {downloads.details.delivery.displayPath && <span>File: {downloads.details.delivery.displayPath}</span>}
         {downloads.details.failure && <span>{downloads.details.failure.message}</span>}
         <DownloadEvidence<DownloadSource> key={selectedId} path={`downloads/${selectedId}/sources`}
           label="Sources" client={props.client} refreshGeneration={props.refreshGeneration}

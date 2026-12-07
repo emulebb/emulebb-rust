@@ -167,7 +167,7 @@ export type DownloadSummary = {
 
 export type DownloadDetail = DownloadSummary & {
   payloadVerified: boolean;
-  delivery: { path: string | null; state: "pending" | "delivered"; ownership: "none" | "owned" | "unowned" } | null;
+  delivery: { path: string | null; displayPath: string | null; state: "pending" | "delivered"; ownership: "none" | "owned" | "unowned" };
   failure: { code: string; message: string; failedAt: number } | null;
 };
 

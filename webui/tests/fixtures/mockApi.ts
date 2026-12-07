@@ -563,7 +563,7 @@ function dataFor(method: string, path: string): unknown {
     case "diagnostics":
       return snapshot.status.runtimeDiagnostics;
     case "downloads/1":
-      return { ...mockDownloadFixture()[0], payloadVerified: false, delivery: { path: null, state: "pending", ownership: "none" }, failure: null };
+      return { ...mockDownloadFixture()[0], payloadVerified: false, delivery: { path: null, displayPath: null, state: "pending", ownership: "none" }, failure: null };
     default:
       return undefined;
   }

@@ -29,7 +29,7 @@ for (const width of [320, 390]) {
       if (path === "downloads/1") {
         detailsReads++;
         if (detailsReads === 2) return route.fulfill({ status: 503, json: { error: { message: "Details temporarily unavailable" } } });
-        return route.fulfill({ json: { data: { ...job, payloadVerified: false, delivery: null, failure: null } } });
+        return route.fulfill({ json: { data: { ...job, payloadVerified: false, delivery: { path: null, displayPath: null, state: "pending", ownership: "none" }, failure: null } } });
       }
       if (path === "downloads/stop" || path === "downloads/start") {
         controls.push(path);

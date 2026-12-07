@@ -1271,10 +1271,51 @@ async fn delivery_outside_roots_rechecks_the_verified_output() {
     core.drain_persistence().await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn delivery_detail_never_exposes_the_escaped_lookalike_as_a_native_path() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let root = unique_runtime_dir("core-delivery-native-path");
+    let incoming = root.join(OsString::from_vec(b"incoming-\xff".to_vec()));
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap()
+    .with_incoming_dir(incoming.clone());
+    let payload = b"Real native delivery";
+    let token = ready_download_for_delivery(&core, &root, "Sample.bin", payload).await;
+    assert!(core.deliver_completed_download(token).await.unwrap());
+    assert_eq!(std::fs::read(incoming.join("Sample.bin")).unwrap(), payload);
+
+    let lookalike = root.join(r"incoming-\xFF").join("Sample.bin");
+    std::fs::create_dir_all(lookalike.parent().unwrap()).unwrap();
+    std::fs::write(&lookalike, b"Unrelated file").unwrap();
+    let detail = core.download_detail(token.job_id).await.unwrap().unwrap();
+    let value = serde_json::to_value(&*detail).unwrap();
+    assert_eq!(value["delivery"]["state"], "delivered");
+    assert_eq!(
+        value["delivery"].get("path"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(
+        value["delivery"]["displayPath"],
+        lookalike.to_str().unwrap()
+    );
+    assert_eq!(std::fs::read(&lookalike).unwrap(), b"Unrelated file");
+
+    drop(detail);
+    core.drain_persistence().await.unwrap();
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn delivered_job_retains_history_and_removal_preserves_output() {
     let root = unique_runtime_dir("core-completed-job-history");
-    let incoming = root.join("incoming");
+    let incoming = root.join("incoming-café");
     let core = EmulebbCore::new(
         "test",
         FileIndex::in_memory().unwrap(),
@@ -1292,6 +1333,15 @@ async fn delivered_job_retains_history_and_removal_preserves_output() {
     ));
     let path = incoming.join("Sample.bin");
     assert_eq!(std::fs::read(&path).unwrap(), payload);
+    let detail = core.download_detail(token.job_id).await.unwrap().unwrap();
+    let value = serde_json::to_value(&*detail).unwrap();
+    assert_eq!(
+        value["delivery"]["displayPath"],
+        emulebb_ed2k::long_path::normal_path_display(&path)
+    );
+    let exact = std::path::Path::new(value["delivery"]["path"].as_str().unwrap());
+    assert_eq!(std::fs::read(exact).unwrap(), payload);
+    drop(detail);
     assert!(
         core.share(&Ed2kHash::from_bytes(Md4::digest(&payload).into()).to_string())
             .await
