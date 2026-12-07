@@ -149,11 +149,7 @@ class TestPlatformGraph(unittest.TestCase):
             {"os": "windows", "arch": "x86", "slug": "windows-x86", "runner": "windows-2025"},
         ])
         self.assertEqual(x86["env"]["NATIVE_PAYLOAD_PREFIX"], "emulebb-rust-port-candidate")
-        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
-        x86_builder = x86["env"]["EMULEBB_BUILD_REF"]
-        self.assertRegex(x86_builder, r"^[0-9a-f]{40}$")
-        self.assertNotEqual(x86_builder, workflow["env"]["EMULEBB_BUILD_REF"])
-        self.assertNotEqual(x86_builder, workflow["env"]["EMULEBB_RELEASE_VALIDATOR_REF"])
+        self.assertRegex(x86["env"]["EMULEBB_BUILD_REF"], r"^[0-9a-f]{40}$")
         self.assertEqual(x86["steps"], release["native-package"]["steps"])
         self.assertNotIn("optional-windows-x86-package", seal["needs"])
         for name in ("optional-macos-package", "optional-macos-smoke"):

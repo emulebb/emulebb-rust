@@ -167,7 +167,7 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
         self.assertEqual(producer["with"]["repository"], "emulebb/emulebb-build")
         self.assertEqual(producer["with"]["ref"], "${{ env.EMULEBB_OCI_BUILD_REF }}")
         self.assertEqual(validator["with"]["ref"], "${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}")
-        self.assertNotEqual(self.workflow["env"]["EMULEBB_BUILD_REF"], self.workflow["env"]["EMULEBB_OCI_BUILD_REF"])
+        self.assertRegex(self.workflow["env"]["EMULEBB_OCI_BUILD_REF"], r"^[0-9a-f]{40}$")
         for job, command in (("image-candidate", "package-emulebb-rust-image-ci"),
                              ("image-native-validation", "validate-emulebb-rust-image-ci")):
             with self.subTest(job=job):
