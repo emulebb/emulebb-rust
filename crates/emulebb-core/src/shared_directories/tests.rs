@@ -468,6 +468,66 @@ fn scanned_file(path: &Path) -> ScannedSharedFile {
     }
 }
 
+#[tokio::test]
+async fn reload_queues_other_disks_behind_the_current_ingest() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let root = scratch_dir("reload-single-ingest");
+    let first_path = root.join("first.bin");
+    let second_path = root.join("second.bin");
+    fs::write(&first_path, b"first file").unwrap();
+    fs::write(&second_path, b"second file").unwrap();
+    let mut first = scanned_file(&first_path);
+    let mut second = scanned_file(&second_path);
+    first.disk_key = "disk:one".into();
+    second.disk_key = "disk:two".into();
+    let bytes = first.file_size + second.file_size;
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let plan = plan_incremental_reload(&core, vec![first, second])
+        .await
+        .unwrap();
+    assert_eq!(plan.to_hash.len(), 2);
+    let revision = core.metadata_store.shared_ignore_rules_revision();
+    let mutation = core
+        .ed2k_transfers
+        .begin_category_root_mutation()
+        .await
+        .unwrap();
+    let mut reload = Box::pin(hash_reload_targets(&core, plan.to_hash, revision));
+
+    assert!(
+        poll_fn(|cx| Poll::Ready(reload.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    let progress = reload_progress_snapshot(&core);
+    assert_eq!(progress.disk_count, 2);
+    assert_eq!(progress.active_hash_count, 1);
+    assert_eq!(progress.active[0].name, "first.bin");
+    assert_eq!(progress.upcoming[0].name, "second.bin");
+    assert_eq!(progress.disks[0].active_count, 1);
+    assert_eq!(progress.disks[1].queued_count, 1);
+
+    if let Some(epoch) = mutation.finish() {
+        core.ed2k_transfers
+            .finish_scoped_root_publication(epoch)
+            .await;
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), reload)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let progress = reload_progress_snapshot(&core);
+    assert_eq!(progress.active_hash_count, 0);
+    assert_eq!(progress.hashed_count, 2);
+    assert_eq!(progress.completed_hash_bytes, bytes);
+    assert!(progress.disks.iter().all(|disk| disk.completed_count == 1));
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn source_evidence(
     path: &Path,
     fingerprint: &NativeFileFingerprint,

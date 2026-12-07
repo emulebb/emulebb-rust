@@ -1,13 +1,10 @@
-//! Map a file path to a stable key identifying the **physical disk** its volume
-//! lives on, so the background shared-directory reload can hash one file at a
-//! time per spindle while distinct disks hash in parallel (concurrent reads on a
-//! single HDD seek-thrash and run slower than serial).
+//! Group shared-directory progress by the storage backing each configured root.
 //!
 //! On Windows the path is first resolved to its real volume mount point (drive
 //! letter or mounted folder), then the key is the disk number reported by
-//! `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`. Thus two mount points backed by one
-//! physical drive share a worker and a volume striped across disks fans out by
-//! its first extent. Raw FFI mirrors `emulebb-kad-net/src/socket_opts.rs`. Any
+//! `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`. Two mount points backed by one
+//! physical drive share a group. A multi-extent volume uses its first extent.
+//! Raw FFI mirrors `emulebb-kad-net/src/socket_opts.rs`. Any
 //! Windows resolution failures fall back to a volume-root key. Unix uses the
 //! filesystem device ID as a portable scheduling proxy; separate partitions or
 //! virtual volumes can share underlying hardware. Other platforms use a path-root
@@ -64,9 +61,8 @@ fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
     None
 }
 
-/// A stable, hashable key naming the physical disk a path primarily reads from.
-/// Equal keys hash serially; distinct keys may hash in parallel. Unix identifies
-/// filesystems rather than their underlying physical hardware. Never panics.
+/// A stable key for reporting hash progress by the backing storage of a root.
+/// Unix identifies the filesystem. Windows uses the primary backing extent.
 pub(crate) fn physical_disk_key(path: &Path) -> String {
     #[cfg(windows)]
     {

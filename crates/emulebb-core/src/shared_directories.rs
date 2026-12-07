@@ -822,7 +822,7 @@ fn collect_shared_directory_files_with_policy(
 ) -> Result<usize> {
     // Resolve the physical disk once per configured root. On a 100k-file
     // library this avoids 100k volume opens + disk-extent IOCTLs, while every
-    // scanned file still carries the key needed by the per-disk scheduler.
+    // scanned file still carries the key needed for per-disk progress.
     let disk_key = physical_disk_key(root);
     // Operator-facing shared-directory boundary: walk the root through the
     // long-path helper so a shared tree deeper than the legacy MAX_PATH (260)
@@ -1182,7 +1182,6 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime;
 use emulebb_metadata::MetadataSharedSourceFailure;
-use tokio::task::JoinSet;
 
 use crate::physical_disk::physical_disk_key;
 use crate::{EmulebbCore, LocalShare};
@@ -1730,6 +1729,7 @@ fn record_hash_queue(core: &EmulebbCore, targets: &[ReloadHashTarget]) {
             .take(UPCOMING_HASH_LIMIT)
             .map(target_to_queued_file)
             .collect();
+        diagnostics.disk_count = disks.len();
         diagnostics.disks = disks;
     });
 }
@@ -2456,63 +2456,25 @@ async fn hash_reload_targets(
     core.shared_hashing_count
         .store(to_hash.len() as i64, Ordering::Relaxed);
     let _guard = HashingCountGuard(core.shared_hashing_count.clone());
-    // Group the to-hash set by physical disk and run exactly one sequential
-    // worker per disk. Distinct disks still hash concurrently, while serializing
-    // reads from one spindle avoids seek thrashing on mechanical libraries.
-    let mut by_disk: HashMap<String, Vec<ReloadHashTarget>> = HashMap::new();
     for (order, target) in to_hash.iter_mut().enumerate() {
         target.order = order;
         target.id = format!("hash-{order:06}");
     }
     record_hash_queue(core, &to_hash);
-    for target in to_hash {
-        by_disk
-            .entry(target.disk_key.clone())
-            .or_default()
-            .push(target);
-    }
-    let disk_count = by_disk.len();
-    record_reload_progress(core, |diagnostics| {
-        diagnostics.disk_count = disk_count;
-    });
     tracing::info!(
-        disks = disk_count,
-        workers_per_disk = 1,
-        "background shared-directory reload hashing across physical disks"
+        files = to_hash.len(),
+        "background shared-directory reload hashing started"
     );
-    let mut workers = JoinSet::new();
-    let mut worker_count = 0usize;
-    for (disk, targets) in by_disk {
-        worker_count += 1;
-        let core = core.clone();
-        workers.spawn(async move {
-            let files = targets.len();
-            let mut complete = true;
-            for target in targets {
-                if core.lifecycle_state_name() != "running"
-                    || check_scan_ignore_policy(&core, revision).is_err()
-                {
-                    complete = false;
-                    break;
-                }
-                complete &= hash_one_reload_target(&core, target, revision).await;
-                tokio::task::yield_now().await;
-            }
-            tracing::debug!(
-                disk = %disk,
-                files,
-                "shared-directory hashing worker finished"
-            );
-            complete
-        });
-    }
-    tracing::info!(
-        workers = worker_count,
-        "background shared-directory reload hash workers started"
-    );
+    // The retained ingest owner admits one preparation across all paths.
+    // Keep the rest of this pass queued here until the current target settles.
     let mut complete = true;
-    while let Some(result) = workers.join_next().await {
-        complete &= result.unwrap_or(false);
+    for target in to_hash {
+        if core.lifecycle_state_name() != "running" {
+            return Ok(false);
+        }
+        check_scan_ignore_policy(core, revision)?;
+        complete &= hash_one_reload_target(core, target, revision).await;
+        tokio::task::yield_now().await;
     }
     check_scan_ignore_policy(core, revision)?;
     Ok(complete)
