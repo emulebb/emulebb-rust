@@ -27,6 +27,7 @@ pub enum DownloadAction {
 pub enum DownloadControlError {
     Completed,
     Unavailable,
+    Committed,
     Failed,
     OutputMissing,
     OutputDamaged,
@@ -36,6 +37,9 @@ impl std::fmt::Display for DownloadControlError {
         f.write_str(match self {
             Self::Completed => "a completed job cannot be started again",
             Self::Unavailable => "download control is temporarily unavailable",
+            Self::Committed => {
+                "download control committed but derived publication did not complete"
+            }
             Self::Failed => "download control failed",
             Self::OutputMissing => "completed output is missing",
             Self::OutputDamaged => "completed output failed verification",
@@ -175,13 +179,14 @@ impl DownloadControlContext {
         let outcome = result.map_err(|error| {
             let kind = if let Some(error) = error.downcast_ref::<DownloadControlError>() {
                 *error
-            } else if matches!(
-                error.downcast_ref::<LocalMutationError>(),
-                Some(LocalMutationError::Busy | LocalMutationError::Closing)
-            ) {
-                DownloadControlError::Unavailable
             } else {
-                DownloadControlError::Failed
+                match error.downcast_ref::<LocalMutationError>() {
+                    Some(LocalMutationError::Committed) => DownloadControlError::Committed,
+                    Some(LocalMutationError::Busy | LocalMutationError::Closing) => {
+                        DownloadControlError::Unavailable
+                    }
+                    _ => DownloadControlError::Failed,
+                }
             };
             tracing::warn!(job_id = %id, %error, "download control item failed");
             kind

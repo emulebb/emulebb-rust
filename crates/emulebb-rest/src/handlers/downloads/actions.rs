@@ -25,7 +25,7 @@ struct Outcome {
 #[derive(Serialize)]
 struct Failure {
     code: ErrorCode,
-    message: &'static str,
+    message: String,
     details: serde_json::Value,
 }
 fn failure(id: String, status: StatusCode, code: ErrorCode, message: &'static str) -> Outcome {
@@ -35,7 +35,7 @@ fn failure(id: String, status: StatusCode, code: ErrorCode, message: &'static st
         http_status: status.as_u16(),
         error: Some(Failure {
             code,
-            message,
+            message: message.to_owned(),
             details: serde_json::json!({}),
         }),
     }
@@ -103,6 +103,21 @@ async fn apply(state: RestState, action: DownloadAction, ids: Vec<String>) -> Re
                             ErrorCode::DownloadUnavailable,
                             "download control is temporarily unavailable",
                         ),
+                        Err(DownloadControlError::Committed) => {
+                            let error = emulebb_core::PersistenceError::CommittedPublicationFailed;
+                            let (status, code, details) =
+                                super::super::persistence::persistence_fields(&error);
+                            Outcome {
+                                id,
+                                status: "failed",
+                                http_status: status.as_u16(),
+                                error: Some(Failure {
+                                    code,
+                                    message: error.to_string(),
+                                    details,
+                                }),
+                            }
+                        }
                         Err(DownloadControlError::Failed) => failure(
                             id,
                             StatusCode::INTERNAL_SERVER_ERROR,

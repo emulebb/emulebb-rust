@@ -103,6 +103,61 @@ async fn create(app: &Router, hash: u8, size: Option<u64>, intent: &str) -> Valu
 }
 
 #[tokio::test]
+async fn download_stop_reports_committed_when_catalogue_publication_fails() {
+    let root = unique_test_dir("committed-download-stop");
+    let database = root.join("metadata.sqlite");
+    let core = Arc::new(
+        EmulebbCore::new(
+            "test",
+            FileIndex::open(&database).unwrap(),
+            root.join("transfers"),
+        )
+        .unwrap(),
+    );
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let created = create(&app, 0x73, Some(16), "started").await;
+    let id = created["id"].as_str().unwrap();
+    let sql = rusqlite::Connection::open(&database).unwrap();
+    // Job reads and the STOP transaction do not need this table, but the
+    // subsequent sharing-policy projection does.
+    sql.execute_batch("ALTER TABLE library_files RENAME TO unavailable_library_files")
+        .unwrap();
+    let (status, reply) = request(
+        &app,
+        "POST",
+        "/api/v1/downloads/stop",
+        Some(json!({"ids":[id]})),
+    )
+    .await;
+    let intent: String = sql
+        .query_row(
+            "SELECT intent FROM download_jobs WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    sql.execute_batch("ALTER TABLE unavailable_library_files RENAME TO library_files")
+        .unwrap();
+
+    assert_eq!(intent, "stopped");
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(
+        reply["data"],
+        json!([{"id":id,"status":"failed","httpStatus":503,"error":{
+            "code":"PERSISTENCE_COMMITTED",
+            "message":"persistence committed but derived publication did not complete",
+            "details":{"committed":true}
+        }}])
+    );
+}
+
+#[tokio::test]
 async fn category_delete_emits_one_bulk_reset_after_affected_downloads_are_visible() {
     let app = test_router();
     for name in ["Assigned", "Empty"] {
