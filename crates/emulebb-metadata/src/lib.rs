@@ -5,7 +5,9 @@ pub const ED2K_MAX_FILE_SIZE: u64 = 1 << 38;
 
 mod aich_recovery_store;
 mod app_settings_store;
-pub use app_settings_store::{MetadataAppSettings, MetadataSettingsWriteError};
+pub use app_settings_store::{
+    MetadataAppSettings, MetadataSettingsWriteError, PreparedAppSettings,
+};
 mod content_identity;
 mod content_observation_model;
 mod content_observation_store;

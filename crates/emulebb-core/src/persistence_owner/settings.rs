@@ -3,10 +3,10 @@ use super::*;
 use crate::settings::{
     SETTINGS_WRITE_WIRE_BYTES, SettingsMutationError, SettingsSnapshot, SettingsWriteReply,
 };
-use emulebb_metadata::{MetadataAppSettings, MetadataSettingsWriteError};
+use emulebb_metadata::{MetadataAppSettings, MetadataSettingsWriteError, PreparedAppSettings};
 use emulebb_settings::product::{
     MAX_SAVED_BYTES, SettingsApplicationPlan, SettingsApplicationStatus, SettingsEdit,
-    SettingsError, SettingsPatch, SettingsRevision,
+    SettingsError, SettingsPatch, SettingsRevision, SettingsRevisionError,
 };
 
 pub(super) const RESULT_BYTES: usize = 1024 * 1024;
@@ -22,24 +22,45 @@ pub(super) struct SettingsUpdate {
 }
 pub(super) enum SqlCommand {
     Read,
-    Write {
+    Prepare {
         expected: SettingsRevision,
         edit: Box<SettingsEdit>,
     },
+    Commit(Box<PreparedAppSettings>),
 }
 impl SqlCommand {
     pub(super) fn writes(&self) -> bool {
-        matches!(self, Self::Write { .. })
+        matches!(self, Self::Commit(_))
     }
 }
 pub(super) enum SqlOutcome {
     Read(MetadataAppSettings),
-    Write(Result<MetadataAppSettings, SettingsMutationError>),
+    Prepared(Result<Box<PreparedAppSettings>, SettingsMutationError>),
+    Committed(Result<(), SettingsMutationError>),
 }
 
 fn storage(error: anyhow::Error) -> PersistenceError {
     tracing::warn!(%error, "canonical settings persistence failed");
     PersistenceError::Storage("database operation failed".into())
+}
+
+fn write_error(error: anyhow::Error) -> Result<SettingsMutationError, PersistenceError> {
+    match error.downcast_ref::<MetadataSettingsWriteError>() {
+        Some(MetadataSettingsWriteError::Conflict { actual }) => {
+            return Ok(SettingsMutationError::Conflict { actual: *actual });
+        }
+        Some(MetadataSettingsWriteError::CommitUncertain(_)) => {
+            return Err(PersistenceError::CommitUnknown);
+        }
+        None => {}
+    }
+    if let Some(domain) = error.downcast_ref::<SettingsError>() {
+        return Ok(SettingsMutationError::Invalid(domain.clone()));
+    }
+    if error.downcast_ref::<SettingsRevisionError>() == Some(&SettingsRevisionError::Exhausted) {
+        return Ok(SettingsMutationError::RevisionExhausted);
+    }
+    Err(storage(error))
 }
 
 pub(super) fn execute(
@@ -51,31 +72,18 @@ pub(super) fn execute(
             .load_app_settings()
             .map(SqlOutcome::Read)
             .map_err(storage),
-        SqlCommand::Write { expected, edit } => {
-            match store.compare_and_set_app_settings(*expected, edit) {
-                Ok(value) => Ok(SqlOutcome::Write(Ok(value))),
-                Err(error) => {
-                    if let Some(domain) = error.downcast_ref::<MetadataSettingsWriteError>() {
-                        return match domain {
-                            MetadataSettingsWriteError::Conflict { actual } => {
-                                Ok(SqlOutcome::Write(Err(SettingsMutationError::Conflict {
-                                    actual: *actual,
-                                })))
-                            }
-                            MetadataSettingsWriteError::CommitUncertain(_) => {
-                                Err(PersistenceError::CommitUnknown)
-                            }
-                        };
-                    }
-                    if let Some(domain) = error.downcast_ref::<SettingsError>() {
-                        return Ok(SqlOutcome::Write(Err(SettingsMutationError::Invalid(
-                            domain.clone(),
-                        ))));
-                    }
-                    Err(storage(error))
-                }
-            }
-        }
+        SqlCommand::Prepare { expected, edit } => Ok(SqlOutcome::Prepared(
+            match store.prepare_app_settings(*expected, edit) {
+                Ok(prepared) => Ok(Box::new(prepared)),
+                Err(error) => Err(write_error(error)?),
+            },
+        )),
+        SqlCommand::Commit(prepared) => Ok(SqlOutcome::Committed(
+            match store.commit_app_settings(prepared) {
+                Ok(()) => Ok(()),
+                Err(error) => Err(write_error(error)?),
+            },
+        )),
     }
 }
 
@@ -171,12 +179,12 @@ pub(super) async fn process(
     else {
         unreachable!()
     };
-    let SqlOutcome::Read(current) = sql(db, SqlCommand::Read).await? else {
-        return Err(PersistenceError::Worker);
-    };
-    let admitted = state.lock().await.settings.clone();
     match command {
         SettingsCommand::Read => {
+            let SqlOutcome::Read(current) = sql(db, SqlCommand::Read).await? else {
+                return Err(PersistenceError::Worker);
+            };
+            let admitted = state.lock().await.settings.clone();
             let lease = request.permit.transfer_bytes(RESULT_BYTES)?;
             let desired = current.saved.values();
             let application = SettingsApplicationStatus::new(
@@ -194,57 +202,48 @@ pub(super) async fn process(
         SettingsCommand::Write(update) => {
             let SettingsUpdate { core, patch } = *update;
             let (expected, edit) = patch.into_parts();
-            if current.revision != expected {
-                return Ok(Response::SettingsWrite(Box::new(Err(
-                    SettingsMutationError::Conflict {
-                        actual: current.revision,
-                    },
-                ))));
-            }
-            let saved = match current.saved.edited(&edit) {
-                Ok(value) => value,
-                Err(error) => return invalid(error),
-            };
-            let revision = match expected.checked_next() {
-                Ok(value) => value,
-                Err(_) => {
-                    return Ok(Response::SettingsWrite(Box::new(Err(
-                        SettingsMutationError::RevisionExhausted,
-                    ))));
-                }
-            };
-            let plan = match SettingsApplicationPlan::new(admitted.values(), &saved.values()) {
-                Ok(value) => value,
-                Err(error) => return invalid(error),
-            };
-            let application =
-                SettingsApplicationStatus::new(plan.pending_restart().to_vec(), Vec::new())
-                    .map_err(|_| PersistenceError::Worker)?;
-            let predicted = MetadataAppSettings { revision, saved };
-            let lease = request
-                .permit
-                .transfer_bytes(RESULT_BYTES + SETTINGS_WRITE_WIRE_BYTES)?;
-            // Exact read sizing completes before SQL. A committed write never
-            // waits for another response reservation or snapshot allocation check.
-            let value = match SettingsSnapshot::new(
-                predicted.clone(),
-                plan.candidate().clone(),
-                application.clone(),
-            ) {
-                Ok(value) => value,
-                Err(error) => return invalid(error),
-            };
-            match sql(
+            let prepared = match sql(
                 db,
-                SqlCommand::Write {
+                SqlCommand::Prepare {
                     expected,
                     edit: Box::new(edit),
                 },
             )
             .await?
             {
-                SqlOutcome::Write(Ok(committed)) if committed == predicted => {}
-                SqlOutcome::Write(Err(error)) => {
+                SqlOutcome::Prepared(Ok(prepared)) => prepared,
+                SqlOutcome::Prepared(Err(error)) => {
+                    return Ok(Response::SettingsWrite(Box::new(Err(error))));
+                }
+                _ => return Err(PersistenceError::Worker),
+            };
+            let admitted = state.lock().await.settings.clone();
+            let plan = match SettingsApplicationPlan::new(
+                admitted.values(),
+                &prepared.snapshot().saved.values(),
+            ) {
+                Ok(value) => value,
+                Err(error) => return invalid(error),
+            };
+            let application =
+                SettingsApplicationStatus::new(plan.pending_restart().to_vec(), Vec::new())
+                    .map_err(|_| PersistenceError::Worker)?;
+            let lease = request
+                .permit
+                .transfer_bytes(RESULT_BYTES + SETTINGS_WRITE_WIRE_BYTES)?;
+            // Exact read sizing completes before SQL. A committed write never
+            // waits for another response reservation or snapshot allocation check.
+            let value = match SettingsSnapshot::new(
+                prepared.snapshot().clone(),
+                plan.candidate().clone(),
+                application.clone(),
+            ) {
+                Ok(value) => value,
+                Err(error) => return invalid(error),
+            };
+            match sql(db, SqlCommand::Commit(prepared)).await? {
+                SqlOutcome::Committed(Ok(())) => {}
+                SqlOutcome::Committed(Err(error)) => {
                     return Ok(Response::SettingsWrite(Box::new(Err(error))));
                 }
                 _ => return Err(PersistenceError::CommitUnknown),

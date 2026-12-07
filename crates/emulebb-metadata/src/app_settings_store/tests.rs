@@ -337,8 +337,10 @@ fn concurrent_independent_connections_commit_only_one_candidate_for_one_revision
         .map(|(store, value)| {
             let barrier = std::sync::Arc::clone(&barrier);
             std::thread::spawn(move || {
+                let prepared =
+                    store.prepare_app_settings(SettingsRevision::INITIAL, &nickname(value));
                 barrier.wait();
-                store.compare_and_set_app_settings(SettingsRevision::INITIAL, &nickname(value))
+                prepared.and_then(|prepared| store.commit_app_settings(&prepared))
             })
         })
         .collect::<Vec<_>>();
@@ -360,6 +362,36 @@ fn concurrent_independent_connections_commit_only_one_candidate_for_one_revision
         current.saved.network.nickname.value.as_str(),
         "First" | "Second"
     ));
+}
+
+#[test]
+fn prepared_edit_commits_exact_bytes_only_to_its_source_store() {
+    let source = MetadataStore::in_memory().unwrap();
+    let other = MetadataStore::in_memory().unwrap();
+    let before = raw(&source);
+    let prepared = source
+        .prepare_app_settings(SettingsRevision::INITIAL, &nickname("Sample"))
+        .unwrap();
+    assert_eq!(raw(&source), before);
+    assert!(other.commit_app_settings(&prepared).is_err());
+    assert_eq!(raw(&other), before);
+
+    source.clone().commit_app_settings(&prepared).unwrap();
+    let committed = raw(&source);
+    let snapshot = prepared.snapshot();
+    assert_eq!(committed.0, snapshot.revision.get());
+    assert_eq!(
+        committed.1.as_bytes(),
+        snapshot.saved.to_overrides_json_bytes().unwrap()
+    );
+    assert_eq!(source.load_app_settings().unwrap(), *snapshot);
+    assert!(matches!(
+        source.commit_app_settings(&prepared)
+            .unwrap_err()
+            .downcast_ref::<MetadataSettingsWriteError>(),
+        Some(MetadataSettingsWriteError::Conflict { actual }) if *actual == snapshot.revision
+    ));
+    assert_eq!(raw(&source), committed);
 }
 
 #[test]
