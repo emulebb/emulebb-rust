@@ -1,10 +1,73 @@
 //! Native newest-ID browsing and the fixed download dashboard summary.
 use anyhow::{Result, ensure};
-use rusqlite::params;
+use rusqlite::{params, params_from_iter};
+use std::collections::BTreeMap;
 
 use crate::download_job_store::{JOB_COLUMNS, JOB_PAGE_BYTES, job_row_bytes, row_job};
 use crate::transfer_store::transfer_counts_from_connection;
 use crate::{DownloadJobRecord, JobId, MetadataStore, MetadataTransferCounts};
+
+pub const DOWNLOAD_CHANGE_BATCH_LIMIT: usize = 1_024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadContentHead {
+    pub hash: [u8; 16],
+    pub latest_job: Option<JobId>,
+}
+
+impl MetadataStore {
+    /// Resolve changed jobs through durable outcomes when cleanup removed the
+    /// execution row. A missing head is an explicit content removal. If any
+    /// job has no identity evidence, the caller must rebuild its projection.
+    pub fn download_content_heads(
+        &self,
+        jobs: &[JobId],
+    ) -> Result<Option<Vec<DownloadContentHead>>> {
+        ensure!(
+            jobs.len() <= DOWNLOAD_CHANGE_BATCH_LIMIT,
+            "too many changed download jobs"
+        );
+        if jobs.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut ids = jobs.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut connection = self.connection()?;
+        let snapshot = connection.transaction()?;
+        let mut heads = BTreeMap::new();
+        for ids in ids.chunks(256) {
+            let values = vec!["(?)"; ids.len()].join(",");
+            let sql = format!(
+                "WITH requested(job_id) AS (VALUES {values}),
+                 resolved AS (
+                     SELECT coalesce(content.ed2k_hash, outcome.ed2k_hash) AS hash
+                     FROM requested
+                     LEFT JOIN download_jobs job ON job.id=requested.job_id
+                     LEFT JOIN known_files content ON content.id=job.known_file_id
+                     LEFT JOIN download_job_outcomes outcome ON outcome.job_id=requested.job_id
+                 )
+                 SELECT resolved.hash, head.latest_download_job_id
+                 FROM resolved LEFT JOIN known_files head ON head.ed2k_hash=resolved.hash"
+            );
+            let mut query = snapshot.prepare(&sql)?;
+            let mut rows = query.query(params_from_iter(ids))?;
+            while let Some(row) = rows.next()? {
+                let Some(hash) = row.get_ref(0)?.as_blob_or_null()? else {
+                    return Ok(None);
+                };
+                heads.insert(<[u8; 16]>::try_from(hash)?, row.get(1)?);
+            }
+        }
+        snapshot.commit()?;
+        Ok(Some(
+            heads
+                .into_iter()
+                .map(|(hash, latest_job)| DownloadContentHead { hash, latest_job })
+                .collect(),
+        ))
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DownloadJobView {

@@ -1,12 +1,13 @@
 //! Bounded identity notifications. Subscribe and baseline share the publish lock.
 use crate::{EmulebbCore, JobId};
-use emulebb_ed2k::ed2k_transfer::DownloadJobChangeObserver;
+use emulebb_ed2k::ed2k_transfer::{DownloadJobChangeObserver, RetainedRead};
+use emulebb_metadata::{DOWNLOAD_CHANGE_BATCH_LIMIT, DownloadContentHead};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
-const CHANNEL_CAPACITY: usize = 1024;
+const CHANNEL_CAPACITY: usize = DOWNLOAD_CHANGE_BATCH_LIMIT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -101,6 +102,21 @@ pub enum DownloadChanges {
     Delta {
         through: DownloadEventPosition,
         events: Vec<Arc<DownloadEvent>>,
+    },
+    Reset {
+        through: DownloadEventPosition,
+    },
+}
+
+/// Bounded content-level changes for consumers that track one job per hash.
+#[derive(Debug)]
+pub enum DownloadContentChanges {
+    Unchanged {
+        through: DownloadEventPosition,
+    },
+    Delta {
+        through: DownloadEventPosition,
+        heads: RetainedRead<Vec<DownloadContentHead>>,
     },
     Reset {
         through: DownloadEventPosition,
@@ -257,6 +273,42 @@ impl EmulebbCore {
     /// subsequent changes are not skipped.
     pub fn download_changes(&self, after: Option<&DownloadEventPosition>) -> DownloadChanges {
         self.download_events.changes(after)
+    }
+
+    /// Resolve the latest job for each changed content identity in one read.
+    /// A missing head tells the consumer to remove that content from its view.
+    pub async fn download_content_changes(
+        &self,
+        after: Option<&DownloadEventPosition>,
+    ) -> anyhow::Result<DownloadContentChanges> {
+        self.persistence_owner.check_coherent_state()?;
+        let (through, events) = match self.download_changes(after) {
+            DownloadChanges::Reset { through } => {
+                return Ok(DownloadContentChanges::Reset { through });
+            }
+            DownloadChanges::Delta { through, events } if events.is_empty() => {
+                return Ok(DownloadContentChanges::Unchanged { through });
+            }
+            DownloadChanges::Delta { through, events } => (through, events),
+        };
+        let mut jobs = Vec::with_capacity(events.len());
+        for event in events {
+            match event.as_ref() {
+                DownloadEvent::Changed { download_id, .. }
+                | DownloadEvent::Removed { download_id, .. } => {
+                    jobs.push(*download_id);
+                }
+                DownloadEvent::SyncReset { .. } => {
+                    return Ok(DownloadContentChanges::Reset { through });
+                }
+            }
+        }
+        let heads = self.ed2k_transfers.download_content_heads(jobs).await?;
+        self.persistence_owner.check_coherent_state()?;
+        Ok(match heads {
+            Some(heads) => DownloadContentChanges::Delta { through, heads },
+            None => DownloadContentChanges::Reset { through },
+        })
     }
 }
 

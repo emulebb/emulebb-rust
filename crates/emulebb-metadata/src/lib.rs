@@ -33,7 +33,8 @@ mod download_hash_store;
 mod download_job_model;
 mod download_job_query;
 pub use download_job_query::{
-    DownloadJobCounts, DownloadJobPage, DownloadJobQuery, DownloadJobView,
+    DOWNLOAD_CHANGE_BATCH_LIMIT, DownloadContentHead, DownloadJobCounts, DownloadJobPage,
+    DownloadJobQuery, DownloadJobView,
 };
 mod download_browse_store;
 mod download_job_store;

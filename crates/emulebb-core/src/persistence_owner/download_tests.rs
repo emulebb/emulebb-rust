@@ -526,6 +526,28 @@ async fn committed_start_stop_and_remove_notify_despite_catalogue_publication_fa
     };
     assert_eq!(events.len(), 4);
     assert_eq!(through.revision, baseline.revision + 4);
+    let crate::DownloadContentChanges::Delta {
+        through: content_through,
+        heads,
+    } = core
+        .download_content_changes(Some(&baseline))
+        .await
+        .unwrap()
+    else {
+        panic!("committed controls must resolve to current content heads");
+    };
+    assert_eq!(content_through, through);
+    assert_eq!(heads.len(), 4);
+    assert!(
+        heads
+            .iter()
+            .any(|head| head.hash == [0x71; 16] && head.latest_job == Some(start.job_id))
+    );
+    assert!(
+        heads
+            .iter()
+            .any(|head| head.hash == [0x73; 16] && head.latest_job.is_none())
+    );
     for (offset, (token, removed)) in [
         (start, false),
         (stop, false),

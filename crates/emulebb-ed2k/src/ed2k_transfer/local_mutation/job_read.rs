@@ -7,8 +7,9 @@ use super::*;
 use crate::ed2k_transfer as transfer;
 use anyhow::Context;
 use emulebb_metadata::{
-    DownloadJobRecord, JobId, JobToken, MetadataDownloadHostnameHint, MetadataStorageInventory,
-    MetadataStorageInventoryTooLarge, MetadataStore,
+    DOWNLOAD_CHANGE_BATCH_LIMIT, DownloadContentHead, DownloadJobRecord, JobId, JobToken,
+    MetadataDownloadHostnameHint, MetadataStorageInventory, MetadataStorageInventoryTooLarge,
+    MetadataStore,
 };
 
 const DOWNLOAD_HOSTNAME_HINT_PAGE_SIZE: usize = 4;
@@ -21,6 +22,7 @@ pub(in crate::ed2k_transfer) enum JobRead {
     Parts(JobId, Option<u32>, usize),
     VerifiedParts(emulebb_metadata::JobToken),
     Query(emulebb_metadata::DownloadJobQuery),
+    ContentHeads(Vec<JobId>),
     Counts,
     TransferStatusCounts(Vec<JobId>),
     UploadFile([u8; 16]),
@@ -73,6 +75,7 @@ pub(in crate::ed2k_transfer) enum JobReadResult {
     Parts(Option<RetainedRead<emulebb_metadata::MetadataDownloadPartPage>>),
     VerifiedParts(Option<RetainedRead<emulebb_metadata::MetadataDownloadVerifiedParts>>),
     Query(RetainedRead<emulebb_metadata::DownloadJobPage>),
+    ContentHeads(Option<RetainedRead<Vec<DownloadContentHead>>>),
     Counts(RetainedRead<emulebb_metadata::DownloadJobCounts>),
     TransferStatusCounts(RetainedRead<(u64, emulebb_metadata::MetadataTransferCounts)>),
     UploadFile(Option<RetainedRead<emulebb_metadata::MetadataUploadFileSummary>>),
@@ -121,6 +124,16 @@ impl LocalMutationRegistry {
                 2 * 1024 * 1024 + 4096
             }
             JobRead::Counts => 4096,
+            JobRead::ContentHeads(ref jobs) => {
+                ensure!(
+                    jobs.len() <= DOWNLOAD_CHANGE_BATCH_LIMIT,
+                    LocalMutationError::TooLarge
+                );
+                jobs.capacity()
+                    .checked_mul(std::mem::size_of::<JobId>())
+                    .and_then(|bytes| bytes.checked_add(128 * 1024))
+                    .ok_or(LocalMutationError::TooLarge)?
+            }
             JobRead::UploadFile(_) | JobRead::UploadFiles(..) => {
                 emulebb_metadata::UPLOAD_FILE_BATCH_BYTES
             }
@@ -277,6 +290,13 @@ impl LocalMutationRegistry {
                 JobRead::Query(query) => metadata.download_job_page(query).map(|value| {
                     JobReadResult::Query(RetainedRead::new(value, capacity.take_result()))
                 }),
+                JobRead::ContentHeads(jobs) => {
+                    metadata.download_content_heads(&jobs).map(|value| {
+                        JobReadResult::ContentHeads(
+                            value.map(|value| RetainedRead::new(value, capacity.take_result())),
+                        )
+                    })
+                }
                 JobRead::Scheduling(runtime, token, expected) => runtime
                     .classify_or_yield_download(token, expected)
                     .map(JobReadResult::Scheduling),
@@ -1162,6 +1182,17 @@ impl transfer::Ed2kTransferRuntime {
             unreachable!()
         };
         Ok(job)
+    }
+    pub async fn download_content_heads(
+        &self,
+        jobs: Vec<JobId>,
+    ) -> Result<Option<RetainedRead<Vec<DownloadContentHead>>>> {
+        let JobReadResult::ContentHeads(heads) =
+            self.read_job_metadata(JobRead::ContentHeads(jobs)).await?
+        else {
+            unreachable!()
+        };
+        Ok(heads)
     }
     pub async fn download_jobs_after(
         &self,

@@ -663,6 +663,20 @@ fn removed_pending_cleanup_does_not_block_new_job_or_change_its_head() {
             .finalize_transfer_deletion(first.token.job_id)
             .unwrap()
     );
+    assert!(store.download_job(first.token.job_id).unwrap().is_none());
+    assert_eq!(
+        store
+            .download_content_heads(&[
+                first.token.job_id,
+                second.job.token.job_id,
+                first.token.job_id
+            ])
+            .unwrap(),
+        Some(vec![crate::DownloadContentHead {
+            hash: [5; 16],
+            latest_job: Some(second.job.token.job_id),
+        }]),
+    );
     assert_eq!(
         store
             .latest_download_job(&first.file_hash)
@@ -671,6 +685,13 @@ fn removed_pending_cleanup_does_not_block_new_job_or_change_its_head() {
         second.job
     );
     assert!(store.remove_download_job(second.job.token.job_id).unwrap());
+    assert_eq!(
+        store.download_content_heads(&[first.token.job_id]).unwrap(),
+        Some(vec![crate::DownloadContentHead {
+            hash: [5; 16],
+            latest_job: None
+        }]),
+    );
     assert!(
         store
             .latest_download_job(&first.file_hash)
@@ -679,6 +700,19 @@ fn removed_pending_cleanup_does_not_block_new_job_or_change_its_head() {
     );
     let third = store.admit_download_job(&request(5, Some(16))).unwrap().job;
     assert!(third.token.job_id > second.job.token.job_id);
+}
+
+#[test]
+fn content_heads_distinguish_unknown_jobs_from_removed_content() {
+    let store = MetadataStore::in_memory().unwrap();
+    let missing = JobId::new(1).unwrap();
+    assert_eq!(store.download_content_heads(&[]).unwrap(), Some(Vec::new()));
+    assert_eq!(store.download_content_heads(&[missing]).unwrap(), None);
+    assert!(
+        store
+            .download_content_heads(&vec![missing; crate::DOWNLOAD_CHANGE_BATCH_LIMIT + 1])
+            .is_err()
+    );
 }
 
 #[test]

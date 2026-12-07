@@ -156,13 +156,13 @@ pub use library_tags::{
 };
 mod download_events;
 pub use download_events::{
-    DownloadChanges, DownloadEvent, DownloadEventDiagnostics, DownloadEventPosition,
-    DownloadEventResetReason, DownloadEventSubscription,
+    DownloadChanges, DownloadContentChanges, DownloadEvent, DownloadEventDiagnostics,
+    DownloadEventPosition, DownloadEventResetReason, DownloadEventSubscription,
 };
 mod download_patch_api;
 pub use emulebb_metadata::{
-    DownloadJobQuery, DownloadJobView, DownloadPatchError, JobId, LocalContentAvailability,
-    MetadataContentConflict, MetadataLocalContentChoiceRequired,
+    DownloadContentHead, DownloadJobQuery, DownloadJobView, DownloadPatchError, JobId,
+    LocalContentAvailability, MetadataContentConflict, MetadataLocalContentChoiceRequired,
 };
 mod download_maintenance;
 mod download_preparation;
