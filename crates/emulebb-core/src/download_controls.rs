@@ -167,15 +167,6 @@ impl DownloadControlContext {
             DownloadAction::Verify => self.verify(id).await,
             DownloadAction::Remove { delete_data } => self.remove(id, delete_data).await,
         };
-        if matches!(result, Ok(DownloadChange::Changed))
-            && !matches!(action, DownloadAction::Verify)
-        {
-            if matches!(action, DownloadAction::Remove { .. }) {
-                self.events.removed(id);
-            } else {
-                self.events.changed(id);
-            }
-        }
         let outcome = result.map_err(|error| {
             let kind = if let Some(error) = error.downcast_ref::<DownloadControlError>() {
                 *error
@@ -219,7 +210,11 @@ impl DownloadControlContext {
             }
         };
         drop(job);
-        let started = self.runtime.start_download_job(token, &temp).await?;
+        let events = Arc::clone(&self.events);
+        let started = self
+            .runtime
+            .start_download_job(token, &temp, Some(Arc::new(move |id| events.changed(id))))
+            .await?;
         let Some(started) = started.as_ref() else {
             return Ok(DownloadChange::NotFound);
         };
@@ -312,12 +307,19 @@ impl DownloadControlContext {
         }
         let token = job.token;
         drop(job);
-        let changed = self.runtime.stop_download_job(token).await?;
-        if changed {
-            // WHY: cancel only through the captured cut; a later execution
-            // selected during native retirement must never be canceled here.
-            self.attempts.cancel_through(token);
-        }
+        let attempts = Arc::clone(&self.attempts);
+        let events = Arc::clone(&self.events);
+        let changed = self
+            .runtime
+            .stop_download_job(
+                token,
+                Some(Arc::new(move |id| {
+                    // A delayed predecessor must never cancel a newer start.
+                    attempts.cancel_through(token);
+                    events.changed(id);
+                })),
+            )
+            .await?;
         Ok(if changed {
             DownloadChange::Changed
         } else {
@@ -333,10 +335,19 @@ impl DownloadControlContext {
             return Ok(DownloadChange::NotFound);
         }
         drop(job);
-        let changed = self.runtime.remove_download_job(id, delete_data).await?;
-        if changed {
-            self.attempts.cancel(id);
-        }
+        let attempts = Arc::clone(&self.attempts);
+        let events = Arc::clone(&self.events);
+        let changed = self
+            .runtime
+            .remove_download_job(
+                id,
+                delete_data,
+                Some(Arc::new(move |id| {
+                    attempts.cancel(id);
+                    events.removed(id);
+                })),
+            )
+            .await?;
         Ok(if changed {
             DownloadChange::Changed
         } else {

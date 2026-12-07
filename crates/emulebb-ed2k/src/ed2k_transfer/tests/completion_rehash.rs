@@ -749,7 +749,7 @@ async fn missing_pending_payload_requires_explicit_restart_before_redownload() {
         );
         assert_eq!(runtime.manifest(job.token).await.unwrap(), before);
     }
-    assert!(runtime.stop_download_job(job.token).await.unwrap());
+    assert!(runtime.stop_download_job(job.token, None).await.unwrap());
     let stopped = runtime
         .metadata
         .download_job(job.token.job_id)

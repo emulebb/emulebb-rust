@@ -281,7 +281,7 @@ async fn ordinary_withdrawal_and_content_updates_select_current_internal_payload
             .is_some()
     );
     runtime
-        .remove_download_job(job.token.job_id, false)
+        .remove_download_job(job.token.job_id, false, None)
         .await
         .unwrap();
     assert!(
@@ -398,7 +398,7 @@ async fn removed_job_cannot_be_republished_by_a_cancelled_waiting_payload_probe(
     // The original worker released its content/job guards before this gate.
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        runtime.remove_download_job(job.token.job_id, false),
+        runtime.remove_download_job(job.token.job_id, false, None),
     )
     .await
     .unwrap()

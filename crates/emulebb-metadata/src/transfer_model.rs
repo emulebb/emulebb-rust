@@ -181,6 +181,20 @@ pub struct MetadataTransferAichIdentity {
     pub generation: u64,
 }
 
+/// Durable output-deletion authorization and its effect on job visibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDeletionRequestOutcome {
+    Ineligible,
+    NewlyRemoved,
+    AlreadyRemoved,
+}
+
+impl TransferDeletionRequestOutcome {
+    pub fn accepted(self) -> bool {
+        self != Self::Ineligible
+    }
+}
+
 /// SQL result of a generation-fenced request to finalize delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferRetirementRequestOutcome {

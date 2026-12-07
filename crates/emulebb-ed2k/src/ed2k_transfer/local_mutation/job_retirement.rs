@@ -425,11 +425,11 @@ mod tests {
         let (first, storage) = allocated(&runtime, &"21".repeat(16), &root).await;
         let (second, _) = allocated(&runtime, &"22".repeat(16), &root).await;
         runtime
-            .remove_download_job(first.job_id, false)
+            .remove_download_job(first.job_id, false, None)
             .await
             .unwrap();
         runtime
-            .remove_download_job(second.job_id, false)
+            .remove_download_job(second.job_id, false, None)
             .await
             .unwrap();
         let (reached, ready) = oneshot::channel();

@@ -943,7 +943,12 @@ mod tests {
                 .reserve_fixture_delivery_output(restarted.token, &target, attempt)
                 .unwrap()
         );
-        assert!(store.request_transfer_deletion(token.job_id).unwrap());
+        assert!(
+            store
+                .request_transfer_deletion(token.job_id)
+                .unwrap()
+                .accepted()
+        );
         let deleting = store.download_job(token.job_id).unwrap().unwrap();
         let reservation = store
             .delivery_output_reservation(token.job_id, attempt)

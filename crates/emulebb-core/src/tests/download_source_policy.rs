@@ -1844,7 +1844,7 @@ async fn remembered_endpoint_pages_do_not_hydrate_jobs_or_cross_generations() {
 
     assert!(
         core.ed2k_transfers
-            .stop_download_job(job.token)
+            .stop_download_job(job.token, None)
             .await
             .unwrap()
     );

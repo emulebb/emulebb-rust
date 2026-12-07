@@ -1250,7 +1250,7 @@ async fn destructive_completed_job_removal_publishes_verified_redownload() {
     );
     assert!(
         core.ed2k_transfers
-            .remove_download_job(first.job_id, true)
+            .remove_download_job(first.job_id, true, None)
             .await
             .unwrap()
     );
@@ -1317,7 +1317,7 @@ async fn assert_destructive_completed_job_removal(keep_copy: bool) {
     );
     assert!(
         core.ed2k_transfers
-            .remove_download_job(token.job_id, true)
+            .remove_download_job(token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -1452,7 +1452,7 @@ async fn unfinished_delivery_failure_requires_explicit_start_after_restart() {
     assert!(!incoming.exists());
     let started = core
         .ed2k_transfers
-        .start_download_job(failed_token, &root.join("transfers"))
+        .start_download_job(failed_token, &root.join("transfers"), None)
         .await
         .unwrap();
     let restarted = started.as_ref().unwrap().token;
@@ -1486,7 +1486,7 @@ async fn delivery_maintenance_bounds_each_pass_and_respects_stop() {
     }
     assert!(
         core.ed2k_transfers
-            .stop_download_job(tokens[0])
+            .stop_download_job(tokens[0], None)
             .await
             .unwrap()
     );
@@ -1506,7 +1506,7 @@ async fn delivery_maintenance_bounds_each_pass_and_respects_stop() {
     drop(stopped);
     let restarted = core
         .ed2k_transfers
-        .start_download_job(stopped_token, &root.join("transfers"))
+        .start_download_job(stopped_token, &root.join("transfers"), None)
         .await
         .unwrap();
     let token = restarted.as_ref().unwrap().token;

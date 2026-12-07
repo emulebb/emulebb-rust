@@ -445,6 +445,122 @@ async fn admitted_batch_finishes_later_jobs_and_execution_cancellation_after_abo
 }
 
 #[tokio::test]
+async fn committed_start_stop_and_remove_notify_despite_catalogue_publication_failure() {
+    use crate::{DownloadEvent, DownloadEventResetReason};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let root = crate::unique_runtime_dir("durable-download-controls");
+    let database = root.join("metadata.sqlite");
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::open(&database).unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap();
+    let start = job(&core, 0x71, None);
+    let stop = job(&core, 0x72, None);
+    let remove = job(&core, 0x73, None);
+    let newer_stop = job(&core, 0x74, None);
+    assert!(core.metadata_store.stop_download_job(start).unwrap());
+    let stop_attempt = core
+        .download_attempts
+        .try_enter(stop, crate::Ed2kHash::from_bytes([0x72; 16]))
+        .unwrap();
+    let remove_attempt = core
+        .download_attempts
+        .try_enter(remove, crate::Ed2kHash::from_bytes([0x73; 16]))
+        .unwrap();
+    let newer_attempt = core
+        .download_attempts
+        .try_enter(
+            JobToken {
+                generation: newer_stop.generation + 2,
+                ..newer_stop
+            },
+            crate::Ed2kHash::from_bytes([0x74; 16]),
+        )
+        .unwrap();
+    let mut stream = core.subscribe_download_events(DownloadEventResetReason::Initial, None);
+    let sql = rusqlite::Connection::open(&database).unwrap();
+    // These durable job transactions do not need the sharing-policy projection.
+    sql.execute_batch("ALTER TABLE library_files RENAME TO unavailable_library_files")
+        .unwrap();
+
+    for (action, token) in [
+        (DownloadAction::Start, start),
+        (DownloadAction::Stop, stop),
+        (DownloadAction::Remove { delete_data: true }, remove),
+        (DownloadAction::Stop, newer_stop),
+    ] {
+        let batch = core
+            .control_downloads(action, &[token.job_id])
+            .await
+            .unwrap();
+        assert_eq!(
+            batch.results()[0].outcome,
+            Err(DownloadControlError::Committed)
+        );
+    }
+    sql.execute_batch("ALTER TABLE unavailable_library_files RENAME TO library_files")
+        .unwrap();
+    let after = [start, stop, remove, newer_stop].map(|token| {
+        core.metadata_store
+            .download_job(token.job_id)
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(after[0].intent, DownloadIntent::Started);
+    assert_eq!(after[1].intent, DownloadIntent::Stopped);
+    assert!(after[2].removed_at_s.is_some());
+    assert_eq!(after[3].intent, DownloadIntent::Stopped);
+    assert!(stop_attempt.cancellation().is_cancelled());
+    assert!(remove_attempt.cancellation().is_cancelled());
+    assert!(!newer_attempt.cancellation().is_cancelled());
+
+    for (offset, (token, removed)) in [
+        (start, false),
+        (stop, false),
+        (remove, true),
+        (newer_stop, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = stream.receiver.try_recv().unwrap();
+        assert_eq!(event.id(), stream.reset.id() + offset as u64 + 1);
+        match (event, removed) {
+            (DownloadEvent::Changed { download_id, .. }, false)
+            | (DownloadEvent::Removed { download_id, .. }, true) => {
+                assert_eq!(download_id, token.job_id)
+            }
+            (event, _) => panic!("unexpected download event {event:?}"),
+        }
+    }
+    assert_eq!(
+        core.start_download(start.job_id).await.unwrap(),
+        DownloadChange::Unchanged
+    );
+    assert_eq!(
+        core.stop_download(stop.job_id).await.unwrap(),
+        DownloadChange::Unchanged
+    );
+    assert_eq!(
+        core.remove_download(remove.job_id, true).await.unwrap(),
+        DownloadChange::NotFound
+    );
+    assert!(matches!(
+        stream.receiver.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    core.persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap()
+        .close_and_drain()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn batch_keeps_request_order_and_continues_after_item_failure() {
     let (core, owner) = setup();
     let category = core

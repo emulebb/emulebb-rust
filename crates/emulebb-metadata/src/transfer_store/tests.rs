@@ -629,6 +629,7 @@ fn retirement_creation_is_generation_fenced_and_pending_authority_blocks_job_del
         store
             .request_transfer_deletion(resumed.token.job_id)
             .unwrap()
+            .accepted()
     );
     assert!(
         store
@@ -2636,6 +2637,7 @@ fn delivery_attempt_requires_an_authoritative_pending_download() {
         store
             .request_transfer_deletion(manifest.token.job_id)
             .unwrap()
+            .accepted()
     );
     // Simulate completed exact internal cleanup while independent output
     // authority remains. It alone must prevent physical owner-row deletion.
@@ -2891,11 +2893,13 @@ fn destructive_deletion_intent_is_idempotent_and_required_for_finalization() {
         store
             .request_transfer_deletion(manifest.token.job_id)
             .unwrap()
+            .accepted()
     );
     assert!(
         store
             .request_transfer_deletion(manifest.token.job_id)
             .unwrap()
+            .accepted()
     );
     assert_eq!(
         store
@@ -3030,6 +3034,7 @@ fn destructive_deletion_intent_is_idempotent_and_required_for_finalization() {
         store
             .request_transfer_deletion(manifest.token.job_id)
             .unwrap()
+            .accepted()
     );
     let timestamps = store
         .connection()
@@ -3099,15 +3104,23 @@ fn deletion_intent_never_adopts_a_later_transfer_directory() {
     let manifest = completed_pending_download_manifest(&store);
     store.upsert_transfer_manifest(&manifest).unwrap();
 
-    assert!(
+    assert_eq!(
         store
             .request_transfer_deletion(manifest.token.job_id)
-            .unwrap()
+            .unwrap(),
+        crate::TransferDeletionRequestOutcome::NewlyRemoved
     );
-    assert!(
+    assert_eq!(
         store
             .request_transfer_deletion(manifest.token.job_id)
-            .unwrap()
+            .unwrap(),
+        crate::TransferDeletionRequestOutcome::AlreadyRemoved
+    );
+    assert_eq!(
+        store
+            .request_transfer_deletion(JobId::new(i64::MAX).unwrap())
+            .unwrap(),
+        crate::TransferDeletionRequestOutcome::Ineligible
     );
     assert_eq!(
         store
@@ -3133,6 +3146,7 @@ fn deletion_tombstone_roundtrips_and_transitions_idempotently() {
         store
             .request_transfer_deletion(manifest.token.job_id)
             .unwrap()
+            .accepted()
     );
     // Simulate completed exact internal cleanup while independent output
     // authority remains. It alone must prevent physical owner-row deletion.
@@ -3396,6 +3410,7 @@ fn deletion_tombstone_requires_owned_delivered_output() {
         store
             .request_transfer_deletion(manifest.token.job_id)
             .unwrap()
+            .accepted()
     );
     let tombstone_id = Uuid::new_v4();
     let tombstone_path = original_path

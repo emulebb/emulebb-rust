@@ -1,7 +1,9 @@
 //! Short durable lifecycle publication, separate from potentially slow cleanup.
 use super::*;
 use crate::ed2k_transfer as transfer;
-use emulebb_metadata::{JobId, JobToken, TransferRetirementRequestOutcome};
+use emulebb_metadata::{
+    JobId, JobToken, TransferDeletionRequestOutcome, TransferRetirementRequestOutcome,
+};
 use std::sync::atomic::Ordering;
 
 // One exact content projection plus its selected native path/conversions.
@@ -26,7 +28,7 @@ impl LocalMutationRegistry {
         &self,
         runtime: &transfer::Ed2kTransferRuntime,
         change: LifecycleChange,
-        finalized: Option<&transfer::DownloadJobChangeObserver>,
+        observer: Option<&transfer::DownloadJobChangeObserver>,
     ) -> Result<oneshot::Receiver<Result<bool>>> {
         let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
         Self::reap(&mut state);
@@ -51,7 +53,7 @@ impl LocalMutationRegistry {
         let source_exchange = runtime.source_exchange.clone();
         let dirty = Arc::clone(&runtime.category_root_dirty);
         let failed = Arc::clone(&runtime.share_publication_failed);
-        let finalized = finalized.cloned();
+        let observer = observer.cloned();
         let (sender, receipt) = oneshot::channel();
         #[cfg(test)]
         let publication_gate = state.publication_gate.take();
@@ -68,11 +70,11 @@ impl LocalMutationRegistry {
                 let content = transfer::store::scoped_lock(&locks, job.file_hash.clone())
                     .blocking_lock_owned();
                 let stripe = eligibility.begin_mutation(&[hash.0])?;
-                let mut newly_finalized = false;
+                let mut observe_commit = true;
                 let changed = match change {
                     LifecycleChange::Complete(token) => {
                         let outcome = metadata.request_transfer_retirement(token)?;
-                        newly_finalized = outcome == TransferRetirementRequestOutcome::Finalized;
+                        observe_commit = outcome == TransferRetirementRequestOutcome::Finalized;
                         outcome.accepted()
                     }
                     LifecycleChange::Stop(token) => {
@@ -141,17 +143,21 @@ impl LocalMutationRegistry {
                         }
                         changed
                     }
-                    LifecycleChange::Remove(id, true) => metadata.request_transfer_deletion(id)?,
+                    LifecycleChange::Remove(id, true) => {
+                        let outcome = metadata.request_transfer_deletion(id)?;
+                        observe_commit = outcome == TransferDeletionRequestOutcome::NewlyRemoved;
+                        outcome.accepted()
+                    }
                     LifecycleChange::Remove(id, false) => metadata.remove_download_job(id)?,
                 };
                 if !changed {
                     return Ok(false);
                 }
                 committed = true;
-                if newly_finalized && let Some(notify) = finalized {
-                    // Publish the committed identity while the same content
-                    // fence still orders this operation against removal.
-                    notify(id);
+                if observe_commit && let Some(observer) = observer {
+                    // Use the durable result while this fence still orders
+                    // observations for the same content, before publication.
+                    observer(id);
                 }
                 #[cfg(test)]
                 if let Some((reached, release)) = publication_gate {
@@ -225,8 +231,13 @@ impl LocalMutationRegistry {
 impl transfer::Ed2kTransferRuntime {
     /// Invalidate this execution while retaining the durable resumable job and
     /// allocation. A later START drains its old I/O before physical reuse.
-    pub async fn stop_download_job(&self, token: JobToken) -> Result<bool> {
-        self.publish_lifecycle(LifecycleChange::Stop(token), None)
+    /// A supplied observer runs only for the committed stop.
+    pub async fn stop_download_job(
+        &self,
+        token: JobToken,
+        observer: Option<transfer::DownloadJobChangeObserver>,
+    ) -> Result<bool> {
+        self.publish_lifecycle(LifecycleChange::Stop(token), observer)
             .await
     }
 
@@ -244,21 +255,27 @@ impl transfer::Ed2kTransferRuntime {
     }
     /// Both removal choices retire internal pieces; only true authorizes the
     /// separately fingerprint-checked delivered-output deletion workflow.
-    pub async fn remove_download_job(&self, id: JobId, delete_data: bool) -> Result<bool> {
-        self.publish_lifecycle(LifecycleChange::Remove(id, delete_data), None)
+    /// A supplied observer runs only when the job first becomes removed.
+    pub async fn remove_download_job(
+        &self,
+        id: JobId,
+        delete_data: bool,
+        observer: Option<transfer::DownloadJobChangeObserver>,
+    ) -> Result<bool> {
+        self.publish_lifecycle(LifecycleChange::Remove(id, delete_data), observer)
             .await
     }
     async fn publish_lifecycle(
         &self,
         change: LifecycleChange,
-        finalized: Option<transfer::DownloadJobChangeObserver>,
+        observer: Option<transfer::DownloadJobChangeObserver>,
     ) -> Result<bool> {
         let mut priority = None;
         loop {
             let capacity_revision = self.local_mutations.capacity_revision();
             match self
                 .local_mutations
-                .submit_lifecycle(self, change, finalized.as_ref())
+                .submit_lifecycle(self, change, observer.as_ref())
             {
                 Err(error)
                     if matches!(
@@ -350,7 +367,7 @@ mod tests {
             let piece = runtime.manifest(job.token).await.unwrap().pieces[0].clone();
             assert_eq!(piece.block_bitmap.is_some(), bitmap);
             let payload = runtime.payload_path(job.token.job_id).unwrap();
-            assert!(runtime.stop_download_job(job.token).await.unwrap());
+            assert!(runtime.stop_download_job(job.token, None).await.unwrap());
             assert_eq!(
                 &std::fs::read(payload).unwrap()[start as usize..start as usize + data.len()],
                 data
@@ -368,7 +385,10 @@ mod tests {
             assert_eq!(stopped.checkpointed_bytes, data.len() as u64);
             let token = stopped.token;
             drop(stopped);
-            let restarted = runtime.start_download_job(token, &root).await.unwrap();
+            let restarted = runtime
+                .start_download_job(token, &root, None)
+                .await
+                .unwrap();
             let token = restarted.as_ref().unwrap().token;
             drop(restarted);
             let resumed = runtime
@@ -406,7 +426,7 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                runtime.stop_download_job(job.token)
+                runtime.stop_download_job(job.token, None)
             )
             .await
             .unwrap()
@@ -454,6 +474,45 @@ mod tests {
         drop(io);
         runtime.local_mutations.seal_and_drain().await.unwrap();
     }
+    #[tokio::test]
+    async fn native_delete_retry_does_not_repeat_removal_observation() {
+        let root = crate::paths::unique_test_dir("job-remove-observer");
+        let metadata = emulebb_metadata::MetadataStore::in_memory().unwrap();
+        let runtime =
+            transfer::Ed2kTransferRuntime::load_or_create_with_metadata(&root, metadata.clone())
+                .unwrap();
+        let job = metadata
+            .admit_download_job(&emulebb_metadata::DownloadJobRequest {
+                file_hash: "2a".repeat(16),
+                display_name: "removed.bin".into(),
+                expected_size_bytes: Some(16),
+                category_id: None,
+                intent: DownloadIntent::Started,
+                piece_size: transfer::ED2K_PART_SIZE,
+            })
+            .unwrap()
+            .job;
+        let id = job.token.job_id;
+        let (send, receive) = std::sync::mpsc::channel();
+        let observer: transfer::DownloadJobChangeObserver =
+            Arc::new(move |id| send.send(id).unwrap());
+        assert!(
+            runtime
+                .remove_download_job(id, true, Some(Arc::clone(&observer)))
+                .await
+                .unwrap()
+        );
+        assert_eq!(receive.try_recv().unwrap(), id);
+        assert!(
+            runtime
+                .remove_download_job(id, true, Some(observer))
+                .await
+                .unwrap()
+        );
+        assert!(receive.try_recv().is_err());
+        runtime.local_mutations.seal_and_drain().await.unwrap();
+    }
+
     #[tokio::test]
     async fn logical_remove_survives_caller_abort_without_waiting_old_io_or_rearming_late_handles()
     {
@@ -511,7 +570,7 @@ mod tests {
         let caller_runtime = Arc::clone(&runtime);
         let caller = tokio::spawn(async move {
             caller_runtime
-                .remove_download_job(old.token.job_id, false)
+                .remove_download_job(old.token.job_id, false, None)
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), ready)

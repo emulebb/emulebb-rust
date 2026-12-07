@@ -820,7 +820,7 @@ pub(crate) async fn admit_scheduler_test_job(
         .unwrap();
     let token = admitted.job.token;
     drop(admitted);
-    let started = runtime.start_download_job(token, temp).await.unwrap();
+    let started = runtime.start_download_job(token, temp, None).await.unwrap();
     let token = started.as_ref().unwrap().token;
     drop(started);
     drop(

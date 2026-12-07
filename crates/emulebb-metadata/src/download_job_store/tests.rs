@@ -20,7 +20,14 @@ fn explicit_cancellation_survives_job_retirement_and_allows_readding() {
     let first = store.admit_download_job(&wanted).unwrap().job.token.job_id;
     assert!(store.remove_download_job(first).unwrap());
     assert!(!store.remove_download_job(first).unwrap());
-    assert!(store.request_transfer_deletion(first).unwrap());
+    assert_eq!(
+        store.request_transfer_deletion(first).unwrap(),
+        crate::TransferDeletionRequestOutcome::AlreadyRemoved
+    );
+    assert_eq!(
+        store.request_transfer_deletion(first).unwrap(),
+        crate::TransferDeletionRequestOutcome::AlreadyRemoved
+    );
     let cleanup = store
         .removed_download_cleanup_snapshot(first)
         .unwrap()
@@ -585,7 +592,12 @@ fn latest_head_and_admission_roll_back_together() {
 fn removed_pending_cleanup_does_not_block_new_job_or_change_its_head() {
     let store = MetadataStore::in_memory().unwrap();
     let first = store.admit_download_job(&request(5, Some(16))).unwrap().job;
-    assert!(store.request_transfer_deletion(first.token.job_id).unwrap());
+    assert!(
+        store
+            .request_transfer_deletion(first.token.job_id)
+            .unwrap()
+            .accepted()
+    );
     let second = store.admit_download_job(&request(5, Some(16))).unwrap();
     assert!(second.created);
     assert!(second.job.token.job_id > first.token.job_id);
@@ -861,7 +873,12 @@ fn physical_storage_is_fixed_and_distinct_between_fresh_profiles() {
             )
             .is_err()
     );
-    assert!(first.request_transfer_deletion(a.token.job_id).unwrap());
+    assert!(
+        first
+            .request_transfer_deletion(a.token.job_id)
+            .unwrap()
+            .accepted()
+    );
     assert_eq!(
         first
             .download_job_retirement(a.token.job_id)
@@ -889,7 +906,12 @@ fn allocation_intent_without_established_identity_never_authorizes_cleanup() {
     std::fs::create_dir(&storage.path).unwrap();
     let foreign = storage.path.join("unknown.bin");
     std::fs::write(&foreign, b"preserve unknown allocation residue").unwrap();
-    assert!(store.request_transfer_deletion(job.token.job_id).unwrap());
+    assert!(
+        store
+            .request_transfer_deletion(job.token.job_id)
+            .unwrap()
+            .accepted()
+    );
     let intent = store
         .download_job_retirement(job.token.job_id)
         .unwrap()

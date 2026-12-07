@@ -1411,14 +1411,30 @@ impl super::MetadataStore {
 
     /// Additional delivered-output deletion intent. Internal pieces always use
     /// the shared retirement journal, independent of this destructive choice.
-    pub fn request_transfer_deletion(&self, id: JobId) -> Result<bool> {
+    /// Report first visibility loss separately from a repeated or upgraded authorization.
+    pub fn request_transfer_deletion(
+        &self,
+        id: JobId,
+    ) -> Result<crate::TransferDeletionRequestOutcome> {
+        use crate::TransferDeletionRequestOutcome;
+
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        request_job_removal(&tx, id, true)?;
-        let requested = tx.query_row("SELECT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1 AND delete_requested_at_s IS NOT NULL)",
-            [id], |row| row.get::<_,bool>(0))?;
+        let previous: Option<(bool, bool)> = tx.query_row(
+            "SELECT removed_at_s IS NULL, delete_requested_at_s IS NOT NULL FROM download_jobs WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let changed = request_job_removal(&tx, id, true)?;
+        let outcome = match previous {
+            Some((true, _)) if changed => TransferDeletionRequestOutcome::NewlyRemoved,
+            Some((_, requested)) if changed || requested => {
+                TransferDeletionRequestOutcome::AlreadyRemoved
+            }
+            _ => TransferDeletionRequestOutcome::Ineligible,
+        };
         tx.commit()?;
-        Ok(requested)
+        Ok(outcome)
     }
 
     pub fn transfer_deletion_requested(&self, id: JobId) -> Result<bool> {

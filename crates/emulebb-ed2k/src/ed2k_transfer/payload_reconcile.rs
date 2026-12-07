@@ -1061,7 +1061,7 @@ mod tests {
 
         assert!(
             runtime
-                .remove_download_job(job.token.job_id, true)
+                .remove_download_job(job.token.job_id, true, None)
                 .await
                 .unwrap()
         );
@@ -1157,7 +1157,7 @@ mod tests {
         fs::write(&target, b"operator output").unwrap();
         assert!(
             runtime
-                .remove_download_job(job.token.job_id, false)
+                .remove_download_job(job.token.job_id, false, None)
                 .await
                 .unwrap()
         );

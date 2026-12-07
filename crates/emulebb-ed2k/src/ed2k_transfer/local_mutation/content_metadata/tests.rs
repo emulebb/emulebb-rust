@@ -37,7 +37,7 @@ async fn copyless_library_metadata_remains_editable_after_job_removal() {
     );
     assert!(
         runtime
-            .remove_download_job(job.token.job_id, false)
+            .remove_download_job(job.token.job_id, false, None)
             .await
             .unwrap()
     );

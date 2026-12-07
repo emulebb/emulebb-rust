@@ -379,7 +379,12 @@ async fn qualify(winner: Role, geometry: Geometry) {
                 .store_piece_data(token, 0, &payload[..served])
                 .await
                 .unwrap();
-            assert!(seed.ed2k_transfers.stop_download_job(token).await.unwrap());
+            assert!(
+                seed.ed2k_transfers
+                    .stop_download_job(token, None)
+                    .await
+                    .unwrap()
+            );
         } else {
             seed.create_library_root(&library.to_string_lossy(), false)
                 .await

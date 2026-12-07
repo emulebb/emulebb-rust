@@ -291,6 +291,7 @@ fn persist_deletion_intent(
             .metadata
             .request_transfer_deletion(job.token.job_id)
             .unwrap()
+            .accepted()
     );
     authority
 }
@@ -617,7 +618,7 @@ async fn interrupted_direct_copy_preserves_and_excludes_partial() {
     // Removing a job while the destination is unavailable must keep the
     // sharing barrier. Restoring the directory must not expose its partial.
     runtime
-        .remove_download_job(hash.token.job_id, false)
+        .remove_download_job(hash.token.job_id, false, None)
         .await
         .unwrap();
     let moved_incoming = root.join("moved-incoming");
@@ -1122,7 +1123,7 @@ async fn destructive_delete_preserves_prepared_staging_occupant() {
 
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -1181,7 +1182,7 @@ async fn destructive_delete_hides_transfer_when_attempt_cleanup_retries() {
 
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -1753,7 +1754,7 @@ async fn stop_preserves_selected_storage_and_resumable_progress() {
         runtime.checkpoint_dirty_download_progress().await.unwrap(),
         1
     );
-    assert!(runtime.stop_download_job(job.token).await.unwrap());
+    assert!(runtime.stop_download_job(job.token, None).await.unwrap());
     assert!(storage.join(super::super::PAYLOAD_FILE_NAME).exists());
     let stopped = runtime
         .metadata
@@ -1792,7 +1793,7 @@ async fn remove_without_data_retires_internal_storage_but_preserves_output() {
     let storage = runtime.transfer_dir_path(job.token.job_id).unwrap();
     assert!(
         runtime
-            .remove_download_job(job.token.job_id, false)
+            .remove_download_job(job.token.job_id, false, None)
             .await
             .unwrap()
     );
@@ -1834,7 +1835,7 @@ async fn destructive_delete_accepts_intent_before_lifecycle_cleanup() {
     assert!(
         tokio::time::timeout(
             Duration::from_secs(10),
-            runtime.remove_download_job(job.token.job_id, true)
+            runtime.remove_download_job(job.token.job_id, true, None)
         )
         .await
         .unwrap()
@@ -1888,7 +1889,7 @@ async fn destructive_delete_preserves_foreign_delivered_path_occupant() {
 
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -1950,7 +1951,7 @@ async fn destructive_delete_preserves_unowned_recovered_output() {
 
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -2274,7 +2275,7 @@ async fn destructive_delete_retries_windows_sharing_violation() {
 
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -2502,7 +2503,7 @@ async fn destructive_delete_keeps_intent_when_cleanup_must_retry() {
 
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -2617,7 +2618,7 @@ async fn pending_deletion_recovery_continues_after_an_earlier_failure() {
     fs::write(&blocked_dir, b"cleanup blocker").unwrap();
     assert!(
         runtime
-            .remove_download_job(blocked_hash.token.job_id, true)
+            .remove_download_job(blocked_hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -3025,7 +3026,7 @@ async fn materialize_completed_payload_under_long_incoming_path() {
     assert_eq!(fs::read(long_path(&delivered)).unwrap(), expected);
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );

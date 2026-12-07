@@ -1036,7 +1036,7 @@ mod tests {
         drop(job);
         let allocated = core
             .ed2k_transfers
-            .start_download_job(token, &core.transfer_root)
+            .start_download_job(token, &core.transfer_root, None)
             .await
             .unwrap();
         let job = allocated.as_ref().unwrap();

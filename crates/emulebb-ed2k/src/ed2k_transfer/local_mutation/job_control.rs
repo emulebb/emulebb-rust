@@ -16,7 +16,11 @@ const MAX_DOWNLOAD_NAME_BYTES: usize = 65_536;
 
 enum Control<'a> {
     Admit(&'a DownloadJobRequest, bool, &'a DownloadAdmissionEvidence),
-    Start(JobToken, &'a Path),
+    Start(
+        JobToken,
+        &'a Path,
+        Option<&'a transfer::DownloadJobChangeObserver>,
+    ),
     Begin(JobToken, Option<&'a Path>),
     End(
         JobToken,
@@ -35,7 +39,11 @@ enum Control<'a> {
 }
 enum OwnedControl {
     Admit(DownloadJobRequest, bool, DownloadAdmissionEvidence),
-    Start(JobToken, PathBuf),
+    Start(
+        JobToken,
+        PathBuf,
+        Option<transfer::DownloadJobChangeObserver>,
+    ),
     Begin(JobToken, Option<PathBuf>),
     End(
         JobToken,
@@ -78,7 +86,7 @@ impl LocalMutationRegistry {
                     LocalMutationError::TooLarge
                 );
             }
-            Control::Start(_, path) => {
+            Control::Start(_, path, _) => {
                 withdrawal_path_charge(path)?;
             }
             Control::Begin(_, path) => {
@@ -95,7 +103,9 @@ impl LocalMutationRegistry {
             Control::Admit(request, redownload, evidence) => {
                 OwnedControl::Admit(request.clone(), redownload, evidence.clone())
             }
-            Control::Start(token, path) => OwnedControl::Start(token, path.to_owned()),
+            Control::Start(token, path, observer) => {
+                OwnedControl::Start(token, path.to_owned(), observer.cloned())
+            }
             Control::Begin(token, path) => OwnedControl::Begin(token, path.map(Path::to_owned)),
             Control::End(token, guard) => OwnedControl::End(token, guard),
             Control::Learn(token, size, observer) => {
@@ -129,7 +139,7 @@ impl LocalMutationRegistry {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (hash, old_token) = match &change {
                     OwnedControl::Admit(request, _, _) => (request.file_hash.clone(), None),
-                    OwnedControl::Start(token, _)
+                    OwnedControl::Start(token, ..)
                     | OwnedControl::Begin(token, _)
                     | OwnedControl::End(token, _)
                     | OwnedControl::Learn(token, ..)
@@ -216,9 +226,12 @@ impl LocalMutationRegistry {
                         committed = value.created;
                         ControlResult::Admission(value)
                     }
-                    OwnedControl::Start(token, path) => {
+                    OwnedControl::Start(token, path, observer) => {
                         let value = metadata.start_download_job(*token, path)?;
                         committed = value.as_ref().is_some_and(|job| job.token != *token);
+                        if committed && let Some(observer) = observer {
+                            observer(token.job_id);
+                        }
                         ControlResult::Job(value)
                     }
                     OwnedControl::Begin(token, path) => {
@@ -374,16 +387,21 @@ impl transfer::Ed2kTransferRuntime {
             _ => unreachable!(),
         }))
     }
-    /// Explicit start/retry with idempotent healthy-start semantics. This receipt
+    /// Explicit start/retry with idempotent healthy-start semantics. A changed
+    /// job notifies under the commit fence, before cache publication. The receipt
     /// does not claim physical storage exists; prepare_download_job_storage owns it.
     pub async fn start_download_job(
         &self,
         token: JobToken,
         selected_temp: &Path,
+        observer: Option<transfer::DownloadJobChangeObserver>,
     ) -> Result<RetainedRead<Option<DownloadJobRecord>>> {
         let result = self
             .local_mutations
-            .submit_control(self, Control::Start(token, selected_temp))?
+            .submit_control(
+                self,
+                Control::Start(token, selected_temp, observer.as_ref()),
+            )?
             .await
             .map_err(|_| LocalMutationError::Unknown)??;
         Ok(result.map(|result| match result {
@@ -540,7 +558,12 @@ mod tests {
                         .unwrap(),
                 );
             } else {
-                assert!(runtime.stop_download_job(selected.token).await.unwrap());
+                assert!(
+                    runtime
+                        .stop_download_job(selected.token, None)
+                        .await
+                        .unwrap()
+                );
             }
             let before = runtime
                 .metadata
@@ -840,7 +863,7 @@ mod tests {
             assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         }
         let started = runtime
-            .start_download_job(token, root.path())
+            .start_download_job(token, root.path(), None)
             .await
             .unwrap();
         let started = started.as_ref().unwrap().token;
@@ -881,7 +904,7 @@ mod tests {
         assert_eq!(duplicate.job.storage_failure.as_ref(), Some(&failure));
         drop(duplicate);
         let restart = runtime
-            .start_download_job(failed_token, root.path())
+            .start_download_job(failed_token, root.path(), None)
             .await
             .unwrap();
         let restarted = restart.as_ref().unwrap().token;
@@ -898,7 +921,7 @@ mod tests {
         drop(stale);
         assert!(
             runtime
-                .remove_download_job(restarted.job_id, false)
+                .remove_download_job(restarted.job_id, false, None)
                 .await
                 .unwrap()
         );
@@ -944,7 +967,7 @@ mod tests {
         let token = admitted.job.token;
         drop(admitted);
         let start_result = runtime
-            .start_download_job(token, root.path())
+            .start_download_job(token, root.path(), None)
             .await
             .unwrap();
         let started = start_result.as_ref().unwrap().clone();
@@ -968,7 +991,7 @@ mod tests {
         let prepared_record = (*prepared).clone();
         drop(prepared);
         let repeated = runtime
-            .start_download_job(started.token, &root.path().join("other"))
+            .start_download_job(started.token, &root.path().join("other"), None)
             .await
             .unwrap();
         assert_eq!(repeated.as_ref().unwrap(), &prepared_record);
@@ -978,13 +1001,23 @@ mod tests {
         drop(repeated);
         drop(manifest);
 
-        assert!(runtime.stop_download_job(started.token).await.unwrap());
+        assert!(
+            runtime
+                .stop_download_job(started.token, None)
+                .await
+                .unwrap()
+        );
         let stopped = runtime
             .download_job(started.token.job_id)
             .await
             .unwrap()
             .unwrap();
-        assert!(!runtime.stop_download_job(stopped.token).await.unwrap());
+        assert!(
+            !runtime
+                .stop_download_job(stopped.token, None)
+                .await
+                .unwrap()
+        );
         let current = runtime
             .download_job(stopped.token.job_id)
             .await
