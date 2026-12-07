@@ -65,7 +65,7 @@ for (const width of [320, 390]) {
     const details = page.getByRole("dialog", { name: "Download details" });
     await expect(details.getByText(job.name, { exact: true })).toBeVisible();
     await page.clock.fastForward(10_000);
-    await expect(details.locator(".update-warning")).toContainText("Details temporarily unavailable");
+    await expect(details.getByRole("status", { name: "Update delayed: Details temporarily unavailable", exact: true })).toBeVisible();
     await expect(details.getByText(job.name, { exact: true })).toBeVisible();
     await details.getByRole("button", { name: "Close" }).click();
     await expect(details).toHaveCount(0);
