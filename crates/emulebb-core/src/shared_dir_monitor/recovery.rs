@@ -207,11 +207,11 @@ pub(super) async fn run_round(
         return Ok(());
     }
     let rejoin_is_current = || {
+        // A verified point admission can restore accessibility without
+        // reconciling the directory. The captured cohort still needs its scan.
         rejoin.is_none_or(|cut| {
-            !root.accessible
-                && core
-                    .ed2k_transfers
-                    .root_observation_is_current(cut.health_epoch)
+            core.ed2k_transfers
+                .root_observation_is_current(cut.health_epoch)
         })
     };
     if !rejoin_is_current() {
@@ -394,6 +394,149 @@ mod tests {
         assert_eq!(offered.len(), 2);
         assert!(offered.iter().any(|share| share.name == "New.bin"));
         assert!(offered.iter().any(|share| share.name == "Sibling.bin"));
+        core.drain_persistence().await.unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn point_admission_keeps_watched_rejoin_due_without_starving_sibling() {
+        let base = crate::unique_runtime_dir("point-admission-watch-rejoin");
+        let root = base.join("root");
+        let sibling = base.join("sibling");
+        let incoming = base.join("incoming");
+        let offline = base.join("offline");
+        for path in [&root, &sibling, &incoming] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap()
+                .with_incoming_dir(incoming);
+        let store = &core.metadata_store;
+        let id = store
+            .create_library_root(&root, true, true)
+            .unwrap()
+            .unwrap()
+            .id;
+        let sibling_id = store
+            .create_library_root(&sibling, true, true)
+            .unwrap()
+            .unwrap()
+            .id;
+        core.state.lock().await.shared_directories = store.shared_directory_roots().unwrap();
+        core.reload_shared_directories().await.unwrap();
+        let baseline = store.shared_root_scan_completion(&root).unwrap().unwrap();
+        let sibling_baseline = store
+            .shared_root_scan_completion(&sibling)
+            .unwrap()
+            .unwrap();
+
+        let now = Instant::now();
+        core.shared_root_change
+            .coverage
+            .replace([(id, true), (sibling_id, false)], now);
+        core.shared_monitor_stopped.store(false, Ordering::Release);
+        let mut previous = root_availability_snapshot(&core).await.unwrap().roots;
+        let mut rejoins = HashMap::new();
+        std::fs::rename(&root, &offline).unwrap();
+        reconcile_root_availability(&core, &mut previous, &mut rejoins, true)
+            .await
+            .unwrap();
+        std::fs::rename(&offline, &root).unwrap();
+        reconcile_root_availability(&core, &mut previous, &mut rejoins, true)
+            .await
+            .unwrap();
+        assert_eq!(rejoins.get(&root), Some(&Some(baseline)));
+
+        let point_path = crate::long_path(&root.join("Point.bin"));
+        std::fs::write(&point_path, b"individually verified").unwrap();
+        std::fs::write(root.join("Missed.bin"), b"missed while offline").unwrap();
+        core.share_native_local_file_with_progress(&point_path, None, None)
+            .await
+            .unwrap();
+        let point = store.local_file_instance(&point_path).unwrap().unwrap();
+        assert!(matches!(
+            super::super::admit_delivered_path(
+                &core,
+                &point_path,
+                &point.verified_fingerprint,
+                &point.file_hash,
+            )
+            .await
+            .unwrap(),
+            super::super::VerifiedPathAdmission::Admitted,
+        ));
+        assert!(store.library_root(id).unwrap().unwrap().accessible);
+        assert_eq!(
+            store.shared_root_scan_completion(&root).unwrap(),
+            Some(baseline)
+        );
+
+        // The old health capture stays stale even though the point admission
+        // proves accessibility. A fresh availability round may repair it.
+        drop(
+            core.ed2k_transfers
+                .begin_category_root_mutation()
+                .await
+                .unwrap(),
+        );
+        let mut pending = None;
+        run_round(&core, &mut pending, Instant::now())
+            .await
+            .unwrap();
+        assert!(pending.is_none());
+        reconcile_root_availability(&core, &mut previous, &mut rejoins, true)
+            .await
+            .unwrap();
+        assert!(!core.shared_reload_running.load(Ordering::Acquire));
+
+        run_round(&core, &mut pending, Instant::now())
+            .await
+            .unwrap();
+        let first = pending.as_mut().unwrap();
+        assert_eq!(first.token.id, id);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::shared_directories::drain_reload(&core),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            store.shared_root_scan_completion(&root).unwrap(),
+            Some((id, baseline.1 + 1)),
+        );
+        assert_eq!(
+            store.shared_root_scan_completion(&sibling).unwrap(),
+            Some(sibling_baseline)
+        );
+        assert!(
+            core.shares()
+                .await
+                .iter()
+                .any(|share| share.name == "Missed.bin")
+        );
+
+        // Process the first receipt through the ordinary health round. The
+        // due sibling must obtain the sole slot rather than revisit the root.
+        reconcile_root_availability(&core, &mut previous, &mut rejoins, true)
+            .await
+            .unwrap();
+        assert!(rejoins.is_empty());
+        run_round(&core, &mut pending, now + RETRY_DELAY)
+            .await
+            .unwrap();
+        let second = pending.take().unwrap();
+        assert_eq!(second.token.id, sibling_id);
+        tokio::time::timeout(Duration::from_secs(10), second.result)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.shared_root_scan_completion(&sibling).unwrap(),
+            Some((sibling_id, sibling_baseline.1 + 1)),
+        );
         core.drain_persistence().await.unwrap();
         std::fs::remove_dir_all(base).unwrap();
     }
