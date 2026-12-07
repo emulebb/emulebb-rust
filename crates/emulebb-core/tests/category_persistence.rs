@@ -42,7 +42,21 @@ async fn download_category_and_public_identity_survive_restart() {
         root.join("transfers"),
     )
     .unwrap();
-    let category = category(&core, "Queued-Samples").await;
+    let temp = emulebb_ed2k::long_path::long_path(&root.join("category-temp."));
+    let incoming = emulebb_ed2k::long_path::long_path(&root.join("category-incoming."));
+    let temp = temp.to_str().unwrap();
+    let incoming = incoming.to_str().unwrap();
+    let category = core
+        .create_category(CategoryCreate {
+            name: "Queued-Samples".into(),
+            temp_dir: NullableStringField::Value(temp.into()),
+            destination_dir: NullableStringField::Value(incoming.into()),
+            comment: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(category.temp_dir.as_deref(), Some(temp));
+    assert_eq!(category.destination_dir.as_deref(), Some(incoming));
     let id = queue_download(&core, "00112233445566778899aabbccddeeff", &category.name).await;
     drop(core);
     let core = EmulebbCore::new(
@@ -51,6 +65,13 @@ async fn download_category_and_public_identity_survive_restart() {
         root.join("transfers"),
     )
     .unwrap();
+    let saved = core
+        .category_by_name(&category.name)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.temp_dir.as_deref(), Some(temp));
+    assert_eq!(saved.destination_dir.as_deref(), Some(incoming));
     let page = core.download_page(Default::default()).await.unwrap();
     assert_eq!(page.downloads.len(), 1);
     assert_eq!(page.downloads[0].id, id);

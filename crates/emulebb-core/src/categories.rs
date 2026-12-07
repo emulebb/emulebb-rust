@@ -2,7 +2,6 @@
 
 use crate::NullableStringField;
 use anyhow::{Result, ensure};
-use emulebb_ed2k::long_path::normal_path;
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) fn normalize_category_name(name: String) -> Result<String> {
@@ -40,8 +39,8 @@ pub(crate) fn resolve_category_path(
                 emulebb_settings::product::is_windows_filesystem_path(&path),
                 "category path must use valid Windows filesystem names"
             );
-            let native = normal_path(&path);
-            let value = native.to_str().ok_or_else(|| {
+            // Keep a Windows verbatim namespace in the saved execution path.
+            let value = path.to_str().ok_or_else(|| {
                 anyhow::anyhow!("resolved category path cannot be represented as Unicode")
             })?;
             Ok(Some(value.to_owned()))
