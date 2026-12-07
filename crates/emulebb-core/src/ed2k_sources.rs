@@ -514,12 +514,10 @@ pub(crate) fn kad_source_result_to_ed2k_found_source(
     // sources reachable only through their Kad buddy (server-/buddy-assisted
     // callback). For those we carry the buddy id + buddy relay endpoint so the
     // source can be reasked via its buddy (OP_REASKCALLBACKUDP) rather than dialed.
-    // Type 2 is never used ("Some clients will process it wrong"); type 6 is a
-    // firewalled peer reachable ONLY via a direct UDP callback and is dropped
-    // when its connect options lack the direct-callback bit (0x08), both
-    // mirroring the oracle switch.
+    // Type 6 is firewalled and requires the direct-callback bit (0x08).
+    // Only the recognized IPv4 types supply a usable route. The DHT parser
+    // can still retain a source observation with a missing or reserved type.
     match result.source_type {
-        2 => return None,
         6 if result
             .obfuscation_options
             .is_none_or(|options| options & 0x08 == 0) =>
@@ -529,7 +527,8 @@ pub(crate) fn kad_source_result_to_ed2k_found_source(
             );
             return None;
         }
-        _ => {}
+        1 | 3 | 4 | 5 | 6 => {}
+        _ => return None,
     }
     let direct_callback_only = result.source_type == 6;
     let firewalled_buddy = result.is_firewalled_buddy_source();

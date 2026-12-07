@@ -67,11 +67,33 @@ fn kad_source_type_6_maps_to_direct_callback_only_and_gates_on_crypt_bit() {
 }
 
 #[test]
-fn kad_source_type_2_is_dropped() {
-    // Oracle: "Don't use this type... Some clients will process it wrong."
-    let mut result = kad_source(4672);
-    result.source_type = 2;
-    assert!(kad_source_result_to_ed2k_found_source(result).is_none());
+fn kad_source_route_types_exclude_missing_and_reserved_values() {
+    for source_type in [0, 2, 7, u8::MAX] {
+        let mut result = kad_source(4672);
+        result.source_type = source_type;
+        assert!(
+            kad_source_result_to_ed2k_found_source(result).is_none(),
+            "type {source_type}"
+        );
+    }
+
+    for source_type in [1, 4] {
+        let mut result = kad_source(4672);
+        result.source_type = source_type;
+        let source = kad_source_result_to_ed2k_found_source(result).unwrap();
+        assert!(source.is_direct_dialable(), "type {source_type}");
+    }
+
+    for source_type in [3, 5] {
+        let mut result = kad_source(4672);
+        result.source_type = source_type;
+        result.buddy_id = Some([0x33; 16]);
+        result.buddy_ip = Some(Ipv4Addr::new(198, 51, 100, 45));
+        result.buddy_port = 4673;
+        let source = kad_source_result_to_ed2k_found_source(result).unwrap();
+        assert!(!source.is_direct_dialable(), "type {source_type}");
+        assert!(source.has_kad_buddy_reask_target(), "type {source_type}");
+    }
 }
 
 #[test]

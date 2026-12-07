@@ -689,7 +689,8 @@ async fn passive_keyword_result_indexes_searchable_file_metadata() {
 }
 
 #[tokio::test]
-async fn passive_source_results_are_remembered_for_existing_transfer() {
+async fn passive_kad_source_memory_only_persists_supported_direct_routes() {
+    use emulebb_kad_proto::constants::tag_name;
     let transfer_root = unique_runtime_dir("emulebb-core-passive-source-memory");
     let transfer_runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&transfer_root).unwrap());
     let file_hash = Ed2kHash::from_bytes([0x41; 16]);
@@ -702,21 +703,36 @@ async fn passive_source_results_are_remembered_for_existing_transfer() {
     )
     .await;
 
+    let observation = |last_octet, source_id, source_type: Option<u8>| {
+        let mut tags = vec![
+            Tag::new_short(
+                tag_name::SOURCEIP,
+                TagValue::U32(u32::from(Ipv4Addr::new(198, 51, 100, last_octet))),
+            ),
+            Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(4662)),
+            Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(4672)),
+        ];
+        if let Some(source_type) = source_type {
+            tags.push(Tag::new_short(
+                tag_name::SOURCETYPE,
+                TagValue::U8(source_type),
+            ));
+        }
+        let observation =
+            SourceResult::from_tags(file_hash, Ed2kHash::from_bytes([source_id; 16]), tags)
+                .unwrap();
+        assert_eq!(observation.source_type, source_type.unwrap_or_default());
+        observation
+    };
     remember_passive_source_results(
         &transfer_runtime,
         token,
-        &[SourceResult {
-            file_hash,
-            source_id: Ed2kHash::from_bytes([0x52; 16]),
-            ip: Ipv4Addr::new(198, 51, 100, 22),
-            tcp_port: 4662,
-            udp_port: 4672,
-            obfuscation_options: Some(0x03),
-            source_type: 1,
-            buddy_id: None,
-            buddy_ip: None,
-            buddy_port: 0,
-        }],
+        &[
+            observation(22, 0x52, Some(1)),
+            observation(23, 0x53, None),
+            observation(24, 0x54, Some(2)),
+            observation(25, 0x55, Some(7)),
+        ],
     )
     .await;
 
@@ -727,6 +743,10 @@ async fn passive_source_results_are_remembered_for_existing_transfer() {
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].source.ip, "198.51.100.22");
     assert_eq!(sources[0].source.tcp_port, 4662);
+    assert_eq!(
+        sources[0].discovery_source,
+        Some(emulebb_metadata::DownloadDiscoverySource::Kad)
+    );
     assert_eq!(
         sources[0].source.user_hash.as_deref(),
         Some("52525252525252525252525252525252")
