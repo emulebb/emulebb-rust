@@ -94,7 +94,7 @@ pub use library_query::{
 };
 mod library_read_store;
 pub use library_policy_store::{
-    LibraryTagCommitUncertain, LibraryTagError, MetadataLibraryTag, MetadataLibraryTagPage,
+    LibraryPolicyCommitUncertain, LibraryTagError, MetadataLibraryTag, MetadataLibraryTagPage,
 };
 pub use library_read_store::{
     LIBRARY_READ_MAX_BYTES, MetadataLibraryLocation, MetadataLibraryLocationPage,

@@ -26,21 +26,21 @@ impl std::fmt::Display for LibraryTagError {
 }
 impl std::error::Error for LibraryTagError {}
 
-/// A tag transaction reached commit without a definite receipt.
+/// A Library policy transaction reached commit without a definite receipt.
 #[derive(Debug)]
-pub struct LibraryTagCommitUncertain;
+pub struct LibraryPolicyCommitUncertain;
 
-impl std::fmt::Display for LibraryTagCommitUncertain {
+impl std::fmt::Display for LibraryPolicyCommitUncertain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("library tag commit outcome is uncertain")
+        f.write_str("library policy commit outcome is uncertain")
     }
 }
 
-impl std::error::Error for LibraryTagCommitUncertain {}
+impl std::error::Error for LibraryPolicyCommitUncertain {}
 
-fn commit_tag_write(tx: rusqlite::Transaction<'_>) -> Result<()> {
+fn commit_policy_write(tx: rusqlite::Transaction<'_>) -> Result<()> {
     tx.commit()
-        .map_err(|error| anyhow::Error::new(error).context(LibraryTagCommitUncertain))
+        .map_err(|error| anyhow::Error::new(error).context(LibraryPolicyCommitUncertain))
 }
 
 /// The name is the public identity. The SQL key is for internal associations.
@@ -117,7 +117,7 @@ impl MetadataStore {
             return Err(LibraryTagError::AlreadyExists.into());
         }
         let id = tx.last_insert_rowid();
-        commit_tag_write(tx)?;
+        commit_policy_write(tx)?;
         Ok(MetadataLibraryTag {
             id,
             name: name.to_owned(),
@@ -157,7 +157,7 @@ impl MetadataStore {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let deleted = tx.execute("DELETE FROM library_tags WHERE name=?1", [name])? != 0;
-        commit_tag_write(tx)?;
+        commit_policy_write(tx)?;
         Ok(deleted)
     }
 
@@ -189,7 +189,7 @@ impl MetadataStore {
                 params![file_id, tag_id],
             )?
         } != 0;
-        commit_tag_write(tx)?;
+        commit_policy_write(tx)?;
         Ok(changed)
     }
 
@@ -262,7 +262,7 @@ impl MetadataStore {
                 params![enabled, hash],
             )?;
         }
-        tx.commit()?;
+        commit_policy_write(tx)?;
         Ok(Some(previous != enabled))
     }
 }

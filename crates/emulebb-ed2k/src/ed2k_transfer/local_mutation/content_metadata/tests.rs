@@ -178,6 +178,32 @@ async fn payload() -> (
 }
 
 #[tokio::test]
+async fn uncertain_sharing_commit_invalidates_runtime_publication() {
+    let (root, runtime, hash) = payload().await;
+    assert!(!runtime.share_eligibility.publication_is_faulted());
+    let sql = rusqlite::Connection::open(root.path().join("metadata.sqlite")).unwrap();
+    sql.execute_batch(
+        "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse_sharing_commit AFTER UPDATE OF sharing_enabled ON known_files
+         BEGIN INSERT INTO fixture_child VALUES(1); END;",
+    )
+    .unwrap();
+
+    let error = runtime
+        .set_library_sharing_enabled(hash, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<LocalMutationError>(),
+        Some(LocalMutationError::Unknown)
+    ));
+    assert!(runtime.share_eligibility.publication_is_faulted());
+    assert!(runtime.share_eligibility.requires_revalidation());
+    assert!(runtime.drain_local_mutations().await.is_err());
+}
+
+#[tokio::test]
 async fn sharing_mutation_blocks_new_grants_preserves_accepted_reader_and_restores_priority() {
     let (_root, runtime, hash) = payload().await;
     let (_, mut accepted) = runtime

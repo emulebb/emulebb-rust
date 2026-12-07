@@ -59,7 +59,15 @@ pub(super) async fn process(
         gate.release.notified().await;
     }
     let mut results = Vec::with_capacity(command.request.hashes.len());
+    let mut commit_uncertain = false;
     for hash in command.request.hashes {
+        if commit_uncertain {
+            results.push(LibrarySharingOutcome {
+                hash,
+                outcome: Err(PersistenceError::Closing),
+            });
+            continue;
+        }
         let value = hash.parse().expect("validated library hash selection");
         let outcome = match command
             .runtime
@@ -79,6 +87,7 @@ pub(super) async fn process(
                     }))
             }
         };
+        commit_uncertain = matches!(&outcome, Err(PersistenceError::CommitUnknown));
         results.push(LibrarySharingOutcome { hash, outcome });
     }
     Ok(Response::LibrarySharing(LibrarySharingReply(

@@ -5,7 +5,7 @@ use crate::library_tags::{
     LibraryTag, LibraryTagAssignment, LibraryTagChange, LibraryTagPage, LibraryTagRequest,
     LibraryTagValue,
 };
-use emulebb_metadata::{LibraryTagCommitUncertain, LibraryTagError};
+use emulebb_metadata::{LibraryPolicyCommitUncertain, LibraryTagError};
 
 // Covers 200 names of at most 64 bytes, vector capacity, and response projection.
 // Reserve before SQL so a successful commit never needs another admission wait.
@@ -13,7 +13,7 @@ use crate::library_policy::RESULT_BYTES;
 pub(super) type Outcome = Result<LibraryTagValue, LibraryTagError>;
 
 fn persistence(error: anyhow::Error) -> PersistenceError {
-    if error.is::<LibraryTagCommitUncertain>() {
+    if error.is::<LibraryPolicyCommitUncertain>() {
         return PersistenceError::CommitUnknown;
     }
     tracing::warn!(%error, "library tag persistence failed");
@@ -105,16 +105,6 @@ pub(super) fn execute(
         }
     };
     domain(value)
-}
-
-/// A batch still carries receipts for earlier items when a commit becomes uncertain.
-pub(super) fn has_uncertain_commit(response: &Response) -> bool {
-    let Response::LibraryTags(Ok(reply)) = response else {
-        return false;
-    };
-    matches!(reply.value(), LibraryTagValue::Assignments(items) if items.iter().any(|item| {
-        matches!(&item.change, LibraryTagChange::Failed(PersistenceError::CommitUnknown))
-    }))
 }
 
 impl PersistenceOwner {

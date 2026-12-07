@@ -190,6 +190,24 @@ enum Response {
     KadImported(Result<usize, String>),
 }
 
+impl Response {
+    /// Bulk receipts retain earlier outcomes even if one item faults the owner.
+    fn has_uncertain_commit(&self) -> bool {
+        match self {
+            Self::LibraryTags(Ok(reply)) => {
+                matches!(reply.value(), crate::LibraryTagValue::Assignments(items) if items.iter().any(|item| {
+                    matches!(&item.change, crate::LibraryTagChange::Failed(PersistenceError::CommitUnknown))
+                }))
+            }
+            Self::LibrarySharing(reply) => reply
+                .value()
+                .iter()
+                .any(|item| matches!(&item.outcome, Err(PersistenceError::CommitUnknown))),
+            _ => false,
+        }
+    }
+}
+
 /// Keeps a returned snapshot charged independently of a request slot.
 pub(crate) struct LeasedKadSnapshot {
     snapshot: KadRoutingSnapshot,
@@ -1151,7 +1169,7 @@ impl PersistenceOwner {
                 };
                 let uncertain_commit = match &result {
                     Err(PersistenceError::CommitUnknown) => true,
-                    Ok(response) => library_tags::has_uncertain_commit(response),
+                    Ok(response) => response.has_uncertain_commit(),
                     _ => false,
                 };
                 if (uncertain_commit

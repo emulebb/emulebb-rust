@@ -298,13 +298,13 @@ fn tag_create_and_delete_distinguish_commit_errors_from_statement_errors() {
         store
             .create_library_tag("New")
             .unwrap_err()
-            .is::<LibraryTagCommitUncertain>()
+            .is::<LibraryPolicyCommitUncertain>()
     );
     assert!(
         store
             .delete_library_tag("Keep")
             .unwrap_err()
-            .is::<LibraryTagCommitUncertain>()
+            .is::<LibraryPolicyCommitUncertain>()
     );
     assert!(store.library_tag("New").unwrap().is_none());
     assert!(store.library_tag("Keep").unwrap().is_some());
