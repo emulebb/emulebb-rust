@@ -81,6 +81,70 @@ async fn refused_whole_piece_store_never_advertises_uncommitted_ranges() {
 }
 
 #[tokio::test]
+async fn manifest_worker_panic_preserves_the_known_commit_boundary() {
+    use super::LocalMutationError;
+    use std::sync::atomic::Ordering;
+
+    for after_commit in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("fixture.sqlite");
+        let metadata = emulebb_metadata::MetadataStore::open(&database).unwrap();
+        let runtime =
+            Ed2kTransferRuntime::load_or_create_with_metadata(root.path(), metadata).unwrap();
+        let job = partial_job(&runtime, &[3; 8]).await;
+        let token = job.token;
+        let guard = runtime.lock_manifest(token).await;
+        let mut proposed = runtime
+            .load_manifest_unlocked(token)
+            .await
+            .unwrap()
+            .edit()
+            .unwrap();
+        proposed.pieces[0].ich_corrupted = true;
+        let result: anyhow::Result<()> = runtime
+            .store_manifest_with_after_commit(
+                &proposed,
+                guard,
+                move |_| {
+                    assert!(after_commit, "test panic inside transaction");
+                    Ok(())
+                },
+                None,
+                |_| panic!("test panic after commit"),
+            )
+            .await;
+        let error = result.unwrap_err();
+        let classified = error.downcast_ref::<LocalMutationError>();
+        assert!(runtime.share_publication_failed.load(Ordering::Acquire));
+        if after_commit {
+            assert!(matches!(classified, Some(LocalMutationError::Committed)));
+            assert!(
+                runtime
+                    .manifest_cache
+                    .lock()
+                    .await
+                    .get(&token.job_id)
+                    .is_none()
+            );
+            assert!(runtime.manifest(token).await.unwrap().pieces[0].ich_corrupted);
+        } else {
+            assert!(matches!(classified, Some(LocalMutationError::Unknown)));
+            assert!(runtime.local_mutations.check_commit_state().is_err());
+            let persisted = emulebb_metadata::MetadataStore::open(&database).unwrap();
+            assert!(
+                !persisted
+                    .download_job_manifest(token.job_id)
+                    .unwrap()
+                    .unwrap()
+                    .pieces[0]
+                    .ich_corrupted
+            );
+        }
+        assert!(runtime.drain_local_mutations().await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn stale_progress_publication_keeps_current_operator_presentation() {
     let root = crate::paths::unique_test_dir("store-catalog-current-presentation");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();

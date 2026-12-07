@@ -438,6 +438,12 @@ impl LocalMutationRegistry {
         Ok(())
     }
 
+    pub(super) fn record_publication_failure(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.publication_failed = true;
+        }
+    }
+
     pub(super) fn record_uncertain_commit(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.faulted = true;

@@ -220,50 +220,65 @@ impl Ed2kTransferRuntime {
             mutations.check_commit_state()?;
             let hash = row.file_hash.parse::<emulebb_kad_proto::Ed2kHash>()?;
             let _stripe = eligibility.begin_mutation(&[hash.0])?;
-            let current = metadata
-                .upsert_transfer_manifest_reconciled(&row, |stored| {
+            let mut committed = false;
+            let token = row.token;
+            let publish = || -> Result<T> {
+                let current = metadata.upsert_transfer_manifest_reconciled(&row, |stored| {
                     check(&stored)?;
                     permit.publish(manifest_from_metadata(stored)?)
-                })
-                .map_err(|error| {
-                    if error.is::<emulebb_metadata::DownloadJobCommitUncertain>() {
-                        // Fence stale sharing authority before releasing the hash.
-                        dirty.store(true, Ordering::Release);
-                        failed.store(true, Ordering::Release);
-                        mutations.record_uncertain_commit();
-                        tracing::error!(%error, "download manifest commit outcome is uncertain");
-                        LocalMutationError::Unknown.into()
-                    } else {
-                        error
-                    }
                 })?;
-            #[cfg(test)]
-            if let Some((reached, release)) = publication_gate {
-                let _ = reached.send(());
-                let _ = release.recv();
+                committed = true;
+                #[cfg(test)]
+                if let Some((reached, release)) = publication_gate {
+                    let _ = reached.send(());
+                    let _ = release.recv();
+                }
+                let verdict = after_commit(&current);
+                let token = current.token;
+                let progress_bytes = manifest_progress_bytes(&current);
+                let mut cache = cache.blocking_lock();
+                let mut checkpoints = checkpoints.blocking_lock();
+                cache.insert_claimed(token.job_id, current, cache_claim);
+                checkpoints.insert_claimed(
+                    token,
+                    Ed2kManifestCheckpointState {
+                        revision,
+                        persisted_bytes_written: progress_bytes,
+                        last_persisted_at: Instant::now(),
+                        dirty_piece_indexes,
+                    },
+                    checkpoint_claim,
+                );
+                drop(checkpoints);
+                drop(cache);
+                if let Some(progress) = progress {
+                    progress(token.job_id);
+                }
+                Ok(verdict)
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(publish));
+            match result {
+                Ok(Ok(verdict)) => return Ok(verdict),
+                Ok(Err(error)) if error.is::<emulebb_metadata::DownloadJobCommitUncertain>() => {
+                    tracing::error!(%error, "download manifest commit outcome is uncertain");
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => tracing::error!(committed, "download manifest worker panicked"),
             }
-            let verdict = after_commit(&current);
-            let token = current.token;
-            let progress_bytes = manifest_progress_bytes(&current);
-            let mut cache = cache.blocking_lock();
-            let mut checkpoints = checkpoints.blocking_lock();
-            cache.insert_claimed(token.job_id, current, cache_claim);
-            checkpoints.insert_claimed(
-                token,
-                Ed2kManifestCheckpointState {
-                    revision,
-                    persisted_bytes_written: progress_bytes,
-                    last_persisted_at: Instant::now(),
-                    dirty_piece_indexes,
-                },
-                checkpoint_claim,
-            );
-            drop(checkpoints);
-            drop(cache);
-            if let Some(progress) = progress {
-                progress(token.job_id);
+
+            // Invalidate cached sharing authority before releasing the hash.
+            dirty.store(true, Ordering::Release);
+            failed.store(true, Ordering::Release);
+            if committed {
+                // Repopulate these projections from the committed rows on demand.
+                cache.blocking_lock().remove(&token.job_id);
+                checkpoints.blocking_lock().remove(&token);
+                mutations.record_publication_failure();
+                Err(LocalMutationError::Committed.into())
+            } else {
+                mutations.record_uncertain_commit();
+                Err(LocalMutationError::Unknown.into())
             }
-            Ok(verdict)
         })
         .await
         .context("ED2K manifest upsert task panicked")?

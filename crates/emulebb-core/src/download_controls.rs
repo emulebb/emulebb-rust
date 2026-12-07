@@ -306,15 +306,15 @@ impl DownloadControlContext {
             self.runtime.recheck_transfer(token).await
         }
         .await;
-        let uncertain = |error: &anyhow::Error| {
+        let persistence_fault = |error: &anyhow::Error| {
             matches!(
                 error.downcast_ref::<LocalMutationError>(),
-                Some(LocalMutationError::Unknown)
+                Some(LocalMutationError::Unknown | LocalMutationError::Committed)
             )
         };
-        // Retire the quiesced view even after an ordinary failure. An uncertain
-        // write instead leaves the profile faulted and performs no more writes.
-        let released = if checked.as_ref().is_err_and(uncertain) {
+        // Retire the quiesced view after an ordinary failure. A commit or
+        // publication fault ends this operation before any further write.
+        let released = if checked.as_ref().is_err_and(persistence_fault) {
             Ok(None)
         } else {
             self.runtime.release_download_job_execution(token).await
@@ -322,8 +322,8 @@ impl DownloadControlContext {
         drop(guard);
         self.events.changed(id);
         match released {
-            // An uncertain retirement must fault the owner even if the scan failed.
-            Err(error) if uncertain(&error) => {
+            // Preserve the durable outcome of retirement even if the scan failed.
+            Err(error) if persistence_fault(&error) => {
                 return Err(error);
             }
             result => {
