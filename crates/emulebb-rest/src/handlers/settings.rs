@@ -48,7 +48,11 @@ fn failure(error: anyhow::Error) -> Response {
 
 pub(crate) async fn settings(State(state): State<RestState>) -> Response {
     match state.core.settings().await {
-        Ok(reply) => response(reply),
+        Ok(reply) => {
+            let snapshot = reply.value();
+            let document = super::resource::settings_document(snapshot.data(), snapshot.revision());
+            super::resource::library_reply_json(&reply, &document)
+        }
         Err(error) => failure(error),
     }
 }

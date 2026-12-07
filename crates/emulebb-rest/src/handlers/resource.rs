@@ -78,21 +78,18 @@ pub(super) fn settings_item<T: Serialize>(
     data: T,
     revision: emulebb_settings::product::SettingsRevision,
 ) -> Response {
-    (
-        StatusCode::OK,
-        Json(Success {
-            data,
-            meta: PageMeta {
-                api_version: "v1",
-                next_cursor: None,
-                has_more: None,
-                settings_revision: Some(revision),
-                total: None,
-            },
-        }),
-    )
-        .into_response()
+    (StatusCode::OK, Json(settings_document(data, revision))).into_response()
 }
+
+pub(super) fn settings_document<T: Serialize>(
+    data: T,
+    revision: emulebb_settings::product::SettingsRevision,
+) -> Success<T> {
+    let mut document = item_document(data);
+    document.meta.settings_revision = Some(revision);
+    document
+}
+
 pub(super) fn page<T: Serialize>(data: T, next_cursor: Option<String>, has_more: bool) -> Response {
     (
         StatusCode::OK,

@@ -90,6 +90,66 @@ async fn settings_get_captures_complete_saved_effective_and_application_state() 
 }
 
 #[tokio::test]
+async fn settings_response_frames_hold_profile_capacity_until_final_drop() {
+    use http_body_util::BodyExt;
+
+    let (app, _, _, sql) = atomic_settings_router();
+    let (status, written) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"1","set":{"storage":{"incomingDirectory":"x".repeat(120_000)}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{written}");
+    assert_eq!(written["meta"]["settingsRevision"], "2");
+    let saved = saved_settings_row(&sql);
+    let request = || {
+        Request::builder()
+            .uri("/api/v1/settings")
+            .header("X-API-Key", "secret")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let mut retained = Vec::new();
+    let mut refused = false;
+    for _ in 0..96 {
+        let response = app.clone().oneshot(request()).await.unwrap();
+        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            let error: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(error["error"]["code"], "PERSISTENCE_BUSY");
+            refused = true;
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(frame.len() >= 120_000);
+        if retained.is_empty() {
+            let document: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(document["meta"]["settingsRevision"], "2");
+            assert_eq!(document["data"], written["data"]);
+        }
+        retained.push(frame.clone());
+        drop(frame);
+        drop(body);
+    }
+
+    assert!(!retained.is_empty());
+    assert!(
+        refused,
+        "queued Settings response frames must exhaust the profile quota"
+    );
+    drop(retained);
+
+    let (status, read) = atomic_settings_response(&app, "GET", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read["meta"]["settingsRevision"], "2");
+    assert_eq!(saved_settings_row(&sql), saved);
+}
+
+#[tokio::test]
 async fn settings_patch_saves_restart_values_and_applies_only_admitted_live_values() {
     let (app, core, database, _) = atomic_settings_router();
     let (status,updated)=atomic_settings_response(&app,"PATCH",json!({"expectedRevision":"1","set":{
