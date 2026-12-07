@@ -1030,16 +1030,27 @@ pub(crate) async fn run_root_io(
     result.map_err(|_| crate::persistence_owner::PersistenceError::Worker)?
 }
 
-async fn root_availability_snapshot(core: &EmulebbCore) -> anyhow::Result<HashMap<PathBuf, bool>> {
+struct RootAvailabilityObservation {
+    epoch: u64,
+    roots: HashMap<PathBuf, bool>,
+}
+
+async fn root_availability_snapshot(
+    core: &EmulebbCore,
+) -> anyhow::Result<RootAvailabilityObservation> {
+    let epoch = core.ed2k_transfers.root_observation_epoch().await;
     let roots = crate::shared_directories::root_descriptors(core).await?;
     let RootIoResult::Inspected(roots) = run_root_io(core, RootIoRequest::Inspect(roots)).await?
     else {
         unreachable!()
     };
-    Ok(roots
-        .into_iter()
-        .map(|(root, observed)| (root.path, observed))
-        .collect())
+    Ok(RootAvailabilityObservation {
+        epoch,
+        roots: roots
+            .into_iter()
+            .map(|(root, observed)| (root.path, observed))
+            .collect(),
+    })
 }
 
 /// Settle a metadata-owning root update before the profile lease is released.
@@ -1075,7 +1086,28 @@ async fn reconcile_root_availability(
     pending_rejoin: &mut HashMap<PathBuf, Option<(i64, i64)>>,
     allow_recovery_scan: bool,
 ) -> anyhow::Result<()> {
-    let current = root_availability_snapshot(core).await?;
+    let observation = root_availability_snapshot(core).await?;
+    apply_root_availability(
+        core,
+        observation,
+        previous,
+        pending_rejoin,
+        allow_recovery_scan,
+    )
+    .await
+}
+
+async fn apply_root_availability(
+    core: &EmulebbCore,
+    observation: RootAvailabilityObservation,
+    previous: &mut HashMap<PathBuf, bool>,
+    pending_rejoin: &mut HashMap<PathBuf, Option<(i64, i64)>>,
+    allow_recovery_scan: bool,
+) -> anyhow::Result<()> {
+    let RootAvailabilityObservation {
+        epoch,
+        roots: current,
+    } = observation;
     let changed = current
         .iter()
         .filter(|(path, accessible)| previous.get(*path) != Some(*accessible))
@@ -1086,96 +1118,69 @@ async fn reconcile_root_availability(
         .filter(|(_, accessible)| !**accessible)
         .map(|(path, _)| path.clone())
         .collect::<Vec<_>>();
-    if changed.is_empty() && missing.is_empty() && pending_rejoin.is_empty() {
+    if changed.is_empty()
+        && missing.is_empty()
+        && pending_rejoin.is_empty()
+        && !core.shared_root_unpublished.load(Ordering::Acquire)
+    {
         return Ok(());
     }
-    for (path, accessible) in &changed {
-        if *accessible {
-            pending_rejoin.insert(
-                path.clone(),
-                core.metadata_store.shared_root_scan_completion(path)?,
-            );
-        } else {
-            pending_rejoin.remove(path);
-        }
-    }
-    pending_rejoin.retain(|path, _| current.get(path) == Some(&true));
-    let mut withdrawn = false;
-    for root in &missing {
-        let root = root.clone();
-        let unpublished = Arc::clone(&core.shared_root_unpublished);
-        #[cfg(test)]
-        let gate = core.shared_root_sql_gate.lock().unwrap().take();
-        let root_mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
-        let mut slot = core.shared_root_sql.lock().await;
-        if core.lifecycle_state_name() != "running" {
-            return Err(crate::persistence_owner::PersistenceError::Closing.into());
-        }
-        if let Some(previous) = slot.as_mut() {
-            let result = previous.await;
-            slot.take();
-            match result {
-                Ok(Ok(RootSqlResult::Mutation(changed))) => withdrawn |= changed,
-                Ok(Ok(RootSqlResult::Descriptors(_))) => {}
-                Ok(Err(error)) => {
-                    core.shared_root_fault.store(true, Ordering::Release);
-                    return Err(error);
-                }
-                Err(error) => {
-                    core.shared_root_fault.store(true, Ordering::Release);
-                    return Err(error.into());
-                }
-            }
-        }
-        if core.lifecycle_state_name() != "running" {
-            return Err(crate::persistence_owner::PersistenceError::Closing.into());
-        }
-        let metadata = core.metadata_store.clone();
-        *slot = Some(tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if let Some((entered, release)) = gate {
-                let _ = entered.send(());
-                let _ = release.recv();
-            }
-            let _root_mutation = root_mutation;
-            let changed = metadata.set_shared_root_accessible(&root, false)?;
-            if changed {
-                unpublished.store(true, Ordering::Release);
-            }
-            Ok(RootSqlResult::Mutation(changed))
-        }));
-        let result = slot.as_mut().expect("root update is installed").await;
-        slot.take();
-        match result {
-            Ok(Ok(RootSqlResult::Mutation(changed))) => withdrawn |= changed,
-            Ok(Ok(RootSqlResult::Descriptors(_))) => unreachable!(),
-            Ok(Err(error)) => return Err(error),
-            Err(error) => {
-                core.shared_root_fault.store(true, Ordering::Release);
-                return Err(error.into());
-            }
-        }
-    }
+    let (publication_epoch, withdrawn) = if !core.ed2k_transfers.root_observation_is_current(epoch)
     {
+        (None, false)
+    } else if missing.is_empty() {
+        (Some(epoch), false)
+    } else {
+        withdraw_unavailable_roots(core, epoch, missing).await?
+    };
+    if let Some(publication_epoch) = publication_epoch {
         let mut state = core.state.lock().await;
-        for root in &mut state.shared_directories {
-            if let Some((_, accessible)) = changed.iter().find(|(path, _)| path == &root.path) {
-                root.accessible = *accessible;
-                root.shareable = *accessible;
+        // WHY: A retired root and its replacement can have the same native
+        // path. The cache update must not attach an older probe to the new ID.
+        if core
+            .ed2k_transfers
+            .root_observation_is_current(publication_epoch)
+        {
+            for root in &mut state.shared_directories {
+                if let Some((_, accessible)) = changed.iter().find(|(path, _)| path == &root.path) {
+                    root.accessible = *accessible;
+                    root.shareable = *accessible;
+                }
             }
         }
     }
-    if withdrawn {
+    if withdrawn || core.shared_root_unpublished.load(Ordering::Acquire) {
         core.ed2k_transfers
             .refresh_complete_shared_catalog()
             .await?;
         core.queue_ed2k_shared_catalog_publish();
         core.shared_root_unpublished.store(false, Ordering::Release);
     }
+    let Some(publication_epoch) = publication_epoch else {
+        return Ok(());
+    };
+    if !core
+        .ed2k_transfers
+        .root_observation_is_current(publication_epoch)
+    {
+        return Ok(());
+    }
+    let mut next_pending = pending_rejoin.clone();
+    for (path, accessible) in &changed {
+        if *accessible {
+            next_pending.insert(
+                path.clone(),
+                core.metadata_store.shared_root_scan_completion(path)?,
+            );
+        } else {
+            next_pending.remove(path);
+        }
+    }
+    next_pending.retain(|path, _| current.get(path) == Some(&true));
     let recovered = changed.iter().any(|(_, accessible)| *accessible);
     if !core.shared_reload_running.load(Ordering::Acquire) {
         let mut scanned = Vec::new();
-        for (path, baseline) in pending_rejoin.iter() {
+        for (path, baseline) in &next_pending {
             let completion = core.metadata_store.shared_root_scan_completion(path)?;
             if matches!(completion, Some((_, revision)) if revision > 0) && completion != *baseline
             {
@@ -1183,17 +1188,122 @@ async fn reconcile_root_availability(
             }
         }
         for path in scanned {
-            pending_rejoin.remove(&path);
+            next_pending.remove(&path);
         }
+    }
+    if !core
+        .ed2k_transfers
+        .root_observation_is_current(publication_epoch)
+    {
+        return Ok(());
     }
     if allow_recovery_scan
         && (recovered
-            || (!pending_rejoin.is_empty() && !core.shared_reload_running.load(Ordering::Acquire)))
+            || (!next_pending.is_empty() && !core.shared_reload_running.load(Ordering::Acquire)))
     {
         core.reload_shared_directories_detached().await?;
     }
+    *pending_rejoin = next_pending;
     *previous = current;
     Ok(())
+}
+
+async fn withdraw_unavailable_roots(
+    core: &EmulebbCore,
+    epoch: u64,
+    missing: Vec<PathBuf>,
+) -> anyhow::Result<(Option<u64>, bool)> {
+    let mut slot = core.shared_root_sql.lock().await;
+    if core.lifecycle_state_name() != "running" {
+        return Err(crate::persistence_owner::PersistenceError::Closing.into());
+    }
+    let mut previously_withdrawn = false;
+    if let Some(previous) = slot.as_mut() {
+        let result = previous.await;
+        slot.take();
+        match result {
+            Ok(Ok(RootSqlResult::Mutation(changed))) => previously_withdrawn = changed,
+            Ok(Ok(RootSqlResult::Descriptors(_))) => {}
+            Ok(Err(error)) => {
+                core.shared_root_fault.store(true, Ordering::Release);
+                return Err(error);
+            }
+            Err(error) => {
+                core.shared_root_fault.store(true, Ordering::Release);
+                return Err(error.into());
+            }
+        }
+    }
+    if core.lifecycle_state_name() != "running" {
+        return Err(crate::persistence_owner::PersistenceError::Closing.into());
+    }
+    // WHY: A retained no-op may still own clean-fence publication after its
+    // epoch advances. Settle that slot before taking the next observation.
+    let Some(root_mutation) = core
+        .ed2k_transfers
+        .begin_observed_root_mutation(epoch)
+        .await?
+    else {
+        return Ok((None, previously_withdrawn));
+    };
+    if core.lifecycle_state_name() != "running" {
+        let clean_epoch = root_mutation.finish();
+        drop(slot);
+        if let Some(epoch) = clean_epoch {
+            core.ed2k_transfers
+                .finish_scoped_root_publication(epoch)
+                .await;
+        }
+        return Err(crate::persistence_owner::PersistenceError::Closing.into());
+    }
+    let publication_epoch = root_mutation.completion_epoch();
+    let unpublished = Arc::clone(&core.shared_root_unpublished);
+    #[cfg(test)]
+    let gate = core.shared_root_sql_gate.lock().unwrap().take();
+    let metadata = core.metadata_store.clone();
+    let runtime = Arc::clone(&core.ed2k_transfers);
+    let fault = Arc::clone(&core.shared_root_fault);
+    *slot = Some(tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            #[cfg(test)]
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            let changed = metadata.set_shared_roots_accessible(missing, false)?;
+            if changed {
+                unpublished.store(true, Ordering::Release);
+            }
+            Ok((changed, root_mutation.finish()))
+        })
+        .await;
+        let (changed, clean_epoch) = match result {
+            Ok(result) => result?,
+            Err(error) => {
+                fault.store(true, Ordering::Release);
+                return Err(error.into());
+            }
+        };
+        // WHY: No targets changed. Clear an otherwise clean fence even if
+        // the health waiter was cancelled after admitting this SQL batch.
+        if !changed && let Some(clean_epoch) = clean_epoch {
+            runtime.finish_scoped_root_publication(clean_epoch).await;
+        }
+        Ok(RootSqlResult::Mutation(changed))
+    }));
+    let result = slot.as_mut().expect("root update is installed").await;
+    slot.take();
+    match result {
+        Ok(Ok(RootSqlResult::Mutation(changed))) => {
+            Ok((Some(publication_epoch), changed || previously_withdrawn))
+        }
+        Ok(Ok(RootSqlResult::Descriptors(_))) => unreachable!(),
+        Ok(Err(error)) => return Err(error),
+        Err(error) => {
+            core.shared_root_fault.store(true, Ordering::Release);
+            return Err(error.into());
+        }
+    }
 }
 
 async fn run_targeted_rehash_attempts<F, Fut>(
@@ -2327,7 +2437,7 @@ mod tests {
             );
         }
 
-        let mut availability = root_availability_snapshot(&core).await.unwrap();
+        let mut availability = root_availability_snapshot(&core).await.unwrap().roots;
         assert_eq!(availability.len(), 2);
         assert!(availability.values().all(|accessible| *accessible));
         std::fs::remove_dir(&native).unwrap();
@@ -2613,7 +2723,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(observed.values().any(|accessible| *accessible));
+        assert!(observed.roots.values().any(|accessible| *accessible));
     }
 
     #[tokio::test]
@@ -3646,6 +3756,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn availability_probe_cannot_withdraw_a_replacement_root() {
+        let base = crate::unique_runtime_dir("root-health-incarnation");
+        let incoming = base.join("incoming");
+        let first_path = base.join("first");
+        let second_path = base.join("second");
+        let first_offline = base.join("first-offline");
+        let second_offline = base.join("second-offline");
+        for dir in [&incoming, &first_path, &second_path] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap()
+                .with_incoming_dir(incoming);
+        let reload = core.shared_reload_gate.lock().await;
+        let original = core
+            .create_library_root(first_path.to_str().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = core
+            .create_library_root(second_path.to_str().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::rename(&first_path, &first_offline).unwrap();
+        let stale = root_availability_snapshot(&core).await.unwrap();
+        assert_eq!(stale.roots.get(&original.path), Some(&false));
+
+        std::fs::rename(&first_offline, &first_path).unwrap();
+        assert!(matches!(
+            core.delete_library_root(original.id).await.unwrap(),
+            emulebb_metadata::MetadataLibraryRootDelete::Deleted(_)
+        ));
+        let replacement = core
+            .create_library_root(first_path.to_str().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(replacement.id, original.id);
+        assert_eq!(replacement.path, original.path);
+        for (dir, payload) in [(&first_path, b"first"), (&second_path, b"other")] {
+            let file = dir.join("sample.bin");
+            std::fs::write(&file, payload).unwrap();
+            auto_share_monitored_path(&core, &file).await;
+        }
+        assert_eq!(core.shares().await.len(), 2);
+        let mut previous = root_availability_snapshot(&core).await.unwrap().roots;
+        let previous_before_stale = previous.clone();
+        let mut pending = HashMap::new();
+        apply_root_availability(&core, stale, &mut previous, &mut pending, false)
+            .await
+            .unwrap();
+        assert_eq!(previous, previous_before_stale);
+        assert!(pending.is_empty());
+        assert_eq!(core.shares().await.len(), 2);
+        assert!(
+            core.metadata_store
+                .library_root(original.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            core.metadata_store
+                .library_root(replacement.id)
+                .unwrap()
+                .unwrap()
+                .accessible
+        );
+        assert!(
+            core.state
+                .lock()
+                .await
+                .shared_directories
+                .iter()
+                .any(|root| root.path == replacement.path && root.accessible)
+        );
+
+        std::fs::rename(&first_path, &first_offline).unwrap();
+        std::fs::rename(&second_path, &second_offline).unwrap();
+        reconcile_root_availability(&core, &mut previous, &mut pending, false)
+            .await
+            .unwrap();
+        for root in [&replacement, &second] {
+            assert_eq!(previous.get(&root.path), Some(&false));
+            assert!(
+                !core
+                    .metadata_store
+                    .library_root(root.id)
+                    .unwrap()
+                    .unwrap()
+                    .accessible
+            );
+        }
+        assert!(core.shares().await.is_empty());
+        reconcile_root_availability(&core, &mut previous, &mut pending, false)
+            .await
+            .unwrap();
+        let clean_epoch = core
+            .ed2k_transfers
+            .begin_category_root_mutation()
+            .await
+            .unwrap()
+            .finish()
+            .expect("an unchanged withdrawal must leave an otherwise clean catalog");
+        core.ed2k_transfers
+            .finish_scoped_root_publication(clean_epoch)
+            .await;
+        drop(reload);
+        core.drain_persistence().await.unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
     async fn unavailable_root_withdraws_and_rejoins_after_reload() {
         let parent = std::env::temp_dir().join(format!(
             "emulebb-monitor-root-health-{}-{}",
@@ -3663,7 +3887,7 @@ mod tests {
         configure_test_shared_root(&core, &root).await;
         auto_share_monitored_path(&core, &source).await;
         let hash = core.shares().await[0].hash.clone();
-        let mut availability = root_availability_snapshot(&core).await.unwrap();
+        let mut availability = root_availability_snapshot(&core).await.unwrap().roots;
         let mut pending_rejoin = HashMap::new();
 
         std::fs::rename(&root, &offline).unwrap();

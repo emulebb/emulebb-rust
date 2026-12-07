@@ -30,13 +30,19 @@ enum CatalogRepair {
 pub struct CategoryRootMutation {
     epoch: Arc<std::sync::atomic::AtomicU64>,
     ready: Arc<tokio::sync::Notify>,
-    clean_epoch: Option<u64>,
+    completion_epoch: u64,
+    owns_clean_fence: bool,
 }
 impl CategoryRootMutation {
+    /// Stable epoch reached when this mutation ends.
+    pub fn completion_epoch(&self) -> u64 {
+        self.completion_epoch
+    }
+
     /// A scoped reconciliation may clear safety only if no earlier root work
     /// was pending and no later root transaction changes this epoch.
     pub fn finish(self) -> Option<u64> {
-        self.clean_epoch
+        self.owns_clean_fence.then_some(self.completion_epoch)
     }
 }
 impl Drop for CategoryRootMutation {
@@ -133,6 +139,11 @@ impl Ed2kTransferRuntime {
         self.stable_category_root_epoch().await
     }
 
+    /// Check an observed stable epoch without waiting for an in-flight mutation.
+    pub fn root_observation_is_current(&self, epoch: u64) -> bool {
+        epoch.is_multiple_of(2) && self.category_root_epoch.load(Ordering::Acquire) == epoch
+    }
+
     /// Withdraw one monitored path through the tracked SQL/publication unit.
     pub async fn withdraw_monitored_shared_path(
         &self,
@@ -188,23 +199,34 @@ impl Ed2kTransferRuntime {
     pub async fn begin_category_root_mutation(&self) -> anyhow::Result<CategoryRootMutation> {
         loop {
             let epoch = self.stable_category_root_epoch().await;
-            // Serialize the transition with the final epoch check and catalog write.
-            let _catalog = self.shared_catalog.write().await;
-            if self.category_root_epoch.load(Ordering::Acquire) != epoch {
-                continue;
+            if let Some(mutation) = self.begin_observed_root_mutation(epoch).await? {
+                return Ok(mutation);
             }
-            let next = epoch
-                .checked_add(2)
-                .ok_or_else(|| anyhow::anyhow!("category root generation is exhausted"))?
-                - 1;
-            self.category_root_epoch.store(next, Ordering::Release);
-            let previously_dirty = self.category_root_dirty.swap(true, Ordering::AcqRel);
-            return Ok(CategoryRootMutation {
-                epoch: Arc::clone(&self.category_root_epoch),
-                ready: Arc::clone(&self.category_root_epoch_ready),
-                clean_epoch: (!previously_dirty).then_some(next + 1),
-            });
         }
+    }
+
+    /// Begin publication of a filesystem observation only at its original root epoch.
+    pub async fn begin_observed_root_mutation(
+        &self,
+        epoch: u64,
+    ) -> anyhow::Result<Option<CategoryRootMutation>> {
+        // Serialize the transition with the final epoch check and catalog write.
+        let _catalog = self.shared_catalog.write().await;
+        if !self.root_observation_is_current(epoch) {
+            return Ok(None);
+        }
+        let completion_epoch = epoch
+            .checked_add(2)
+            .ok_or_else(|| anyhow::anyhow!("category root generation is exhausted"))?;
+        self.category_root_epoch
+            .store(completion_epoch - 1, Ordering::Release);
+        let previously_dirty = self.category_root_dirty.swap(true, Ordering::AcqRel);
+        Ok(Some(CategoryRootMutation {
+            epoch: Arc::clone(&self.category_root_epoch),
+            ready: Arc::clone(&self.category_root_epoch_ready),
+            completion_epoch,
+            owns_clean_fence: !previously_dirty,
+        }))
     }
 
     /// Clear a scoped root fence only after its publication and only at its epoch.

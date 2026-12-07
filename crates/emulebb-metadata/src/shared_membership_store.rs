@@ -818,35 +818,45 @@ impl MetadataStore {
 
     /// Withdraw a root immediately without losing cached path/hash identities.
     pub fn set_shared_root_accessible(&self, root: &Path, accessible: bool) -> Result<bool> {
-        let native = NativePath::from(root);
+        self.set_shared_roots_accessible([root], accessible)
+    }
+
+    /// Apply one availability observation atomically to its active root paths.
+    pub fn set_shared_roots_accessible(
+        &self,
+        roots: impl IntoIterator<Item = impl AsRef<Path>>,
+        accessible: bool,
+    ) -> Result<bool> {
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE shared_directory_roots SET accessible = ?3
-             WHERE path_id = (SELECT id FROM local_paths WHERE platform = ?1 AND native_path = ?2)
-               AND enabled = 1 AND deleted_at_s IS NULL AND accessible != ?3",
-            params![
-                NativePath::platform(),
-                native.storage_bytes(),
-                i64::from(accessible)
-            ],
-        )?;
-        let removed = if accessible {
-            0
-        } else {
-            tx.execute(
-                "UPDATE shared_file_memberships SET removed_at_s = ?3
-                 WHERE root_id = (
-                     SELECT shared_directory_roots.id FROM shared_directory_roots
-                     JOIN local_paths ON local_paths.id = shared_directory_roots.path_id
-                     WHERE local_paths.platform = ?1 AND local_paths.native_path = ?2
-                       AND shared_directory_roots.enabled = 1 AND shared_directory_roots.deleted_at_s IS NULL
-                 ) AND removed_at_s IS NULL",
-                params![NativePath::platform(), native.storage_bytes(), unix_s()],
-            )?
-        };
+        let mut any_changed = false;
+        let removed_at = unix_s();
+        for root in roots {
+            let native_path = NativePath::from(root.as_ref()).storage_bytes();
+            let changed = tx.execute(
+                "UPDATE shared_directory_roots SET accessible = ?3
+                 WHERE path_id = (SELECT id FROM local_paths WHERE platform = ?1 AND native_path = ?2)
+                   AND enabled = 1 AND deleted_at_s IS NULL AND accessible != ?3",
+                params![NativePath::platform(), native_path, i64::from(accessible)],
+            )?;
+            let removed = if accessible {
+                0
+            } else {
+                tx.execute(
+                    "UPDATE shared_file_memberships SET removed_at_s = ?3
+                     WHERE root_id = (
+                         SELECT shared_directory_roots.id FROM shared_directory_roots
+                         JOIN local_paths ON local_paths.id = shared_directory_roots.path_id
+                         WHERE local_paths.platform = ?1 AND local_paths.native_path = ?2
+                           AND shared_directory_roots.enabled = 1 AND shared_directory_roots.deleted_at_s IS NULL
+                     ) AND removed_at_s IS NULL",
+                    params![NativePath::platform(), native_path, removed_at],
+                )?
+            };
+            any_changed |= changed != 0 || removed != 0;
+        }
         tx.commit()?;
-        Ok(changed != 0 || removed != 0)
+        Ok(any_changed)
     }
 
     /// Count distinct complete files eligible by persisted root membership.
