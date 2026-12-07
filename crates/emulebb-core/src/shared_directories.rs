@@ -820,7 +820,7 @@ fn collect_shared_directory_files_with_policy(
     policy: &SharedFileIgnorePolicy,
     strict: bool,
 ) -> Result<usize> {
-    let disk_key = scanned_disk_keys(root);
+    let mut disk_key = scanned_disk_keys(root);
     // Operator-facing shared-directory boundary: walk the root through the
     // long-path helper so a shared tree deeper than the legacy MAX_PATH (260)
     // limit is still enumerated. The verbatim root flows into every entry path
@@ -896,7 +896,7 @@ fn collect_initial_publish_candidates(
     output: &mut Vec<ScannedSharedFile>,
     policy: &SharedFileIgnorePolicy,
 ) -> Result<usize> {
-    let disk_key = scanned_disk_keys(root);
+    let mut disk_key = scanned_disk_keys(root);
     let root = long_path(root);
     let root = root.as_path();
     let skipped_intake_count = Cell::new(0usize);
@@ -1277,13 +1277,13 @@ struct ScannedRootSnapshot {
 pub(crate) struct ScannedSharedFile {
     path: PathBuf,
     key: PathBuf,
-    disk_key: String,
+    disk_key: Arc<str>,
     file_size: u64,
     source_fingerprint: Option<NativeFileFingerprint>,
 }
 
 impl ScannedSharedFile {
-    fn from_scan(path: PathBuf, metadata: &std::fs::Metadata, disk_key: String) -> Self {
+    fn from_scan(path: PathBuf, metadata: &std::fs::Metadata, disk_key: Arc<str>) -> Self {
         let (key, file_size, source_fingerprint) =
             Ed2kTransferRuntime::scanned_source_identity_from_metadata(&path, metadata);
         Self {
@@ -1387,8 +1387,8 @@ struct ReloadHashTarget {
     id: String,
     /// Stable order inside the latest reload plan.
     order: usize,
-    /// Physical disk key used by the per-disk hashing workers.
-    disk_key: String,
+    /// Backing storage key used to group hashing progress.
+    disk_key: Arc<str>,
     /// The scanned file to (re)hash via `share_local_file`.
     path: PathBuf,
     /// Why this path needs hashing in the latest incremental plan.
@@ -1536,7 +1536,7 @@ fn target_name(path: &Path) -> String {
 fn reload_hash_target(
     path: PathBuf,
     key: PathBuf,
-    disk_key: String,
+    disk_key: Arc<str>,
     file_size: u64,
     source_fingerprint: Option<NativeFileFingerprint>,
     reason: &str,
@@ -1778,7 +1778,7 @@ fn refresh_reload_rates(progress: &mut SharedDirectoryReloadProgress, now: Insta
 fn target_to_queued_file(target: &ReloadHashTarget) -> SharedDirectoryHashQueuedFile {
     SharedDirectoryHashQueuedFile {
         id: target.id.clone(),
-        disk_key: target.disk_key.clone(),
+        disk_key: target.disk_key.to_string(),
         path: display_path(&target.path),
         name: target_name(&target.path),
         size_bytes: target.file_size,
@@ -1799,11 +1799,11 @@ fn record_hash_queue(core: &EmulebbCore, targets: &[ReloadHashTarget]) {
     let mut disks = targets
         .iter()
         .fold(
-            HashMap::<String, SharedDirectoryHashDiskProgress>::new(),
+            HashMap::<&str, SharedDirectoryHashDiskProgress>::new(),
             |mut disks, target| {
-                let entry = disks.entry(target.disk_key.clone()).or_insert_with(|| {
+                let entry = disks.entry(target.disk_key.as_ref()).or_insert_with(|| {
                     SharedDirectoryHashDiskProgress {
-                        disk_key: target.disk_key.clone(),
+                        disk_key: target.disk_key.to_string(),
                         planned_count: 0,
                         active_count: 0,
                         completed_count: 0,
@@ -1860,7 +1860,7 @@ fn record_hash_target_started(core: &EmulebbCore, target: &ReloadHashTarget) {
         diagnostics.upcoming.retain(|queued| queued.id != target.id);
         diagnostics.active.push(SharedDirectoryHashActiveFile {
             id: target.id.clone(),
-            disk_key: target.disk_key.clone(),
+            disk_key: target.disk_key.to_string(),
             path: display_path(&target.path),
             name: target_name(&target.path),
             size_bytes: target.file_size,
@@ -1879,7 +1879,7 @@ fn record_hash_target_started(core: &EmulebbCore, target: &ReloadHashTarget) {
         if let Some(disk) = diagnostics
             .disks
             .iter_mut()
-            .find(|disk| disk.disk_key == target.disk_key)
+            .find(|disk| disk.disk_key == target.disk_key.as_ref())
         {
             disk.active_count += 1;
             disk.queued_count = disk.queued_count.saturating_sub(1);
@@ -1971,7 +1971,7 @@ fn record_hash_target_finished(
         if let Some(disk) = diagnostics
             .disks
             .iter_mut()
-            .find(|disk| disk.disk_key == target.disk_key)
+            .find(|disk| disk.disk_key == target.disk_key.as_ref())
         {
             disk.active_count = disk.active_count.saturating_sub(1);
             if hash.is_some() {
@@ -2007,7 +2007,7 @@ fn record_hash_target_finished(
             0,
             SharedDirectoryHashRecentFile {
                 id: target.id.clone(),
-                disk_key: target.disk_key.clone(),
+                disk_key: target.disk_key.to_string(),
                 path: display_path(&target.path),
                 name: target_name(&target.path),
                 size_bytes: target.file_size,

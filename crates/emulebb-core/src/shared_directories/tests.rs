@@ -501,7 +501,7 @@ async fn nested_unix_device_gets_its_own_hash_progress_under_one_root() {
         .into_iter()
         .map(|(path, device)| {
             let metadata = fs::metadata(&path).unwrap();
-            ScannedSharedFile::from_scan(path, &metadata, unix_device_key(device))
+            ScannedSharedFile::from_scan(path, &metadata, unix_device_key(device).into())
         })
         .collect();
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
@@ -1159,7 +1159,7 @@ async fn incremental_reload_reuses_unchanged_coarse_timestamp() {
         vec![ScannedSharedFile {
             path: source.clone(),
             key: long_path(&source),
-            disk_key: "disk:test".to_string(),
+            disk_key: "disk:test".into(),
             file_size,
             source_fingerprint: Some(coarse_fingerprint),
         }],
@@ -1202,7 +1202,7 @@ async fn incremental_reload_reuses_windows_whole_second_timestamp_with_change_ti
         vec![ScannedSharedFile {
             path: source.clone(),
             key: long_path(&source),
-            disk_key: "disk:test".to_string(),
+            disk_key: "disk:test".into(),
             file_size,
             source_fingerprint: Some(fingerprint),
         }],
@@ -2051,7 +2051,7 @@ fn initial_publish_cohort_is_small_first_and_bounded() {
         .map(|sequence| ScannedSharedFile {
             path: PathBuf::from(format!("file-{sequence:03}.bin")),
             key: format!("key-{sequence:03}").into(),
-            disk_key: "disk:test".to_string(),
+            disk_key: "disk:test".into(),
             file_size: u64::try_from(sequence + 1).unwrap(),
             source_fingerprint: None,
         })
@@ -2067,21 +2067,21 @@ fn initial_publish_cohort_is_small_first_and_bounded() {
         ScannedSharedFile {
             path: PathBuf::from("smallest.bin"),
             key: "smallest".into(),
-            disk_key: "disk:test".to_string(),
+            disk_key: "disk:test".into(),
             file_size: INITIAL_PUBLISH_COHORT_BYTE_LIMIT / 2,
             source_fingerprint: None,
         },
         ScannedSharedFile {
             path: PathBuf::from("second.bin"),
             key: "second".into(),
-            disk_key: "disk:test".to_string(),
+            disk_key: "disk:test".into(),
             file_size: INITIAL_PUBLISH_COHORT_BYTE_LIMIT / 2,
             source_fingerprint: None,
         },
         ScannedSharedFile {
             path: PathBuf::from("over-budget.bin"),
             key: "over-budget".into(),
-            disk_key: "disk:test".to_string(),
+            disk_key: "disk:test".into(),
             file_size: INITIAL_PUBLISH_COHORT_BYTE_LIMIT,
             source_fingerprint: None,
         },

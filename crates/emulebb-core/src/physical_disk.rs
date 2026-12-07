@@ -9,6 +9,7 @@
 //! partitions or virtual volumes can share underlying hardware.
 
 use std::path::Path;
+use std::sync::Arc;
 
 /// Stable key for the filesystem volume containing an existing probe directory.
 /// Distinct volumes on one physical disk remain distinct because their
@@ -54,20 +55,27 @@ pub(crate) fn unix_device_key(device_id: u64) -> String {
 
 /// Attribute scanned files using the walk's existing metadata on Unix.
 /// Resolve a root key once on other platforms.
-pub(crate) fn scanned_disk_keys(root: &Path) -> impl Fn(&std::fs::Metadata) -> String {
+pub(crate) fn scanned_disk_keys(root: &Path) -> impl FnMut(&std::fs::Metadata) -> Arc<str> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let _ = root;
         // WHY: a recursive walk can cross a real mount without following symlinks.
-        |metadata: &std::fs::Metadata| unix_device_key(metadata.dev())
+        let mut keys = std::collections::HashMap::<u64, Arc<str>>::new();
+        move |metadata: &std::fs::Metadata| {
+            let device = metadata.dev();
+            Arc::clone(
+                keys.entry(device)
+                    .or_insert_with(|| unix_device_key(device).into()),
+            )
+        }
     }
     #[cfg(not(unix))]
     {
         // Windows marks native folder mounts as symlink-like reparse points.
         // The walk skips these descendants and can follow an explicit root.
-        let key = physical_disk_key(root);
-        move |_: &std::fs::Metadata| key.clone()
+        let key: Arc<str> = physical_disk_key(root).into();
+        move |_: &std::fs::Metadata| Arc::clone(&key)
     }
 }
 
@@ -281,6 +289,16 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[test]
+    fn scanned_files_on_one_device_reuse_the_key_backing() {
+        let root = std::env::temp_dir();
+        let metadata = root.metadata().unwrap();
+        let mut disk_key = scanned_disk_keys(&root);
+        let first = disk_key(&metadata);
+        let second = disk_key(&metadata);
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
     #[cfg(not(unix))]
     #[test]
     fn key_is_stable_and_non_empty() {
@@ -306,11 +324,11 @@ mod tests {
             .join(format!("emulebb-uncreated-{}", uuid::Uuid::new_v4()))
             .join("nested");
         assert_eq!(
-            scanned_disk_keys(&future)(&metadata),
+            scanned_disk_keys(&future)(&metadata).as_ref(),
             format!("dev:{}", metadata.dev())
         );
         assert_eq!(
-            scanned_disk_keys(&root)(&metadata),
+            scanned_disk_keys(&root)(&metadata).as_ref(),
             native_volume_key(&root)
         );
     }
