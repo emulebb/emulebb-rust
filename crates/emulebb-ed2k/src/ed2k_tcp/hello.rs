@@ -709,6 +709,16 @@ fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<Decoded
         &cursor[6..],
         emule_version_tag,
     );
+    // aMule's IsBadUserHash treats a hash with only software-marker bytes
+    // as anonymous. Keep the raw bytes for software detection above.
+    if identity
+        .user_hash
+        .iter()
+        .enumerate()
+        .all(|(index, byte)| matches!(index, 5 | 14) || *byte == 0)
+    {
+        identity.user_hash = [0; 16];
+    }
     Ok(DecodedHelloProfile {
         identity,
         kad_version,

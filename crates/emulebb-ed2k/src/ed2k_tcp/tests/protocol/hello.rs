@@ -576,6 +576,32 @@ fn legacy_upload_classification_uses_hello_identity_evidence() {
 }
 
 #[test]
+fn marker_only_hello_hash_is_anonymous_but_preserves_software_markers() {
+    use crate::ed2k_tcp::{CT_NAME, TAGTYPE_STR1};
+
+    let name = [TAGTYPE_STR1 | 0x80, CT_NAME, b'a'];
+    let mut answer = hello_answer_payload_with_raw_tags(1, &name);
+    answer[..16].fill(0);
+    answer[5] = 14;
+    answer[14] = 111;
+
+    let mut request = vec![16];
+    request.extend_from_slice(&answer);
+    for profile in [
+        decode_hello_profile(&request).unwrap(),
+        decode_hello_answer_profile(&answer).unwrap(),
+    ] {
+        assert_eq!(profile.identity.user_hash, [0; 16]);
+        assert!(profile.stock_software.has_emule_hash());
+    }
+
+    answer[0] = 0x42;
+    let real_identity = decode_hello_answer_profile(&answer).unwrap();
+    assert_eq!(real_identity.identity.user_hash.as_slice(), &answer[..16]);
+    assert!(real_identity.stock_software.has_emule_hash());
+}
+
+#[test]
 fn legacy_info_before_hello_answer_preserves_extended_request_negotiation() {
     use crate::ed2k_tcp::{ET_COMPRESSION, ET_EXTENDEDREQUEST, hello::ExtendedRequestNegotiation};
 
