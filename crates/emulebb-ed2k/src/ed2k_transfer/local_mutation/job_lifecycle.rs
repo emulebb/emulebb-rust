@@ -487,7 +487,7 @@ mod tests {
                 display_name: "removed.bin".into(),
                 expected_size_bytes: Some(16),
                 category_id: None,
-                intent: DownloadIntent::Started,
+                intent: emulebb_metadata::DownloadIntent::Started,
                 piece_size: transfer::ED2K_PART_SIZE,
             })
             .unwrap()
