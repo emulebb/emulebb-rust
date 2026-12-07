@@ -50,7 +50,8 @@ async fn remembered_source_plaintext_fallback_preserves_single_endpoint_hint() {
         .await
         .unwrap()
         .map(|page| {
-            page.into_iter()
+            page.sources
+                .into_iter()
                 .map(|entry| entry.source)
                 .collect::<Vec<_>>()
         });
@@ -111,7 +112,8 @@ async fn remembered_source_late_user_hash_upgrades_endpoint_hint() {
         .await
         .unwrap()
         .map(|page| {
-            page.into_iter()
+            page.sources
+                .into_iter()
                 .map(|entry| entry.source)
                 .collect::<Vec<_>>()
         });
@@ -169,7 +171,8 @@ async fn protocol_drop_removes_only_the_exact_remembered_source() {
         .await
         .unwrap()
         .map(|page| {
-            page.into_iter()
+            page.sources
+                .into_iter()
                 .map(|entry| entry.source)
                 .collect::<Vec<_>>()
         });
@@ -216,7 +219,8 @@ async fn remembered_source_roundtrips_every_crypt_bit_combination() {
         .await
         .unwrap()
         .map(|page| {
-            page.into_iter()
+            page.sources
+                .into_iter()
                 .map(|entry| entry.source)
                 .collect::<Vec<_>>()
         });
@@ -293,7 +297,8 @@ async fn source_file_description_matches_identity_and_survives_rediscovery_and_r
         .await
         .unwrap()
         .map(|page| {
-            page.into_iter()
+            page.sources
+                .into_iter()
                 .map(|entry| entry.source)
                 .collect::<Vec<_>>()
         });
@@ -309,7 +314,8 @@ async fn source_file_description_matches_identity_and_survives_rediscovery_and_r
         .await
         .unwrap()
         .map(|page| {
-            page.into_iter()
+            page.sources
+                .into_iter()
                 .map(|entry| entry.source)
                 .collect::<Vec<_>>()
         });

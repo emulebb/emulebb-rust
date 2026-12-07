@@ -65,7 +65,7 @@ pub use download_peer_store::{
     MetadataDownloadCommentPage, MetadataDownloadInitialPeers, MetadataDownloadNameEntry,
     MetadataDownloadPeerChange, MetadataDownloadPeerDelta, MetadataDownloadScarcityQuery,
     MetadataDownloadSourceAvailability, MetadataDownloadSourceEndpoint,
-    MetadataDownloadSourceEntry, MetadataDownloadSourceRoute,
+    MetadataDownloadSourceEntry, MetadataDownloadSourcePage, MetadataDownloadSourceRoute,
 };
 mod identity_model;
 mod identity_store;

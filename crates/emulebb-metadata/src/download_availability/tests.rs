@@ -392,7 +392,10 @@ fn admission_evidence_is_atomic_for_stopped_jobs_and_duplicates_are_unchanged() 
         .unwrap()
         .job;
     assert_eq!(job.intent, DownloadIntent::Stopped);
-    let rows = store.download_job_sources_after(job.token, 0, 10).unwrap();
+    let rows = store
+        .download_job_sources_after(job.token, 0, 10)
+        .unwrap()
+        .sources;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].source.ip, "192.0.2.1");
     assert_eq!(rows[0].reported_file_names.len(), 1);
@@ -417,7 +420,10 @@ fn admission_evidence_is_atomic_for_stopped_jobs_and_duplicates_are_unchanged() 
         hashes.iter().map(hex::encode).collect::<Vec<_>>()
     );
     assert_eq!(
-        store.download_job_sources_after(job.token, 0, 10).unwrap()[0]
+        store
+            .download_job_sources_after(job.token, 0, 10)
+            .unwrap()
+            .sources[0]
             .reported_file_names
             .len(),
         1

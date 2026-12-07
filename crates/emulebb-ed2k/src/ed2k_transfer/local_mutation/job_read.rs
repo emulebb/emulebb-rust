@@ -83,7 +83,7 @@ pub(in crate::ed2k_transfer) enum JobReadResult {
     LibraryLocations(Option<RetainedRead<emulebb_metadata::MetadataLibraryLocationPage>>),
     Scheduling(Option<transfer::DownloadSchedulingState>),
     Execution(Option<transfer::ResidentManifest>),
-    Sources(RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceEntry>>),
+    Sources(RetainedRead<emulebb_metadata::MetadataDownloadSourcePage>),
     SourceAvailability(RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceAvailability>>),
     UsefulSources(Vec<u8>),
     SourceScarcity(bool),
@@ -1012,7 +1012,7 @@ impl transfer::Ed2kTransferRuntime {
         token: emulebb_metadata::JobToken,
         after: i64,
         limit: usize,
-    ) -> Result<RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceEntry>>> {
+    ) -> Result<RetainedRead<emulebb_metadata::MetadataDownloadSourcePage>> {
         let JobReadResult::Sources(page) = self
             .read_job_metadata(JobRead::Sources(token, after, limit))
             .await?

@@ -736,10 +736,11 @@ async fn passive_kad_source_memory_only_persists_supported_direct_routes() {
     )
     .await;
 
-    let sources = transfer_runtime
+    let source_page = transfer_runtime
         .download_sources_after(token, 0, 16)
         .await
         .unwrap();
+    let sources = &source_page.sources;
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].source.ip, "198.51.100.22");
     assert_eq!(sources[0].source.tcp_port, 4662);

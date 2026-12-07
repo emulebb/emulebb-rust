@@ -371,6 +371,7 @@ async fn queued_peer_waits_past_read_timeout_for_late_accept_upload() {
         .await
         .unwrap();
     let source = sources
+        .sources
         .iter()
         .map(|entry| &entry.source)
         .find(|source| source.user_hash.as_deref() == Some(hex::encode([0x42; 16]).as_str()))

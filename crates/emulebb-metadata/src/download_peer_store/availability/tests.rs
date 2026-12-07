@@ -35,7 +35,10 @@ fn anonymous_peer_status_retains_endpoint_hints_without_counting_as_a_reporter()
         source.user_hash = user_hash;
         store.apply_download_peer_delta(job.token, &input).unwrap();
     }
-    let sources = store.download_job_sources_after(job.token, 0, 2).unwrap();
+    let sources = store
+        .download_job_sources_after(job.token, 0, 2)
+        .unwrap()
+        .sources;
     assert_eq!(sources.len(), 2);
     assert!(sources.iter().all(|entry| entry.source.user_hash.is_none()));
     assert_eq!(

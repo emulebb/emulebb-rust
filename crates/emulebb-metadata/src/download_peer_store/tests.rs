@@ -54,10 +54,12 @@ fn discovery_source_is_job_scoped_and_survives_later_route_information() {
     let reopened = MetadataStore::open(&path).unwrap();
     let first_rows = reopened
         .download_job_sources_after(first.token, 0, 10)
-        .unwrap();
+        .unwrap()
+        .sources;
     let second_rows = reopened
         .download_job_sources_after(second.token, 0, 10)
-        .unwrap();
+        .unwrap()
+        .sources;
     assert_eq!(first_rows.len(), 1);
     assert_eq!(second_rows.len(), 1);
     assert_eq!(
@@ -135,7 +137,8 @@ fn server_low_id_rows_are_scoped_by_server_and_keep_the_latest_port() {
     assert_eq!(callbacks[1].tcp_port, 4662);
     let rows = store
         .download_job_sources_after(current.token, 0, 10)
-        .unwrap();
+        .unwrap()
+        .sources;
     assert!(
         rows.iter()
             .all(|row| row.discovery_source == Some(DownloadDiscoverySource::ServerTcp))
@@ -354,6 +357,7 @@ fn peer_deltas_preserve_chosen_name_and_verified_checkpoint_cannot_replay_old_na
         store
             .download_job_sources_after(stopped.token, 0, 256)
             .unwrap()
+            .sources
             .len(),
         1
     );
@@ -380,7 +384,10 @@ fn placeholder_source_hashes_keep_endpoint_names_and_preserve_a_later_identity()
             )
             .unwrap();
     }
-    let rows = store.download_job_sources_after(job.token, 0, 2).unwrap();
+    let rows = store
+        .download_job_sources_after(job.token, 0, 2)
+        .unwrap()
+        .sources;
     assert_eq!(rows.len(), 2);
     for (entry, name) in rows.iter().zip(["First.bin", "Second.bin"]) {
         assert!(entry.source.user_hash.is_none());
@@ -402,7 +409,10 @@ fn placeholder_source_hashes_keep_endpoint_names_and_preserve_a_later_identity()
             )
             .unwrap();
     }
-    let rows = store.download_job_sources_after(job.token, 0, 2).unwrap();
+    let rows = store
+        .download_job_sources_after(job.token, 0, 2)
+        .unwrap()
+        .sources;
     assert_eq!(rows[0].source.user_hash.as_deref(), Some(verified.as_str()));
     assert!(rows[1].source.user_hash.is_none());
 }
@@ -451,7 +461,8 @@ fn source_windows_are_latest_first_identity_scoped_and_explicit_about_omissions(
         .unwrap();
     let page = store
         .download_job_sources_after(current.token, 0, 2)
-        .unwrap();
+        .unwrap()
+        .sources;
     assert_eq!(page.len(), 2);
     assert_eq!(page[0].reported_file_names.len(), 16);
     assert_eq!(page[0].reported_file_names[0].raw_name, "Sample-19.bin");
@@ -492,7 +503,8 @@ fn source_windows_are_latest_first_identity_scoped_and_explicit_about_omissions(
     ).unwrap();
     let page = store
         .download_job_sources_after(current.token, 0, 2)
-        .unwrap();
+        .unwrap()
+        .sources;
     assert!(page[1].reported_file_names.is_empty());
     assert!(page[1].reported_file_names_has_more);
     assert_eq!(
@@ -574,7 +586,8 @@ fn nested_source_windows_share_the_page_budget_without_hiding_later_sources() {
     loop {
         let page = store
             .download_job_sources_after(current.token, after, 3)
-            .unwrap();
+            .unwrap()
+            .sources;
         if page.is_empty() {
             break;
         }
@@ -614,7 +627,7 @@ fn nested_source_windows_share_the_page_budget_without_hiding_later_sources() {
 }
 
 #[test]
-fn peer_pages_bound_actual_text_and_keep_stable_cursor_and_endpoint_counts() {
+fn peer_pages_report_row_and_byte_limited_source_lookahead() {
     let store = MetadataStore::in_memory().unwrap();
     let current = job(&store);
     for last in 1..=20 {
@@ -637,15 +650,32 @@ fn peer_pages_bound_actual_text_and_keep_stable_cursor_and_endpoint_counts() {
             )
             .unwrap();
     }
+    let single = store
+        .download_job_sources_after(current.token, 0, 1)
+        .unwrap();
+    assert_eq!(single.sources.len(), 1);
+    assert!(single.has_more);
+
     let first = store
         .download_job_sources_after(current.token, 0, 256)
         .unwrap();
-    assert!(!first.is_empty() && first.len() < 20);
+    assert!(!first.sources.is_empty() && first.sources.len() < 20);
+    assert!(first.has_more);
+    assert_eq!(first.sources[0].id, single.sources[0].id);
+    let frontier = first.sources.last().unwrap().id;
+
     let second = store
-        .download_job_sources_after(current.token, first.last().unwrap().id.get(), 256)
+        .download_job_sources_after(current.token, frontier.get(), 256)
         .unwrap();
-    assert_eq!(first.len() + second.len(), 20);
-    assert!(second[0].id > first.last().unwrap().id);
+    assert_eq!(first.sources.len() + second.sources.len(), 20);
+    assert!(second.sources[0].id > frontier);
+    assert!(!second.has_more);
+    let last = second.sources.last().unwrap().id;
+    let empty = store
+        .download_job_sources_after(current.token, last.get(), 1)
+        .unwrap();
+    assert!(empty.sources.is_empty());
+    assert!(!empty.has_more);
     assert_eq!(
         store
             .download_job_source_endpoints_after(current.token, 0, 256)
@@ -722,7 +752,8 @@ fn source_rediscovery_preserves_description_and_first_seen() {
         .unwrap();
     let page = store
         .download_job_sources_after(current.token, 0, 256)
-        .unwrap();
+        .unwrap()
+        .sources;
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].source, input);
     let first: i64 = store

@@ -1036,7 +1036,8 @@ mod tests {
             runtime
                 .metadata
                 .download_job_sources_after(job.token, 0, 10)
-                .unwrap()[0]
+                .unwrap()
+                .sources[0]
                 .source
                 .ip,
             "192.0.2.9"

@@ -349,20 +349,15 @@ impl EmulebbCore {
             .ed2k_transfers
             .download_sources_after(token, after, limit)
             .await?;
-        let last = page.last().map(|row| row.id.get());
-        let has_more = if let Some(last) = last {
-            !self
-                .ed2k_transfers
-                .download_source_endpoints_after(token, last, 1)
-                .await?
-                .is_empty()
-        } else {
-            false
-        };
-        let projected = page.try_project(2 * 1024 * 1024, |rows| {
-            let mut sources = Vec::with_capacity(rows.len());
+        let projected = page.try_project(2 * 1024 * 1024, |page| {
+            let next_after = if page.has_more {
+                page.sources.last().map(|row| row.id.get())
+            } else {
+                None
+            };
+            let mut sources = Vec::with_capacity(page.sources.len());
             let mut live_text_bytes = 64 * 1024;
-            for row in rows {
+            for row in page.sources {
                 sources.push(self.source_projection_row(
                     token,
                     &hash,
@@ -373,8 +368,8 @@ impl EmulebbCore {
             }
             Ok(DownloadSourcePage {
                 sources,
-                next_after: if has_more { last } else { None },
-                has_more,
+                next_after,
+                has_more: page.has_more,
             })
         })?;
         Ok(Some(projected))

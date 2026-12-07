@@ -60,6 +60,13 @@ pub struct MetadataDownloadSourceEntry {
     pub reported_file_names_has_more: bool,
 }
 
+/// One byte-capped source window and its lookahead from the same SQLite read.
+#[derive(Debug)]
+pub struct MetadataDownloadSourcePage {
+    pub sources: Vec<MetadataDownloadSourceEntry>,
+    pub has_more: bool,
+}
+
 /// Comment evidence without source-name windows or execution geometry.
 #[derive(Debug)]
 pub struct MetadataDownloadCommentEntry {
@@ -701,13 +708,14 @@ impl MetadataStore {
         Ok(MetadataDownloadCommentPage { comments, has_more })
     }
 
-    /// Byte-capped keyset source page. The last returned row is the next cursor.
+    /// Byte-capped keyset source page. When more rows exist, continue from
+    /// the last returned ID even if the byte limit shortened the page.
     pub fn download_job_sources_after(
         &self,
         token: JobToken,
         after: i64,
         limit: usize,
-    ) -> Result<Vec<MetadataDownloadSourceEntry>> {
+    ) -> Result<MetadataDownloadSourcePage> {
         self.download_source_rows(token, after, limit, None)
     }
 
@@ -720,6 +728,7 @@ impl MetadataStore {
     ) -> Result<Option<MetadataDownloadSourceEntry>> {
         Ok(self
             .download_source_rows(token, 0, 1, Some(id))?
+            .sources
             .into_iter()
             .next())
     }
@@ -730,7 +739,7 @@ impl MetadataStore {
         after: i64,
         limit: usize,
         id: Option<DownloadSourceId>,
-    ) -> Result<Vec<MetadataDownloadSourceEntry>> {
+    ) -> Result<MetadataDownloadSourcePage> {
         ensure!(
             after >= 0 && (1..=256).contains(&limit),
             "invalid source page"
@@ -753,13 +762,19 @@ impl MetadataStore {
             token.job_id,
             after,
             i64::try_from(token.generation)?,
-            i64::try_from(limit)?,
+            i64::try_from(limit + 1)?,
             id
         ])?;
         let mut result = Vec::with_capacity(limit);
         let mut bytes = result.capacity() * std::mem::size_of::<MetadataDownloadSourceEntry>();
         let mut name_bytes = 0;
+        let mut has_more = false;
         while let Some(row) = rows.next()? {
+            // Lookahead must not allocate a source or hydrate its name evidence.
+            if result.len() == limit {
+                has_more = true;
+                break;
+            }
             let ip = row.get_ref(1)?.as_str()?;
             let comment = row.get_ref(5)?.as_str()?;
             ensure!(
@@ -769,6 +784,7 @@ impl MetadataStore {
             let charge = ip.len() + comment.len() + 32;
             if bytes + charge > PAGE_BYTES {
                 ensure!(!result.is_empty(), "source exceeds page allowance");
+                has_more = true;
                 break;
             }
             bytes += charge;
@@ -797,7 +813,10 @@ impl MetadataStore {
                 reported_file_names_has_more,
             });
         }
-        Ok(result)
+        Ok(MetadataDownloadSourcePage {
+            sources: result,
+            has_more,
+        })
     }
 
     /// Latest-window diagnostic observations, with a stable row-ID cursor.

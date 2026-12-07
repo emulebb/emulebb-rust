@@ -247,10 +247,11 @@ async fn active_download_applies_callback_but_rejects_outbound_firewall_ack() {
             .iter()
             .any(|entry| entry.observation.raw_name == "captured.epub")
     );
-    let sources = transfer_runtime
+    let source_page = transfer_runtime
         .download_sources_after(job.token, 0, 10)
         .await
         .unwrap();
+    let sources = &source_page.sources;
     assert_eq!(manifest.file_size, payload.len() as u64);
     assert!(sources.iter().any(|entry| entry.source
         == emulebb_metadata::MetadataTransferSource {
