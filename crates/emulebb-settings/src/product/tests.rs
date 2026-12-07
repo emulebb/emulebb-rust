@@ -360,7 +360,7 @@ fn serialized_document_limit_counts_exact_utf8_and_json_escaping() {
         value: PathBuf::new(),
     };
     let overhead = saved.to_json_bytes().unwrap().len();
-    let prefix = "界\"\\".repeat(1000);
+    let prefix = r"界\".repeat(1000);
     let escaped = serde_json::to_string(&prefix).unwrap().len() - 2;
     let path = prefix + &"x".repeat(MAX_SAVED_BYTES - overhead - escaped);
     saved.storage.incoming_directory.value = PathBuf::from(&path);
