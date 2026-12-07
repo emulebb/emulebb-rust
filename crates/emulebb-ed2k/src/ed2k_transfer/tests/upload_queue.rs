@@ -142,6 +142,7 @@ async fn upload_queue_uses_configured_active_slot_limit_on_startup() {
         &Ed2kRuntimeConfig {
             upload_queue: Ed2kUploadQueueRuntimeConfig {
                 base_slots: 2,
+                credit_system_enabled: true,
                 elastic_percent: 0,
                 upload_limit_bytes_per_sec: 0,
                 elastic_underfill_bytes_per_sec: 0,
@@ -225,6 +226,7 @@ async fn upload_queue_reconfigures_active_slot_limit_live() {
     runtime
         .apply_upload_queue_policy(&Ed2kUploadQueueRuntimeConfig {
             base_slots: 2,
+            credit_system_enabled: true,
             elastic_percent: 0,
             upload_limit_bytes_per_sec: 0,
             elastic_underfill_bytes_per_sec: 0,
@@ -258,6 +260,7 @@ async fn upload_queue_opens_elastic_slot_after_sustained_underfill() {
     runtime
         .configure_upload_queue(crate::ed2k_transfer::Ed2kUploadQueueConfig {
             base_slots: 1,
+            credit_system_enabled: true,
             elastic_percent: 100,
             upload_limit_bytes_per_sec: 128 * 1024,
             elastic_underfill_bytes_per_sec: 32 * 1024,
@@ -310,6 +313,7 @@ async fn upload_queue_keeps_elastic_slot_closed_when_upload_budget_is_full() {
     runtime
         .configure_upload_queue(crate::ed2k_transfer::Ed2kUploadQueueConfig {
             base_slots: 1,
+            credit_system_enabled: true,
             elastic_percent: 100,
             upload_limit_bytes_per_sec: 128 * 1024,
             elastic_underfill_bytes_per_sec: 32 * 1024,
@@ -368,6 +372,7 @@ async fn upload_queue_reserves_global_payload_budget() {
     runtime
         .configure_upload_queue(crate::ed2k_transfer::Ed2kUploadQueueConfig {
             base_slots: 1,
+            credit_system_enabled: true,
             elastic_percent: 0,
             upload_limit_bytes_per_sec: 1024,
             elastic_underfill_bytes_per_sec: 0,
@@ -518,6 +523,7 @@ async fn upload_queue_capacity_snapshot_classifies_active_sessions() {
     runtime
         .apply_upload_queue_policy(&Ed2kUploadQueueRuntimeConfig {
             base_slots: 2,
+            credit_system_enabled: true,
             elastic_percent: 0,
             upload_limit_bytes_per_sec: 0,
             elastic_underfill_bytes_per_sec: 0,
@@ -760,6 +766,7 @@ async fn upload_queue_recycles_slow_active_slot_during_sustained_underfill() {
     runtime
         .configure_upload_queue(crate::ed2k_transfer::Ed2kUploadQueueConfig {
             base_slots: 1,
+            credit_system_enabled: true,
             elastic_percent: 0,
             upload_limit_bytes_per_sec: 100 * 1024,
             elastic_underfill_bytes_per_sec: 50 * 1024,

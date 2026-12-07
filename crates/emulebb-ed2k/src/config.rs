@@ -179,6 +179,8 @@ pub struct Ed2kRuntimeConfig {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Ed2kUploadQueueRuntimeConfig {
     pub base_slots: usize,
+    /// Apply verified peer credit to upload queue scores.
+    pub credit_system_enabled: bool,
     pub elastic_percent: u32,
     pub upload_limit_bytes_per_sec: u64,
     pub elastic_underfill_bytes_per_sec: u64,
@@ -326,6 +328,7 @@ impl Default for Ed2kUploadQueueRuntimeConfig {
     fn default() -> Self {
         Self {
             base_slots: 12,
+            credit_system_enabled: true,
             elastic_percent: 80,
             upload_limit_bytes_per_sec: 6_200 * 1024,
             elastic_underfill_bytes_per_sec: 32 * 1024,

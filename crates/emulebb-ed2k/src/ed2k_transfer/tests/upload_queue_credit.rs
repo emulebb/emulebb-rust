@@ -57,7 +57,7 @@ async fn upload_queue_scores_waiters_with_persisted_peer_credits() {
 }
 
 #[tokio::test]
-async fn disabled_credit_system_gives_everyone_the_neutral_ratio() {
+async fn live_credit_system_reweights_existing_waiters_without_another_ask() {
     // eMule !thePrefs.GetCreditSystem(): with the credit system off, a peer with
     // large persisted credits gets the neutral 1.0 ratio like everyone, so it
     // does NOT jump ahead of a plain waiter enqueued earlier (contrast the
@@ -65,7 +65,9 @@ async fn disabled_credit_system_gives_everyone_the_neutral_ratio() {
     let root = unique_test_dir("ed2k-upload-queue-credit-disabled");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     runtime.configure_upload_queue(one_slot_config()).await;
-    runtime.set_credit_system_enabled(false);
+    let mut policy = runtime.upload_queue_policy_snapshot().await;
+    policy.credit_system_enabled = false;
+    runtime.apply_upload_queue_policy(&policy).await;
     let file_hash = Ed2kHash::from_bytes([0xC1; 16]);
     let credited_user_hash = [0xC3; 16];
     runtime
@@ -93,20 +95,33 @@ async fn disabled_credit_system_gives_everyone_the_neutral_ratio() {
         Ed2kUploadSessionStatus::Waiting { rank: 2 }
     );
 
-    // Scoring keeps the credited peer behind: no credit weighting applied.
+    // Keep the same sessions and observation time for all three decisions.
     let scored_at = now + Duration::from_secs(1);
-    assert_eq!(
-        runtime
-            .poll_upload_session_at(&credited_handle, false, scored_at)
-            .await,
-        Ed2kUploadSessionStatus::Waiting { rank: 2 }
-    );
-    assert_eq!(
-        runtime
-            .poll_upload_session_at(&regular_handle, false, scored_at)
-            .await,
-        Ed2kUploadSessionStatus::Waiting { rank: 1 }
-    );
+    for (enabled, credited_rank, regular_rank) in [(false, 2, 1), (true, 1, 2), (false, 2, 1)] {
+        policy.credit_system_enabled = enabled;
+        runtime.apply_upload_queue_policy(&policy).await;
+        assert_eq!(
+            runtime
+                .upload_queue_policy_snapshot()
+                .await
+                .credit_system_enabled,
+            enabled
+        );
+        assert_eq!(
+            runtime
+                .poll_upload_session_at(&credited_handle, false, scored_at)
+                .await,
+            Ed2kUploadSessionStatus::Waiting {
+                rank: credited_rank
+            },
+        );
+        assert_eq!(
+            runtime
+                .poll_upload_session_at(&regular_handle, false, scored_at)
+                .await,
+            Ed2kUploadSessionStatus::Waiting { rank: regular_rank },
+        );
+    }
 }
 
 #[tokio::test]

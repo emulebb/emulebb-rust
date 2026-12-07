@@ -222,6 +222,30 @@ async fn live_source_limit_updates_the_active_supplementation_cap() {
 }
 
 #[tokio::test]
+async fn live_upload_credit_policy_matches_saved_and_effective_settings() {
+    let core = core();
+    let patch = patch(
+        "1",
+        json!({"transfers":{"upload":{"creditSystemEnabled":false}}}),
+    );
+    drop(core.update_settings(&patch).await.unwrap());
+    let read = core.settings().await.unwrap();
+    let values = read.value().data();
+    assert!(
+        !values
+            .saved()
+            .values()
+            .transfers
+            .upload
+            .credit_system_enabled
+    );
+    assert!(!values.effective().transfers.upload.credit_system_enabled);
+    assert!(values.application().pending_restart().is_empty());
+    let policy = core.ed2k_transfers.upload_queue_policy_snapshot().await;
+    assert!(!policy.credit_system_enabled);
+}
+
+#[tokio::test]
 async fn incompatible_mixed_update_defers_every_change_until_explicit_update_or_restart() {
     let core = core();
     let before = core.effective_settings().await.unwrap();

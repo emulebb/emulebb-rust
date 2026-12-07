@@ -487,7 +487,6 @@ pub struct Ed2kTransferRuntime {
     /// credit ratio (`DEFAULT_CREDIT_SCORE_PERMILLE`) so stored bytes never alter
     /// the queue order. Set from the upload-queue policy at startup and on every
     /// settings update; an atomic so the lock-free credit-score path reads it.
-    credit_system_enabled: AtomicBool,
     /// Whether MD4-only ICH salvage of corrupted parts is enabled (eMule
     /// `thePrefs.IsICHEnabled()`; ini default true, Preferences.cpp:3187).
     /// When false a corrupted part is fully re-downloaded, never re-hashed
@@ -1025,7 +1024,6 @@ impl Ed2kTransferRuntime {
             shared_publish_demand_revision: Arc::new(AtomicU64::new(0)),
             shared_publish_demand_notify: Arc::new(Notify::new()),
             shared_source_invalidations: Ed2kSharedSourceInvalidationSignal::default(),
-            credit_system_enabled: AtomicBool::new(true),
             shared_files_visibility: AtomicU8::new(SharedFilesVisibility::Everyone as u8),
             peer_browse,
             known_server_ports: parking_lot::RwLock::default(),
@@ -1315,6 +1313,7 @@ pub(super) fn upload_queue_config_from_policy(
     let soft_queue_size = u32::try_from(policy.waiting_capacity).unwrap_or(u32::MAX);
     Ed2kUploadQueueConfig {
         base_slots: policy.base_slots.max(1),
+        credit_system_enabled: policy.credit_system_enabled,
         elastic_percent: policy.elastic_percent.min(100),
         upload_limit_bytes_per_sec: policy.upload_limit_bytes_per_sec,
         elastic_underfill_bytes_per_sec: policy.elastic_underfill_bytes_per_sec,
@@ -1337,6 +1336,7 @@ pub(super) fn upload_queue_policy_from_config(
 ) -> Ed2kUploadQueueRuntimeConfig {
     Ed2kUploadQueueRuntimeConfig {
         base_slots: config.base_slots,
+        credit_system_enabled: config.credit_system_enabled,
         elastic_percent: config.elastic_percent,
         upload_limit_bytes_per_sec: config.upload_limit_bytes_per_sec,
         elastic_underfill_bytes_per_sec: config.elastic_underfill_bytes_per_sec,

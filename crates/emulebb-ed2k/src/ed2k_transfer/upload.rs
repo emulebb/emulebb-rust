@@ -991,17 +991,10 @@ impl Ed2kTransferRuntime {
         self.shared_catalog.write().await.sync_accounting(hash);
     }
 
-    /// Enable/disable the credit system live (eMule `thePrefs.GetCreditSystem()`).
-    /// When disabled every peer scores the neutral 1.0 credit ratio.
-    pub fn set_credit_system_enabled(&self, enabled: bool) {
-        self.credit_system_enabled.store(enabled, Ordering::Relaxed);
-    }
-
     fn peer_credit_score_permille(&self, peer: &Ed2kUploadPeerIdentity) -> i128 {
-        // Award queue credit only to verified identities. Stock eMule also
-        // weights peers in IS_NOTAVAILABLE, whose hash claim is unauthenticated.
-        // With the credit system off, every peer gets the neutral 1.0 ratio.
-        if !peer.ident_verified || !self.credit_system_enabled.load(Ordering::Relaxed) {
+        // Only verified identities earn queue credit. Capture their ratio
+        // regardless of policy so the queue can reweight existing waiters live.
+        if !peer.ident_verified {
             return DEFAULT_CREDIT_SCORE_PERMILLE;
         }
         let Some(user_hash) = peer.user_hash else {

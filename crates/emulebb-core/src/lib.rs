@@ -757,15 +757,6 @@ impl EmulebbCore {
         ed2k_transfers.apply_download_coordinator_config(ed2k_download_coordinator_config(
             core_state.settings.values(),
         ));
-        // Upload scoring uses the admitted credit-system choice.
-        ed2k_transfers.set_credit_system_enabled(
-            core_state
-                .settings
-                .values()
-                .transfers
-                .upload
-                .credit_system_enabled,
-        );
         ed2k_transfers.set_shared_files_visibility(
             core_state
                 .settings

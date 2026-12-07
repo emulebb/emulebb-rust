@@ -121,8 +121,6 @@ impl EmulebbCore {
             crate::core_settings::ed2k_download_coordinator_config(values),
         );
         self.ed2k_transfers
-            .set_credit_system_enabled(values.transfers.upload.credit_system_enabled);
-        self.ed2k_transfers
             .set_shared_files_visibility(values.transfers.upload.shared_files_visibility);
         self.ed2k_transfers.peer_browse_registry().set_auto_browse(
             values.network.peer_browsing.auto_browse_enabled,

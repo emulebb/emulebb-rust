@@ -94,6 +94,8 @@ const SHORT_FAILED_UPLOAD_COOLDOWN_MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
 pub(crate) struct Ed2kUploadQueueConfig {
     /// Baseline number of concurrently granted upload sessions.
     pub base_slots: usize,
+    /// Apply verified peer credit at each scoring decision.
+    pub credit_system_enabled: bool,
     /// Percent of additional elastic slots allowed above the baseline.
     pub elastic_percent: u32,
     /// Global upload payload budget. Zero disables rate-aware elasticity.
@@ -131,6 +133,7 @@ impl Default for Ed2kUploadQueueConfig {
     fn default() -> Self {
         Self {
             base_slots: 12,
+            credit_system_enabled: true,
             elastic_percent: 80,
             upload_limit_bytes_per_sec: 6_200 * 1024,
             elastic_underfill_bytes_per_sec: 32 * 1024,
@@ -2015,7 +2018,7 @@ impl Ed2kUploadQueueState {
             upload_speed_bytes_per_sec: upload_speed_bytes_per_sec(session, now),
             score: self.waiting_score(key, session, now),
             file_priority_score: session.file_priority_score,
-            credit_score_permille: session.credit_score_permille,
+            credit_score_permille: self.effective_credit_score(session.credit_score_permille),
             low_ratio_applied: session.score_modifiers.low_ratio_bonus,
             low_ratio_bonus: score::low_ratio_bonus_value(session.score_modifiers.low_ratio_bonus),
             low_id_penalty_applied: session.score_modifiers.low_id,
@@ -2203,8 +2206,10 @@ impl Ed2kUploadQueueState {
         credit_score_permille: i128,
         now: Instant,
     ) -> bool {
-        let candidate_combined =
-            admission::combined_file_prio_and_credit(file_priority_score, credit_score_permille);
+        let candidate_combined = admission::combined_file_prio_and_credit(
+            file_priority_score,
+            self.effective_credit_score(credit_score_permille),
+        );
         admission::reject_soft_queue_candidate(admission::SoftQueueAdmission {
             waiting_count: self.waiting_session_count() as u64,
             soft_queue_size: self.config.soft_queue_size,
@@ -2259,7 +2264,7 @@ impl Ed2kUploadQueueState {
             }
             sum = sum.saturating_add(admission::combined_file_prio_and_credit(
                 session.file_priority_score,
-                session.credit_score_permille,
+                self.effective_credit_score(session.credit_score_permille),
             ));
             count += 1;
         }
@@ -3023,6 +3028,14 @@ impl Ed2kUploadQueueState {
         self.retire_session_key(key);
     }
 
+    fn effective_credit_score(&self, verified_credit: i128) -> i128 {
+        if self.config.credit_system_enabled {
+            verified_credit
+        } else {
+            DEFAULT_CREDIT_SCORE_PERMILLE
+        }
+    }
+
     fn waiting_score(
         &self,
         key: &Ed2kUploadSessionKey,
@@ -3036,7 +3049,7 @@ impl Ed2kUploadQueueState {
             // is added by the score function, the zeroing modifiers take priority.
             friend_slot: key.peer.friend_slot && !low_id,
             file_priority_score: session.file_priority_score,
-            credit_score_permille: session.credit_score_permille,
+            credit_score_permille: self.effective_credit_score(session.credit_score_permille),
             modifiers: session.score_modifiers,
         })
     }
