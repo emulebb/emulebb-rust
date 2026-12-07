@@ -118,22 +118,26 @@ describe("DiagnosticsView", () => {
     expect(fetch).toHaveBeenCalledOnce();
     expect(fetch).toHaveBeenCalledWith("/api/v1/storage", expect.objectContaining({ method: "GET" }));
     respond(Response.json({ data: { locations: [{
-      path: "/srv/downloads", roles: [{ kind: "incoming" }, { kind: "categoryTemp", name: "Film" }],
+      path: "/srv/downloads", displayPath: "/srv/downloads",
+      roles: [{ kind: "incoming" }, { kind: "categoryTemp", name: "Film" }],
       totalBytes: 2 ** 31, availableBytes: 0
     }, {
-      path: "/srv/shared", roles: [{ kind: "shared" }], totalBytes: 2 ** 31, availableBytes: 0
+      path: "/mnt/shared", displayPath: "/srv/shared",
+      roles: [{ kind: "shared" }], totalBytes: 2 ** 31, availableBytes: 0
     }, {
-      path: "/mnt/offline", roles: [{ kind: "categoryIncoming", name: "Music" }],
+      path: null, displayPath: "/mnt/offline-\\xFF", roles: [{ kind: "categoryIncoming", name: "Music" }],
       totalBytes: null, availableBytes: null
     }] } }));
 
     const table = within(await storage.findByRole("table", { name: "Storage locations" }));
     expect(table.getByRole("row", { name: /srv\/downloads/ })).toHaveTextContent("Incoming downloads, Category temp · Film");
     expect(table.getByRole("row", { name: /srv\/shared/ })).toHaveTextContent("Shared files");
+    expect(table.queryByText("/mnt/shared")).not.toBeInTheDocument();
     expect(table.getAllByText("0 B")).toHaveLength(2);
     expect(table.getAllByText("2.0 GiB")).toHaveLength(2);
     expect(table.getAllByText("Unavailable")).toHaveLength(2);
     expect(table.getByRole("row", { name: /mnt\/offline/ })).toHaveTextContent("Category incoming · Music");
+    expect(table.getByText("/mnt/offline-\\xFF")).toBeInTheDocument();
 
     fireEvent.click(refresh);
     expect(await storage.findByRole("alert")).toHaveTextContent("Mount timed out");

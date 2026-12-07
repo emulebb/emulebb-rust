@@ -163,9 +163,15 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
         (&web, &["webUi"]),
     ] {
         let path = emulebb_core::normal_path_display(path);
-        let matches: Vec<_> = locations.iter().filter(|row| row["path"] == path).collect();
+        let matches: Vec<_> = locations
+            .iter()
+            .filter(|row| row["displayPath"] == path)
+            .collect();
         assert_eq!(matches.len(), 1, "{path}");
         let entry = matches[0];
+        let exact = std::path::Path::new(entry["path"].as_str().unwrap());
+        assert!(exact.is_absolute());
+        assert_eq!(emulebb_core::normal_path_display(exact), path);
         let total = entry["totalBytes"].as_u64().unwrap();
         assert!(total > 0);
         assert!(entry["availableBytes"].as_u64().unwrap() <= total);
@@ -184,13 +190,13 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
     let old_path = emulebb_core::normal_path_display(&old_category_temp);
     let retained = locations
         .iter()
-        .find(|row| row["path"] == old_path)
+        .find(|row| row["displayPath"] == old_path)
         .unwrap();
     assert_eq!(retained["roles"], json!([{"kind": "temp"}]));
     let old_destination = emulebb_core::normal_path_display(&old_category_incoming);
     let retained = locations
         .iter()
-        .find(|row| row["path"] == old_destination)
+        .find(|row| row["displayPath"] == old_destination)
         .unwrap();
     assert_eq!(retained["roles"], json!([{"kind": "incoming"}]));
 
@@ -207,8 +213,12 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
     let (status, _, value) = request(&app, "GET", "/api/v1/storage", None).await;
     assert_eq!(status, StatusCode::OK);
     let locations = value["data"]["locations"].as_array().unwrap();
-    assert!(!locations.iter().any(|row| row["path"] == old_path));
-    assert!(locations.iter().any(|row| row["path"] == old_destination));
+    assert!(!locations.iter().any(|row| row["displayPath"] == old_path));
+    assert!(
+        locations
+            .iter()
+            .any(|row| row["displayPath"] == old_destination)
+    );
 
     let cleanup = metadata
         .removed_download_cleanup_snapshot(allocated.token.job_id)
@@ -226,7 +236,7 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["path"] == old_destination)
+            .any(|row| row["displayPath"] == old_destination)
     );
 }
 

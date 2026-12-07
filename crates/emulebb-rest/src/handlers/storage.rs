@@ -50,10 +50,23 @@ struct Role {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Location {
-    path: String,
+    path: Option<String>,
+    display_path: String,
     roles: Vec<Role>,
     total_bytes: Option<u64>,
     available_bytes: Option<u64>,
+}
+
+impl Location {
+    fn new(path: &Path, roles: Vec<Role>) -> Self {
+        Self {
+            path: path.to_str().map(str::to_owned),
+            display_path: normal_path_display(path),
+            roles,
+            total_bytes: None,
+            available_bytes: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -163,12 +176,7 @@ impl StorageProbe {
         let (paths, locations): (Vec<_>, Vec<_>) = directories
             .into_iter()
             .map(|(path, roles)| {
-                let location = Location {
-                    path: normal_path_display(&path),
-                    roles,
-                    total_bytes: None,
-                    available_bytes: None,
-                };
+                let location = Location::new(&path, roles);
                 (path, location)
             })
             .unzip();
@@ -292,6 +300,38 @@ mod tests {
             kind: RoleKind::Shared,
             name: None,
         }]
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn storage_path_keeps_the_exact_windows_namespace() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+        let exact = r"\\?\C:\mount\shared";
+        let location = Location::new(Path::new(exact), shared_roles());
+        let row = serde_json::to_value(location).unwrap();
+        assert_eq!(row["path"], exact);
+        assert_eq!(row["displayPath"], r"C:\mount\shared");
+
+        let mut wide: Vec<_> = r"C:\mount\".encode_utf16().collect();
+        wide.push(0xd800);
+        let native = PathBuf::from(OsString::from_wide(&wide));
+        let row = serde_json::to_value(Location::new(&native, shared_roles())).unwrap();
+        assert_eq!(row["path"], serde_json::Value::Null);
+        assert_eq!(row["displayPath"], r"C:\\mount\\\u{D800}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn storage_path_keeps_escaped_bytes_out_of_the_exact_field() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let mut raw = b"/mnt/".to_vec();
+        raw.push(0xff);
+        let native = PathBuf::from(OsString::from_vec(raw));
+        let row = serde_json::to_value(Location::new(&native, shared_roles())).unwrap();
+        assert_eq!(row["path"], serde_json::Value::Null);
+        assert_eq!(row["displayPath"], r"/mnt/\xFF");
     }
 
     #[tokio::test]

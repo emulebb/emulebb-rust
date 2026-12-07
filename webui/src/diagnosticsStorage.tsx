@@ -54,9 +54,9 @@ export function DiagnosticsStorage({ client }: { client: RestClient }) {
           <thead><tr><th scope="col">Path</th><th scope="col">Roles</th><th scope="col">Available</th><th scope="col">Total</th></tr></thead>
           <tbody>
             {storage.locations.length === 0 && <EmptyRow colSpan={4} text="No storage locations." />}
-            {storage.locations.map((location) => (
-              <tr key={location.path}>
-                <td class="path-cell">{location.path}</td>
+            {storage.locations.map((location, index) => (
+              <tr key={location.path === null ? `display:${index}` : `native:${location.path}`}>
+                <td class="path-cell">{location.displayPath}</td>
                 <td>{location.roles.map((role) => role.name ? `${roleLabels[role.kind]} · ${role.name}` : roleLabels[role.kind]).join(", ")}</td>
                 <td>{location.availableBytes === null ? "Unavailable" : formatBytes(location.availableBytes)}</td>
                 <td>{location.totalBytes === null ? "Unavailable" : formatBytes(location.totalBytes)}</td>

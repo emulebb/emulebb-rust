@@ -100,7 +100,8 @@ export type StorageRole = {
 };
 
 export type StorageLocation = {
-  path: string;
+  path: string | null;
+  displayPath: string;
   roles: StorageRole[];
   totalBytes: number | null;
   availableBytes: number | null;
