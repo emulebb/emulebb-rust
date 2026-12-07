@@ -194,14 +194,6 @@ impl Ed2kTransferRuntime {
         let checkpoint_claim = self.manifest_checkpoint_state.lock().await.claim_insert()?;
         let cache_claim = self.manifest_cache.lock().await.claim_insert()?;
         let transfer_dir = self.transfer_dir(manifest.token.job_id)?;
-        tokio::fs::create_dir_all(&transfer_dir)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to create ED2K transfer directory {}",
-                    transfer_dir.display()
-                )
-            })?;
         let metadata = self.metadata.clone();
         let cache = Arc::clone(&self.manifest_cache);
         let checkpoints = Arc::clone(&self.manifest_checkpoint_state);
@@ -215,9 +207,15 @@ impl Ed2kTransferRuntime {
         // predecessor's SQL commits. The worker owns I/O/content/category fences
         // and prepares reconciled resident backing while SQL can still roll back.
         // Global cache locks cover publication only, never SQLite fsync.
-        tokio::task::spawn_blocking(move || -> Result<T> {
+        let publish_manifest = move || -> Result<T> {
             let (_io, _content, _category) = (io, content, category);
             mutations.check_commit_state()?;
+            std::fs::create_dir_all(&transfer_dir).with_context(|| {
+                format!(
+                    "failed to create ED2K transfer directory {}",
+                    transfer_dir.display()
+                )
+            })?;
             let hash = row.file_hash.parse::<emulebb_kad_proto::Ed2kHash>()?;
             let _stripe = eligibility.begin_mutation(&[hash.0])?;
             let mut committed = false;
@@ -279,9 +277,11 @@ impl Ed2kTransferRuntime {
                 mutations.record_uncertain_commit();
                 Err(LocalMutationError::Unknown.into())
             }
-        })
-        .await
-        .context("ED2K manifest upsert task panicked")?
+        };
+        let receipt = self
+            .local_mutations
+            .submit_manifest_publication(publish_manifest)?;
+        receipt.await.map_err(|_| LocalMutationError::Unknown)?
     }
 }
 

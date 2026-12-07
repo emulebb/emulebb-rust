@@ -177,7 +177,7 @@ async fn stale_progress_publication_keeps_current_operator_presentation() {
 }
 
 #[tokio::test]
-async fn cancelled_corruption_verdict_still_wakes_an_aich_source_after_commit() {
+async fn shutdown_drains_the_corruption_verdict_after_its_caller_cancels() {
     use super::super::{AichSourceEvidence, PieceWriteOutcome};
     use std::{sync::Arc, time::Duration};
 
@@ -247,7 +247,22 @@ async fn cancelled_corruption_verdict_still_wakes_an_aich_source_after_commit() 
     writer.abort();
     assert!(writer.await.unwrap_err().is_cancelled());
     assert!(source.claim().is_none());
+    let pending = runtime.local_mutations.signal_next_pending_drain();
+    let draining = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.drain_local_mutations().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!draining.is_finished());
     resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), draining)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), source.wait(None))
         .await
         .unwrap();
@@ -262,4 +277,28 @@ async fn cancelled_corruption_verdict_still_wakes_an_aich_source_after_commit() 
         observed.try_recv(),
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     ));
+
+    let guard = runtime.lock_manifest(token).await;
+    let mut rejected = runtime
+        .load_manifest_unlocked(token)
+        .await
+        .unwrap()
+        .edit()
+        .unwrap();
+    assert!(rejected.pieces[0].ich_corrupted);
+    rejected.pieces[0].ich_corrupted = false;
+    let error = runtime
+        .store_manifest_unlocked(&rejected, guard)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<super::LocalMutationError>(),
+        Some(super::LocalMutationError::Closing)
+    ));
+    let stored = runtime
+        .metadata
+        .download_job_manifest(token.job_id)
+        .unwrap()
+        .unwrap();
+    assert!(stored.pieces[0].ich_corrupted);
 }

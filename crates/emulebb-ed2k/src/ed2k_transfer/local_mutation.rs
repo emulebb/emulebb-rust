@@ -450,6 +450,23 @@ impl LocalMutationRegistry {
         }
     }
 
+    /// Track manifest publication in the same admission and drain as other
+    /// mutations. Its existing resident reservation owns its manifest backing.
+    pub(super) fn submit_manifest_publication<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<oneshot::Receiver<Result<T>>> {
+        let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
+        Self::reap(&mut state);
+        let lease = Self::reserve_task(&mut state, 0, false, false, false)?;
+        let (sender, receipt) = oneshot::channel();
+        Self::spawn_unit_reply(&mut state, lease, sender, move |_| {
+            // The worker records commit faults before releasing its content fence.
+            (work(), 0)
+        });
+        Ok(receipt)
+    }
+
     /// Admit a typed path mutation before cloning its owner-held payload.
     pub(super) fn submit_path_mutation(
         &self,
