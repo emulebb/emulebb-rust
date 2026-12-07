@@ -261,20 +261,6 @@ impl Ed2kRuntimeConfig {
             std::time::Duration::from_secs(self.server_keepalive_minutes.saturating_mul(60))
         })
     }
-
-    /// Per-file UDP source cap (`GetMaxSourcePerFileUDP` =
-    /// `min(maxSources * 3 / 4, MAX_SOURCES_FILE_UDP)`, eMuleBB MFC default
-    /// 100): global
-    /// UDP server walks and Kad source searches keep supplementing a file
-    /// until it holds this many sources. 0 means uncapped (like the derived
-    /// caps in `Ed2kDownloadCoordinatorConfig`).
-    #[must_use]
-    pub fn max_source_per_file_udp(&self) -> usize {
-        if self.max_sources_per_file == 0 {
-            return 0;
-        }
-        ((self.max_sources_per_file * 3) / 4).min(crate::ed2k_transfer::MAX_SOURCES_FILE_UDP)
-    }
 }
 
 impl Default for Ed2kRuntimeConfig {
@@ -373,7 +359,6 @@ mod tests {
         assert_eq!(config.keyword_server_attempt_budget, 3);
         assert_eq!(config.exact_hash_keyword_server_attempt_budget, 4);
         assert_eq!(config.source_server_attempt_budget, 3);
-        assert_eq!(config.max_source_per_file_udp(), 100);
         assert!(config.enable_udp_reask);
         assert!(config.offer_files_capability_enabled);
         // Download throttle is unlimited (0) by default, matching today's

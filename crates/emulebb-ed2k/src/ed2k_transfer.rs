@@ -1225,6 +1225,14 @@ impl Ed2kTransferRuntime {
             .can_engage_source(current_source_count)
     }
 
+    /// The active Server UDP and Kad source-supplementation cap for each file.
+    pub fn source_supplement_cap(&self) -> usize {
+        self.download_coordinator
+            .lock()
+            .config()
+            .max_source_per_file_udp()
+    }
+
     /// Whether a file holding `current_source_count` sources may issue a UDP
     /// source reask (eMule `GetMaxSourcePerFileUDP`).
     pub fn can_reask_file_via_udp(&self, current_source_count: usize) -> bool {

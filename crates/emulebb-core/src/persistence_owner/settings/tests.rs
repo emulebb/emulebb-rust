@@ -194,6 +194,34 @@ async fn caller_disconnect_after_commit_cannot_abandon_runtime_publication() {
 }
 
 #[tokio::test]
+async fn live_source_limit_updates_the_active_supplementation_cap() {
+    use crate::ed2k_sources::{
+        should_query_kad_source_supplement, should_query_server_udp_source_supplement,
+    };
+
+    let core = core();
+    assert_eq!(core.ed2k_transfers.source_supplement_cap(), 100);
+
+    drop(
+        core.update_settings(&patch("1", json!({"transfers":{"maxSourcesPerFile":20}})))
+            .await
+            .unwrap(),
+    );
+    let read = core.settings().await.unwrap();
+    let values = read.value().data();
+    assert_eq!(values.saved().values().transfers.max_sources_per_file, 20);
+    assert_eq!(values.effective().transfers.max_sources_per_file, 20);
+    assert!(values.application().pending_restart().is_empty());
+
+    let cap = core.ed2k_transfers.source_supplement_cap();
+    assert_eq!(cap, 15);
+    assert!(should_query_server_udp_source_supplement(14, cap));
+    assert!(should_query_kad_source_supplement(14, cap));
+    assert!(!should_query_server_udp_source_supplement(15, cap));
+    assert!(!should_query_kad_source_supplement(15, cap));
+}
+
+#[tokio::test]
 async fn incompatible_mixed_update_defers_every_change_until_explicit_update_or_restart() {
     let core = core();
     let before = core.effective_settings().await.unwrap();

@@ -2653,12 +2653,10 @@ impl EmulebbCore {
         // sessions for ordinary source refreshes: live packet captures showed
         // hundreds of OP_LOGINREQUEST attempts and server closes before
         // OP_IDCHANGE, which is both non-stock and hostile to public servers.
+        let udp_source_cap = self.ed2k_transfers.source_supplement_cap();
         if allow_server_source_refresh
             && has_background_search
-            && should_query_server_udp_source_supplement(
-                sources.len(),
-                config.max_source_per_file_udp(),
-            )
+            && should_query_server_udp_source_supplement(sources.len(), udp_source_cap)
             && let Ok(mut walk) = self.ed2k_udp_source_walk.try_lock()
         {
             let batch = {
@@ -2669,7 +2667,7 @@ impl EmulebbCore {
                     transfer,
                     file_hash,
                     sources.len(),
-                    config.max_source_per_file_udp(),
+                    udp_source_cap,
                     Instant::now(),
                 )
             };
@@ -2758,7 +2756,10 @@ impl EmulebbCore {
             }
         }
         if file_size != 0
-            && should_query_kad_source_supplement(sources.len(), config.max_source_per_file_udp())
+            && should_query_kad_source_supplement(
+                sources.len(),
+                self.ed2k_transfers.source_supplement_cap(),
+            )
             && {
                 let mut state = self.state.lock().await;
                 claim_kad_source_refresh(&mut state, &transfer.hash, Instant::now())
