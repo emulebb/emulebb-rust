@@ -158,7 +158,11 @@ pub(super) async fn process(
         .category_id
         .and_then(|id| state.categories.get(&id))
         .map(|category| category.name.clone());
-    if let Some(transfer) = state.transfers.get_mut(&command.id.to_string()) {
+    if let Some(transfer) = state
+        .transfers
+        .get_mut(&value.file_hash)
+        .filter(|transfer| transfer.job_token() == value.token)
+    {
         transfer.name = value.name;
         transfer.category_id = value.category_id;
         transfer.category_name = category_name;
