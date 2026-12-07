@@ -24,6 +24,56 @@ fn query(token: JobToken) -> MetadataDownloadAvailabilityQuery {
 }
 
 #[test]
+fn older_availability_cannot_replace_a_newer_report_or_its_peer_hint() {
+    let store = MetadataStore::in_memory().unwrap();
+    let job = job(&store);
+    store
+        .apply_download_peer_delta(job.token, &delta(1))
+        .unwrap();
+
+    let mut delayed_source = source(1, String::new());
+    delayed_source.user_hash = Some("34".repeat(16));
+    let delayed = MetadataDownloadPeerDelta::Availability {
+        source: delayed_source,
+        session_id: [1; 16],
+        file_size_bytes: 16,
+        available_parts: vec![false],
+        observed_at_s: 9,
+    };
+    assert!(
+        !store
+            .apply_download_peer_delta(job.token, &delayed)
+            .unwrap()
+            .changed
+    );
+    let rows = store
+        .download_job_source_availability(query(job.token))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].user_hash, [0x12; 16]);
+    assert_eq!(rows[0].observed_at_s, 10);
+    assert!(rows[0].has_part(0));
+
+    let next = store
+        .begin_download_job_execution(job.token, None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .apply_download_peer_delta(next.token, &delayed)
+            .unwrap()
+            .changed
+    );
+    let rows = store
+        .download_job_source_availability(query(next.token))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].user_hash, [0x34; 16]);
+    assert_eq!(rows[0].observed_at_s, 9);
+    assert!(!rows[0].has_part(0));
+}
+
+#[test]
 fn anonymous_peer_status_retains_endpoint_hints_without_counting_as_a_reporter() {
     let store = MetadataStore::in_memory().unwrap();
     let job = job(&store);

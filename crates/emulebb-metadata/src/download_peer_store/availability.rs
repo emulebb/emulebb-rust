@@ -55,19 +55,31 @@ pub(super) fn store(
     parts: &[bool],
     observed: i64,
 ) -> Result<bool> {
-    let geometry: Option<(i64, i64)> = tx
+    ensure!(observed >= 0, "invalid peer availability observation time");
+    let generation = i64::try_from(token.generation)?;
+    let geometry: Option<(i64, i64, bool)> = tx
         .query_row(
             "SELECT expected_size_bytes,CASE WHEN expected_size_bytes>0
-            THEN 1+(expected_size_bytes-1)/part_size_bytes ELSE 0 END FROM download_jobs
-        WHERE id=?1 AND execution_generation=?2 AND storage_failure_code IS NULL",
-            params![token.job_id, i64::try_from(token.generation)?],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+             THEN 1+(expected_size_bytes-1)/part_size_bytes ELSE 0 END,
+             EXISTS(SELECT 1 FROM download_job_sources s
+                 JOIN download_job_source_availability a ON a.job_id=s.job_id AND a.source_id=s.id
+                 WHERE s.job_id=?1 AND s.ip=?3 AND s.tcp_port=?4 AND s.low_client_id IS NULL
+                   AND a.execution_generation=?2 AND a.session_id=?5 AND a.observed_at_s>?6)
+             FROM download_jobs WHERE id=?1 AND execution_generation=?2 AND storage_failure_code IS NULL",
+            params![token.job_id, generation, source.ip, source.tcp_port, session.as_slice(), observed],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    ensure!(
-        geometry == Some((i64::try_from(size)?, i64::try_from(parts.len())?)),
-        "peer availability contradicts job geometry"
-    );
+    let expected = (i64::try_from(size)?, i64::try_from(parts.len())?);
+    let Some((_, _, superseded)) = geometry.filter(|(size, parts, _)| (*size, *parts) == expected)
+    else {
+        anyhow::bail!("peer availability contradicts job geometry");
+    };
+    // WHY: delayed callbacks can arrive out of observation order. Keep the
+    // newer bitmap and its matching peer hint in the same transaction.
+    if superseded {
+        return Ok(false);
+    }
     let source_changed = upsert_source(tx, token, source, false, None, None)?;
     let Some(user) = decode_source_user_hash(source.user_hash.as_deref())? else {
         // An anonymous socket can supply its own blocks and keep an endpoint
@@ -92,7 +104,7 @@ pub(super) fn store(
         ON CONFLICT(job_id,source_id) DO UPDATE SET execution_generation=excluded.execution_generation,
         session_id=excluded.session_id,observed_user_hash=excluded.observed_user_hash,file_size_bytes=excluded.file_size_bytes,
         part_count=excluded.part_count,part_status=excluded.part_status,observed_at_s=excluded.observed_at_s",
-        params![token.job_id, source_id, i64::try_from(token.generation)?, session.as_slice(), user,
+        params![token.job_id, source_id, generation, session.as_slice(), user,
             i64::try_from(size)?, i64::try_from(parts.len())?, packed, observed])? != 0)
 }
 
