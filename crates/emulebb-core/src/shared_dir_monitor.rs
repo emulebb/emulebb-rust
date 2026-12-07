@@ -244,14 +244,19 @@ fn coalesce_actions(actions: Vec<MonitorAction>) -> Vec<MonitorAction> {
     }
     // A backend can emit a paired rename plus a redundant destination Modify.
     // Relocation already compares the final destination identity and rehashes
-    // it when needed, so a Share for either endpoint would only race relocation
-    // and create a duplicate source row. A final Remove for the destination is
-    // retained because rename-then-delete is a distinct settled outcome.
-    for (_, action) in renames.values() {
+    // it when needed, so a destination Share is redundant. Source actions
+    // before the rename are superseded. Later actions may refer to a new
+    // occupant of that path and must still run in order.
+    for (rename_sequence, action) in renames.values() {
         let MonitorAction::Rename { from, to } = action else {
             unreachable!("rename map contains only rename actions");
         };
-        by_path.remove(from);
+        if by_path
+            .get(from)
+            .is_some_and(|(sequence, _)| sequence < rename_sequence)
+        {
+            by_path.remove(from);
+        }
         if by_path
             .get(to)
             .is_some_and(|(_, action)| matches!(action, MonitorAction::Share(_)))
@@ -3536,6 +3541,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn coalesce_actions_keeps_only_source_intents_after_rename() {
+        let moved = rename("/s/a.dat", "/s/b.dat");
+        assert_eq!(
+            coalesce_actions(vec![share("/s/a.dat"), moved.clone()]),
+            vec![moved.clone()],
+        );
+        for later in [share("/s/a.dat"), remove("/s/a.dat")] {
+            assert_eq!(
+                coalesce_actions(vec![share("/s/a.dat"), moved.clone(), later.clone()]),
+                vec![moved.clone(), later],
+            );
+        }
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_rename_burst_reports_possible_loss() {
@@ -4370,6 +4390,49 @@ mod tests {
             Some(hash.as_str()),
         );
         drop(state);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn monitored_rename_keeps_a_new_file_at_the_old_path() {
+        let root = crate::unique_runtime_dir("monitor-rename-reused-path");
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("A.bin");
+        let destination = root.join("B.bin");
+        std::fs::write(&source, b"old payload").unwrap();
+
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap();
+        configure_test_shared_root(&core, &root).await;
+        auto_share_monitored_path(&core, &source).await;
+        let old_hash = core.shares().await[0].hash.clone();
+
+        std::fs::rename(&source, &destination).unwrap();
+        std::fs::write(&source, b"new payload at the original path").unwrap();
+        for action in coalesce_actions(vec![
+            MonitorAction::Rename {
+                from: source.clone(),
+                to: destination.clone(),
+            },
+            MonitorAction::Share(source.clone()),
+        ]) {
+            apply_monitor_action(&core, &[], action).await;
+        }
+
+        let shares = core.shares().await;
+        assert_eq!(shares.len(), 2);
+        let original_path = shares.iter().find(|item| item.name == "A.bin").unwrap();
+        let renamed_path = shares.iter().find(|item| item.name == "B.bin").unwrap();
+        assert_ne!(original_path.hash, old_hash);
+        assert_eq!(renamed_path.hash, old_hash);
+        for path in [&source, &destination] {
+            assert!(
+                core.metadata_store
+                    .local_file_has_root_membership(&monitor_shared_key(path))
+                    .unwrap()
+            );
+        }
         std::fs::remove_dir_all(&root).ok();
     }
 }
