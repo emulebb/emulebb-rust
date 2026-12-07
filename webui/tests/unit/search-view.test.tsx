@@ -164,21 +164,21 @@ describe("SearchView", () => {
       onSearchCreated: () => {}, onSearchDeleted: () => {}, onSearchesCleared: () => {}
     };
     const { rerender } = render(<TestSearchView {...props} />);
-    fireEvent.click(screen.getByRole("button", { name: "Download", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Download$/ }));
     await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
     expect(run).toHaveBeenCalledWith(expect.any(Function), "Download request accepted");
 
     rerender(<TestSearchView {...props}
       resultPage={resultPage({ ...result.local, inLibrary: true, downloadId: "81" })} />);
     expect(screen.getByText("In downloads")).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Download", exact: true })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Download$/ })).not.toBeInTheDocument();
 
     rerender(<TestSearchView {...props} resultPage={resultPage({
       ...result.local, inLibrary: true, lastCancellation: { downloadId: "81", cancelledAt: 100 }
     })} />);
     expect(screen.getByText("Previously cancelled")).toBeVisible();
     expect(screen.queryByText("In downloads")).not.toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("button", { name: "Download", exact: true }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Download$/ }));
     expect(submit.mock.calls.map(([path]) => path)).toEqual([
       "searches/7/results/11/download", "searches/7/results/11/download"
     ]);
