@@ -213,8 +213,9 @@ fn payload_admission_checks_captured_token_and_paired_exclusion() {
     );
     let reservation = uuid::Uuid::new_v4();
     let native = crate::NativePath::from(path.as_path());
-    store.connection().unwrap().execute("INSERT INTO download_delivery_exclusions(platform,native_path,originating_job_id,reservation_id,output_identity)
-        VALUES(?1,?2,?3,?4,?5)",params![crate::NativePath::platform(),native.storage_bytes(),value.token.job_id,reservation.to_string(),value.fingerprint.identity.storage_bytes()]).unwrap();
+    store.connection().unwrap().execute("INSERT INTO download_delivery_exclusions(platform,native_path,originating_job_id,reservation_id,output_identity,parent_identity)
+        VALUES(?1,?2,?3,?4,?5,?6)",params![crate::NativePath::platform(),native.storage_bytes(),value.token.job_id,reservation.to_string(),
+            value.fingerprint.identity.storage_bytes(),crate::delivery_exclusion_store::FIXTURE_DELIVERY_PARENT_IDENTITY.storage_bytes()]).unwrap();
     assert!(
         !store
             .admit_download_payload(&value, &path, evidence)
@@ -305,10 +306,11 @@ fn payload_admission_blocks_secondary_only_alias_but_preserves_other_volume() {
     ] {
         let reservation = uuid::Uuid::new_v4();
         store.connection().unwrap().execute(
-            "INSERT INTO download_delivery_exclusions(platform,native_path,originating_job_id,reservation_id,output_identity,secondary_identity)
-             VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO download_delivery_exclusions(platform,native_path,originating_job_id,reservation_id,output_identity,secondary_identity,parent_identity)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![crate::NativePath::platform(),native.storage_bytes(),candidate.token.job_id,
-                reservation.to_string(),primary.storage_bytes(),secondary.map(NativeFileIdentity::storage_bytes)],
+                reservation.to_string(),primary.storage_bytes(),secondary.map(NativeFileIdentity::storage_bytes),
+                crate::delivery_exclusion_store::FIXTURE_DELIVERY_PARENT_IDENTITY.storage_bytes()],
         ).unwrap();
         assert!(
             !store

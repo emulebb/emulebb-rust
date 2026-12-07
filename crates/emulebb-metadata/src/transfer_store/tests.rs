@@ -357,7 +357,7 @@ fn recovery_settlement_rejects_changed_generation_and_journal_snapshot() {
         .unwrap();
     assert!(
         store
-            .reserve_delivery_output(manifest.token, &target, attempt)
+            .reserve_fixture_delivery_output(manifest.token, &target, attempt)
             .unwrap()
     );
     let reservation = store
@@ -499,7 +499,7 @@ fn live_journal_callbacks_cannot_advance_or_release_after_stop() {
     );
     assert!(
         store
-            .reserve_delivery_output(resumed.token, &target, attempt)
+            .reserve_fixture_delivery_output(resumed.token, &target, attempt)
             .unwrap()
     );
     let reservation = store
@@ -519,7 +519,7 @@ fn live_journal_callbacks_cannot_advance_or_release_after_stop() {
     );
     assert!(
         !store
-            .publish_reserved_delivery_attempt(resumed.token, attempt, &proof)
+            .publish_reserved_delivery_attempt(resumed.token, &reservation, &proof)
             .unwrap()
             .is_some()
     );

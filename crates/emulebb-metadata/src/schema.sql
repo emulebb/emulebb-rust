@@ -724,6 +724,7 @@ CREATE TABLE download_delivery_exclusions (
     native_path BLOB NOT NULL,
     reservation_id TEXT NOT NULL UNIQUE CHECK(length(reservation_id)=36),
     originating_job_id INTEGER NOT NULL CHECK(originating_job_id > 0),
+    parent_identity BLOB NOT NULL CHECK(length(parent_identity) BETWEEN 1 AND 64),
     output_identity BLOB CHECK(output_identity IS NULL OR length(output_identity)<=64),
     secondary_identity BLOB CHECK(secondary_identity IS NULL OR length(secondary_identity)<=64),
     CHECK(secondary_identity IS NULL OR output_identity IS NOT NULL),
@@ -740,7 +741,7 @@ WHEN old.output_identity IS NOT NULL AND (new.output_identity IS NOT old.output_
 BEGIN SELECT RAISE(ABORT, 'delivery exclusion identity is immutable'); END;
 
 CREATE TRIGGER download_delivery_exclusion_origin_immutable
-BEFORE UPDATE OF originating_job_id,reservation_id,platform,native_path ON download_delivery_exclusions
+BEFORE UPDATE OF originating_job_id,reservation_id,platform,native_path,parent_identity ON download_delivery_exclusions
 BEGIN SELECT RAISE(ABORT, 'delivery exclusion authority is immutable'); END;
 
 CREATE TABLE download_delivery_attempts (

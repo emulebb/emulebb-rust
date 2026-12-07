@@ -229,27 +229,19 @@ fn cleanup_removed_output(
         && let Some(reservation) =
             metadata.delivery_output_reservation(token.job_id, attempt.attempt_id)?
     {
-        // An unproven partial direct output remains excluded. Missing output
-        // permits exact-snapshot barrier release, never authority adoption.
-        let reserved_path = crate::long_path::long_path(&reservation.path);
-        match std::fs::symlink_metadata(&reserved_path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                transfer::fs_durability::sync_delivery_parent_retained(&reserved_path)?;
-                ensure!(
-                    metadata.release_recovered_delivery_output(
-                        token,
-                        &reservation,
-                        Some(attempt)
-                    )?,
-                    "reservation changed during cleanup"
-                );
-            }
-            Err(error) => return Err(error.into()),
-            Ok(_) => anyhow::bail!(
-                "unproven direct output remains excluded for job {}",
-                token.job_id
-            ),
-        }
+        let parent = transfer::fs_durability::reopen_direct_delivery_parent(
+            &reservation,
+            &attempt.target_path,
+        )?;
+        ensure!(
+            parent.confirm_absent(&attempt.target_path)?,
+            "unproven direct output remains excluded for job {}",
+            token.job_id
+        );
+        ensure!(
+            metadata.release_recovered_delivery_output(token, &reservation, Some(attempt))?,
+            "reservation changed during cleanup"
+        );
     }
     if snapshot.delete_output {
         let authority = snapshot

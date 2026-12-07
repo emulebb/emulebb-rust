@@ -411,8 +411,29 @@ async fn recovery_after_directory_sync_failure_keeps_the_original_name() {
     assert!(!incoming.join("Sample_01.bin").exists());
 }
 
+fn reserve_fixture_direct_output(
+    runtime: &Ed2kTransferRuntime,
+    token: emulebb_metadata::JobToken,
+    target: &Path,
+    attempt: Uuid,
+) {
+    let parent = super::super::fs_durability::DirectDeliveryParent::for_target(target).unwrap();
+    assert!(
+        runtime
+            .metadata
+            .reserve_delivery_output(
+                token,
+                target,
+                attempt,
+                &parent.canonical_target(target).unwrap(),
+                parent.identity()
+            )
+            .unwrap()
+    );
+}
+
 #[tokio::test]
-async fn recovery_releases_an_unused_direct_copy_reservation() {
+async fn direct_recovery_rejects_replaced_parent_then_resumes_on_restore() {
     let root = unique_test_dir("ed2k-direct-before-create");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let job = ingest_completed(&runtime, &root, "Sample.bin").await;
@@ -436,12 +457,40 @@ async fn recovery_releases_an_unused_direct_copy_reservation() {
         )
         .unwrap()
         .unwrap();
+    reserve_fixture_direct_output(&runtime, job.token, &target, attempt);
+    fs::write(&target, b"partial").unwrap();
+    let original = root.join("original-incoming");
+    fs::rename(&incoming, &original).unwrap();
+    fs::create_dir(&incoming).unwrap();
+
+    let error = runtime
+        .materialize_completed_payload(job.token, &incoming)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("reserved direct delivery parent changed"));
     assert!(
         runtime
             .metadata
-            .reserve_delivery_output(job.token, &target, attempt)
+            .has_delivery_reservation(job.token.job_id, attempt)
             .unwrap()
     );
+    assert!(
+        runtime
+            .metadata
+            .download_job_delivery_attempt(job.token.job_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(!target.exists());
+    assert_eq!(fs::read(original.join("Sample.bin")).unwrap(), b"partial");
+    assert_eq!(
+        fs::read(runtime.payload_path(job.token.job_id).unwrap()).unwrap(),
+        payload
+    );
+
+    fs::remove_dir(&incoming).unwrap();
+    fs::rename(&original, &incoming).unwrap();
+    fs::remove_file(&target).unwrap();
     assert_eq!(
         runtime
             .materialize_completed_payload(job.token, &incoming)
@@ -527,12 +576,7 @@ async fn interrupted_direct_copy_preserves_and_excludes_partial() {
         .mark_transfer_delivery_attempt_staged(hash.token, attempt, &fingerprint)
         .unwrap()
         .expect("delivery journal transition must match captured job");
-    assert!(
-        runtime
-            .metadata
-            .reserve_delivery_output(hash.token, &target, attempt)
-            .unwrap()
-    );
+    reserve_fixture_direct_output(&runtime, hash.token, &target, attempt);
     fs::write(&target, b"partial").unwrap();
     let second = incoming.join("Sample_01.bin");
     let error = runtime
@@ -578,18 +622,22 @@ async fn interrupted_direct_copy_preserves_and_excludes_partial() {
         .unwrap();
     let moved_incoming = root.join("moved-incoming");
     fs::rename(&incoming, &moved_incoming).unwrap();
+    fs::create_dir(&incoming).unwrap();
     let (_, cleanup) = runtime
         .recover_removed_download_jobs_page(None, 4)
         .await
         .unwrap();
     assert_eq!(cleanup.recovered, 0);
     assert_eq!(cleanup.failures.len(), 1);
+    assert!(cleanup.failures[0].contains("reserved direct delivery parent changed"));
     assert!(
         runtime
             .metadata
             .has_delivery_reservation(hash.token.job_id, attempt)
             .unwrap()
     );
+    assert!(!target.exists());
+    fs::remove_dir(&incoming).unwrap();
     fs::rename(&moved_incoming, &incoming).unwrap();
     assert!(
         runtime
@@ -598,6 +646,19 @@ async fn interrupted_direct_copy_preserves_and_excludes_partial() {
             .unwrap()
     );
     assert_eq!(fs::read(&target).unwrap(), b"partial");
+    fs::remove_file(&target).unwrap();
+    let (_, cleanup) = runtime
+        .recover_removed_download_jobs_page(None, 4)
+        .await
+        .unwrap();
+    assert_eq!(cleanup.recovered, 1);
+    assert!(cleanup.failures.is_empty());
+    assert!(
+        !runtime
+            .metadata
+            .has_delivery_reservation(hash.token.job_id, attempt)
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -656,12 +717,33 @@ async fn cancelled_direct_copy_keeps_partial_excluded_and_retry_pending() {
         .download_job_delivery_attempt(hash.token.job_id)
         .unwrap()
         .unwrap();
-    assert_eq!(fs::read(attempt.staging_path).unwrap(), payload);
+    assert_eq!(fs::read(&attempt.staging_path).unwrap(), payload);
     assert!(
         runtime
             .metadata
             .delivery_output_is_excluded(&target)
             .unwrap()
+    );
+    let displaced = root.join("displaced-incoming");
+    fs::rename(&incoming, &displaced).unwrap();
+    fs::create_dir(&incoming).unwrap();
+    let alias = displaced.join("Sample.bin");
+    fs::write(&alias, b"incomplete delivery").unwrap();
+    assert!(
+        !runtime
+            .metadata
+            .delivery_output_is_excluded(&alias)
+            .unwrap()
+    );
+    let prepared = super::super::ingest::prepare_local_ingest(&alias, "Sample.bin", None).unwrap();
+    let error = runtime
+        .metadata
+        .upsert_verified_local_content(&prepared.content)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("local file is an incomplete delivery output")
     );
 }
 

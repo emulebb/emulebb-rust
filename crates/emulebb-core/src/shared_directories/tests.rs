@@ -411,7 +411,18 @@ async fn reserved_partial_is_excluded_from_scan_and_direct_share() {
         .unwrap();
     assert!(
         core.metadata_store
-            .reserve_delivery_output(token, &partial, attempt)
+            .reserve_delivery_output(
+                token,
+                &partial,
+                attempt,
+                &fs::canonicalize(&root)
+                    .unwrap()
+                    .join(partial.file_name().unwrap()),
+                emulebb_metadata::NativeFileIdentity::Unix {
+                    device_id: 1,
+                    inode_number: 1
+                },
+            )
             .unwrap()
     );
     fs::write(&partial, b"partial bytes").unwrap();

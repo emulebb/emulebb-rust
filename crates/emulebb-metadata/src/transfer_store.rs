@@ -1056,19 +1056,26 @@ impl super::MetadataStore {
     pub fn publish_reserved_delivery_attempt(
         &self,
         token: JobToken,
-        attempt_id: Uuid,
+        reservation: &crate::MetadataDeliveryOutputReservation,
         fingerprint: &NativeFileFingerprint,
     ) -> Result<Option<MetadataTransferDeliveryAttempt>> {
         let job_id = token.job_id;
+        if reservation.originating_job_id != job_id
+            || reservation.output_identity != Some(fingerprint.identity)
+        {
+            return Ok(None);
+        }
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = attempt_id.to_string();
-        let reserved: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM download_delivery_exclusions WHERE reservation_id = ?1 AND originating_job_id=?2)",
-            params![id,job_id],
-            |row| row.get(0),
-        )?;
-        if !reserved {
+        let id = reservation.reservation_id.to_string();
+        if crate::delivery_exclusion_store::reservation_by_id(
+            &tx,
+            job_id,
+            reservation.reservation_id,
+        )?
+        .as_ref()
+            != Some(reservation)
+        {
             return Ok(None);
         }
         let changed = tx.execute(

@@ -438,10 +438,11 @@ fn ingest_projection_and_copy_readers_skip_paired_exclusion_before_selecting_sib
     // originating job is gone. Leave membership/session rows in place.
     let output = root.join("output.bin");
     db.connection().unwrap().execute(
-        "INSERT INTO download_delivery_exclusions(platform,native_path,reservation_id,originating_job_id,output_identity)
-         VALUES(?1,?2,?3,1,?4)",
+        "INSERT INTO download_delivery_exclusions(platform,native_path,reservation_id,originating_job_id,output_identity,parent_identity)
+         VALUES(?1,?2,?3,1,?4,?5)",
         params![NativePath::platform(), NativePath::from(output.as_path()).storage_bytes(),
-            uuid::Uuid::new_v4().to_string(), low.storage_bytes()],
+            uuid::Uuid::new_v4().to_string(), low.storage_bytes(),
+            crate::delivery_exclusion_store::FIXTURE_DELIVERY_PARENT_IDENTITY.storage_bytes()],
     ).unwrap();
     assert!(
         db.local_ingest_projections(&[blocked.file_hash.clone()])

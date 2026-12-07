@@ -1,4 +1,11 @@
-use std::{io, path::Path};
+use std::{
+    ffi::OsStr,
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+};
+
+use emulebb_metadata::{MetadataDeliveryOutputReservation, NativeFileIdentity};
 
 use anyhow::{Context, Result};
 
@@ -134,6 +141,343 @@ pub(super) fn sync_delivery_parent_retained(path: &Path) -> Result<()> {
     };
     sync_directory(parent)
         .with_context(|| format!("failed to sync delivery parent {}", parent.display()))
+}
+
+/// Pins the physical destination while creating or checking one direct-copy leaf.
+pub(super) struct DirectDeliveryParent {
+    path: PathBuf,
+    directory: File,
+    identity: NativeFileIdentity,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mount_id: Option<u64>,
+}
+
+impl DirectDeliveryParent {
+    pub(super) fn for_target(path: &Path) -> Result<Self> {
+        let parent = path
+            .parent()
+            .context("direct delivery target has no parent")?;
+        let canonical = std::fs::canonicalize(parent)?;
+        Self::open(canonical)
+    }
+
+    fn open(path: PathBuf) -> Result<Self> {
+        let directory = open_direct_delivery_parent(&path)
+            .with_context(|| format!("cannot open direct delivery parent {}", path.display()))?;
+        let metadata = directory.metadata()?;
+        anyhow::ensure!(
+            metadata.is_dir(),
+            "direct delivery parent is not a directory"
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            anyhow::ensure!(
+                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "direct delivery parent changed to a reparse point"
+            );
+        }
+        let identity = super::ingest::native_file_identity_from_handle(&directory, &metadata)
+            .context("direct delivery parent has no stable native identity")?;
+        Ok(Self {
+            path,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            mount_id: direct_delivery_mount_id(&directory),
+            directory,
+            identity,
+        })
+    }
+
+    pub(super) fn identity(&self) -> NativeFileIdentity {
+        self.identity
+    }
+
+    pub(super) fn canonical_target(&self, target: &Path) -> Result<PathBuf> {
+        Ok(self.path.join(direct_delivery_leaf(target)?))
+    }
+    pub(super) fn validate_binding(&self, requested_target: &Path) -> Result<()> {
+        let requested = Self::for_target(requested_target)?;
+        // The stored canonical pathname must itself still open without
+        // crossing a newly installed final-component symlink or junction.
+        let canonical = Self::open(self.path.clone())?;
+        anyhow::ensure!(
+            requested.path == self.path
+                && self.same_directory(&requested)
+                && self.same_directory(&canonical),
+            "direct delivery parent changed during filesystem operation"
+        );
+        Ok(())
+    }
+
+    fn same_directory(&self, other: &Self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.mount_id != other.mount_id {
+            return false;
+        }
+        self.identity == other.identity
+    }
+
+    pub(super) fn create_output(&self, target: &Path) -> io::Result<File> {
+        let leaf = target.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct delivery target has no filename",
+            )
+        })?;
+        create_direct_delivery_leaf(&self.directory, leaf)
+    }
+
+    pub(super) fn sync(&self, requested_target: &Path) -> Result<()> {
+        self.validate_binding(requested_target)?;
+        self.directory.sync_all().with_context(|| {
+            format!(
+                "failed to sync direct delivery parent {}",
+                self.path.display()
+            )
+        })?;
+        self.validate_binding(requested_target)
+    }
+
+    fn leaf_exists(&self, target: &Path) -> Result<bool> {
+        Ok(direct_delivery_leaf_exists(
+            &self.directory,
+            direct_delivery_leaf(target)?,
+        )?)
+    }
+
+    pub(super) fn confirm_absent(&self, requested_target: &Path) -> Result<bool> {
+        self.validate_binding(requested_target)?;
+        if self.leaf_exists(requested_target)? {
+            return Ok(false);
+        }
+        self.sync(requested_target)?;
+        let missing = !self.leaf_exists(requested_target)?;
+        self.validate_binding(requested_target)?;
+        Ok(missing)
+    }
+}
+
+pub(super) fn reopen_direct_delivery_parent(
+    reservation: &MetadataDeliveryOutputReservation,
+    requested_target: &Path,
+) -> Result<DirectDeliveryParent> {
+    let canonical = reservation
+        .path
+        .parent()
+        .context("reserved direct output has no parent")?;
+    let parent = DirectDeliveryParent::open(canonical.to_owned())?;
+    anyhow::ensure!(
+        parent.identity == reservation.parent_identity
+            && parent.canonical_target(requested_target)? == reservation.path,
+        "reserved direct delivery parent changed for job {}",
+        reservation.originating_job_id
+    );
+    parent.validate_binding(requested_target)?;
+    Ok(parent)
+}
+
+fn direct_delivery_leaf(target: &Path) -> Result<&OsStr> {
+    target
+        .file_name()
+        .context("direct delivery target has no filename")
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn direct_delivery_mount_id(directory: &File) -> Option<u64> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+
+    // Mount IDs can change across a reboot/remount and older Android kernels
+    // may not return one. Compare available observations only while pinned.
+    let stat = statx(directory, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
+    (stat.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(stat.stx_mnt_id)
+}
+
+#[cfg(unix)]
+fn open_direct_delivery_parent(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    Ok(open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into())
+}
+
+#[cfg(unix)]
+fn create_direct_delivery_leaf(directory: &File, leaf: &OsStr) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    Ok(openat(
+        directory,
+        leaf,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o666),
+    )?
+    .into())
+}
+
+#[cfg(unix)]
+fn direct_delivery_leaf_exists(directory: &File, leaf: &OsStr) -> io::Result<bool> {
+    use rustix::fs::{AtFlags, statat};
+    use rustix::io::Errno;
+
+    match statat(directory, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
+fn open_direct_delivery_parent(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    // Deny delete sharing while pinned so ordinary directory rename cannot
+    // invalidate the final component. Relative child operations also survive
+    // a concurrent ancestor rename without touching the replacement tree.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(long_path(path))
+}
+
+#[cfg(windows)]
+fn create_direct_delivery_leaf(directory: &File, leaf: &OsStr) -> io::Result<File> {
+    open_direct_delivery_leaf(directory, leaf, true)?
+        .ok_or_else(|| io::Error::other("exclusive direct output creation returned no file"))
+}
+
+#[cfg(windows)]
+fn direct_delivery_leaf_exists(directory: &File, leaf: &OsStr) -> io::Result<bool> {
+    Ok(open_direct_delivery_leaf(directory, leaf, false)?.is_some())
+}
+
+#[cfg(windows)]
+fn open_direct_delivery_leaf(
+    directory: &File,
+    leaf: &OsStr,
+    create: bool,
+) -> io::Result<Option<File>> {
+    use std::{
+        os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle},
+        },
+        ptr::{null, null_mut},
+    };
+    use windows_sys::{
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+                FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+            },
+        },
+        Win32::{
+            Foundation::{
+                HANDLE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_NO_SUCH_FILE,
+                STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING,
+            },
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+            },
+            System::IO::IO_STATUS_BLOCK,
+        },
+    };
+
+    let mut name: Vec<u16> = leaf.encode_wide().collect();
+    if name.is_empty() || name.iter().any(|unit| matches!(*unit, 0 | 47 | 58 | 92)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid direct delivery leaf",
+        ));
+    }
+    let length = u16::try_from(name.len() * 2).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "direct delivery leaf too long")
+    })?;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: name.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: directory.as_raw_handle() as HANDLE,
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: null(),
+        SecurityQualityOfService: null(),
+    };
+    let mut handle: HANDLE = null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    let (access, disposition, options) = if create {
+        (
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+        )
+    } else {
+        (FILE_READ_ATTRIBUTES, FILE_OPEN, 0)
+    };
+    // SAFETY: The borrowed directory handle and UTF-16 buffer outlive the
+    // synchronous call. The object name is one relative leaf, excludes stream
+    // and path separators, and FILE_OPEN_REPARSE_POINT prevents final following.
+    // The status block and handle output are initialized and writable.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE,
+            &attributes,
+            &mut status_block,
+            null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            disposition,
+            options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            null(),
+            0,
+        )
+    };
+    if !create && matches!(status, STATUS_NO_SUCH_FILE | STATUS_OBJECT_NAME_NOT_FOUND) {
+        return Ok(None);
+    }
+    if status != 0 {
+        // SAFETY: Status is a scalar NTSTATUS returned by NtCreateFile.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    if handle.is_null() {
+        return Err(io::Error::other(
+            "relative direct delivery open returned no handle",
+        ));
+    }
+    // SAFETY: A successful synchronous NtCreateFile returned a fresh owned
+    // handle. Ownership is transferred once to File.
+    Ok(Some(unsafe { File::from_raw_handle(handle) }))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_direct_delivery_parent(_path: &Path) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_direct_delivery_leaf(_directory: &File, _leaf: &OsStr) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn direct_delivery_leaf_exists(_directory: &File, _leaf: &OsStr) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// The same nearest-existing-parent durability rule for retained blocking units.

@@ -43,6 +43,7 @@ pub struct MetadataDeliveryOutputReservation {
     pub originating_job_id: JobId,
     pub reservation_id: Uuid,
     pub path: PathBuf,
+    pub parent_identity: NativeFileIdentity,
     /// Exclusion only; never grants permission to delete the output.
     pub output_identity: Option<NativeFileIdentity>,
     pub secondary_identity: Option<NativeFileIdentity>,

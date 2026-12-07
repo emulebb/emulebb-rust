@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     JobId, JobToken, MetadataDeliveryOutputReservation, MetadataStore,
-    MetadataTransferDeliveryAttempt, NativePath,
+    MetadataTransferDeliveryAttempt, NativeFileIdentity, NativePath,
 };
 
 fn exclusion_path(path: &Path) -> Result<PathBuf> {
@@ -59,13 +59,25 @@ pub(crate) fn path_is_excluded(conn: &Connection, path: &Path) -> Result<bool> {
 
 impl MetadataStore {
     /// Reserve an exact live attempt's final name before exclusive creation.
+    /// The caller retains the directory handle backing the supplied identity.
     /// Exclusions outlive jobs. Alias withdrawal below still scans the library
     /// and resolves parent paths under this transaction; it is not byte-bounded
     /// and must move to tracked incremental work in the runtime reservation cut.
-    pub fn reserve_delivery_output(&self, token: JobToken, path: &Path, id: Uuid) -> Result<bool> {
+    pub fn reserve_delivery_output(
+        &self,
+        token: JobToken,
+        path: &Path,
+        id: Uuid,
+        canonical_path: &Path,
+        parent_identity: NativeFileIdentity,
+    ) -> Result<bool> {
         let job_id = token.job_id;
         let normalized = exclusion_path(path)?;
-        let native = NativePath::from(normalized.as_path());
+        ensure!(
+            normalized == canonical_path,
+            "delivery destination alias changed during reservation"
+        );
+        let native = NativePath::from(canonical_path);
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let requested = NativePath::from(path);
@@ -92,8 +104,8 @@ impl MetadataStore {
             return Ok(false);
         }
         let inserted = tx.execute(
-            "INSERT OR IGNORE INTO download_delivery_exclusions(platform, native_path, reservation_id,originating_job_id) VALUES (?1, ?2, ?3, ?4)",
-            params![NativePath::platform(), native.storage_bytes(), id.to_string(),job_id],
+            "INSERT OR IGNORE INTO download_delivery_exclusions(platform,native_path,reservation_id,originating_job_id,parent_identity) VALUES (?1,?2,?3,?4,?5)",
+            params![NativePath::platform(),native.storage_bytes(),id.to_string(),job_id,parent_identity.storage_bytes()],
         )? == 1;
         if inserted {
             // WHY: an old session may still advertise a removed file under an
@@ -256,15 +268,20 @@ impl MetadataStore {
         Ok(self.connection()?.execute(
             "DELETE FROM download_delivery_exclusions
             WHERE originating_job_id=?1 AND reservation_id=?2 AND platform=?3 AND native_path=?4
-            AND output_identity IS ?5 AND secondary_identity IS ?6 AND NOT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1)",
+            AND parent_identity=?5 AND output_identity IS ?6 AND secondary_identity IS ?7
+            AND NOT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1)",
             params![
                 reservation.originating_job_id,
                 reservation.reservation_id.to_string(),
                 NativePath::platform(),
                 path.storage_bytes(),
+                reservation.parent_identity.storage_bytes(),
                 reservation
                     .output_identity
-                    .map(|identity| identity.storage_bytes()),reservation.secondary_identity.map(|identity|identity.storage_bytes())
+                    .map(|identity| identity.storage_bytes()),
+                reservation
+                    .secondary_identity
+                    .map(|identity| identity.storage_bytes())
             ],
         )? != 0)
     }
@@ -291,17 +308,19 @@ impl MetadataStore {
     }
 }
 
-fn reservation_by_id(
+pub(crate) fn reservation_by_id(
     conn: &Connection,
     job_id: JobId,
     id: Uuid,
 ) -> Result<Option<MetadataDeliveryOutputReservation>> {
-    Ok(conn.query_row("SELECT platform,CASE WHEN length(native_path)<=65536 THEN native_path END,length(native_path),output_identity,secondary_identity
+    Ok(conn.query_row("SELECT platform,CASE WHEN length(native_path)<=65536 THEN native_path END,length(native_path),output_identity,secondary_identity,parent_identity
         FROM download_delivery_exclusions WHERE originating_job_id=?1 AND reservation_id=?2",
         params![job_id,id.to_string()],|row| {
             crate::download_job_store::bounded_row_bytes(row,&[(2,65536,4)])?;
             Ok(MetadataDeliveryOutputReservation {originating_job_id:job_id,reservation_id:id,
                 path:crate::native_path::path_from_row(row,0,1)?,
+                parent_identity:crate::native_file::optional_identity_from_row(row,5)?
+                    .ok_or(rusqlite::Error::InvalidQuery)?,
                 output_identity:crate::native_file::optional_identity_from_row(row,3)?,
                 secondary_identity:crate::native_file::optional_identity_from_row(row,4)?})
         }).optional()?)
@@ -343,6 +362,30 @@ pub(crate) fn ensure_not_excluded(conn: &Connection, path: &Path) -> Result<()> 
         "local file is an incomplete delivery output"
     );
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) const FIXTURE_DELIVERY_PARENT_IDENTITY: NativeFileIdentity = NativeFileIdentity::Unix {
+    device_id: 1,
+    inode_number: 1,
+};
+
+#[cfg(test)]
+impl MetadataStore {
+    pub(crate) fn reserve_fixture_delivery_output(
+        &self,
+        token: JobToken,
+        path: &Path,
+        id: Uuid,
+    ) -> Result<bool> {
+        self.reserve_delivery_output(
+            token,
+            path,
+            id,
+            &exclusion_path(path)?,
+            FIXTURE_DELIVERY_PARENT_IDENTITY,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -449,7 +492,7 @@ mod tests {
         );
         assert!(
             store
-                .reserve_delivery_output(token, &target, attempt)
+                .reserve_fixture_delivery_output(token, &target, attempt)
                 .unwrap()
         );
         assert_eq!(
@@ -570,7 +613,7 @@ mod tests {
         let token = prepared_job(&store, &target, attempt);
         assert!(
             store
-                .reserve_delivery_output(token, &target, attempt)
+                .reserve_fixture_delivery_output(token, &target, attempt)
                 .unwrap()
         );
         let reserved = store
@@ -823,13 +866,13 @@ mod tests {
         assert!(store.stop_download_job(token).unwrap());
         assert!(
             !store
-                .reserve_delivery_output(token, &target, attempt)
+                .reserve_fixture_delivery_output(token, &target, attempt)
                 .unwrap()
         );
         let stopped = store.download_job(token.job_id).unwrap().unwrap();
         assert!(
             !store
-                .reserve_delivery_output(stopped.token, &target, attempt)
+                .reserve_fixture_delivery_output(stopped.token, &target, attempt)
                 .unwrap()
         );
         let restarted = store
@@ -838,17 +881,17 @@ mod tests {
             .unwrap();
         assert!(
             !store
-                .reserve_delivery_output(token, &target, attempt)
+                .reserve_fixture_delivery_output(token, &target, attempt)
                 .unwrap()
         );
         assert!(
             !store
-                .reserve_delivery_output(restarted.token, &root.join("wrong.bin"), attempt)
+                .reserve_fixture_delivery_output(restarted.token, &root.join("wrong.bin"), attempt)
                 .unwrap()
         );
         assert!(
             !store
-                .reserve_delivery_output(restarted.token, &target, Uuid::new_v4())
+                .reserve_fixture_delivery_output(restarted.token, &target, Uuid::new_v4())
                 .unwrap()
         );
         assert_eq!(live_members(), 1);
@@ -859,13 +902,13 @@ mod tests {
         );
         assert!(
             store
-                .reserve_delivery_output(restarted.token, &target, attempt)
+                .reserve_fixture_delivery_output(restarted.token, &target, attempt)
                 .unwrap()
         );
         assert_eq!(live_members(), 0);
         assert!(
             !store
-                .reserve_delivery_output(restarted.token, &target, attempt)
+                .reserve_fixture_delivery_output(restarted.token, &target, attempt)
                 .unwrap()
         );
         let live_reservation = store
@@ -897,7 +940,7 @@ mod tests {
         );
         assert!(
             store
-                .reserve_delivery_output(restarted.token, &target, attempt)
+                .reserve_fixture_delivery_output(restarted.token, &target, attempt)
                 .unwrap()
         );
         assert!(store.request_transfer_deletion(token.job_id).unwrap());
@@ -922,13 +965,13 @@ mod tests {
         );
         assert!(
             !store
-                .reserve_delivery_output(restarted.token, &target, attempt)
+                .reserve_fixture_delivery_output(restarted.token, &target, attempt)
                 .unwrap()
         );
         let deleting = store.download_job(token.job_id).unwrap().unwrap();
         assert!(
             !store
-                .reserve_delivery_output(deleting.token, &target, attempt)
+                .reserve_fixture_delivery_output(deleting.token, &target, attempt)
                 .unwrap()
         );
         assert!(
@@ -950,7 +993,11 @@ mod tests {
         let token = prepared_job(&store, &path, first);
         let job_id = token.job_id;
         let second = Uuid::new_v4();
-        assert!(store.reserve_delivery_output(token, &path, first).unwrap());
+        assert!(
+            store
+                .reserve_fixture_delivery_output(token, &path, first)
+                .unwrap()
+        );
         assert!(store.delivery_output_is_excluded(&path).unwrap());
         let reservation = store
             .delivery_output_reservation(job_id, first)
@@ -978,12 +1025,22 @@ mod tests {
             .unwrap()
             .execute("DELETE FROM download_jobs WHERE id=?1", [job_id])
             .unwrap();
-        assert!(!store.reserve_delivery_output(token, &path, second).unwrap());
+        assert!(
+            !store
+                .reserve_fixture_delivery_output(token, &path, second)
+                .unwrap()
+        );
         let mut wrong = reservation.clone();
         wrong.reservation_id = second;
         assert!(!store.release_orphaned_delivery_output(&wrong).unwrap());
         wrong = reservation.clone();
         wrong.path = root.join("wrong.bin");
+        assert!(!store.release_orphaned_delivery_output(&wrong).unwrap());
+        wrong = reservation.clone();
+        wrong.parent_identity = NativeFileIdentity::Unix {
+            device_id: 1,
+            inode_number: 2,
+        };
         assert!(!store.release_orphaned_delivery_output(&wrong).unwrap());
         assert!(store.delivery_output_is_excluded(&path).unwrap());
         assert!(
@@ -1006,7 +1063,7 @@ mod tests {
         let token = prepared_job(&store, &path, attempt);
         assert!(
             store
-                .reserve_delivery_output(token, &path, attempt)
+                .reserve_fixture_delivery_output(token, &path, attempt)
                 .unwrap()
         );
         let reservation = store
@@ -1064,7 +1121,11 @@ mod tests {
             let store = MetadataStore::open(&database).unwrap();
             let token = prepared_job(&store, &target, id);
             job_id = token.job_id;
-            assert!(store.reserve_delivery_output(token, &target, id).unwrap());
+            assert!(
+                store
+                    .reserve_fixture_delivery_output(token, &target, id)
+                    .unwrap()
+            );
         }
         let store = MetadataStore::open(&database).unwrap();
         assert!(store.has_delivery_reservation(job_id, id).unwrap());
@@ -1091,7 +1152,7 @@ mod tests {
             job_id = token.job_id;
             assert!(
                 store
-                    .reserve_delivery_output(token, &canonical_target, id)
+                    .reserve_fixture_delivery_output(token, &canonical_target, id)
                     .unwrap()
             );
             assert!(store.delivery_output_is_excluded(&alias_target).unwrap());
