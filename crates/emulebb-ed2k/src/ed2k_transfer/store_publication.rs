@@ -4,11 +4,15 @@ use super::store::ScopedLockGuard;
 use super::transfer_sql::{manifest_from_metadata, manifest_to_metadata};
 use super::{
     DownloadJobChangeObserver, DownloadProgressObserver, Ed2kManifestCheckpointState,
-    Ed2kResumeManifest, Ed2kTransferRuntime, PieceWriteOutcome,
+    Ed2kResumeManifest, Ed2kTransferRuntime, LocalMutationError, PieceWriteOutcome,
 };
 use anyhow::{Context, Result, ensure};
 use emulebb_metadata::{JobId, MetadataTransferManifest};
-use std::{ops::Range, sync::Arc, time::Instant};
+use std::{
+    ops::Range,
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
 
 fn require_payload_authority(
     manifest: &Ed2kResumeManifest,
@@ -201,6 +205,10 @@ impl Ed2kTransferRuntime {
         let metadata = self.metadata.clone();
         let cache = Arc::clone(&self.manifest_cache);
         let checkpoints = Arc::clone(&self.manifest_checkpoint_state);
+        let mutations = Arc::clone(&self.local_mutations);
+        let eligibility = Arc::clone(&self.share_eligibility);
+        let dirty = Arc::clone(&self.category_root_dirty);
+        let failed = Arc::clone(&self.share_publication_failed);
         #[cfg(test)]
         let publication_gate = self.local_mutations.take_publication_gate();
         // WHY: the next writer must not capture unpublished state after its
@@ -209,10 +217,26 @@ impl Ed2kTransferRuntime {
         // Global cache locks cover publication only, never SQLite fsync.
         tokio::task::spawn_blocking(move || -> Result<T> {
             let (_io, _content, _category) = (io, content, category);
-            let current = metadata.upsert_transfer_manifest_reconciled(&row, |stored| {
-                check(&stored)?;
-                permit.publish(manifest_from_metadata(stored)?)
-            })?;
+            mutations.check_commit_state()?;
+            let hash = row.file_hash.parse::<emulebb_kad_proto::Ed2kHash>()?;
+            let _stripe = eligibility.begin_mutation(&[hash.0])?;
+            let current = metadata
+                .upsert_transfer_manifest_reconciled(&row, |stored| {
+                    check(&stored)?;
+                    permit.publish(manifest_from_metadata(stored)?)
+                })
+                .map_err(|error| {
+                    if error.is::<emulebb_metadata::DownloadJobCommitUncertain>() {
+                        // Fence stale sharing authority before releasing the hash.
+                        dirty.store(true, Ordering::Release);
+                        failed.store(true, Ordering::Release);
+                        mutations.record_uncertain_commit();
+                        tracing::error!(%error, "download manifest commit outcome is uncertain");
+                        LocalMutationError::Unknown.into()
+                    } else {
+                        error
+                    }
+                })?;
             #[cfg(test)]
             if let Some((reached, release)) = publication_gate {
                 let _ = reached.send(());

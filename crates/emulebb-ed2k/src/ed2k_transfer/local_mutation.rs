@@ -431,6 +431,19 @@ impl LocalMutationRegistry {
         }
     }
 
+    pub(super) fn check_commit_state(&self) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
+        Self::reap(&mut state);
+        ensure!(!state.faulted, LocalMutationError::Unknown);
+        Ok(())
+    }
+
+    pub(super) fn record_uncertain_commit(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.faulted = true;
+        }
+    }
+
     /// Admit a typed path mutation before cloning its owner-held payload.
     pub(super) fn submit_path_mutation(
         &self,

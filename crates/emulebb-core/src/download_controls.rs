@@ -306,19 +306,24 @@ impl DownloadControlContext {
             self.runtime.recheck_transfer(token).await
         }
         .await;
-        // Both success and failure retire this quiesced view. Otherwise a large
-        // explicit selection would leave stopped/faulted jobs resident forever.
-        let released = self.runtime.release_download_job_execution(token).await;
+        let uncertain = |error: &anyhow::Error| {
+            matches!(
+                error.downcast_ref::<LocalMutationError>(),
+                Some(LocalMutationError::Unknown)
+            )
+        };
+        // Retire the quiesced view even after an ordinary failure. An uncertain
+        // write instead leaves the profile faulted and performs no more writes.
+        let released = if checked.as_ref().is_err_and(uncertain) {
+            Ok(None)
+        } else {
+            self.runtime.release_download_job_execution(token).await
+        };
         drop(guard);
         self.events.changed(id);
         match released {
             // An uncertain retirement must fault the owner even if the scan failed.
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<LocalMutationError>(),
-                    Some(LocalMutationError::Unknown)
-                ) =>
-            {
+            Err(error) if uncertain(&error) => {
                 return Err(error);
             }
             result => {

@@ -266,7 +266,7 @@ impl super::MetadataStore {
             )?;
         }
         let prepared = prepare(reconciled)?;
-        tx.commit()?;
+        crate::download_job_store::commit_job_write(tx)?;
         Ok(prepared)
     }
 

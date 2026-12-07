@@ -167,62 +167,88 @@ async fn verified_payload(core: &EmulebbCore, payload: &[u8]) -> JobToken {
 }
 
 #[tokio::test]
-async fn uncertain_verification_retirement_closes_admission_before_returning_receipt() {
-    let root = crate::unique_runtime_dir("uncertain-verify-retirement");
-    let database = root.join("metadata.sqlite");
-    let core = EmulebbCore::new(
-        "test",
-        FileIndex::open(&database).unwrap(),
-        root.join("transfers"),
-    )
-    .unwrap();
-    let owner = core
-        .persistence_owner
-        .owner(&core.metadata_store, &core.state)
+async fn uncertain_verification_commit_closes_admission_before_returning_receipt() {
+    for (phase, condition, pending_before_failure) in [
+        (
+            "prepare-rehash",
+            "old.final_rehash_pending=0 AND new.final_rehash_pending=1",
+            false,
+        ),
+        (
+            "publish-verdict",
+            "old.final_rehash_pending=1 AND new.payload_complete=1",
+            true,
+        ),
+        (
+            "retire-execution",
+            "new.execution_generation>old.execution_generation",
+            false,
+        ),
+    ] {
+        let root = crate::unique_runtime_dir(phase);
+        let database = root.join("metadata.sqlite");
+        let core = EmulebbCore::new(
+            "test",
+            FileIndex::open(&database).unwrap(),
+            root.join("transfers"),
+        )
         .unwrap();
-    let token = verified_payload(&core, b"verified retirement payload").await;
-    let follower = job(&core, 0x65, None);
-    let sql = rusqlite::Connection::open(&database).unwrap();
-    sql.execute_batch(
-        "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
-         CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
-         CREATE TRIGGER refuse_retirement AFTER UPDATE OF execution_generation ON download_jobs
-         WHEN new.id=(SELECT min(id) FROM download_jobs) AND new.execution_generation > old.execution_generation
-         BEGIN INSERT INTO fixture_child VALUES(1); END;",
-    )
-    .unwrap();
+        let owner = core
+            .persistence_owner
+            .owner(&core.metadata_store, &core.state)
+            .unwrap();
+        let token = verified_payload(&core, b"verified retirement payload").await;
+        let follower = job(&core, 0x65, None);
+        let sql = rusqlite::Connection::open(&database).unwrap();
+        sql.execute_batch(&format!(
+            "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER refuse_verify_write AFTER UPDATE ON download_jobs
+             WHEN new.id=(SELECT min(id) FROM download_jobs) AND ({condition})
+             BEGIN INSERT INTO fixture_child VALUES(1); END;",
+        ))
+        .unwrap();
 
-    let batch = core
-        .control_downloads(DownloadAction::Verify, &[token.job_id, follower.job_id])
-        .await
-        .unwrap();
-    assert_eq!(
-        batch.results()[0].outcome,
-        Err(DownloadControlError::CommitUnknown)
-    );
-    assert_eq!(
-        batch.results()[1].outcome,
-        Err(DownloadControlError::NotAttempted)
-    );
-    assert!(matches!(
-        owner.add("ab".repeat(16), "Peer".into()).await,
-        Err(PersistenceError::CommitUnknown)
-    ));
-    assert_eq!(
-        core.metadata_store
-            .download_job(token.job_id)
-            .unwrap()
-            .unwrap()
-            .token,
-        token
-    );
-    assert!(core.download_attempts.verifications().is_empty());
-    drop(batch);
-    assert!(matches!(
-        owner.close_and_drain().await,
-        Err(PersistenceError::Worker)
-    ));
-    assert_eq!(tests::usage(&owner), (0, 0));
+        let batch = core
+            .control_downloads(DownloadAction::Verify, &[token.job_id, follower.job_id])
+            .await
+            .unwrap();
+        assert_eq!(
+            batch.results()[0].outcome,
+            Err(DownloadControlError::CommitUnknown)
+        );
+        assert_eq!(
+            batch.results()[1].outcome,
+            Err(DownloadControlError::NotAttempted)
+        );
+        assert!(matches!(
+            owner.add("ab".repeat(16), "Peer".into()).await,
+            Err(PersistenceError::CommitUnknown)
+        ));
+        assert_eq!(
+            core.metadata_store
+                .download_job(token.job_id)
+                .unwrap()
+                .unwrap()
+                .token,
+            token
+        );
+        let pending: bool = sql
+            .query_row(
+                "SELECT final_rehash_pending FROM download_jobs WHERE id=?1",
+                [token.job_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, pending_before_failure, "{phase}");
+        assert!(core.download_attempts.verifications().is_empty());
+        drop(batch);
+        assert!(matches!(
+            owner.close_and_drain().await,
+            Err(PersistenceError::Worker)
+        ));
+        assert_eq!(tests::usage(&owner), (0, 0));
+    }
 }
 
 #[tokio::test]

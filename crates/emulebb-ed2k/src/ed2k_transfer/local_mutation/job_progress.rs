@@ -78,6 +78,7 @@ impl LocalMutationRegistry {
         let cache = Arc::clone(&runtime.manifest_cache);
         let checkpoints = Arc::clone(&runtime.manifest_checkpoint_state);
         let residents = Arc::clone(&self.residents);
+        let mutations = Arc::clone(&runtime.local_mutations);
         let (sender, receipt) = oneshot::channel();
         #[cfg(test)]
         let publication_gate = state.publication_gate.take();
@@ -85,7 +86,7 @@ impl LocalMutationRegistry {
             let _guard = guard;
             let mut committed = false;
             let mut content_guard = None;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let work = || -> Result<()> {
                 content_guard =
                     Some(transfer::store::scoped_lock(&locks, hash).blocking_lock_owned());
                 {
@@ -167,15 +168,20 @@ impl LocalMutationRegistry {
                 }
                 checkpoint.last_persisted_at = Instant::now();
                 Ok(())
-            }));
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
             if committed && let Some(progress) = progress {
                 progress(token.job_id);
             }
             // Stop and remove acquire the content guard but can skip the long
             // job I/O guard. Publish before either can overtake this checkpoint.
-            drop(content_guard);
             let (result, outcome) = match result {
                 Ok(Ok(())) => (Ok(()), 0),
+                Ok(Err(error)) if error.is::<emulebb_metadata::DownloadJobCommitUncertain>() => {
+                    mutations.record_uncertain_commit();
+                    tracing::error!(%error, "download progress commit outcome is uncertain");
+                    (Err(LocalMutationError::Unknown.into()), 2)
+                }
                 Ok(Err(error)) if committed => {
                     tracing::error!(%error, "download progress committed but cache publication failed");
                     (Err(LocalMutationError::Committed.into()), 1)
@@ -183,6 +189,7 @@ impl LocalMutationRegistry {
                 Ok(Err(error)) => (Err(error), 0),
                 Err(_) => (Err(LocalMutationError::Unknown.into()), 2),
             };
+            drop(content_guard);
             (result, outcome)
         });
         Ok(receipt)
@@ -332,6 +339,104 @@ mod tests {
         drop(runtime);
         drop(metadata);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn uncertain_checkpoint_keeps_dirty_progress_and_faults_native_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("metadata.sqlite");
+        let metadata = emulebb_metadata::MetadataStore::open(&database).unwrap();
+        let runtime = transfer::Ed2kTransferRuntime::load_or_create_with_metadata(
+            root.path(),
+            metadata.clone(),
+        )
+        .unwrap();
+        let admitted = metadata
+            .admit_download_job(&emulebb_metadata::DownloadJobRequest {
+                file_hash: "33".repeat(16),
+                display_name: "live-progress.bin".into(),
+                expected_size_bytes: Some(16),
+                category_id: None,
+                intent: emulebb_metadata::DownloadIntent::Started,
+                piece_size: transfer::ED2K_PART_SIZE,
+            })
+            .unwrap()
+            .job;
+        let job = transfer::new_transfer_job(
+            admitted.token,
+            admitted.file_hash.parse().unwrap(),
+            admitted.display_name,
+            16,
+        );
+        let mut captured = transfer::Ed2kResumeManifest::new(&job);
+        metadata
+            .upsert_transfer_manifest(
+                &transfer::transfer_sql::manifest_to_metadata(&captured).unwrap(),
+            )
+            .unwrap();
+        runtime.manifest_cache.lock().await.insert_fixture(
+            job.token.job_id,
+            runtime
+                .local_mutations
+                .residents
+                .copy_manifest(&captured)
+                .unwrap(),
+        );
+        captured.pieces[0].bytes_written = 8;
+        let permit = runtime
+            .local_mutations
+            .residents
+            .reserve(job.token.job_id)
+            .unwrap();
+        drop(
+            runtime
+                .publish_piece_progress_unlocked(
+                    job.token,
+                    &job.file_hash,
+                    None,
+                    &captured.pieces[0],
+                    permit,
+                )
+                .await
+                .unwrap(),
+        );
+        let sql = rusqlite::Connection::open(&database).unwrap();
+        sql.execute_batch(
+            "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER refuse_progress_commit AFTER UPDATE OF prefix_bytes ON download_job_pieces
+             BEGIN INSERT INTO fixture_child VALUES(1); END;",
+        )
+        .unwrap();
+
+        let receipt = runtime
+            .local_mutations
+            .submit_piece_checkpoint(
+                &runtime,
+                &captured,
+                None,
+                0,
+                runtime.lock_manifest(job.token).await,
+            )
+            .unwrap();
+        let error = receipt.await.unwrap().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<LocalMutationError>(),
+            Some(LocalMutationError::Unknown)
+        ));
+        assert!(runtime.local_mutations.check_commit_state().is_err());
+        let states = runtime.manifest_checkpoint_state.lock().await;
+        assert!(states[&job.token].dirty_piece_indexes.contains(&0));
+        drop(states);
+        assert_eq!(
+            metadata
+                .download_job(job.token.job_id)
+                .unwrap()
+                .unwrap()
+                .checkpointed_bytes,
+            0
+        );
+        assert!(runtime.local_mutations.seal_and_drain().await.is_err());
     }
 
     #[tokio::test]
