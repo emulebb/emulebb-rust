@@ -509,7 +509,8 @@ impl Drop for SharedDirMonitor {
 /// the async side; it is the bridge back into the core's existing share / unshare
 /// paths. Returns `None` when no accessible root opts into watching. Failed
 /// subscriptions retain an owned consumer so their loss notices are persisted.
-pub(crate) fn start_monitor<F, Fut>(
+#[cfg(test)]
+fn start_monitor<F, Fut>(
     roots: &[MetadataSharedDirectoryRoot],
     apply: F,
 ) -> Option<SharedDirMonitor>
@@ -517,9 +518,11 @@ where
     F: Fn(MonitorAction) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    start_monitor_with_registration(roots, apply, |watcher, path| {
-        watcher.watch(path, RecursiveMode::Recursive)
-    })
+    start_monitor_with_registration(roots, apply, register_recursive_watch)
+}
+
+fn register_recursive_watch(watcher: &mut RecommendedWatcher, path: &Path) -> notify::Result<()> {
+    watcher.watch(path, RecursiveMode::Recursive)
 }
 
 fn start_monitor_with_registration<F, Fut>(
@@ -1875,11 +1878,20 @@ pub(crate) fn library_root_watch_state(
     core.shared_root_change.coverage.state(root.id)
 }
 
+fn monitor_running(core: &EmulebbCore) -> bool {
+    core.lifecycle_state_name() == "running" && !core.shared_monitor_stopped.load(Ordering::Acquire)
+}
+
 async fn rebuild_shared_directory_watch(core: &EmulebbCore) {
-    let _gate = core.shared_watcher_gate.lock().await;
-    if core.lifecycle_state_name() != "running"
-        || core.shared_monitor_stopped.load(Ordering::Acquire)
-    {
+    rebuild_shared_directory_watch_with_registration(core, register_recursive_watch).await;
+}
+
+async fn rebuild_shared_directory_watch_with_registration(
+    core: &EmulebbCore,
+    register: impl FnMut(&mut RecommendedWatcher, &Path) -> notify::Result<()> + Send + 'static,
+) {
+    let gate = Arc::clone(&core.shared_watcher_gate).lock_owned().await;
+    if !monitor_running(core) {
         return;
     }
     let roots = match crate::shared_directories::root_descriptors(core).await {
@@ -1906,60 +1918,96 @@ async fn rebuild_shared_directory_watch(core: &EmulebbCore) {
     let root_ids = match watched_root_identities(core).await {
         Ok(roots) => Arc::new(roots),
         Err(error) => {
-            if core.lifecycle_state_name() == "running"
-                && !core.shared_monitor_stopped.load(Ordering::Acquire)
-            {
+            if monitor_running(core) {
                 core.shared_monitor_fault.store(true, Ordering::Release);
             }
             tracing::warn!(%error, "failed to bind watcher root identities");
             return;
         }
     };
-    let mut slot = core.shared_dir_monitor.lock().await;
-    // WHY: root notifications can outlive the command/startup that already
-    // installed the same subscriptions. Replacing a healthy identical watcher
-    // drops unsettled events and creates a gap where a one-time write is lost.
-    if slot
-        .as_ref()
-        .is_some_and(|monitor| monitor.matches(&roots, &root_ids))
+    // A caller can disconnect after the old watcher is stopped. Retain the
+    // lifecycle gate in the replacement task through registration and publication.
+    let owner = core.clone();
+    if let Err(error) = tokio::spawn(async move {
+        let _gate = gate;
+        replace_shared_directory_watch(&owner, roots, root_ids, register).await;
+    })
+    .await
     {
-        return;
+        core.shared_monitor_fault.store(true, Ordering::Release);
+        tracing::warn!(%error, "shared monitor replacement task failed");
     }
-    if let Some(monitor) = slot.as_mut() {
-        if let Err(error) = monitor.stop().await {
-            core.shared_monitor_fault.store(true, Ordering::Release);
-            tracing::warn!(%error, "failed to join shared monitor consumer");
-        }
-        slot.take();
-    }
-    if core.lifecycle_state_name() != "running"
-        || core.shared_monitor_stopped.load(Ordering::Acquire)
-    {
-        return;
-    }
-    let binding_ids = Arc::clone(&root_ids);
-    let applier = core.clone();
-    let monitor = start_monitor(&roots, move |action| {
-        let applier = applier.clone();
-        let root_ids = Arc::clone(&root_ids);
-        async move { apply_monitor_action(&applier, &root_ids, action).await }
-    });
+}
 
-    publish_watch_coverage(core, &roots, &binding_ids, monitor.as_ref());
-    *slot = monitor.map(|mut monitor| {
-        monitor.binding_ids = binding_ids;
-        monitor
-    });
-    if core.lifecycle_state_name() != "running"
-        || core.shared_monitor_stopped.load(Ordering::Acquire)
+async fn replace_shared_directory_watch(
+    core: &EmulebbCore,
+    roots: Vec<MetadataSharedDirectoryRoot>,
+    binding_ids: Arc<Vec<(PathBuf, i64)>>,
+    register: impl FnMut(&mut RecommendedWatcher, &Path) -> notify::Result<()> + Send + 'static,
+) {
     {
-        if let Some(monitor) = slot.as_mut()
-            && let Err(error) = monitor.stop().await
+        let mut slot = core.shared_dir_monitor.lock().await;
+        // Replacing an identical healthy watcher would drop unsettled events.
+        if slot
+            .as_ref()
+            .is_some_and(|monitor| monitor.matches(&roots, &binding_ids))
         {
-            core.shared_monitor_fault.store(true, Ordering::Release);
-            tracing::warn!(%error, "failed to join stopped shared monitor consumer");
+            return;
         }
-        slot.take();
+        if let Some(monitor) = slot.as_mut() {
+            if let Err(error) = monitor.stop().await {
+                core.shared_monitor_fault.store(true, Ordering::Release);
+                tracing::warn!(%error, "failed to join shared monitor consumer");
+            }
+            slot.take();
+        }
+    }
+    if !monitor_running(core) {
+        return;
+    }
+
+    let root_ids = Arc::clone(&binding_ids);
+    let applier = core.clone();
+    let registered = tokio::task::spawn_blocking(move || {
+        let monitor = start_monitor_with_registration(
+            &roots,
+            move |action| {
+                let applier = applier.clone();
+                let root_ids = Arc::clone(&root_ids);
+                async move { apply_monitor_action(&applier, &root_ids, action).await }
+            },
+            register,
+        );
+        (roots, monitor)
+    })
+    .await;
+    let (roots, mut monitor) = match registered {
+        Ok(value) => value,
+        Err(error) => {
+            core.shared_monitor_fault.store(true, Ordering::Release);
+            core.shared_root_change
+                .coverage
+                .replace([], tokio::time::Instant::now());
+            tracing::warn!(%error, "shared monitor registration worker failed");
+            return;
+        }
+    };
+
+    let mut slot = core.shared_dir_monitor.lock().await;
+    if monitor_running(core) {
+        publish_watch_coverage(core, &roots, &binding_ids, monitor.as_ref());
+        *slot = monitor.map(|mut monitor| {
+            monitor.binding_ids = binding_ids;
+            monitor
+        });
+        return;
+    }
+    drop(slot);
+    if let Some(monitor) = monitor.as_mut()
+        && let Err(error) = monitor.stop().await
+    {
+        core.shared_monitor_fault.store(true, Ordering::Release);
+        tracing::warn!(%error, "failed to join stopped shared monitor consumer");
     }
 }
 
@@ -2172,6 +2220,10 @@ async fn stop_monitor_locked(core: &EmulebbCore) -> anyhow::Result<()> {
         core.shared_monitor_fault.store(true, Ordering::Release);
     }
     let _watcher = core.shared_watcher_gate.lock().await;
+    // A replacement can race the stop flag between its final check and publication.
+    core.shared_root_change
+        .coverage
+        .replace([], tokio::time::Instant::now());
     let mut slot = core.shared_dir_monitor.lock().await;
     let monitor = if let Some(monitor) = slot.as_mut() {
         monitor.stop().await
@@ -2627,6 +2679,65 @@ mod tests {
         );
         core.drain_persistence().await.unwrap();
         drop(core);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_watch_registration_keeps_slot_free_and_drains_before_stop() {
+        let base = crate::unique_runtime_dir("retained-watch-registration");
+        let root = base.join("shared");
+        std::fs::create_dir_all(&root).unwrap();
+        let core = EmulebbCore::new_in_memory(
+            "retained-watch-registration",
+            emulebb_index::FileIndex::in_memory().unwrap(),
+        )
+        .unwrap()
+        .with_incoming_dir(base.join("incoming"));
+        core.create_library_root(&root.to_string_lossy(), true)
+            .await
+            .unwrap()
+            .unwrap();
+        core.shared_monitor_stopped.store(false, Ordering::Release);
+
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let rebuild = {
+            let core = core.clone();
+            let mut entered = Some(entered);
+            tokio::spawn(async move {
+                rebuild_shared_directory_watch_with_registration(&core, move |watcher, path| {
+                    if let Some(entered) = entered.take() {
+                        let _ = entered.send(());
+                        let _ = release_rx.recv();
+                    }
+                    register_recursive_watch(watcher, path)
+                })
+                .await;
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(core.shared_dir_monitor.try_lock().unwrap().is_none());
+
+        rebuild.abort();
+        assert!(rebuild.await.unwrap_err().is_cancelled());
+        assert!(core.shared_watcher_gate.try_lock().is_err());
+        let mut stop = Box::pin(core.stop_shared_directory_monitor());
+        assert!(
+            poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert!(core.shared_monitor_stopped.load(Ordering::Acquire));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(core.shared_dir_monitor.try_lock().unwrap().is_none());
+        core.drain_persistence().await.unwrap();
         std::fs::remove_dir_all(base).unwrap();
     }
 
