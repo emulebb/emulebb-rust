@@ -254,6 +254,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [refreshGeneration, setRefreshGeneration] = useState(0);
   const [eventStreamStatus, setEventStreamStatus] = useState<EventStreamStatus>(pollingEventStreamStatus);
   const session = useRef(new AbortController());
+  const sessionSignal = session.current.signal;
   const searchDownloads = useSearchDownloads();
 
   const resetProtectedState = useCallback(() => {
@@ -489,21 +490,21 @@ export function App({ appearance }: { appearance: Appearance }) {
   }, [tab, refreshGeneration, authState]);
 
   useEffect(() => {
-    if (authState !== "authenticated" || !["settings", "network"].includes(tab)) {
+    if (authState !== "authenticated" || sessionSignal.aborted || !["settings", "network"].includes(tab)) {
       return;
     }
     let cancelled = false;
     const loadSettings = async () => {
       try {
         const [nextSettings, nextNetworkStatus, nextNatStatus, nextIpFilterStatus, nextVpnGuardStatus, nextSettingsSurface] = await Promise.all([
-          client.getSettings(),
+          client.getSettings(sessionSignal),
           client.get<NetworkStatus>("network"),
           client.get<NatStatus>("nat"),
           client.get<IpFilterStatus>("ip-filter"),
           client.get<VpnGuardStatus>("vpn-guard"),
           client.get<SettingsSurface>("settings/surface")
         ]);
-        if (!cancelled) {
+        if (!cancelled && !sessionSignal.aborted) {
           setSupportingReadError("");
           setSettings(nextSettings);
           setNetworkStatus(nextNetworkStatus);
@@ -513,7 +514,7 @@ export function App({ appearance }: { appearance: Appearance }) {
           setSettingsSurface(nextSettingsSurface);
         }
       } catch (caught) {
-        if (!cancelled) {
+        if (!cancelled && !sessionSignal.aborted) {
           setSupportingReadError(errorMessage(caught));
         }
       }
@@ -522,7 +523,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     return () => {
       cancelled = true;
     };
-  }, [tab, authState]);
+  }, [tab, authState, sessionSignal]);
 
   useEffect(() => {
     if (authState !== "authenticated" || tab !== "diagnostics") {
@@ -783,7 +784,6 @@ export function App({ appearance }: { appearance: Appearance }) {
     return () => { document.title = original; };
   }, [authState, route.mobile, Boolean(snapshot), downloadRate, uploadRate]);
   const kadStatus = kad.connected ? "Connected" : kad.running ? "Starting" : "Stopped";
-  const sessionSignal = session.current.signal;
 
   const tabs: { tab: Tab; label: string; icon: ComponentChildren; value?: string; state?: TabStatus }[] = [
     { tab: "overview", label: "Dashboard", icon: <Activity size={16} /> },
@@ -1043,7 +1043,10 @@ export function App({ appearance }: { appearance: Appearance }) {
                 focusedSection={settingsSectionTarget}
                 client={client}
                 run={run}
-                onSettingsSaved={(nextSettings) => setSettings(nextSettings)}
+                sessionSignal={sessionSignal}
+                onSettingsSaved={(nextSettings) => {
+                  if (!sessionSignal.aborted) setSettings(nextSettings);
+                }}
                 openSection={(name) => {
                   setSettingsSectionTarget(name);
                   navigateToTab(settingsSectionTabs[name] ?? "settings");

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { RefreshCw, Save } from "lucide-preact";
 import { RestClient, RestError, type IpFilterStatus, type NatStatus, type NetworkReadiness, type NetworkStatus, type VpnGuardStatus } from "./api";
-import type { RunFunction } from "./views";
+import { OperationCancelledError, type RunFunction } from "./views";
 import { errorMessage } from "./format";
 import { Metric } from "./components";
 import {
@@ -18,6 +18,7 @@ export function SettingsView(props: {
   vpnGuardStatus: VpnGuardStatus | null;
   focusedSection: string | null;
   client: RestClient;
+  sessionSignal: AbortSignal;
   run: RunFunction;
   onSettingsSaved: (settings: SettingsSnapshot) => void;
   openSection: (name: string) => void;
@@ -58,12 +59,18 @@ export function SettingsView(props: {
     setIssues((current) => { const next = { ...current }; delete next[key]; return next; });
   };
   const save = async () => {
+    const signal = props.sessionSignal;
+    if (signal.aborted) throw new OperationCancelledError();
     if (admission.current || !ready || !dirty || errors.size || needsReload) return;
     const patch = settingsPatch(snapshot, fields, draft);
     if (!patch) return;
     admission.current = true; setBusy(true); setSaveError(""); setIssues({});
-    try { props.onSettingsSaved(await props.client.patchSettings(patch)); }
-    catch (caught) {
+    try {
+      const next = await props.client.patchSettings(patch, signal);
+      // WHY: A completed server write or response can outlive browser cancellation.
+      if (!signal.aborted) props.onSettingsSaved(next);
+    } catch (caught) {
+      if (signal.aborted) return;
       const reload = !(caught instanceof RestError) || caught.status === 409 || caught.status >= 500;
       setNeedsReload(reload);
       setSaveError(reload ? `${errorMessage(caught)} Your edits are kept. Read the current settings before another save.` : errorMessage(caught));
@@ -76,10 +83,13 @@ export function SettingsView(props: {
     } finally { admission.current = false; setBusy(false); }
   };
   const reload = async () => {
+    const signal = props.sessionSignal;
+    if (signal.aborted) throw new OperationCancelledError();
     if (admission.current) return;
     admission.current = true; setBusy(true);
     try {
-      const next = await props.client.getSettings();
+      const next = await props.client.getSettings(signal);
+      if (signal.aborted) return;
       setDraft(settingsDraft(next, fields)); setNeedsReload(false); setSaveError(""); setIssues({});
       props.onSettingsSaved(next);
     }

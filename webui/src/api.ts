@@ -830,13 +830,13 @@ export class RestClient {
   }
 
   /** Preserve the opaque saved revision alongside coherent settings data. */
-  async getSettings(): Promise<SettingsSnapshot> {
-    return checkedSettingsSnapshot(await this.request<SettingsSnapshot>("GET", "settings", undefined, "json"));
+  async getSettings(signal?: AbortSignal): Promise<SettingsSnapshot> {
+    return checkedSettingsSnapshot(await this.request<SettingsSnapshot>("GET", "settings", undefined, "json", signal));
   }
 
   /** Submit one CAS write without retry or revision conversion. */
-  async patchSettings(patch: SettingsPatch): Promise<SettingsSnapshot> {
-    return checkedSettingsSnapshot(await this.request<SettingsSnapshot>("PATCH", "settings", patch, "json"));
+  async patchSettings(patch: SettingsPatch, signal?: AbortSignal): Promise<SettingsSnapshot> {
+    return checkedSettingsSnapshot(await this.request<SettingsSnapshot>("PATCH", "settings", patch, "json", signal));
   }
 
   async get<T>(path: string, signal?: AbortSignal): Promise<T> {
