@@ -287,6 +287,7 @@ fn windows_disk_extent_key(device_path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(unix))]
     use std::path::PathBuf;
 
     #[test]
