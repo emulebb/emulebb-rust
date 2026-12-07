@@ -3,12 +3,13 @@ use crate::{EmulebbCore, download_attempts::DownloadAttemptGuard, physical_disk:
 use anyhow::Result;
 use emulebb_ed2k::{disk_space, ed2k_transfer::StorageSpaceReservation};
 use emulebb_metadata::DownloadIntent;
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 const MIB: u64 = 1024 * 1024;
 const MIN_AUTOMATIC_FLOOR: u64 = 64 * MIB;
 const MAX_AUTOMATIC_FLOOR: u64 = 1024 * MIB;
+const STORAGE_ADMISSION_DEADLINE: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DownloadStorageCapacity {
@@ -122,7 +123,10 @@ impl EmulebbCore {
             biased;
             () = shutdown.cancelled() => Ok(DownloadStorageCapacity::Ineligible),
             () = cancel.cancelled() => Ok(DownloadStorageCapacity::Ineligible),
-            result = self.probe_download_storage(guard) => result,
+            result = tokio::time::timeout(
+                STORAGE_ADMISSION_DEADLINE,
+                self.probe_download_storage(guard),
+            ) => result.unwrap_or(Ok(DownloadStorageCapacity::Waiting)),
         }
     }
 
@@ -196,6 +200,8 @@ impl EmulebbCore {
         if !current {
             return Ok(DownloadStorageCapacity::Ineligible);
         }
+        // If the caller times out, the native probe still owns its blocking
+        // capacity until it returns. Only this live receipt can reserve space.
         let sufficient = self
             .ed2k_transfers
             .inspect_storage_space(&input, sufficient_storage)
@@ -218,6 +224,46 @@ impl EmulebbCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_storage_admission_defers_the_exact_job() {
+        let core = EmulebbCore::new_in_memory(
+            "storage-deadline",
+            emulebb_index::FileIndex::in_memory().unwrap(),
+        )
+        .unwrap();
+        let guard = core
+            .download_attempts
+            .try_enter(
+                emulebb_metadata::JobToken {
+                    job_id: emulebb_metadata::JobId::new(1).unwrap(),
+                    generation: 1,
+                },
+                emulebb_kad_proto::Ed2kHash::from_bytes([1; 16]),
+            )
+            .unwrap();
+        let _held = core.download_attempts.storage_admission.lock().await;
+        let shutdown = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            core.check_download_storage_space(&guard, &shutdown)
+                .await
+                .unwrap(),
+            DownloadStorageCapacity::Waiting
+        );
+        assert_eq!(started.elapsed(), STORAGE_ADMISSION_DEADLINE);
+        assert!(core.download_attempts.storage_reservations().is_empty());
+
+        shutdown.cancel();
+        assert_eq!(
+            core.check_download_storage_space(&guard, &shutdown)
+                .await
+                .unwrap(),
+            DownloadStorageCapacity::Ineligible
+        );
+        assert_eq!(started.elapsed(), STORAGE_ADMISSION_DEADLINE);
+    }
+
     #[test]
     fn aggregate_reservation_honors_floor_and_overflow_fails_closed() {
         assert!(volume_meets_reservation(150, 100, 50));
