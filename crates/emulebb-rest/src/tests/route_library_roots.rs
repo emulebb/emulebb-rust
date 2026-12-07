@@ -67,7 +67,7 @@ async fn storage_view_retains_response_bytes_until_the_last_transport_slice_is_d
     // The isolated Core uses Native's default budget. Leave room for the
     // retained inventory itself, with all remaining bytes under test pressure.
     let pressure = TransferPersistenceLimits::default().transient_bytes()
-        - MetadataStore::RETAINED_STORAGE_PATHS_BYTES;
+        - MetadataStore::STORAGE_INVENTORY_BYTES;
     let input = core.storage_paths().await.unwrap().retained;
     let error = input.try_project(pressure, |_| Ok(())).unwrap_err();
     assert!(matches!(

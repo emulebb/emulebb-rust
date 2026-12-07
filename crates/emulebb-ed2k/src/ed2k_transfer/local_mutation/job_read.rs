@@ -7,7 +7,7 @@ use super::*;
 use crate::ed2k_transfer as transfer;
 use anyhow::Context;
 use emulebb_metadata::{
-    DownloadJobRecord, JobId, JobToken, MetadataDownloadHostnameHint, MetadataRetainedStoragePaths,
+    DownloadJobRecord, JobId, JobToken, MetadataDownloadHostnameHint, MetadataStorageInventory,
     MetadataStore,
 };
 
@@ -16,7 +16,7 @@ const DOWNLOAD_HOSTNAME_HINT_PAGE_SIZE: usize = 4;
 #[derive(Clone)]
 pub(in crate::ed2k_transfer) enum JobRead {
     Exact(JobId),
-    RetainedStoragePaths,
+    StorageInventory,
     Detail(JobId),
     Parts(JobId, Option<u32>, usize),
     VerifiedParts(emulebb_metadata::JobToken),
@@ -68,7 +68,7 @@ pub(in crate::ed2k_transfer) enum JobRead {
 }
 pub(in crate::ed2k_transfer) enum JobReadResult {
     Exact(Option<RetainedRead<DownloadJobRecord>>),
-    RetainedStoragePaths(RetainedRead<MetadataRetainedStoragePaths>),
+    StorageInventory(RetainedRead<MetadataStorageInventory>),
     Detail(Option<RetainedRead<emulebb_metadata::MetadataDownloadDetail>>),
     Parts(Option<RetainedRead<emulebb_metadata::MetadataDownloadPartPage>>),
     VerifiedParts(Option<RetainedRead<emulebb_metadata::MetadataDownloadVerifiedParts>>),
@@ -230,7 +230,7 @@ impl LocalMutationRegistry {
                 ensure!((1..=256).contains(&limit), "invalid publication page");
                 2 * 1024 * 1024 + 4096
             }
-            JobRead::RetainedStoragePaths => MetadataStore::RETAINED_STORAGE_PATHS_BYTES,
+            JobRead::StorageInventory => MetadataStore::STORAGE_INVENTORY_BYTES,
             JobRead::Latest(_) => 1024 * 1024,
             JobRead::Exact(_) | JobRead::Detail(_) => 1024 * 1024,
             JobRead::Execution(_) | JobRead::SelectExecution(_) => 6 * 1024 * 1024,
@@ -442,14 +442,12 @@ impl LocalMutationRegistry {
                     .map(|value| {
                         JobReadResult::Names(RetainedRead::new(value, capacity.take_result()))
                     }),
-                JobRead::RetainedStoragePaths => {
-                    metadata.retained_download_storage_paths().map(|value| {
-                        JobReadResult::RetainedStoragePaths(RetainedRead::new(
-                            value,
-                            capacity.take_result(),
-                        ))
-                    })
-                }
+                JobRead::StorageInventory => metadata.storage_inventory().map(|value| {
+                    JobReadResult::StorageInventory(RetainedRead::new(
+                        value,
+                        capacity.take_result(),
+                    ))
+                }),
                 JobRead::Exact(id) => metadata.download_job(id).map(|value| {
                     JobReadResult::Exact(
                         value.map(|value| RetainedRead::new(value, capacity.take_result())),
@@ -1141,12 +1139,9 @@ impl transfer::Ed2kTransferRuntime {
         Ok(parts)
     }
 
-    pub async fn retained_download_storage_paths(
-        &self,
-    ) -> Result<RetainedRead<MetadataRetainedStoragePaths>> {
-        let JobReadResult::RetainedStoragePaths(paths) = self
-            .read_job_metadata(JobRead::RetainedStoragePaths)
-            .await?
+    pub async fn storage_inventory(&self) -> Result<RetainedRead<MetadataStorageInventory>> {
+        let JobReadResult::StorageInventory(paths) =
+            self.read_job_metadata(JobRead::StorageInventory).await?
         else {
             unreachable!()
         };

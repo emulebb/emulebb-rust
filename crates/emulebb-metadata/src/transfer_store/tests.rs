@@ -882,7 +882,7 @@ fn retained_delivery_destinations_charge_once_and_survive_until_last_journal_set
         1025
     );
     assert_eq!(
-        store.retained_download_storage_paths().unwrap().incoming,
+        store.storage_inventory().unwrap().incoming,
         [destination.clone()]
     );
 
@@ -917,7 +917,7 @@ fn retained_delivery_destinations_charge_once_and_survive_until_last_journal_set
         Some(destination_id)
     );
     assert_eq!(
-        store.retained_download_storage_paths().unwrap().incoming,
+        store.storage_inventory().unwrap().incoming,
         [destination.clone()]
     );
     assert!(
@@ -926,13 +926,7 @@ fn retained_delivery_destinations_charge_once_and_survive_until_last_journal_set
             .unwrap()
     );
     assert_eq!(native_path_row_id(&store, &destination), None);
-    assert!(
-        store
-            .retained_download_storage_paths()
-            .unwrap()
-            .incoming
-            .is_empty()
-    );
+    assert!(store.storage_inventory().unwrap().incoming.is_empty());
     assert!(native_path_row_id(&store, &first.target_path).is_some());
     assert!(native_path_row_id(&store, &last.target_path).is_some());
 }

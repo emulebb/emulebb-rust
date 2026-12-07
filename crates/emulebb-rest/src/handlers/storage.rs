@@ -8,7 +8,7 @@ use axum::{
 };
 use emulebb_core::{RetainedRead, StorageCapacity, StoragePaths, normal_path_display};
 use emulebb_diagnostics::{PROFILE_LOG_DIRECTORY_NAME, configured_writer_directory};
-use emulebb_metadata::MetadataRetainedStoragePaths;
+use emulebb_metadata::MetadataStorageInventory;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -78,7 +78,7 @@ fn directory_roles(
     writer_directory: Option<PathBuf>,
 ) -> (
     BTreeMap<PathBuf, Vec<Role>>,
-    RetainedRead<MetadataRetainedStoragePaths>,
+    RetainedRead<MetadataStorageInventory>,
 ) {
     let mut directories = BTreeMap::<_, Vec<Role>>::new();
     let mut add = |path, kind, name| {
@@ -102,20 +102,24 @@ fn directory_roles(
     for path in &paths.retained.incoming {
         add(path.clone(), RoleKind::Incoming, None);
     }
-    for category in paths.categories {
-        if let Some(path) = category.temp_dir {
+    for category in &paths.retained.categories {
+        if let Some(path) = &category.temp {
             add(
-                path.into(),
+                path.clone(),
                 RoleKind::CategoryTemp,
                 Some(category.name.clone()),
             );
         }
-        if let Some(path) = category.destination_dir {
-            add(path.into(), RoleKind::CategoryIncoming, Some(category.name));
+        if let Some(path) = &category.incoming {
+            add(
+                path.clone(),
+                RoleKind::CategoryIncoming,
+                Some(category.name.clone()),
+            );
         }
     }
-    for path in paths.shares {
-        add(path, RoleKind::Shared, None);
+    for path in &paths.retained.shared {
+        add(path.clone(), RoleKind::Shared, None);
     }
     if let Some(path) = web_root {
         add(path, RoleKind::WebUi, None);

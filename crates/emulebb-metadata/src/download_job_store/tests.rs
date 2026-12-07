@@ -1,5 +1,52 @@
 use super::*;
 
+#[test]
+fn storage_inventory_tracks_committed_category_paths_and_sharing_origins() {
+    use crate::MetadataSharedDirectoryRoot;
+
+    let store = MetadataStore::in_memory().unwrap();
+    let incoming = std::path::Path::new("incoming");
+    let media = std::path::Path::new("media");
+    let shared = std::path::Path::new("shared");
+    store
+        .replace_shared_directory_roots(&[MetadataSharedDirectoryRoot {
+            path: shared.into(),
+            monitor_owned: false,
+            shareable: true,
+            accessible: false,
+            watch_enabled: true,
+        }])
+        .unwrap();
+    let category = store
+        .create_category("Media", Some("category-temp"), Some("media"), "", incoming)
+        .unwrap();
+
+    let active = store.storage_inventory().unwrap();
+    assert_eq!(active.categories.len(), 1);
+    assert_eq!(active.categories[0].name, "Media");
+    assert_eq!(
+        active.categories[0].temp.as_deref(),
+        Some(std::path::Path::new("category-temp"))
+    );
+    assert_eq!(active.categories[0].incoming.as_deref(), Some(media));
+    for path in [incoming, media, shared] {
+        assert!(active.shared.iter().any(|root| root == path));
+    }
+
+    assert!(
+        store
+            .delete_category(category.id, incoming)
+            .unwrap()
+            .deleted
+    );
+    let removed = store.storage_inventory().unwrap();
+    assert!(removed.categories.is_empty());
+    assert!(!removed.shared.iter().any(|root| root == media));
+    for path in [incoming, shared] {
+        assert!(removed.shared.iter().any(|root| root == path));
+    }
+}
+
 fn request(hash: u8, size: Option<u64>) -> DownloadJobRequest {
     DownloadJobRequest {
         file_hash: hex::encode([hash; 16]),
@@ -740,7 +787,7 @@ fn retained_temp_paths_deduplicate_jobs_and_exclude_retired_storage() {
         tx.commit().unwrap();
     }
     assert_eq!(
-        store.retained_download_storage_paths().unwrap().temp,
+        store.storage_inventory().unwrap().temp,
         [
             stopped_root.clone(),
             faulted_root.clone(),
@@ -757,19 +804,16 @@ fn retained_temp_paths_deduplicate_jobs_and_exclude_retired_storage() {
     assert_eq!(completed_job.selected_temp, Some(completed_root));
     assert!(store.finalize_transfer_retirement(removed.job_id).unwrap());
     assert_eq!(
-        store.retained_download_storage_paths().unwrap().temp,
+        store.storage_inventory().unwrap().temp,
         [stopped_root.clone(), faulted_root.clone()]
     );
     assert!(store.remove_download_job(stopped.job_id).unwrap());
     assert_eq!(
-        store.retained_download_storage_paths().unwrap().temp,
+        store.storage_inventory().unwrap().temp,
         [stopped_root, faulted_root.clone()]
     );
     assert!(store.finalize_transfer_retirement(stopped.job_id).unwrap());
-    assert_eq!(
-        store.retained_download_storage_paths().unwrap().temp,
-        [faulted_root]
-    );
+    assert_eq!(store.storage_inventory().unwrap().temp, [faulted_root]);
 
     let conn = store.connection().unwrap();
     for (seek, index) in [

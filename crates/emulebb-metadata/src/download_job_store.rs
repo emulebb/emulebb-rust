@@ -29,9 +29,37 @@ const RETAINED_DESTINATION_NEXT: &str = "SELECT p.id,p.platform,length(p.native_
         WHERE destination_path_id > ?1
     )";
 
-pub struct MetadataRetainedStoragePaths {
+const SHARED_PATH_NEXT: &str = "SELECT p.id,p.platform,length(p.native_path),
+    CASE WHEN length(p.native_path)<=?2 THEN p.native_path END
+    FROM local_paths p WHERE p.id=(
+        SELECT min(r.path_id) FROM shared_directory_roots r
+        WHERE r.path_id>?1 AND r.deleted_at_s IS NULL AND r.enabled=1
+          AND EXISTS (
+              SELECT 1 FROM shared_directory_root_origins o
+              WHERE o.root_id=r.id AND o.origin IN ('explicit','implicit')
+          )
+    )";
+
+const CATEGORY_STORAGE: &str = "SELECT length(CAST(c.name AS BLOB)),c.name,
+    length(t.native_path),t.platform,CASE WHEN length(t.native_path)<=?1 THEN t.native_path END,
+    length(d.native_path),d.platform,CASE WHEN length(d.native_path)<=?1 THEN d.native_path END
+    FROM categories c
+    LEFT JOIN local_paths t ON t.id=c.temp_path_id
+    LEFT JOIN local_paths d ON d.id=c.destination_path_id
+    WHERE c.temp_path_id IS NOT NULL OR c.destination_path_id IS NOT NULL
+    ORDER BY c.name COLLATE BINARY";
+
+pub struct MetadataStorageInventory {
     pub temp: Vec<PathBuf>,
     pub incoming: Vec<PathBuf>,
+    pub categories: Vec<MetadataCategoryStorage>,
+    pub shared: Vec<PathBuf>,
+}
+
+pub struct MetadataCategoryStorage {
+    pub name: String,
+    pub temp: Option<PathBuf>,
+    pub incoming: Option<PathBuf>,
 }
 
 pub(crate) fn validate_job_path(path: &std::path::Path) -> Result<()> {
@@ -213,37 +241,88 @@ pub(crate) fn read_job(conn: &Connection, id: JobId) -> Result<Option<DownloadJo
     Ok(conn.query_row(&sql, [id], row_job).optional()?)
 }
 
-fn read_retained_paths(conn: &Connection, sql: &str, bytes: &mut usize) -> Result<Vec<PathBuf>> {
+fn charge_storage_row(bytes: &mut usize, charge: usize) -> Result<()> {
+    *bytes += charge;
+    ensure!(
+        *bytes <= MetadataStore::STORAGE_INVENTORY_BYTES,
+        "storage inventory exceeds metadata byte allowance"
+    );
+    Ok(())
+}
+
+fn read_storage_paths(
+    conn: &Connection,
+    sql: &str,
+    path_limit: usize,
+    bytes: &mut usize,
+) -> Result<Vec<PathBuf>> {
     let mut next = conn.prepare_cached(sql)?;
     let mut result = Vec::new();
     let mut last = 0i64;
     // Each index seek skips every owner already represented by the last path.
     loop {
-        let mut rows = next.query([last, MAX_JOB_PATH_BYTES as i64])?;
+        let mut rows = next.query([last, path_limit as i64])?;
         let Some(row) = rows.next()? else { break };
-        *bytes += bounded_row_bytes(row, &[(2, MAX_JOB_PATH_BYTES, 4)])?;
-        ensure!(
-            *bytes <= MetadataStore::RETAINED_STORAGE_PATHS_BYTES,
-            "retained download storage paths exceed metadata byte allowance"
-        );
+        charge_storage_row(bytes, bounded_row_bytes(row, &[(2, path_limit, 4)])?)?;
         last = row.get(0)?;
         result.push(path_from_row(row, 1, 3)?);
     }
     Ok(result)
 }
 
-impl MetadataStore {
-    /// Shared representation and traversal charge for both retained path sets.
-    pub const RETAINED_STORAGE_PATHS_BYTES: usize = JOB_PAGE_BYTES;
+fn read_category_storage(
+    conn: &Connection,
+    bytes: &mut usize,
+) -> Result<Vec<MetadataCategoryStorage>> {
+    let path_limit = MetadataStore::STORAGE_INVENTORY_BYTES;
+    let mut stmt = conn.prepare_cached(CATEGORY_STORAGE)?;
+    let mut rows = stmt.query([path_limit as i64])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        charge_storage_row(
+            bytes,
+            bounded_row_bytes(row, &[(0, 64, 2), (2, path_limit, 4), (5, path_limit, 4)])?,
+        )?;
+        result.push(MetadataCategoryStorage {
+            name: row.get(1)?,
+            temp: optional_path_from_row(row, 3, 4)?,
+            incoming: optional_path_from_row(row, 6, 7)?,
+        });
+    }
+    Ok(result)
+}
 
-    /// Read temp roots and the destinations still owned by delivery journals.
-    pub fn retained_download_storage_paths(&self) -> Result<MetadataRetainedStoragePaths> {
+impl MetadataStore {
+    /// Shared representation and traversal charge for the entire inventory.
+    pub const STORAGE_INVENTORY_BYTES: usize = JOB_PAGE_BYTES;
+
+    /// Read assigned paths, delivery journals, categories and active sharing roots
+    /// together so Diagnostics can show the roles for one committed state.
+    pub fn storage_inventory(&self) -> Result<MetadataStorageInventory> {
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
         let mut bytes = 0usize;
-        let temp = read_retained_paths(&tx, RETAINED_TEMP_PATH_NEXT, &mut bytes)?;
-        let incoming = read_retained_paths(&tx, RETAINED_DESTINATION_NEXT, &mut bytes)?;
-        Ok(MetadataRetainedStoragePaths { temp, incoming })
+        let temp =
+            read_storage_paths(&tx, RETAINED_TEMP_PATH_NEXT, MAX_JOB_PATH_BYTES, &mut bytes)?;
+        let incoming = read_storage_paths(
+            &tx,
+            RETAINED_DESTINATION_NEXT,
+            MAX_JOB_PATH_BYTES,
+            &mut bytes,
+        )?;
+        let categories = read_category_storage(&tx, &mut bytes)?;
+        let shared = read_storage_paths(
+            &tx,
+            SHARED_PATH_NEXT,
+            Self::STORAGE_INVENTORY_BYTES,
+            &mut bytes,
+        )?;
+        Ok(MetadataStorageInventory {
+            temp,
+            incoming,
+            categories,
+            shared,
+        })
     }
 
     /// Allocate identity and latest pointer together. An unfinished duplicate
