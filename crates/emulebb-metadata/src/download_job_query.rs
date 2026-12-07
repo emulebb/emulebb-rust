@@ -8,6 +8,7 @@ use crate::transfer_store::transfer_counts_from_connection;
 use crate::{DownloadJobRecord, JobId, MetadataStore, MetadataTransferCounts};
 
 pub const DOWNLOAD_CHANGE_BATCH_LIMIT: usize = 1_024;
+pub const DOWNLOAD_CONTENT_PAGE_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DownloadContentHead {
@@ -15,7 +16,69 @@ pub struct DownloadContentHead {
     pub latest_job: Option<JobId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurrentDownloadContent {
+    pub hash: [u8; 16],
+    pub job_id: JobId,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DownloadContentPage {
+    pub entries: Vec<CurrentDownloadContent>,
+    pub next_after: Option<JobId>,
+}
+
 impl MetadataStore {
+    /// Stop a paged bootstrap at the highest current head when it began.
+    pub fn download_content_upper_job(&self) -> Result<Option<JobId>> {
+        Ok(self.connection()?.query_row(
+            "SELECT max(latest_download_job_id) FROM known_files",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn download_content_page(
+        &self,
+        after: Option<JobId>,
+        upper: Option<JobId>,
+        limit: usize,
+    ) -> Result<DownloadContentPage> {
+        ensure!(
+            (1..=DOWNLOAD_CONTENT_PAGE_LIMIT).contains(&limit),
+            "invalid download content page size"
+        );
+        let connection = self.connection()?;
+        let mut query = connection.prepare_cached(
+            "SELECT ed2k_hash, latest_download_job_id FROM known_files
+             WHERE latest_download_job_id > ?1 AND latest_download_job_id <= ?2
+             ORDER BY latest_download_job_id LIMIT ?3",
+        )?;
+        let mut rows = query.query(params![
+            after.map_or(0, JobId::get),
+            upper.map_or(0, JobId::get),
+            i64::try_from(limit + 1)?
+        ])?;
+        let mut entries = Vec::<CurrentDownloadContent>::with_capacity(limit);
+        while let Some(row) = rows.next()? {
+            if entries.len() == limit {
+                let next_after = entries.last().map(|entry| entry.job_id);
+                return Ok(DownloadContentPage {
+                    entries,
+                    next_after,
+                });
+            }
+            entries.push(CurrentDownloadContent {
+                hash: row.get_ref(0)?.as_blob()?.try_into()?,
+                job_id: row.get(1)?,
+            });
+        }
+        Ok(DownloadContentPage {
+            entries,
+            next_after: None,
+        })
+    }
+
     /// Resolve changed jobs through durable outcomes when cleanup removed the
     /// execution row. A missing head is an explicit content removal. If any
     /// job has no identity evidence, the caller must rebuild its projection.

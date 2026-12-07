@@ -1,7 +1,7 @@
 //! Bounded identity notifications. Subscribe and baseline share the publish lock.
 use crate::{EmulebbCore, JobId};
 use emulebb_ed2k::ed2k_transfer::{DownloadJobChangeObserver, RetainedRead};
-use emulebb_metadata::{DOWNLOAD_CHANGE_BATCH_LIMIT, DownloadContentHead};
+use emulebb_metadata::{DOWNLOAD_CHANGE_BATCH_LIMIT, DownloadContentHead, DownloadContentPage};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -93,6 +93,14 @@ pub struct DownloadEventSubscription {
 pub struct DownloadEventPosition {
     pub epoch: String,
     pub revision: u64,
+}
+
+/// A bounded initial read. Replay changes from this baseline after loading
+/// the pages, and restart the read if the baseline has expired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadContentBootstrap {
+    pub baseline: DownloadEventPosition,
+    upper_job: Option<JobId>,
 }
 
 /// Internal consumer result. A reset requires a fresh projection at the
@@ -273,6 +281,38 @@ impl EmulebbCore {
     /// subsequent changes are not skipped.
     pub fn download_changes(&self, after: Option<&DownloadEventPosition>) -> DownloadChanges {
         self.download_events.changes(after)
+    }
+
+    pub async fn begin_download_content_bootstrap(
+        &self,
+    ) -> anyhow::Result<DownloadContentBootstrap> {
+        self.persistence_owner.check_coherent_state()?;
+        // Capture before the upper bound so the subsequent poll covers every
+        // mutation overlapping the paged read, including later admissions.
+        let DownloadChanges::Reset { through: baseline } = self.download_changes(None) else {
+            unreachable!()
+        };
+        let upper_job = self.ed2k_transfers.download_content_upper_job().await?;
+        self.persistence_owner.check_coherent_state()?;
+        Ok(DownloadContentBootstrap {
+            baseline,
+            upper_job,
+        })
+    }
+
+    pub async fn download_content_bootstrap_page(
+        &self,
+        bootstrap: &DownloadContentBootstrap,
+        after: Option<JobId>,
+        limit: usize,
+    ) -> anyhow::Result<RetainedRead<DownloadContentPage>> {
+        self.persistence_owner.check_coherent_state()?;
+        let page = self
+            .ed2k_transfers
+            .download_content_page(after, bootstrap.upper_job, limit)
+            .await?;
+        self.persistence_owner.check_coherent_state()?;
+        Ok(page)
     }
 
     /// Resolve the latest job for each changed content identity in one read.

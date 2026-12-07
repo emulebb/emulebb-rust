@@ -593,6 +593,84 @@ async fn committed_start_stop_and_remove_notify_despite_catalogue_publication_fa
 }
 
 #[tokio::test]
+async fn content_bootstrap_bounds_pages_and_replays_overlapping_changes() {
+    let (core, owner) = setup();
+    let first = job(&core, 0x71, None).job_id;
+    let skipped = job(&core, 0x72, None).job_id;
+    let last = job(&core, 0x73, None).job_id;
+    let bootstrap = core.begin_download_content_bootstrap().await.unwrap();
+    let page = core
+        .download_content_bootstrap_page(&bootstrap, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.entries.as_slice(),
+        &[crate::CurrentDownloadContent {
+            hash: [0x71; 16],
+            job_id: first
+        }]
+    );
+    assert_eq!(page.next_after, Some(first));
+    drop(page);
+
+    assert_eq!(
+        core.remove_download(first, false).await.unwrap(),
+        DownloadChange::Changed
+    );
+    assert_eq!(
+        core.remove_download(skipped, false).await.unwrap(),
+        DownloadChange::Changed
+    );
+    let (_, replacement) = core
+        .create_download(crate::DownloadCreate {
+            source: crate::DownloadCreateSource::Ed2kLink {
+                link: format!("ed2k://|file|Sample.bin|16|{}|/", hex::encode([0x71; 16])),
+            },
+            category: None,
+            intent: DownloadIntent::Stopped,
+            redownload: false,
+        })
+        .await
+        .unwrap();
+    assert!(replacement.id > last);
+    let page = core
+        .download_content_bootstrap_page(&bootstrap, Some(first), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.entries.as_slice(),
+        &[crate::CurrentDownloadContent {
+            hash: [0x73; 16],
+            job_id: last
+        }]
+    );
+    assert_eq!(page.next_after, None);
+    drop(page);
+
+    let crate::DownloadContentChanges::Delta { heads, .. } = core
+        .download_content_changes(Some(&bootstrap.baseline))
+        .await
+        .unwrap()
+    else {
+        panic!("expected changes overlapping the bootstrap");
+    };
+    assert_eq!(
+        heads.as_slice(),
+        &[
+            crate::DownloadContentHead {
+                hash: [0x71; 16],
+                latest_job: Some(replacement.id)
+            },
+            crate::DownloadContentHead {
+                hash: [0x72; 16],
+                latest_job: None
+            },
+        ]
+    );
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test]
 async fn batch_keeps_request_order_and_continues_after_item_failure() {
     let (core, owner) = setup();
     let category = core

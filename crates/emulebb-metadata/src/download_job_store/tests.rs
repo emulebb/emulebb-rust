@@ -706,6 +706,11 @@ fn removed_pending_cleanup_does_not_block_new_job_or_change_its_head() {
 fn content_heads_distinguish_unknown_jobs_from_removed_content() {
     let store = MetadataStore::in_memory().unwrap();
     let missing = JobId::new(1).unwrap();
+    assert_eq!(store.download_content_upper_job().unwrap(), None);
+    let empty = store.download_content_page(None, None, 1).unwrap();
+    assert!(empty.entries.is_empty());
+    assert_eq!(empty.next_after, None);
+    assert!(store.download_content_page(None, None, 0).is_err());
     assert_eq!(store.download_content_heads(&[]).unwrap(), Some(Vec::new()));
     assert_eq!(store.download_content_heads(&[missing]).unwrap(), None);
     assert!(
