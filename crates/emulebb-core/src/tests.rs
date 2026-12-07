@@ -188,6 +188,38 @@ fn ed2k_link_parser_enriches_duplicate_source_metadata() {
     assert_eq!(parsed.sources[0].connect_options, Some(3));
 }
 
+#[test]
+fn ed2k_link_parser_keeps_placeholder_sources_anonymous_until_a_usable_hash_arrives() {
+    let prefix = "ed2k://|file|Identity.bin|123|00112233445566778899aabbccddeeff|sources";
+    for placeholder in [
+        "00000000000000000000000000000000",
+        "00000000000e00000000000000006f00",
+    ] {
+        let anonymous = format!(",192.0.2.10:4662:{placeholder}:7,192.0.2.11:4662:{placeholder}");
+        let malformed = ",192.0.2.12:4662:invalid";
+        let parsed = parse_ed2k_link(&format!("{prefix}{anonymous}{malformed}|/")).unwrap();
+        assert_eq!(parsed.sources.len(), 2);
+        assert!(
+            parsed
+                .sources
+                .iter()
+                .all(|source| source.user_hash.is_none())
+        );
+        assert_eq!(parsed.sources[0].connect_options, Some(7));
+        assert_eq!(parsed.sources[1].connect_options, None);
+
+        let usable = ",192.0.2.10:4662:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let parsed = parse_ed2k_link(&format!("{prefix}{anonymous}{usable}|/")).unwrap();
+        assert_eq!(parsed.file_hash, "00112233445566778899aabbccddeeff");
+        assert_eq!(parsed.sources.len(), 2);
+        assert_eq!(
+            parsed.sources[0].user_hash.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(parsed.sources[0].connect_options, Some(7));
+    }
+}
+
 mod category_persistence;
 mod core_config;
 mod download_endgame;

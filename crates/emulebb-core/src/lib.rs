@@ -51,8 +51,8 @@ use emulebb_ed2k::{
         Ed2kPeerDownloadOutcome, Ed2kPeerDownloadReport, Ed2kPeerUploadContext, Ed2kSecureIdent,
         HelloBuddySnapshot, OutboundBuddyLinkOptions, PeerHelloUdpReachability,
         download_files_from_peer, ed2k_callback_session_channel, emule_connect_options,
-        encode_kad_callback_relay_frame, run_ed2k_listener, run_outbound_buddy_link,
-        set_live_hello_buddy_snapshot,
+        encode_kad_callback_relay_frame, has_usable_peer_user_hash, run_ed2k_listener,
+        run_outbound_buddy_link, set_live_hello_buddy_snapshot,
     },
     ed2k_transfer::{
         ED2K_CALLBACK_TICKET_MAX_LIFETIME, ED2K_PART_SIZE, Ed2kCallbackReservation,
@@ -7549,19 +7549,19 @@ fn parse_ed2k_link_sources<'a>(sections: impl Iterator<Item = &'a str>) -> Vec<E
             let (address, port, user_hash, connect_options) = match parts.as_slice() {
                 [address, port] => (*address, *port, None, None),
                 [address, port, user_hash] => {
-                    let Some(user_hash) = parse_ed2k_source_user_hash(user_hash) else {
+                    let Ok(user_hash) = parse_ed2k_source_user_hash(user_hash) else {
                         continue;
                     };
-                    (*address, *port, Some(user_hash), None)
+                    (*address, *port, user_hash, None)
                 }
                 [address, port, user_hash, connect_options] => {
-                    let Some(user_hash) = parse_ed2k_source_user_hash(user_hash) else {
+                    let Ok(user_hash) = parse_ed2k_source_user_hash(user_hash) else {
                         continue;
                     };
                     let Ok(connect_options) = connect_options.parse::<u8>() else {
                         continue;
                     };
-                    (*address, *port, Some(user_hash), Some(connect_options))
+                    (*address, *port, user_hash, Some(connect_options))
                 }
                 _ => continue,
             };
@@ -7600,9 +7600,10 @@ fn parse_ed2k_link_sources<'a>(sections: impl Iterator<Item = &'a str>) -> Vec<E
     sources
 }
 
-fn parse_ed2k_source_user_hash(value: &str) -> Option<String> {
-    (value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| value.to_ascii_lowercase())
+fn parse_ed2k_source_user_hash(value: &str) -> Result<Option<String>, hex::FromHexError> {
+    let mut hash = [0; 16];
+    hex::decode_to_slice(value, &mut hash)?;
+    Ok(has_usable_peer_user_hash(&hash).then(|| value.to_ascii_lowercase()))
 }
 
 fn should_retry_download_attempt_state(state: &str) -> bool {
