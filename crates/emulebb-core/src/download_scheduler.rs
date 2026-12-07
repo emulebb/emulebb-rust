@@ -218,7 +218,7 @@ impl EmulebbCore {
 
     async fn discard_ready_download(&self, ready: ReadyDownload) {
         let token = ready.guard.token();
-        let hash = ready.guard.hash().to_string();
+        let hash = ready.guard.hash();
         match ready.source {
             crate::download_preparation::DownloadPreparation::Direct(source) => {
                 self.discard_prepared_source(source).await;
@@ -228,7 +228,7 @@ impl EmulebbCore {
             }
             source => drop(source),
         }
-        self.release_download_source_file(token, &hash).await;
+        self.release_download_source_file(token, hash).await;
         // The guard remains owned until its actual prepared producer settles.
     }
 
@@ -819,7 +819,7 @@ impl EmulebbCore {
             )
             .await;
         }
-        self.release_download_source_file(guard.token(), &guard.hash().to_string())
+        self.release_download_source_file(guard.token(), guard.hash())
             .await;
     }
 

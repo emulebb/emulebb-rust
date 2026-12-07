@@ -14,6 +14,7 @@
 use emulebb_ed2k::diag_event::emit;
 use emulebb_ed2k::ed2k_server::Ed2kFoundSource;
 use emulebb_ed2k::ed2k_transfer::Ed2kConnectionBudgetDecision;
+use emulebb_kad_proto::Ed2kHash;
 use serde_json::{Map, Value, json};
 
 const FAMILY: &str = "sched";
@@ -54,6 +55,15 @@ fn insert_source_keys(
         keys.insert("peerHash".to_string(), json!(hex::encode(user_hash)));
     }
     keys.insert("fileHash".to_string(), json!(file_hash_hex));
+}
+
+fn typed_source_keys(file_hash: Ed2kHash, source: &Ed2kFoundSource) -> Map<String, Value> {
+    let mut hex_bytes = [0u8; 32];
+    hex::encode_to_slice(file_hash.0, &mut hex_bytes).expect("16 bytes encode to 32 hex digits");
+    let file_hash_hex = std::str::from_utf8(&hex_bytes).expect("hex digits are ASCII");
+    let mut keys = Map::new();
+    insert_source_keys(&mut keys, source, file_hash_hex);
+    keys
 }
 
 /// `source_conn_budget`: rust's OUTBOUND download-source connect-budget gate
@@ -189,17 +199,15 @@ pub(crate) fn download_retry_outcome(file_hash_hex: &str, observed_state: &str, 
 }
 
 /// `source_engaged` (schema §3.5): a source begins being served for a file.
-pub(crate) fn source_engaged(file_hash_hex: &str, source: &Ed2kFoundSource) {
-    let mut keys = Map::new();
-    insert_source_keys(&mut keys, source, file_hash_hex);
+pub(crate) fn source_engaged(file_hash: Ed2kHash, source: &Ed2kFoundSource) {
+    let keys = typed_source_keys(file_hash, source);
     let body = json!({ "outcome": "engaged" });
     emit(FAMILY, "source_engaged", "info", Value::Object(keys), body);
 }
 
 /// `source_dropped` (schema §3.5): a source is dropped from a file.
-pub(crate) fn source_dropped(file_hash_hex: &str, source: &Ed2kFoundSource) {
-    let mut keys = Map::new();
-    insert_source_keys(&mut keys, source, file_hash_hex);
+pub(crate) fn source_dropped(file_hash: Ed2kHash, source: &Ed2kFoundSource) {
+    let keys = typed_source_keys(file_hash, source);
     let body = json!({ "outcome": "dropped" });
     emit(FAMILY, "source_dropped", "info", Value::Object(keys), body);
 }
@@ -212,9 +220,8 @@ pub(crate) fn source_dropped(file_hash_hex: &str, source: &Ed2kFoundSource) {
 /// `DownloadClient.cpp:1781` / `:2979`). The matching registry removal still
 /// emits `source_dropped`; this event carries the WHY (`reason`) + block length
 /// so soak diffing can attribute the drop to the FNF path.
-pub(crate) fn source_dead_listed(file_hash_hex: &str, source: &Ed2kFoundSource, reason: &str) {
-    let mut keys = Map::new();
-    insert_source_keys(&mut keys, source, file_hash_hex);
+pub(crate) fn source_dead_listed(file_hash: Ed2kHash, source: &Ed2kFoundSource, reason: &str) {
+    let keys = typed_source_keys(file_hash, source);
     let body = json!({
         "outcome": "dead_listed",
         "reason": reason,
@@ -236,9 +243,8 @@ pub(crate) fn source_dead_listed(file_hash_hex: &str, source: &Ed2kFoundSource, 
 /// stays in the download source registry and is re-asked after `holdSecs` in
 /// case it acquired needed parts since. Distinct from `source_dead_listed`
 /// (FNF): an NNP source is kept and re-asked, never dead-listed.
-pub(crate) fn source_nnp_held(file_hash_hex: &str, source: &Ed2kFoundSource) {
-    let mut keys = Map::new();
-    insert_source_keys(&mut keys, source, file_hash_hex);
+pub(crate) fn source_nnp_held(file_hash: Ed2kHash, source: &Ed2kFoundSource) {
+    let keys = typed_source_keys(file_hash, source);
     let body = json!({
         "outcome": "nnp_held",
         "holdSecs": crate::download_source_registry::NNP_REASK_HOLD.as_secs(),
@@ -249,12 +255,11 @@ pub(crate) fn source_nnp_held(file_hash_hex: &str, source: &Ed2kFoundSource) {
 /// `source_swapped` (schema §3.5): an A4AF / NoNeededParts move of a source to a
 /// different wanted file (`swapReason:"nnp"`).
 pub(crate) fn source_swapped(
-    current_file_hash_hex: &str,
+    current_file_hash: Ed2kHash,
     swap_target_file_hash_hex: &str,
     source: &Ed2kFoundSource,
 ) {
-    let mut keys = Map::new();
-    insert_source_keys(&mut keys, source, current_file_hash_hex);
+    let keys = typed_source_keys(current_file_hash, source);
     let body = json!({
         "outcome": "swapped",
         "swapReason": "nnp",

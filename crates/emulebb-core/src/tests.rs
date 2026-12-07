@@ -940,27 +940,27 @@ fn direct_download_options(
     }
 }
 
-fn a4af_test_owner(core: &EmulebbCore, hash: &str) -> DownloadAttemptGuard {
+fn a4af_test_owner(core: &EmulebbCore, hash: Ed2kHash) -> DownloadAttemptGuard {
     let transfer = a4af_test_transfer(core, hash, "downloading");
     core.download_attempts
-        .try_enter(transfer.job_token(), hash.parse().unwrap())
+        .try_enter(transfer.job_token(), hash)
         .unwrap()
 }
 
-fn a4af_test_transfer(core: &EmulebbCore, hash: &str, state_name: &str) -> Transfer {
+fn a4af_test_transfer(core: &EmulebbCore, hash: Ed2kHash, state_name: &str) -> Transfer {
     a4af_test_transfer_with_size(core, hash, state_name, 1)
 }
 
 fn a4af_test_transfer_with_size(
     core: &EmulebbCore,
-    hash: &str,
+    hash: Ed2kHash,
     state_name: &str,
     size: u64,
 ) -> Transfer {
     let job = core
         .metadata_store
         .admit_download_job(&emulebb_metadata::DownloadJobRequest {
-            file_hash: hash.to_owned(),
+            file_hash: hash.to_string(),
             display_name: "Sample.bin".into(),
             expected_size_bytes: Some(size),
             category_id: None,

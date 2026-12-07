@@ -1293,11 +1293,8 @@ impl EmulebbCore {
                 transfer.size_bytes,
             )));
         }
-        self.register_download_source_candidates(
-            &ed2k_source_batch::DownloadSourceTarget::from(&transfer),
-            &sources,
-        )
-        .await;
+        self.register_download_source_candidates(file_hash, &sources)
+            .await;
         let hello_identity = self.ed2k_hello_identity(network);
         // Direct peer connect stays conservative (~15s); the LowID callback wait
         // gets eMule's full reach (ClientList.cpp:1059 SEC2MS(45)) so a firewalled
@@ -1414,7 +1411,7 @@ impl EmulebbCore {
             let (mut direct_sources, deferred_count, deferred_retry_delay) = self
                 .acquire_direct_download_source_leases(
                     job_token,
-                    &transfer.hash,
+                    file_hash,
                     &candidate_direct_sources,
                 )
                 .await;
@@ -1455,7 +1452,7 @@ impl EmulebbCore {
                     state.download_source_registry.prune_stale_candidates(now);
                     state
                         .download_source_registry
-                        .candidate_count_for_file(now, &transfer.hash)
+                        .candidate_count_for_file(now, file_hash)
                 };
                 let leased_endpoints = direct_sources
                     .iter()
@@ -1476,14 +1473,14 @@ impl EmulebbCore {
                             }
                             let lease = state
                                 .download_source_registry
-                                .source_lease_id(source, &transfer.hash)?;
+                                .source_lease_id(source, file_hash)?;
                             Some((source, lease))
                         })
                         .collect::<Vec<_>>()
                 };
                 let a4af_alternates = Arc::new(
                     self.a4af_alternate_download_files(
-                        &transfer.hash,
+                        file_hash,
                         &direct_sources,
                         prepared.as_ref(),
                     )
@@ -1609,11 +1606,7 @@ impl EmulebbCore {
                         {
                             tracing::trace!(target: "emulebb_core::download_preparation", job_id = %job_token.job_id, "settling locally deferred direct source lease");
                             self.finish_download_probe_lease(
-                                job_token,
-                                source,
-                                &transfer.hash,
-                                lease,
-                                true,
+                                job_token, source, file_hash, lease, true,
                             )
                             .await;
                         }
@@ -1655,14 +1648,11 @@ impl EmulebbCore {
                 // instead of being dropped — the swap moves the peer's activity,
                 // the hold keeps the NNP relation to this file re-askable.
                 if !outcome.no_needed_parts_sources.is_empty() {
-                    self.swap_no_needed_parts_sources(
-                        &transfer.hash,
-                        &outcome.no_needed_parts_sources,
-                    )
-                    .await;
+                    self.swap_no_needed_parts_sources(file_hash, &outcome.no_needed_parts_sources)
+                        .await;
                     self.hold_no_needed_parts_sources(
                         job_token,
-                        &transfer.hash,
+                        file_hash,
                         &outcome.no_needed_parts_sources,
                     )
                     .await;
@@ -1676,7 +1666,7 @@ impl EmulebbCore {
                 if !outcome.file_not_found_sources.is_empty() {
                     self.dead_list_file_not_found_sources(
                         job_token,
-                        &transfer.hash,
+                        file_hash,
                         &outcome.file_not_found_sources,
                     )
                     .await;
@@ -1685,13 +1675,13 @@ impl EmulebbCore {
                     match alternate.outcome {
                         Ed2kPeerDownloadOutcome::NoNeededParts => {
                             self.swap_no_needed_parts_sources(
-                                &alternate.file_hash,
+                                alternate.file_hash,
                                 std::slice::from_ref(&alternate.source),
                             )
                             .await;
                             self.hold_no_needed_parts_sources(
                                 alternate.job_token,
-                                &alternate.file_hash,
+                                alternate.file_hash,
                                 std::slice::from_ref(&alternate.source),
                             )
                             .await;
@@ -1699,7 +1689,7 @@ impl EmulebbCore {
                         Ed2kPeerDownloadOutcome::FileNotFound => {
                             self.dead_list_file_not_found_sources(
                                 alternate.job_token,
-                                &alternate.file_hash,
+                                alternate.file_hash,
                                 std::slice::from_ref(&alternate.source),
                             )
                             .await;
@@ -1824,11 +1814,8 @@ impl EmulebbCore {
                     Ok(refreshed_sources) => {
                         let refreshed_source_count = refreshed_sources.len();
                         let previous_source_count = sources.len();
-                        self.register_download_source_candidates(
-                            &ed2k_source_batch::DownloadSourceTarget::from(&transfer),
-                            &refreshed_sources,
-                        )
-                        .await;
+                        self.register_download_source_candidates(file_hash, &refreshed_sources)
+                            .await;
                         merge_download_sources(&mut sources, refreshed_sources);
                         let added_source_count =
                             sources.len().saturating_sub(previous_source_count);
@@ -1938,7 +1925,7 @@ impl EmulebbCore {
     async fn acquire_direct_download_source_leases(
         &self,
         token: emulebb_metadata::JobToken,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> (Vec<Ed2kFoundSource>, usize, Option<Duration>) {
         let mut state = self.state.lock().await;
@@ -2047,7 +2034,7 @@ impl EmulebbCore {
         &self,
         token: emulebb_metadata::JobToken,
         source: &Ed2kFoundSource,
-        hash: &str,
+        hash: Ed2kHash,
     ) -> Option<download_source_registry::DownloadSourceLeaseId> {
         let state = self.state.lock().await;
         if state
@@ -2064,7 +2051,7 @@ impl EmulebbCore {
         &self,
         token: emulebb_metadata::JobToken,
         source: &Ed2kFoundSource,
-        hash: &str,
+        hash: Ed2kHash,
         lease: download_source_registry::DownloadSourceLeaseId,
         not_started: bool,
     ) {
@@ -2093,7 +2080,11 @@ impl EmulebbCore {
         }
     }
 
-    async fn release_download_source_file(&self, token: emulebb_metadata::JobToken, hash: &str) {
+    async fn release_download_source_file(
+        &self,
+        token: emulebb_metadata::JobToken,
+        hash: Ed2kHash,
+    ) {
         let mut state = self.state.lock().await;
         let endpoints: Vec<_> = state
             .active_download_peer_endpoints
@@ -2118,7 +2109,7 @@ impl EmulebbCore {
     async fn dead_list_file_not_found_sources(
         &self,
         token: emulebb_metadata::JobToken,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> usize {
         if !self.download_attempts.owns_observation(token) {
@@ -2168,7 +2159,7 @@ impl EmulebbCore {
     async fn dead_list_udp_fnf_source(
         &self,
         token: emulebb_metadata::JobToken,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         source_tcp_endpoint: (Ipv4Addr, u16),
         source_user_hash: Option<[u8; 16]>,
     ) -> bool {
@@ -2222,7 +2213,7 @@ impl EmulebbCore {
     async fn remove_persisted_download_source(
         &self,
         token: emulebb_metadata::JobToken,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         source: &Ed2kFoundSource,
     ) {
         if let Err(error) = self
@@ -2231,7 +2222,7 @@ impl EmulebbCore {
             .await
         {
             tracing::warn!(
-                file_hash,
+                %file_hash,
                 source_ip = %source.ip,
                 source_tcp_port = source.tcp_port,
                 "failed to remove dead-listed source from persisted transfer state: {error:#}"
@@ -2241,28 +2232,28 @@ impl EmulebbCore {
 
     async fn register_download_source_candidates(
         &self,
-        transfer: &ed2k_source_batch::DownloadSourceTarget,
+        file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> (usize, usize) {
         let mut state = self.state.lock().await;
         let now = Instant::now();
         let source_count_before = state
             .download_source_registry
-            .candidate_count_for_file(now, &transfer.hash);
+            .candidate_count_for_file(now, file_hash);
         for source in sources {
             // Admission gate (oracle DownloadQueue.cpp:1420/:1530 CheckAndAdd*
             // paths): a dead-listed (source, file) pair is not re-admitted to
             // the source registry while its 45-minute block runs.
             if state
                 .ed2k_dead_sources
-                .is_dead_source(now, &transfer.hash, source)
+                .is_dead_source(now, file_hash, source)
             {
                 continue;
             }
             state.download_source_registry.add_candidate(
                 now,
                 DownloadSourceCandidate {
-                    file_hash: transfer.hash.clone(),
+                    file_hash,
                     source: source.clone(),
                     last_seen: now,
                 },
@@ -2270,7 +2261,7 @@ impl EmulebbCore {
         }
         let source_count_after = state
             .download_source_registry
-            .candidate_count_for_file(now, &transfer.hash);
+            .candidate_count_for_file(now, file_hash);
         (source_count_before, source_count_after)
     }
 
@@ -2279,7 +2270,7 @@ impl EmulebbCore {
     /// lifecycle, then release state before reading measured reporter scarcity.
     async fn a4af_alternate_download_files(
         &self,
-        current_file_hash: &str,
+        current_file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
         prepared: Option<&crate::download_preparation::PreparedDownloadSource>,
     ) -> HashMap<(Ipv4Addr, u16), Vec<Ed2kPeerDownloadFile>> {
@@ -2302,12 +2293,12 @@ impl EmulebbCore {
                             target.id,
                             Ed2kPeerDownloadFile {
                                 job_token: target.job_token(),
-                                file_hash: candidate.file_hash.parse().ok()?,
+                                file_hash: candidate.file_hash,
                                 display_name: target.name.clone(),
                                 file_size: target.size_bytes,
                                 current_source_count: state
                                     .download_source_registry
-                                    .candidate_count_for_file(now, &target.hash),
+                                    .candidate_count_for_file(now, candidate.file_hash),
                             },
                         ))
                     })
@@ -2360,7 +2351,7 @@ impl EmulebbCore {
     /// number of sources actually swapped (target queued).
     async fn swap_no_needed_parts_sources(
         &self,
-        current_file_hash: &str,
+        current_file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> usize {
         // Collect distinct swap-target transfers under the state lock, then queue
@@ -2420,7 +2411,7 @@ impl EmulebbCore {
     async fn hold_no_needed_parts_sources(
         &self,
         token: emulebb_metadata::JobToken,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> usize {
         if !self.download_attempts.owns_observation(token) {
@@ -2607,7 +2598,7 @@ impl EmulebbCore {
                                 // later UDP/Kad supplements. The caller's aggregate
                                 // registration remains an idempotent refresh.
                                 let (source_count_before, source_count_after) = self
-                                    .register_download_source_candidates(batch_transfer, &results)
+                                    .register_download_source_candidates(result_hash, &results)
                                     .await;
                                 emit_server_source_result_applied(
                                     &result,
@@ -2711,7 +2702,7 @@ impl EmulebbCore {
                                     // causally applied.
                                     let (source_count_before, source_count_after) = self
                                         .register_download_source_candidates(
-                                            batch_transfer,
+                                            result_hash,
                                             &result.sources,
                                         )
                                         .await;
@@ -7563,7 +7554,7 @@ fn should_retry_download_attempt_state(state: &str) -> bool {
 fn wanted_a4af_swap_target(
     state: &CoreState,
     source: &Ed2kFoundSource,
-    current_file_hash: &str,
+    current_file_hash: Ed2kHash,
 ) -> Option<Transfer> {
     state
         .download_source_registry

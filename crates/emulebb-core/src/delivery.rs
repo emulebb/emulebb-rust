@@ -2,6 +2,7 @@
 use crate::EmulebbCore;
 use anyhow::{Result, ensure};
 use emulebb_ed2k::ed2k_transfer::{Ed2kDeliveryOutcome, LocalMutationError};
+use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{JobId, JobToken};
 use std::{
     path::{Path, PathBuf},
@@ -130,6 +131,7 @@ impl EmulebbCore {
             .ok_or_else(|| anyhow::anyhow!("delivered job disappeared during admission"))?;
         ensure!(job.token == token, "stale delivered job admission");
         let hash = job.file_hash.clone();
+        let file_hash: Ed2kHash = hash.parse()?;
         drop(job);
         let admission = crate::shared_dir_monitor::admit_delivered_path(
             self,
@@ -165,10 +167,10 @@ impl EmulebbCore {
         let mut state = self.state.lock().await;
         if state
             .transfers
-            .get(&hash)
+            .get(&file_hash)
             .is_some_and(|selected| selected.job_token() == token)
         {
-            state.transfers.remove(&hash);
+            state.transfers.remove(&file_hash);
         }
         drop(state);
         self.download_attempts.changed.notify_waiters();

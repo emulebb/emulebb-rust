@@ -189,13 +189,13 @@ async fn local_hydration_busy_keeps_one_execution_and_lease_until_retry_or_cance
         drop(job);
         let endpoint = (Ipv4Addr::LOCALHOST, 41010);
         let source = crate::tests::direct_test_source(guard.hash(), endpoint.0, endpoint.1);
-        let file = guard.hash().to_string();
+        let file = guard.hash();
         let now = std::time::Instant::now();
         let mut state = core.state.lock().await;
         state.download_source_registry.add_candidate(
             now,
             crate::download_source_registry::DownloadSourceCandidate {
-                file_hash: file.clone(),
+                file_hash: file,
                 source: source.clone(),
                 last_seen: now,
             },
@@ -203,12 +203,12 @@ async fn local_hydration_busy_keeps_one_execution_and_lease_until_retry_or_cance
         assert!(
             state
                 .download_source_registry
-                .lease_best_for_file(now, Duration::from_secs(1200), &source, &file)
+                .lease_best_for_file(now, Duration::from_secs(1200), &source, file)
                 .is_some()
         );
         let lease = state
             .download_source_registry
-            .source_lease_id(&source, &file)
+            .source_lease_id(&source, file)
             .unwrap();
         state
             .active_download_peer_endpoints

@@ -534,7 +534,7 @@ async fn direct_download_scheduler_attributes_a4af_results_to_the_switched_file(
         alternate_token
     );
     let alternate = &outcome.alternate_file_outcomes[0];
-    assert_eq!(alternate.file_hash, alternate_hash.to_string());
+    assert_eq!(alternate.file_hash, alternate_hash);
     assert_eq!(alternate.source.file_hash, alternate_hash);
     assert_eq!(alternate.outcome, Ed2kPeerDownloadOutcome::FileNotFound);
 }
@@ -808,10 +808,10 @@ fn direct_download_candidates_skip_required_obfuscation_without_user_hash() {
 #[tokio::test]
 async fn direct_download_source_leases_allow_selected_file_without_double_engaging_peer() {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
-    let lower_hash = Ed2kHash::from_bytes([0x48; 16]).to_string();
-    let lower_hash_owner = a4af_test_owner(&core, &lower_hash.to_string());
-    let higher_hash = Ed2kHash::from_bytes([0x49; 16]).to_string();
-    let higher_hash_owner = a4af_test_owner(&core, &higher_hash.to_string());
+    let lower_hash = Ed2kHash::from_bytes([0x48; 16]);
+    let lower_hash_owner = a4af_test_owner(&core, lower_hash);
+    let higher_hash = Ed2kHash::from_bytes([0x49; 16]);
+    let higher_hash_owner = a4af_test_owner(&core, higher_hash);
     let source = direct_test_source(
         Ed2kHash::from_bytes([0x48; 16]),
         Ipv4Addr::new(192, 0, 2, 12),
@@ -822,7 +822,7 @@ async fn direct_download_source_leases_allow_selected_file_without_double_engagi
         state.download_source_registry.add_candidate(
             Instant::now(),
             DownloadSourceCandidate {
-                file_hash: lower_hash.clone(),
+                file_hash: lower_hash,
                 source: source.clone(),
                 last_seen: Instant::now(),
             },
@@ -830,7 +830,7 @@ async fn direct_download_source_leases_allow_selected_file_without_double_engagi
         state.download_source_registry.add_candidate(
             Instant::now(),
             DownloadSourceCandidate {
-                file_hash: higher_hash.clone(),
+                file_hash: higher_hash,
                 source: source.clone(),
                 last_seen: Instant::now(),
             },
@@ -840,14 +840,14 @@ async fn direct_download_source_leases_allow_selected_file_without_double_engagi
     let (lower_sources, lower_deferred, lower_delay) = core
         .acquire_direct_download_source_leases(
             lower_hash_owner.token(),
-            &lower_hash,
+            lower_hash,
             std::slice::from_ref(&source),
         )
         .await;
     let (higher_sources, higher_deferred, higher_delay) = core
         .acquire_direct_download_source_leases(
             higher_hash_owner.token(),
-            &higher_hash,
+            higher_hash,
             std::slice::from_ref(&source),
         )
         .await;
@@ -866,7 +866,7 @@ async fn direct_download_source_leases_allow_selected_file_without_double_engagi
     let (sources, deferred, retry) = core
         .acquire_direct_download_source_leases(
             higher_hash_owner.token(),
-            &higher_hash,
+            higher_hash,
             std::slice::from_ref(&source),
         )
         .await;
@@ -888,8 +888,8 @@ async fn disconnect_releases_detached_reask_source_leases_and_re_engages() {
     // would leak; disconnect_ed2k must reset it so the source is re-engageable
     // after a reconnect.
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
-    let file_hash = Ed2kHash::from_bytes([0x4a; 16]).to_string();
-    let file_hash_owner = a4af_test_owner(&core, &file_hash.to_string());
+    let file_hash = Ed2kHash::from_bytes([0x4a; 16]);
+    let file_hash_owner = a4af_test_owner(&core, file_hash);
     let source = direct_test_source(
         Ed2kHash::from_bytes([0x4a; 16]),
         Ipv4Addr::new(192, 0, 2, 50),
@@ -900,7 +900,7 @@ async fn disconnect_releases_detached_reask_source_leases_and_re_engages() {
         state.download_source_registry.add_candidate(
             Instant::now(),
             DownloadSourceCandidate {
-                file_hash: file_hash.clone(),
+                file_hash,
                 source: source.clone(),
                 last_seen: Instant::now(),
             },
@@ -912,7 +912,7 @@ async fn disconnect_releases_detached_reask_source_leases_and_re_engages() {
     let (engaged, deferred, retry_delay) = core
         .acquire_direct_download_source_leases(
             file_hash_owner.token(),
-            &file_hash,
+            file_hash,
             std::slice::from_ref(&source),
         )
         .await;
@@ -945,7 +945,7 @@ async fn disconnect_releases_detached_reask_source_leases_and_re_engages() {
     let (re_engaged, re_deferred, re_retry_delay) = core
         .acquire_direct_download_source_leases(
             file_hash_owner.token(),
-            &file_hash,
+            file_hash,
             std::slice::from_ref(&source),
         )
         .await;
@@ -963,8 +963,8 @@ async fn lease_release_is_tcp_keyed_so_a_udp_endpoint_never_matches() {
     // source can never be re-engaged. This pins the constraint that forced
     // the loop to carry the TCP lease key in its release events.
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
-    let file_hash = Ed2kHash::from_bytes([0x5b; 16]).to_string();
-    let file_hash_owner = a4af_test_owner(&core, &file_hash.to_string());
+    let file_hash = Ed2kHash::from_bytes([0x5b; 16]);
+    let file_hash_owner = a4af_test_owner(&core, file_hash);
     let ip = Ipv4Addr::new(192, 0, 2, 60);
     let tcp_port = 4662u16;
     let udp_port = 4672u16;
@@ -974,7 +974,7 @@ async fn lease_release_is_tcp_keyed_so_a_udp_endpoint_never_matches() {
         state.download_source_registry.add_candidate(
             Instant::now(),
             DownloadSourceCandidate {
-                file_hash: file_hash.clone(),
+                file_hash,
                 source: source.clone(),
                 last_seen: Instant::now(),
             },
@@ -983,7 +983,7 @@ async fn lease_release_is_tcp_keyed_so_a_udp_endpoint_never_matches() {
     let (engaged, _, _) = core
         .acquire_direct_download_source_leases(
             file_hash_owner.token(),
-            &file_hash,
+            file_hash,
             std::slice::from_ref(&source),
         )
         .await;
@@ -1028,11 +1028,7 @@ async fn run_attempt_stops_immediately_when_pre_cancelled() {
     // makes the attempt a no-op that returns Ok(None) so the queued-attempt
     // wrapper neither rewrites the transfer state nor re-queues a retry.
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
-    let transfer = a4af_test_transfer(
-        &core,
-        &Ed2kHash::from_bytes([0x80; 16]).to_string(),
-        "downloading",
-    );
+    let transfer = a4af_test_transfer(&core, Ed2kHash::from_bytes([0x80; 16]), "downloading");
     let cancel = CancellationToken::new();
     cancel.cancel();
 
@@ -1203,17 +1199,17 @@ async fn removal_cancels_but_retains_peer_ownership_until_worker_retirement() {
     let (_, download) = core.create_download(request.clone()).await.unwrap();
     let id = download.id;
     drop(download);
-    let (guard, transfer) = core.select_download_execution(id).await.unwrap().unwrap();
+    let (guard, _) = core.select_download_execution(id).await.unwrap().unwrap();
     let token = guard.token();
-    let hash = transfer.hash;
-    let source = direct_test_source(hash.parse().unwrap(), Ipv4Addr::new(192, 0, 2, 60), 41030);
+    let hash = guard.hash();
+    let source = direct_test_source(hash, Ipv4Addr::new(192, 0, 2, 60), 41030);
     let endpoint = source_endpoint_key(&source);
     {
         let mut state = core.state.lock().await;
         state.download_source_registry.add_candidate(
             Instant::now(),
             DownloadSourceCandidate {
-                file_hash: hash.clone(),
+                file_hash: hash,
                 source: source.clone(),
                 last_seen: Instant::now(),
             },
@@ -1221,7 +1217,7 @@ async fn removal_cancels_but_retains_peer_ownership_until_worker_retirement() {
         assert!(
             state
                 .download_source_registry
-                .lease_best_for_file(Instant::now(), Duration::ZERO, &source, &hash)
+                .lease_best_for_file(Instant::now(), Duration::ZERO, &source, hash)
                 .is_some()
         );
         state.active_download_peer_endpoints.insert(endpoint, token);
@@ -1249,7 +1245,7 @@ async fn removal_cancels_but_retains_peer_ownership_until_worker_retirement() {
             .unwrap()
             .is_none()
     );
-    core.release_download_source_file(token, &hash).await;
+    core.release_download_source_file(token, hash).await;
     drop(guard);
     assert!(
         core.state
@@ -1295,7 +1291,7 @@ async fn stop_cancels_an_admitted_execution_before_returning() {
 #[tokio::test]
 async fn late_peer_release_cannot_release_a_new_execution_lease() {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
-    let hash = "00112233445566778899aabbccddeeff";
+    let hash: Ed2kHash = "00112233445566778899aabbccddeeff".parse().unwrap();
     let old = a4af_test_owner(&core, hash);
     let old_token = old.token();
     core.stop_download(old_token.job_id).await.unwrap();
@@ -1308,18 +1304,15 @@ async fn late_peer_release_cannot_release_a_new_execution_lease() {
         .unwrap()
         .unwrap()
         .token;
-    let _guard = core
-        .download_attempts
-        .try_enter(current, hash.parse().unwrap())
-        .unwrap();
-    let source = direct_test_source(hash.parse().unwrap(), Ipv4Addr::new(192, 0, 2, 61), 41031);
+    let _guard = core.download_attempts.try_enter(current, hash).unwrap();
+    let source = direct_test_source(hash, Ipv4Addr::new(192, 0, 2, 61), 41031);
     let endpoint = source_endpoint_key(&source);
     {
         let mut state = core.state.lock().await;
         state.download_source_registry.add_candidate(
             Instant::now(),
             DownloadSourceCandidate {
-                file_hash: hash.into(),
+                file_hash: hash,
                 source: source.clone(),
                 last_seen: Instant::now(),
             },

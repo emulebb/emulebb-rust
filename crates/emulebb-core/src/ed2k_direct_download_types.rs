@@ -12,13 +12,14 @@ use emulebb_ed2k::{
     },
     ed2k_transfer::Ed2kTransferRuntime,
 };
+use emulebb_kad_proto::Ed2kHash;
 
 pub(crate) type DirectDownloadJoin = (SocketAddr, Ed2kFoundSource, Result<Ed2kPeerDownloadReport>);
 
 #[derive(Debug, Clone)]
 pub(crate) struct DirectDownloadAlternateOutcome {
     pub(crate) job_token: emulebb_metadata::JobToken,
-    pub(crate) file_hash: String,
+    pub(crate) file_hash: Ed2kHash,
     pub(crate) source: Ed2kFoundSource,
     pub(crate) outcome: Ed2kPeerDownloadOutcome,
 }

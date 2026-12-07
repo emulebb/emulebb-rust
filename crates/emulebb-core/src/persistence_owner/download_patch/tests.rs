@@ -147,12 +147,12 @@ async fn conflicting_patch_never_applies_valid_fields() {
 #[tokio::test]
 async fn admitted_patch_finishes_core_publication_after_disconnect() {
     let (core, owner, job) = setup(Some(32));
-    let (guard, transfer) = core
+    let (guard, _) = core
         .select_download_execution(job.token.job_id)
         .await
         .unwrap()
         .unwrap();
-    let file_hash = transfer.hash;
+    let file_hash = guard.hash();
     let mut events = core.subscribe_download_events(crate::DownloadEventResetReason::Initial, None);
     let gate = Arc::new(PublicationGate::default());
     *owner.publication_gate.lock().unwrap() = Some(Arc::clone(&gate));

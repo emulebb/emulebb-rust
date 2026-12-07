@@ -124,6 +124,7 @@ pub(super) async fn process(
             );
         }
     };
+    let file_hash = publication.file_hash();
     let _fence = publication.retain_fence();
     let (response, receive) = oneshot::channel();
     db.send(DbRequest {
@@ -160,7 +161,7 @@ pub(super) async fn process(
         .map(|category| category.name.clone());
     if let Some(transfer) = state
         .transfers
-        .get_mut(&value.file_hash)
+        .get_mut(&file_hash)
         .filter(|transfer| transfer.job_token() == value.token)
     {
         transfer.name = value.name;

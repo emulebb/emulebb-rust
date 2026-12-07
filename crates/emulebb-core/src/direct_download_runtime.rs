@@ -182,7 +182,7 @@ where
                         if !is_primary {
                             alternate_file_outcomes.push(DirectDownloadAlternateOutcome {
                                 job_token: file_result.job_token,
-                                file_hash: result_file_hash.clone(),
+                                file_hash: file_result.file_hash,
                                 source: result_source.clone(),
                                 outcome: file_result.outcome,
                             });

@@ -60,7 +60,7 @@ impl EmulebbCore {
         self.finish_download_probe_lease(
             reservation.token,
             &reservation.source,
-            &reservation.hash.to_string(),
+            reservation.hash,
             reservation.lease,
             deferred || local_capacity,
         )
@@ -80,7 +80,7 @@ impl EmulebbCore {
             || state.active_download_peer_endpoints.get(&endpoint) != Some(&reservation.token)
             || state
                 .download_source_registry
-                .source_lease_id(&reservation.source, &reservation.hash.to_string())
+                .source_lease_id(&reservation.source, reservation.hash)
                 != Some(reservation.lease)
         {
             return false;
@@ -223,12 +223,12 @@ impl EmulebbCore {
                 if shutdown.is_cancelled() || cancel.is_cancelled() {
                     return Ok(DownloadPreparation::Waiting);
                 }
-                self.register_download_source_candidates(&target, std::slice::from_ref(source))
+                self.register_download_source_candidates(hash, std::slice::from_ref(source))
                     .await;
                 let (leased, _, retry_delay) = self
                     .acquire_direct_download_source_leases(
                         guard.token(),
-                        &target.hash,
+                        hash,
                         std::slice::from_ref(source),
                     )
                     .await;
@@ -237,7 +237,7 @@ impl EmulebbCore {
                     continue;
                 }
                 let Some(lease_id) = self
-                    .capture_download_probe_lease(guard.token(), source, &target.hash)
+                    .capture_download_probe_lease(guard.token(), source, hash)
                     .await
                 else {
                     continue;
@@ -245,7 +245,7 @@ impl EmulebbCore {
                 let reservation = PreparedSourceReservation {
                     source: source.clone(),
                     token: guard.token(),
-                    hash: guard.hash(),
+                    hash,
                     lease: lease_id,
                 };
                 let mut not_started = false;
@@ -292,7 +292,7 @@ impl EmulebbCore {
                             }
                             self.hold_no_needed_parts_sources(
                                 guard.token(),
-                                &target.hash,
+                                hash,
                                 std::slice::from_ref(source),
                             )
                             .await;
@@ -300,7 +300,7 @@ impl EmulebbCore {
                         Ed2kPeerProbeOutcome::FileNotFound => {
                             self.dead_list_file_not_found_sources(
                                 guard.token(),
-                                &target.hash,
+                                hash,
                                 std::slice::from_ref(source),
                             )
                             .await;
@@ -362,8 +362,11 @@ impl EmulebbCore {
                 if own.matches(&source) || bans.is_banned(None, source.user_hash.as_ref()) {
                     continue;
                 }
-                self.register_download_source_candidates(&target, std::slice::from_ref(&source))
-                    .await;
+                self.register_download_source_candidates(
+                    guard.hash(),
+                    std::slice::from_ref(&source),
+                )
+                .await;
                 if let Some(prepared) = self
                     .prepare_callback_source(guard, &source, &parts.verified_parts, shutdown)
                     .await?

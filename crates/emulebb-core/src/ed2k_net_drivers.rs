@@ -255,7 +255,7 @@ async fn handle_reask_event(
             // the released endpoint is not immediately re-acquirable.
             core.dead_list_udp_fnf_source(
                 job_token,
-                &file_hash.to_string(),
+                file_hash,
                 source_tcp_endpoint,
                 source_user_hash,
             )

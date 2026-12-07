@@ -19,12 +19,13 @@ impl EmulebbCore {
         {
             return Ok(None);
         }
+        let hash: Ed2kHash = job.file_hash.parse()?;
         drop(job);
         let state = self.state.lock().await;
         let mut transfer = state
             .transfers
-            .values()
-            .find(|transfer| transfer.job_token() == token)
+            .get(&hash)
+            .filter(|transfer| transfer.job_token() == token)
             .cloned();
         drop(state);
         if let Some(transfer) = &mut transfer {
@@ -57,6 +58,7 @@ impl EmulebbCore {
         let Some(manifest) = self.ed2k_transfers.manifest_optional(token).await? else {
             return Ok(None);
         };
+        let hash: Ed2kHash = manifest.file_hash.parse()?;
         let mut transfer = self.transfer_from_manifest(&manifest, state_name)?;
         let _fence = self.ed2k_transfers.lock_category_publication().await;
         let Some(job) = self.ed2k_transfers.download_job(token.job_id).await? else {
@@ -68,7 +70,7 @@ impl EmulebbCore {
         let mut state = self.state.lock().await;
         if state
             .transfers
-            .get(&transfer.hash)
+            .get(&hash)
             .is_some_and(|current| current.job_token() != token)
         {
             return Ok(None);
@@ -80,12 +82,10 @@ impl EmulebbCore {
             .map(|category| category.name.clone());
         transfer.added_at = Some(job.created_at_s);
         transfer.completed_at = job.finalized_at_s;
-        if let Some(existing) = state.transfers.get(&transfer.hash) {
+        if let Some(existing) = state.transfers.get(&hash) {
             preserve_transfer_public_metadata(&mut transfer, existing);
         }
-        state
-            .transfers
-            .insert(transfer.hash.clone(), transfer.clone());
+        state.transfers.insert(hash, transfer.clone());
         Ok(Some(transfer))
     }
 

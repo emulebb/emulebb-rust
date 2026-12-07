@@ -177,6 +177,7 @@ impl KadAichVoteCache {
 
 use tokio_util::sync::CancellationToken;
 
+use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::NativeFileFingerprint;
 
 use crate::{
@@ -204,7 +205,7 @@ pub(crate) struct CoreState {
     /// public search id. Terminal settlement and deletion remove the handle.
     pub(crate) search_cancels: HashMap<String, CancellationToken>,
     pub(crate) kad_aich_search_votes: KadAichVoteCache,
-    pub(crate) transfers: HashMap<String, Transfer>,
+    pub(crate) transfers: HashMap<Ed2kHash, Transfer>,
     pub(crate) settings: crate::settings::RuntimeSettings,
     pub(crate) categories: BTreeMap<i64, Category>,
     pub(crate) friends: BTreeMap<String, Friend>,

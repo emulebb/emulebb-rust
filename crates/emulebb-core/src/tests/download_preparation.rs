@@ -159,8 +159,7 @@ async fn native_probe_capacity_refusal_releases_only_its_exact_core_reservation(
     let root = unique_runtime_dir("core-probe-capacity-refusal");
     let (core, network) = local_preparation_core(&root, [0x65; 16], None);
     let hash = Ed2kHash::from_bytes([0x66; 16]);
-    let file = hash.to_string();
-    let owner = a4af_test_owner(&core, &file);
+    let owner = a4af_test_owner(&core, hash);
     let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, 41012);
     core.state
         .lock()
@@ -169,17 +168,17 @@ async fn native_probe_capacity_refusal_releases_only_its_exact_core_reservation(
         .add_candidate(
             Instant::now(),
             DownloadSourceCandidate {
-                file_hash: file.clone(),
+                file_hash: hash,
                 source: source.clone(),
                 last_seen: Instant::now(),
             },
         );
     let (leased, _, _) = core
-        .acquire_direct_download_source_leases(owner.token(), &file, std::slice::from_ref(&source))
+        .acquire_direct_download_source_leases(owner.token(), hash, std::slice::from_ref(&source))
         .await;
     assert_eq!(leased.len(), 1);
     let first = core
-        .capture_download_probe_lease(owner.token(), &source, &file)
+        .capture_download_probe_lease(owner.token(), &source, hash)
         .await
         .unwrap();
     core.ed2k_transfers
@@ -207,7 +206,7 @@ async fn native_probe_capacity_refusal_releases_only_its_exact_core_reservation(
     .await
     .unwrap();
     assert!(matches!(result, Ed2kPeerProbeOutcome::Deferred));
-    core.finish_download_probe_lease(owner.token(), &source, &file, first, true)
+    core.finish_download_probe_lease(owner.token(), &source, hash, first, true)
         .await;
     assert!(
         core.state
@@ -217,26 +216,26 @@ async fn native_probe_capacity_refusal_releases_only_its_exact_core_reservation(
             .is_empty()
     );
     let (leased, _, retry) = core
-        .acquire_direct_download_source_leases(owner.token(), &file, std::slice::from_ref(&source))
+        .acquire_direct_download_source_leases(owner.token(), hash, std::slice::from_ref(&source))
         .await;
     assert_eq!(leased.len(), 1);
     assert!(retry.is_none());
     let second = core
-        .capture_download_probe_lease(owner.token(), &source, &file)
+        .capture_download_probe_lease(owner.token(), &source, hash)
         .await
         .unwrap();
     assert_ne!(first, second);
-    core.finish_download_probe_lease(owner.token(), &source, &file, first, true)
+    core.finish_download_probe_lease(owner.token(), &source, hash, first, true)
         .await;
     assert_eq!(
-        core.capture_download_probe_lease(owner.token(), &source, &file)
+        core.capture_download_probe_lease(owner.token(), &source, hash)
             .await,
         Some(second)
     );
-    core.finish_download_probe_lease(owner.token(), &source, &file, second, false)
+    core.finish_download_probe_lease(owner.token(), &source, hash, second, false)
         .await;
     let (leased, deferred, retry) = core
-        .acquire_direct_download_source_leases(owner.token(), &file, std::slice::from_ref(&source))
+        .acquire_direct_download_source_leases(owner.token(), hash, std::slice::from_ref(&source))
         .await;
     assert!(leased.is_empty());
     assert_eq!(deferred, 1);
@@ -265,8 +264,7 @@ async fn availability_persistence_capacity_preserves_source_without_peer_cooldow
         let root = unique_runtime_dir("core-probe-availability-capacity");
         let (core, _) = local_preparation_core(&root, [0x65; 16], None);
         let hash = Ed2kHash::from_bytes([0x66; 16]);
-        let file = hash.to_string();
-        let owner = a4af_test_owner(&core, &file);
+        let owner = a4af_test_owner(&core, hash);
         let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, 41012);
         core.state
             .lock()
@@ -275,7 +273,7 @@ async fn availability_persistence_capacity_preserves_source_without_peer_cooldow
             .add_candidate(
                 Instant::now(),
                 DownloadSourceCandidate {
-                    file_hash: file.clone(),
+                    file_hash: hash,
                     source: source.clone(),
                     last_seen: Instant::now(),
                 },
@@ -283,13 +281,13 @@ async fn availability_persistence_capacity_preserves_source_without_peer_cooldow
         let (leased, _, _) = core
             .acquire_direct_download_source_leases(
                 owner.token(),
-                &file,
+                hash,
                 std::slice::from_ref(&source),
             )
             .await;
         assert_eq!(leased.len(), 1);
         let lease = core
-            .capture_download_probe_lease(owner.token(), &source, &file)
+            .capture_download_probe_lease(owner.token(), &source, hash)
             .await
             .unwrap();
         core.settle_source_reservation(
@@ -313,7 +311,7 @@ async fn availability_persistence_capacity_preserves_source_without_peer_cooldow
         let (leased, _, retry) = core
             .acquire_direct_download_source_leases(
                 owner.token(),
-                &file,
+                hash,
                 std::slice::from_ref(&source),
             )
             .await;
@@ -348,8 +346,7 @@ async fn prepared_execution_refusals_settle_exact_source_and_release_permits() {
         let root = unique_runtime_dir("core-prepared-execution-refusal");
         let (core, _) = local_preparation_core(&root, [0x65; 16], None);
         let hash = Ed2kHash::from_bytes([0x66; 16]);
-        let file = hash.to_string();
-        let mut owner = a4af_test_owner(&core, &file);
+        let mut owner = a4af_test_owner(&core, hash);
         let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, 41012);
         core.state
             .lock()
@@ -358,7 +355,7 @@ async fn prepared_execution_refusals_settle_exact_source_and_release_permits() {
             .add_candidate(
                 Instant::now(),
                 DownloadSourceCandidate {
-                    file_hash: file.clone(),
+                    file_hash: hash,
                     source: source.clone(),
                     last_seen: Instant::now(),
                 },
@@ -366,13 +363,13 @@ async fn prepared_execution_refusals_settle_exact_source_and_release_permits() {
         let (leased, _, _) = core
             .acquire_direct_download_source_leases(
                 owner.token(),
-                &file,
+                hash,
                 std::slice::from_ref(&source),
             )
             .await;
         assert_eq!(leased.len(), 1);
         let lease = core
-            .capture_download_probe_lease(owner.token(), &source, &file)
+            .capture_download_probe_lease(owner.token(), &source, hash)
             .await
             .unwrap();
         let mut reservation = PreparedSourceReservation {
@@ -422,7 +419,7 @@ async fn prepared_execution_refusals_settle_exact_source_and_release_permits() {
         let (leased, _, retry) = core
             .acquire_direct_download_source_leases(
                 owner.token(),
-                &file,
+                hash,
                 std::slice::from_ref(&source),
             )
             .await;
@@ -430,7 +427,7 @@ async fn prepared_execution_refusals_settle_exact_source_and_release_permits() {
         if immediate {
             assert!(retry.is_none());
             let replacement = core
-                .capture_download_probe_lease(owner.token(), &source, &file)
+                .capture_download_probe_lease(owner.token(), &source, hash)
                 .await
                 .unwrap();
             assert_ne!(replacement, reservation.lease);
@@ -442,11 +439,11 @@ async fn prepared_execution_refusals_settle_exact_source_and_release_permits() {
                     .await
             );
             assert_eq!(
-                core.capture_download_probe_lease(owner.token(), &source, &file)
+                core.capture_download_probe_lease(owner.token(), &source, hash)
                     .await,
                 Some(replacement)
             );
-            core.finish_download_probe_lease(owner.token(), &source, &file, replacement, true)
+            core.finish_download_probe_lease(owner.token(), &source, hash, replacement, true)
                 .await;
         } else {
             assert!(retry.unwrap() > Duration::from_secs(1190));
@@ -464,8 +461,7 @@ async fn prepared_udp_detachment_survives_completion_read_refusal() {
     let root = unique_runtime_dir("core-prepared-detached-read-refusal");
     let (core, network) = local_preparation_core(&root, [0x65; 16], None);
     let hash = Ed2kHash::from_bytes([0x66; 16]);
-    let file = hash.to_string();
-    let owner = a4af_test_owner(&core, &file);
+    let owner = a4af_test_owner(&core, hash);
     let token = owner.token();
     let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, 41012);
     core.state
@@ -475,17 +471,17 @@ async fn prepared_udp_detachment_survives_completion_read_refusal() {
         .add_candidate(
             Instant::now(),
             DownloadSourceCandidate {
-                file_hash: file.clone(),
+                file_hash: hash,
                 source: source.clone(),
                 last_seen: Instant::now(),
             },
         );
     let (leased, _, _) = core
-        .acquire_direct_download_source_leases(token, &file, std::slice::from_ref(&source))
+        .acquire_direct_download_source_leases(token, hash, std::slice::from_ref(&source))
         .await;
     assert_eq!(leased.len(), 1);
     let lease = core
-        .capture_download_probe_lease(token, &source, &file)
+        .capture_download_probe_lease(token, &source, hash)
         .await
         .unwrap();
     let reservation = PreparedSourceReservation {
@@ -545,12 +541,12 @@ async fn prepared_udp_detachment_survives_completion_read_refusal() {
         0
     );
     assert_eq!(
-        core.capture_download_probe_lease(token, &source, &file)
+        core.capture_download_probe_lease(token, &source, hash)
             .await,
         Some(lease)
     );
     let (leased, _, _) = core
-        .acquire_direct_download_source_leases(token, &file, std::slice::from_ref(&source))
+        .acquire_direct_download_source_leases(token, hash, std::slice::from_ref(&source))
         .await;
     assert!(
         leased.is_empty(),
@@ -559,7 +555,7 @@ async fn prepared_udp_detachment_survives_completion_read_refusal() {
     core.release_direct_download_source_leases(token, &[source_endpoint_key(&source)])
         .await;
     assert!(
-        core.capture_download_probe_lease(token, &source, &file)
+        core.capture_download_probe_lease(token, &source, hash)
             .await
             .is_none()
     );
@@ -720,7 +716,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
             .lock()
             .await
             .download_source_registry
-            .endpoint_retry_delay(Instant::now(), cooldown, &source, &hash_hex,)
+            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash,)
             .unwrap()
             > Duration::from_secs(19 * 60)
     );
@@ -772,7 +768,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
             .lock()
             .await
             .download_source_registry
-            .endpoint_retry_delay(Instant::now(), cooldown, &source, &hash_hex,)
+            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash,)
             .unwrap()
             > Duration::from_secs(19 * 60),
         "recovery must not erase the network cooldown"
@@ -855,12 +851,7 @@ async fn expired_prepared_sources_settle_before_and_after_begin_handoff() {
         assert!(
             state
                 .download_source_registry
-                .endpoint_retry_delay(
-                    Instant::now(),
-                    Duration::from_secs(20 * 60),
-                    &source,
-                    &hash_hex,
-                )
+                .endpoint_retry_delay(Instant::now(), Duration::from_secs(20 * 60), &source, hash,)
                 .is_none(),
             "unused connection expiry must not penalize its peer at stage {stage}"
         );
