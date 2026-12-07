@@ -8,7 +8,7 @@ use crate::ed2k_transfer as transfer;
 use anyhow::Context;
 use emulebb_metadata::{
     DownloadJobRecord, JobId, JobToken, MetadataDownloadHostnameHint, MetadataStorageInventory,
-    MetadataStore,
+    MetadataStorageInventoryTooLarge, MetadataStore,
 };
 
 const DOWNLOAD_HOSTNAME_HINT_PAGE_SIZE: usize = 4;
@@ -442,12 +442,21 @@ impl LocalMutationRegistry {
                     .map(|value| {
                         JobReadResult::Names(RetainedRead::new(value, capacity.take_result()))
                     }),
-                JobRead::StorageInventory => metadata.storage_inventory().map(|value| {
-                    JobReadResult::StorageInventory(RetainedRead::new(
-                        value,
-                        capacity.take_result(),
-                    ))
-                }),
+                JobRead::StorageInventory => metadata
+                    .storage_inventory()
+                    .map_err(|error| {
+                        if error.is::<MetadataStorageInventoryTooLarge>() {
+                            LocalMutationError::TooLarge.into()
+                        } else {
+                            error
+                        }
+                    })
+                    .map(|value| {
+                        JobReadResult::StorageInventory(RetainedRead::new(
+                            value,
+                            capacity.take_result(),
+                        ))
+                    }),
                 JobRead::Exact(id) => metadata.download_job(id).map(|value| {
                     JobReadResult::Exact(
                         value.map(|value| RetainedRead::new(value, capacity.take_result())),

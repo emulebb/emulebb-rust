@@ -33,6 +33,28 @@ async fn request(
 }
 
 #[tokio::test]
+async fn storage_view_reports_a_typed_error_when_its_inventory_exceeds_the_budget() {
+    let root = unique_test_dir("storage-inventory-limit");
+    let index = FileIndex::in_memory().unwrap();
+    let path = "x".repeat(emulebb_metadata::MetadataStore::STORAGE_INVENTORY_BYTES / 4);
+    index
+        .metadata_store()
+        .create_category("Media", Some(&path), None, "", &root.join("incoming"))
+        .unwrap();
+    let core = Arc::new(EmulebbCore::new("test", index, root).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let (status, _, body) = request(&app, "GET", "/api/v1/storage", None).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(body["error"]["code"], "PERSISTENCE_TOO_LARGE");
+}
+
+#[tokio::test]
 async fn storage_view_retains_response_bytes_until_the_last_transport_slice_is_dropped() {
     use emulebb_ed2k::ed2k_transfer::TransferPersistenceLimits;
     use emulebb_metadata::MetadataStore;

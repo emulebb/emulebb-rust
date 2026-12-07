@@ -6,7 +6,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use emulebb_core::{RetainedRead, StorageCapacity, StoragePaths, normal_path_display};
+use emulebb_core::{
+    LocalMutationError, RetainedRead, StorageCapacity, StoragePaths, normal_path_display,
+};
 use emulebb_diagnostics::{PROFILE_LOG_DIRECTORY_NAME, configured_writer_directory};
 use emulebb_metadata::MetadataStorageInventory;
 use serde::Serialize;
@@ -283,6 +285,14 @@ pub(crate) async fn storage(State(state): State<RestState>) -> Response {
     let deadline = Instant::now() + PROBE_DEADLINE;
     let paths = match timeout_at(deadline, state.core.storage_paths()).await {
         Ok(Ok(paths)) => paths,
+        Ok(Err(error))
+            if matches!(
+                error.downcast_ref::<LocalMutationError>(),
+                Some(LocalMutationError::Busy | LocalMutationError::TooLarge)
+            ) =>
+        {
+            return super::persistence::persistence_error(error);
+        }
         Ok(Err(_)) => return unavailable("Storage capacity is temporarily unavailable"),
         Err(_) => return unavailable("Storage inventory timed out"),
     };

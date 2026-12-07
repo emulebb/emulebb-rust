@@ -62,6 +62,17 @@ pub struct MetadataCategoryStorage {
     pub incoming: Option<PathBuf>,
 }
 
+#[derive(Debug)]
+pub struct MetadataStorageInventoryTooLarge;
+
+impl std::fmt::Display for MetadataStorageInventoryTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("storage inventory exceeds metadata byte allowance")
+    }
+}
+
+impl std::error::Error for MetadataStorageInventoryTooLarge {}
+
 pub(crate) fn validate_job_path(path: &std::path::Path) -> Result<()> {
     #[cfg(windows)]
     let bytes = {
@@ -245,7 +256,7 @@ fn charge_storage_row(bytes: &mut usize, charge: usize) -> Result<()> {
     *bytes += charge;
     ensure!(
         *bytes <= MetadataStore::STORAGE_INVENTORY_BYTES,
-        "storage inventory exceeds metadata byte allowance"
+        MetadataStorageInventoryTooLarge
     );
     Ok(())
 }

@@ -4,7 +4,7 @@ use super::*;
 fn storage_inventory_tracks_committed_category_paths_and_sharing_origins() {
     use crate::MetadataSharedDirectoryRoot;
 
-    let store = MetadataStore::in_memory().unwrap();
+    let mut store = MetadataStore::in_memory().unwrap();
     let incoming = std::path::Path::new("incoming");
     let media = std::path::Path::new("media");
     let shared = std::path::Path::new("shared");
