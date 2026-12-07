@@ -36,6 +36,7 @@ impl EmulebbCore {
         after: i64,
         limit: usize,
     ) -> Result<Option<RetainedRead<LibraryLocationPage>>> {
+        crate::library_policy::validate_hash(hash)?;
         self.persistence_owner.check_coherent_state()?;
         let page = self
             .ed2k_transfers

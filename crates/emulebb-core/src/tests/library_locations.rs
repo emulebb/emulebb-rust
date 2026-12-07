@@ -4,7 +4,7 @@ use super::*;
 async fn copyless_location_page_retains_its_charge_through_json_without_execution_hydration() {
     let root = unique_runtime_dir("library-locations-owned-json");
     let index = FileIndex::in_memory().unwrap();
-    let hash = "55".repeat(16);
+    let hash = "ab".repeat(16);
     index
         .metadata_store()
         .admit_download_job(&emulebb_metadata::DownloadJobRequest {
@@ -17,6 +17,17 @@ async fn copyless_location_page_retains_its_charge_through_json_without_executio
         })
         .unwrap();
     let core = EmulebbCore::new("test", index, root).unwrap();
+    let Err(error) = core
+        .library_locations(&hash.to_ascii_uppercase(), 1, 100)
+        .await
+    else {
+        panic!("uppercase hash must not identify the retained file");
+    };
+    assert_eq!(
+        error.to_string(),
+        "hash must be 32 lowercase hexadecimal characters"
+    );
+
     let resident_before = core
         .ed2k_transfers
         .download_resource_snapshot()
