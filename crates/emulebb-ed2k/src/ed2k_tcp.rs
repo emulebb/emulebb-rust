@@ -567,40 +567,105 @@ pub struct PeerHelloReachability<'a> {
 }
 
 impl PeerHelloReachability<'_> {
-    fn snapshot(self) -> (KadHelloIdentityState, ReachabilitySnapshot) {
-        let binding = self.dht.udp_probe_binding();
-        let reachability = self.reachability.snapshot();
-        let running = self.dht.is_running();
-        let identity = KadHelloIdentityState {
-            running,
-            connected: self.dht.has_had_contact(),
-            public_ip: binding.0,
-            udp_probe_binding: (running
-                && binding.0 == reachability.public_ip()
-                && binding == self.dht.udp_probe_binding())
-            .then_some(binding),
-        };
-        (identity, reachability)
-    }
-
     /// Sample the live binding after taking the protocol state locks.
     pub async fn enrich(self, identity: Ed2kHelloIdentity) -> Ed2kHelloIdentity {
         enrich_hello_identity(identity, self.server_state, self.kad_firewall, || {
-            self.snapshot()
+            peer_hello_reachability_snapshot(self.dht, self.reachability)
         })
         .await
     }
 
     async fn udp_port(self, bound_port: u16) -> u16 {
-        let firewall = self.kad_firewall.lock().await;
-        let (kad, reachability) = self.snapshot();
-        peer_hello_udp_port(
-            &firewall,
-            kad,
+        sample_peer_hello_udp_port(self.dht, self.reachability, self.kad_firewall, bound_port).await
+    }
+}
+
+/// Runtime reachability owned by a peer TCP session for UDP advertisements.
+#[derive(Clone)]
+pub struct PeerHelloUdpReachability {
+    dht: DhtNode,
+    reachability: ExternalReachability,
+    kad_firewall: Arc<Mutex<KadFirewallState>>,
+    bound_port: u16,
+}
+
+impl PeerHelloUdpReachability {
+    pub fn new(
+        dht: DhtNode,
+        reachability: ExternalReachability,
+        kad_firewall: Arc<Mutex<KadFirewallState>>,
+        bound_port: u16,
+    ) -> Self {
+        Self {
+            dht,
             reachability,
+            kad_firewall,
             bound_port,
-            OffsetDateTime::now_utc(),
-        )
+        }
+    }
+}
+
+fn peer_hello_reachability_snapshot(
+    dht: &DhtNode,
+    reachability: &ExternalReachability,
+) -> (KadHelloIdentityState, ReachabilitySnapshot) {
+    let binding = dht.udp_probe_binding();
+    let reachability = reachability.snapshot();
+    let running = dht.is_running();
+    let identity = KadHelloIdentityState {
+        running,
+        connected: dht.has_had_contact(),
+        public_ip: binding.0,
+        udp_probe_binding: (running
+            && binding.0 == reachability.public_ip()
+            && binding == dht.udp_probe_binding())
+        .then_some(binding),
+    };
+    (identity, reachability)
+}
+
+async fn sample_peer_hello_udp_port(
+    dht: &DhtNode,
+    reachability: &ExternalReachability,
+    firewall: &Mutex<KadFirewallState>,
+    bound_port: u16,
+) -> u16 {
+    let firewall = firewall.lock().await;
+    let (kad, reachability) = peer_hello_reachability_snapshot(dht, reachability);
+    peer_hello_udp_port(
+        &firewall,
+        kad,
+        reachability,
+        bound_port,
+        OffsetDateTime::now_utc(),
+    )
+}
+
+async fn current_peer_hello_udp_port(
+    reachability: Option<&PeerHelloUdpReachability>,
+    fallback_port: u16,
+) -> u16 {
+    match reachability {
+        Some(route) => {
+            sample_peer_hello_udp_port(
+                &route.dht,
+                &route.reachability,
+                &route.kad_firewall,
+                route.bound_port,
+            )
+            .await
+        }
+        None => fallback_port,
+    }
+}
+
+async fn current_peer_hello_identity(
+    reachability: Option<&PeerHelloUdpReachability>,
+    identity: &Ed2kHelloIdentity,
+) -> Ed2kHelloIdentity {
+    Ed2kHelloIdentity {
+        udp_port: current_peer_hello_udp_port(reachability, identity.udp_port).await,
+        ..identity.clone()
     }
 }
 

@@ -749,8 +749,9 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         );
                         session_state.peer_client_software = software.clone();
                     }
+                    let wire_identity = transport.current_hello_identity(&hello_identity).await;
                     for reply in build_hello_responses_with_share_policy(
-                        &packet.payload, &hello_identity, !transfer_runtime.advertises_shared_files(),
+                        &packet.payload, &wire_identity, !transfer_runtime.advertises_shared_files(),
                     )? {
                         transport
                             .write_all_diagnostic(
@@ -973,12 +974,13 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             .await;
                     }
                     if packet.opcode == OP_EMULEINFO {
+                        let udp_port = transport.current_hello_udp_port(hello_identity.udp_port).await;
                         transport
                             .write_all_diagnostic(
                                 "native_download",
                                 peer_addr,
                                 "emule_info_answer",
-                                &encode_emule_info_answer(hello_identity.udp_port),
+                                &encode_emule_info_answer(udp_port),
                             )
                             .await
                             .with_context(|| {

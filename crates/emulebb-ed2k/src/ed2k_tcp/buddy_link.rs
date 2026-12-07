@@ -48,7 +48,8 @@ use super::transport::{Ed2kTransport, EmuleTcpPacket};
 use super::{
     Ed2kCallbackSessionHandle, Ed2kHelloIdentity, OP_BUDDYPING, OP_BUDDYPONG, OP_CALLBACK,
     OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_HELLO, OP_HELLOANSWER,
-    OP_REASKCALLBACKTCP, decode_kad_callback_payload,
+    OP_REASKCALLBACKTCP, PeerHelloUdpReachability, current_peer_hello_identity,
+    current_peer_hello_udp_port, decode_kad_callback_payload,
 };
 use crate::ed2k_client_udp::ReaskSourceHandle;
 
@@ -72,6 +73,7 @@ pub struct OutboundBuddyLinkOptions {
     pub buddy_connect_options: u8,
     /// Our hello identity, so the buddy recognizes us as its incoming buddy.
     pub hello_identity: Ed2kHelloIdentity,
+    pub hello_udp_reachability: Option<PeerHelloUdpReachability>,
     /// Live Kad state and identity used to gate and validate relayed
     /// `OP_CALLBACK` frames (oracle requires `CKademlia::IsRunning()` and
     /// `check XOR allones == GetKadID()`).
@@ -112,6 +114,7 @@ pub async fn run_outbound_buddy_link(
         buddy_user_hash,
         buddy_connect_options,
         hello_identity,
+        hello_udp_reachability,
         dht,
         transfer_runtime,
         callback_sessions,
@@ -132,7 +135,8 @@ pub async fn run_outbound_buddy_link(
         buddy_addr,
         buddy_user_hash,
         buddy_connect_options,
-        hello_identity.clone(),
+        hello_udp_reachability.as_ref(),
+        &hello_identity,
         timeout,
     );
     let mut transport = tokio::select! {
@@ -156,7 +160,8 @@ pub async fn run_outbound_buddy_link(
     let result = drive_buddy_link(
         &mut transport,
         buddy_addr,
-        hello_identity,
+        &hello_identity,
+        hello_udp_reachability.as_ref(),
         &dht,
         &transfer_runtime,
         &callback_sessions,
@@ -206,7 +211,8 @@ impl Drop for RetireOutboundRelay<'_> {
 async fn drive_buddy_link(
     transport: &mut Ed2kTransport,
     buddy_addr: SocketAddr,
-    hello_identity: Ed2kHelloIdentity,
+    hello_identity: &Ed2kHelloIdentity,
+    hello_udp_reachability: Option<&PeerHelloUdpReachability>,
     dht: &DhtNode,
     transfer_runtime: &Arc<Ed2kTransferRuntime>,
     callback_sessions: &Ed2kCallbackSessionHandle,
@@ -256,7 +262,8 @@ async fn drive_buddy_link(
                         match handle_buddy_packet(
                             transport,
                             buddy_addr,
-                            hello_identity.clone(),
+                            hello_identity,
+                            hello_udp_reachability,
                             dht,
                             transfer_runtime,
                             callback_sessions,
@@ -302,7 +309,8 @@ enum BuddyPacketActivity {
 async fn handle_buddy_packet(
     transport: &mut Ed2kTransport,
     buddy_addr: SocketAddr,
-    hello_identity: Ed2kHelloIdentity,
+    hello_identity: &Ed2kHelloIdentity,
+    hello_udp_reachability: Option<&PeerHelloUdpReachability>,
     dht: &DhtNode,
     transfer_runtime: &Arc<Ed2kTransferRuntime>,
     callback_sessions: &Ed2kCallbackSessionHandle,
@@ -404,7 +412,9 @@ async fn handle_buddy_packet(
         }
         // Late hello/info chatter from the buddy: answer info, otherwise ignore.
         (OP_EDONKEYPROT, OP_HELLO) => {
-            for reply in build_hello_responses(&packet.payload, &hello_identity)? {
+            let wire_identity =
+                current_peer_hello_identity(hello_udp_reachability, hello_identity).await;
+            for reply in build_hello_responses(&packet.payload, &wire_identity)? {
                 transport
                     .write_all_diagnostic("kad_buddy", buddy_addr, "hello_reply", &reply)
                     .await
@@ -416,7 +426,10 @@ async fn handle_buddy_packet(
         }
         (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
             if packet.opcode == OP_EMULEINFO {
-                let reply = encode_emule_info_answer(hello_identity.udp_port);
+                let udp_port =
+                    current_peer_hello_udp_port(hello_udp_reachability, hello_identity.udp_port)
+                        .await;
+                let reply = encode_emule_info_answer(udp_port);
                 transport
                     .write_all_diagnostic("kad_buddy", buddy_addr, "emule_info_answer", &reply)
                     .await
@@ -455,7 +468,8 @@ async fn connect_and_hello_buddy(
     buddy_addr: SocketAddr,
     buddy_user_hash: [u8; 16],
     buddy_connect_options: u8,
-    hello_identity: Ed2kHelloIdentity,
+    hello_udp_reachability: Option<&PeerHelloUdpReachability>,
+    hello_identity: &Ed2kHelloIdentity,
     timeout: Duration,
 ) -> Result<Ed2kTransport> {
     let mut transport = Ed2kTransport::connect_outgoing(
@@ -469,7 +483,8 @@ async fn connect_and_hello_buddy(
     )
     .await?;
 
-    let hello_packet = encode_hello_request(&hello_identity);
+    let wire_identity = current_peer_hello_identity(hello_udp_reachability, hello_identity).await;
+    let hello_packet = encode_hello_request(&wire_identity);
     tokio::time::timeout(
         timeout,
         transport.write_all_diagnostic("kad_buddy", buddy_addr, "hello_request", &hello_packet),
@@ -506,7 +521,9 @@ async fn connect_and_hello_buddy(
                     profile.identity.user_hash == buddy_user_hash,
                     "buddy OP_HELLO identity does not match FINDBUDDY_RES"
                 );
-                for reply in build_hello_responses(&packet.payload, &hello_identity)? {
+                let wire_identity =
+                    current_peer_hello_identity(hello_udp_reachability, hello_identity).await;
+                for reply in build_hello_responses(&packet.payload, &wire_identity)? {
                     transport
                         .write_all_diagnostic("kad_buddy", buddy_addr, "hello_reply", &reply)
                         .await
@@ -529,7 +546,10 @@ async fn connect_and_hello_buddy(
             }
             (OP_EMULEPROT, OP_EMULEINFOANSWER) => {}
             (OP_EMULEPROT, OP_EMULEINFO) => {
-                let reply = encode_emule_info_answer(hello_identity.udp_port);
+                let udp_port =
+                    current_peer_hello_udp_port(hello_udp_reachability, hello_identity.udp_port)
+                        .await;
+                let reply = encode_emule_info_answer(udp_port);
                 transport
                     .write_all_diagnostic("kad_buddy", buddy_addr, "emule_info_answer", &reply)
                     .await
@@ -666,7 +686,8 @@ mod tests {
             drive_buddy_link(
                 &mut transport,
                 buddy_addr,
-                dummy_hello_identity(),
+                &dummy_hello_identity(),
+                None,
                 &dht,
                 &transfer_runtime,
                 &callback_sessions,
@@ -700,7 +721,8 @@ mod tests {
             buddy_addr,
             expected_hash,
             0,
-            dummy_hello_identity(),
+            None,
+            &dummy_hello_identity(),
             Duration::from_secs(2),
         )
         .await
@@ -726,7 +748,8 @@ mod tests {
             buddy_addr,
             [0x44; 16],
             0,
-            dummy_hello_identity(),
+            None,
+            &dummy_hello_identity(),
             Duration::from_secs(2),
         )
         .await
@@ -770,7 +793,8 @@ mod tests {
             handle_buddy_packet(
                 &mut transport,
                 addr,
-                dummy_hello_identity(),
+                &dummy_hello_identity(),
+                None,
                 &dht,
                 &transfer_runtime,
                 &callback_sessions,

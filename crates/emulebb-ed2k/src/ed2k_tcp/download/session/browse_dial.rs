@@ -3,7 +3,8 @@ use std::net::SocketAddrV4;
 
 use crate::ed2k_tcp::{
     Ed2kPeerConnectionOrigin, Ed2kTransport, PeerBrowseDial, PeerBrowseStatus,
-    browse::requests::IDLE_TIMEOUT, encode_hello_request_with_share_policy,
+    PeerHelloUdpReachability, browse::requests::IDLE_TIMEOUT,
+    encode_hello_request_with_share_policy,
 };
 use crate::ed2k_transfer::Ed2kSourceConnectionAdmission;
 use crate::networking::EgressBinding;
@@ -19,6 +20,7 @@ pub struct PeerBrowseDialOptions<'a> {
     pub expected_hash: Option<[u8; 16]>,
     pub peer_connect_options: Option<u8>,
     pub hello: Ed2kHelloIdentity,
+    pub hello_udp_reachability: Option<PeerHelloUdpReachability>,
     pub server_state:
         Option<std::sync::Arc<tokio::sync::RwLock<crate::ed2k_server::Ed2kServerState>>>,
     pub secure_ident: &'a Ed2kSecureIdent,
@@ -89,11 +91,13 @@ async fn drive_browse(
             transport,
             remote,
             Ed2kPeerConnectionOrigin::OutboundEstablished,
-        );
+        )
+        .with_hello_udp_reachability(options.hello_udp_reachability.clone());
         let connected = runtime.register_peer_connection(remote.ip());
         runtime.mark_connection_established();
+        let wire_identity = dispatcher.current_hello_identity(&options.hello).await;
         let hello = encode_hello_request_with_share_policy(
-            &options.hello,
+            &wire_identity,
             !runtime.advertises_shared_files(),
         );
         dispatcher
@@ -172,9 +176,10 @@ async fn drive_browse(
                     return Ok(());
                 }
                 if packet.opcode == OP_HELLO {
+                    let wire_identity = dispatcher.current_hello_identity(&options.hello).await;
                     for reply in build_hello_responses_with_share_policy(
                         &packet.payload,
-                        &options.hello,
+                        &wire_identity,
                         !runtime.advertises_shared_files(),
                     )? {
                         dispatcher
@@ -209,7 +214,10 @@ async fn drive_browse(
                     .observe_emule_info(&profile, session.browse_peer.as_mut());
                 apply_emule_info_profile(&mut session, profile);
                 if packet.opcode == OP_EMULEINFO {
-                    let reply = encode_emule_info_answer(options.hello.udp_port);
+                    let udp_port = dispatcher
+                        .current_hello_udp_port(options.hello.udp_port)
+                        .await;
+                    let reply = encode_emule_info_answer(udp_port);
                     dispatcher
                         .write_all_diagnostic(FLOW, remote, "emule_info_answer", &reply)
                         .await?;
@@ -318,7 +326,7 @@ mod tests {
     use crate::{
         ed2k_string::Ed2kStringEncoding,
         ed2k_tcp::{
-            OP_ASKSHAREDFILESDIR, PeerBrowseFile,
+            EMULE_PROTOCOL_VERSION, OP_ASKSHAREDFILESDIR, PeerBrowseFile,
             codec::encode_packet,
             codec::shared_browse::{PeerBrowseEncoding, encode_browse_dirs, encode_browse_files},
             decode_public_ip_answer_payload,
@@ -360,6 +368,7 @@ mod tests {
         secure_ident: &'a Ed2kSecureIdent,
     ) -> PeerBrowseDialOptions<'a> {
         PeerBrowseDialOptions {
+            hello_udp_reachability: None,
             binding: EgressBinding::new(crate::test_bind_ip(), EgressRoute::DirectSystemRoute),
             endpoint,
             expected_hash: Some(PUBLISHER_HASH),
@@ -370,6 +379,131 @@ mod tests {
             runtime,
             connect_timeout: Duration::from_secs(3),
         }
+    }
+
+    #[tokio::test]
+    async fn disconnected_browse_refreshes_advertised_udp_port_after_live_ip_changes() {
+        use crate::ed2k_tcp::hello::{ExtendedRequestNegotiation, encode_hello_request};
+        use crate::kad_firewall::{FirewallUdpPacketOutcome, KadFirewallState};
+        use crate::reachability::{NatPortGrant, ReachabilityRuntimeAuthority};
+        use emulebb_kad_dht::{DhtConfig, DhtNode};
+        use std::{net::Ipv4Addr, sync::Arc};
+        use time::OffsetDateTime;
+        use tokio::sync::Mutex;
+
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let listener = TcpListener::bind(local).await.unwrap();
+        let SocketAddr::V4(endpoint) = listener.local_addr().unwrap() else {
+            unreachable!("localhost is IPv4");
+        };
+        let dht = DhtNode::new(DhtConfig {
+            bind_addr: Some(local),
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let dht_task = dht.start();
+        let public_ip = Ipv4Addr::new(192, 0, 2, 10);
+        dht.set_public_ip_for_udp_keys(Some(public_ip)).await;
+        let binding = dht.udp_probe_binding();
+        let bound_port = dht.bind_addr().unwrap().port();
+        let translated_port = if bound_port == 53_000 { 53_001 } else { 53_000 };
+        let gateway_port = if bound_port == 45_000 { 45_001 } else { 45_000 };
+
+        let authority = ReachabilityRuntimeAuthority::new();
+        let lease = authority.begin_runtime();
+        let writer = lease.writer();
+        writer.set_fallback_public_ip(public_ip);
+        writer.set_nat_mapped_ports(None, NatPortGrant::new(gateway_port, None));
+        writer.set_peer_confirmed_udp_port(translated_port);
+        let now = OffsetDateTime::now_utc();
+        let mut firewall = KadFirewallState::default();
+        let helper = "203.0.113.10".parse().unwrap();
+        assert!(firewall.begin_udp_check_for_binding(
+            [helper],
+            [bound_port, translated_port],
+            now,
+            binding,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ));
+        assert!(matches!(
+            firewall.record_firewall_udp_packet(helper, 0, translated_port, now),
+            FirewallUdpPacketOutcome::Open(_)
+        ));
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+        let secure_ident = Ed2kSecureIdent::generate().unwrap();
+        let registry = runtime.peer_browse_registry();
+        let (_, dial) = registry
+            .start_or_dial(Some(PUBLISHER_HASH), endpoint.into(), true)
+            .unwrap();
+        let dial = dial.expect("the disconnected browse needs a dial");
+        let mut options = options(endpoint, &runtime, &secure_ident);
+        options.binding = EgressBinding::new(Ipv4Addr::LOCALHOST, EgressRoute::DirectSystemRoute);
+        options.hello_udp_reachability = Some(PeerHelloUdpReachability::new(
+            dht.clone(),
+            authority.reader(),
+            Arc::new(Mutex::new(firewall)),
+            bound_port,
+        ));
+
+        let peer = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut transport = Ed2kTransport::accept(socket, Some(PUBLISHER_HASH))
+                .await
+                .unwrap();
+            let request = transport.read_packet().await.unwrap().unwrap();
+            assert_eq!(request.opcode, OP_HELLO);
+            assert_eq!(
+                decode_hello_profile(&request.payload)
+                    .unwrap()
+                    .identity
+                    .udp_port,
+                translated_port,
+            );
+
+            writer.set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 11));
+            assert_eq!(dht.udp_probe_binding(), binding);
+            assert_eq!(
+                authority.reader().advertised_udp_port(bound_port),
+                translated_port
+            );
+            let mut packets = encode_hello_request(&hello(PUBLISHER_HASH));
+            packets.extend(encode_packet(
+                OP_EMULEPROT,
+                OP_EMULEINFO,
+                &[0x28, EMULE_PROTOCOL_VERSION, 0, 0, 0, 0],
+            ));
+            transport.write_all(&packets).await.unwrap();
+
+            let mut saw_hello_answer = false;
+            loop {
+                let reply = transport.read_packet().await.unwrap().unwrap();
+                match (reply.protocol, reply.opcode) {
+                    (OP_EDONKEYPROT, OP_HELLOANSWER) => {
+                        let profile = decode_hello_answer_profile(&reply.payload).unwrap();
+                        assert_eq!(profile.identity.udp_port, gateway_port);
+                        saw_hello_answer = true;
+                    }
+                    (OP_EMULEPROT, OP_EMULEINFOANSWER) => {
+                        let profile = decode_emule_info_profile(&reply.payload).unwrap();
+                        let mut requests = ExtendedRequestNegotiation::default();
+                        requests.apply_info(&profile);
+                        assert_eq!(profile.udp_port_update(requests), Some(gateway_port));
+                        assert!(saw_hello_answer);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(browse_disconnected_peer(dial, options), peer);
+        })
+        .await
+        .unwrap();
+        dht_task.abort();
     }
 
     async fn fixture_publisher(

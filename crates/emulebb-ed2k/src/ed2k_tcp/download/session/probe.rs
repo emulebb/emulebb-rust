@@ -4,9 +4,10 @@ mod exchange;
 use super::*;
 use crate::ed2k_server::Ed2kFoundSource;
 use crate::ed2k_tcp::{
-    Ed2kPeerConnectionOrigin, Ed2kTransport, EmuleTcpPacket, PeerSourceExchangeRequest,
-    encode_hello_request_with_share_policy, encode_multipacket_ext2_request,
-    encode_multipacket_request, encode_request_filename, encode_set_req_file_id,
+    Ed2kPeerConnectionOrigin, Ed2kTransport, EmuleTcpPacket, PeerHelloUdpReachability,
+    PeerSourceExchangeRequest, encode_hello_request_with_share_policy,
+    encode_multipacket_ext2_request, encode_multipacket_request, encode_request_filename,
+    encode_set_req_file_id,
 };
 use crate::ed2k_transfer::{
     ED2K_PART_SIZE, Ed2kPeerConnectionGuard, Ed2kSourceConnectionAdmission,
@@ -23,6 +24,7 @@ pub struct Ed2kPeerProbeOptions<'request> {
     pub egress_route: crate::networking::EgressRoute,
     pub peer: &'request Ed2kFoundSource,
     pub hello_identity: Ed2kHelloIdentity,
+    pub hello_udp_reachability: Option<PeerHelloUdpReachability>,
     pub server_state:
         Option<std::sync::Arc<tokio::sync::RwLock<crate::ed2k_server::Ed2kServerState>>>,
     pub secure_ident: std::sync::Arc<Ed2kSecureIdent>,
@@ -339,16 +341,20 @@ async fn run_probe(
         transport,
         peer_addr,
         Ed2kPeerConnectionOrigin::OutboundEstablished,
-    );
+    )
+    .with_hello_udp_reachability(options.hello_udp_reachability);
     let _peer = runtime.register_peer_connection(peer_addr.ip());
     runtime.mark_connection_established();
+    let wire_identity = transport
+        .current_hello_identity(&options.hello_identity)
+        .await;
     transport
         .write_all_diagnostic(
             "source_probe",
             peer_addr,
             "hello",
             &encode_hello_request_with_share_policy(
-                &options.hello_identity,
+                &wire_identity,
                 !options.transfer_runtime.advertises_shared_files(),
             ),
         )

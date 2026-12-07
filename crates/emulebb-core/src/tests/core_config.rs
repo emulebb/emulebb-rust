@@ -1222,16 +1222,13 @@ async fn long_lived_hello_uses_local_ports_after_the_gateway_lease_expires() {
         emulebb_ed2k::reachability::NatPortGrant::new(54_000, Some(deadline)),
         emulebb_ed2k::reachability::NatPortGrant::new(54_001, Some(deadline)),
     );
-    let identity = EmulebbCore::ed2k_local_hello_identity(&network);
+    lease.writer().set_peer_confirmed_udp_port(54_002);
     let live = core.ed2k_hello_identity(&network);
     assert_eq!((live.tcp_port, live.udp_port), (54_000, 54_001));
     tokio::time::advance(Duration::from_secs(5)).await;
-    let expired = core
-        .ed2k_reachability
-        .snapshot()
-        .advertised_ports(identity.tcp_port, identity.udp_port);
+    let expired = core.ed2k_hello_identity(&network);
     assert_eq!(
-        (expired.tcp, expired.udp),
+        (expired.tcp_port, expired.udp_port),
         (network.listen_port, network.kad_bind_addr.port())
     );
 }

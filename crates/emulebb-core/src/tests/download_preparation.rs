@@ -191,6 +191,7 @@ async fn native_probe_capacity_refusal_releases_only_its_exact_core_reservation(
     let held = core.ed2k_transfers.try_admit_source_connection();
     assert!(held.decision().admitted);
     let result = probe_file_from_peer(Ed2kPeerProbeOptions {
+        hello_udp_reachability: None,
         bind_ip: network.bind_ip,
         egress_route: network.egress_route.clone(),
         peer: &source,

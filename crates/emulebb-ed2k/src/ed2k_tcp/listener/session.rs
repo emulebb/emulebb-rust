@@ -67,7 +67,7 @@ use super::super::{
     OP_PUBLICIP_REQ, OP_PUBLICKEY, OP_QUEUERANK, OP_QUEUERANKING, OP_REASKCALLBACKTCP,
     OP_REQUESTFILENAME, OP_REQUESTPARTS, OP_REQUESTPARTS_I64, OP_REQUESTPREVIEW, OP_REQUESTSOURCES,
     OP_REQUESTSOURCES2, OP_SECIDENTSTATE, OP_SETREQFILEID, OP_SIGNATURE, OP_STARTUPLOADREQ,
-    PeerHelloReachability,
+    PeerHelloReachability, PeerHelloUdpReachability,
 };
 
 mod notify;
@@ -286,7 +286,13 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             )
         }
     };
-    let mut transport = Ed2kPeerDispatcher::new(transport, peer_addr, connection_origin);
+    let mut transport = Ed2kPeerDispatcher::new(transport, peer_addr, connection_origin)
+        .with_hello_udp_reachability(Some(PeerHelloUdpReachability::new(
+            dht.clone(),
+            reachability.clone(),
+            Arc::clone(kad_firewall),
+            kad_udp_port,
+        )));
     let _peer_connection_guard = transfer_runtime.register_peer_connection(peer_addr.ip());
     if let Err(error) = transport.stream.set_nodelay(true) {
         if let Some(grant) = pending_promoted_grant.take() {
@@ -1212,7 +1218,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     .refresh_peer_state(transfer_runtime, &peer_upload_identity)
                     .await;
                 if packet.opcode == OP_EMULEINFO {
-                    let udp_port = hello_reachability.udp_port(kad_udp_port).await;
+                    let udp_port = transport.current_hello_udp_port(kad_udp_port).await;
                     let reply = encode_emule_info_answer(udp_port);
                     transport
                         .write_all_diagnostic("listener", peer_addr, "emule_info_answer", &reply)

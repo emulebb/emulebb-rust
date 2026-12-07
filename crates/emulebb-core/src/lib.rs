@@ -49,9 +49,10 @@ use emulebb_ed2k::{
         Ed2kCallbackSessionHandle, Ed2kEstablishedPeerContext, Ed2kHelloIdentity,
         Ed2kListenerOptions, Ed2kPeerDownloadFile, Ed2kPeerDownloadOptions,
         Ed2kPeerDownloadOutcome, Ed2kPeerDownloadReport, Ed2kPeerUploadContext, Ed2kSecureIdent,
-        HelloBuddySnapshot, OutboundBuddyLinkOptions, download_files_from_peer,
-        ed2k_callback_session_channel, emule_connect_options, encode_kad_callback_relay_frame,
-        run_ed2k_listener, run_outbound_buddy_link, set_live_hello_buddy_snapshot,
+        HelloBuddySnapshot, OutboundBuddyLinkOptions, PeerHelloUdpReachability,
+        download_files_from_peer, ed2k_callback_session_channel, emule_connect_options,
+        encode_kad_callback_relay_frame, run_ed2k_listener, run_outbound_buddy_link,
+        set_live_hello_buddy_snapshot,
     },
     ed2k_transfer::{
         ED2K_CALLBACK_TICKET_MAX_LIFETIME, ED2K_PART_SIZE, Ed2kCallbackReservation,
@@ -1435,9 +1436,9 @@ impl EmulebbCore {
             }
 
             if acquired_direct_source_count != 0 {
-                let (upload_context, established_context) = {
+                let (upload_context, established_context, hello_udp_reachability) = {
                     let runtime = self.ed2k_runtime.lock().await;
-                    runtime.as_ref().map_or((None, None), |runtime| {
+                    runtime.as_ref().map_or((None, None, None), |runtime| {
                         (
                             Some(Ed2kPeerUploadContext {
                                 server_state: Arc::clone(&runtime.server_state),
@@ -1449,6 +1450,10 @@ impl EmulebbCore {
                                 callback_sessions: runtime.callback_sessions.clone(),
                                 server_state: Arc::clone(&runtime.server_state),
                             }),
+                            Some(self.peer_hello_udp_reachability(
+                                runtime,
+                                network.kad_bind_addr.port(),
+                            )),
                         )
                     })
                 };
@@ -1564,6 +1569,7 @@ impl EmulebbCore {
                         let upload_context = upload_context.clone();
                         let established_context = established_context.clone();
                         let egress_route = egress_route.clone();
+                        let hello_udp_reachability = hello_udp_reachability.clone();
                         async move {
                             let alternate_files = a4af_alternates
                                 .get(&source_endpoint_key(&source))
@@ -1576,6 +1582,7 @@ impl EmulebbCore {
                                     egress_route,
                                     peer: &source,
                                     hello_identity,
+                                    hello_udp_reachability,
                                     secure_ident: &secure_ident,
                                     transfer_runtime: transfer_runtime.as_ref(),
                                     display_name: file_name,
@@ -2875,15 +2882,31 @@ impl EmulebbCore {
     }
 
     fn ed2k_hello_identity(&self, network: &Ed2kNetworkConfig) -> Ed2kHelloIdentity {
-        let ports = self
-            .ed2k_reachability
-            .snapshot()
-            .advertised_ports(network.listen_port, network.kad_bind_addr.port());
+        let reachability = self.ed2k_reachability.snapshot();
         Ed2kHelloIdentity {
-            tcp_port: ports.tcp,
-            udp_port: ports.udp,
+            tcp_port: reachability.advertised_tcp_port(network.listen_port),
+            udp_port: reachability.gateway_udp_port(network.kad_bind_addr.port()),
             ..Self::ed2k_local_hello_identity(network)
         }
+    }
+
+    fn peer_hello_udp_reachability(
+        &self,
+        runtime: &Ed2kRuntime,
+        fallback_port: u16,
+    ) -> PeerHelloUdpReachability {
+        let bound_port = runtime
+            .local_endpoints
+            .as_ref()
+            .map(|endpoints| endpoints.kad_udp.port())
+            .or_else(|| runtime.dht.bind_addr().ok().map(|addr| addr.port()))
+            .unwrap_or(fallback_port);
+        PeerHelloUdpReachability::new(
+            runtime.dht.clone(),
+            self.ed2k_reachability.clone(),
+            Arc::clone(&runtime.kad_firewall),
+            bound_port,
+        )
     }
 
     fn ed2k_local_hello_identity(network: &Ed2kNetworkConfig) -> Ed2kHelloIdentity {
@@ -7006,6 +7029,15 @@ async fn run_outgoing_buddy_offers(
                     buddy_user_hash: buddy.client_hash.0,
                     buddy_connect_options: buddy.connect_options,
                     hello_identity: buddy_hello_identity(network, &runtime.reachability),
+                    hello_udp_reachability: Some(PeerHelloUdpReachability::new(
+                        runtime.dht.clone(),
+                        runtime.reachability.clone(),
+                        Arc::clone(&runtime.kad_firewall),
+                        runtime
+                            .dht
+                            .bind_addr()
+                            .map_or(network.kad_bind_addr.port(), |addr| addr.port()),
+                    )),
                     dht: runtime.dht.clone(),
                     transfer_runtime: Arc::clone(&runtime.transfer_runtime),
                     callback_sessions: runtime.callback_sessions.clone(),
@@ -7157,15 +7189,13 @@ fn buddy_hello_identity(
     network: &Ed2kNetworkConfig,
     reachability: &ExternalReachability,
 ) -> Ed2kHelloIdentity {
-    let ports = reachability
-        .snapshot()
-        .advertised_ports(network.listen_port, network.kad_bind_addr.port());
+    let reachability = reachability.snapshot();
     Ed2kHelloIdentity {
         advertisement: Arc::clone(&network.ed2k.advertisement),
         user_hash: network.user_hash,
         client_id: 0,
-        tcp_port: ports.tcp,
-        udp_port: ports.udp,
+        tcp_port: reachability.advertised_tcp_port(network.listen_port),
+        udp_port: reachability.gateway_udp_port(network.kad_bind_addr.port()),
         server_ip: 0,
         server_port: 0,
         connect_options: emule_connect_options(network.ed2k.obfuscation_enabled),

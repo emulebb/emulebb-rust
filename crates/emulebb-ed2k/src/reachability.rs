@@ -145,7 +145,7 @@ impl ReachabilitySnapshot {
     }
 
     /// Use the current gateway grant, falling back to the bound UDP port.
-    pub(crate) fn gateway_udp_port(self, internal_port: u16) -> u16 {
+    pub fn gateway_udp_port(self, internal_port: u16) -> u16 {
         self.nat_mapped_udp_port
             .map_or(internal_port, NatPortGrant::port)
     }

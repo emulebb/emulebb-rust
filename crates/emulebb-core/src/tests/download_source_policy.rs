@@ -165,6 +165,7 @@ async fn solicited_sx2_low_ids_dispatch_to_their_own_servers() {
         Ok::<_, anyhow::Error>(())
     };
     let download = download_file_from_peer(Ed2kPeerDownloadOptions {
+        hello_udp_reachability: None,
         job_token: token,
         bind_ip: network.bind_ip,
         egress_route: network.egress_route.clone(),

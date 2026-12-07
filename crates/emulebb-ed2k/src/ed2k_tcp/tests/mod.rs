@@ -140,6 +140,7 @@ macro_rules! download_file_from_peer_test {
             runtime, peer.file_hash, display_name.clone(), file_size,
         );
             download_file_from_peer(Ed2kPeerDownloadOptions {
+            hello_udp_reachability: None,
             job_token: job.token,
             egress_route: crate::networking::EgressRoute::StrictInterface,
             bind_ip: $bind_ip,

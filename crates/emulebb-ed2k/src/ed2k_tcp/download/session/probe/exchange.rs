@@ -108,10 +108,13 @@ pub(super) async fn exchange_probe(
                     "probe peer changed identity"
                 );
                 if packet.opcode == OP_HELLO {
+                    let wire_identity = transport
+                        .current_hello_identity(&options.hello_identity)
+                        .await;
                     for reply in
                         super::super::super::super::build_hello_responses_with_share_policy(
                             &packet.payload,
-                            &options.hello_identity,
+                            &wire_identity,
                             !runtime.advertises_shared_files(),
                         )?
                     {
@@ -204,12 +207,15 @@ pub(super) async fn exchange_probe(
                     .observe_emule_info(&profile, state.browse_peer.as_mut());
                 apply_emule_info_profile(&mut state, profile);
                 if packet.opcode == OP_EMULEINFO {
+                    let udp_port = transport
+                        .current_hello_udp_port(options.hello_identity.udp_port)
+                        .await;
                     transport
                         .write_all_diagnostic(
                             "source_probe",
                             peer_addr,
                             "emule_info_answer",
-                            &encode_emule_info_answer(options.hello_identity.udp_port),
+                            &encode_emule_info_answer(udp_port),
                         )
                         .await?;
                 }

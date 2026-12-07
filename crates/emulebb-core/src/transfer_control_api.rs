@@ -77,6 +77,9 @@ impl EmulebbCore {
             let server_state = runtime
                 .as_ref()
                 .map(|runtime| Arc::clone(&runtime.server_state));
+            let hello_udp_reachability = runtime.as_ref().map(|runtime| {
+                self.peer_hello_udp_reachability(runtime, network.kad_bind_addr.port())
+            });
             let secure_ident = Arc::clone(&network.secure_ident);
             let transfers = Arc::clone(&self.ed2k_transfers);
             let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
@@ -88,6 +91,7 @@ impl EmulebbCore {
                     expected_hash: user_hash,
                     peer_connect_options,
                     hello,
+                    hello_udp_reachability,
                     server_state,
                     secure_ident: &secure_ident,
                     runtime: &transfers,

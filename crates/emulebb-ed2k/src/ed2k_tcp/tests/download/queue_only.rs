@@ -315,6 +315,7 @@ async fn queued_peer_waits_past_read_timeout_for_late_accept_upload() {
 
     let (reask_handle, mut reask_rx) = crate::ed2k_client_udp::reask_command_channel();
     let result = download_file_from_peer(Ed2kPeerDownloadOptions {
+        hello_udp_reachability: None,
         job_token: file_hash_job.token,
         egress_route: crate::networking::EgressRoute::StrictInterface,
         bind_ip: test_bind_ip(),
@@ -448,6 +449,7 @@ async fn clear_tcp_queue_session_negotiates_an_obfuscated_udp_reask() {
     });
     let (handle, mut commands) = reask_command_channel();
     let outcome = download_file_from_peer(Ed2kPeerDownloadOptions {
+        hello_udp_reachability: None,
         job_token: job.token,
         bind_ip: test_bind_ip(),
         egress_route: crate::networking::EgressRoute::StrictInterface,

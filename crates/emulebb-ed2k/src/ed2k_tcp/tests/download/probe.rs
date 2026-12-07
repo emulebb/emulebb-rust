@@ -401,6 +401,7 @@ fn options<'request>(
     secure: &Arc<Ed2kSecureIdent>,
 ) -> Ed2kPeerProbeOptions<'request> {
     Ed2kPeerProbeOptions {
+        hello_udp_reachability: None,
         bind_ip: test_bind_ip(),
         egress_route: crate::networking::EgressRoute::StrictInterface,
         peer: source,
