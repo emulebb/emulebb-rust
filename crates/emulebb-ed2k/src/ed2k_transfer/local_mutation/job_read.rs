@@ -1,11 +1,17 @@
 //! Retained metadata reads, with execution hydration admitted explicitly.
+use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
 use super::read_result::RetainedRead;
 use super::*;
 use crate::ed2k_transfer as transfer;
 use anyhow::Context;
-use emulebb_metadata::{DownloadJobRecord, JobId, MetadataRetainedStoragePaths, MetadataStore};
+use emulebb_metadata::{
+    DownloadJobRecord, JobId, JobToken, MetadataDownloadHostnameHint, MetadataRetainedStoragePaths,
+    MetadataStore,
+};
+
+const DOWNLOAD_HOSTNAME_HINT_PAGE_SIZE: usize = 4;
 
 #[derive(Clone)]
 pub(in crate::ed2k_transfer) enum JobRead {
@@ -50,6 +56,7 @@ pub(in crate::ed2k_transfer) enum JobRead {
         emulebb_metadata::DownloadSourceId,
     ),
     Endpoints(emulebb_metadata::JobToken, i64, usize, bool),
+    HostnameHints(JobToken, Option<(String, NonZeroU16)>),
     Names(emulebb_metadata::JobToken, i64, usize),
     Latest([u8; 16]),
     Publish(Option<[u8; 16]>, usize),
@@ -88,6 +95,7 @@ pub(in crate::ed2k_transfer) enum JobReadResult {
     Comments(RetainedRead<emulebb_metadata::MetadataDownloadCommentPage>),
     Source(RetainedRead<Option<emulebb_metadata::MetadataDownloadSourceEntry>>),
     Endpoints(RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceEndpoint>>),
+    HostnameHints(RetainedRead<Vec<MetadataDownloadHostnameHint>>),
     Names(RetainedRead<Vec<emulebb_metadata::MetadataDownloadNameEntry>>),
     Page(RetainedRead<Vec<DownloadJobRecord>>),
     Ids(RetainedRead<Vec<JobId>>),
@@ -196,6 +204,7 @@ impl LocalMutationRegistry {
                 );
                 32 * 1024
             }
+            JobRead::HostnameHints(..) => 4096,
             JobRead::Sources(_, after, limit)
             | JobRead::Names(_, after, limit)
             | JobRead::Comments(_, after, limit) => {
@@ -401,6 +410,18 @@ impl LocalMutationRegistry {
                         JobReadResult::Endpoints(RetainedRead::new(value, capacity.take_result()))
                     })
                 }
+                JobRead::HostnameHints(token, after) => metadata
+                    .download_hostname_hints_after(
+                        token,
+                        after.as_ref().map(|(host, port)| (host.as_str(), *port)),
+                        DOWNLOAD_HOSTNAME_HINT_PAGE_SIZE,
+                    )
+                    .map(|hints| {
+                        JobReadResult::HostnameHints(RetainedRead::new(
+                            hints,
+                            capacity.take_result(),
+                        ))
+                    }),
                 JobRead::Sources(token, after, limit) => metadata
                     .download_job_sources_after(token, after, limit)
                     .map(|value| {
@@ -862,6 +883,26 @@ impl transfer::Ed2kTransferRuntime {
     ) -> Result<RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceEndpoint>>> {
         self.source_endpoints_after(token, after, limit, false)
             .await
+    }
+
+    /// Read one retained page of unresolved file-link sources in hostname and port order.
+    pub async fn download_hostname_hints_after(
+        &self,
+        token: JobToken,
+        after: Option<(&str, NonZeroU16)>,
+    ) -> Result<RetainedRead<Vec<MetadataDownloadHostnameHint>>> {
+        ensure!(
+            after.is_none_or(|(host, _)| !host.is_empty() && host.len() <= 254),
+            "invalid hostname hint cursor"
+        );
+        let after = after.map(|(host, port)| (host.to_owned(), port));
+        let JobReadResult::HostnameHints(hints) = self
+            .read_job_metadata(JobRead::HostnameHints(token, after))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(hints)
     }
 
     /// Bounded, generation-fenced server LowID candidates ordered by source row ID.

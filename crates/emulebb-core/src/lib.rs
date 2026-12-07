@@ -51,8 +51,8 @@ use emulebb_ed2k::{
         Ed2kPeerDownloadOutcome, Ed2kPeerDownloadReport, Ed2kPeerUploadContext, Ed2kSecureIdent,
         HelloBuddySnapshot, OutboundBuddyLinkOptions, PeerHelloUdpReachability,
         download_files_from_peer, ed2k_callback_session_channel, emule_connect_options,
-        encode_kad_callback_relay_frame, has_usable_peer_user_hash, run_ed2k_listener,
-        run_outbound_buddy_link, set_live_hello_buddy_snapshot,
+        encode_kad_callback_relay_frame, run_ed2k_listener, run_outbound_buddy_link,
+        set_live_hello_buddy_snapshot,
     },
     ed2k_transfer::{
         ED2K_CALLBACK_TICKET_MAX_LIFETIME, ED2K_PART_SIZE, Ed2kCallbackReservation,
@@ -184,6 +184,7 @@ mod ed2k_buddy_reask;
 mod ed2k_dead_source_list;
 mod ed2k_direct_download_types;
 mod ed2k_download_retry;
+mod ed2k_file_link_sources;
 mod ed2k_file_type;
 mod ed2k_net_drivers;
 mod ed2k_publish_diagnostics;
@@ -2545,6 +2546,8 @@ impl EmulebbCore {
     ) -> Result<Vec<Ed2kFoundSource>> {
         let cancel = CancellationToken::new();
         let config = self.effective_ed2k_config(&network.ed2k).await;
+        self.resolve_download_hostname_hints(network, transfer.token)
+            .await?;
         let mut sources = Vec::new();
         let mut discovery = HashMap::new();
         let mut remember_discovery = |reported: &[Ed2kFoundSource], mechanism| {
@@ -2786,18 +2789,7 @@ impl EmulebbCore {
         // treat our own client as a download source. A server or Kad lookup can
         // reflect our own (ip, tcp_port) or user-hash back to us, which would
         // otherwise waste a connect slot dialing ourselves.
-        let own_identity = OwnSourceIdentity {
-            user_hash: network.user_hash,
-            endpoints: {
-                let reachability = self.ed2k_reachability.snapshot();
-                let advertised_tcp = reachability.advertised_tcp_port(network.listen_port);
-                let mut endpoints = vec![(network.bind_ip, network.listen_port)];
-                if let Some(public_ip) = reachability.public_ip() {
-                    endpoints.push((public_ip, advertised_tcp));
-                }
-                endpoints
-            },
-        };
+        let own_identity = self.own_ed2k_source_identity(network);
         let dropped = drop_self_sources(&mut sources, &own_identity);
         if dropped > 0 {
             tracing::debug!(
@@ -7418,7 +7410,7 @@ struct ParsedEd2kLink {
     size_bytes: Option<u64>,
     aich_root: Option<[u8; 20]>,
     md4_part_hashes: Vec<[u8; 16]>,
-    sources: Vec<Ed2kSourceHint>,
+    sources: Vec<emulebb_ed2k::Ed2kFileLinkSourceHint>,
 }
 
 /// Validate an external file-link handoff without opening a profile or queuing work.
@@ -7530,19 +7522,23 @@ fn parse_ed2k_link_aich_root<'a>(
     Ok(root)
 }
 
-fn parse_ed2k_link_sources<'a>(sections: impl Iterator<Item = &'a str>) -> Vec<Ed2kSourceHint> {
-    let mut sources: Vec<Ed2kSourceHint> = Vec::new();
+fn parse_ed2k_link_sources<'a>(
+    sections: impl Iterator<Item = &'a str>,
+) -> Vec<emulebb_ed2k::Ed2kFileLinkSourceHint> {
+    use emulebb_ed2k::{Ed2kFileLinkSourceHint, parse_ed2k_file_link_source_hint};
+
+    let mut sources: Vec<Ed2kFileLinkSourceHint> = Vec::new();
     for section in sections {
         let Some(rest) = section.strip_prefix("sources,") else {
             continue;
         };
         for item in rest.split(',') {
-            let Some(hint) = parse_ed2k_link_source(item) else {
+            let Some(hint) = parse_ed2k_file_link_source_hint(item) else {
                 continue;
             };
             if let Some(existing) = sources
                 .iter_mut()
-                .find(|source| source.ip == hint.ip && source.tcp_port == hint.tcp_port)
+                .find(|source| source.host == hint.host && source.tcp_port == hint.tcp_port)
             {
                 if existing.user_hash.is_none() && hint.user_hash.is_some() {
                     existing.user_hash = hint.user_hash;
@@ -7556,43 +7552,6 @@ fn parse_ed2k_link_sources<'a>(sections: impl Iterator<Item = &'a str>) -> Vec<E
         }
     }
     sources
-}
-
-fn parse_ed2k_link_source(item: &str) -> Option<Ed2kSourceHint> {
-    const LINK_USER_HASH_PRESENT: u8 = 0x80;
-
-    let mut fields = item.split(':');
-    let ip: Ipv4Addr = fields.next()?.parse().ok()?;
-    let tcp_port: u16 = fields.next()?.parse().ok()?;
-    if ip.is_unspecified() || tcp_port == 0 {
-        return None;
-    }
-
-    // aMule appends decimal connection options before the optional user hash.
-    let connect_options = fields.next().map(str::parse::<u8>).transpose().ok()?;
-    let has_user_hash =
-        connect_options.is_some_and(|options| options & LINK_USER_HASH_PRESENT != 0);
-    let user_hash = match (has_user_hash, fields.next()) {
-        (false, None) => None,
-        (true, Some(value)) => {
-            let mut hash = [0; 16];
-            hex::decode_to_slice(value, &mut hash).ok()?;
-            has_usable_peer_user_hash(&hash).then(|| value.to_ascii_lowercase())
-        }
-        _ => return None,
-    };
-    if fields.next().is_some() {
-        return None;
-    }
-
-    Some(Ed2kSourceHint {
-        ip: ip.to_string(),
-        tcp_port,
-        user_hash,
-        connect_options,
-        file_comment: String::new(),
-        file_rating: 0,
-    })
 }
 
 fn should_retry_download_attempt_state(state: &str) -> bool {

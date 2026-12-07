@@ -790,6 +790,80 @@ async fn creation_retains_initial_hints_and_later_source_comments() {
 }
 
 #[tokio::test]
+async fn hostname_source_link_stays_pending_until_its_current_route_can_promote_it() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let link = concat!(
+        "ed2k://|file|Sample.bin|4096|00112233445566778899aabbccddeeff|/|sources,",
+        "Peer.Example.invalid:4662,peer.example.invalid:4662:135:",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/",
+    );
+    let (created, download) = core
+        .create_download(link_download(link, DownloadIntent::Stopped))
+        .await
+        .unwrap();
+    assert!(created);
+    let id = download.id;
+    drop(download);
+    assert!(
+        core.download_sources_page(id, 0, 100)
+            .await
+            .unwrap()
+            .unwrap()
+            .sources
+            .is_empty()
+    );
+
+    core.start_download(id).await.unwrap();
+    let runtime = &core.ed2k_transfers;
+    let token = runtime.download_job(id).await.unwrap().unwrap().token;
+    let hints = runtime
+        .download_hostname_hints_after(token, None)
+        .await
+        .unwrap();
+    assert_eq!(hints.len(), 1);
+    let hint = hints[0].clone();
+    assert_eq!(hint.hostname, "peer.example.invalid");
+    assert_eq!(hint.user_hash, Some([0xaa; 16]));
+    assert_eq!(hint.connect_options, Some(135));
+    drop(hints);
+
+    let address = Some(Ipv4Addr::new(192, 0, 2, 13));
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(
+        !runtime
+            .consume_download_hostname_hint(token, hint.clone(), address, cancelled)
+            .await
+            .unwrap()
+    );
+    assert!(
+        runtime
+            .consume_download_hostname_hint(token, hint, address, CancellationToken::new())
+            .await
+            .unwrap()
+    );
+    assert!(
+        runtime
+            .download_hostname_hints_after(token, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let sources = core
+        .download_sources_page(id, 0, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sources.sources.len(), 1);
+    assert_eq!(sources.sources[0].address, "192.0.2.13");
+    assert_eq!(sources.sources[0].port, 4662);
+    assert_eq!(
+        sources.sources[0].user_hash.as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+}
+
+#[tokio::test]
 async fn confirmed_absent_completed_content_can_create_a_new_job_without_resetting_history() {
     let root = unique_runtime_dir("core-absent-history");
     let core = EmulebbCore::new(

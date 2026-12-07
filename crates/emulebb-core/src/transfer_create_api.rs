@@ -1,8 +1,9 @@
 use super::*;
-use emulebb_ed2k::ed2k_transfer::RetainedRead;
+use emulebb_ed2k::{Ed2kFileLinkSourceHost, ed2k_transfer::RetainedRead};
 use emulebb_metadata::{
     DownloadAdmissionEvidence, DownloadDiscoverySource, DownloadJobRequest,
-    MetadataDownloadInitialPeers, MetadataTransferFileNameObservation, MetadataTransferSource,
+    MAX_DOWNLOAD_HOSTNAME_HINTS, MetadataDownloadHostnameHint, MetadataDownloadInitialPeers,
+    MetadataTransferFileNameObservation, MetadataTransferSource,
 };
 
 /// Prepared content and peer evidence; no execution state or storage is allocated.
@@ -22,6 +23,33 @@ impl EmulebbCore {
         let input = match request.source {
             DownloadCreateSource::Ed2kLink { link } => {
                 let parsed = parse_ed2k_link(&link)?;
+                let mut sources = Vec::new();
+                let mut hostname_hints = Vec::new();
+                for hint in parsed.sources {
+                    match hint.host {
+                        Ed2kFileLinkSourceHost::Ipv4(ip) => {
+                            sources.push(initial_source(Ed2kSourceHint {
+                                ip: ip.to_string(),
+                                tcp_port: hint.tcp_port.get(),
+                                user_hash: hint.user_hash.map(hex::encode),
+                                connect_options: hint.connect_options,
+                                file_comment: String::new(),
+                                file_rating: 0,
+                            }));
+                        }
+                        Ed2kFileLinkSourceHost::Hostname(hostname)
+                            if hostname_hints.len() < MAX_DOWNLOAD_HOSTNAME_HINTS =>
+                        {
+                            hostname_hints.push(MetadataDownloadHostnameHint {
+                                hostname,
+                                tcp_port: hint.tcp_port,
+                                user_hash: hint.user_hash,
+                                connect_options: hint.connect_options,
+                            });
+                        }
+                        Ed2kFileLinkSourceHost::Hostname(_) => {}
+                    }
+                }
                 DownloadAdmissionInput {
                     hash: parsed.file_hash,
                     name: parsed.name,
@@ -29,9 +57,10 @@ impl EmulebbCore {
                     evidence: DownloadAdmissionEvidence {
                         aich_root: parsed.aich_root.map(hex::encode),
                         md4_part_hashes: parsed.md4_part_hashes,
+                        hostname_hints,
                         initial_peers: MetadataDownloadInitialPeers {
                             discovery_source: Some(DownloadDiscoverySource::FileLink),
-                            sources: parsed.sources.into_iter().map(initial_source).collect(),
+                            sources,
                             observations: Vec::new(),
                         },
                     },

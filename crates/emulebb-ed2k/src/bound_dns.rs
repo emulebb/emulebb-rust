@@ -41,6 +41,14 @@ type SocketFuture<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send>>;
 #[derive(Clone)]
 pub struct BoundDnsHandle(Arc<BoundDnsResolver>);
 
+impl BoundDnsHandle {
+    /// Whether this binding currently has a resolver for hostname queries.
+    #[must_use]
+    pub fn can_resolve_hostnames(&self) -> bool {
+        self.0.resolver.is_some() && !self.0.cancel.is_cancelled()
+    }
+}
+
 impl From<BoundDnsResolver> for BoundDnsHandle {
     fn from(resolver: BoundDnsResolver) -> Self {
         Self(Arc::new(resolver))

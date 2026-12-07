@@ -60,6 +60,9 @@ pub use download_job_model::{
     DownloadJobStorage, DownloadJobStorageFailure, DownloadJobStorageFailureOutcome,
     DownloadSourceId, JobId, JobToken,
 };
+pub use download_peer_store::hostname::{
+    MAX_DOWNLOAD_HOSTNAME_HINTS, MetadataDownloadHostnameHint,
+};
 pub use download_peer_store::{
     DownloadDiscoverySource, MetadataDownloadAvailabilityQuery, MetadataDownloadCommentEntry,
     MetadataDownloadCommentPage, MetadataDownloadInitialPeers, MetadataDownloadNameEntry,

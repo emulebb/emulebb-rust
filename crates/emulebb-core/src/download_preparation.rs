@@ -1,6 +1,6 @@
 //! Bounded waiting-job discovery and availability before hydration.
 use crate::{
-    EmulebbCore, OwnSourceIdentity, download_attempts::DownloadAttemptGuard, drop_self_sources,
+    EmulebbCore, download_attempts::DownloadAttemptGuard, drop_self_sources,
     ed2k_source_batch::DownloadSourceTarget, found_source_from_endpoint,
 };
 use anyhow::{Context, Result};
@@ -178,7 +178,6 @@ impl EmulebbCore {
             tracing::trace!(job_id = %guard.token().job_id, "source preparation has no construction capacity");
             return Ok(DownloadPreparation::Waiting);
         }
-        let reachability = self.ed2k_reachability.snapshot();
         let (server_state, hello_udp_reachability) = {
             let runtime = self.ed2k_runtime.lock().await;
             runtime.as_ref().map_or((None, None), |runtime| {
@@ -188,14 +187,7 @@ impl EmulebbCore {
                 )
             })
         };
-        let mut endpoints = vec![(network.bind_ip, network.listen_port)];
-        if let Some(ip) = reachability.public_ip() {
-            endpoints.push((ip, reachability.advertised_tcp_port(network.listen_port)));
-        }
-        let own = OwnSourceIdentity {
-            user_hash: network.user_hash,
-            endpoints,
-        };
+        let own = self.own_ed2k_source_identity(network);
         let bans = self.ed2k_transfers.ban_store();
         let mut after = 0;
         loop {

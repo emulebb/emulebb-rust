@@ -10,6 +10,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 mod availability;
+pub(crate) mod hostname;
 mod useful;
 pub use availability::{
     MetadataDownloadAvailabilityQuery, MetadataDownloadScarcityQuery,
@@ -33,6 +34,10 @@ pub enum MetadataDownloadPeerDelta {
         source: MetadataTransferSource,
         route: Option<MetadataDownloadSourceRoute>,
         discovery_source: Option<DownloadDiscoverySource>,
+    },
+    ConsumeHostnameHint {
+        hint: hostname::MetadataDownloadHostnameHint,
+        accepted_ipv4: Option<Ipv4Addr>,
     },
     ObserveName {
         observation: MetadataTransferFileNameObservation,
@@ -396,6 +401,7 @@ impl MetadataDownloadPeerDelta {
             Self::Source { source, .. } | Self::DiscoveredSource { source, .. } => {
                 source_bytes(source)?
             }
+            Self::ConsumeHostnameHint { hint, .. } => hint.payload_bytes()?,
             Self::ObserveName {
                 observation: value,
                 source,
@@ -533,6 +539,10 @@ impl MetadataStore {
                 route,
                 discovery_source,
             } => upsert_source(&tx, token, source, false, *route, *discovery_source)?,
+            MetadataDownloadPeerDelta::ConsumeHostnameHint {
+                hint,
+                accepted_ipv4,
+            } => hostname::consume(&tx, token, hint, *accepted_ipv4)?,
             MetadataDownloadPeerDelta::ObserveName {
                 observation: value,
                 source,

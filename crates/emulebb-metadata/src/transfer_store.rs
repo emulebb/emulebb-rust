@@ -1970,6 +1970,7 @@ fn retire_job_children(tx: &rusqlite::Transaction<'_>, id: JobId) -> Result<()> 
     for table in [
         "download_job_pieces",
         "download_job_sources",
+        "download_job_hostname_hints",
         "download_job_md4_part_hashes",
         "download_job_aich_part_hashes",
         "download_job_verified_ranges",

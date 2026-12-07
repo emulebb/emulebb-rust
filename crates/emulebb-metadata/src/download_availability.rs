@@ -84,6 +84,7 @@ pub struct DownloadAvailabilityAdmission<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct DownloadAdmissionEvidence {
     pub initial_peers: crate::MetadataDownloadInitialPeers,
+    pub hostname_hints: Vec<crate::MetadataDownloadHostnameHint>,
     pub aich_root: Option<String>,
     pub md4_part_hashes: Vec<[u8; 16]>,
 }
@@ -94,9 +95,18 @@ impl DownloadAdmissionEvidence {
             self.aich_root.as_ref().is_none_or(|root| root.len() == 40),
             "invalid download admission AICH root length"
         );
+        ensure!(
+            self.hostname_hints.len() <= crate::MAX_DOWNLOAD_HOSTNAME_HINTS,
+            "too many download hostname hints"
+        );
+        let hostname_bytes = self.hostname_hints.iter().try_fold(
+            self.hostname_hints.capacity() * size_of::<crate::MetadataDownloadHostnameHint>(),
+            |bytes, hint| Ok::<_, anyhow::Error>(bytes.saturating_add(hint.payload_bytes()?)),
+        )?;
         let bytes = self
             .initial_peers
             .payload_bytes()?
+            .saturating_add(hostname_bytes)
             .saturating_add(self.aich_root.as_ref().map_or(0, String::capacity))
             .saturating_add(self.md4_part_hashes.capacity() * size_of::<[u8; 16]>());
         ensure!(

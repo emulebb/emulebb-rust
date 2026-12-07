@@ -415,6 +415,7 @@ impl MetadataStore {
         let job = read_job(&tx, id)?.expect("inserted job");
         if let Some(gate) = &gate {
             gate.evidence.initial_peers.insert(&tx, job.token)?;
+            crate::download_peer_store::hostname::insert(&tx, id, &gate.evidence.hostname_hints)?;
             gate.check_root()?;
         }
         tx.commit()?;

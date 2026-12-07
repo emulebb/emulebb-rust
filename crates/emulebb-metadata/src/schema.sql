@@ -937,6 +937,17 @@ CREATE INDEX download_job_sources_comments_idx ON download_job_sources(job_id, i
 WHERE file_comment<>'' OR file_rating>0;
 CREATE INDEX download_job_sources_user_idx ON download_job_sources(job_id, user_hash, id);
 
+CREATE TABLE download_job_hostname_hints (
+    job_id INTEGER NOT NULL REFERENCES download_jobs(id) ON DELETE CASCADE,
+    hostname TEXT NOT NULL CHECK(length(CAST(hostname AS BLOB)) BETWEEN 1 AND
+        (CASE WHEN substr(hostname,-1)='.' THEN 254 ELSE 253 END)
+        AND instr(hostname,char(0))=0 AND hostname NOT GLOB '*[^a-z0-9.-]*'),
+    tcp_port INTEGER NOT NULL CHECK(tcp_port BETWEEN 1 AND 65535),
+    user_hash BLOB CHECK(user_hash IS NULL OR (length(user_hash) = 16 AND user_hash <> zeroblob(16))),
+    connect_options INTEGER CHECK(connect_options IS NULL OR connect_options BETWEEN 0 AND 255),
+    PRIMARY KEY(job_id, hostname, tcp_port)
+) STRICT, WITHOUT ROWID;
+
 -- Validated peer status is separate from discovery hints. One packed data-part
 -- bitmap per source; generation/session/freshness are checked by readers.
 CREATE TABLE download_job_source_availability (

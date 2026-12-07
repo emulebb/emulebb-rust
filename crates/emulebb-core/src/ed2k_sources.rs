@@ -780,12 +780,16 @@ impl OwnSourceIdentity {
     /// `true` when `source` is us (same user-hash, or same `(ip, tcp_port)`),
     /// mirroring eMule's self-source rejection in `CheckAndAddSource`.
     pub(crate) fn matches(&self, source: &Ed2kFoundSource) -> bool {
-        if source.user_hash == Some(self.user_hash) {
-            return true;
-        }
-        self.endpoints
-            .iter()
-            .any(|(ip, port)| *ip == source.ip && *port == source.tcp_port && *port != 0)
+        self.matches_endpoint(source.ip, source.tcp_port, source.user_hash.as_ref())
+    }
+
+    pub(crate) fn matches_endpoint(
+        &self,
+        ip: Ipv4Addr,
+        port: u16,
+        user_hash: Option<&[u8; 16]>,
+    ) -> bool {
+        user_hash == Some(&self.user_hash) || (port != 0 && self.endpoints.contains(&(ip, port)))
     }
 }
 
