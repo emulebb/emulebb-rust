@@ -1591,6 +1591,80 @@ async fn completed_history_survives_restart_without_recreating_replaced_output()
 }
 
 #[tokio::test]
+async fn recorded_delivery_finalizes_after_restart_without_internal_storage() {
+    use emulebb_ed2k::ed2k_transfer::Ed2kDeliveryOutcome;
+    use emulebb_metadata::MetadataTransferDeliveryState;
+
+    let root = unique_runtime_dir("core-delivery-missing-temp");
+    let incoming = root.join("incoming");
+    let database = root.join("metadata.sqlite");
+    let payload = b"Recorded delivery with unavailable temporary backing";
+    let (token, output, storage) = {
+        let core = EmulebbCore::new(
+            "test",
+            FileIndex::open(&database).unwrap(),
+            root.join("transfers"),
+        )
+        .unwrap()
+        .with_incoming_dir(incoming.clone());
+        let token = ready_download_for_delivery(&core, &root, "Sample.bin", payload).await;
+        let Ed2kDeliveryOutcome::Delivered(output) = core
+            .ed2k_transfers
+            .materialize_completed_payload(token, &incoming)
+            .await
+            .unwrap()
+        else {
+            panic!("expected newly delivered output");
+        };
+        let job = core
+            .metadata_store
+            .download_job(token.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.delivery_state, MetadataTransferDeliveryState::Delivered);
+        assert!(job.finalized_at_s.is_none());
+        let storage = job.storage.unwrap().path;
+        core.drain_persistence().await.unwrap();
+        (token, output, storage)
+    };
+
+    // The old allocation is unavailable during restart, but the separately
+    // delivered file remains in its recorded destination.
+    let unavailable = root.join("unavailable-temp");
+    std::fs::rename(crate::long_path(&storage), &unavailable).unwrap();
+    assert_eq!(std::fs::read(&output).unwrap(), payload);
+
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::open(&database).unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap()
+    .with_incoming_dir(incoming.clone());
+    let mut events = core.subscribe_download_events(crate::DownloadEventResetReason::Initial, None);
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 1);
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
+    assert!(matches!(
+        events.receiver.try_recv().unwrap(),
+        crate::DownloadEvent::Changed { download_id, .. } if download_id == token.job_id
+    ));
+    assert!(matches!(
+        events.receiver.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    let detail = core.download_detail(token.job_id).await.unwrap().unwrap();
+    assert_eq!(detail.summary.state, crate::DownloadState::Completed);
+    assert!(detail.summary.completed_at.is_some());
+    assert!(detail.failure.is_none());
+    assert_eq!(std::fs::read(&output).unwrap(), payload);
+    assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 1);
+    assert!(!storage.exists());
+    assert!(unavailable.is_dir());
+    drop(detail);
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn unfinished_delivery_failure_requires_explicit_start_after_restart() {
     let root = unique_runtime_dir("core-delivery-manual-storage-retry");
     std::fs::create_dir_all(&root).unwrap();

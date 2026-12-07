@@ -66,11 +66,6 @@ impl EmulebbCore {
             return Ok(false);
         };
         let result: Result<bool> = async {
-            // Reopen only this eligible job's owned storage after restart or a
-            // generation change. Terminal history never reaches this branch.
-            self.ed2k_transfers
-                .prepare_download_job_storage(token)
-                .await?;
             match self
                 .ed2k_transfers
                 .materialize_completed_payload(token, &destination)

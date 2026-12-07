@@ -213,6 +213,10 @@ impl Ed2kTransferRuntime {
             }
         }
 
+        // Only a new copy needs internal storage. The same lifecycle guard
+        // orders journal recovery, recorded-output verification and copying.
+        self.prepare_new_delivery_storage(token, &lifecycle_guard)
+            .await?;
         let source = self.payload_path(token.job_id)?;
         let installed = self
             .deliver_payload_file(
