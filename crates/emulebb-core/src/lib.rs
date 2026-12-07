@@ -3380,12 +3380,10 @@ impl EmulebbCore {
         };
         let contact_count = dht.routing_table_size() as u32;
         let connected = dht.is_bootstrapped();
-        let (wire_firewalled, firewalled) = {
+        let firewalled = {
             let state = kad_firewall.lock().await;
-            (
-                state.is_udp_firewalled(),
-                state.udp_verified.then_some(!state.udp_open),
-            )
+            kad_hello::current_kad_udp_verdict(&dht, &self.ed2k_reachability, &state)
+                .map(|verdict| !verdict.open)
         };
         // Kad DHT population estimate (oracle `CKademlia::GetKademliaUsers` via
         // `CRoutingZone::EstimateCount`) and the derived file estimate (oracle
@@ -3393,7 +3391,7 @@ impl EmulebbCore {
         // does not track the live ed2k-server file average). Only meaningful once the
         // routing tree is populated, so gate on `connected` like the oracle.
         let kad_users = if connected {
-            u64::from(dht.estimate_kad_users(wire_firewalled).await)
+            u64::from(dht.estimate_kad_users(firewalled.unwrap_or(false)).await)
         } else {
             0
         };
@@ -3982,7 +3980,10 @@ fn rollback_kad_publish_admission_on_busy(
 /// current firewall + buddy state.
 async fn kad_publish_gate_input(
     runtime: &KadPublishLoopRuntime,
-) -> kad_publish_schedule::KadPublishGateInput {
+) -> (
+    kad_publish_schedule::KadPublishGateInput,
+    Option<kad_hello::CurrentKadUdpVerdict>,
+) {
     let kad_connected = runtime.dht.is_bootstrapped();
     let tcp_firewalled = current_ed2k_tcp_firewalled(
         &runtime.ed2k_listener,
@@ -3990,19 +3991,21 @@ async fn kad_publish_gate_input(
         &runtime.kad_firewall,
     )
     .await;
-    let udp_open = {
+    let verified_open = {
         let firewall = runtime.kad_firewall.lock().await;
-        // The master term (IsFirewalledUDP(true) || !IsVerified()) is false only
-        // when the UDP port is verified open.
-        firewall.udp_open && firewall.udp_verified
+        kad_hello::current_kad_udp_verdict(&runtime.dht, &runtime.reachability, &firewall)
+            .filter(|verdict| verdict.open)
     };
     let buddy_connected = runtime.kad_buddy.lock().await.has_outgoing_buddy();
-    kad_publish_schedule::KadPublishGateInput {
-        kad_connected,
-        tcp_firewalled,
-        buddy_connected,
-        udp_open,
-    }
+    (
+        kad_publish_schedule::KadPublishGateInput {
+            kad_connected,
+            tcp_firewalled,
+            buddy_connected,
+            udp_open: verified_open.is_some(),
+        },
+        verified_open,
+    )
 }
 
 /// One publish cycle: republish only the shared files whose per-file, per-kind
@@ -4085,7 +4088,7 @@ async fn publish_kad_due_shared_files(
 
     // Master CSharedFileList::Publish gate (SharedFileList.cpp:3066-3076): do not
     // emit PUBLISH_*_REQ while firewalled-and-unreachable (no buddy, UDP closed).
-    let gate = kad_publish_gate_input(runtime).await;
+    let (gate, verified_open) = kad_publish_gate_input(runtime).await;
     if !kad_publish_schedule::kad_publish_allowed(gate) {
         let gate_block_reason = if !gate.kad_connected {
             "kadNotConnected"
@@ -4391,7 +4394,29 @@ async fn publish_kad_due_shared_files(
                 available_publish_starts = available_publish_starts.saturating_sub(1);
                 active_counts.started(KadSharedPublishKind::Source);
                 let buddy_lease = buddy_publication_lease.clone();
+                let direct_route = if matches!(
+                    source_publish_reachability,
+                    Some(SourcePublishReachability::DirectUdpCallback),
+                ) {
+                    verified_open.map(|verdict| {
+                        (
+                            verdict,
+                            runtime.reachability.clone(),
+                            Arc::clone(&runtime.kad_firewall),
+                        )
+                    })
+                } else {
+                    None
+                };
                 publish_tasks.spawn(async move {
+                    let route_is_current =
+                        if let Some((verdict, reachability, firewall)) = direct_route {
+                            let firewall = firewall.lock().await;
+                            kad_hello::current_kad_udp_verdict(&dht, &reachability, &firewall)
+                                == Some(verdict)
+                        } else {
+                            true
+                        };
                     let publish = dht.publish_source_while_relay_is_live(
                         file_hash,
                         source_publish_identity,
@@ -4400,7 +4425,10 @@ async fn publish_kad_due_shared_files(
                         fanout,
                         buddy_lease.clone(),
                     );
-                    let result = if let Some(lease) = buddy_lease.as_ref() {
+                    let result = if !route_is_current {
+                        // No store was sent. Retry against a usable route on a later tick.
+                        Err(DhtError::SearchBusy)
+                    } else if let Some(lease) = buddy_lease.as_ref() {
                         tokio::select! {
                             biased;
                             () = lease.cancelled() => Err(DhtError::SearchBusy),

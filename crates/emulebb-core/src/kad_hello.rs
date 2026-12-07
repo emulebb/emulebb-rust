@@ -9,7 +9,7 @@
 //! dispatch and the test module reach them by their bare names.
 
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -148,6 +148,28 @@ pub(crate) fn build_kad_hello_request_tags(
     tags
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CurrentKadUdpVerdict {
+    pub binding: (Option<Ipv4Addr>, u64),
+    pub open: bool,
+}
+
+/// Evaluate the categorical UDP verdict only after Kad's binding has caught up
+/// with the live public IP. The proof must belong to that socket epoch.
+pub(crate) fn current_kad_udp_verdict(
+    dht: &DhtNode,
+    reachability: &ExternalReachability,
+    firewall: &KadFirewallState,
+) -> Option<CurrentKadUdpVerdict> {
+    let binding = dht.udp_probe_binding();
+    if !dht.is_running() || binding.0 != reachability.get() {
+        return None;
+    }
+    firewall
+        .current_udp_verdict(binding, OffsetDateTime::now_utc())
+        .map(|open| CurrentKadUdpVerdict { binding, open })
+}
+
 /// Omit the internal port when fresh proof establishes a translated UDP route.
 /// Kad peers then use the datagram source port, as in stock eMule.
 pub(crate) fn kad_explicit_udp_port(
@@ -188,7 +210,8 @@ pub(crate) async fn build_kad_hello_request(
         version: KAD_VERSION,
         tags: build_kad_hello_request_tags(
             kad_explicit_udp_port(dht, &firewall, bind_addr.port()),
-            firewall.udp_verified && !firewall.udp_open,
+            current_kad_udp_verdict(dht, reachability, &firewall)
+                .is_some_and(|verdict| !verdict.open),
             tcp_firewalled,
             contact_version,
         ),
@@ -238,7 +261,8 @@ pub(crate) async fn build_kad_hello_response(
         version: KAD_VERSION,
         tags: build_kad_hello_response_tags(
             kad_explicit_udp_port(dht, &firewall, bind_addr.port()),
-            firewall.udp_verified && !firewall.udp_open,
+            current_kad_udp_verdict(dht, reachability, &firewall)
+                .is_some_and(|verdict| !verdict.open),
             tcp_firewalled,
             request_ack,
             contact_version,

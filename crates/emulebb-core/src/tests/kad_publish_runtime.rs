@@ -1,4 +1,5 @@
 use super::*;
+use emulebb_kad_proto::{TagName, tag_name};
 
 async fn publish_loop_fixture(scratch_name: &str) -> KadPublishLoopRuntime {
     let root = unique_runtime_dir(scratch_name);
@@ -26,6 +27,114 @@ async fn publish_loop_fixture(scratch_name: &str) -> KadPublishLoopRuntime {
         ),
         kad_notes_dirty: Arc::clone(&core.kad_notes_dirty),
         file_publication: core.kad_file_publication.clone(),
+    }
+}
+
+#[tokio::test]
+async fn source_publish_gate_requires_current_udp_binding() {
+    let mut runtime = publish_loop_fixture("kad-source-publish-binding").await;
+    let authority = ReachabilityRuntimeAuthority::new();
+    let reachability = authority.begin_runtime();
+    runtime.reachability = authority.reader();
+    runtime.dht.set_running(true);
+    runtime.server_state.write().await.client_id = Some(1);
+    let a = Ipv4Addr::new(192, 0, 2, 1);
+    let b = Ipv4Addr::new(192, 0, 2, 2);
+    let helper = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
+    let port = runtime.dht.bind_addr().unwrap().port();
+
+    reachability.writer().set_fallback_public_ip(a);
+    runtime.dht.set_public_ip_for_udp_keys(Some(a)).await;
+    {
+        let mut firewall = runtime.kad_firewall.lock().await;
+        let now = OffsetDateTime::now_utc();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let binding = runtime.dht.udp_probe_binding();
+        assert!(firewall.begin_udp_check_for_binding([helper], [port], now, binding, deadline));
+        assert!(matches!(
+            firewall.record_firewall_udp_packet(helper, 0, port, now),
+            FirewallUdpPacketOutcome::Open(_)
+        ));
+        // Starting another check on the same binding keeps the completed result.
+        assert!(firewall.begin_udp_check_for_binding([helper], [port], now, binding, deadline));
+    }
+    assert!(kad_publish_gate_input(&runtime).await.0.udp_open);
+    assert!(kad_publish_gate_input(&runtime).await.1.is_some());
+
+    reachability.writer().set_fallback_public_ip(b);
+    let (gate, direct_route) = kad_publish_gate_input(&runtime).await;
+    assert!(gate.tcp_firewalled);
+    assert!(!gate.udp_open);
+    assert!(direct_route.is_none());
+    runtime.dht.set_public_ip_for_udp_keys(Some(b)).await;
+    let (gate, direct_route) = kad_publish_gate_input(&runtime).await;
+    assert!(!gate.udp_open);
+    assert!(direct_route.is_none());
+    let firewall = runtime.kad_firewall.lock().await;
+    assert!(firewall.udp_open && firewall.udp_verified);
+}
+
+#[tokio::test]
+async fn kad_hello_does_not_advertise_closed_udp_for_a_previous_binding() {
+    let mut runtime = publish_loop_fixture("kad-hello-category-binding").await;
+    let authority = ReachabilityRuntimeAuthority::new();
+    let reachability = authority.begin_runtime();
+    runtime.reachability = authority.reader();
+    runtime.dht.set_running(true);
+    let ip = Ipv4Addr::new(192, 0, 2, 1);
+    let helpers = [Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(192, 0, 2, 3)].map(IpAddr::V4);
+    reachability.writer().set_fallback_public_ip(ip);
+    runtime.dht.set_public_ip_for_udp_keys(Some(ip)).await;
+    {
+        let now = OffsetDateTime::now_utc();
+        let port = runtime.dht.bind_addr().unwrap().port();
+        let mut firewall = runtime.kad_firewall.lock().await;
+        assert!(firewall.begin_udp_check_for_binding(
+            helpers,
+            [port],
+            now,
+            runtime.dht.udp_probe_binding(),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ));
+        for helper in helpers {
+            firewall.record_udp_check_request_sent(helper);
+            firewall.record_helper_test_failed(helper, "closed UDP test path");
+        }
+        assert!(!firewall.finish_udp_check(now).unwrap().open);
+    }
+
+    for expected_closed in [true, false] {
+        if !expected_closed {
+            runtime.dht.set_running(false);
+            runtime.dht.set_running(true);
+        }
+        let request = kad_hello::build_kad_hello_request(
+            &runtime.dht,
+            &runtime.ed2k_listener,
+            &runtime.server_state,
+            &runtime.kad_firewall,
+            &runtime.reachability,
+            KAD_VERSION,
+        )
+        .await
+        .unwrap();
+        let response = kad_hello::build_kad_hello_response(
+            &runtime.dht,
+            &runtime.ed2k_listener,
+            &runtime.server_state,
+            &runtime.kad_firewall,
+            &runtime.reachability,
+            false,
+            KAD_VERSION,
+        )
+        .await
+        .unwrap();
+        for tags in [request.tags, response.tags] {
+            let udp_closed = tags.iter().any(|tag| {
+                matches!((&tag.name, &tag.value), (TagName::Short(tag_name::KADMISCOPTIONS), TagValue::U8(flags)) if *flags & 1 != 0)
+            });
+            assert_eq!(udp_closed, expected_closed);
+        }
     }
 }
 
