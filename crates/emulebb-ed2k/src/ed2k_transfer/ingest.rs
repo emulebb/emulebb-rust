@@ -53,6 +53,7 @@ pub(super) struct PreparedLocalIngest {
     pub content: MetadataVerifiedLocalContent,
     pub recovery: emulebb_metadata::MetadataAichRecoverySet,
     pub summary: Ed2kLocalIngestSummary,
+    pub media_probe_candidate: bool,
 }
 
 impl Ed2kTransferRuntime {
@@ -175,10 +176,16 @@ pub(super) fn prepare_local_ingest(
             });
         }
     };
+    let mut media_probe_candidate = false;
+    let mut observe_first_block = |first_block: &[u8]| {
+        media_probe_candidate =
+            super::media_metadata::media_probe_candidate(display_name, first_block);
+    };
     let hashsets = build_md4_and_aich_hashsets_from_reader_with_progress(
         &mut file,
         hash_len,
         Some(&mut progress),
+        Some(&mut observe_first_block),
     )?;
     if let Some(observer) = observer.as_ref() {
         observer(LocalIngestProgressEvent {
@@ -249,6 +256,7 @@ pub(super) fn prepare_local_ingest(
     Ok(PreparedLocalIngest {
         content,
         recovery,
+        media_probe_candidate,
         summary: Ed2kLocalIngestSummary {
             file_hash,
             display_name: display_name.to_owned(),

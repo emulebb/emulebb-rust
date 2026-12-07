@@ -115,13 +115,14 @@ pub(super) fn build_md4_and_aich_hashsets_from_payload_with_progress(
             payload_path.display()
         )
     })?;
-    build_md4_and_aich_hashsets_from_reader_with_progress(&mut file, file_size, progress)
+    build_md4_and_aich_hashsets_from_reader_with_progress(&mut file, file_size, progress, None)
 }
 
 pub(super) fn build_md4_and_aich_hashsets_from_reader_with_progress(
     reader: &mut impl Read,
     file_size: u64,
     mut progress: Option<&mut dyn FnMut(u64)>,
+    mut first_block: Option<&mut dyn FnMut(&[u8])>,
 ) -> Result<Ed2kPayloadHashsets> {
     if file_size == 0 {
         anyhow::bail!("cannot build ED2K/AICH hashsets for zero-sized file");
@@ -149,6 +150,9 @@ pub(super) fn build_md4_and_aich_hashsets_from_reader_with_progress(
             let mut hash = [0u8; 20];
             hash.copy_from_slice(&digest);
             block_hashes.push(hash);
+            if let Some(observe) = first_block.take() {
+                observe(&buffer[..chunk_len]);
+            }
             if let Some(progress) = progress.as_deref_mut() {
                 progress(u64::try_from(chunk_len).unwrap_or(0));
             }

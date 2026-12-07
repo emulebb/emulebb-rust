@@ -54,7 +54,8 @@ fn hashset_geometry_preserves_exact_parts_and_rejects_unsupported_sizes() {
     ] {
         assert!(expected_md4_hash_count(size).is_err());
         assert!(
-            build_md4_and_aich_hashsets_from_reader_with_progress(&mut Unread, size, None).is_err()
+            build_md4_and_aich_hashsets_from_reader_with_progress(&mut Unread, size, None, None)
+                .is_err()
         );
     }
 }

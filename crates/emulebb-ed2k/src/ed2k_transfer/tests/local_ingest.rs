@@ -133,23 +133,47 @@ async fn ignore_edit_during_hash_rejects_binding_before_membership() {
 }
 
 #[tokio::test]
+async fn nonmedia_ingest_skips_reopen_even_if_a_later_hash_block_has_media_magic() {
+    let block_len = ED2K_EMBLOCK_SIZE as usize;
+    let mut payload = vec![0x5a; block_len];
+    payload.extend_from_slice(b"RIFFftyp");
+    for name in ["opaque.bin", "mislabeled.mp4"] {
+        let (runtime, root) = runtime("owned-ingest-skip-media");
+        fs::write(root.join(name), &payload).unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        runtime.local_mutations.install_media_gate(started, gate);
+        // Release in advance so an unexpected optional reopen fails the
+        // assertion below instead of leaving the worker blocked.
+        release.send(()).unwrap();
+
+        share(&runtime, &root, name).await.unwrap();
+        runtime.drain_local_mutations().await.unwrap();
+        assert!(ready.await.is_err(), "media reopen reached for {name}");
+        drop(runtime);
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn verified_share_is_published_before_media_and_changed_sources_are_not_enriched() {
     let wave = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
-    for replace in [false, true] {
+    for (name, replace) in [
+        ("sample.wav", false),
+        ("sample.wav", true),
+        ("sample", false),
+    ] {
         let (runtime, root) = runtime("owned-ingest-media");
-        let path = root.join("sample.wav");
+        let path = root.join(name);
         fs::write(&path, wave).unwrap();
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, gate) = std::sync::mpsc::channel();
         runtime.local_mutations.install_media_gate(started, gate);
 
-        let summary = tokio::time::timeout(
-            Duration::from_secs(10),
-            share(&runtime, &root, "sample.wav"),
-        )
-        .await
-        .expect("verified ingest receipt must not wait for the parser")
-        .unwrap();
+        let summary = tokio::time::timeout(Duration::from_secs(10), share(&runtime, &root, name))
+            .await
+            .expect("verified ingest receipt must not wait for the parser")
+            .unwrap();
         reached(ready).await;
         let hash = summary.file_hash.parse().unwrap();
         assert_eq!(

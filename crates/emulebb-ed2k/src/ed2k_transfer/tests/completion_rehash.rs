@@ -128,6 +128,7 @@ async fn partial_recheck_uses_trusted_part_roots_when_the_payload_is_incomplete(
         &mut payload.as_slice(),
         payload.len() as u64,
         None,
+        None,
     )
     .unwrap()
     .aich_hashset;

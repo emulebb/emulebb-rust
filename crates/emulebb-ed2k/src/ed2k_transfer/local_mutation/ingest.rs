@@ -322,6 +322,7 @@ impl LocalMutationRegistry {
                     prepared.summary,
                     prepared.content.path,
                     prepared.content.fingerprint,
+                    prepared.media_probe_candidate,
                 ))
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation));
@@ -350,10 +351,13 @@ impl LocalMutationRegistry {
                 failed.store(true, Ordering::Release);
             }
             match result {
-                Ok((summary, path, fingerprint)) => {
-                    let file_hash = summary.file_hash.clone();
-                    let name = summary.display_name.clone();
+                Ok((summary, path, fingerprint, media_probe_candidate)) => {
+                    let media_identity = media_probe_candidate
+                        .then(|| (summary.file_hash.clone(), summary.display_name.clone()));
                     let _ = response.send(Ok(summary));
+                    let Some((file_hash, name)) = media_identity else {
+                        return status;
+                    };
                     // WHY: the receipt can be consumed immediately, while the
                     // same retained slot and preparation lease keep physical
                     // work serialized and visible to cancellation and drain.
