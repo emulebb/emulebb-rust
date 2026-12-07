@@ -1097,8 +1097,10 @@ pub(crate) async fn scan_shared_directory_roots(
         }
         // A watched child can coexist with an unwatched covering root. Keep
         // both membership snapshots, but plan each normalized path only once.
+        // Keep the final path ordering on this worker as well.
         files.sort_unstable_by(|left, right| left.key.cmp(&right.key));
         files.dedup_by(|left, right| left.key == right.key);
+        files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         Ok(SharedScanResult {
             ignore_rules_revision: policy.revision(),
             files,
@@ -1334,25 +1336,7 @@ async fn scan_shared_files(core: &EmulebbCore) -> Result<SharedScanResult> {
     crate::shared_dir_monitor::refresh_shared_watch_for_scan(core).await?;
     let roots = effective_shared_directory_roots(core).await?;
     let policy = load_shared_file_ignore_policy(core)?;
-    // The recursive directory walk is synchronous and may be large, so the helper
-    // runs it off the async executor via spawn_blocking to avoid stalling a tokio
-    // worker thread.
-    let mut result =
-        scan_shared_directory_roots(roots, policy, core.metadata_store.clone()).await?;
-    result
-        .files
-        .sort_by(|left, right| left.path.cmp(&right.path));
-    result.files.dedup_by(|left, right| left.path == right.path);
-    for file in &result.files {
-        let native_path = NativePath::from(file.path.as_path());
-        if native_path.requires_escaped_display() {
-            tracing::warn!(
-                path = %native_path.display_path(),
-                "shared file path requires escaped Unicode display representation",
-            );
-        }
-    }
-    Ok(result)
+    scan_shared_directory_roots(roots, policy, core.metadata_store.clone()).await
 }
 
 #[derive(Default)]
@@ -1613,10 +1597,6 @@ async fn plan_incremental_reload_for(
             .collect::<HashMap<_, _>>();
         let mut stats = ReloadPlanStats {
             scanned_count: files.len(),
-            escaped_display_path_count: files
-                .iter()
-                .filter(|file| NativePath::from(file.path.as_path()).requires_escaped_display())
-                .count(),
             ..ReloadPlanStats::default()
         };
         let mut to_hash = Vec::new();
@@ -1631,6 +1611,17 @@ async fn plan_incremental_reload_for(
                 file_size: size,
                 source_fingerprint: fingerprint,
             } = file;
+            let native_path = NativePath::from(path);
+            if native_path.requires_escaped_display() {
+                stats.escaped_display_path_count += 1;
+                if matches!(scope, ReloadScope::Full) {
+                    tracing::warn!(
+                        path = %native_path.display_path(),
+                        "shared file path requires escaped Unicode display representation",
+                    );
+                }
+            }
+            let path = native_path.into_path_buf();
             let cached = metadata.local_reload_entry(&key)?;
             if let Some(entry) = &cached {
                 scanned_source_ids.insert(entry.path_id);

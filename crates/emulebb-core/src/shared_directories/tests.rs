@@ -244,7 +244,10 @@ async fn watched_child_keeps_its_policy_without_duplicate_hash_planning() {
     let parent = scratch_dir("watched-child");
     let child = parent.join("intake");
     fs::create_dir_all(&child).unwrap();
-    fs::write(child.join("sample.bin"), b"one physical path").unwrap();
+    let nested = child.join("sample.bin");
+    let sibling = parent.join("first.bin");
+    fs::write(&nested, b"one physical path").unwrap();
+    fs::write(&sibling, b"another physical path").unwrap();
     for child_first in [false, true] {
         let mut roots = vec![
             emulebb_metadata::MetadataSharedDirectoryRoot {
@@ -277,9 +280,18 @@ async fn watched_child_keeps_its_policy_without_duplicate_hash_planning() {
         )
         .await
         .unwrap();
-        assert_eq!(scan.files.len(), 1);
+        assert_eq!(
+            scan.files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect::<Vec<_>>(),
+            vec![long_path(&sibling), long_path(&nested)]
+        );
         assert_eq!(scan.root_files.len(), 2);
-        assert!(scan.root_files.iter().all(|root| root.files.len() == 1));
+        assert!(scan.root_files.iter().all(|root| {
+            let expected = if root.root == parent { 2 } else { 1 };
+            root.files.len() == expected
+        }));
     }
     fs::remove_dir_all(parent).unwrap();
 }
@@ -1838,8 +1850,8 @@ fn shared_scan_applies_custom_patterns_and_removable_defaults() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn custom_ignore_distinguishes_native_bytes_from_a_replacement_character() {
+#[tokio::test]
+async fn custom_ignore_distinguishes_native_bytes_from_a_replacement_character() {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
     let root = scratch_dir("native-ignore-name");
@@ -1855,6 +1867,11 @@ fn custom_ignore_distinguishes_native_bytes_from_a_replacement_character() {
     assert_eq!(skipped, 1);
     assert_eq!(output.len(), 1);
     assert_eq!(output[0].path, native);
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let plan = plan_incremental_reload(&core, output).await.unwrap();
+    assert_eq!(plan.stats.escaped_display_path_count, 1);
+    assert_eq!(plan.to_hash.len(), 1);
+    assert_eq!(plan.to_hash[0].path, native);
     fs::remove_dir_all(root).unwrap();
 }
 
