@@ -29,12 +29,11 @@ use tokio::{
 use emulebb_ed2k::ed2k_server::Ed2kServerState;
 use emulebb_ed2k::{
     ed2k_tcp::{
-        Ed2kHelloIdentity, FirewallCheckUdpRequest, KadHelloIdentityState,
-        UdpFirewallHelperOutcome, emule_connect_options, enrich_hello_identity,
-        request_udp_firewall_check,
+        Ed2kHelloIdentity, FirewallCheckUdpRequest, PeerHelloReachability,
+        UdpFirewallHelperOutcome, emule_connect_options, request_udp_firewall_check,
     },
     kad_firewall::{KadFirewallState, UdpFirewallCheckSummary},
-    reachability::RuntimeReachabilityWriter,
+    reachability::{ExternalReachability, RuntimeReachabilityWriter},
 };
 use emulebb_kad_dht::{DhtNode, RpcWorkClass};
 use emulebb_kad_proto::{KadPacket, constants::K, opcode};
@@ -59,6 +58,7 @@ pub(crate) struct KadUdpFirewallCheckOptions {
     pub(crate) ed2k_listener: Arc<TcpListener>,
     pub(crate) server_state: Arc<RwLock<Ed2kServerState>>,
     pub(crate) kad_firewall: Arc<Mutex<KadFirewallState>>,
+    pub(crate) reachability: ExternalReachability,
     pub(crate) reachability_writer: RuntimeReachabilityWriter,
     pub(crate) network: Ed2kNetworkConfig,
     /// Fired by `recheck_kad_firewall` to run a round immediately.
@@ -145,6 +145,7 @@ async fn run_kad_udp_firewall_check_round(
         ed2k_listener,
         server_state,
         kad_firewall,
+        reachability,
         reachability_writer,
         network,
         shutdown,
@@ -180,15 +181,8 @@ async fn run_kad_udp_firewall_check_round(
     let listener_addr = ed2k_listener
         .local_addr()
         .context("failed to read eD2k listener address for UDP firewall check")?;
-    let hello_identity = kad_udp_firewall_check_hello_identity(
-        dht,
-        listener_addr,
-        internal_udp_port,
-        server_state,
-        kad_firewall,
-        network,
-    )
-    .await;
+    let hello_identity =
+        kad_udp_firewall_check_hello_identity(listener_addr, internal_udp_port, network);
     let tcp_timeout = Duration::from_secs(KAD_UDP_FIREWALL_CHECK_TCP_TIMEOUT_SECS);
 
     // Ask each helper over eD2k TCP. eMule keys the helper's UDP reply with the
@@ -259,6 +253,12 @@ async fn run_kad_udp_firewall_check_round(
                 ),
                 helper_addr,
                 hello_identity: hello_identity.clone(),
+                hello_reachability: Some(PeerHelloReachability {
+                    dht,
+                    reachability,
+                    server_state,
+                    kad_firewall,
+                }),
                 secure_ident: Arc::clone(&network.secure_ident),
                 server_state: Some(Arc::clone(server_state)),
                 request,
@@ -394,17 +394,13 @@ async fn discover_external_udp_port(
     state.external_udp_port_for_request()
 }
 
-/// Build the eD2k hello identity announced to firewall-check helpers, reusing the
-/// shared firewall/IP enrichment so the hello flags match our current verdict.
-async fn kad_udp_firewall_check_hello_identity(
-    dht: &DhtNode,
+/// Build the bound-socket identity for the firewall helper transport to enrich at send time.
+fn kad_udp_firewall_check_hello_identity(
     listener_addr: SocketAddr,
     internal_udp_port: u16,
-    server_state: &Arc<RwLock<Ed2kServerState>>,
-    kad_firewall: &Arc<Mutex<KadFirewallState>>,
     network: &Ed2kNetworkConfig,
 ) -> Ed2kHelloIdentity {
-    let identity = Ed2kHelloIdentity {
+    Ed2kHelloIdentity {
         advertisement: Arc::clone(&network.ed2k.advertisement),
         user_hash: network.user_hash,
         client_id: 0,
@@ -414,18 +410,7 @@ async fn kad_udp_firewall_check_hello_identity(
         server_port: 0,
         connect_options: emule_connect_options(network.ed2k.obfuscation_enabled),
         direct_udp_callback: false,
-    };
-    enrich_hello_identity(
-        identity,
-        server_state,
-        kad_firewall,
-        KadHelloIdentityState {
-            running: dht.is_running(),
-            connected: dht.has_had_contact(),
-            public_ip: dht.public_ip_for_udp_keys(),
-        },
-    )
-    .await
+    }
 }
 
 /// Apply a finalized UDP firewall-check verdict: log it and, on an open result

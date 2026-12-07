@@ -33,7 +33,10 @@ use crate::ed2k_wire::{
     OP_EDONKEYPROT, OP_EMULEPROT, OP_PACKEDPROT, OP_PORTTEST, OP_REASKCALLBACKTCP,
 };
 use crate::kad_firewall::KadFirewallState;
+use crate::reachability::{ExternalReachability, ReachabilitySnapshot};
+use emulebb_kad_dht::DhtNode;
 use emulebb_kad_proto::Ed2kHash;
+use time::OffsetDateTime;
 
 mod aich_salvage;
 pub(crate) mod browse;
@@ -544,13 +547,61 @@ pub struct Ed2kHelloIdentity {
 
 /// Kad runtime facts used for eD2k peer HELLO identity and capabilities.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct KadHelloIdentityState {
+struct KadHelloIdentityState {
     /// Whether Kad is running, independently of recent contact.
-    pub running: bool,
+    running: bool,
     /// Whether Kad observed a packet inside its twenty-minute contact window.
-    pub connected: bool,
+    connected: bool,
     /// Public IPv4 currently bound to Kad's UDP-key identity, when known.
-    pub public_ip: Option<Ipv4Addr>,
+    public_ip: Option<Ipv4Addr>,
+    udp_probe_binding: Option<(Option<Ipv4Addr>, u64)>,
+}
+
+/// Runtime-local reachability for a peer HELLO sent by a Kad-aware transport.
+#[derive(Clone, Copy)]
+pub struct PeerHelloReachability<'a> {
+    pub dht: &'a DhtNode,
+    pub reachability: &'a ExternalReachability,
+    pub server_state: &'a Arc<RwLock<Ed2kServerState>>,
+    pub kad_firewall: &'a Arc<Mutex<KadFirewallState>>,
+}
+
+impl PeerHelloReachability<'_> {
+    fn snapshot(self) -> (KadHelloIdentityState, ReachabilitySnapshot) {
+        let binding = self.dht.udp_probe_binding();
+        let reachability = self.reachability.snapshot();
+        let running = self.dht.is_running();
+        let identity = KadHelloIdentityState {
+            running,
+            connected: self.dht.has_had_contact(),
+            public_ip: binding.0,
+            udp_probe_binding: (running
+                && binding.0 == reachability.public_ip()
+                && binding == self.dht.udp_probe_binding())
+            .then_some(binding),
+        };
+        (identity, reachability)
+    }
+
+    /// Sample the live binding after taking the protocol state locks.
+    pub async fn enrich(self, identity: Ed2kHelloIdentity) -> Ed2kHelloIdentity {
+        enrich_hello_identity(identity, self.server_state, self.kad_firewall, || {
+            self.snapshot()
+        })
+        .await
+    }
+
+    async fn udp_port(self, bound_port: u16) -> u16 {
+        let firewall = self.kad_firewall.lock().await;
+        let (kad, reachability) = self.snapshot();
+        peer_hello_udp_port(
+            &firewall,
+            kad,
+            reachability,
+            bound_port,
+            OffsetDateTime::now_utc(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -826,26 +877,53 @@ fn resolve_hello_client_id(
 
 /// Apply stock peer-identity precedence plus current server/Kad runtime state
 /// to an outbound or listener HELLO identity.
-pub async fn enrich_hello_identity(
+async fn enrich_hello_identity(
     identity: Ed2kHelloIdentity,
     server_state: &Arc<RwLock<Ed2kServerState>>,
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
-    kad_identity: KadHelloIdentityState,
+    snapshot: impl FnOnce() -> (KadHelloIdentityState, ReachabilitySnapshot),
 ) -> Ed2kHelloIdentity {
     let (mut identity, server_state) = {
         let state = server_state.read().await;
         (apply_server_state(identity, &state), state.clone())
     };
     let firewall = kad_firewall.lock().await;
+    let (kad_identity, reachability) = snapshot();
+    let now = OffsetDateTime::now_utc();
     let kad_tcp_firewalled = firewall.tcp_firewalled();
     identity.client_id = resolve_hello_client_id(&server_state, kad_identity, kad_tcp_firewalled);
     // WHY: stock advertises this through Kad reachability independently of
     // the client ID selected for the HELLO packet.
     identity.direct_udp_callback = kad_identity.running
         && kad_tcp_firewalled.unwrap_or(true)
-        && firewall.udp_verified
-        && firewall.udp_open;
+        && kad_identity
+            .udp_probe_binding
+            .and_then(|binding| firewall.current_udp_verdict(binding, now))
+            == Some(true);
+    identity.udp_port = peer_hello_udp_port(
+        &firewall,
+        kad_identity,
+        reachability,
+        identity.udp_port,
+        now,
+    );
     identity
+}
+
+fn peer_hello_udp_port(
+    firewall: &KadFirewallState,
+    kad_identity: KadHelloIdentityState,
+    reachability: ReachabilitySnapshot,
+    bound_port: u16,
+    now: OffsetDateTime,
+) -> u16 {
+    kad_identity
+        .udp_probe_binding
+        .and_then(|binding| firewall.current_udp_peer_verification(binding, now))
+        .map_or_else(
+            || reachability.gateway_udp_port(bound_port),
+            |proof| proof.external_address.port(),
+        )
 }
 
 #[cfg(test)]

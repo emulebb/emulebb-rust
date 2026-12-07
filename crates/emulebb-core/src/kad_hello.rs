@@ -18,8 +18,7 @@ use anyhow::{Context, Result};
 use emulebb_ed2k::{
     ed2k_server::Ed2kServerState,
     ed2k_tcp::{
-        Ed2kHelloIdentity, KadHelloIdentityState, emule_connect_options, enrich_hello_identity,
-        send_kad_firewall_tcp_ack,
+        Ed2kHelloIdentity, PeerHelloReachability, emule_connect_options, send_kad_firewall_tcp_ack,
     },
     kad_firewall::KadFirewallState,
     reachability::ExternalReachability,
@@ -154,6 +153,14 @@ pub(crate) struct CurrentKadUdpVerdict {
     pub open: bool,
 }
 
+fn current_kad_udp_binding(
+    dht: &DhtNode,
+    reachability: &ExternalReachability,
+) -> Option<(Option<Ipv4Addr>, u64)> {
+    let binding = dht.udp_probe_binding();
+    (dht.is_running() && binding.0 == reachability.get()).then_some(binding)
+}
+
 /// Evaluate the categorical UDP verdict only after Kad's binding has caught up
 /// with the live public IP. The proof must belong to that socket epoch.
 pub(crate) fn current_kad_udp_verdict(
@@ -161,10 +168,7 @@ pub(crate) fn current_kad_udp_verdict(
     reachability: &ExternalReachability,
     firewall: &KadFirewallState,
 ) -> Option<CurrentKadUdpVerdict> {
-    let binding = dht.udp_probe_binding();
-    if !dht.is_running() || binding.0 != reachability.get() {
-        return None;
-    }
+    let binding = current_kad_udp_binding(dht, reachability)?;
     firewall
         .current_udp_verdict(binding, OffsetDateTime::now_utc())
         .map(|open| CurrentKadUdpVerdict { binding, open })
@@ -174,11 +178,14 @@ pub(crate) fn current_kad_udp_verdict(
 /// Kad peers then use the datagram source port, as in stock eMule.
 pub(crate) fn kad_explicit_udp_port(
     dht: &DhtNode,
+    reachability: &ExternalReachability,
     firewall: &KadFirewallState,
     internal_port: u16,
 ) -> Option<u16> {
-    let external_only = firewall
-        .current_udp_peer_verification(dht.udp_probe_binding(), OffsetDateTime::now_utc())
+    let external_only = current_kad_udp_binding(dht, reachability)
+        .and_then(|binding| {
+            firewall.current_udp_peer_verification(binding, OffsetDateTime::now_utc())
+        })
         .is_some_and(|proof| proof.external_address.port() != internal_port);
     (!external_only).then_some(internal_port)
 }
@@ -209,7 +216,7 @@ pub(crate) async fn build_kad_hello_request(
         tcp_port: reachability.advertised_tcp_port(tcp_port),
         version: KAD_VERSION,
         tags: build_kad_hello_request_tags(
-            kad_explicit_udp_port(dht, &firewall, bind_addr.port()),
+            kad_explicit_udp_port(dht, reachability, &firewall, bind_addr.port()),
             current_kad_udp_verdict(dht, reachability, &firewall)
                 .is_some_and(|verdict| !verdict.open),
             tcp_firewalled,
@@ -260,7 +267,7 @@ pub(crate) async fn build_kad_hello_response(
         tcp_port: reachability.advertised_tcp_port(tcp_port),
         version: KAD_VERSION,
         tags: build_kad_hello_response_tags(
-            kad_explicit_udp_port(dht, &firewall, bind_addr.port()),
+            kad_explicit_udp_port(dht, reachability, &firewall, bind_addr.port()),
             current_kad_udp_verdict(dht, reachability, &firewall)
                 .is_some_and(|verdict| !verdict.open),
             tcp_firewalled,
@@ -420,14 +427,12 @@ pub(crate) fn spawn_kad_firewalled_response(
     });
 }
 
-async fn kad_firewall_ack_hello_identity(
+fn kad_firewall_ack_hello_identity(
     dht: &DhtNode,
     listener_addr: SocketAddr,
-    server_state: &Arc<RwLock<Ed2kServerState>>,
-    kad_firewall: &Arc<Mutex<KadFirewallState>>,
     network: &Ed2kNetworkConfig,
 ) -> Result<Ed2kHelloIdentity> {
-    let identity = Ed2kHelloIdentity {
+    Ok(Ed2kHelloIdentity {
         advertisement: Arc::clone(&network.ed2k.advertisement),
         user_hash: network.user_hash,
         client_id: 0,
@@ -440,18 +445,7 @@ async fn kad_firewall_ack_hello_identity(
         server_port: 0,
         connect_options: emule_connect_options(network.ed2k.obfuscation_enabled),
         direct_udp_callback: false,
-    };
-    Ok(enrich_hello_identity(
-        identity,
-        server_state,
-        kad_firewall,
-        KadHelloIdentityState {
-            running: dht.is_running(),
-            connected: dht.has_had_contact(),
-            public_ip: dht.public_ip_for_udp_keys(),
-        },
-    )
-    .await)
+    })
 }
 
 #[expect(
@@ -492,15 +486,7 @@ pub(crate) fn spawn_modern_kad_firewalled_response(
 
         let peer_addr = SocketAddr::new(from.ip(), req.tcp_port);
         let timeout = Duration::from_secs(KAD_FIREWALLED_TCP_PROBE_TIMEOUT_SECS);
-        let hello_identity = match kad_firewall_ack_hello_identity(
-            &dht,
-            listener_addr,
-            &server_state,
-            &kad_firewall,
-            &network,
-        )
-        .await
-        {
+        let hello_identity = match kad_firewall_ack_hello_identity(&dht, listener_addr, &network) {
             Ok(identity) => identity,
             Err(error) => {
                 tracing::debug!(
@@ -520,6 +506,12 @@ pub(crate) fn spawn_modern_kad_firewalled_response(
             req.user_hash.0,
             req.connect_options,
             timeout,
+            Some(PeerHelloReachability {
+                dht: &dht,
+                reachability: &reachability,
+                server_state: &server_state,
+                kad_firewall: &kad_firewall,
+            }),
         )
         .await
         {

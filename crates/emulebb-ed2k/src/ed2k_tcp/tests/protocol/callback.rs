@@ -1352,6 +1352,7 @@ async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
     });
 
     let disposition = request_udp_firewall_check(crate::ed2k_tcp::UdpFirewallCheckOptions {
+        hello_reachability: None,
         dht: None,
         binding: crate::networking::EgressBinding::new(
             test_bind_ip(),
@@ -1434,6 +1435,7 @@ async fn udp_firewall_check_request_skips_silent_helper_before_request() {
     });
 
     let error = request_udp_firewall_check(crate::ed2k_tcp::UdpFirewallCheckOptions {
+        hello_reachability: None,
         dht: None,
         binding: crate::networking::EgressBinding::new(
             test_bind_ip(),
@@ -1627,6 +1629,7 @@ async fn kad_firewall_tcp_ack_sends_hello_then_modern_ack() {
         [0x10; 16],
         emule_connect_options(false),
         Duration::from_secs(3),
+        None,
     )
     .await
     .unwrap();

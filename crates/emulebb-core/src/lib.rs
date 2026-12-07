@@ -4130,7 +4130,12 @@ async fn publish_kad_due_shared_files(
     let network = &runtime.network;
     let explicit_udp_port = {
         let firewall = runtime.kad_firewall.lock().await;
-        kad_hello::kad_explicit_udp_port(&runtime.dht, &firewall, runtime.dht.bind_addr()?.port())
+        kad_hello::kad_explicit_udp_port(
+            &runtime.dht,
+            &runtime.reachability,
+            &firewall,
+            runtime.dht.bind_addr()?.port(),
+        )
     };
     let source_publish_identity = source_publish_client_hash(network.user_hash);
     let source_publish_settings = SourcePublishSettings {

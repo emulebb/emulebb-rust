@@ -165,6 +165,7 @@ async fn keyed_kad_tcp_firewall_round_advertises_mapped_port_until_expiry() {
                 request.user_hash.0,
                 request.connect_options,
                 Duration::from_secs(2),
+                None,
             )
             .await
             .unwrap();

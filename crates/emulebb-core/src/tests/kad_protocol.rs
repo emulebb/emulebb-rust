@@ -139,14 +139,29 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
         .reachability_writer
         .set_fallback_public_ip(public_ip);
     let internal_udp = dht_addr.port();
-    for (port, age, expected_tag) in [
+    let old_binding = runtime.dht.udp_probe_binding();
+    let replacement_ip = Ipv4Addr::new(198, 51, 100, 28);
+    for (port, age, live_ip, expected_tag) in [
         (
             external_udp,
             time::SignedDuration::hours(3),
+            public_ip,
             Some(internal_udp),
         ),
-        (internal_udp, time::SignedDuration::ZERO, Some(internal_udp)),
-        (external_udp, time::SignedDuration::ZERO, None),
+        (
+            internal_udp,
+            time::SignedDuration::ZERO,
+            public_ip,
+            Some(internal_udp),
+        ),
+        (external_udp, time::SignedDuration::ZERO, public_ip, None),
+        // The latest live address can precede the DHT binding update.
+        (
+            external_udp,
+            time::SignedDuration::ZERO,
+            replacement_ip,
+            Some(internal_udp),
+        ),
     ] {
         let checked_at = time::OffsetDateTime::now_utc() - age;
         let mut firewall = KadFirewallState::default();
@@ -154,7 +169,7 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
             [helper],
             [internal_udp, external_udp],
             checked_at,
-            runtime.dht.udp_probe_binding(),
+            old_binding,
             tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         ));
         assert!(matches!(
@@ -162,6 +177,9 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
             FirewallUdpPacketOutcome::Open(_)
         ));
         *runtime.kad_firewall.lock().await = firewall;
+        runtime.reachability_writer.set_fallback_public_ip(live_ip);
+        assert_eq!(runtime.reachability.get(), Some(live_ip));
+        assert_eq!(runtime.dht.udp_probe_binding(), old_binding);
         let mut hello = kad_hello::build_kad_hello_request(
             &runtime.dht,
             &runtime.ed2k_listener,
@@ -203,6 +221,9 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
         assert_eq!(hello.tcp_port, mapped_addr.port());
         assert_udp_tag(&hello.tags);
     }
+    runtime
+        .reachability_writer
+        .set_fallback_public_ip(public_ip);
 
     let legacy = KadPacket::HelloReq(emulebb_kad_proto::HelloReq {
         node_id: NodeId::from_bytes([0x76; 16]),

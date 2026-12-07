@@ -141,8 +141,13 @@ impl ReachabilitySnapshot {
     /// the given internal socket port (`CT_EMULE_UDPPORTS` / `ET_UDPPORT`).
     pub fn advertised_udp_port(self, internal_port: u16) -> u16 {
         self.peer_confirmed_udp_port
-            .or_else(|| self.nat_mapped_udp_port.map(NatPortGrant::port))
-            .unwrap_or(internal_port)
+            .unwrap_or_else(|| self.gateway_udp_port(internal_port))
+    }
+
+    /// Use the current gateway grant, falling back to the bound UDP port.
+    pub(crate) fn gateway_udp_port(self, internal_port: u16) -> u16 {
+        self.nat_mapped_udp_port
+            .map_or(internal_port, NatPortGrant::port)
     }
 
     /// Derive both advertised ports from this one point-in-time view.
