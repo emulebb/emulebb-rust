@@ -498,7 +498,7 @@ async fn prepared_udp_detachment_survives_completion_read_refusal() {
         token,
         Arc::clone(&core.ed2k_transfers),
         Arc::clone(&network.secure_ident),
-        file.clone(),
+        hash.to_string(),
         "Sample.bin".into(),
         1024,
         Vec::new(),
