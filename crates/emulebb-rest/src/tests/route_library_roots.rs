@@ -40,17 +40,27 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
     let incoming = fixture.join("incoming");
     let shared = fixture.join("library");
     let web = fixture.join("web");
-    for directory in [&profile, &temp, &incoming, &shared, &web] {
+    let old_category_temp = fixture.join("old-category-temp");
+    for directory in [
+        &profile,
+        &temp,
+        &incoming,
+        &shared,
+        &web,
+        &old_category_temp,
+    ] {
         std::fs::create_dir_all(directory).unwrap();
     }
+    let index = FileIndex::in_memory().unwrap();
+    let metadata = index.metadata_store();
     let core = Arc::new(
-        EmulebbCore::new_with_network("test", FileIndex::in_memory().unwrap(), &temp, None)
+        EmulebbCore::new_with_network("test", index, &temp, None)
             .unwrap()
             .with_profile_dir(profile.clone())
             .with_incoming_dir(incoming.clone()),
     );
     let app = router(
-        core,
+        Arc::clone(&core),
         RestServerSettings {
             api_key: "secret".into(),
             web_root_dir: Some(web.clone()),
@@ -69,11 +79,39 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
         "POST",
         "/api/v1/categories",
         Some(json!({
-            "name": "TV", "tempDir": temp, "destinationDir": shared,
+            "name": "TV", "tempDir": old_category_temp, "destinationDir": shared,
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+
+    let category = core.category_by_name("TV").await.unwrap().unwrap();
+    let admitted = metadata
+        .admit_download_job(&emulebb_metadata::DownloadJobRequest {
+            file_hash: "31".repeat(16),
+            display_name: "Sample.bin".into(),
+            expected_size_bytes: Some(8),
+            category_id: Some(category.id),
+            intent: emulebb_metadata::DownloadIntent::Started,
+            piece_size: 9_728_000,
+        })
+        .unwrap();
+    let allocated = metadata
+        .start_download_job(admitted.job.token, &old_category_temp)
+        .unwrap()
+        .unwrap();
+    assert!(metadata.stop_download_job(allocated.token).unwrap());
+    assert_eq!(
+        request(
+            &app,
+            "PATCH",
+            "/api/v1/categories/TV",
+            Some(json!({"tempDir": temp}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
 
     let unauthorized = app
         .clone()
@@ -99,6 +137,7 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
     for (path, kinds) in [
         (&profile, &["profile"][..]),
         (&temp, &["temp", "categoryTemp"]),
+        (&old_category_temp, &["temp"]),
         (&incoming, &["incoming"]),
         (&shared, &["shared", "categoryIncoming"]),
         (&web, &["webUi"]),
@@ -122,6 +161,32 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
             }
         }
     }
+    let old_path = emulebb_core::normal_path_display(&old_category_temp);
+    let retained = locations
+        .iter()
+        .find(|row| row["path"] == old_path)
+        .unwrap();
+    assert_eq!(retained["roles"], json!([{"kind": "temp"}]));
+
+    assert!(
+        metadata
+            .remove_download_job(allocated.token.job_id)
+            .unwrap()
+    );
+    assert!(
+        metadata
+            .finalize_transfer_retirement(allocated.token.job_id)
+            .unwrap()
+    );
+    let (status, _, value) = request(&app, "GET", "/api/v1/storage", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !value["data"]["locations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["path"] == old_path)
+    );
 }
 
 #[tokio::test]

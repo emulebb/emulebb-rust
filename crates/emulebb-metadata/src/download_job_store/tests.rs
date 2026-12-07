@@ -684,6 +684,101 @@ fn fixed_temp_and_generation_survive_stop_and_restart() {
 }
 
 #[test]
+fn retained_temp_paths_deduplicate_jobs_and_exclude_retired_storage() {
+    let store = MetadataStore::in_memory().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let stopped_root = root.path().join("stopped");
+    let faulted_root = root.path().join("faulted");
+    let completed_root = root.path().join("completed");
+    let allocate = |hash, path: &std::path::Path| {
+        let job = store
+            .admit_download_job(&request(hash, Some(8)))
+            .unwrap()
+            .job;
+        store
+            .start_download_job(job.token, path)
+            .unwrap()
+            .unwrap()
+            .token
+    };
+    let stopped = allocate(8, &stopped_root);
+    assert!(store.stop_download_job(stopped).unwrap());
+    let removed = allocate(9, &stopped_root);
+    assert!(store.remove_download_job(removed.job_id).unwrap());
+    let faulted = allocate(10, &faulted_root);
+    assert!(
+        store
+            .fail_download_job_storage(faulted, &storage_failure())
+            .unwrap()
+            .applied
+    );
+    let completed = allocate(11, &completed_root);
+    {
+        let mut conn = store.connection().unwrap();
+        let tx = conn.transaction().unwrap();
+        let output = upsert_local_path(&tx, &root.path().join("output.bin")).unwrap();
+        tx.execute(
+            "UPDATE download_jobs SET payload_complete=1,
+            delivery_state='delivered',delivery_ownership='unowned',
+            delivered_path_id=?2,finalized_at_s=1 WHERE id=?1",
+            params![completed.job_id, output],
+        )
+        .unwrap();
+        crate::transfer_store::reserve_internal_retirement(&tx, completed.job_id).unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(
+        store.retained_download_temp_paths().unwrap(),
+        [
+            stopped_root.clone(),
+            faulted_root.clone(),
+            completed_root.clone()
+        ]
+    );
+    assert!(
+        store
+            .finalize_transfer_retirement(completed.job_id)
+            .unwrap()
+    );
+    let completed_job = store.download_job(completed.job_id).unwrap().unwrap();
+    assert!(completed_job.internal_storage_retired);
+    assert_eq!(completed_job.selected_temp, Some(completed_root));
+    assert!(store.finalize_transfer_retirement(removed.job_id).unwrap());
+    assert_eq!(
+        store.retained_download_temp_paths().unwrap(),
+        [stopped_root.clone(), faulted_root.clone()]
+    );
+    assert!(store.remove_download_job(stopped.job_id).unwrap());
+    assert_eq!(
+        store.retained_download_temp_paths().unwrap(),
+        [stopped_root, faulted_root.clone()]
+    );
+    assert!(store.finalize_transfer_retirement(stopped.job_id).unwrap());
+    assert_eq!(
+        store.retained_download_temp_paths().unwrap(),
+        [faulted_root]
+    );
+
+    let conn = store.connection().unwrap();
+    let mut explain = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {RETAINED_TEMP_PATH_NEXT}"))
+        .unwrap();
+    let details = explain
+        .query_map([0, MAX_JOB_PATH_BYTES as i64], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        details.iter().any(
+            |step| step.contains("SEARCH") && step.contains("download_jobs_live_temp_path_idx")
+        ),
+        "{details:?}"
+    );
+}
+
+#[test]
 fn nullable_sizes_are_distinct_from_zero_and_pages_are_bounded() {
     let store = MetadataStore::in_memory().unwrap();
     assert!(store.admit_download_job(&request(9, Some(0))).is_err());

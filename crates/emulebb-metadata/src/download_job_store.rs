@@ -2,7 +2,7 @@
 use crate::{
     DownloadIntent, DownloadJobAdmission, DownloadJobRecord, DownloadJobRequest,
     ED2K_MAX_FILE_SIZE, JobId, JobToken, MetadataContentConflict, MetadataStore,
-    native_path::optional_path_from_row,
+    native_path::{optional_path_from_row, path_from_row},
     store::{decode_fixed_hex, unix_s, upsert_local_path},
 };
 use anyhow::{Context, Result, ensure};
@@ -11,6 +11,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub(crate) const MAX_JOB_TEXT_BYTES: usize = 65_536;
 pub(crate) const MAX_JOB_PATH_BYTES: usize = 65_536;
 pub(crate) const JOB_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+const RETAINED_TEMP_PATH_NEXT: &str = "SELECT p.id,p.platform,length(p.native_path),
+    CASE WHEN length(p.native_path)<=?2 THEN p.native_path END
+    FROM local_paths p WHERE p.id=(
+        SELECT min(selected_temp_path_id) FROM download_jobs INDEXED BY download_jobs_live_temp_path_idx
+        WHERE selected_temp_path_id > ?1 AND selected_temp_path_id IS NOT NULL
+            AND internal_storage_retired = 0
+    )";
 
 pub(crate) fn validate_job_path(path: &std::path::Path) -> Result<()> {
     #[cfg(windows)]
@@ -192,6 +200,32 @@ pub(crate) fn read_job(conn: &Connection, id: JobId) -> Result<Option<DownloadJo
 }
 
 impl MetadataStore {
+    /// Registry charge and representation budget for the selected temp roots.
+    pub const RETAINED_TEMP_PATHS_BYTES: usize = JOB_PAGE_BYTES;
+
+    /// Read the distinct temp roots still owned by unfinished or retiring jobs.
+    pub fn retained_download_temp_paths(&self) -> Result<Vec<std::path::PathBuf>> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        let mut next = tx.prepare_cached(RETAINED_TEMP_PATH_NEXT)?;
+        let mut result = Vec::new();
+        let mut last = 0i64;
+        let mut bytes = 0usize;
+        // Each seek skips every job already represented by the preceding root.
+        loop {
+            let mut rows = next.query([last, MAX_JOB_PATH_BYTES as i64])?;
+            let Some(row) = rows.next()? else { break };
+            bytes += bounded_row_bytes(row, &[(2, MAX_JOB_PATH_BYTES, 4)])?;
+            ensure!(
+                bytes <= Self::RETAINED_TEMP_PATHS_BYTES,
+                "download temp roots exceed metadata byte allowance"
+            );
+            last = row.get(0)?;
+            result.push(path_from_row(row, 1, 3)?);
+        }
+        Ok(result)
+    }
+
     /// Allocate identity and latest pointer together. An unfinished duplicate
     /// returns unchanged, including intent, name, category, and fixed storage.
     pub fn admit_download_job(&self, request: &DownloadJobRequest) -> Result<DownloadJobAdmission> {

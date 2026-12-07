@@ -69,8 +69,9 @@ fn directory_roles(
         Some("Logs".into()),
     );
     add(paths.profile, RoleKind::Profile, None);
-    for path in paths.temp {
-        add(path, RoleKind::Temp, None);
+    add(paths.temp, RoleKind::Temp, None);
+    for path in paths.retained_temp.iter() {
+        add(path.clone(), RoleKind::Temp, None);
     }
     add(paths.incoming, RoleKind::Incoming, None);
     for category in paths.categories {

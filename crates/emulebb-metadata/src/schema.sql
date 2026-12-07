@@ -1275,6 +1275,8 @@ ON search_result_observations(claim_id, observation_id);
 CREATE INDEX categories_temp_path_id_idx ON categories(temp_path_id);
 CREATE INDEX categories_destination_path_id_idx ON categories(destination_path_id);
 CREATE INDEX download_jobs_temp_path_idx ON download_jobs(selected_temp_path_id);
+CREATE INDEX download_jobs_live_temp_path_idx ON download_jobs(selected_temp_path_id)
+WHERE selected_temp_path_id IS NOT NULL AND internal_storage_retired = 0;
 CREATE INDEX download_jobs_category_id_idx ON download_jobs(category_id);
 CREATE INDEX download_jobs_delivered_path_id_idx ON download_jobs(delivered_path_id);
 CREATE INDEX download_delivery_attempts_target_path_id_idx ON download_delivery_attempts(target_path_id);
