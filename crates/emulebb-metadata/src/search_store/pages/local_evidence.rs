@@ -24,7 +24,6 @@ const LOCAL_EVIDENCE_SQL: &str = concat!(
         coalesce(k.sharing_enabled,0),
         (SELECT id FROM download_jobs WHERE known_file_id=k.id
             AND removed_at_s IS NULL AND finalized_at_s IS NULL
-            AND delivery_state='pending'
             AND (?2 IS NULL OR expected_size_bytes IS NULL OR expected_size_bytes=?2)),
         (SELECT outcome_at_s FROM download_job_outcomes
          WHERE ed2k_hash=input.hash AND outcome='completed'

@@ -1090,6 +1090,60 @@ async fn delivered_job_finalizes_once_after_category_destination_changes() {
         .download_job_manifest(token.job_id)
         .unwrap()
         .unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let mut search = crate::Search {
+        id: String::new(),
+        spec: SearchCreate {
+            query: "Sample".into(),
+            method: "server".into(),
+            ..Default::default()
+        },
+        resolved_method: Some("server".into()),
+        status: "running".into(),
+        status_reason: None,
+        progress: crate::SearchProgress::new("running", 0, None, ""),
+        created_at: now,
+        updated_at: now,
+    };
+    search.id = crate::search_state::create_search(&core.metadata_store, &search).unwrap();
+    core.state
+        .lock()
+        .await
+        .searches
+        .insert(search.id.clone(), search.clone());
+    publish_server_search_result(
+        &core,
+        &search,
+        &verified.file_hash,
+        "Sample.bin",
+        Some(payload.len() as u64),
+        None,
+    )
+    .await;
+    let session_id = search.id.parse().unwrap();
+    let results = core
+        .search_results_page(emulebb_metadata::MetadataSearchResultsQuery {
+            session_id,
+            after_claim_id: None,
+            sort: emulebb_metadata::MetadataSearchResultSort::Sources,
+            order: emulebb_metadata::MetadataSearchSortOrder::Desc,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    let emulebb_metadata::MetadataSortedSearchResults::Page(page) = results.value() else {
+        panic!("retained search has no result page");
+    };
+    assert_eq!(page.items.len(), 1);
+    let selected = &page.items[0];
+    assert_eq!(selected.local.download_id, Some(token.job_id));
+    let completed_at = selected
+        .local
+        .last_completed_at_s
+        .expect("verified delivery was recorded");
+    let claim_id = selected.claim_id;
+    drop(results);
+
     let path = crate::long_path(verified.delivered_path.as_ref().unwrap());
     assert!(matches!(
         crate::shared_dir_monitor::admit_delivered_path(
@@ -1153,6 +1207,14 @@ async fn delivered_job_finalizes_once_after_category_destination_changes() {
     assert!(job.finalized_at_s.is_some());
     assert!(job.storage_failure.is_none());
     drop(job);
+    let selected = core
+        .search_result_header(session_id, claim_id)
+        .await
+        .unwrap();
+    let local = &selected.value().as_ref().unwrap().local;
+    assert_eq!(local.download_id, None);
+    assert_eq!(local.last_completed_at_s, Some(completed_at));
+    drop(selected);
     let completed = core
         .download_page(emulebb_metadata::DownloadJobQuery {
             view: emulebb_metadata::DownloadJobView::Completed,
