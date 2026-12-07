@@ -98,12 +98,12 @@ fn read_limit_counts_exact_serialized_bytes_including_json_escaping() {
     )
     .unwrap();
     let overhead = initial.to_json_bytes().unwrap().len() - 1;
-    // Quotes are valid path characters here and each needs two JSON bytes.
-    let remaining = MAX_SNAPSHOT_BYTES - overhead;
+    // Backslashes are valid in this relative path and need JSON escaping.
+    let prefix = r"a\";
+    let escaped_prefix = serde_json::to_string(prefix).unwrap().len() - 2;
     let path = format!(
-        "{}{}",
-        "\"".repeat(remaining / 2),
-        "a".repeat(remaining % 2)
+        "{prefix}{}",
+        "a".repeat(MAX_SNAPSHOT_BYTES - overhead - escaped_prefix)
     );
     effective.storage.incoming_directory = PathBuf::from(&path);
     let full = SettingsReadData::new(
