@@ -22,6 +22,7 @@ function mount(initial = settingsFixture(), natStatus: NatStatus | null = null, 
     const [snapshot, setSnapshot] = useState(initial);
     return <SettingsView settings={snapshot} surface={settingsSurfaceFixture}
       networkStatus={networkStatus} natStatus={natStatus} ipFilterStatus={null} vpnGuardStatus={vpnGuardStatus} focusedSection={null}
+      editorReadError="" statusReadErrors={{}} refreshNat={() => undefined} probeVpnGuard={() => undefined} reloadIpFilter={() => undefined}
       client={client} sessionSignal={session.signal}
       run={async (operation) => { try { await operation(); } catch { /* Parent displays the same error. */ } }}
       onSettingsSaved={(next) => { saved(next); setSnapshot(next); }} openSection={() => undefined} />;

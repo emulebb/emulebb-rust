@@ -81,7 +81,7 @@ import {
 import { UpdateWarning } from "./components";
 import "@tabler/core/dist/css/tabler.min.css";
 import "./styles.css";
-import { SettingsView } from "./settings";
+import { SettingsView, type SettingsStatusCard } from "./settings";
 import { useRefreshRead } from "./useRefreshRead";
 
 const API_KEY_STORAGE = "emulebb.webui.apiKey";
@@ -220,8 +220,11 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [natStatus, setNatStatus] = useState<NatStatus | null>(null);
   const [ipFilterStatus, setIpFilterStatus] = useState<IpFilterStatus | null>(null);
   const [vpnGuardStatus, setVpnGuardStatus] = useState<VpnGuardStatus | null>(null);
+  const [settingsStatusErrors, setSettingsStatusErrors] = useState<Partial<Record<SettingsStatusCard, string>>>({});
+  const settingsStatusRevision = useRef({ network: 0, nat: 0, vpnGuard: 0, ipFilter: 0 });
   const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
   const [settingsSurface, setSettingsSurface] = useState<SettingsSurface | null>(null);
+  const [settingsReadError, setSettingsReadError] = useState("");
   const [settingsSectionTarget, setSettingsSectionTarget] = useState<string | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
   const [friends, setFriends] = useState<Friend[]>([]);
@@ -269,8 +272,10 @@ export function App({ appearance }: { appearance: Appearance }) {
     setNatStatus(null);
     setIpFilterStatus(null);
     setVpnGuardStatus(null);
+    setSettingsStatusErrors({});
     setSettings(null);
     setSettingsSurface(null);
+    setSettingsReadError("");
     setCategories([]);
     setFriends([]);
     setLibraryScan(null);
@@ -489,33 +494,26 @@ export function App({ appearance }: { appearance: Appearance }) {
     };
   }, [tab, refreshGeneration, authState]);
 
+  const readsSettings = tab === "settings" || tab === "network";
   useEffect(() => {
-    if (authState !== "authenticated" || sessionSignal.aborted || !["settings", "network"].includes(tab)) {
+    if (authState !== "authenticated" || sessionSignal.aborted || !readsSettings) {
       return;
     }
     let cancelled = false;
     const loadSettings = async () => {
       try {
-        const [nextSettings, nextNetworkStatus, nextNatStatus, nextIpFilterStatus, nextVpnGuardStatus, nextSettingsSurface] = await Promise.all([
+        const [nextSettings, nextSettingsSurface] = await Promise.all([
           client.getSettings(sessionSignal),
-          client.get<NetworkStatus>("network"),
-          client.get<NatStatus>("nat"),
-          client.get<IpFilterStatus>("ip-filter"),
-          client.get<VpnGuardStatus>("vpn-guard"),
-          client.get<SettingsSurface>("settings/surface")
+          client.get<SettingsSurface>("settings/surface", sessionSignal)
         ]);
         if (!cancelled && !sessionSignal.aborted) {
-          setSupportingReadError("");
+          setSettingsReadError("");
           setSettings(nextSettings);
-          setNetworkStatus(nextNetworkStatus);
-          setNatStatus(nextNatStatus);
-          setIpFilterStatus(nextIpFilterStatus);
-          setVpnGuardStatus(nextVpnGuardStatus);
           setSettingsSurface(nextSettingsSurface);
         }
       } catch (caught) {
         if (!cancelled && !sessionSignal.aborted) {
-          setSupportingReadError(errorMessage(caught));
+          setSettingsReadError(errorMessage(caught));
         }
       }
     };
@@ -523,6 +521,28 @@ export function App({ appearance }: { appearance: Appearance }) {
     return () => {
       cancelled = true;
     };
+  }, [readsSettings, authState, sessionSignal]);
+
+  useEffect(() => {
+    if (authState !== "authenticated" || sessionSignal.aborted || tab !== "settings") return;
+    let cancelled = false;
+    const readStatus = async <T,>(card: SettingsStatusCard, path: string, publish: (value: T) => void) => {
+      const revision = settingsStatusRevision.current[card];
+      const isCurrent = () => !cancelled && !sessionSignal.aborted && settingsStatusRevision.current[card] === revision;
+      try {
+        const status = await client.get<T>(path, sessionSignal);
+        if (!isCurrent()) return;
+        publish(status);
+        setSettingsStatusErrors((current) => ({ ...current, [card]: "" }));
+      } catch (caught) {
+        if (isCurrent()) setSettingsStatusErrors((current) => ({ ...current, [card]: errorMessage(caught) }));
+      }
+    };
+    void readStatus<NetworkStatus>("network", "network", setNetworkStatus);
+    void readStatus<NatStatus>("nat", "nat", setNatStatus);
+    void readStatus<VpnGuardStatus>("vpnGuard", "vpn-guard", setVpnGuardStatus);
+    void readStatus<IpFilterStatus>("ipFilter", "ip-filter", setIpFilterStatus);
+    return () => { cancelled = true; };
   }, [tab, authState, sessionSignal]);
 
   useEffect(() => {
@@ -751,6 +771,28 @@ export function App({ appearance }: { appearance: Appearance }) {
     }
   };
 
+  const runStatusAction = <T,>(
+    card: SettingsStatusCard, path: string, publish: (value: T) => void, success: string
+  ) => {
+    if (sessionSignal.aborted) return;
+    const revision = ++settingsStatusRevision.current[card];
+    const isCurrent = () => !sessionSignal.aborted && settingsStatusRevision.current[card] === revision;
+    void run(async () => {
+      let status: T;
+      try {
+        status = await client.post<T>(path, undefined, sessionSignal);
+      } catch (caught) {
+        if (!isCurrent()) throw new OperationCancelledError();
+        throw caught;
+      }
+      if (!isCurrent()) throw new OperationCancelledError();
+      // WHY: A tab re-entry may have started a status read while this action was pending.
+      ++settingsStatusRevision.current[card];
+      publish(status);
+      setSettingsStatusErrors((current) => ({ ...current, [card]: "" }));
+    }, success, { refresh: false });
+  };
+
   const stats: Partial<Stats> = snapshot?.status?.stats ?? {};
   const transfers = downloadPreview;
   const kad: KadStatus = snapshot?.kad ?? {};
@@ -949,7 +991,7 @@ export function App({ appearance }: { appearance: Appearance }) {
               <span><UploadCloud size={15} aria-hidden="true" /><span class="visually-hidden">Upload rate </span>{uploadRate}</span>
             </div>}
             {authState === "authenticated" && <UpdateWarning message={
-              refreshError || (showsLibraryScan ? libraryScanError : "") || supportingReadError
+              refreshError || (showsLibraryScan ? libraryScanError : "") || (tab === "network" ? settingsReadError : "") || supportingReadError
             } />}
             <div class="appearance-control" ref={appearanceControl}>
               <button type="button" class="header-icon" ref={appearanceButton} aria-label="Appearance" title="Appearance"
@@ -1040,6 +1082,11 @@ export function App({ appearance }: { appearance: Appearance }) {
                 natStatus={natStatus}
                 ipFilterStatus={ipFilterStatus}
                 vpnGuardStatus={vpnGuardStatus}
+                editorReadError={settingsReadError}
+                statusReadErrors={settingsStatusErrors}
+                refreshNat={() => runStatusAction<NatStatus>("nat", "nat/operations/refresh", setNatStatus, "NAT refresh completed")}
+                probeVpnGuard={() => runStatusAction<VpnGuardStatus>("vpnGuard", "vpn-guard/operations/probe", setVpnGuardStatus, "VPN Guard probe completed")}
+                reloadIpFilter={() => runStatusAction<IpFilterStatus>("ipFilter", "ip-filter/operations/reload", setIpFilterStatus, "IP filter reloaded")}
                 focusedSection={settingsSectionTarget}
                 client={client}
                 run={run}
