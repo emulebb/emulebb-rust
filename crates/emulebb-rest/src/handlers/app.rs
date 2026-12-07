@@ -24,7 +24,8 @@ use tokio::sync::broadcast;
 use crate::diagnostic_bundle::{
     MAX_DIAGNOSTIC_BUNDLE_BYTES, MIN_DIAGNOSTIC_BUNDLE_BYTES, capture as capture_bundle,
 };
-use crate::handlers::{logs::recent_log_values, prelude::*};
+use crate::handlers::prelude::*;
+use crate::log_buffer::{LogRecord, SNAPSHOT_LOGS_WIRE_BYTES, snapshot_logs};
 
 pub(crate) async fn app(State(state): State<RestState>) -> impl IntoResponse {
     api_ok(app_info_response(state.core.app_info()))
@@ -294,15 +295,26 @@ pub(crate) async fn snapshot(
         Ok(downloads) => downloads,
         Err(error) => return super::persistence::persistence_error(error),
     };
+    // The encoded array allowance also bounds the strings cloned into the projection.
+    let projection_bytes = SNAPSHOT_LOGS_WIRE_BYTES
+        + limit * size_of::<LogRecord>()
+        + size_of::<emulebb_core::DownloadCounts>();
+    let snapshot = match downloads.try_project(projection_bytes, |downloads| {
+        Ok((downloads, snapshot_logs(limit)))
+    }) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return super::persistence::persistence_error(error),
+    };
+    let (downloads, logs) = &*snapshot;
     super::resource::retained_json(
-        &downloads,
+        &snapshot,
         &super::resource::item_document(SnapshotResponse {
             app: app_info_response(state.core.app_info()),
             status,
-            downloads: &downloads,
+            downloads,
             kad,
             network,
-            logs: recent_log_values(limit),
+            logs,
         }),
     )
 }
@@ -316,5 +328,5 @@ struct SnapshotResponse<'a> {
     downloads: &'a emulebb_core::DownloadCounts,
     kad: serde_json::Value,
     network: serde_json::Value,
-    logs: Vec<serde_json::Value>,
+    logs: &'a [LogRecord],
 }
