@@ -278,8 +278,8 @@ fn exhausted_loss_revisions_stay_required_without_overflow_or_false_acknowledgem
             params![root.id, i64::MAX - 1],
         )
         .unwrap();
-    store.mark_library_root_scan_required(root.id).unwrap();
     let watermark = store.shared_root_scan_watermark(&path).unwrap();
+    store.mark_library_root_scan_required(root.id).unwrap();
     store.mark_library_root_scan_required(root.id).unwrap();
     assert!(
         finish(&store, &path, &watermark)
@@ -287,7 +287,10 @@ fn exhausted_loss_revisions_stay_required_without_overflow_or_false_acknowledgem
             .is::<RootScanSuperseded>()
     );
     let latest = store.shared_root_scan_watermark(&path).unwrap();
-    assert!(finish(&store, &path, &latest).is_err());
+    assert_eq!(
+        finish(&store, &path, &latest).unwrap_err().to_string(),
+        "root loss revision exhausted"
+    );
     assert_eq!(loss_state(&store, root.id), (true, i64::MAX));
     assert_eq!(
         store.shared_root_scan_completion(&path).unwrap(),
