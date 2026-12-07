@@ -17,6 +17,7 @@ use emulebb_ed2k::{
 };
 use emulebb_settings::product::NetworkHostnameLookupValues;
 
+use crate::network_api::PeerStartupInterrupted;
 use crate::{EmulebbCore, VpnGuardStatus, hostname_lookup::HostNameLookupContext, vpn_guard};
 
 const P2P_RECOVERY_RETRY: Duration = Duration::from_secs(10);
@@ -211,6 +212,15 @@ impl EmulebbCore {
         Ok((network, cancel))
     }
 
+    /// Read the route and its revocation fence together for an automatic attach.
+    pub(super) fn automatic_startup_egress(
+        &self,
+    ) -> Option<(Arc<crate::Ed2kNetworkConfig>, CancellationToken)> {
+        let state = self.vpn_guard_egress.borrow();
+        let network = self.standalone_p2p_network(&state).ok()?;
+        Some((Arc::clone(network), state.standalone_p2p_cancel.clone()))
+    }
+
     fn invalidate_binding_probe(&self, state: &mut vpn_guard::EgressProbeState) {
         state.invalidate();
         self.hostname_lookup_cache.invalidate();
@@ -353,10 +363,7 @@ impl EmulebbCore {
             });
             true
         });
-        anyhow::ensure!(
-            registered,
-            "P2P startup route is unavailable or blocked by VPN Guard"
-        );
+        anyhow::ensure!(registered, PeerStartupInterrupted::RegistrationUnavailable);
         Ok(Some(VpnP2pRegistration {
             cancel: Arc::clone(cancel),
             changes: self.vpn_guard_egress.clone(),

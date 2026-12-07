@@ -206,6 +206,7 @@ mod kad_udp_firewall_check;
 mod lifecycle;
 mod local_search_response;
 mod network_api;
+pub use network_api::AutomaticStartupRouteInterrupted;
 mod network_binding;
 mod network_diagnostics;
 mod persistence_owner;

@@ -16,6 +16,59 @@ struct Ed2kStartupCandidate {
     reachability: Option<ReachabilityRuntimeLease>,
 }
 
+/// The automatic startup lost its admitted route before installing a runtime.
+#[derive(Debug)]
+pub struct AutomaticStartupRouteInterrupted;
+
+impl std::fmt::Display for AutomaticStartupRouteInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("automatic P2P startup interrupted by route revocation")
+    }
+}
+
+impl std::error::Error for AutomaticStartupRouteInterrupted {}
+
+#[derive(Debug)]
+pub(super) enum PeerStartupInterrupted {
+    Cancelled,
+    GuardBlocked,
+    RegistrationUnavailable,
+    NoLongerAdmitted,
+}
+
+impl std::fmt::Display for PeerStartupInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cancelled => "P2P startup cancelled",
+            Self::GuardBlocked => "P2P startup blocked by VPN Guard",
+            Self::RegistrationUnavailable => {
+                "P2P startup route is unavailable or blocked by VPN Guard"
+            }
+            Self::NoLongerAdmitted => "P2P startup no longer admitted",
+        })
+    }
+}
+
+impl std::error::Error for PeerStartupInterrupted {}
+
+#[derive(Clone, Copy)]
+enum ConnectIntent {
+    Manual,
+    AutomaticInitial(u64),
+    AutomaticRetry(u64),
+}
+
+impl ConnectIntent {
+    fn automatic_generation(self) -> Option<u64> {
+        match self {
+            Self::Manual => None,
+            Self::AutomaticInitial(generation) | Self::AutomaticRetry(generation) => {
+                Some(generation)
+            }
+        }
+    }
+}
+
 pub(super) struct PendingEd2kStartup {
     cancel: CancellationToken,
     nat: Option<Arc<NatManager>>,
@@ -423,14 +476,21 @@ impl EmulebbCore {
     }
 
     pub async fn connect_ed2k(&self) -> Result<NetworkStatus> {
-        self.connect_ed2k_to_server(None, false, None).await
+        self.connect_ed2k_to_server(None, ConnectIntent::Manual)
+            .await
     }
 
     /// Start the application auto-connect lane. This is distinct from the
     /// operator-facing generic connect action because stock applies its
     /// static-server-only preference only to automatic connection attempts.
     pub async fn auto_connect_ed2k(&self, stop_generation: u64) -> Result<NetworkStatus> {
-        self.connect_ed2k_to_server(None, true, Some(stop_generation))
+        self.connect_ed2k_to_server(None, ConnectIntent::AutomaticInitial(stop_generation))
+            .await
+    }
+
+    /// Retry a revoked initial attach without replacing operator intent.
+    pub async fn retry_auto_connect_ed2k(&self, stop_generation: u64) -> Result<NetworkStatus> {
+        self.connect_ed2k_to_server(None, ConnectIntent::AutomaticRetry(stop_generation))
             .await
     }
 
@@ -441,7 +501,7 @@ impl EmulebbCore {
         if !server.enabled {
             return Ok(None);
         }
-        self.connect_ed2k_to_server(Some(endpoint), false, None)
+        self.connect_ed2k_to_server(Some(endpoint), ConnectIntent::Manual)
             .await
             .map(Some)
     }
@@ -449,19 +509,24 @@ impl EmulebbCore {
     async fn connect_ed2k_to_server(
         &self,
         endpoint: Option<&str>,
-        automatic_connection: bool,
-        initial_generation: Option<u64>,
+        intent: ConnectIntent,
     ) -> Result<NetworkStatus> {
-        let stop_generation = initial_generation.unwrap_or_else(|| self.initial_p2p_generation());
+        let automatic_generation = intent.automatic_generation();
+        let stop_generation = automatic_generation.unwrap_or_else(|| self.initial_p2p_generation());
         ensure!(
             self.initial_p2p_generation() == stop_generation,
-            "P2P startup cancelled"
+            PeerStartupInterrupted::Cancelled
         );
         tracing::info!(
             endpoint = endpoint.unwrap_or("auto"),
             "ED2K connect requested"
         );
         let settings = self.effective_settings().await?;
+        let retrying = matches!(intent, ConnectIntent::AutomaticRetry(_));
+        ensure!(
+            !retrying || settings.network.auto_connect,
+            "automatic connection is disabled in effective settings"
+        );
         // The eD2k network must be enabled (eMule thePrefs.GetNetworkED2K()); when
         // off, the server connect is refused and no eD2k auto-ops run.
         ensure!(
@@ -469,35 +534,54 @@ impl EmulebbCore {
             "eD2k network is disabled in effective settings"
         );
         let kad_network_enabled = settings.network.kad_enabled;
-        let guard = self.vpn_guard_status();
-        if guard.startup_blocked {
-            tracing::warn!(
-                reason = %guard.startup_block_reason,
-                "ED2K connect blocked by VPN Guard"
-            );
-            anyhow::bail!("blocked by VPN guard: {}", guard.startup_block_reason);
-        }
-        ensure!(
-            self.ed2k_network.is_some(),
-            "ED2K network is not configured"
-        );
-        let Some(network) = self.admitted_ed2k_network() else {
-            anyhow::bail!("P2P has no admitted local route");
+        let configured = self
+            .ed2k_network
+            .as_deref()
+            .context("ED2K network is not configured")?;
+        let (network, route_permit) = if automatic_generation.is_some() {
+            self.automatic_startup_egress()
+                .map_or((None, None), |(network, permit)| {
+                    (Some(network), Some(permit))
+                })
+        } else {
+            let guard = self.vpn_guard_status();
+            if guard.startup_blocked {
+                tracing::warn!(
+                    reason = %guard.startup_block_reason,
+                    "ED2K connect blocked by VPN Guard"
+                );
+                anyhow::bail!("blocked by VPN guard: {}", guard.startup_block_reason);
+            }
+            let Some(network) = self.admitted_ed2k_network() else {
+                anyhow::bail!("P2P has no admitted local route");
+            };
+            (Some(network), None)
         };
-        let network = network.as_ref().clone();
-        network
-            .egress_route
-            .interface_index(network.bind_ip, "P2P startup")?;
+        let route_revoked = || {
+            route_permit
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        };
+        if let Some(network) = &network
+            && let Err(error) = network
+                .egress_route
+                .interface_index(network.bind_ip, "P2P startup")
+            && !route_revoked()
+        {
+            return Err(error);
+        }
         if let Some(endpoint) = endpoint {
             let _ = parse_server_endpoint(endpoint)?;
         }
-        let config = self.bound_ed2k_config(&network).await;
+        let config = self
+            .bound_ed2k_config(network.as_deref().unwrap_or(configured))
+            .await;
         if config.server_entries.is_empty() && config.server_endpoints.is_empty() {
             anyhow::bail!("ED2K connect requires at least one configured server");
         }
         let connect_mode = match endpoint {
             Some(endpoint) => Ed2kServerConnectMode::Directed(endpoint.to_string()),
-            None if automatic_connection => Ed2kServerConnectMode::Automatic,
+            None if automatic_generation.is_some() => Ed2kServerConnectMode::Automatic,
             None => Ed2kServerConnectMode::Manual,
         };
         // WHY: router I/O can take seconds. Serialize competing starts here
@@ -505,9 +589,25 @@ impl EmulebbCore {
         let _start_serial = self.ed2k_startup_serial.lock().await;
         let runtime_guard = self.ed2k_runtime.lock().await;
         ensure!(
-            self.ed2k_stop_generation.load(Ordering::Acquire) == stop_generation,
-            "P2P startup cancelled"
+            self.initial_p2p_generation() == stop_generation
+                && (automatic_generation.is_none() || !self.is_shutting_down()),
+            PeerStartupInterrupted::Cancelled
         );
+        if retrying && runtime_guard.is_some() {
+            drop(runtime_guard);
+            return Ok(self.ed2k_status().await);
+        }
+        if runtime_guard.is_none()
+            && matches!(intent, ConnectIntent::AutomaticInitial(_))
+            && kad_network_enabled
+        {
+            // Arm the validated initial request even if its route has since
+            // closed. A retry observes any subsequent Kad-only stop.
+            self.state.lock().await.kad_requested = true;
+        }
+        let network = network
+            .filter(|_| !route_revoked())
+            .ok_or(AutomaticStartupRouteInterrupted)?;
         if let Some(runtime) = runtime_guard.as_ref() {
             ensure!(
                 !self.vpn_guard_status().startup_blocked,
@@ -551,19 +651,27 @@ impl EmulebbCore {
             return Ok(status);
         }
 
-        if initial_generation.is_some() && kad_network_enabled {
-            self.state.lock().await.kad_requested = true;
+        let result = self
+            .start_new_peer_runtime(
+                runtime_guard,
+                PeerRuntimeStart {
+                    network: network.as_ref().clone(),
+                    mode: connect_mode,
+                    kad_enabled: kad_network_enabled,
+                    server_enabled: true,
+                },
+            )
+            .await;
+        match result {
+            Err(error) if error.is::<PeerStartupInterrupted>() && route_revoked() => {
+                ensure!(
+                    self.initial_p2p_generation() == stop_generation && !self.is_shutting_down(),
+                    PeerStartupInterrupted::Cancelled
+                );
+                Err(AutomaticStartupRouteInterrupted.into())
+            }
+            result => result,
         }
-        self.start_new_peer_runtime(
-            runtime_guard,
-            PeerRuntimeStart {
-                network,
-                mode: connect_mode,
-                kad_enabled: kad_network_enabled,
-                server_enabled: true,
-            },
-        )
-        .await
     }
 
     async fn bound_ed2k_config(
@@ -622,22 +730,25 @@ impl EmulebbCore {
             () = cancel.cancelled() => None,
             result = self.start_ed2k_runtime(startup, &cancel, vpn_registration) => Some(result),
         };
-        if let Some(result) = result {
-            return result;
+        if result.as_ref().is_none_or(|result| {
+            result
+                .as_ref()
+                .is_err_and(|error| error.is::<PeerStartupInterrupted>())
+        }) {
+            // A cancelled future or rejected final attachment can still own a
+            // gateway request or grant. Settle it before an attach reuses the port.
+            let nat = self
+                .ed2k_startup
+                .lock()
+                .as_ref()
+                .and_then(|startup| startup.nat.clone());
+            if let Some(nat) = nat
+                && let Err(error) = nat.stop().await
+            {
+                tracing::warn!(%error, "cancelled P2P startup could not finish NAT retirement");
+            }
         }
-        // The next start can reuse the internal port. A dropped gateway future
-        // can still own a native request or grant until its manager settles.
-        let nat = self
-            .ed2k_startup
-            .lock()
-            .as_ref()
-            .and_then(|startup| startup.nat.clone());
-        if let Some(nat) = nat
-            && let Err(error) = nat.stop().await
-        {
-            tracing::warn!(%error, "cancelled P2P startup could not finish NAT retirement");
-        }
-        anyhow::bail!("P2P startup cancelled")
+        result.unwrap_or_else(|| Err(PeerStartupInterrupted::Cancelled.into()))
     }
 
     #[cfg(test)]
@@ -663,8 +774,17 @@ impl EmulebbCore {
         } = startup;
         ensure!(
             !self.vpn_guard_status().startup_blocked,
-            "P2P startup blocked by VPN Guard"
+            PeerStartupInterrupted::GuardBlocked
         );
+        let startup_interface_index = |purpose| {
+            let result = network
+                .egress_route
+                .interface_index(network.bind_ip, purpose);
+            match result {
+                Err(_) if cancel.is_cancelled() => Err(PeerStartupInterrupted::Cancelled.into()),
+                result => result,
+            }
+        };
         let client_udp_version = configure_local_client_udp_version()
             .context("failed to configure the local eD2K client-UDP version")?;
         tracing::info!(client_udp_version, "configured eD2K client-UDP capability");
@@ -719,9 +839,7 @@ impl EmulebbCore {
                 .context("load the persistent Kad identity before eD2K startup")?;
             let configured_bootstrap_endpoints_text =
                 configured_kad_bootstrap_endpoints_text(&network.kad_bootstrap_endpoints);
-            let kad_bind_if_index = network
-                .egress_route
-                .interface_index(network.bind_ip, "Kad UDP")?;
+            let kad_bind_if_index = startup_interface_index("Kad UDP")?;
             let dht = DhtNode::new(DhtConfig {
                 bind_addr: Some(network.kad_bind_addr),
                 node_id: emulebb_kad_proto::NodeId::from_bytes(*kad_node_id.as_bytes()),
@@ -749,9 +867,7 @@ impl EmulebbCore {
             dht.set_public_ip_for_udp_keys(self.ed2k_reachability.get())
                 .await;
             let ed2k_bind_addr = SocketAddr::new(IpAddr::V4(network.bind_ip), network.listen_port);
-            let listener_index = network
-                .egress_route
-                .interface_index(network.bind_ip, "eD2K TCP listener")?;
+            let listener_index = startup_interface_index("eD2K TCP listener")?;
             let socket = tokio::net::TcpSocket::new_v4()?;
             #[cfg(not(windows))]
             socket.set_reuseaddr(true)?;
@@ -827,7 +943,7 @@ impl EmulebbCore {
         let prerequisites = async {
             ensure!(
                 !self.vpn_guard_status().startup_blocked,
-                "P2P startup blocked by VPN Guard"
+                PeerStartupInterrupted::GuardBlocked
             );
             let ed2k_listener = Arc::new(socket.listen(1024)?);
             let local_endpoints = network_diagnostics::NetworkLocalEndpoints {
@@ -860,7 +976,7 @@ impl EmulebbCore {
         if cancel.is_cancelled() || self.vpn_guard_status().startup_blocked {
             drop(runtime_guard);
             return Err(startup_candidate
-                .rollback(anyhow::anyhow!("P2P startup no longer admitted"))
+                .rollback(PeerStartupInterrupted::NoLongerAdmitted.into())
                 .await);
         }
         let server_enabled = server_enabled
@@ -1264,7 +1380,7 @@ impl EmulebbCore {
             if !installed {
                 listener_task.abort();
                 server_task.abort();
-                anyhow::bail!("P2P startup no longer admitted");
+                anyhow::bail!(PeerStartupInterrupted::NoLongerAdmitted);
             }
         } else {
             self.ed2k_download_tasks.start();

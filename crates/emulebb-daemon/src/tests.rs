@@ -4,6 +4,8 @@ use emulebb_settings::{BOOTSTRAP_SETTINGS_SURFACE, SettingSurfaceClass};
 use std::collections::BTreeSet;
 use std::io::Write;
 
+mod automatic_startup;
+
 fn metadata_store(profile: &DaemonProfile) -> MetadataStore {
     MetadataStore::open(profile.metadata_path()).unwrap()
 }

@@ -7,7 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, ServerInfo, VpnGuardConfig};
+use emulebb_core::{
+    AutomaticStartupRouteInterrupted, Ed2kNetworkConfig, EmulebbCore, NetworkStatus, ServerInfo,
+    VpnGuardConfig,
+};
 #[cfg(target_os = "android")]
 pub use emulebb_ed2k::disk_space::register_android_volume_lookup;
 use emulebb_ed2k::{
@@ -898,18 +901,37 @@ async fn run_inner(
                 }
             };
             if !settings.network.auto_connect { return; }
-            match connect_core.auto_connect_ed2k(initial_generation).await {
+            let first = connect_core.auto_connect_ed2k(initial_generation).await;
+            let interrupted = first.as_ref().err().is_some_and(|error| {
+                error.is::<AutomaticStartupRouteInterrupted>()
+            });
+            let result = if interrupted {
+                info!("automatic ED2K/Kad startup waiting for route readmission");
+                let Some(result) = retry_automatic_after_route_loss(
+                    &connect_core, initial_generation, &mut connect_shutdown,
+                ).await else {
+                    return;
+                };
+                result
+            } else {
+                first
+            };
+            match result {
                 Ok(status) => {
                     info!(
                         connected = status.connected,
                         firewalled = status.firewalled.unwrap_or(false),
                         "automatic ED2K/Kad startup complete"
                     );
-                    tokio::select! {
-                        biased;
-                        _ = connect_shutdown.wait_for(|stopping| *stopping) => {}
-                        () = connect_core.wait_for_p2p_stop(initial_generation) => {}
-                        () = connect_to_most_popular_server(&connect_core) => {}
+                    // A manual runtime may have attached while the route was
+                    // absent. Only the original success owns popularity selection.
+                    if !interrupted {
+                        tokio::select! {
+                            biased;
+                            _ = connect_shutdown.wait_for(|stopping| *stopping) => {}
+                            () = connect_core.wait_for_p2p_stop(initial_generation) => {}
+                            () = connect_to_most_popular_server(&connect_core) => {}
+                        }
                     }
                 }
                 Err(error) => tracing::warn!(
@@ -941,6 +963,21 @@ async fn run_inner(
     let final_result = finalize_daemon(&core).await;
     let callback_result = shutdown_error.lock().unwrap().take().map_or(Ok(()), Err);
     run_result.and(callback_result).and(final_result)
+}
+
+async fn retry_automatic_after_route_loss(
+    core: &EmulebbCore,
+    stop_generation: u64,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<Result<NetworkStatus>> {
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopping| *stopping) => return None,
+        () = core.wait_for_p2p_stop(stop_generation) => return None,
+        () = core.wait_for_vpn_guard_startup() => {}
+    }
+    // Core finishes its NAT retirement barrier if this attach is revoked.
+    Some(core.retry_auto_connect_ed2k(stop_generation).await)
 }
 
 async fn connect_to_most_popular_server(core: &EmulebbCore) {

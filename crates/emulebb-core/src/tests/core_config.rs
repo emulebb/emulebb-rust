@@ -1498,6 +1498,99 @@ async fn vpn_guard_cancels_startup_during_initial_nat_wait() {
 }
 
 #[tokio::test]
+async fn automatic_startup_route_retry_preserves_operator_stops_and_retires_pending_nat() {
+    let root = unique_runtime_dir("vpn-automatic-startup-retry");
+    let core = Arc::new(core_with_guarded_local_p2p(&root, true, true));
+    let generation = core.initial_p2p_generation();
+    let gate = Arc::new(crate::network_api::KadStartupGate {
+        phase: crate::network_api::KadStartupPhase::InitialNat,
+        ..Default::default()
+    });
+    *core.kad_startup_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let starting = {
+        let core = Arc::clone(&core);
+        tokio::spawn(async move { core.auto_connect_ed2k(generation).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let pending_nat = core.ed2k_startup.lock().as_ref().unwrap().nat().unwrap();
+    assert!(core.state.lock().await.kad_requested);
+    core.stop_kad().await.unwrap();
+
+    // Re-admit the same route before join; the revoked permit stays cancelled.
+    core.update_vpn_guard_binding(false);
+    core.update_vpn_guard_binding(true);
+    let error = tokio::time::timeout(Duration::from_secs(5), starting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error.is::<crate::AutomaticStartupRouteInterrupted>(),
+        "{error}"
+    );
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    assert!(core.ed2k_startup.lock().is_none());
+    assert_eq!(
+        pending_nat.start().await.unwrap_err().to_string(),
+        "NAT manager has stopped"
+    );
+
+    let retrying = {
+        let core = Arc::clone(&core);
+        tokio::spawn(async move { core.retry_auto_connect_ed2k(generation).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    assert!(!core.state.lock().await.kad_requested);
+    core.disconnect_ed2k_server().await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), retrying)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.to_string(), "P2P startup cancelled");
+    assert!(!error.is::<crate::AutomaticStartupRouteInterrupted>());
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    *core.kad_startup_gate.lock().unwrap() = None;
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
+async fn automatic_startup_retry_keeps_an_operator_runtime() {
+    let root = unique_runtime_dir("vpn-automatic-retry-operator-runtime");
+    let core = core_with_guarded_local_p2p(&root, false, true);
+    let generation = core.initial_p2p_generation();
+    core.update_vpn_guard_binding(false);
+    let interrupted = core.auto_connect_ed2k(generation).await.unwrap_err();
+    assert!(interrupted.is::<crate::AutomaticStartupRouteInterrupted>());
+    assert!(core.state.lock().await.kad_requested);
+    core.stop_kad().await.unwrap();
+    core.update_vpn_guard_binding(true);
+    core.connect_ed2k().await.unwrap();
+    core.retry_auto_connect_ed2k(generation).await.unwrap();
+    let slot = core.ed2k_runtime.lock().await;
+    let runtime = slot.as_ref().unwrap();
+    assert!(matches!(
+        runtime.server_connect_plan.borrow().mode(),
+        emulebb_ed2k::ed2k_server::Ed2kServerConnectMode::Manual
+    ));
+    assert!(!runtime.dht.is_running());
+    drop(slot);
+    core.disconnect_ed2k().await.unwrap();
+    core.begin_shutdown();
+    let error = core
+        .retry_auto_connect_ed2k(core.initial_p2p_generation())
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "P2P startup cancelled");
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn vpn_guard_revokes_peer_only_runtime_before_waiting_for_its_lock() {
     let root = unique_runtime_dir("vpn-peer-only-revocation");
     let core = Arc::new(core_with_guarded_local_p2p(&root, false, false));
