@@ -104,6 +104,7 @@ pub use local_mutation::{
 mod manifest;
 mod media_metadata;
 mod metadata;
+pub use metadata::DownloadExecutionProjection;
 mod model;
 mod outbound_admission;
 mod payload_reconcile;

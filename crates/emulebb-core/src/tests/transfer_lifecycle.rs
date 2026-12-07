@@ -1983,7 +1983,7 @@ async fn verified_local_share_survives_restart_without_creating_a_download_job()
 }
 
 #[tokio::test]
-async fn a_late_worker_refresh_cannot_overwrite_a_durable_stop() {
+async fn a_worker_refresh_publishes_only_while_the_execution_is_current() {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
     let (_, download) = core
         .create_download(link_download(
@@ -1995,16 +1995,27 @@ async fn a_late_worker_refresh_cannot_overwrite_a_durable_stop() {
     let id = download.id;
     drop(download);
     let (guard, transfer) = core.select_download_execution(id).await.unwrap().unwrap();
+    let DownloadChanges::Reset { through } = core.download_changes(None) else {
+        panic!("expected initial change baseline");
+    };
+    let token = transfer.job_token();
+    assert!(
+        core.refresh_transfer_from_manifest(token, &transfer.hash, "downloading")
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         core.stop_download(id).await.unwrap(),
         DownloadChange::Changed
     );
     assert!(guard.cancellation().is_cancelled());
-    assert!(matches!(
-        core.refresh_transfer_from_manifest(transfer.job_token(), "downloading")
-            .await,
-        Ok(None) | Err(_)
-    ));
+    assert!(
+        core.refresh_transfer_from_manifest(token, &transfer.hash, "downloading")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let page = core.download_page(Default::default()).await.unwrap();
     assert_eq!(page.downloads[0].intent, DownloadIntent::Stopped);
     assert_eq!(page.downloads[0].state, DownloadState::Stopping);
@@ -2018,6 +2029,26 @@ async fn a_late_worker_refresh_cannot_overwrite_a_durable_stop() {
             .state,
         DownloadState::Stopped
     );
+    assert_eq!(
+        core.remove_download(id, false).await.unwrap(),
+        DownloadChange::Changed
+    );
+    assert!(
+        core.refresh_transfer_from_manifest(token, &transfer.hash, "downloading")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let DownloadChanges::Delta { events, .. } = core.download_changes(Some(&through)) else {
+        panic!("expected scheduler refresh, stop, and removal events");
+    };
+    assert!(matches!(
+        events.as_slice(),
+        [refresh, stop, removal]
+            if matches!(&**refresh, DownloadEvent::Changed { download_id, .. } if *download_id == id)
+                && matches!(&**stop, DownloadEvent::Changed { download_id, .. } if *download_id == id)
+                && matches!(&**removal, DownloadEvent::Removed { download_id, .. } if *download_id == id)
+    ));
 }
 
 #[tokio::test]

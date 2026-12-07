@@ -21,10 +21,10 @@ use crate::ed2k_server::Ed2kFoundSource;
 use crate::{long_path::long_path, normalize_ed2k_file_name};
 
 use super::hashset::{decode_aich_hash_hex, validate_aich_hashset};
-use super::store::ServingView;
+use super::store::{ScopedLockGuard, ServingView};
 use super::{
     Ed2kAichHashset, Ed2kAichRootOrigin, Ed2kSharedEntry, Ed2kSourceHint, Ed2kTransferJob,
-    Ed2kTransferRuntime,
+    Ed2kTransferRuntime, ResidentManifest, RetainedRead,
 };
 
 const FILE_REQUEST_ELIGIBILITY_BACKOFF: [Duration; 3] = [
@@ -32,6 +32,16 @@ const FILE_REQUEST_ELIGIBILITY_BACKOFF: [Duration; 3] = [
     Duration::from_millis(30),
     Duration::from_millis(90),
 ];
+
+/// Keeps the selected execution current through the caller's cache update and
+/// notification. Stop and Remove serialize on the same content lock.
+pub struct DownloadExecutionProjection {
+    pub job: RetainedRead<emulebb_metadata::DownloadJobRecord>,
+    pub manifest: ResidentManifest,
+    _category: tokio::sync::OwnedRwLockReadGuard<()>,
+    _content: ScopedLockGuard<String>,
+    _io: ScopedLockGuard<emulebb_metadata::JobId>,
+}
 
 impl Ed2kTransferRuntime {
     /// Run a path-free peer browse fold on the blocking SQLite worker. The
@@ -974,6 +984,39 @@ impl Ed2kTransferRuntime {
             return Ok(None);
         }
         self.load_aich_manifest_unlocked(token).await.map(Some)
+    }
+
+    pub async fn download_execution_projection(
+        &self,
+        token: JobToken,
+        hash: Ed2kHash,
+    ) -> Result<Option<DownloadExecutionProjection>> {
+        let io = self.lock_manifest(token).await;
+        let hash = hash.to_string();
+        let content = self.lock_content(&hash).await;
+        let category = self.lock_category_publication().await;
+        let Some(job) = self.download_job(token.job_id).await? else {
+            return Ok(None);
+        };
+        if job.token != token
+            || job.file_hash != hash
+            || job.intent != emulebb_metadata::DownloadIntent::Started
+            || job.removed_at_s.is_some()
+            || job.finalized_at_s.is_some()
+            || job.storage_failure.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(manifest) = self.load_manifest_optional_unlocked(token).await? else {
+            return Ok(None);
+        };
+        Ok(Some(DownloadExecutionProjection {
+            job,
+            manifest,
+            _category: category,
+            _content: content,
+            _io: io,
+        }))
     }
 
     /// A content-only incoming protocol request resolves the sole current job

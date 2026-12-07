@@ -163,11 +163,6 @@ pub(crate) fn kad_status_from_running(running: bool) -> NetworkStatus {
     }
 }
 
-pub(crate) fn preserve_transfer_public_metadata(transfer: &mut Transfer, existing: &Transfer) {
-    transfer.category_id = existing.category_id;
-    transfer.category_name = existing.category_name.clone();
-}
-
 /// Project a bounded source row. Observation backing moves into the response;
 /// source history and piece geometry are never materialized by this builder.
 pub(crate) fn download_source_from_record(

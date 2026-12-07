@@ -378,8 +378,8 @@ pub use rest_model::{
 };
 use views::{
     ServerLiveDetails, apply_download_source_stats, download_source_from_record,
-    format_ed2k_file_link, kad_status_from_running, preserve_transfer_public_metadata,
-    server_info_from_parts, source_friend_name, transfer_from_manifest, validate_url_import,
+    format_ed2k_file_link, kad_status_from_running, server_info_from_parts, source_friend_name,
+    transfer_from_manifest, validate_url_import,
 };
 
 const LOCAL_KEYWORD_SEARCH_RESPONSE_LIMIT: usize = 300;

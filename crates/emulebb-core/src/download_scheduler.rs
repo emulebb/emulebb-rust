@@ -686,7 +686,7 @@ impl EmulebbCore {
                 Ok(None) => break,
                 Ok(Some(state)) => {
                     if let Err(error) = self
-                        .refresh_transfer_from_manifest(guard.token(), state)
+                        .refresh_transfer_from_manifest(guard.token(), &transfer.hash, state)
                         .await
                     {
                         tracing::warn!(job_id = %guard.token().job_id, %error, "selected download projection deferred");
