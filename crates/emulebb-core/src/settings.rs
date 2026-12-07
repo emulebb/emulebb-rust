@@ -1,7 +1,6 @@
 //! Canonical saved/effective settings captured under the profile owner.
 use crate::{EmulebbCore, LibraryReply, PersistenceError, persistence_owner::ByteLease};
 use bytes::Bytes;
-use emulebb_ed2k::ed2k_transfer::{LocalMutationError, encode_bounded_json};
 use emulebb_metadata::MetadataAppSettings;
 use emulebb_settings::product::{
     MAX_SNAPSHOT_BYTES, SettingsApplicationStatus, SettingsError, SettingsPatch, SettingsReadData,
@@ -54,24 +53,13 @@ impl SettingsWriteReply {
         self,
         project: impl FnOnce(SettingsSnapshot) -> T,
     ) -> Result<Bytes, PersistenceError> {
-        let Self { value, mut lease } = self;
-        let document = project(value);
-        let (value, ()) = encode_bounded_json(&document, SETTINGS_WRITE_WIRE_BYTES, |_| Ok(()))
-            .map_err(|error| {
-                if matches!(
-                    error.downcast_ref::<LocalMutationError>(),
-                    Some(LocalMutationError::TooLarge)
-                ) {
-                    return PersistenceError::CommittedReplyTooLarge;
-                }
-                tracing::warn!(%error, "could not encode committed settings reply");
-                PersistenceError::CommittedAfterWorkerFailure
-            })?;
-        drop(document);
-        lease
-            .shrink_to(value.len())
-            .map_err(|_| PersistenceError::CommittedAfterWorkerFailure)?;
-        Ok(Bytes::from_owner(LibraryReply { value, lease }))
+        let Self { value, lease } = self;
+        LibraryReply { value, lease }
+            .into_reserved_json(SETTINGS_WRITE_WIRE_BYTES, project)
+            .map_err(|error| match error {
+                PersistenceError::TooLarge => PersistenceError::CommittedReplyTooLarge,
+                _ => PersistenceError::CommittedAfterWorkerFailure,
+            })
     }
 }
 

@@ -88,6 +88,27 @@ async fn sharing_action_has_ordered_idempotent_hash_outcomes_and_preserves_jobs_
 }
 
 #[tokio::test]
+async fn sharing_action_returns_a_full_error_receipt_at_the_batch_limit() {
+    let app = test_router();
+    let hashes = (0..100).map(|id| format!("{id:032x}")).collect::<Vec<_>>();
+    let (status, body) = request(
+        &app,
+        "POST",
+        PATH,
+        Some(json!({"enabled":false,"hashes":hashes})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    let items = body["data"].as_array().unwrap();
+    assert_eq!(items.len(), hashes.len());
+    for (item, hash) in items.iter().zip(hashes) {
+        assert_eq!(item["hash"], hash);
+        assert_eq!(item["httpStatus"], 404);
+        assert_eq!(item["error"]["code"], "NOT_FOUND");
+    }
+}
+
+#[tokio::test]
 async fn malformed_sharing_selection_is_refused_before_any_change() {
     let app = test_router();
     let hash = known_library_hash(&app, 0xab).await;

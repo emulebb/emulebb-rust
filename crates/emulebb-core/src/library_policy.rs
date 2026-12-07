@@ -79,6 +79,30 @@ impl<T> LibraryReply<T> {
         })?;
         Ok(Bytes::from_owner(LibraryReply { value, lease }))
     }
+
+    /// Encode within wire capacity reserved alongside the value at admission.
+    pub(crate) fn into_reserved_json<U: Serialize>(
+        self,
+        wire_limit: usize,
+        project: impl FnOnce(T) -> U,
+    ) -> Result<Bytes, PersistenceError> {
+        let Self { value, mut lease } = self;
+        let document = project(value);
+        let (value, ()) =
+            encode_bounded_json(&document, wire_limit, |_| Ok(())).map_err(|error| {
+                if matches!(
+                    error.downcast_ref::<LocalMutationError>(),
+                    Some(LocalMutationError::TooLarge)
+                ) {
+                    return PersistenceError::TooLarge;
+                }
+                tracing::warn!(%error, "could not encode the reserved mutation reply");
+                PersistenceError::Worker
+            })?;
+        drop(document);
+        lease.shrink_to(value.len())?;
+        Ok(Bytes::from_owner(LibraryReply { value, lease }))
+    }
 }
 
 impl AsRef<[u8]> for LibraryReply<Box<[u8]>> {

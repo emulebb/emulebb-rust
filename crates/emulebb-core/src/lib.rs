@@ -148,7 +148,9 @@ mod library_roots;
 pub use library_policy::{LibraryReply, parse_canonical_md4};
 pub use library_roots::{LibraryRoot, LibraryRootPage, LibraryRootWatchState, LibraryScan};
 mod library_sharing;
-pub use library_sharing::{LibraryFileChange, LibrarySharingOutcome, LibrarySharingRequest};
+pub use library_sharing::{
+    LibraryFileChange, LibrarySharingOutcome, LibrarySharingReply, LibrarySharingRequest,
+};
 mod library_tags;
 pub use library_tags::{
     LibraryTag, LibraryTagAssignment, LibraryTagChange, LibraryTagPage, LibraryTagRequest,

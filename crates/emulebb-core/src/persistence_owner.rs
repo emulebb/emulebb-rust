@@ -169,7 +169,7 @@ enum Response {
         Result<crate::LibraryReply<crate::LibraryTagValue>, emulebb_metadata::LibraryTagError>,
     ),
     IgnoreRules(Option<crate::LibraryReply<crate::SharedFileIgnores>>),
-    LibrarySharing(crate::LibraryReply<Vec<crate::LibrarySharingOutcome>>),
+    LibrarySharing(crate::LibrarySharingReply),
     LibraryMetadata(bool),
     Downloads(crate::DownloadControlBatch),
     DownloadPatched(Result<crate::DownloadChange, emulebb_metadata::DownloadPatchError>),
