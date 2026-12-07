@@ -59,7 +59,7 @@ impl LocalMutationRegistry {
         let publication_gate = state.publication_gate.take();
         Self::spawn_unit_reply(&mut state, lease, sender, move |lease| {
             let mut committed = false;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let work = || -> Result<bool> {
                 let id = change.id();
                 let Some(job) = metadata.download_job(id)? else {
                     return Ok(false);
@@ -70,6 +70,13 @@ impl LocalMutationRegistry {
                 let content = transfer::store::scoped_lock(&locks, job.file_hash.clone())
                     .blocking_lock_owned();
                 let stripe = eligibility.begin_mutation(&[hash.0])?;
+                let invalidate_uncertain_commit = |error: &anyhow::Error| {
+                    if error.is::<emulebb_metadata::DownloadJobCommitUncertain>() {
+                        // Invalidate cached authority before the stripe is released.
+                        dirty.store(true, Ordering::Release);
+                        failed.store(true, Ordering::Release);
+                    }
+                };
                 let mut observe_commit = true;
                 let changed = match change {
                     LifecycleChange::Complete(token) => {
@@ -125,7 +132,9 @@ impl LocalMutationRegistry {
                         }
                         drop(states);
                         drop(manifests);
-                        let changed = metadata.checkpoint_and_stop_download_job(token, &pieces)?;
+                        let changed = metadata
+                            .checkpoint_and_stop_download_job(token, &pieces)
+                            .inspect_err(invalidate_uncertain_commit)?;
                         if !changed && !pieces.is_empty() {
                             // A structural writer may have committed before its
                             // cache publication. Refuse this conflicting cut;
@@ -144,11 +153,15 @@ impl LocalMutationRegistry {
                         changed
                     }
                     LifecycleChange::Remove(id, true) => {
-                        let outcome = metadata.request_transfer_deletion(id)?;
+                        let outcome = metadata
+                            .request_transfer_deletion(id)
+                            .inspect_err(invalidate_uncertain_commit)?;
                         observe_commit = outcome == TransferDeletionRequestOutcome::NewlyRemoved;
                         outcome.accepted()
                     }
-                    LifecycleChange::Remove(id, false) => metadata.remove_download_job(id)?,
+                    LifecycleChange::Remove(id, false) => metadata
+                        .remove_download_job(id)
+                        .inspect_err(invalidate_uncertain_commit)?,
                 };
                 if !changed {
                     return Ok(false);
@@ -209,9 +222,14 @@ impl LocalMutationRegistry {
                     publication.publish_terminal(hash, guards)?;
                 }
                 Ok(true)
-            }));
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
             let (result, outcome) = match result {
                 Ok(Ok(changed)) => (Ok(changed), 0),
+                Ok(Err(error)) if error.is::<emulebb_metadata::DownloadJobCommitUncertain>() => {
+                    tracing::error!(%error, "job lifecycle commit outcome is uncertain");
+                    (Err(LocalMutationError::Unknown.into()), 2)
+                }
                 Ok(Err(error)) if committed => {
                     tracing::error!(%error,"job lifecycle committed but publication failed");
                     (Err(LocalMutationError::Committed.into()), 1)

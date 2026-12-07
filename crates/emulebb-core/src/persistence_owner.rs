@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex, mpsc},
+    sync::{Arc, Mutex as StdMutex, Weak, mpsc},
     time::Instant,
 };
 use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
@@ -203,9 +203,31 @@ impl Response {
                 .value()
                 .iter()
                 .any(|item| matches!(&item.outcome, Err(PersistenceError::CommitUnknown))),
+            Self::Downloads(batch) => batch
+                .results()
+                .iter()
+                .any(|item| item.outcome == Err(crate::DownloadControlError::CommitUnknown)),
             _ => false,
         }
     }
+}
+
+async fn fault_profile_admission(
+    state: &Mutex<CoreState>,
+    admission: &Weak<StdMutex<Admission>>,
+    quota: &StdMutex<Quota>,
+) -> Result<(), PersistenceError> {
+    // Serialize the fault with readers of the cache.
+    if let Some(shared) = admission.upgrade() {
+        let _state = state.lock().await;
+        let mut admission = shared.lock().map_err(|_| PersistenceError::Worker)?;
+        quota.lock().map_err(|_| PersistenceError::Worker)?.faulted = true;
+        admission.cancel_ingress.cancel();
+        admission.sender.take();
+    } else {
+        quota.lock().map_err(|_| PersistenceError::Worker)?.faulted = true;
+    }
+    Ok(())
 }
 
 /// Keeps a returned snapshot charged independently of a request slot.
@@ -1078,10 +1100,9 @@ impl PersistenceOwner {
                 } else if let Some(active) = active_category.as_mut() {
                     tokio::select! {
                         Some(outcome) = download_work.join_next(), if !download_work.is_empty() => {
-                            if download::finish(outcome).is_err() {
-                                failures = true;
-                                quota.lock().map_err(|_| PersistenceError::Worker)?.faulted = true;
-                            }
+                            failures |= download::finish(
+                                outcome, &state, &coordinator_admission, &quota,
+                            ).await?;
                             continue;
                         }
                         outcome = &mut active.completion => {
@@ -1116,10 +1137,9 @@ impl PersistenceOwner {
                 } else {
                     tokio::select! {
                         Some(outcome) = download_work.join_next(), if !download_work.is_empty() => {
-                            if download::finish(outcome).is_err() {
-                                failures = true;
-                                quota.lock().map_err(|_| PersistenceError::Worker)?.faulted = true;
-                            }
+                            failures |= download::finish(
+                                outcome, &state, &coordinator_admission, &quota,
+                            ).await?;
                             continue;
                         }
                         next = receiver.recv(), if !receiver_closed => {
@@ -1177,17 +1197,7 @@ impl PersistenceOwner {
                         && matches!(&result, Err(PersistenceError::CommittedAfterWorkerFailure))))
                     && !faulted
                 {
-                    // Serialize the fault with readers of the cache. No reader can
-                    // report this domain as coherent after the uncertain outcome.
-                    if let Some(shared) = coordinator_admission.upgrade() {
-                        let _state = state.lock().await;
-                        let mut admission = shared.lock().map_err(|_| PersistenceError::Worker)?;
-                        quota.lock().map_err(|_| PersistenceError::Worker)?.faulted = true;
-                        admission.cancel_ingress.cancel();
-                        admission.sender.take();
-                    } else {
-                        quota.lock().map_err(|_| PersistenceError::Worker)?.faulted = true;
-                    }
+                    fault_profile_admission(&state, &coordinator_admission, &quota).await?;
                 }
                 // WHY: a completed request failure was already returned and
                 // does not mean the worker failed to drain. Preserve worker

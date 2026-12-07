@@ -158,6 +158,85 @@ async fn download_stop_reports_committed_when_catalogue_publication_fails() {
 }
 
 #[tokio::test]
+async fn download_bulk_stop_ends_after_an_uncertain_commit() {
+    let root = unique_test_dir("uncertain-download-stop");
+    let database = root.join("metadata.sqlite");
+    let core = Arc::new(
+        EmulebbCore::new(
+            "test",
+            FileIndex::open(&database).unwrap(),
+            root.join("transfers"),
+        )
+        .unwrap(),
+    );
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let first = create(&app, 0x74, Some(16), "started").await;
+    let second = create(&app, 0x75, Some(16), "started").await;
+    let third = create(&app, 0x76, Some(16), "started").await;
+    let ids = [&first, &second, &third].map(|job| job["id"].as_str().unwrap());
+    let sql = rusqlite::Connection::open(&database).unwrap();
+    sql.execute_batch(
+        "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse_second_stop AFTER UPDATE OF intent ON download_jobs
+         WHEN new.intent='stopped' AND new.id=(SELECT id FROM download_jobs ORDER BY id LIMIT 1 OFFSET 1)
+         BEGIN INSERT INTO fixture_child VALUES(1); END;",
+    )
+    .unwrap();
+
+    let (status, reply) = request(
+        &app,
+        "POST",
+        "/api/v1/downloads/stop",
+        Some(json!({"ids":ids})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    let rows = reply["data"].as_array().unwrap();
+    assert_eq!(rows.len(), ids.len());
+    assert_eq!(
+        rows[0],
+        json!({"id":ids[0],"status":"accepted","httpStatus":202})
+    );
+    for (row, id, code) in [
+        (&rows[1], ids[1], "PERSISTENCE_UNAVAILABLE"),
+        (&rows[2], ids[2], "PERSISTENCE_CLOSING"),
+    ] {
+        assert_eq!(row["id"], id);
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["httpStatus"], 503);
+        assert_eq!(row["error"]["code"], code);
+        assert_eq!(row["error"]["details"], json!({}));
+    }
+
+    let (status, reply) = request(
+        &app,
+        "POST",
+        "/api/v1/downloads/stop",
+        Some(json!({"ids":[ids[2]]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["error"]["code"], "PERSISTENCE_UNAVAILABLE");
+    for (id, expected) in ids.into_iter().zip(["stopped", "started", "started"]) {
+        let intent: String = sql
+            .query_row(
+                "SELECT intent FROM download_jobs WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(intent, expected);
+    }
+}
+
+#[tokio::test]
 async fn category_delete_emits_one_bulk_reset_after_affected_downloads_are_visible() {
     let app = test_router();
     for name in ["Assigned", "Empty"] {

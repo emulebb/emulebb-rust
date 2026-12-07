@@ -13,6 +13,22 @@ pub(crate) const MAX_JOB_TEXT_BYTES: usize = 65_536;
 pub(crate) const MAX_JOB_PATH_BYTES: usize = 65_536;
 pub(crate) const JOB_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
+/// A job mutation reached commit without a definite receipt.
+#[derive(Debug)]
+pub struct DownloadJobCommitUncertain;
+
+impl std::fmt::Display for DownloadJobCommitUncertain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("download job commit outcome is uncertain")
+    }
+}
+
+impl std::error::Error for DownloadJobCommitUncertain {}
+
+pub(crate) fn commit_job_write(tx: rusqlite::Transaction<'_>) -> Result<()> {
+    tx.commit().context(DownloadJobCommitUncertain)
+}
+
 const RETAINED_TEMP_PATH_NEXT: &str = "SELECT p.id,p.platform,length(p.native_path),
     CASE WHEN length(p.native_path)<=?2 THEN p.native_path END
     FROM local_paths p WHERE p.id=(
@@ -572,7 +588,7 @@ impl MetadataStore {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = crate::transfer_store::request_job_removal(&tx, id, false)?;
-        tx.commit()?;
+        commit_job_write(tx)?;
         Ok(changed)
     }
 
@@ -624,7 +640,9 @@ impl MetadataStore {
         } else {
             None
         };
-        tx.commit()?;
+        if changed {
+            commit_job_write(tx)?;
+        }
         Ok(result)
     }
 
@@ -696,7 +714,7 @@ impl MetadataStore {
             params![token.job_id, path_id, generation, unix_s(),storage_path_id,marker],
         )?;
         let result = read_job(&tx, token.job_id)?;
-        tx.commit()?;
+        commit_job_write(tx)?;
         Ok(result)
     }
 
@@ -762,7 +780,7 @@ impl MetadataStore {
             updated_at_s=?3 WHERE id=?1 AND execution_generation=?2 AND intent='started' AND removed_at_s IS NULL AND finalized_at_s IS NULL",
             params![token.job_id,generation,unix_s()])? != 0;
         if changed {
-            tx.commit()?;
+            commit_job_write(tx)?;
         }
         Ok(changed)
     }

@@ -149,7 +149,7 @@ impl LocalMutationRegistry {
         let gate = state.publication_gate.take();
         Self::spawn_unit_reply(&mut state, lease, sender, move |lease| {
             let mut committed = false;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let work = || -> Result<RetainedRead<ControlResult>> {
                 let (hash, old_token) = match &change {
                     OwnedControl::Admit(request, ..) => (request.file_hash.clone(), None),
                     OwnedControl::Start(token, ..)
@@ -223,6 +223,13 @@ impl LocalMutationRegistry {
                     content_lock.blocking_lock_owned()
                 };
                 let stripe = eligibility.begin_mutation(&[hash.0])?;
+                let invalidate_uncertain_commit = |error: &anyhow::Error| {
+                    if error.is::<emulebb_metadata::DownloadJobCommitUncertain>() {
+                        // Invalidate cached authority before the stripe is released.
+                        dirty.store(true, Ordering::Release);
+                        failed.store(true, Ordering::Release);
+                    }
+                };
                 let result = match &change {
                     OwnedControl::Admit(request, redownload, evidence, observer) => {
                         let (cut, root_cut, state) = availability.as_ref().expect("admission cut");
@@ -243,7 +250,9 @@ impl LocalMutationRegistry {
                         ControlResult::Admission(value)
                     }
                     OwnedControl::Start(token, path, observer) => {
-                        let value = metadata.start_download_job(*token, path)?;
+                        let value = metadata
+                            .start_download_job(*token, path)
+                            .inspect_err(invalidate_uncertain_commit)?;
                         committed = value.as_ref().is_some_and(|job| job.token != *token);
                         if committed && let Some(observer) = observer {
                             observer(token.job_id);
@@ -251,8 +260,9 @@ impl LocalMutationRegistry {
                         ControlResult::Job(value)
                     }
                     OwnedControl::Begin(token, path) => {
-                        let value =
-                            metadata.begin_download_job_execution(*token, path.as_deref())?;
+                        let value = metadata
+                            .begin_download_job_execution(*token, path.as_deref())
+                            .inspect_err(invalidate_uncertain_commit)?;
                         committed = value.is_some();
                         ControlResult::Job(value)
                     }
@@ -267,7 +277,9 @@ impl LocalMutationRegistry {
                                 .is_none_or(|state| state.dirty_piece_indexes.is_empty()),
                             LocalMutationError::Busy
                         );
-                        let value = metadata.end_download_job_execution(*token)?;
+                        let value = metadata
+                            .end_download_job_execution(*token)
+                            .inspect_err(invalidate_uncertain_commit)?;
                         committed = value.is_some();
                         ControlResult::Job(value)
                     }
@@ -356,9 +368,14 @@ impl LocalMutationRegistry {
                     )?;
                 }
                 Ok(RetainedRead::new(result, retained))
-            }));
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
             let (result, outcome) = match result {
                 Ok(Ok(result)) => (Ok(result), 0),
+                Ok(Err(error)) if error.is::<emulebb_metadata::DownloadJobCommitUncertain>() => {
+                    tracing::error!(%error, "job control commit outcome is uncertain");
+                    (Err(LocalMutationError::Unknown.into()), 2)
+                }
                 Ok(Err(error)) if committed => {
                     tracing::error!(%error, "job control committed but publication failed");
                     (Err(LocalMutationError::Committed.into()), 1)

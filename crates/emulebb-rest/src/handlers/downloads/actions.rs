@@ -1,6 +1,6 @@
 use super::*;
 use crate::ErrorCode;
-use emulebb_core::{DownloadAction, DownloadChange, DownloadControlError};
+use emulebb_core::{DownloadAction, DownloadChange, DownloadControlError, PersistenceError};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -40,6 +40,20 @@ fn failure(id: String, status: StatusCode, code: ErrorCode, message: &'static st
         }),
     }
 }
+fn persistence_failure(id: String, error: PersistenceError) -> Outcome {
+    let (status, code, details) = super::super::persistence::persistence_fields(&error);
+    Outcome {
+        id,
+        status: "failed",
+        http_status: status.as_u16(),
+        error: Some(Failure {
+            code,
+            message: error.to_string(),
+            details,
+        }),
+    }
+}
+
 async fn apply(state: RestState, action: DownloadAction, ids: Vec<String>) -> Response {
     if !(1..=100).contains(&ids.len()) {
         return invalid("expected 1 to 100 download IDs");
@@ -104,19 +118,13 @@ async fn apply(state: RestState, action: DownloadAction, ids: Vec<String>) -> Re
                             "download control is temporarily unavailable",
                         ),
                         Err(DownloadControlError::Committed) => {
-                            let error = emulebb_core::PersistenceError::CommittedPublicationFailed;
-                            let (status, code, details) =
-                                super::super::persistence::persistence_fields(&error);
-                            Outcome {
-                                id,
-                                status: "failed",
-                                http_status: status.as_u16(),
-                                error: Some(Failure {
-                                    code,
-                                    message: error.to_string(),
-                                    details,
-                                }),
-                            }
+                            persistence_failure(id, PersistenceError::CommittedPublicationFailed)
+                        }
+                        Err(DownloadControlError::CommitUnknown) => {
+                            persistence_failure(id, PersistenceError::CommitUnknown)
+                        }
+                        Err(DownloadControlError::NotAttempted) => {
+                            persistence_failure(id, PersistenceError::Closing)
                         }
                         Err(DownloadControlError::Failed) => failure(
                             id,

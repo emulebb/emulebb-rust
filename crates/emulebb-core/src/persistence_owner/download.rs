@@ -1,7 +1,7 @@
 //! Bounded admission and disconnect-independent completion of job controls.
 use super::*;
 use crate::download_controls::DownloadControlContext;
-use crate::{DownloadAction, DownloadControlBatch, DownloadControlResult};
+use crate::{DownloadAction, DownloadControlBatch, DownloadControlError, DownloadControlResult};
 use emulebb_metadata::JobId;
 use std::path::Path;
 
@@ -19,17 +19,28 @@ impl DownloadCommand {
 
 /// Verification is still profile-owned and quota-bounded, but long filesystem
 /// reads must not block unrelated profile commands. Closing the owner drains it.
-pub(super) fn finish(
+pub(super) async fn finish(
     outcome: Result<(Request, Result<Response, PersistenceError>), tokio::task::JoinError>,
-) -> Result<(), PersistenceError> {
-    let (request, result) = outcome.map_err(|error| {
-        tracing::error!(%error, "owned download control task failed");
-        PersistenceError::Worker
-    })?;
-    let failed = matches!(
-        result,
-        Err(PersistenceError::Worker | PersistenceError::CommitUnknown)
-    );
+    state: &Mutex<CoreState>,
+    admission: &Weak<StdMutex<Admission>>,
+    quota: &StdMutex<Quota>,
+) -> Result<bool, PersistenceError> {
+    let (request, result) = match outcome {
+        Ok(completed) => completed,
+        Err(error) => {
+            tracing::error!(%error, "owned download control task failed");
+            fault_profile_admission(state, admission, quota).await?;
+            return Ok(true);
+        }
+    };
+    let failed = match &result {
+        Err(PersistenceError::Worker | PersistenceError::CommitUnknown) => true,
+        Ok(response) => response.has_uncertain_commit(),
+        _ => false,
+    };
+    if failed {
+        fault_profile_admission(state, admission, quota).await?;
+    }
     let Request {
         response,
         permit,
@@ -39,11 +50,7 @@ pub(super) fn finish(
     let _ = response.send(result);
     drop(permit);
     let _ = released.send(());
-    if failed {
-        Err(PersistenceError::Worker)
-    } else {
-        Ok(())
-    }
+    Ok(failed)
 }
 
 impl PersistenceOwner {
@@ -99,7 +106,15 @@ pub(super) async fn process(
         .checked_mul(std::mem::size_of::<DownloadControlResult>())
         .ok_or(PersistenceError::TooLarge)?;
     let lease = request.permit.transfer_bytes(result_bytes)?;
+    let mut uncertain = false;
     for id in command.ids {
+        if uncertain {
+            results.push(DownloadControlResult {
+                id,
+                outcome: Err(DownloadControlError::NotAttempted),
+            });
+            continue;
+        }
         #[cfg(test)]
         let gate = publication_gate.lock().unwrap().clone();
         #[cfg(test)]
@@ -107,10 +122,11 @@ pub(super) async fn process(
             gate.entered.notify_one();
             gate.release.notified().await;
         }
-        // WHY: admission transfers ownership of the entire batch. A dropped
-        // response or a failed item cannot abandon cancellation/publication or
-        // silently skip later request-order items.
-        results.push(command.context.apply(command.action, id).await);
+        // A failed item ordinarily leaves later items independent. An unknown
+        // commit instead makes further writes unsafe until the profile restarts.
+        let result = command.context.apply(command.action, id).await;
+        uncertain = result.outcome == Err(DownloadControlError::CommitUnknown);
+        results.push(result);
     }
     Ok(Response::Downloads(DownloadControlBatch {
         results,

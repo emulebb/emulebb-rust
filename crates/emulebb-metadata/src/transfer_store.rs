@@ -1433,7 +1433,7 @@ impl super::MetadataStore {
             }
             _ => TransferDeletionRequestOutcome::Ineligible,
         };
-        tx.commit()?;
+        crate::download_job_store::commit_job_write(tx)?;
         Ok(outcome)
     }
 

@@ -155,7 +155,8 @@ pub use download_evidence_model::{
     MetadataCurrentSharedFile, MetadataDownloadContentVerification, MetadataSharedCopyCandidate,
 };
 pub use download_job_store::{
-    MetadataCategoryStorage, MetadataStorageInventory, MetadataStorageInventoryTooLarge,
+    DownloadJobCommitUncertain, MetadataCategoryStorage, MetadataStorageInventory,
+    MetadataStorageInventoryTooLarge,
 };
 pub use identity_model::MetadataLocalIdentity;
 pub use identity_store::KadNodeId;

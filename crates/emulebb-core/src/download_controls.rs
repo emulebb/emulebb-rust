@@ -28,6 +28,8 @@ pub enum DownloadControlError {
     Completed,
     Unavailable,
     Committed,
+    CommitUnknown,
+    NotAttempted,
     Failed,
     OutputMissing,
     OutputDamaged,
@@ -40,6 +42,8 @@ impl std::fmt::Display for DownloadControlError {
             Self::Committed => {
                 "download control committed but derived publication did not complete"
             }
+            Self::CommitUnknown => "download control commit outcome is uncertain",
+            Self::NotAttempted => "download control was not attempted",
             Self::Failed => "download control failed",
             Self::OutputMissing => "completed output is missing",
             Self::OutputDamaged => "completed output failed verification",
@@ -173,6 +177,7 @@ impl DownloadControlContext {
             } else {
                 match error.downcast_ref::<LocalMutationError>() {
                     Some(LocalMutationError::Committed) => DownloadControlError::Committed,
+                    Some(LocalMutationError::Unknown) => DownloadControlError::CommitUnknown,
                     Some(LocalMutationError::Busy | LocalMutationError::Closing) => {
                         DownloadControlError::Unavailable
                     }
@@ -290,8 +295,21 @@ impl DownloadControlContext {
         let released = self.runtime.release_download_job_execution(token).await;
         drop(guard);
         self.events.changed(id);
-        checked?;
-        released?;
+        match released {
+            // An uncertain retirement must fault the owner even if the scan failed.
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<LocalMutationError>(),
+                    Some(LocalMutationError::Unknown)
+                ) =>
+            {
+                return Err(error);
+            }
+            result => {
+                checked?;
+                result?;
+            }
+        }
         Ok(DownloadChange::Changed)
     }
 
