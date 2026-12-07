@@ -4,6 +4,39 @@ use emulebb_metadata::MetadataSharedDirectoryRoot;
 
 use super::Ed2kTransferRuntime;
 
+/// Keep large logical test fixtures from reserving their full length on Windows.
+pub(super) fn create_sparse_fixture(path: &Path, size: u64) -> std::fs::File {
+    let file = std::fs::File::create(path).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+
+        let mut returned = 0u32;
+        // SAFETY: The owned handle is valid for the synchronous call. Null
+        // input requests sparse=true. There is no output or overlapped buffer.
+        let sparse = unsafe {
+            windows_sys::Win32::System::IO::DeviceIoControl(
+                file.as_raw_handle(),
+                windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            sparse,
+            0,
+            "failed to mark fixture sparse: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    file.set_len(size).unwrap();
+    file
+}
+
 impl Ed2kTransferRuntime {
     pub(crate) fn recovery_payload_reads(&self) -> usize {
         self.raw_part_read_attempts

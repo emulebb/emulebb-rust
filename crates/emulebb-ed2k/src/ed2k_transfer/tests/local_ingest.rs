@@ -534,35 +534,10 @@ async fn unrelated_root_epoch_during_hash_does_not_discard_prepared_bytes() {
 async fn oversized_sparse_source_is_rejected_before_hashing_and_releases_preparation() {
     let (runtime, root) = runtime("owned-ingest-oversized-sparse");
     let path = root.join("oversized.bin");
-    let file = fs::File::create(&path).unwrap();
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        let mut returned = 0u32;
-        // SAFETY: the owned file handle remains valid through this synchronous
-        // call. Null input requests sparse=true; no output/overlapped buffer is
-        // used. Never extend the file until sparse marking has succeeded.
-        let sparse = unsafe {
-            windows_sys::Win32::System::IO::DeviceIoControl(
-                file.as_raw_handle(),
-                windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE,
-                std::ptr::null(),
-                0,
-                std::ptr::null_mut(),
-                0,
-                &mut returned,
-                std::ptr::null_mut(),
-            )
-        };
-        assert_ne!(
-            sparse,
-            0,
-            "failed to mark fixture sparse: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    file.set_len(0x4000000001).unwrap();
-    drop(file);
+    drop(super::super::test_support::create_sparse_fixture(
+        &path,
+        0x4000000001,
+    ));
     let callbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observer_count = Arc::clone(&callbacks);
     let observer = Arc::new(move |_: LocalIngestProgressEvent| {

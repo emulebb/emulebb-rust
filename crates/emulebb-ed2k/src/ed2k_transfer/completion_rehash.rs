@@ -702,9 +702,13 @@ fn validate_rehash_payload(
 mod tests {
     use super::*;
     use crate::{
-        ed2k_transfer::{build_aich_hashset_from_payload, build_md4_hashset_from_payload},
+        ed2k_transfer::{
+            build_aich_hashset_from_payload, build_md4_hashset_from_payload,
+            test_support::create_sparse_fixture,
+        },
         paths::unique_test_dir,
     };
+    use std::io::Write;
 
     #[test]
     fn final_rehash_reads_the_payload_once_for_both_hashes() {
@@ -730,41 +734,80 @@ mod tests {
     }
 
     #[test]
-    fn partial_rehash_reads_only_selected_ranges_and_skips_a_truncated_part() {
+    fn partial_rehash_reads_verified_ranges_above_four_gib_and_skips_a_truncated_part() {
         let root = unique_test_dir("ed2k-partial-rehash-read-count");
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("sample.bin");
-        let tail_offset = 3 * ED2K_PART_SIZE;
-        let size = tail_offset + 17;
+        let tail_index = 442;
+        let tail_offset = u64::from(tail_index) * ED2K_PART_SIZE;
+        assert!(tail_offset > u64::from(u32::MAX));
+        let tail = [0x6a; 17];
+        let size = tail_offset + tail.len() as u64;
         assert!(
             compute_partial_rehash(&path, size, std::iter::empty(), File::read_exact)
                 .unwrap()
                 .is_empty()
         );
 
-        let payload = File::create(&path).unwrap();
-        payload.set_len(size).unwrap();
+        let mut payload = create_sparse_fixture(&path, size);
+        payload.seek(SeekFrom::Start(tail_offset)).unwrap();
+        payload.write_all(&tail).unwrap();
+        payload.sync_all().unwrap();
+        drop(payload);
         for (actual_len, has_tail) in [(size, true), (size - 1, false)] {
-            payload.set_len(actual_len).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(actual_len)
+                .unwrap();
             let mut bytes_read = 0;
-            let parts = compute_partial_rehash(&path, size, [3, 0].into_iter(), |file, bytes| {
-                let offset = file.stream_position()?;
-                let end = offset + bytes.len() as u64;
-                assert!(end <= ED2K_PART_SIZE || (offset >= tail_offset && end <= size));
-                file.read_exact(bytes)?;
-                bytes_read += bytes.len() as u64;
-                Ok(())
-            })
-            .unwrap();
+            let parts =
+                compute_partial_rehash(&path, size, [tail_index, 0].into_iter(), |file, bytes| {
+                    let offset = file.stream_position()?;
+                    let end = offset + bytes.len() as u64;
+                    assert!(end <= ED2K_PART_SIZE || (offset >= tail_offset && end <= size));
+                    file.read_exact(bytes)?;
+                    bytes_read += bytes.len() as u64;
+                    Ok(())
+                })
+                .unwrap();
             assert_eq!(parts.len(), if has_tail { 2 } else { 1 });
             assert!(parts.contains_key(&0));
             assert_eq!(
-                parts.get(&3).map(|part| part.md4),
-                has_tail.then(|| Md4::digest([0u8; 17]).into())
+                parts.get(&tail_index).map(|part| part.md4),
+                has_tail.then(|| Md4::digest(tail).into())
             );
             assert_eq!(bytes_read, ED2K_PART_SIZE + if has_tail { 17 } else { 0 });
         }
-        drop(payload);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn partial_rehash_rejects_a_same_size_replacement_during_read() {
+        let root = unique_test_dir("ed2k-partial-rehash-path-replacement");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("sample.bin");
+        let moved = root.join("moved.bin");
+        let payload = b"verified fixture bytes";
+        std::fs::write(&path, payload).unwrap();
+        let result = compute_partial_rehash(
+            &path,
+            payload.len() as u64,
+            [0].into_iter(),
+            |file, bytes| {
+                file.read_exact(bytes)?;
+                std::fs::rename(&path, &moved).unwrap();
+                std::fs::write(&path, payload).unwrap();
+                Ok(())
+            },
+        );
+        let Err(error) = result else {
+            panic!("replaced payload must not yield verification results");
+        };
+        assert!(error.to_string().contains("changed"), "{error:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert_eq!(std::fs::read(&moved).unwrap(), payload);
         std::fs::remove_dir_all(root).unwrap();
     }
 
