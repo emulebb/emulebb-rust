@@ -5,24 +5,27 @@ use crate::library_tags::{
     LibraryTag, LibraryTagAssignment, LibraryTagChange, LibraryTagPage, LibraryTagRequest,
     LibraryTagValue,
 };
-use emulebb_metadata::LibraryTagError;
+use emulebb_metadata::{LibraryTagCommitUncertain, LibraryTagError};
 
 // Covers 200 names of at most 64 bytes, vector capacity, and response projection.
 // Reserve before SQL so a successful commit never needs another admission wait.
 use crate::library_policy::RESULT_BYTES;
 pub(super) type Outcome = Result<LibraryTagValue, LibraryTagError>;
 
+fn persistence(error: anyhow::Error) -> PersistenceError {
+    if error.is::<LibraryTagCommitUncertain>() {
+        return PersistenceError::CommitUnknown;
+    }
+    tracing::warn!(%error, "library tag persistence failed");
+    PersistenceError::Storage("database operation failed".into())
+}
+
 fn domain<T>(result: anyhow::Result<T>) -> Result<Result<T, LibraryTagError>, PersistenceError> {
     match result {
         Ok(value) => Ok(Ok(value)),
         Err(error) => match error.downcast_ref::<LibraryTagError>() {
             Some(error) => Ok(Err(*error)),
-            None => {
-                tracing::warn!(%error, "library tag persistence failed");
-                Err(PersistenceError::Storage(
-                    "database operation failed".into(),
-                ))
-            }
+            None => Err(persistence(error)),
         },
     }
 }
@@ -72,7 +75,15 @@ pub(super) fn execute(
                 Err(error) => return Ok(Err(error)),
             }
             let mut results = Vec::with_capacity(hashes.len());
+            let mut commit_uncertain = false;
             for hash in hashes {
+                if commit_uncertain {
+                    results.push(LibraryTagAssignment {
+                        hash,
+                        change: LibraryTagChange::Failed(PersistenceError::Closing),
+                    });
+                    continue;
+                }
                 let change = match store.set_library_file_tag(&hash, &tag, assigned) {
                     Ok(true) => LibraryTagChange::Changed,
                     Ok(false) => LibraryTagChange::Unchanged,
@@ -83,8 +94,9 @@ pub(super) fn execute(
                         LibraryTagChange::NotFound
                     }
                     Err(error) => {
-                        tracing::warn!(%error, "library tag item failed");
-                        LibraryTagChange::StorageFailed
+                        let error = persistence(error);
+                        commit_uncertain = matches!(&error, PersistenceError::CommitUnknown);
+                        LibraryTagChange::Failed(error)
                     }
                 };
                 results.push(LibraryTagAssignment { hash, change });
@@ -93,6 +105,16 @@ pub(super) fn execute(
         }
     };
     domain(value)
+}
+
+/// A batch still carries receipts for earlier items when a commit becomes uncertain.
+pub(super) fn has_uncertain_commit(response: &Response) -> bool {
+    let Response::LibraryTags(Ok(reply)) = response else {
+        return false;
+    };
+    matches!(reply.value(), LibraryTagValue::Assignments(items) if items.iter().any(|item| {
+        matches!(&item.change, LibraryTagChange::Failed(PersistenceError::CommitUnknown))
+    }))
 }
 
 impl PersistenceOwner {
@@ -147,7 +169,11 @@ pub(super) async fn process(
         }
     })??;
     let DbResponse::LibraryTags(value) = result else {
-        return Err(PersistenceError::Worker);
+        return Err(if writing {
+            PersistenceError::CommitUnknown
+        } else {
+            PersistenceError::Worker
+        });
     };
     Ok(Response::LibraryTags(
         value.map(|value| LibraryReply { value, lease }),

@@ -283,6 +283,34 @@ fn policy_and_tags_survive_reopen_and_reobserved_content_without_local_copies() 
 }
 
 #[test]
+fn tag_create_and_delete_distinguish_commit_errors_from_statement_errors() {
+    let store = MetadataStore::in_memory().unwrap();
+    store.create_library_tag("Keep").unwrap();
+    store.connection().unwrap().execute_batch(
+        "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse_tag_create AFTER INSERT ON library_tags
+         BEGIN INSERT INTO fixture_child VALUES(1); END;
+         CREATE TRIGGER refuse_tag_delete AFTER DELETE ON library_tags
+         BEGIN INSERT INTO fixture_child VALUES(1); END;",
+    ).unwrap();
+    assert!(
+        store
+            .create_library_tag("New")
+            .unwrap_err()
+            .is::<LibraryTagCommitUncertain>()
+    );
+    assert!(
+        store
+            .delete_library_tag("Keep")
+            .unwrap_err()
+            .is::<LibraryTagCommitUncertain>()
+    );
+    assert!(store.library_tag("New").unwrap().is_none());
+    assert!(store.library_tag("Keep").unwrap().is_some());
+}
+
+#[test]
 fn failed_policy_or_assignment_write_rolls_back_the_catalog_revision() {
     let mut store = MetadataStore::in_memory().unwrap();
     let hash = known(&mut store, 4);

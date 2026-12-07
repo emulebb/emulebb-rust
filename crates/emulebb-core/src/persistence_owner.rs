@@ -1149,7 +1149,12 @@ impl PersistenceOwner {
                     )
                     .await
                 };
-                if (matches!(&result, Err(PersistenceError::CommitUnknown))
+                let uncertain_commit = match &result {
+                    Err(PersistenceError::CommitUnknown) => true,
+                    Ok(response) => library_tags::has_uncertain_commit(response),
+                    _ => false,
+                };
+                if (uncertain_commit
                     || (category_command
                         && matches!(&result, Err(PersistenceError::CommittedAfterWorkerFailure))))
                     && !faulted
@@ -1171,12 +1176,12 @@ impl PersistenceOwner {
                 // and uncertain-commit faults.
                 publication_failures |=
                     matches!(&result, Err(PersistenceError::CommittedPublicationFailed));
-                failures |= matches!(
-                    &result,
-                    Err(PersistenceError::Worker
-                        | PersistenceError::CommitUnknown
-                        | PersistenceError::CommittedAfterWorkerFailure)
-                );
+                failures |= uncertain_commit
+                    || matches!(
+                        &result,
+                        Err(PersistenceError::Worker
+                            | PersistenceError::CommittedAfterWorkerFailure)
+                    );
                 if let Some(continuation) = category_continuation {
                     active_category = Some(ActiveCategory {
                         request,

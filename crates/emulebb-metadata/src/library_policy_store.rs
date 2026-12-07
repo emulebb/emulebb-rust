@@ -26,6 +26,23 @@ impl std::fmt::Display for LibraryTagError {
 }
 impl std::error::Error for LibraryTagError {}
 
+/// A tag transaction reached commit without a definite receipt.
+#[derive(Debug)]
+pub struct LibraryTagCommitUncertain;
+
+impl std::fmt::Display for LibraryTagCommitUncertain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("library tag commit outcome is uncertain")
+    }
+}
+
+impl std::error::Error for LibraryTagCommitUncertain {}
+
+fn commit_tag_write(tx: rusqlite::Transaction<'_>) -> Result<()> {
+    tx.commit()
+        .map_err(|error| anyhow::Error::new(error).context(LibraryTagCommitUncertain))
+}
+
 /// The name is the public identity. The SQL key is for internal associations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataLibraryTag {
@@ -90,16 +107,19 @@ impl MetadataStore {
     /// Explicit creation never rewrites a name or creates a case variant.
     pub fn create_library_tag(&self, name: &str) -> Result<MetadataLibraryTag> {
         validate_name(name)?;
-        let conn = self.connection()?;
-        if conn.execute(
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
             "INSERT INTO library_tags(name) VALUES(?1) ON CONFLICT(name) DO NOTHING",
             [name],
         )? == 0
         {
             return Err(LibraryTagError::AlreadyExists.into());
         }
+        let id = tx.last_insert_rowid();
+        commit_tag_write(tx)?;
         Ok(MetadataLibraryTag {
-            id: conn.last_insert_rowid(),
+            id,
             name: name.to_owned(),
         })
     }
@@ -134,10 +154,11 @@ impl MetadataStore {
     /// Deletion cascades only tag associations, never content or policy.
     pub fn delete_library_tag(&self, name: &str) -> Result<bool> {
         validate_name(name)?;
-        Ok(self
-            .connection()?
-            .execute("DELETE FROM library_tags WHERE name=?1", [name])?
-            != 0)
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute("DELETE FROM library_tags WHERE name=?1", [name])? != 0;
+        commit_tag_write(tx)?;
+        Ok(deleted)
     }
 
     /// Set one association explicitly. Unknown tags/files are never created.
@@ -168,7 +189,7 @@ impl MetadataStore {
                 params![file_id, tag_id],
             )?
         } != 0;
-        tx.commit()?;
+        commit_tag_write(tx)?;
         Ok(changed)
     }
 
