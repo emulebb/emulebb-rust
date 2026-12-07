@@ -48,6 +48,7 @@ pub fn initialize(
     incoming: &Path,
     temporary: &Path,
     gluetun_dns: Option<&OsStr>,
+    gluetun_guard: Option<&OsStr>,
 ) -> Result<()> {
     ensure!(
         profile.is_absolute() && incoming.is_absolute() && temporary.is_absolute(),
@@ -57,9 +58,14 @@ pub fn initialize(
         return Ok(());
     };
     let gluetun_dns = gluetun_dns.map(parse_gluetun_dns).transpose()?;
+    let gluetun_guard = match gluetun_guard.map(OsStr::to_str) {
+        None | Some(Some("off")) => VpnMode::Off,
+        Some(Some("block")) => VpnMode::Block,
+        _ => anyhow::bail!("EMULEBB_GLUETUN_VPN_GUARD must be off or block"),
+    };
     installation.create_stage()?;
     let lease = ProfileLease::acquire(&installation.stage, false)?;
-    prepare_stage(&lease, incoming, temporary, gluetun_dns)?;
+    prepare_stage(&lease, incoming, temporary, gluetun_dns, gluetun_guard)?;
     sync_stage(lease.directory())?;
     // WHY: keeping the profile lease across rename prevents another offline
     // writer from changing the prepared database between close and publication.
@@ -228,6 +234,7 @@ fn prepare_stage(
     incoming: &Path,
     temporary: &Path,
     gluetun_dns: Option<SocketAddrV4>,
+    gluetun_guard: VpnMode,
 ) -> Result<()> {
     // Reject redirected database/bootstrap files before either owner opens them.
     stage_data_files(lease.directory())?;
@@ -283,8 +290,15 @@ fn prepare_stage(
         if saved.network.p2p.bind_interface.value.as_deref() != Some("tun0") {
             set_offline(&store, "network.p2p.bindInterface", "tun0")?;
         }
-        if saved.security.vpn_guard.mode.value != VpnMode::Block {
-            set_offline(&store, "security.vpnGuard.mode", "block")?;
+        if saved.security.vpn_guard.mode.value != gluetun_guard {
+            // WHY: the shared namespace uses Gluetun's firewall even when
+            // the daemon's additional VPN Guard is off.
+            let mode = if gluetun_guard.is_blocking() {
+                "block"
+            } else {
+                "off"
+            };
+            set_offline(&store, "security.vpnGuard.mode", mode)?;
         }
     }
     store.load_app_settings()?;

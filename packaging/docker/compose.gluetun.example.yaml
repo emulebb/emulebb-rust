@@ -28,6 +28,7 @@ services:
       PGID: "${PGID:-1000}"
       TZ: "${TZ:-UTC}"
       EMULEBB_GLUETUN_DNS: "${EMULEBB_GLUETUN_DNS:-1.1.1.1:53}"
+      EMULEBB_GLUETUN_VPN_GUARD: "${EMULEBB_GLUETUN_VPN_GUARD:-off}"
     volumes:
       - emulebb-rust-config:/config
       - emulebb-rust-data:/data

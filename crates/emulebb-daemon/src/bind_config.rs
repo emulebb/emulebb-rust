@@ -179,17 +179,23 @@ impl P2pBindSelection {
                 admit_interface(interface, address, selector)
             }
             Self::AdmittedInterface { key, address } => {
-                let interface = interfaces
-                    .iter()
-                    .find(|interface| {
-                        interface
-                            .routing_id
-                            .as_ref()
-                            .is_some_and(|id| id.key() == key)
-                    })
-                    .ok_or_else(|| NetworkStartupError::SelectedInterfaceUnavailable {
+                let mut matches = interfaces.iter().filter(|interface| {
+                    interface
+                        .routing_id
+                        .as_ref()
+                        .is_some_and(|id| id.key() == key)
+                });
+                let interface = matches.next().ok_or_else(|| {
+                    NetworkStartupError::SelectedInterfaceUnavailable {
                         selector: key.clone(),
-                    })?;
+                    }
+                })?;
+                // WHY: a recreated tunnel must resolve to one current native
+                // adapter before any replacement sockets can be admitted.
+                ensure!(
+                    matches.next().is_none(),
+                    "network.p2p.bindInterface {key:?} is ambiguous"
+                );
                 let address = resolve_interface_source(interface, key, *address)?;
                 admit_interface(interface, address, key)
             }
@@ -346,6 +352,10 @@ mod route_intent_tests {
         let initial = [interface("native-tunnel", 19, original)];
         let impostor = [interface("unrelated-tunnel", 19, renewed)];
         let recovered = [interface("native-tunnel", 24, renewed)];
+        let ambiguous = [
+            interface("native-tunnel", 24, renewed),
+            interface("native-tunnel", 25, original),
+        ];
         for address in [None, Some(original)] {
             let mut selection = P2pBindSelection::Interface {
                 selector: "tunnel".into(),
@@ -355,12 +365,14 @@ mod route_intent_tests {
             selection.retain_native_selection(&admitted);
             assert!(selection.admit(&[]).is_err());
             assert!(selection.admit(&impostor).is_err());
+            assert!(selection.admit(&ambiguous).is_err());
             if address.is_some() {
                 assert!(selection.admit(&recovered).is_err());
                 assert_eq!(selection.admit(&initial).unwrap(), admitted);
             } else {
                 let binding = selection.admit(&recovered).unwrap();
                 assert_eq!(binding.address, renewed);
+                assert_ne!(binding.route, admitted.route);
                 assert_eq!(binding.interface_in(&recovered), Some(&recovered[0]));
             }
         }
