@@ -7400,6 +7400,14 @@ pub fn validate_ed2k_file_link(link: &str) -> Result<()> {
 
 const MAX_ED2K_LINK_CHARACTERS: usize = 2048;
 
+/// Recognize a file URI prefix before any field validation.
+fn ed2k_file_link_body(link: &str) -> Option<&str> {
+    let (_, rest) = link
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("ed2k"))?;
+    rest.strip_prefix("|file|")
+}
+
 fn parse_ed2k_link(link: &str) -> Result<ParsedEd2kLink> {
     ensure!(
         link.chars().take(MAX_ED2K_LINK_CHARACTERS + 1).count() <= MAX_ED2K_LINK_CHARACTERS
@@ -7408,10 +7416,7 @@ fn parse_ed2k_link(link: &str) -> Result<ParsedEd2kLink> {
                 .any(|c| c.is_whitespace() || c.is_control() || c == '\u{feff}'),
         "ED2K file link must be bounded and contain no whitespace or controls"
     );
-    let parts = link
-        .split_once("://")
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("ed2k"))
-        .and_then(|(_, rest)| rest.strip_prefix("|file|"))
+    let parts = ed2k_file_link_body(link)
         .and_then(|rest| rest.strip_suffix("|/"))
         .ok_or_else(|| anyhow::anyhow!("invalid ED2K link"))?
         .split('|')

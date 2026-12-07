@@ -124,6 +124,11 @@ async fn search_create_body_uses_canonical_validation() {
             "query must not be empty",
         ),
         (
+            r#"{"query":"ed2k://|file|Sample.pdf|12|00112233445566778899aabbccddeeff|/"}"#
+                .to_string(),
+            "use POST /api/v1/downloads with an ed2k-link source for eD2K file links",
+        ),
+        (
             r#"{"query":"\"\"","extension":"pdf"}"#.to_string(),
             "query must contain a search keyword",
         ),

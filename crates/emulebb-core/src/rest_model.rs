@@ -280,6 +280,12 @@ pub fn validate_normalized_search_query(query: &str) -> anyhow::Result<()> {
         !query.chars().any(char::is_control),
         "query must be valid UTF-8 without control characters"
     );
+    // WHY: a pasted file URI belongs to download creation. Sending it as a
+    // keyword creates a search session that cannot resolve the link.
+    anyhow::ensure!(
+        crate::ed2k_file_link_body(query).is_none(),
+        "use POST /api/v1/downloads with an ed2k-link source for eD2K file links"
+    );
     anyhow::ensure!(
         query.encode_utf16().count() <= 160,
         "query must be at most 160 UTF-16 code units after whitespace normalization"

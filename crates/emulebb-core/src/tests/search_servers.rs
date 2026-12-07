@@ -325,6 +325,13 @@ async fn invalid_search_spec_is_rejected_before_creating_a_search() {
         (SearchCreate::default(), "query must not be empty"),
         (
             SearchCreate {
+                query: "ED2K://|file|Sample.pdf|12|00112233445566778899aabbccddeeff|/".to_string(),
+                ..SearchCreate::default()
+            },
+            "use POST /api/v1/downloads with an ed2k-link source for eD2K file links",
+        ),
+        (
+            SearchCreate {
                 query: r#""""#.to_string(),
                 extension: "pdf".to_string(),
                 ..SearchCreate::default()
