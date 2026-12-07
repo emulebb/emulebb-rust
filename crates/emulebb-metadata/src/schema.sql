@@ -1231,6 +1231,18 @@ CREATE TABLE search_result_observations (
     FOREIGN KEY(claim_id, observation_id) REFERENCES content_claim_observations(claim_id, id)
 ) STRICT, WITHOUT ROWID;
 
+-- Point to one coherent source-count report within this result's membership.
+CREATE TABLE search_result_source_evidence (
+    session_id INTEGER NOT NULL,
+    claim_id INTEGER NOT NULL,
+    observation_id INTEGER NOT NULL,
+    PRIMARY KEY(session_id, claim_id),
+    FOREIGN KEY(session_id, claim_id, observation_id)
+        REFERENCES search_result_observations(session_id, claim_id, observation_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX search_result_source_evidence_observation_idx
+ON search_result_source_evidence(session_id, claim_id, observation_id);
+
 -- Reporter maxima permit incremental saturated totals without history scans.
 CREATE TABLE search_ed2k_reporter_maxima (
     session_id INTEGER NOT NULL,

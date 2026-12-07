@@ -4,7 +4,9 @@ use crate::{MetadataSearchProjection, MetadataStore};
 
 #[test]
 fn reported_source_counts_keep_pairs_from_the_same_session_and_observation() {
-    let store = MetadataStore::in_memory().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("search.sqlite");
+    let store = MetadataStore::open(&path).unwrap();
     let session = store.create_search(&sample_search()).unwrap();
     let other = store.create_search(&sample_search()).unwrap();
     let ingest = |session, name: &str, words: (Option<u32>, Option<u32>), at| {
@@ -59,6 +61,38 @@ fn reported_source_counts_keep_pairs_from_the_same_session_and_observation() {
     assert_eq!(read(session), Some((1, 3)));
     ingest(session, "sample.bin", (Some(0), Some(0)), 106);
     assert_eq!(read(session), Some((0, 0)));
+    for offset in 0..40 {
+        ingest(
+            session,
+            &format!("partial-{offset}.bin"),
+            (Some(10), None),
+            107 + offset,
+        );
+    }
+    assert_eq!(read(session), Some((0, 0)));
+    ingest(session, "sample.bin", (Some(9), Some(4)), 103);
+    assert_eq!(read(session), Some((0, 0)));
+    ingest(session, "sample.bin", (Some(4), Some(1)), 150);
+    assert_eq!(read(session), Some((1, 3)));
+    ingest(other, "sample.bin", (Some(9), Some(4)), 151);
+    assert_eq!(read(session), Some((1, 3)));
+    assert_eq!(read(other), Some((4, 5)));
+
+    assert!(store.delete_search(session).unwrap());
+    assert_eq!(
+        store.table_count("search_result_source_evidence").unwrap(),
+        1
+    );
+    assert_eq!(read(other), Some((4, 5)));
+    drop(store);
+    let reopened = MetadataStore::open(path).unwrap();
+    let pair = reopened
+        .search_result_header(other, claim)
+        .unwrap()
+        .unwrap()
+        .reported_source_counts
+        .unwrap();
+    assert_eq!((pair.complete_sources, pair.partial_sources), (4, 5));
 }
 
 #[test]

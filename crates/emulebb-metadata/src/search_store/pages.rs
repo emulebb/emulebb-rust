@@ -378,31 +378,26 @@ fn attach_evidence(
 ) -> Result<()> {
     use crate::search_model::MetadataSearchReportedSourceCounts;
     use rusqlite::OptionalExtension;
-    const OBSERVATION_LIMIT: i64 = 32;
     if results.is_empty() {
         return Ok(());
     }
     let mut statement = conn.prepare_cached(
         "SELECT o.source_count,o.complete_source_count
-         FROM (SELECT observation_id,last_seen_at_s FROM search_result_observations
-               WHERE session_id=?1 AND claim_id=?2 ORDER BY observation_id DESC LIMIT ?3) recent
-         JOIN content_claim_observations o ON o.id=recent.observation_id
-         WHERE o.complete_source_count BETWEEN 0 AND o.source_count
-         ORDER BY recent.last_seen_at_s DESC,recent.observation_id DESC LIMIT 1",
+         FROM search_result_source_evidence e
+         JOIN content_claim_observations o ON o.claim_id=e.claim_id AND o.id=e.observation_id
+         WHERE e.session_id=?1 AND e.claim_id=?2
+           AND o.complete_source_count BETWEEN 0 AND o.source_count",
     )?;
     for result in results.iter_mut() {
         result.reported_source_counts = statement
-            .query_row(
-                params![session_id, result.claim_id, OBSERVATION_LIMIT],
-                |row| {
-                    let total: u32 = row.get(0)?;
-                    let complete: u32 = row.get(1)?;
-                    Ok(MetadataSearchReportedSourceCounts {
-                        complete_sources: complete,
-                        partial_sources: total - complete,
-                    })
-                },
-            )
+            .query_row(params![session_id, result.claim_id], |row| {
+                let total: u32 = row.get(0)?;
+                let complete: u32 = row.get(1)?;
+                Ok(MetadataSearchReportedSourceCounts {
+                    complete_sources: complete,
+                    partial_sources: total - complete,
+                })
+            })
             .optional()?;
     }
     local_evidence::attach(conn, results)
