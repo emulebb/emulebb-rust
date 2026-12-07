@@ -12,10 +12,7 @@ fn observation(peer: u8, file: u8, reask_s: i64) -> MetadataUploadWaitObservatio
 
 fn pin(store: &MetadataStore, observation: &MetadataUploadWaitObservation) {
     store
-        .pin_verified_secure_ident(
-            &hex::encode(observation.user_hash),
-            &observation.secure_ident_public_key,
-        )
+        .pin_verified_secure_ident(observation.user_hash, &observation.secure_ident_public_key)
         .unwrap();
 }
 

@@ -36,9 +36,7 @@ async fn upload_queue_recovers_wait_only_after_a_new_tcp_ask_from_a_fresh_runtim
                 MetadataIndexedFileOrigin::LocalShare,
             )
             .unwrap();
-        metadata
-            .pin_verified_secure_ident(&hex::encode(user_hash), &key)
-            .unwrap();
+        metadata.pin_verified_secure_ident(user_hash, &key).unwrap();
         let initial_ask = Ed2kUploadTcpAsk::new(Some(key.clone()));
         metadata
             .replace_upload_wait_observations(&[MetadataUploadWaitObservation {

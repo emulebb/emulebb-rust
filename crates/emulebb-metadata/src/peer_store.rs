@@ -1,10 +1,22 @@
-use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, params};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::{
+    has_usable_peer_user_hash,
     peer_model::{MetadataPeerCredit, MetadataPeerCreditDelta},
     store::{decode_fixed_hex, unix_s},
 };
+
+fn decode_peer_user_hash(value: &str) -> Result<[u8; 16]> {
+    let value = value.trim();
+    let mut bytes = [0; 16];
+    ensure!(
+        value.len() == bytes.len() * 2,
+        "peer user hash must be 32 hex characters"
+    );
+    hex::decode_to_slice(value, &mut bytes).context("invalid peer user hash")?;
+    Ok(bytes)
+}
 
 /// Committed upload facts for one known hash; optional times use Unix seconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -36,7 +48,11 @@ pub struct MetadataFileUploadDelta {
 
 impl super::MetadataStore {
     pub fn upsert_peer_credit(&self, credit: &MetadataPeerCredit) -> Result<()> {
-        let user_hash = decode_fixed_hex(&credit.user_hash, 16, "peer user hash")?;
+        let user_hash = decode_peer_user_hash(&credit.user_hash)?;
+        ensure!(
+            has_usable_peer_user_hash(&user_hash),
+            "peer credit requires a usable user hash"
+        );
         let now = unix_s();
         self.connection()?.execute(
             r#"
@@ -60,7 +76,7 @@ impl super::MetadataStore {
     }
 
     pub fn peer_credit_by_hash(&self, user_hash: &str) -> Result<Option<MetadataPeerCredit>> {
-        let user_hash_bytes = decode_fixed_hex(user_hash, 16, "peer user hash")?;
+        let user_hash_bytes = decode_peer_user_hash(user_hash)?;
         self.connection()?
             .prepare_cached(
                 r#"
@@ -86,7 +102,11 @@ impl super::MetadataStore {
         uploaded_delta: u64,
         downloaded_delta: u64,
     ) -> Result<()> {
-        let user_hash_bytes = decode_fixed_hex(user_hash, 16, "peer user hash")?;
+        let user_hash_bytes = decode_peer_user_hash(user_hash)?;
+        ensure!(
+            has_usable_peer_user_hash(&user_hash_bytes),
+            "peer credit requires a usable user hash"
+        );
         let now = unix_s();
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
@@ -147,8 +167,8 @@ impl super::MetadataStore {
             if delta.uploaded_bytes == 0 && delta.downloaded_bytes == 0 {
                 continue;
             }
-            let user_hash_bytes = decode_fixed_hex(&delta.user_hash, 16, "peer user hash")?;
-            if user_hash_bytes.as_slice() == [0; 16] {
+            let user_hash_bytes = decode_peer_user_hash(&delta.user_hash)?;
+            if !has_usable_peer_user_hash(&user_hash_bytes) {
                 continue;
             }
             let current = tx
@@ -231,8 +251,10 @@ impl super::MetadataStore {
 
     /// Return the pinned secure-ident public key for a peer, if one has been
     /// established by a successful verification.
-    pub fn peer_secure_ident_public_key(&self, user_hash: &str) -> Result<Option<Vec<u8>>> {
-        let user_hash_bytes = decode_fixed_hex(user_hash, 16, "peer user hash")?;
+    pub fn peer_secure_ident_public_key(&self, user_hash: [u8; 16]) -> Result<Option<Vec<u8>>> {
+        if !has_usable_peer_user_hash(&user_hash) {
+            return Ok(None);
+        }
         self.connection()?
             .prepare_cached(
                 r#"
@@ -241,7 +263,7 @@ impl super::MetadataStore {
                 WHERE user_hash = ?1
                 "#,
             )?
-            .query_row(params![user_hash_bytes], |row| row.get(0))
+            .query_row(params![user_hash], |row| row.get(0))
             .optional()
             .map(|key| key.flatten().filter(|key: &Vec<u8>| !key.is_empty()))
             .map_err(Into::into)
@@ -267,13 +289,19 @@ impl super::MetadataStore {
     /// race without repeating a non-atomic read.
     pub fn pin_verified_secure_ident(
         &self,
-        user_hash: &str,
+        user_hash: [u8; 16],
         public_key: &[u8],
     ) -> Result<(bool, bool, Vec<u8>)> {
-        let user_hash_bytes = decode_fixed_hex(user_hash, 16, "peer user hash")?;
+        ensure!(
+            has_usable_peer_user_hash(&user_hash),
+            "SecureIdent binding requires a usable peer user hash"
+        );
+        let user_hash_bytes = user_hash;
         let now = unix_s();
         let mut conn = self.connection()?;
-        let tx = conn.transaction()?;
+        // WHY: read and bind under one write reservation so a concurrent
+        // verification observes the first pin instead of a stale empty slot.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<(Option<Vec<u8>>, i64)> = tx
             .query_row(
                 r#"
@@ -343,13 +371,6 @@ impl super::MetadataStore {
         tx.commit()?;
         Ok(outcome)
     }
-
-    /// Compatibility helper for runtime code that only needs to know whether
-    /// the first verified bind wiped unsecured accumulated credit.
-    pub fn record_verified_secure_ident(&self, user_hash: &str, public_key: &[u8]) -> Result<bool> {
-        self.pin_verified_secure_ident(user_hash, public_key)
-            .map(|(_, credit_wiped, _)| credit_wiped)
-    }
 }
 
 fn u64_to_i64_saturating(value: u64) -> i64 {
@@ -360,6 +381,11 @@ fn u64_to_i64_saturating(value: u64) -> i64 {
 mod tests {
     use super::*;
     use crate::MetadataStore;
+
+    const TEST_PEER_HASH: [u8; 16] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ];
 
     #[test]
     fn peer_credit_calendar_times_and_exact_expiry_boundary_use_seconds() {
@@ -414,18 +440,48 @@ mod tests {
     #[test]
     fn placeholder_user_hash_cannot_own_a_durable_peer_identity() {
         let store = MetadataStore::in_memory().unwrap();
-        let hash = hex::encode([0u8; 16]);
-        for key in [[1u8; 80], [2u8; 80]] {
-            assert!(store.pin_verified_secure_ident(&hash, &key).is_err());
-        }
-        assert!(store.add_peer_credit_delta(&hash, 1, 1).is_err());
-        assert!(store.peer_credit_by_hash(&hash).unwrap().is_none());
-        assert!(store.peer_secure_ident_public_key(&hash).unwrap().is_none());
-        assert!(
+        let mut marker_only = [0; 16];
+        marker_only[5] = 0x0e;
+        marker_only[14] = 0x6f;
+        for identity in [[0; 16], marker_only] {
+            let hash = hex::encode(identity);
+            for key in [[1u8; 80], [2u8; 80]] {
+                assert!(store.pin_verified_secure_ident(identity, &key).is_err());
+            }
+            assert!(store.add_peer_credit_delta(&hash, 1, 1).is_err());
+            assert!(
+                store
+                    .upsert_peer_credit(&MetadataPeerCredit {
+                        user_hash: hash.clone(),
+                        uploaded_bytes: 1,
+                        downloaded_bytes: 1,
+                    })
+                    .is_err()
+            );
             store
-                .observe_browse_peer([0; 16], "192.0.2.1:4662".parse().unwrap(), true, 1)
-                .is_err()
-        );
+                .apply_credit_deltas(
+                    &[MetadataPeerCreditDelta {
+                        user_hash: hash.clone(),
+                        uploaded_bytes: 1,
+                        downloaded_bytes: 1,
+                        verified: true,
+                    }],
+                    &[],
+                )
+                .unwrap();
+            assert!(store.peer_credit_by_hash(&hash).unwrap().is_none());
+            assert!(
+                store
+                    .peer_secure_ident_public_key(identity)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                store
+                    .observe_browse_peer(identity, "192.0.2.1:4662".parse().unwrap(), true, 1)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -456,8 +512,8 @@ mod tests {
         let user_hash = "00112233445566778899aabbccddeeff";
         store.add_peer_credit_delta(user_hash, 1000, 2000).unwrap();
 
-        let wiped = store
-            .record_verified_secure_ident(user_hash, &[9u8; 80])
+        let (_, wiped, _) = store
+            .pin_verified_secure_ident(TEST_PEER_HASH, &[9u8; 80])
             .unwrap();
         assert!(wiped, "first key on accrued credit must wipe it");
         assert_eq!(
@@ -477,8 +533,8 @@ mod tests {
         let store = MetadataStore::in_memory().unwrap();
         let user_hash = "00112233445566778899aabbccddeeff";
 
-        let wiped = store
-            .record_verified_secure_ident(user_hash, &[9u8; 80])
+        let (_, wiped, _) = store
+            .pin_verified_secure_ident(TEST_PEER_HASH, &[9u8; 80])
             .unwrap();
         assert!(!wiped, "fresh slot has nothing to wipe");
         let credit = store.peer_credit_by_hash(user_hash).unwrap().unwrap();
@@ -493,12 +549,12 @@ mod tests {
         let store = MetadataStore::in_memory().unwrap();
         let user_hash = "00112233445566778899aabbccddeeff";
         store
-            .record_verified_secure_ident(user_hash, &[9u8; 80])
+            .pin_verified_secure_ident(TEST_PEER_HASH, &[9u8; 80])
             .unwrap();
         store.add_peer_credit_delta(user_hash, 1000, 2000).unwrap();
 
-        let wiped = store
-            .record_verified_secure_ident(user_hash, &[9u8; 80])
+        let (_, wiped, _) = store
+            .pin_verified_secure_ident(TEST_PEER_HASH, &[9u8; 80])
             .unwrap();
         assert!(!wiped, "the same key must not wipe credits");
         let credit = store.peer_credit_by_hash(user_hash).unwrap().unwrap();
@@ -511,18 +567,18 @@ mod tests {
         let store = MetadataStore::in_memory().unwrap();
         let user_hash = "00112233445566778899aabbccddeeff";
         store
-            .record_verified_secure_ident(user_hash, &[1u8; 80])
+            .pin_verified_secure_ident(TEST_PEER_HASH, &[1u8; 80])
             .unwrap();
         store.add_peer_credit_delta(user_hash, 5000, 9000).unwrap();
 
         let (first_bind, wiped, pinned_key) = store
-            .pin_verified_secure_ident(user_hash, &[2u8; 80])
+            .pin_verified_secure_ident(TEST_PEER_HASH, &[2u8; 80])
             .unwrap();
         assert!(!first_bind);
         assert!(!wiped, "a mismatched key must not mutate credits");
         assert_eq!(pinned_key, vec![1u8; 80]);
         assert_eq!(
-            store.peer_secure_ident_public_key(user_hash).unwrap(),
+            store.peer_secure_ident_public_key(TEST_PEER_HASH).unwrap(),
             Some(vec![1u8; 80])
         );
         let credit = store.peer_credit_by_hash(user_hash).unwrap().unwrap();

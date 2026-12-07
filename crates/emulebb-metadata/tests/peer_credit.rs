@@ -37,7 +37,7 @@ fn credit_batch_respects_persisted_secure_ident_pin_after_restart() {
     store
         .apply_credit_deltas(&[credit_delta(&pinned, 11, 13, false)], &[])
         .unwrap();
-    assert!(store.record_verified_secure_ident(&pinned, &key).unwrap());
+    assert!(store.pin_verified_secure_ident([0x11; 16], &key).unwrap().1);
     drop(store);
 
     let store = MetadataStore::open(&database).unwrap();
@@ -68,7 +68,7 @@ fn credit_batch_respects_persisted_secure_ident_pin_after_restart() {
 
     let store = MetadataStore::open(&database).unwrap();
     assert_eq!(
-        store.peer_secure_ident_public_key(&pinned).unwrap(),
+        store.peer_secure_ident_public_key([0x11; 16]).unwrap(),
         Some(key.to_vec())
     );
     assert_eq!(

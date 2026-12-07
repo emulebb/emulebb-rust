@@ -186,6 +186,10 @@ impl MetadataStore {
         direct_route: bool,
         now: i64,
     ) -> Result<i64> {
+        ensure!(
+            crate::has_usable_peer_user_hash(&hash),
+            "known peers require a usable user hash"
+        );
         let mut connection = self.connection()?;
         let tx = connection.transaction()?;
         let id = tx.query_row(

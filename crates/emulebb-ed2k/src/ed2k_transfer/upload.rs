@@ -7,7 +7,9 @@ use std::{
 };
 
 use emulebb_kad_proto::Ed2kHash;
-use emulebb_metadata::{MetadataPeerCredit, MetadataStore, MetadataUploadWaitObservation};
+use emulebb_metadata::{
+    MetadataPeerCredit, MetadataStore, MetadataUploadWaitObservation, has_usable_peer_user_hash,
+};
 
 use crate::config::Ed2kUploadQueueRuntimeConfig;
 
@@ -64,16 +66,9 @@ impl Ed2kUploadTcpAsk {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ed2kSecureIdentBindOutcome {
-    BoundFirstKey {
-        pinned_public_key: Vec<u8>,
-        credit_wiped: bool,
-    },
-    MatchedPinnedKey {
-        pinned_public_key: Vec<u8>,
-    },
-    RejectedKeyMismatch {
-        pinned_public_key: Vec<u8>,
-    },
+    BoundFirstKey { pinned_public_key: Vec<u8> },
+    MatchedPinnedKey { pinned_public_key: Vec<u8> },
+    RejectedKeyMismatch { pinned_public_key: Vec<u8> },
 }
 
 impl Ed2kSecureIdentBindOutcome {
@@ -89,16 +84,6 @@ impl Ed2kSecureIdentBindOutcome {
             | Self::MatchedPinnedKey { pinned_public_key }
             | Self::RejectedKeyMismatch { pinned_public_key } => pinned_public_key,
         }
-    }
-
-    fn credit_wiped(&self) -> bool {
-        matches!(
-            self,
-            Self::BoundFirstKey {
-                credit_wiped: true,
-                ..
-            }
-        )
     }
 }
 
@@ -870,8 +855,7 @@ impl Ed2kTransferRuntime {
         &self,
         user_hash: [u8; 16],
     ) -> anyhow::Result<Option<Vec<u8>>> {
-        self.metadata
-            .peer_secure_ident_public_key(&hex::encode(user_hash))
+        self.metadata.peer_secure_ident_public_key(user_hash)
     }
 
     /// Pin the first verified secure-ident key and classify later binds without
@@ -882,8 +866,8 @@ impl Ed2kTransferRuntime {
         public_key: &[u8],
     ) -> anyhow::Result<Ed2kSecureIdentBindOutcome> {
         anyhow::ensure!(
-            user_hash != [0; 16],
-            "SecureIdent binding requires a peer user hash"
+            has_usable_peer_user_hash(&user_hash),
+            "SecureIdent binding requires a usable peer user hash"
         );
         if let Some(pinned_public_key) = self.pinned_secure_ident_public_key(user_hash)?
             && pinned_public_key != public_key
@@ -895,31 +879,17 @@ impl Ed2kTransferRuntime {
         // verified bind can wipe unsecured credit without a later background
         // flush resurrecting it.
         self.settle_parked_peer_credit(user_hash)?;
-        let (first_bind, credit_wiped, pinned_public_key) = self
+        let (first_bind, _, pinned_public_key) = self
             .metadata
-            .pin_verified_secure_ident(&hex::encode(user_hash), public_key)?;
+            .pin_verified_secure_ident(user_hash, public_key)?;
         if first_bind {
-            return Ok(Ed2kSecureIdentBindOutcome::BoundFirstKey {
-                pinned_public_key,
-                credit_wiped,
-            });
+            return Ok(Ed2kSecureIdentBindOutcome::BoundFirstKey { pinned_public_key });
         }
         if pinned_public_key == public_key {
             Ok(Ed2kSecureIdentBindOutcome::MatchedPinnedKey { pinned_public_key })
         } else {
             Ok(Ed2kSecureIdentBindOutcome::RejectedKeyMismatch { pinned_public_key })
         }
-    }
-
-    /// Compatibility bridge for callers that only need the first-bind credit
-    /// wipe result.
-    pub(crate) fn record_verified_secure_ident(
-        &self,
-        user_hash: [u8; 16],
-        public_key: &[u8],
-    ) -> anyhow::Result<bool> {
-        self.bind_verified_secure_ident(user_hash, public_key)
-            .map(|outcome| outcome.credit_wiped())
     }
 
     /// The requested file's size, feeding the queue's per-session transfer cap
