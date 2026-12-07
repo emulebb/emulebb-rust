@@ -47,26 +47,26 @@ fn resource_observation_preserves_draining_owners_and_separates_preparation() {
 async fn preparation_evidence_expires_and_never_survives_rebind_cancel_or_drop() {
     let control = Arc::new(DownloadAttemptControl::with_limit(Some(1)));
     let mut guard = control.try_prepare(token(1, 1), hash(1)).unwrap();
-    assert!(control.ready_preparations().is_empty());
+    assert!(control.resource_waiting_jobs().is_empty());
     guard.mark_ready(Some(tokio::time::Instant::now() + Duration::from_secs(1)));
-    assert_eq!(control.ready_preparations(), vec![token(1, 1)]);
+    assert_eq!(control.resource_waiting_jobs(), vec![token(1, 1)]);
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(control.ready_preparations().is_empty());
+    assert!(control.resource_waiting_jobs().is_empty());
     guard.mark_ready(None);
     assert!(guard.rebind(token(1, 2)));
-    assert!(control.ready_preparations().is_empty());
+    assert!(control.resource_waiting_jobs().is_empty());
     guard.mark_ready(None);
-    assert_eq!(control.ready_preparations(), vec![token(1, 2)]);
+    assert_eq!(control.resource_waiting_jobs(), vec![token(1, 2)]);
     control.cancel_all();
     guard.mark_ready(None);
-    assert!(control.ready_preparations().is_empty());
+    assert!(control.resource_waiting_jobs().is_empty());
     drop(guard);
-    assert!(control.ready_preparations().is_empty());
+    assert!(control.resource_waiting_jobs().is_empty());
     let next = control.try_prepare(token(1, 3), hash(1)).unwrap();
-    assert!(control.ready_preparations().is_empty());
+    assert!(control.resource_waiting_jobs().is_empty());
     next.mark_ready(None);
     assert!(next.promote());
-    assert!(control.ready_preparations().is_empty());
+    assert!(control.resource_waiting_jobs().is_empty());
 }
 
 #[test]
@@ -92,6 +92,46 @@ fn displacement_keeps_capacity_owned_and_protects_fresh_readiness() {
     drop(prepared);
     assert!(control.displacement_owners().is_empty());
     assert_eq!(control.available().0, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn storage_waits_release_capacity_and_retry_only_the_exact_generation() {
+    let control = Arc::new(DownloadAttemptControl::with_limit(Some(2)));
+    let first = control.try_enter(token(1, 1), hash(1)).unwrap();
+    let second = control.try_enter(token(2, 1), hash(2)).unwrap();
+    assert!(control.storage_reservations().is_empty());
+    assert_eq!(first.reserve_storage(), Some(false));
+    assert_eq!(control.storage_reservations(), vec![first.token()]);
+
+    assert!(second.defer_for_storage(None));
+    drop(second);
+    assert_eq!(control.resource_waiting_jobs(), vec![token(2, 1)]);
+    assert_eq!(control.available().0, 1);
+    assert!(matches!(
+        control.try_prepare(token(2, 1), hash(2)),
+        Err(AdmissionDenied::Busy)
+    ));
+
+    // An explicit Start can give the same job a new generation.
+    let successor = control.try_prepare(token(2, 2), hash(2)).unwrap();
+    assert!(!successor.was_waiting_for_storage());
+    drop(successor);
+    tokio::time::advance(STORAGE_RETRY_DELAY).await;
+    let retry = control.try_prepare(token(2, 1), hash(2)).unwrap();
+    assert!(retry.was_waiting_for_storage());
+    assert_eq!(retry.reserve_storage(), Some(true));
+    assert!(control.resource_waiting_jobs().is_empty());
+    assert_eq!(control.storage_reservations(), vec![first.token()]);
+
+    assert!(retry.promote());
+    retry.cancellation().cancel();
+    assert!(!retry.defer_for_storage(None));
+    assert!(!retry.defer_for_storage(Some(token(2, 3))));
+    assert!(retry.defer_for_storage(Some(token(2, 2))));
+    drop(retry);
+    assert_eq!(control.resource_waiting_jobs(), vec![token(2, 2)]);
+    tokio::time::advance(STORAGE_OBSERVATION_LIFETIME).await;
+    assert!(control.resource_waiting_jobs().is_empty());
 }
 
 #[test]

@@ -1230,31 +1230,11 @@ impl EmulebbCore {
         {
             return Ok(None);
         }
-        // A crash may leave every part verified with the durable completion
-        // barrier set. Finish that authoritative whole-file check before any
-        // network prerequisites so restart cannot bypass or unnecessarily
-        // delay delivery.
-        if let Ok(manifest) = self.ed2k_transfers.manifest(job_token).await
-            && manifest.final_rehash_pending
-        {
-            let completed = self
-                .ed2k_transfers
-                .finalize_pending_transfer(job_token)
-                .await?;
-            return Ok(Some(if completed {
-                "completed"
-            } else {
-                "downloading"
-            }));
-        }
         let admitted = self.admitted_ed2k_network();
         let Some(network) = admitted.as_deref() else {
             return Ok(Some("queued"));
         };
         let config = self.effective_ed2k_config(&network.ed2k).await;
-        if !self.check_download_storage_space(job_token).await? {
-            return Ok(None);
-        }
         let file_hash: Ed2kHash = transfer
             .hash
             .parse()

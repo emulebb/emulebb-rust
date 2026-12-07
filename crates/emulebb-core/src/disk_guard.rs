@@ -1,13 +1,21 @@
 //! Aggregate protected-volume policy for the bounded selected cohort.
-use crate::{EmulebbCore, physical_disk::volume_key};
+use crate::{EmulebbCore, download_attempts::DownloadAttemptGuard, physical_disk::volume_key};
 use anyhow::Result;
 use emulebb_ed2k::{disk_space, ed2k_transfer::StorageSpaceReservation};
-use emulebb_metadata::{DownloadIntent, DownloadJobStorageFailure, JobToken};
+use emulebb_metadata::DownloadIntent;
 use std::{collections::HashMap, path::PathBuf};
+use tokio_util::sync::CancellationToken;
 
 const MIB: u64 = 1024 * 1024;
 const MIN_AUTOMATIC_FLOOR: u64 = 64 * MIB;
 const MAX_AUTOMATIC_FLOOR: u64 = 1024 * MIB;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadStorageCapacity {
+    Ready,
+    Waiting,
+    Ineligible,
+}
 
 #[derive(Debug)]
 struct ProtectedVolume {
@@ -102,16 +110,33 @@ impl EmulebbCore {
         self
     }
 
-    /// Reserve only selected jobs, including their delivery copies. A storage
-    /// failure is durable and can be cleared only by an explicit start.
-    pub(crate) async fn check_download_storage_space(&self, token: JobToken) -> Result<bool> {
+    /// Preflight the candidate against already admitted storage reservations.
+    /// Temporary lack of capacity never changes the durable download intent.
+    pub(crate) async fn check_download_storage_space(
+        &self,
+        guard: &DownloadAttemptGuard,
+        shutdown: &CancellationToken,
+    ) -> Result<DownloadStorageCapacity> {
+        let cancel = guard.cancellation();
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => Ok(DownloadStorageCapacity::Ineligible),
+            () = cancel.cancelled() => Ok(DownloadStorageCapacity::Ineligible),
+            result = self.probe_download_storage(guard) => result,
+        }
+    }
+
+    async fn probe_download_storage(
+        &self,
+        guard: &DownloadAttemptGuard,
+    ) -> Result<DownloadStorageCapacity> {
+        let _admission = self.download_attempts.storage_admission.lock().await;
+        if guard.cancellation().is_cancelled() {
+            return Ok(DownloadStorageCapacity::Ineligible);
+        }
+        let token = guard.token();
         let settings = self.effective_settings().await?.storage;
-        let mut tokens: Vec<_> = self
-            .download_attempts
-            .snapshot()
-            .into_iter()
-            .map(|(token, _)| token)
-            .collect();
+        let mut tokens = self.download_attempts.storage_reservations();
         if !tokens.contains(&token) {
             tokens.push(token);
         }
@@ -169,28 +194,25 @@ impl EmulebbCore {
             });
         }
         if !current {
-            return Ok(false);
+            return Ok(DownloadStorageCapacity::Ineligible);
         }
-        if self
+        let sufficient = self
             .ed2k_transfers
             .inspect_storage_space(&input, sufficient_storage)
-            .await?
-        {
-            return Ok(true);
-        }
-        let failure = DownloadJobStorageFailure::new(
-            "STORAGE_SPACE_UNAVAILABLE",
-            "protected storage is unavailable or cannot satisfy the free-space reservation",
-            time::OffsetDateTime::now_utc().unix_timestamp(),
-        )?;
-        let outcome = self
-            .ed2k_transfers
-            .fail_download_job_storage(token, &failure, Some(self.download_change_observer()))
             .await?;
-        if outcome.applied {
-            self.download_attempts.cancel_execution(token);
+        if guard.cancellation().is_cancelled() {
+            return Ok(DownloadStorageCapacity::Ineligible);
         }
-        Ok(false)
+        if !sufficient {
+            return Ok(DownloadStorageCapacity::Waiting);
+        }
+        let Some(was_waiting) = guard.reserve_storage() else {
+            return Ok(DownloadStorageCapacity::Ineligible);
+        };
+        if was_waiting {
+            self.download_events.changed(token.job_id);
+        }
+        Ok(DownloadStorageCapacity::Ready)
     }
 }
 #[cfg(test)]

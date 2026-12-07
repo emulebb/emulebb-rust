@@ -13,7 +13,7 @@ pub enum DownloadWaitingReason {
 
 pub(crate) struct WaitingObservation {
     network_available: bool,
-    ready: Vec<JobToken>,
+    resource_waits: Vec<JobToken>,
 }
 
 impl WaitingObservation {
@@ -26,14 +26,14 @@ impl WaitingObservation {
         Self {
             network_available: transport_available
                 && (settings.ed2k_enabled || settings.kad_enabled),
-            ready: attempts.ready_preparations(),
+            resource_waits: attempts.resource_waiting_jobs(),
         }
     }
 
     pub(super) fn reason(&self, token: JobToken) -> DownloadWaitingReason {
         if !self.network_available {
             DownloadWaitingReason::Network
-        } else if self.ready.contains(&token) {
+        } else if self.resource_waits.contains(&token) {
             DownloadWaitingReason::Resources
         } else {
             DownloadWaitingReason::Sources

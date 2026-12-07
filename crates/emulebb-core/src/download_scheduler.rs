@@ -1,7 +1,9 @@
 //! One SQLite cursor and retry clock for the bounded selected cohort.
 use crate::{
     EmulebbCore, Transfer,
+    disk_guard::DownloadStorageCapacity,
     download_attempts::{AdmissionDenied, DownloadAttemptGuard},
+    download_preparation::DownloadPreparation,
 };
 use anyhow::Result;
 use emulebb_kad_proto::Ed2kHash;
@@ -207,7 +209,8 @@ impl EmulebbCore {
             collect_ready(&mut ready, result);
         }
         for entry in ready {
-            self.discard_ready_download(entry).await;
+            self.discard_download_preparation(entry.guard, entry.source)
+                .await;
         }
         while let Some(result) = workers.join_next().await {
             if let Err(error) = result {
@@ -216,10 +219,12 @@ impl EmulebbCore {
         }
     }
 
-    async fn discard_ready_download(&self, ready: ReadyDownload) {
-        let token = ready.guard.token();
-        let hash = ready.guard.hash();
-        match ready.source {
+    async fn discard_download_preparation(
+        &self,
+        guard: DownloadAttemptGuard,
+        source: DownloadPreparation,
+    ) {
+        match source {
             crate::download_preparation::DownloadPreparation::Direct(source) => {
                 self.discard_prepared_source(source).await;
             }
@@ -228,7 +233,8 @@ impl EmulebbCore {
             }
             source => drop(source),
         }
-        self.release_download_source_file(token, hash).await;
+        self.release_download_source_file(guard.token(), guard.hash())
+            .await;
         // The guard remains owned until its actual prepared producer settles.
     }
 
@@ -250,7 +256,9 @@ impl EmulebbCore {
                     .deadline()
                     .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
             {
-                self.discard_ready_download(ready.swap_remove(index)).await;
+                let entry = ready.swap_remove(index);
+                self.discard_download_preparation(entry.guard, entry.source)
+                    .await;
             } else {
                 index += 1;
             }
@@ -511,11 +519,27 @@ impl EmulebbCore {
     pub(crate) async fn run_selected_download(
         &self,
         mut guard: DownloadAttemptGuard,
-        source: crate::download_preparation::DownloadPreparation,
+        source: DownloadPreparation,
         mut clock: watch::Receiver<()>,
         shutdown: CancellationToken,
     ) {
-        use crate::download_preparation::DownloadPreparation;
+        let uses_payload = matches!(
+            &source,
+            DownloadPreparation::Direct(_) | DownloadPreparation::Callback(_)
+        );
+        if uses_payload {
+            let capacity = self.selected_download_storage(&guard, &shutdown).await;
+            if capacity != DownloadStorageCapacity::Ready {
+                let id = guard.token().job_id;
+                let changed =
+                    capacity == DownloadStorageCapacity::Waiting && guard.defer_for_storage(None);
+                self.discard_download_preparation(guard, source).await;
+                if changed {
+                    self.download_events.changed(id);
+                }
+                return;
+            }
+        }
         let mut callback = None;
         let mut prepared = match source {
             DownloadPreparation::Direct(source) => Some(source),
@@ -556,6 +580,8 @@ impl EmulebbCore {
         let cancel = guard.cancellation();
         let mut progress =
             SelectionProgress::new(self.ed2k_transfers.downloaded_session_bytes(guard.token()));
+        let mut recheck_storage = false;
+        let mut storage_deferred = false;
         loop {
             if shutdown.is_cancelled()
                 || cancel.is_cancelled()
@@ -566,9 +592,34 @@ impl EmulebbCore {
             {
                 break;
             }
+            // Whole-file verification reads existing backing and can finish
+            // independently of free space for subsequent network payload.
+            let final_rehash_pending = self
+                .ed2k_transfers
+                .manifest(guard.token())
+                .await
+                .is_ok_and(|manifest| manifest.final_rehash_pending);
+            if recheck_storage && !final_rehash_pending {
+                let capacity = self.selected_download_storage(&guard, &shutdown).await;
+                if capacity != DownloadStorageCapacity::Ready {
+                    storage_deferred = capacity == DownloadStorageCapacity::Waiting;
+                    break;
+                }
+            }
+            recheck_storage = uses_payload;
             crate::diag_sched::download_attempt_started(&transfer.hash, false);
             let attempt = async {
-                if let Some(ready) = callback.take() {
+                if final_rehash_pending {
+                    let completed = self
+                        .ed2k_transfers
+                        .finalize_pending_transfer(guard.token())
+                        .await?;
+                    Ok(Some(if completed {
+                        "completed"
+                    } else {
+                        "downloading"
+                    }))
+                } else if let Some(ready) = callback.take() {
                     use emulebb_ed2k::ed2k_tcp::Ed2kPeerDownloadOutcome;
                     match ready.execute(guard.token(), &cancel, &shutdown).await? {
                         None => Ok(None),
@@ -670,8 +721,30 @@ impl EmulebbCore {
         if let Some(ready) = prepared.take() {
             self.discard_prepared_source(ready).await;
         }
-        self.retire_download_selection(&guard, &mut clock, &shutdown)
+        let retired_to = self
+            .retire_download_selection(&guard, &mut clock, &shutdown)
             .await;
+        let changed = storage_deferred
+            && retired_to.is_some_and(|token| guard.defer_for_storage(Some(token)));
+        let id = guard.token().job_id;
+        drop(guard);
+        if changed {
+            self.download_events.changed(id);
+        }
+    }
+
+    async fn selected_download_storage(
+        &self,
+        guard: &DownloadAttemptGuard,
+        shutdown: &CancellationToken,
+    ) -> DownloadStorageCapacity {
+        match self.check_download_storage_space(guard, shutdown).await {
+            Ok(capacity) => capacity,
+            Err(error) => {
+                tracing::debug!(job_id = %guard.token().job_id, %error, "storage capacity check deferred");
+                DownloadStorageCapacity::Ineligible
+            }
+        }
     }
 
     /// Keep one bounded ready owner while only refused local work is retried.
@@ -784,7 +857,7 @@ impl EmulebbCore {
                 }
             }
         }
-        self.retire_download_selection(guard, clock, shutdown).await;
+        let _ = self.retire_download_selection(guard, clock, shutdown).await;
         None
     }
 
@@ -793,7 +866,7 @@ impl EmulebbCore {
         guard: &DownloadAttemptGuard,
         clock: &mut watch::Receiver<()>,
         shutdown: &CancellationToken,
-    ) {
+    ) -> Option<JobToken> {
         guard.cancellation().cancel();
         // All attempt producers have returned. Retire UDP state before freeing
         // the slot; already emitted callbacks carry the old token and fail the
@@ -804,23 +877,28 @@ impl EmulebbCore {
         {
             tracing::warn!(job_id = %guard.token().job_id, error, "UDP execution retirement ended with its runtime");
         }
-        if let Err(error) = self
+        let successor = match self
             .ed2k_transfers
             .release_download_job_execution(guard.token())
             .await
         {
-            tracing::error!(job_id = %guard.token().job_id, %error, "download selection release failed");
-            self.persist_selection_storage_failure(
-                guard,
-                "STORAGE_CHECKPOINT_FAILED",
-                &error,
-                clock,
-                shutdown,
-            )
-            .await;
-        }
+            Ok(successor) => successor,
+            Err(error) => {
+                tracing::error!(job_id = %guard.token().job_id, %error, "download selection release failed");
+                self.persist_selection_storage_failure(
+                    guard,
+                    "STORAGE_CHECKPOINT_FAILED",
+                    &error,
+                    clock,
+                    shutdown,
+                )
+                .await;
+                None
+            }
+        };
         self.release_download_source_file(guard.token(), guard.hash())
             .await;
+        successor
     }
 
     async fn persist_selection_storage_failure(

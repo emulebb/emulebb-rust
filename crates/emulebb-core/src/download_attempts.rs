@@ -9,6 +9,9 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_VERIFICATIONS: usize = 2;
+const MAX_STORAGE_WAITS: usize = 256;
+const STORAGE_RETRY_DELAY: Duration = Duration::from_secs(5);
+const STORAGE_OBSERVATION_LIFETIME: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Active,
@@ -24,6 +27,7 @@ pub(crate) enum AdmissionDenied {
 pub(crate) struct DownloadAttemptControl {
     state: Mutex<State>,
     pub(crate) changed: tokio::sync::Notify,
+    pub(crate) storage_admission: tokio::sync::Mutex<()>,
 }
 #[derive(Default)]
 struct State {
@@ -32,6 +36,7 @@ struct State {
     nonce: u64,
     entries: HashMap<JobId, Entry>,
     verifications: HashMap<JobId, VerificationEntry>,
+    storage_waits: HashMap<JobToken, tokio::time::Instant>,
 }
 struct VerificationEntry {
     token: JobToken,
@@ -40,6 +45,27 @@ struct VerificationEntry {
 }
 
 impl State {
+    fn remember_storage_wait(&mut self, token: JobToken) -> bool {
+        let now = tokio::time::Instant::now();
+        self.storage_waits
+            .retain(|_, observed| now.duration_since(*observed) < STORAGE_OBSERVATION_LIFETIME);
+        if let Some(observed) = self.storage_waits.get_mut(&token) {
+            *observed = now;
+            return false;
+        }
+        if self.storage_waits.len() == MAX_STORAGE_WAITS
+            && let Some(oldest) = self
+                .storage_waits
+                .iter()
+                .min_by_key(|(token, observed)| (**observed, **token))
+                .map(|(token, _)| *token)
+        {
+            self.storage_waits.remove(&oldest);
+        }
+        self.storage_waits.insert(token, now);
+        true
+    }
+
     fn active_limit(&self) -> usize {
         self.ordinary_limit.map_or(self.window.active, |limit| {
             (limit as usize).min(self.window.active)
@@ -75,6 +101,7 @@ struct Entry {
     selected_at: Instant,
     rare_until: Option<Instant>,
     ready: Option<ReadyObservation>,
+    storage_reserved: bool,
     yielding: bool,
 }
 
@@ -107,8 +134,8 @@ pub(crate) struct DownloadAttemptGuard {
     wake: Arc<tokio::sync::Notify>,
 }
 impl DownloadAttemptControl {
-    /// Only a live, useful preparation may explain a queued resource wait.
-    pub(crate) fn ready_preparations(&self) -> Vec<JobToken> {
+    /// Only useful preparations and fresh storage observations explain a resource wait.
+    pub(crate) fn resource_waiting_jobs(&self) -> Vec<JobToken> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let now = tokio::time::Instant::now();
         state
@@ -122,6 +149,21 @@ impl DownloadAttemptControl {
                         .as_ref()
                         .is_some_and(|ready| ready.deadline.is_none_or(|deadline| deadline > now))
             })
+            .map(|entry| entry.token)
+            .chain(state.storage_waits.iter().filter_map(|(token, observed)| {
+                (now.duration_since(*observed) < STORAGE_OBSERVATION_LIFETIME).then_some(*token)
+            }))
+            .collect()
+    }
+
+    /// Count only candidates that passed the serialized storage admission.
+    pub(crate) fn storage_reservations(&self) -> Vec<JobToken> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .values()
+            .filter(|entry| entry.storage_reserved)
             .map(|entry| entry.token)
             .collect()
     }
@@ -224,6 +266,14 @@ impl DownloadAttemptControl {
         if state.entries.contains_key(&token.job_id) {
             return Err(AdmissionDenied::Duplicate);
         }
+        if kind == Kind::Preparation
+            && state
+                .storage_waits
+                .get(&token)
+                .is_some_and(|observed| observed.elapsed() < STORAGE_RETRY_DELAY)
+        {
+            return Err(AdmissionDenied::Busy);
+        }
         // WHY: a removed job may still own protocol source leases for this
         // content. Its actual task must retire before a new job reuses them.
         let limit = if kind == Kind::Active {
@@ -261,6 +311,7 @@ impl DownloadAttemptControl {
                 selected_at: Instant::now(),
                 rare_until: None,
                 ready: None,
+                storage_reserved: false,
                 yielding: false,
             },
         );
@@ -495,6 +546,50 @@ impl Drop for DownloadVerificationGuard {
     }
 }
 impl DownloadAttemptGuard {
+    pub(crate) fn was_waiting_for_storage(&self) -> bool {
+        self.control
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .storage_waits
+            .contains_key(&self.token)
+    }
+
+    /// Called under the storage admission gate, so another job sees this
+    /// reservation before it checks the aggregate.
+    pub(crate) fn reserve_storage(&self) -> Option<bool> {
+        let mut state = self.control.state.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = state.entries.get_mut(&self.token.job_id).filter(|entry| {
+            entry.nonce == self.nonce && entry.token == self.token && !entry.cancel.is_cancelled()
+        })?;
+        entry.storage_reserved = entry.kind == Kind::Active;
+        Some(state.storage_waits.remove(&self.token).is_some())
+    }
+
+    /// An unstarted attempt keeps its token. A retired execution contributes
+    /// only the successor returned by its own committed Native End.
+    pub(crate) fn defer_for_storage(&self, retired_to: Option<JobToken>) -> bool {
+        let mut state = self.control.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state
+            .entries
+            .get(&self.token.job_id)
+            .filter(|entry| entry.nonce == self.nonce && entry.token == self.token)
+        else {
+            return false;
+        };
+        let token = match retired_to {
+            Some(token)
+                if token.job_id == self.token.job_id
+                    && self.token.generation.checked_add(1) == Some(token.generation) =>
+            {
+                token
+            }
+            None if !entry.cancel.is_cancelled() => self.token,
+            _ => return false,
+        };
+        state.remember_storage_wait(token)
+    }
+
     /// Publish existing preparation evidence, never a new waiter or admission.
     pub(crate) fn mark_ready(&self, deadline: Option<tokio::time::Instant>) {
         let mut state = self.control.state.lock().unwrap_or_else(|p| p.into_inner());

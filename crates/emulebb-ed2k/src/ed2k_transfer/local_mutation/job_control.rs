@@ -451,7 +451,11 @@ impl transfer::Ed2kTransferRuntime {
     /// Release one quiesced selected execution without stopping its job. Drain
     /// all protocol producers before calling. Dirty progress is checkpointed
     /// first; admitted fencing/cache publication survives caller cancellation.
-    pub async fn release_download_job_execution(&self, token: JobToken) -> Result<()> {
+    /// Retire execution and return only the successor committed by this owner.
+    pub async fn release_download_job_execution(
+        &self,
+        token: JobToken,
+    ) -> Result<Option<JobToken>> {
         let _lifecycle = self.lock_lifecycle(token.job_id).await;
         let mut priority = None;
         loop {
@@ -469,7 +473,13 @@ impl transfer::Ed2kTransferRuntime {
                 Err(error) => Err(error),
             };
             match result {
-                Ok(_) => return Ok(()),
+                Ok(result) => {
+                    let successor = result.map(|result| match result {
+                        ControlResult::Job(job) => job.map(|job| job.token),
+                        _ => unreachable!(),
+                    });
+                    return Ok(*successor);
+                }
                 Err(error)
                     if matches!(
                         error.downcast_ref::<LocalMutationError>(),

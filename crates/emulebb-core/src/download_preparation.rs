@@ -157,6 +157,19 @@ impl EmulebbCore {
         if parts.verified_parts.iter().all(|verified| *verified) {
             return Ok(DownloadPreparation::Finalization);
         }
+        if guard.was_waiting_for_storage() {
+            use crate::disk_guard::DownloadStorageCapacity;
+            match self.check_download_storage_space(guard, shutdown).await? {
+                DownloadStorageCapacity::Ready => {}
+                DownloadStorageCapacity::Waiting => {
+                    if guard.defer_for_storage(None) {
+                        self.download_events.changed(guard.token().job_id);
+                    }
+                    return Ok(DownloadPreparation::Waiting);
+                }
+                DownloadStorageCapacity::Ineligible => return Ok(DownloadPreparation::Waiting),
+            }
+        }
         let target = DownloadSourceTarget {
             token: guard.token(),
             hash: guard.hash().to_string(),
