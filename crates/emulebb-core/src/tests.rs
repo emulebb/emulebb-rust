@@ -1,4 +1,4 @@
-use emulebb_ed2k::{NatConfig, ipfilter::IpFilter};
+use emulebb_ed2k::{Ed2kFileLinkSourceHint, Ed2kFileLinkSourceHost, NatConfig, ipfilter::IpFilter};
 use emulebb_index::IndexedFile;
 use emulebb_kad_proto::{NodeId, Tag, TagValue};
 use md4::{Digest, Md4};
@@ -73,7 +73,7 @@ fn ed2k_link_accepts_unknown_size_with_file_evidence() {
     assert_eq!(parsed.name, "Unknown Size.bin");
     assert_eq!(parsed.aich_root, Some([0; 20]));
     assert_eq!(parsed.sources.len(), 1);
-    assert_eq!(parsed.sources[0].tcp_port, 4662);
+    assert_eq!(parsed.sources[0].tcp_port.get(), 4662);
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn ed2k_link_parser_keeps_only_usable_md4_hints() {
         let parsed = parse_ed2k_link(&link(size, &hint)).unwrap();
         assert!(parsed.md4_part_hashes.is_empty(), "{hint}");
         assert_eq!(parsed.aich_root, Some([0; 20]));
-        assert_eq!(parsed.sources[0].tcp_port, 4662);
+        assert_eq!(parsed.sources[0].tcp_port.get(), 4662);
     }
 }
 
@@ -155,13 +155,11 @@ fn ed2k_link_parser_preserves_explicit_source_connect_options() {
     assert_eq!(parsed.sources.len(), 1);
     assert_eq!(
         parsed.sources[0],
-        Ed2kSourceHint {
-            ip: "192.0.2.10".to_string(),
-            tcp_port: 4662,
-            user_hash: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+        Ed2kFileLinkSourceHint {
+            host: Ed2kFileLinkSourceHost::Ipv4(Ipv4Addr::new(192, 0, 2, 10)),
+            tcp_port: std::num::NonZeroU16::new(4662).unwrap(),
+            user_hash: Some([0xaa; 16]),
             connect_options: Some(135),
-            file_comment: String::new(),
-            file_rating: 0,
         }
     );
 }
@@ -172,9 +170,15 @@ fn ed2k_link_parser_keeps_plain_and_explicit_crypt_disabled_hints() {
     let parsed = parse_ed2k_link(link).expect("plain and options-only ED2K source hints");
 
     assert_eq!(parsed.sources.len(), 2);
-    assert_eq!(parsed.sources[0].ip, "192.0.2.10");
+    assert_eq!(
+        parsed.sources[0].host,
+        Ed2kFileLinkSourceHost::Ipv4(Ipv4Addr::new(192, 0, 2, 10))
+    );
     assert_eq!(parsed.sources[0].connect_options, None);
-    assert_eq!(parsed.sources[1].ip, "192.0.2.11");
+    assert_eq!(
+        parsed.sources[1].host,
+        Ed2kFileLinkSourceHost::Ipv4(Ipv4Addr::new(192, 0, 2, 11))
+    );
     assert_eq!(parsed.sources[1].connect_options, Some(0));
     assert!(
         parsed
@@ -190,10 +194,7 @@ fn ed2k_link_parser_enriches_duplicate_source_metadata() {
     let parsed = parse_ed2k_link(link).expect("duplicate ED2K source hints");
 
     assert_eq!(parsed.sources.len(), 1);
-    assert_eq!(
-        parsed.sources[0].user_hash.as_deref(),
-        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-    );
+    assert_eq!(parsed.sources[0].user_hash, Some([0xaa; 16]));
     assert_eq!(parsed.sources[0].connect_options, Some(131));
 }
 
@@ -222,10 +223,7 @@ fn ed2k_link_parser_keeps_placeholder_sources_anonymous_until_a_usable_hash_arri
         let parsed = parse_ed2k_link(&format!("{prefix}{anonymous}{usable}|/")).unwrap();
         assert_eq!(parsed.file_hash, "00112233445566778899aabbccddeeff");
         assert_eq!(parsed.sources.len(), 2);
-        assert_eq!(
-            parsed.sources[0].user_hash.as_deref(),
-            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        );
+        assert_eq!(parsed.sources[0].user_hash, Some([0xaa; 16]));
         assert_eq!(parsed.sources[0].connect_options, Some(131));
     }
 }
