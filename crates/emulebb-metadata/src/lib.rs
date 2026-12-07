@@ -144,6 +144,7 @@ pub use discovery_store::{DiscoveryDomain, DiscoveryInitializationStatus};
 pub use download_evidence_model::{
     MetadataCurrentSharedFile, MetadataDownloadContentVerification, MetadataSharedCopyCandidate,
 };
+pub use download_job_store::MetadataRetainedStoragePaths;
 pub use identity_model::MetadataLocalIdentity;
 pub use identity_store::KadNodeId;
 pub use kad_publish_model::{

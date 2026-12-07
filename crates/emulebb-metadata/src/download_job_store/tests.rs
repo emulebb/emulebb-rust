@@ -728,7 +728,7 @@ fn retained_temp_paths_deduplicate_jobs_and_exclude_retired_storage() {
         tx.commit().unwrap();
     }
     assert_eq!(
-        store.retained_download_temp_paths().unwrap(),
+        store.retained_download_storage_paths().unwrap().temp,
         [
             stopped_root.clone(),
             faulted_root.clone(),
@@ -745,37 +745,43 @@ fn retained_temp_paths_deduplicate_jobs_and_exclude_retired_storage() {
     assert_eq!(completed_job.selected_temp, Some(completed_root));
     assert!(store.finalize_transfer_retirement(removed.job_id).unwrap());
     assert_eq!(
-        store.retained_download_temp_paths().unwrap(),
+        store.retained_download_storage_paths().unwrap().temp,
         [stopped_root.clone(), faulted_root.clone()]
     );
     assert!(store.remove_download_job(stopped.job_id).unwrap());
     assert_eq!(
-        store.retained_download_temp_paths().unwrap(),
+        store.retained_download_storage_paths().unwrap().temp,
         [stopped_root, faulted_root.clone()]
     );
     assert!(store.finalize_transfer_retirement(stopped.job_id).unwrap());
     assert_eq!(
-        store.retained_download_temp_paths().unwrap(),
+        store.retained_download_storage_paths().unwrap().temp,
         [faulted_root]
     );
 
     let conn = store.connection().unwrap();
-    let mut explain = conn
-        .prepare(&format!("EXPLAIN QUERY PLAN {RETAINED_TEMP_PATH_NEXT}"))
-        .unwrap();
-    let details = explain
-        .query_map([0, MAX_JOB_PATH_BYTES as i64], |row| {
-            row.get::<_, String>(3)
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    assert!(
-        details.iter().any(
-            |step| step.contains("SEARCH") && step.contains("download_jobs_live_temp_path_idx")
+    for (seek, index) in [
+        (RETAINED_TEMP_PATH_NEXT, "download_jobs_live_temp_path_idx"),
+        (
+            RETAINED_DESTINATION_NEXT,
+            "download_delivery_attempts_destination_path_id_idx",
         ),
-        "{details:?}"
-    );
+    ] {
+        let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {seek}")).unwrap();
+        let details = explain
+            .query_map([0, MAX_JOB_PATH_BYTES as i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            details
+                .iter()
+                .any(|step| step.contains("SEARCH") && step.contains(index)),
+            "{details:?}"
+        );
+    }
 }
 
 #[test]

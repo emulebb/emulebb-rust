@@ -842,6 +842,101 @@ fn publication_collapses_history_and_preserves_current_partial_claim_size() {
 }
 
 #[test]
+fn retained_delivery_destinations_charge_once_and_survive_until_last_journal_settles() {
+    let store = MetadataStore::in_memory().unwrap();
+    let destination = std::env::temp_dir().join("retained-delivery-destination");
+    let mut attempts = Vec::new();
+    for number in 0_u128..1025 {
+        let job = store
+            .admit_download_job(&crate::DownloadJobRequest {
+                file_hash: hex::encode((number + 1).to_be_bytes()),
+                display_name: format!("{number}.bin"),
+                expected_size_bytes: Some(16),
+                category_id: None,
+                intent: crate::DownloadIntent::Started,
+                piece_size: 16,
+            })
+            .unwrap()
+            .job;
+        let mut manifest = store
+            .download_job_manifest(job.token.job_id)
+            .unwrap()
+            .unwrap();
+        manifest.completed = true;
+        store.upsert_transfer_manifest(&manifest).unwrap();
+        let attempt_id = Uuid::new_v4();
+        let attempt = store
+            .begin_transfer_delivery_attempt(
+                job.token,
+                attempt_id,
+                &destination.join(format!("{number}.bin")),
+                &destination.join(format!(".emulebb-delivery-{attempt_id}.tmp")),
+            )
+            .unwrap();
+        attempts.push((job.token, attempt));
+    }
+    let destination_id = native_path_row_id(&store, &destination).unwrap();
+    assert_eq!(
+        store.table_count("download_delivery_attempts").unwrap(),
+        1025
+    );
+    assert_eq!(
+        store.retained_download_storage_paths().unwrap().incoming,
+        [destination.clone()]
+    );
+
+    // Narrow the cohort to two real journals before exercising their exact
+    // settlement authority and last-owner cleanup.
+    let [(first_token, first), (last_token, last), ..] = attempts.as_slice() else {
+        unreachable!("delivery attempt cohort is populated");
+    };
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "DELETE FROM download_delivery_attempts WHERE job_id NOT IN (?1,?2)",
+            params![first_token.job_id, last_token.job_id],
+        )
+        .unwrap();
+    let mut wrong = first.clone();
+    wrong.attempt_id = Uuid::new_v4();
+    assert!(
+        !store
+            .settle_recovered_delivery_attempt(*first_token, &wrong)
+            .unwrap()
+    );
+    assert_eq!(store.table_count("download_delivery_attempts").unwrap(), 2);
+    assert!(
+        store
+            .settle_recovered_delivery_attempt(*first_token, first)
+            .unwrap()
+    );
+    assert_eq!(
+        native_path_row_id(&store, &destination),
+        Some(destination_id)
+    );
+    assert_eq!(
+        store.retained_download_storage_paths().unwrap().incoming,
+        [destination.clone()]
+    );
+    assert!(
+        store
+            .settle_recovered_delivery_attempt(*last_token, last)
+            .unwrap()
+    );
+    assert_eq!(native_path_row_id(&store, &destination), None);
+    assert!(
+        store
+            .retained_download_storage_paths()
+            .unwrap()
+            .incoming
+            .is_empty()
+    );
+    assert!(native_path_row_id(&store, &first.target_path).is_some());
+    assert!(native_path_row_id(&store, &last.target_path).is_some());
+}
+
+#[test]
 fn delivery_pages_bound_native_path_bytes_and_keep_a_resumable_prefix() {
     let store = MetadataStore::in_memory().unwrap();
     let parent = std::env::temp_dir().join("p".repeat(20_000));
@@ -2283,13 +2378,15 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
     store.upsert_transfer_manifest(&manifest).unwrap();
 
     let attempt_id = Uuid::new_v4();
-    let target_path = std::env::temp_dir().join("Delivery.Attempt.bin");
-    let staging_path = std::env::temp_dir().join(format!(".emulebb-delivery-{attempt_id}.tmp"));
+    let destination = std::env::temp_dir().join("delivery-attempt-roundtrip");
+    let target_path = destination.join("Delivery.Attempt.bin");
+    let staging_path = destination.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
     let prepared = store
         .begin_transfer_delivery_attempt(manifest.token, attempt_id, &target_path, &staging_path)
         .unwrap();
     let target_id = native_path_row_id(&store, &target_path).unwrap();
     let staging_id = native_path_row_id(&store, &staging_path).unwrap();
+    let destination_id = native_path_row_id(&store, &destination).unwrap();
     assert_eq!(prepared.file_hash, hash);
     assert_eq!(prepared.attempt_id, attempt_id);
     assert_eq!(
@@ -2436,6 +2533,10 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
     assert!(rejected.is_err());
     assert_eq!(native_path_row_id(&store, &staging_path), Some(staging_id));
     assert_eq!(
+        native_path_row_id(&store, &destination),
+        Some(destination_id)
+    );
+    assert_eq!(
         store
             .download_job_delivery_attempt(manifest.token.job_id)
             .unwrap(),
@@ -2450,6 +2551,7 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
         "delivered manifest commit must atomically clear its attempt"
     );
     assert_eq!(native_path_row_id(&store, &staging_path), None);
+    assert_eq!(native_path_row_id(&store, &destination), None);
     assert_eq!(native_path_row_id(&store, &target_path), Some(target_id));
     assert_eq!(
         persisted_job_outcome(&store, manifest.token.job_id),
@@ -2472,6 +2574,7 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
         .unwrap();
     let target_id = native_path_row_id(&store, &target_path).unwrap();
     let staging_id = native_path_row_id(&store, &staging_path).unwrap();
+    let destination_id = native_path_row_id(&store, &destination).unwrap();
     assert_eq!(
         prepared.phase,
         MetadataTransferDeliveryAttemptPhase::Prepared
@@ -2485,12 +2588,17 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
             .unwrap()
     );
     assert_eq!(native_path_row_id(&store, &staging_path), Some(staging_id));
+    assert_eq!(
+        native_path_row_id(&store, &destination),
+        Some(destination_id)
+    );
     assert!(
         store
             .settle_recovered_delivery_attempt(manifest.token, &prepared)
             .unwrap()
     );
     assert_eq!(native_path_row_id(&store, &staging_path), None);
+    assert_eq!(native_path_row_id(&store, &destination), None);
     assert_eq!(native_path_row_id(&store, &target_path), Some(target_id));
     assert_eq!(store.table_count("download_job_outcomes").unwrap(), 0);
     assert!(

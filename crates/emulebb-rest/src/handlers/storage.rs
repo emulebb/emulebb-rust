@@ -79,10 +79,13 @@ fn directory_roles(
     );
     add(paths.profile, RoleKind::Profile, None);
     add(paths.temp, RoleKind::Temp, None);
-    for path in paths.retained_temp.iter() {
+    for path in &paths.retained.temp {
         add(path.clone(), RoleKind::Temp, None);
     }
     add(paths.incoming, RoleKind::Incoming, None);
+    for path in &paths.retained.incoming {
+        add(path.clone(), RoleKind::Incoming, None);
+    }
     for category in paths.categories {
         if let Some(path) = category.temp_dir {
             add(

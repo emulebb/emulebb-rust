@@ -41,6 +41,7 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
     let shared = fixture.join("library");
     let web = fixture.join("web");
     let old_category_temp = fixture.join("old-category-temp");
+    let old_category_incoming = fixture.join("old-category-incoming");
     for directory in [
         &profile,
         &temp,
@@ -48,6 +49,7 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
         &shared,
         &web,
         &old_category_temp,
+        &old_category_incoming,
     ] {
         std::fs::create_dir_all(directory).unwrap();
     }
@@ -79,7 +81,7 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
         "POST",
         "/api/v1/categories",
         Some(json!({
-            "name": "TV", "tempDir": old_category_temp, "destinationDir": shared,
+            "name": "TV", "tempDir": old_category_temp, "destinationDir": old_category_incoming,
         })),
     )
     .await;
@@ -100,13 +102,30 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
         .start_download_job(admitted.job.token, &old_category_temp)
         .unwrap()
         .unwrap();
+    let mut manifest = metadata
+        .download_job_manifest(allocated.token.job_id)
+        .unwrap()
+        .unwrap();
+    manifest.completed = true;
+    manifest.md4_hashset_acquired = true;
+    manifest.verified_ranges = vec![emulebb_metadata::MetadataTransferRange { start: 0, end: 8 }];
+    metadata.upsert_transfer_manifest(&manifest).unwrap();
+    let attempt_id = uuid::Uuid::new_v4();
+    let attempt = metadata
+        .begin_transfer_delivery_attempt(
+            allocated.token,
+            attempt_id,
+            &old_category_incoming.join("Sample.bin"),
+            &old_category_incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp")),
+        )
+        .unwrap();
     assert!(metadata.stop_download_job(allocated.token).unwrap());
     assert_eq!(
         request(
             &app,
             "PATCH",
             "/api/v1/categories/TV",
-            Some(json!({"tempDir": temp}))
+            Some(json!({"tempDir": temp, "destinationDir": shared}))
         )
         .await
         .0,
@@ -138,6 +157,7 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
         (&profile, &["profile"][..]),
         (&temp, &["temp", "categoryTemp"]),
         (&old_category_temp, &["temp"]),
+        (&old_category_incoming, &["incoming"]),
         (&incoming, &["incoming"]),
         (&shared, &["shared", "categoryIncoming"]),
         (&web, &["webUi"]),
@@ -167,6 +187,12 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
         .find(|row| row["path"] == old_path)
         .unwrap();
     assert_eq!(retained["roles"], json!([{"kind": "temp"}]));
+    let old_destination = emulebb_core::normal_path_display(&old_category_incoming);
+    let retained = locations
+        .iter()
+        .find(|row| row["path"] == old_destination)
+        .unwrap();
+    assert_eq!(retained["roles"], json!([{"kind": "incoming"}]));
 
     assert!(
         metadata
@@ -180,12 +206,27 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
     );
     let (status, _, value) = request(&app, "GET", "/api/v1/storage", None).await;
     assert_eq!(status, StatusCode::OK);
+    let locations = value["data"]["locations"].as_array().unwrap();
+    assert!(!locations.iter().any(|row| row["path"] == old_path));
+    assert!(locations.iter().any(|row| row["path"] == old_destination));
+
+    let cleanup = metadata
+        .removed_download_cleanup_snapshot(allocated.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        metadata
+            .settle_recovered_delivery_attempt(cleanup.token, &attempt)
+            .unwrap()
+    );
+    let (status, _, value) = request(&app, "GET", "/api/v1/storage", None).await;
+    assert_eq!(status, StatusCode::OK);
     assert!(
         !value["data"]["locations"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["path"] == old_path)
+            .any(|row| row["path"] == old_destination)
     );
 }
 

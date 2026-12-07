@@ -3,6 +3,7 @@
 use crate::{Category, EmulebbCore, shared_directories::root_descriptors};
 use anyhow::Result;
 use emulebb_ed2k::{disk_space, ed2k_transfer::RetainedRead};
+use emulebb_metadata::MetadataRetainedStoragePaths;
 use std::path::{Path, PathBuf};
 
 pub struct StorageCapacity {
@@ -26,7 +27,7 @@ impl StorageCapacity {
 pub struct StoragePaths {
     pub profile: PathBuf,
     pub temp: PathBuf,
-    pub retained_temp: RetainedRead<Vec<PathBuf>>,
+    pub retained: RetainedRead<MetadataRetainedStoragePaths>,
     pub incoming: PathBuf,
     pub categories: Vec<Category>,
     pub shares: Vec<PathBuf>,
@@ -34,13 +35,16 @@ pub struct StoragePaths {
 
 impl EmulebbCore {
     pub async fn storage_paths(&self) -> Result<StoragePaths> {
-        let retained_temp = self.ed2k_transfers.retained_download_temp_paths().await?;
+        let retained = self
+            .ed2k_transfers
+            .retained_download_storage_paths()
+            .await?;
         let mut categories = self.categories().await?;
         categories.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(StoragePaths {
             profile: self.profile_dir.clone(),
             temp: self.transfer_root.clone(),
-            retained_temp,
+            retained,
             incoming: self.incoming_dir.clone(),
             categories,
             shares: root_descriptors(self)

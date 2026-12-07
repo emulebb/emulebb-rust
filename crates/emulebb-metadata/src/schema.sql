@@ -750,11 +750,13 @@ CREATE TABLE download_delivery_attempts (
     phase TEXT NOT NULL CHECK(phase IN ('prepared', 'staged', 'published')),
     target_path_id INTEGER NOT NULL REFERENCES local_paths(id),
     staging_path_id INTEGER NOT NULL REFERENCES local_paths(id),
+    destination_path_id INTEGER NOT NULL REFERENCES local_paths(id),
     staging_fingerprint BLOB,
     published_fingerprint BLOB,
     created_at_s INTEGER NOT NULL CHECK(created_at_s >= 0),
     updated_at_s INTEGER NOT NULL CHECK(updated_at_s >= 0),
     CHECK(target_path_id != staging_path_id),
+    CHECK(destination_path_id NOT IN (target_path_id, staging_path_id)),
     CHECK(
         (phase = 'prepared' AND staging_fingerprint IS NULL AND published_fingerprint IS NULL)
         OR (phase = 'staged' AND staging_fingerprint IS NOT NULL AND published_fingerprint IS NULL)
@@ -763,7 +765,7 @@ CREATE TABLE download_delivery_attempts (
 ) STRICT;
 
 CREATE TRIGGER download_delivery_attempt_authority_immutable
-BEFORE UPDATE OF job_id,attempt_id,target_path_id,staging_path_id ON download_delivery_attempts
+BEFORE UPDATE OF job_id,attempt_id,target_path_id,staging_path_id,destination_path_id ON download_delivery_attempts
 BEGIN SELECT RAISE(ABORT, 'delivery attempt authority is immutable'); END;
 
 CREATE INDEX download_delivery_attempts_phase_idx ON download_delivery_attempts(phase, job_id);
@@ -1282,6 +1284,7 @@ CREATE INDEX download_jobs_category_id_idx ON download_jobs(category_id);
 CREATE INDEX download_jobs_delivered_path_id_idx ON download_jobs(delivered_path_id);
 CREATE INDEX download_delivery_attempts_target_path_id_idx ON download_delivery_attempts(target_path_id);
 CREATE INDEX download_delivery_attempts_staging_path_id_idx ON download_delivery_attempts(staging_path_id);
+CREATE INDEX download_delivery_attempts_destination_path_id_idx ON download_delivery_attempts(destination_path_id);
 CREATE INDEX download_delivery_tombstones_original_path_id_idx ON download_delivery_tombstones(original_path_id);
 CREATE INDEX download_delivery_tombstones_tombstone_path_id_idx ON download_delivery_tombstones(tombstone_path_id);
 CREATE INDEX kad_keyword_publishes_known_file_id_idx ON kad_keyword_publishes(known_file_id);

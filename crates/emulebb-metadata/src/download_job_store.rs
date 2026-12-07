@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::path::PathBuf;
 
 pub(crate) const MAX_JOB_TEXT_BYTES: usize = 65_536;
 pub(crate) const MAX_JOB_PATH_BYTES: usize = 65_536;
@@ -19,6 +20,19 @@ const RETAINED_TEMP_PATH_NEXT: &str = "SELECT p.id,p.platform,length(p.native_pa
         WHERE selected_temp_path_id > ?1 AND selected_temp_path_id IS NOT NULL
             AND internal_storage_retired = 0
     )";
+
+const RETAINED_DESTINATION_NEXT: &str = "SELECT p.id,p.platform,length(p.native_path),
+    CASE WHEN length(p.native_path)<=?2 THEN p.native_path END
+    FROM local_paths p WHERE p.id=(
+        SELECT min(destination_path_id) FROM download_delivery_attempts
+            INDEXED BY download_delivery_attempts_destination_path_id_idx
+        WHERE destination_path_id > ?1
+    )";
+
+pub struct MetadataRetainedStoragePaths {
+    pub temp: Vec<PathBuf>,
+    pub incoming: Vec<PathBuf>,
+}
 
 pub(crate) fn validate_job_path(path: &std::path::Path) -> Result<()> {
     #[cfg(windows)]
@@ -199,31 +213,37 @@ pub(crate) fn read_job(conn: &Connection, id: JobId) -> Result<Option<DownloadJo
     Ok(conn.query_row(&sql, [id], row_job).optional()?)
 }
 
-impl MetadataStore {
-    /// Registry charge and representation budget for the selected temp roots.
-    pub const RETAINED_TEMP_PATHS_BYTES: usize = JOB_PAGE_BYTES;
+fn read_retained_paths(conn: &Connection, sql: &str, bytes: &mut usize) -> Result<Vec<PathBuf>> {
+    let mut next = conn.prepare_cached(sql)?;
+    let mut result = Vec::new();
+    let mut last = 0i64;
+    // Each index seek skips every owner already represented by the last path.
+    loop {
+        let mut rows = next.query([last, MAX_JOB_PATH_BYTES as i64])?;
+        let Some(row) = rows.next()? else { break };
+        *bytes += bounded_row_bytes(row, &[(2, MAX_JOB_PATH_BYTES, 4)])?;
+        ensure!(
+            *bytes <= MetadataStore::RETAINED_STORAGE_PATHS_BYTES,
+            "retained download storage paths exceed metadata byte allowance"
+        );
+        last = row.get(0)?;
+        result.push(path_from_row(row, 1, 3)?);
+    }
+    Ok(result)
+}
 
-    /// Read the distinct temp roots still owned by unfinished or retiring jobs.
-    pub fn retained_download_temp_paths(&self) -> Result<Vec<std::path::PathBuf>> {
+impl MetadataStore {
+    /// Shared representation and traversal charge for both retained path sets.
+    pub const RETAINED_STORAGE_PATHS_BYTES: usize = JOB_PAGE_BYTES;
+
+    /// Read temp roots and the destinations still owned by delivery journals.
+    pub fn retained_download_storage_paths(&self) -> Result<MetadataRetainedStoragePaths> {
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
-        let mut next = tx.prepare_cached(RETAINED_TEMP_PATH_NEXT)?;
-        let mut result = Vec::new();
-        let mut last = 0i64;
         let mut bytes = 0usize;
-        // Each seek skips every job already represented by the preceding root.
-        loop {
-            let mut rows = next.query([last, MAX_JOB_PATH_BYTES as i64])?;
-            let Some(row) = rows.next()? else { break };
-            bytes += bounded_row_bytes(row, &[(2, MAX_JOB_PATH_BYTES, 4)])?;
-            ensure!(
-                bytes <= Self::RETAINED_TEMP_PATHS_BYTES,
-                "download temp roots exceed metadata byte allowance"
-            );
-            last = row.get(0)?;
-            result.push(path_from_row(row, 1, 3)?);
-        }
-        Ok(result)
+        let temp = read_retained_paths(&tx, RETAINED_TEMP_PATH_NEXT, &mut bytes)?;
+        let incoming = read_retained_paths(&tx, RETAINED_DESTINATION_NEXT, &mut bytes)?;
+        Ok(MetadataRetainedStoragePaths { temp, incoming })
     }
 
     /// Allocate identity and latest pointer together. An unfinished duplicate

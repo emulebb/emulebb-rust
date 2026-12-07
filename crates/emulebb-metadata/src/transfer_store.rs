@@ -101,16 +101,15 @@ impl super::MetadataStore {
         }
         let first_delivery = persisted_delivery.is_none()
             && manifest.delivery_state == MetadataTransferDeliveryState::Delivered;
-        let staging_path_id = if first_delivery {
+        let attempt_paths = if first_delivery {
             // The delivered-state trigger clears this attempt during the update.
             tx.query_row(
-                "SELECT NULLIF(staging_path_id,target_path_id)
+                "SELECT staging_path_id,destination_path_id
                  FROM download_delivery_attempts WHERE job_id=?1",
                 [manifest.token.job_id],
-                |row| row.get::<_, Option<i64>>(0),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .optional()?
-            .flatten()
         } else {
             None
         };
@@ -250,7 +249,14 @@ impl super::MetadataStore {
             )?;
         }
         if first_delivery {
-            reclaim_unowned_journal_path(&tx, manifest.token.job_id, staging_path_id)?;
+            if let Some((staging_path_id, destination_path_id)) = attempt_paths {
+                reclaim_unowned_journal_path(&tx, manifest.token.job_id, Some(staging_path_id))?;
+                reclaim_unowned_journal_path(
+                    &tx,
+                    manifest.token.job_id,
+                    Some(destination_path_id),
+                )?;
+            }
             // WHY: delivery is durable before retirement can run. Record the
             // outcome here so a concurrent removal cannot classify it as cancelled.
             tx.execute(
@@ -837,10 +843,10 @@ impl super::MetadataStore {
             target_path != staging_path,
             "delivery target and staging paths must differ"
         );
-        ensure!(
-            target_path.parent().is_some() && target_path.parent() == staging_path.parent(),
-            "delivery target and staging paths must share one parent directory"
-        );
+        let destination_path = target_path
+            .parent()
+            .filter(|parent| Some(*parent) == staging_path.parent())
+            .context("delivery target and staging paths must share one parent directory")?;
         ensure!(
             staging_path.file_name().is_some_and(|name| {
                 name == std::ffi::OsStr::new(&format!(".emulebb-delivery-{attempt_id}.tmp"))
@@ -883,6 +889,7 @@ impl super::MetadataStore {
         }
         let target_path_id = upsert_local_path(&tx, target_path)?;
         let staging_path_id = upsert_local_path(&tx, staging_path)?;
+        let destination_path_id = upsert_local_path(&tx, destination_path)?;
         ensure!(
             target_path_id != staging_path_id,
             "delivery target and staging paths must have distinct native identities"
@@ -892,15 +899,16 @@ impl super::MetadataStore {
             r#"
             INSERT INTO download_delivery_attempts(
                 job_id, attempt_id, phase, target_path_id, staging_path_id,
-                created_at_s, updated_at_s
+                destination_path_id, created_at_s, updated_at_s
             )
-            VALUES (?1, ?2, 'prepared', ?3, ?4, ?5, ?5)
+            VALUES (?1, ?2, 'prepared', ?3, ?4, ?5, ?6, ?6)
             "#,
             params![
                 job_id,
                 attempt_id.hyphenated().to_string(),
                 target_path_id,
                 staging_path_id,
+                destination_path_id,
                 now,
             ],
         )?;
@@ -1138,15 +1146,16 @@ impl super::MetadataStore {
         let cleared = tx
             .query_row(
                 "DELETE FROM download_delivery_attempts WHERE job_id=?1 AND attempt_id=?2
-                 RETURNING NULLIF(staging_path_id,target_path_id)",
+                 RETURNING staging_path_id,destination_path_id",
                 params![token.job_id, expected.attempt_id.to_string()],
-                |row| row.get::<_, Option<i64>>(0),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .optional()?;
-        let Some(staging_path_id) = cleared else {
+        let Some((staging_path_id, destination_path_id)) = cleared else {
             return Ok(false);
         };
-        reclaim_unowned_journal_path(&tx, token.job_id, staging_path_id)?;
+        reclaim_unowned_journal_path(&tx, token.job_id, Some(staging_path_id))?;
+        reclaim_unowned_journal_path(&tx, token.job_id, Some(destination_path_id))?;
         tx.commit()?;
         Ok(true)
     }
