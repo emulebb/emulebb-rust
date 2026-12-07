@@ -193,19 +193,25 @@ async fn capabilities_returns_contract_version_and_capability_list() {
 
 #[tokio::test]
 async fn settings_surface_describes_settings_fields_and_section_resources() {
-    let response = test_router()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/settings/surface")
-                .header("X-API-Key", "secret")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let app = test_router();
+    let request = || {
+        Request::builder()
+            .uri("/api/v1/settings/surface")
+            .header("X-API-Key", "secret")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let repeated = app.oneshot(request()).await.unwrap();
+    assert_eq!(repeated.status(), StatusCode::OK);
+    let repeated = to_bytes(repeated.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ptr(), repeated.as_ptr());
+
     let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["meta"], serde_json::json!({"apiVersion":"v1"}));
     let fields = value["data"]["fields"].as_array().unwrap();
     assert_eq!(
         fields.len(),

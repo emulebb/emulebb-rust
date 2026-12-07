@@ -9,6 +9,7 @@ use axum::{
 use emulebb_core::SettingsMutationError;
 use emulebb_settings::product::{SettingsError, SettingsPatch};
 use serde_json::json;
+use std::sync::LazyLock;
 
 fn invalid(error: &SettingsError) -> Response {
     let (status, code) = if *error == SettingsError::DocumentTooLarge {
@@ -53,7 +54,21 @@ pub(crate) async fn settings(State(state): State<RestState>) -> Response {
     }
 }
 pub(crate) async fn settings_surface() -> Response {
-    super::resource::item(StatusCode::OK, emulebb_settings::settings_surface())
+    // Only compiled defaults and schemas are present. Every response can share
+    // the same immutable bytes, including while another client holds a frame.
+    static BODY: LazyLock<Result<Bytes, serde_json::Error>> = LazyLock::new(|| {
+        let document = super::resource::item_document(emulebb_settings::settings_surface());
+        serde_json::to_vec(&document).map(Bytes::from)
+    });
+    match BODY.as_ref() {
+        Ok(bytes) => super::resource::wire_json(bytes.clone()),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::InternalError,
+            "Could not encode the settings surface.",
+        )
+        .into_response(),
+    }
 }
 pub(crate) async fn update_settings(State(state): State<RestState>, body: Bytes) -> Response {
     let patch = match SettingsPatch::from_json(&body) {
