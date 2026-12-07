@@ -887,6 +887,16 @@ CREATE TABLE peer_credits (
     last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE upload_wait_observations (
+    user_hash BLOB PRIMARY KEY NOT NULL REFERENCES peer_credits(user_hash) ON DELETE CASCADE,
+    known_file_id INTEGER NOT NULL REFERENCES known_files(id) ON DELETE CASCADE,
+    secure_ident_public_key BLOB NOT NULL CHECK(length(secure_ident_public_key) BETWEEN 1 AND 80),
+    elapsed_wait_s INTEGER NOT NULL CHECK(elapsed_wait_s BETWEEN 0 AND 4294967295),
+    last_tcp_reask_at_s INTEGER NOT NULL CHECK(last_tcp_reask_at_s >= 0)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX upload_wait_observations_by_file ON upload_wait_observations(known_file_id);
+
 CREATE TABLE download_job_sources (
     id INTEGER PRIMARY KEY,
     job_id INTEGER NOT NULL REFERENCES download_jobs(id) ON DELETE CASCADE,

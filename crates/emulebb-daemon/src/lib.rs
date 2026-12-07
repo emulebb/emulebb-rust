@@ -600,7 +600,17 @@ async fn graceful_teardown(core: &Arc<EmulebbCore>) -> Result<()> {
     let admission = core.stop_persistence_admission();
     let monitor = core.stop_shared_directory_monitor().await;
     let result = teardown_sequence(
-        async { core.finish_kad_persistence().await },
+        async {
+            let upload = core
+                .finish_upload_wait_checkpoint()
+                .await
+                .context("failed to persist final upload wait observations");
+            let kad = core
+                .finish_kad_persistence()
+                .await
+                .context("failed to persist final Kad state");
+            upload.and(kad)
+        },
         async { core.disconnect_ed2k_after_persistence().await.map(|_| ()) },
         SHUTDOWN_TEARDOWN_TIMEOUT,
     )
@@ -613,7 +623,7 @@ async fn teardown_sequence(
     cleanup: impl std::future::Future<Output = Result<()>>,
     deadline: Duration,
 ) -> Result<()> {
-    let snapshot = snapshot.await.context("failed to persist final Kad state");
+    let snapshot = snapshot.await;
     let cleanup = match tokio::time::timeout(deadline, cleanup).await {
         Ok(result) => result,
         Err(_) => {

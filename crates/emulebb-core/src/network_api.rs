@@ -1416,6 +1416,11 @@ impl EmulebbCore {
         publish_result
     }
 
+    /// Finish the upload queue snapshot before daemon network teardown.
+    pub async fn finish_upload_wait_checkpoint(&self) -> Result<()> {
+        self.ed2k_transfers.finish_upload_wait_checkpoint().await
+    }
+
     /// Finish the final Kad snapshot while its source runtime is still owned.
     pub async fn finish_kad_persistence(&self) -> Result<()> {
         let mut runtime = self.ed2k_runtime.lock().await;

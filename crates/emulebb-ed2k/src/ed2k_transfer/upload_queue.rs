@@ -11,7 +11,10 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
-use super::upload_cooldown::{CooldownBan, UploadCooldownTracker};
+use super::{
+    upload::Ed2kUploadTcpAsk,
+    upload_cooldown::{CooldownBan, UploadCooldownTracker},
+};
 use crate::ban_store::BanStore;
 
 const DEFAULT_FILE_PRIORITY_SCORE: i128 = 7;
@@ -587,6 +590,11 @@ struct Ed2kUploadSessionEntry {
     cancel: CancellationToken,
     activity: Arc<Ed2kUploadLeaseActivity>,
     queued_at: Instant,
+    wait_before_grant: Duration,
+    /// The current file/identity can have a shorter wait than the live queue
+    /// entry, which retains its local age when a peer changes files.
+    file_wait_started_at: Instant,
+    waiting_evidence: Option<WaitingCheckpointEvidence>,
     last_activity: Instant,
     last_request_at: Option<Instant>,
     observed_wire_progress_bytes: u64,
@@ -624,6 +632,15 @@ struct Ed2kUploadSessionEntry {
     rate_meter: WindowedRateMeter,
     requester_part_status: Option<Vec<bool>>,
     requester_complete_source_count: Option<u16>,
+}
+
+impl Ed2kUploadSessionEntry {
+    fn start_granted_stint(&mut self, now: Instant) {
+        self.wait_before_grant = self.waiting_age_at(now);
+        self.phase = Ed2kUploadSessionPhase::Granted;
+        self.queued_at = now;
+        self.reset_wait_evidence(now);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -685,6 +702,7 @@ pub(super) struct Ed2kUploadQueueState {
     shared_catalog: Option<std::sync::Weak<tokio::sync::RwLock<super::IndexedSharedCatalog>>>,
     sessions: HashMap<Ed2kUploadSessionKey, Ed2kUploadSessionEntry>,
     waiting_order: Vec<Ed2kUploadSessionKey>,
+    wait_checkpoints: UploadWaitCheckpointState,
     /// Slots granted to waiters with no live connection, awaiting the
     /// promote-connect driver's outbound connect + OP_ACCEPTUPLOADREQ (master
     /// AddUpNextClient connect-out, UploadQueue.cpp:327-361).
@@ -719,6 +737,7 @@ impl Ed2kUploadQueueState {
             shared_catalog: None,
             sessions: HashMap::new(),
             waiting_order: Vec::new(),
+            wait_checkpoints: UploadWaitCheckpointState::default(),
             pending_promotions: Vec::new(),
             next_waiting_sequence: 1,
             next_promotion_generation: 1,
@@ -820,6 +839,7 @@ impl Ed2kUploadQueueState {
             all_time_upload_ratio_permille,
             file_size,
             0,
+            None,
         )
     }
 
@@ -837,6 +857,7 @@ impl Ed2kUploadQueueState {
         all_time_upload_ratio_permille: i128,
         file_size: u64,
         live_same_ip_connections: usize,
+        tcp_ask: Option<Ed2kUploadTcpAsk>,
     ) -> Ed2kUploadSessionStatus {
         self.reap_expired_sessions(now);
         // Banned-peer admission gate (master `AddClientToQueue`, UploadQueue.cpp:1854
@@ -904,6 +925,12 @@ impl Ed2kUploadQueueState {
                 } else if session.phase == Ed2kUploadSessionPhase::Waiting {
                     self.waiting_order.retain(|queued| queued != &existing_key);
                 }
+                if existing_key.file_hash != key.file_hash
+                    || existing_key.peer.user_hash != key.peer.user_hash
+                    || (existing_key.peer.ident_verified && !key.peer.ident_verified)
+                {
+                    session.reset_wait_evidence(wait_origin(now, tcp_ask.as_ref()));
+                }
                 if existing_key.file_hash != key.file_hash {
                     session
                         .activity
@@ -924,8 +951,7 @@ impl Ed2kUploadQueueState {
                     if consume_callback_entitlement {
                         session.callback_promotion = None;
                         session.callback_promotion_suppressed = false;
-                        session.phase = Ed2kUploadSessionPhase::Granted;
-                        session.queued_at = now;
+                        session.start_granted_stint(now);
                         session.last_request_at = None;
                         session.accumulated_slow_upload = Duration::ZERO;
                         session.accumulated_zero_upload = Duration::ZERO;
@@ -946,6 +972,7 @@ impl Ed2kUploadQueueState {
                 session.score_modifiers = score_modifiers;
                 session.file_size = file_size;
                 self.sessions.insert(key.clone(), session);
+                self.observe_authenticated_tcp_ask(&key, tcp_ask, now);
                 return self.status_for_key(&key, now);
             }
         }
@@ -1017,6 +1044,9 @@ impl Ed2kUploadQueueState {
                 cancel: CancellationToken::new(),
                 activity: Arc::new(Ed2kUploadLeaseActivity::default()),
                 queued_at: now,
+                wait_before_grant: Duration::ZERO,
+                file_wait_started_at: wait_origin(now, tcp_ask.as_ref()),
+                waiting_evidence: None,
                 last_activity: now,
                 last_request_at: None,
                 observed_wire_progress_bytes: 0,
@@ -1038,6 +1068,7 @@ impl Ed2kUploadQueueState {
                 requester_complete_source_count: None,
             },
         );
+        self.observe_authenticated_tcp_ask(&key, tcp_ask, now);
         // Stamp the slot-open pacing clock on the inline grant, mirroring the
         // oracle stamping `m_nLastStartUpload` on every slot open
         // (UploadQueue.cpp:370): a fresh grant paces the next slot open.
@@ -1136,12 +1167,15 @@ impl Ed2kUploadQueueState {
         credit_score_permille: i128,
         all_time_upload_ratio_permille: i128,
         file_size: u64,
+        tcp_ask: Option<Ed2kUploadTcpAsk>,
     ) -> Ed2kUploadSessionStatus {
         self.reap_expired_sessions(now);
         let Some(current) = self.sessions.get(&handle.key) else {
             return Ed2kUploadSessionStatus::Stale;
         };
-        if current.connection_id != handle.connection_id {
+        if current.connection_id != handle.connection_id
+            || (tcp_ask.is_some() && !Arc::ptr_eq(&current.activity, &handle.activity))
+        {
             return Ed2kUploadSessionStatus::Stale;
         }
 
@@ -1172,6 +1206,11 @@ impl Ed2kUploadQueueState {
         let Some(mut session) = self.sessions.remove(&old_key) else {
             return Ed2kUploadSessionStatus::Stale;
         };
+        if old_key.peer.user_hash != peer.user_hash
+            || (old_key.peer.ident_verified && !peer.ident_verified)
+        {
+            session.reset_wait_evidence(now);
+        }
         let low_id = peer.client_id.is_some_and(is_low_id_client_id);
         session.file_priority_score = file_priority_score;
         session.credit_score_permille = credit_score_permille;
@@ -1194,6 +1233,7 @@ impl Ed2kUploadQueueState {
         }
         self.sessions.insert(new_key.clone(), session);
         handle.key = new_key.clone();
+        self.observe_authenticated_tcp_ask(&new_key, tcp_ask, now);
         self.status_for_key(&new_key, now)
     }
 
@@ -1796,12 +1836,11 @@ impl Ed2kUploadQueueState {
         self.pending_promotions
             .retain(|pending| pending != &old_key);
 
-        session.phase = Ed2kUploadSessionPhase::Granted;
+        session.start_granted_stint(now);
         session.connection_id = connection_id;
         session.connected = true;
         session.callback_promotion_suppressed = false;
         session.promotion_deadline = None;
-        session.queued_at = now;
         session.last_activity = now;
         session.last_request_at = None;
         session.accumulated_slow_upload = Duration::ZERO;
@@ -1946,6 +1985,12 @@ impl Ed2kUploadQueueState {
         queue_rank: Option<u16>,
         include_part_status: bool,
     ) -> Ed2kUploadQueueSnapshotEntry {
+        let reported_wait = match session.phase {
+            Ed2kUploadSessionPhase::Waiting => session.waiting_age_at(now),
+            Ed2kUploadSessionPhase::Granted | Ed2kUploadSessionPhase::Uploading => {
+                session.wait_before_grant
+            }
+        };
         Ed2kUploadQueueSnapshotEntry {
             id: session.public_id,
             ip: key.peer.ip,
@@ -1961,16 +2006,8 @@ impl Ed2kUploadQueueState {
             phase: phase_snapshot(session.phase),
             queue_rank,
             management_rank: None,
-            wait_time_ms: now
-                .saturating_duration_since(session.queued_at)
-                .as_millis()
-                .try_into()
-                .unwrap_or(u64::MAX),
-            wait_duration_seconds: session
-                .upload_started_at
-                .unwrap_or(now)
-                .saturating_duration_since(session.queued_at)
-                .as_secs(),
+            wait_time_ms: reported_wait.as_millis().try_into().unwrap_or(u64::MAX),
+            wait_duration_seconds: reported_wait.as_secs(),
             upload_duration_seconds: session
                 .upload_started_at
                 .map(|started| now.saturating_duration_since(started).as_secs()),
@@ -2468,6 +2505,7 @@ impl Ed2kUploadQueueState {
                     .store(false, Ordering::Relaxed);
                 session.promotion_deadline = None;
                 session.queued_at = now;
+                session.reset_wait_evidence(now);
                 session.last_activity = now;
                 session.last_request_at = None;
                 session.upload_started_at = None;
@@ -2783,7 +2821,6 @@ impl Ed2kUploadQueueState {
                 promotion.cancel.cancel();
             }
             next_session.callback_promotion_suppressed = false;
-            next_session.phase = Ed2kUploadSessionPhase::Granted;
             next_session.promotion_deadline = None;
             next_session.last_activity = now;
             // Fresh granted window on promotion: without this a waiter promoted long
@@ -2791,7 +2828,7 @@ impl Ed2kUploadQueueState {
             // (which keys off queued_at), which — now that a recycled peer is demoted
             // back to the queue rather than dropped — would thrash promote/recycle
             // between the two peers.
-            next_session.queued_at = now;
+            next_session.start_granted_stint(now);
             next_session.last_request_at = None;
             next_session.accumulated_slow_upload = Duration::ZERO;
             next_session.accumulated_zero_upload = Duration::ZERO;
@@ -2920,6 +2957,22 @@ impl Ed2kUploadQueueState {
         key: &Ed2kUploadSessionKey,
         allow_detached_low_id: bool,
     ) -> bool {
+        if !self.catalog_allows_waiting_file(key) {
+            return false;
+        }
+        let Some(session) = self.sessions.get(key) else {
+            return false;
+        };
+        if session.connected {
+            return true;
+        }
+        if session.callback_promotion.is_some() || session.callback_promotion_suppressed {
+            return false;
+        }
+        allow_detached_low_id || !key.peer.client_id.is_some_and(is_low_id_client_id)
+    }
+
+    fn catalog_allows_waiting_file(&self, key: &Ed2kUploadSessionKey) -> bool {
         if let Some(catalog) = &self.shared_catalog {
             let Some(catalog) = catalog.upgrade() else {
                 return false;
@@ -2943,16 +2996,7 @@ impl Ed2kUploadQueueState {
                 return false;
             }
         }
-        let Some(session) = self.sessions.get(key) else {
-            return false;
-        };
-        if session.connected {
-            return true;
-        }
-        if session.callback_promotion.is_some() || session.callback_promotion_suppressed {
-            return false;
-        }
-        allow_detached_low_id || !key.peer.client_id.is_some_and(is_low_id_client_id)
+        true
     }
 
     /// Whether a base upload slot would idle behind an all-cooled waiting queue,
@@ -2987,7 +3031,7 @@ impl Ed2kUploadQueueState {
     ) -> i128 {
         let low_id = key.peer.client_id.is_some_and(is_low_id_client_id);
         score::waiting_score(score::UploadScoreInputs {
-            waiting_seconds: now.saturating_duration_since(session.queued_at).as_secs() as i128,
+            waiting_seconds: session.waiting_age_at(now).as_secs() as i128,
             // Master friend-slot fast path excludes LowID; the friend-slot bonus
             // is added by the score function, the zeroing modifiers take priority.
             friend_slot: key.peer.friend_slot && !low_id,
@@ -3329,11 +3373,13 @@ pub use page::{Ed2kUploadQueuePage, Ed2kUploadQueuePageError};
 mod helpers;
 mod rate_meter;
 mod score;
+mod wait_checkpoint;
 pub(crate) use helpers::is_low_id_client_id;
 pub(super) use helpers::{credit_score_permille, upload_priority_score};
 use helpers::{phase_snapshot, upload_snapshot_sort_key, upload_speed_bytes_per_sec};
 use rate_meter::{AGGREGATE_RATE_WINDOW, PER_SLOT_RATE_WINDOW, WindowedRateMeter};
 use score::UploadScoreModifiers;
+use wait_checkpoint::{UploadWaitCheckpointState, WaitingCheckpointEvidence, wait_origin};
 
 /// Construct a minimal default upload peer identity for the score module's unit
 /// tests (all flags false / zero, no LowID).

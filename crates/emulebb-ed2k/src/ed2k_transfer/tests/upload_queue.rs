@@ -1,16 +1,136 @@
 use emulebb_kad_proto::Ed2kHash;
-use emulebb_metadata::MetadataStore;
+use emulebb_metadata::{
+    MetadataIndexedFile, MetadataIndexedFileOrigin, MetadataStore, MetadataUploadWaitObservation,
+};
 
 use crate::{
     config::{Ed2kRuntimeConfig, Ed2kUploadQueueRuntimeConfig},
     ed2k_transfer::{
         Ed2kTransferRuntime, Ed2kUploadPendingPromotion, Ed2kUploadRangeAdmission,
-        Ed2kUploadSessionPhaseSnapshot, Ed2kUploadSessionStatus,
+        Ed2kUploadSessionPhaseSnapshot, Ed2kUploadSessionStatus, Ed2kUploadTcpAsk,
     },
     paths::unique_test_dir,
 };
 
 use super::upload_queue_support::{one_slot_config, upload_peer};
+
+#[tokio::test]
+async fn upload_queue_recovers_wait_only_after_a_new_tcp_ask_from_a_fresh_runtime() {
+    let hash = Ed2kHash::from_bytes([0x39; 16]);
+    let returning = upload_peer(2, 0x42, 0x0A00_0042);
+    let user_hash = returning.user_hash.unwrap();
+    let key = vec![0x42; 8];
+    for graceful in [false, true] {
+        let root = unique_test_dir("ed2k-upload-queue-wait-checkpoint");
+        let path = root.join("metadata.sqlite");
+        let mut metadata = MetadataStore::open(&path).unwrap();
+        metadata
+            .upsert_indexed_file(
+                &MetadataIndexedFile {
+                    ed2k_hash: hash.to_string(),
+                    name: "Waiting file".into(),
+                    size_bytes: 1024,
+                    content_type: String::new(),
+                    availability_score: 0,
+                },
+                MetadataIndexedFileOrigin::LocalShare,
+            )
+            .unwrap();
+        metadata
+            .pin_verified_secure_ident(&hex::encode(user_hash), &key)
+            .unwrap();
+        let initial_ask = Ed2kUploadTcpAsk::new(Some(key.clone()));
+        metadata
+            .replace_upload_wait_observations(&[MetadataUploadWaitObservation {
+                user_hash,
+                file_hash: hash.0,
+                secure_ident_public_key: key.clone(),
+                elapsed_wait_s: 75,
+                last_tcp_reask_at_s: initial_ask.requested_at_s,
+            }])
+            .unwrap();
+
+        let runtime = Ed2kTransferRuntime::load_or_create_with_metadata_and_upload_queue(
+            &root,
+            metadata.clone(),
+            one_slot_config(),
+            0,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(runtime.upload_queue_snapshot().await.is_empty());
+        super::super::test_support::seed_upload_queue_catalog(&runtime, &[hash]).await;
+        let (active, status) = runtime
+            .begin_upload_session(upload_peer(1, 0x41, 0x0A00_0041), &hash)
+            .await;
+        assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+        let (_, status) = runtime
+            .begin_tcp_upload_session(
+                returning.clone(),
+                &hash,
+                None,
+                Ed2kUploadTcpAsk::new(Some(key.clone())),
+            )
+            .await;
+        assert_eq!(status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+        assert!(runtime.upload_queue_snapshot().await.iter().any(|entry| {
+            entry.user_hash == Some(user_hash) && entry.wait_duration_seconds >= 75
+        }));
+
+        if graceful {
+            runtime.finish_upload_wait_checkpoint().await.unwrap();
+        } else {
+            runtime.maintain_upload_queue().await;
+            drop(runtime.upload_wait_checkpoint_writer.lock().await);
+        }
+        // An active socket closing can now promote the waiter. The last durable
+        // snapshot still contains the wait age and carries no grant.
+        runtime.release_upload_session(&active).await;
+        assert!(runtime.upload_queue_snapshot().await.iter().any(|entry| {
+            entry.user_hash == Some(user_hash)
+                && entry.phase == Ed2kUploadSessionPhaseSnapshot::Granted
+                && entry.wait_duration_seconds >= 75
+        }));
+        if graceful {
+            runtime.maintain_upload_queue().await;
+            drop(runtime.upload_wait_checkpoint_writer.lock().await);
+        }
+        let now_s = Ed2kUploadTcpAsk::new(None).requested_at_s;
+        let checkpoint = metadata.load_upload_wait_observations(now_s, 30).unwrap();
+        assert_eq!(checkpoint.len(), 1);
+        assert!(checkpoint[0].elapsed_wait_s >= 75);
+        drop(runtime);
+        drop(metadata);
+
+        let reopened = Ed2kTransferRuntime::load_or_create_with_metadata_and_upload_queue(
+            &root,
+            MetadataStore::open(&path).unwrap(),
+            one_slot_config(),
+            0,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(reopened.upload_queue_snapshot().await.is_empty());
+        super::super::test_support::seed_upload_queue_catalog(&reopened, &[hash]).await;
+        let (_, status) = reopened
+            .begin_upload_session(upload_peer(1, 0x41, 0x0A00_0041), &hash)
+            .await;
+        assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+        let (_, status) = reopened
+            .begin_tcp_upload_session(
+                returning.clone(),
+                &hash,
+                None,
+                Ed2kUploadTcpAsk::new(Some(key.clone())),
+            )
+            .await;
+        assert_eq!(status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+        assert!(reopened.upload_queue_snapshot().await.iter().any(|entry| {
+            entry.user_hash == Some(user_hash)
+                && entry.wait_duration_seconds >= u64::from(checkpoint[0].elapsed_wait_s)
+        }));
+    }
+}
 
 #[tokio::test]
 async fn upload_queue_uses_configured_active_slot_limit_on_startup() {

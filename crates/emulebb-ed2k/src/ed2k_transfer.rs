@@ -175,6 +175,7 @@ pub use reask_reciprocity::{
     DiagnosticClientUdpQueuePressureReceipt,
 };
 use source_exchange::SourceExchangeState;
+pub(crate) use upload::Ed2kUploadTcpAsk;
 use upload_queue::Ed2kUploadQueueState;
 pub(crate) use upload_queue::is_low_id_client_id;
 pub(crate) use upload_queue::{
@@ -434,6 +435,7 @@ pub struct Ed2kTransferRuntime {
     /// ledger (secure-ident wipe, absolute totals seed) — see `credit_ledger`.
     credit_flush_gate: Arc<parking_lot::Mutex<()>>,
     upload_queue: Arc<Mutex<Ed2kUploadQueueState>>,
+    upload_wait_checkpoint_writer: Arc<Mutex<upload::UploadWaitCheckpointWriter>>,
     #[cfg(feature = "packet-diagnostics")]
     client_udp_queue_pressure:
         Arc<StdMutex<reask_reciprocity::DiagnosticClientUdpQueuePressureState>>,
@@ -941,6 +943,7 @@ impl Ed2kTransferRuntime {
         // (RUST-PAR-020 U-GAP3, mirroring `client->Ban(...)`, UploadQueue.cpp:1640).
         let ban_store = Arc::new(crate::ban_store::BanStore::new());
         let mut upload_queue_state = Ed2kUploadQueueState::new(upload_queue_config);
+        upload_queue_state.hydrate_upload_wait_observations(&metadata, upload::unix_time_s())?;
         let peer_browse = crate::ed2k_tcp::PeerBrowseRegistry::with_store(
             metadata.clone(),
             Arc::clone(&ban_store),
@@ -997,6 +1000,9 @@ impl Ed2kTransferRuntime {
             parked_credit,
             credit_flush_gate: Arc::new(parking_lot::Mutex::new(())),
             upload_queue: Arc::new(Mutex::new(upload_queue_state)),
+            upload_wait_checkpoint_writer: Arc::new(Mutex::new(
+                upload::UploadWaitCheckpointWriter::default(),
+            )),
             #[cfg(feature = "packet-diagnostics")]
             client_udp_queue_pressure: Arc::new(StdMutex::new(
                 reask_reciprocity::DiagnosticClientUdpQueuePressureState::default(),

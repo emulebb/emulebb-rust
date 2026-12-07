@@ -976,6 +976,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             (OP_EDONKEYPROT, OP_STARTUPLOADREQ) => {
                 let requested =
                     decode_exact_file_hash_payload(&packet.payload, "OP_STARTUPLOADREQ")?;
+                upload_queue.clear_pending_tcp_ask();
                 requested_file_hash = Some(requested);
                 if transfer_runtime.local_servable_entry(&requested).await?.is_some() {
                     let mut peer_identity = peer_upload_identity.clone();
@@ -988,7 +989,12 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     // `None` where the oracle is silent (rejected admission /
                     // waiting rank toward a plain-eDonkey peer).
                     if let Some(reply) = upload_queue
-                        .start_upload_reply(transfer_runtime, peer_identity, &requested)
+                        .start_upload_reply(
+                            transfer_runtime,
+                            peer_identity,
+                            &requested,
+                            peer_secure_ident.verified_browse_key(),
+                        )
                         .await
                     {
                         transport
@@ -1251,9 +1257,18 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     transfer_runtime,
                     &packet.payload,
                 ).await;
-                let _ = upload_queue
-                    .refresh_peer_state(transfer_runtime, &peer_upload_identity)
-                    .await;
+                if !upload_queue
+                    .complete_pending_tcp_ask(
+                        transfer_runtime,
+                        peer_upload_identity.clone(),
+                        peer_secure_ident.verified_browse_key(),
+                    )
+                    .await
+                {
+                    let _ = upload_queue
+                        .refresh_peer_state(transfer_runtime, &peer_upload_identity)
+                        .await;
+                }
             }
             (OP_EMULEPROT, OP_PUBLICIP_REQ) => {
                 debug!(

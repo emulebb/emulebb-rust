@@ -696,7 +696,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     .handle_packet(
                         transfer_runtime,
                         upload_context,
-                        session_state.peer_secure_ident.peer_ident_verified,
+                        &session_state.peer_secure_ident,
                         transport,
                         peer_addr,
                         &packet,
@@ -1016,6 +1016,15 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         transfer_runtime,
                         &packet.payload,
                     ).await;
+                    if let Some(upload_facet) = upload_facet.as_deref_mut() {
+                        upload_facet
+                            .complete_pending_tcp_ask(
+                                transfer_runtime,
+                                upload_context,
+                                &session_state.peer_secure_ident,
+                            )
+                            .await;
+                    }
                 }
                 (OP_EMULEPROT, OP_PUBLICIP_REQ) => {
                     if let std::net::IpAddr::V4(peer_ip) = peer_addr.ip() {

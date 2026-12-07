@@ -1300,7 +1300,9 @@ mod tests {
                     pending_observation: true,
                 });
             }
-            let _reply = queue.start_upload_reply(&runtime, identity, &hash).await;
+            let _reply = queue
+                .start_upload_reply(&runtime, identity, &hash, None)
+                .await;
             assert!(queue.is_attached());
             if marker == 0x23 {
                 queue.release(&runtime).await;
