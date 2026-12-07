@@ -873,25 +873,11 @@ async fn run_inner(
         let connect_core = Arc::clone(&core);
         let mut connect_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
-                () = connect_core.wait_for_p2p_stop(initial_generation) => return,
-                () = connect_core.wait_for_vpn_guard_startup() => {}
-            }
             // Bootstrap waits for REST readiness and an admitted P2P route.
-            tokio::select! {
-                biased;
-                _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
-                () = connect_core.wait_for_p2p_stop(initial_generation) => return,
-                () = async {
-                    if let Err(error) = discovery_bootstrap::seed_empty_discovery(&connect_core).await {
-                        warn!(%error, "server discovery initialization unavailable");
-                    }
-                    if let Err(error) = discovery_bootstrap::seed_pending_kad(&connect_core).await {
-                        warn!(%error, "Kad discovery initialization unavailable; retrying next launch");
-                    }
-                } => {}
+            if !discovery_bootstrap::initialize_discovery(
+                &connect_core, initial_generation, &mut connect_shutdown,
+            ).await {
+                return;
             }
             let settings = match connect_core.effective_settings().await {
                 Ok(settings) => settings,
@@ -970,14 +956,24 @@ async fn retry_automatic_after_route_loss(
     stop_generation: u64,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Option<Result<NetworkStatus>> {
-    tokio::select! {
-        biased;
-        _ = shutdown.wait_for(|stopping| *stopping) => return None,
-        () = core.wait_for_p2p_stop(stop_generation) => return None,
-        () = core.wait_for_vpn_guard_startup() => {}
+    if !wait_for_automatic_p2p_route(core, stop_generation, shutdown).await {
+        return None;
     }
     // Core finishes its NAT retirement barrier if this attach is revoked.
     Some(core.retry_auto_connect_ed2k(stop_generation).await)
+}
+
+async fn wait_for_automatic_p2p_route(
+    core: &EmulebbCore,
+    stop_generation: u64,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopping| *stopping) => false,
+        () = core.wait_for_p2p_stop(stop_generation) => false,
+        () = core.wait_for_vpn_guard_startup() => true,
+    }
 }
 
 async fn connect_to_most_popular_server(core: &EmulebbCore) {

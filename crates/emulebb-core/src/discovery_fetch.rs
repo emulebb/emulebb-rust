@@ -8,6 +8,24 @@ use reqwest::{Client, ClientBuilder, Url, redirect::Policy};
 pub const SERVER_MET_MAX_BYTES: usize = 8 * 1024;
 pub const NODES_DAT_MAX_BYTES: usize = 8 * 1024;
 
+/// A configured P2P route is unavailable or the fetch's admission was revoked.
+#[derive(Debug)]
+pub enum DiscoveryRouteInterrupted {
+    Unavailable(&'static str),
+    Revoked,
+}
+
+impl std::fmt::Display for DiscoveryRouteInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable(reason) => reason,
+            Self::Revoked => "discovery route was revoked",
+        })
+    }
+}
+
+impl std::error::Error for DiscoveryRouteInterrupted {}
+
 /// Scheme contract for an operator-selected import or automatic trusted bootstrap.
 #[derive(Clone, Copy)]
 pub enum DiscoveryUrlPolicy {
@@ -135,7 +153,7 @@ impl crate::EmulebbCore {
             .as_ref()
             .map(|_| self.standalone_p2p_egress("discovery fetch"))
             .transpose()
-            .map_err(anyhow::Error::msg)?;
+            .map_err(DiscoveryRouteInterrupted::Unavailable)?;
         if egress.is_none() {
             let state = self.state.lock().await;
             let settings = state.settings.values();
@@ -172,7 +190,7 @@ impl crate::EmulebbCore {
         if let Some((_, cancel)) = egress {
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => bail!("discovery route was revoked"),
+                () = cancel.cancelled() => bail!(DiscoveryRouteInterrupted::Revoked),
                 result = fetch_discovery_bytes(&client, url, max_bytes, budget, policy) => result,
             }
         } else {

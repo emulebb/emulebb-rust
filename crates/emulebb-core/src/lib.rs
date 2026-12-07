@@ -13,8 +13,8 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 pub use discovery_fetch::{
-    DiscoveryUrlPolicy, NODES_DAT_MAX_BYTES, SERVER_MET_MAX_BYTES, discovery_client_builder,
-    fetch_discovery_bytes,
+    DiscoveryRouteInterrupted, DiscoveryUrlPolicy, NODES_DAT_MAX_BYTES, SERVER_MET_MAX_BYTES,
+    discovery_client_builder, fetch_discovery_bytes,
 };
 #[cfg(test)]
 use emulebb_ed2k::config::Ed2kUploadQueueRuntimeConfig;

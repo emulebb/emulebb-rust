@@ -103,24 +103,37 @@ async fn selected_discovery_rejects_a_hostname_without_a_bound_resolver() {
 }
 
 #[tokio::test]
-async fn cancellation_closes_the_owned_http_connection() {
-    let binding = selected_loopback();
+async fn route_readmission_keeps_the_revoked_discovery_connection_closed() {
+    let root = crate::unique_runtime_dir("discovery-route-readmission");
+    let id = emulebb_ed2k::detect_interfaces()
+        .unwrap()
+        .into_iter()
+        .find(|interface| interface.owns_ipv4(Ipv4Addr::LOCALHOST))
+        .unwrap()
+        .routing_id
+        .unwrap();
+    let binding = EgressBinding::new(Ipv4Addr::LOCALHOST, EgressRoute::AdmittedInterface(id));
+    let mut network =
+        crate::tests::test_network_config_with_store(&root, Default::default(), Default::default());
+    network.bind_ip = binding.address;
+    network.p2p_bind_ip = Some(binding.address);
+    network.egress_route = binding.route.clone();
+    let core = crate::EmulebbCore::new_with_network(
+        "test",
+        emulebb_index::FileIndex::in_memory().unwrap(),
+        &root,
+        Some(network),
+    )
+    .unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let url = format!("http://{}/pending", listener.local_addr().unwrap());
-    let cancel = CancellationToken::new();
-    let fetch = fetch_bound_discovery_bytes(
-        &url,
-        8,
-        TIMEOUT,
-        DiscoveryUrlPolicy::OperatorImport,
-        &binding,
-        None,
-        &cancel,
-    );
+    let fetch =
+        core.fetch_p2p_discovery_bytes(&url, 8, TIMEOUT, DiscoveryUrlPolicy::OperatorImport);
     let observe_close = async {
         let (mut stream, _) = listener.accept().await.unwrap();
         read_request(&mut stream).await;
-        cancel.cancel();
+        core.publish_p2p_binding(None, None, false);
+        core.publish_p2p_binding(Some(binding), None, false);
         let mut tail = Vec::new();
         if let Err(error) = stream.read_to_end(&mut tail).await {
             assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
@@ -128,12 +141,13 @@ async fn cancellation_closes_the_owned_http_connection() {
     };
     let (result, observed) = tokio::join!(fetch, tokio::time::timeout(TIMEOUT, observe_close));
     observed.unwrap();
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("route was revoked")
-    );
+    let error = result.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<DiscoveryRouteInterrupted>(),
+        Some(DiscoveryRouteInterrupted::Revoked)
+    ));
+    assert_eq!(error.to_string(), "discovery route was revoked");
+    assert!(core.admitted_ed2k_network().is_some());
 }
 
 #[tokio::test]
