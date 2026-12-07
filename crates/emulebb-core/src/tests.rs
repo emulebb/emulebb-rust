@@ -20,10 +20,7 @@ fn test_index_with_settings(index: FileIndex, values: serde_json::Value) -> File
     index
 }
 
-async fn update_test_settings(
-    core: &EmulebbCore,
-    values: serde_json::Value,
-) -> LibraryReply<SettingsSnapshot> {
+async fn update_test_settings(core: &EmulebbCore, values: serde_json::Value) -> SettingsWriteReply {
     let revision = core.settings().await.unwrap().value().revision();
     core.update_settings(&emulebb_settings::product::SettingsPatch {
         expected_revision: revision,
