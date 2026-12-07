@@ -73,8 +73,11 @@ pub fn parse_server_met(data: &[u8]) -> Result<Vec<ParsedServerMetEntry>> {
             };
             let consumed = (data.len() - pos) - rest.len();
             pos += consumed;
+            // aMule writes the UTF-8 name first, followed by a legacy copy.
             if tag_name == Some(TAG_SERVER_NAME)
+                && name.is_none()
                 && let Some(DecodedTagValue::String(text)) = value
+                && !text.is_empty()
             {
                 name = Some(text);
             }
@@ -90,6 +93,7 @@ pub fn parse_server_met(data: &[u8]) -> Result<Vec<ParsedServerMetEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ed2k_server::tag_codec::push_string_tag;
 
     fn short_string_name_tag(name: &str) -> Vec<u8> {
         // TAGTYPE_STR1.. compact string with a one-byte (short) tag name.
@@ -123,6 +127,41 @@ mod tests {
         data.extend_from_slice(&port.to_le_bytes());
         data.extend_from_slice(&0u32.to_le_bytes());
         data
+    }
+
+    fn met_with_name_tags(names: &[(&str, Ed2kStringEncoding)]) -> Vec<u8> {
+        let mut data = vec![MET_HEADER_WITH_LARGEFILES];
+        data.extend_from_slice(&1u32.to_le_bytes());
+        let mut server = entry([192, 0, 2, 1], 4661);
+        server[6..10].copy_from_slice(&u32::try_from(names.len()).unwrap().to_le_bytes());
+        data.extend(server);
+        for &(name, encoding) in names {
+            push_string_tag(&mut data, TAG_SERVER_NAME, name, encoding);
+        }
+        data
+    }
+
+    #[test]
+    fn keeps_amule_utf8_name_before_its_lossy_legacy_copy() {
+        let data = met_with_name_tags(&[
+            ("\u{feff}網路", Ed2kStringEncoding::Utf8),
+            ("??", Ed2kStringEncoding::Legacy),
+        ]);
+        let servers = parse_server_met(&data).unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name.as_deref(), Some("網路"));
+    }
+
+    #[test]
+    fn skips_empty_names_before_keeping_the_first_available_legacy_name() {
+        let data = met_with_name_tags(&[
+            ("", Ed2kStringEncoding::Utf8),
+            ("Legacy name", Ed2kStringEncoding::Legacy),
+            ("", Ed2kStringEncoding::Legacy),
+        ]);
+        let servers = parse_server_met(&data).unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name.as_deref(), Some("Legacy name"));
     }
 
     #[test]
