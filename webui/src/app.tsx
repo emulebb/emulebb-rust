@@ -906,6 +906,12 @@ export function App({ appearance }: { appearance: Appearance }) {
     },
     onSearchesCleared: () => {
       if (sessionSignal.aborted) return;
+      const current = routeFromPathname(window.location.pathname);
+      if (current?.tab === "search" && current.searchId && current.searchId === route.searchId) {
+        forgetSearch(current.searchId);
+        setSearchPage({ searchId: "", cursor: null });
+        navigate({ tab: "search", mobile: current.mobile }, true);
+      }
       // WHY: the clear receipt contains no IDs. Re-read to keep sessions created after the clear.
       setSearchSessionCursor(null);
       setSearchSessionNextCursor(null);
