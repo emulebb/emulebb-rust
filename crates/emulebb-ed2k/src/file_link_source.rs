@@ -2,7 +2,7 @@
 
 use std::{net::Ipv4Addr, num::NonZeroU16};
 
-use crate::ed2k_tcp::has_usable_peer_user_hash;
+use emulebb_metadata::has_usable_peer_user_hash;
 
 const LINK_USER_HASH_PRESENT: u8 = 0x80;
 const MAX_HOSTNAME_BYTES: usize = 253;

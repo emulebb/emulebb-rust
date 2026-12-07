@@ -465,13 +465,23 @@ fn hostname_link_hints_reopen_and_promote_once_under_the_current_job_token() {
         connect_options: Some(0x87),
         ..first.clone()
     };
+    let mut marker_only = [0; 16];
+    marker_only[5] = 0x0e;
+    marker_only[14] = 0x6f;
     let negative = MetadataDownloadHostnameHint {
         hostname: "c.peer.example".into(),
-        user_hash: None,
+        user_hash: Some(marker_only),
         connect_options: Some(0),
         ..first.clone()
     };
-    let expected = [first.clone(), conflicting.clone(), negative.clone()];
+    let expected = [
+        first.clone(),
+        conflicting.clone(),
+        MetadataDownloadHostnameHint {
+            user_hash: None,
+            ..negative.clone()
+        },
+    ];
     let mut evidence = DownloadAdmissionEvidence {
         hostname_hints: vec![
             first.clone(),

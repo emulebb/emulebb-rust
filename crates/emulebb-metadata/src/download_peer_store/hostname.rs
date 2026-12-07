@@ -38,11 +38,14 @@ fn validate_hostname(hostname: &str) -> Result<()> {
 impl MetadataDownloadHostnameHint {
     pub(crate) fn payload_bytes(&self) -> Result<usize> {
         validate_hostname(&self.hostname)?;
-        ensure!(
-            self.user_hash.is_none_or(|hash| hash != [0; 16]),
-            "invalid download hostname user hash"
-        );
         Ok(self.hostname.capacity())
+    }
+
+    fn usable_user_hash(&self) -> Option<&[u8]> {
+        self.user_hash
+            .as_ref()
+            .filter(|hash| crate::has_usable_peer_user_hash(hash))
+            .map(|hash| hash.as_slice())
     }
 }
 
@@ -64,7 +67,7 @@ pub(crate) fn insert(
             job_id,
             hint.hostname,
             hint.tcp_port.get(),
-            hint.user_hash.as_ref().map(|hash| hash.as_slice()),
+            hint.usable_user_hash(),
             hint.connect_options,
         ])?;
     }
@@ -146,7 +149,7 @@ pub(super) fn consume(
            AND j.payload_complete=0 AND j.delivery_state='pending'
            AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL AND j.delete_requested_at_s IS NULL)",
         params![token.job_id, hint.hostname, hint.tcp_port.get(),
-            hint.user_hash.as_ref().map(|hash| hash.as_slice()), hint.connect_options,
+            hint.usable_user_hash(), hint.connect_options,
             i64::try_from(token.generation)?],
     )?;
     if removed == 0 {
@@ -167,7 +170,7 @@ fn promote_source(
     let mut source = MetadataTransferSource {
         ip: ip.to_string(),
         tcp_port: hint.tcp_port.get(),
-        user_hash: hint.user_hash.map(hex::encode),
+        user_hash: hint.usable_user_hash().map(hex::encode),
         connect_options: hint.connect_options,
         file_comment: String::new(),
         file_rating: 0,

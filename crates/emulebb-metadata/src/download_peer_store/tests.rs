@@ -367,7 +367,7 @@ fn peer_deltas_preserve_chosen_name_and_verified_checkpoint_cannot_replay_old_na
 fn placeholder_source_hashes_keep_endpoint_names_and_preserve_a_later_identity() {
     let store = MetadataStore::in_memory().unwrap();
     let job = job(&store);
-    let placeholder = "00".repeat(16);
+    let placeholder = "00000000000e00000000000000006f00".to_owned();
     for (endpoint, name) in [(1, "First.bin"), (2, "Second.bin")] {
         let mut hint = source(endpoint, String::new());
         hint.user_hash = Some(placeholder.clone());

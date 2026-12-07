@@ -27,7 +27,14 @@ fn query(token: JobToken) -> MetadataDownloadAvailabilityQuery {
 fn anonymous_peer_status_retains_endpoint_hints_without_counting_as_a_reporter() {
     let store = MetadataStore::in_memory().unwrap();
     let job = job(&store);
-    for (endpoint, user_hash) in [(1, Some("00".repeat(16))), (2, None)] {
+    let mut marker_only = [0; 16];
+    marker_only[5] = 0x0e;
+    marker_only[14] = 0x6f;
+    for (endpoint, user_hash) in [
+        (1, Some(hex::encode(marker_only))),
+        (2, Some("00".repeat(16))),
+        (3, None),
+    ] {
         let mut input = delta(endpoint);
         let MetadataDownloadPeerDelta::Availability { source, .. } = &mut input else {
             unreachable!()
@@ -36,10 +43,10 @@ fn anonymous_peer_status_retains_endpoint_hints_without_counting_as_a_reporter()
         store.apply_download_peer_delta(job.token, &input).unwrap();
     }
     let sources = store
-        .download_job_sources_after(job.token, 0, 2)
+        .download_job_sources_after(job.token, 0, 3)
         .unwrap()
         .sources;
-    assert_eq!(sources.len(), 2);
+    assert_eq!(sources.len(), 3);
     assert!(sources.iter().all(|entry| entry.source.user_hash.is_none()));
     assert_eq!(
         store
@@ -58,7 +65,7 @@ fn anonymous_peer_status_retains_endpoint_hints_without_counting_as_a_reporter()
         session_id: [1; 16],
         observed_since_s: 0,
         observed_until_s: 20,
-        user_hash: [0; 16],
+        user_hash: marker_only,
     };
     assert_eq!(
         store
@@ -78,7 +85,7 @@ fn anonymous_peer_status_retains_endpoint_hints_without_counting_as_a_reporter()
     else {
         unreachable!()
     };
-    source.user_hash = Some("00".repeat(16));
+    source.user_hash = Some(hex::encode(marker_only));
     available_parts[0] = false;
     store.apply_download_peer_delta(job.token, &again).unwrap();
     let availability = store

@@ -5,7 +5,7 @@ use crate::{
     DownloadSourceId, JobToken, MetadataStore, MetadataTransferFileNameObservation,
     MetadataTransferSource,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -218,11 +218,20 @@ fn source_name_from_row(row: &rusqlite::Row<'_>) -> Result<MetadataTransferFileN
     })
 }
 
-fn decode_source_user_hash(hash: Option<&str>) -> Result<Option<Vec<u8>>> {
+fn decode_source_user_hash(hash: Option<&str>) -> Result<Option<[u8; 16]>> {
     Ok(hash
-        .map(|hash| crate::store::decode_fixed_hex(hash, 16, "source user hash"))
+        .map(|hash| {
+            let mut bytes = [0; 16];
+            let hash = hash.trim();
+            ensure!(
+                hash.len() == bytes.len() * 2,
+                "source user hash must be 32 hex characters"
+            );
+            hex::decode_to_slice(hash, &mut bytes).context("invalid source user hash")?;
+            Ok::<_, anyhow::Error>(bytes)
+        })
         .transpose()?
-        .filter(|hash| hash.as_slice() != [0; 16]))
+        .filter(crate::has_usable_peer_user_hash))
 }
 
 fn source_name_window(
@@ -290,9 +299,7 @@ fn validate_source(source: &MetadataTransferSource) -> Result<()> {
         source.tcp_port != 0 && source.file_comment.len() <= 65_536,
         "invalid source description"
     );
-    if let Some(hash) = source.user_hash.as_deref() {
-        crate::store::decode_fixed_hex(hash, 16, "source user hash")?;
-    }
+    decode_source_user_hash(source.user_hash.as_deref())?;
     Ok(())
 }
 fn source_bytes(source: &MetadataTransferSource) -> Result<usize> {
@@ -322,9 +329,7 @@ fn observation_bytes(value: &MetadataTransferFileNameObservation) -> Result<usiz
     if let Some(ip) = &value.source_ip {
         ip.parse::<std::net::Ipv4Addr>()?;
     }
-    if let Some(hash) = &value.user_hash {
-        crate::store::decode_fixed_hex(hash, 16, "source user hash")?;
-    }
+    decode_source_user_hash(value.user_hash.as_deref())?;
     Ok(std::mem::size_of::<MetadataTransferFileNameObservation>()
         + value.raw_name.capacity()
         + value.normalized_name.capacity()

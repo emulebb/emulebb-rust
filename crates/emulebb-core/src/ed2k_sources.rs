@@ -18,12 +18,12 @@ use std::{
 use emulebb_ed2k::{
     config::Ed2kRuntimeConfig,
     ed2k_server::{Ed2kFoundSource, Ed2kFoundSourceKey, Ed2kSearchFile},
-    ed2k_tcp::has_usable_peer_user_hash,
     ed2k_transfer::Ed2kResumeManifest,
 };
 use emulebb_kad_dht::{DhtNode, RpcWorkClass, SearchResult as KadSearchResult, SourceResult};
 pub(crate) use emulebb_kad_proto::kad_lowercase as kad_keyword_lowercase;
 use emulebb_kad_proto::{Ed2kHash, NodeId};
+use emulebb_metadata::has_usable_peer_user_hash;
 use md4::{Digest, Md4};
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;

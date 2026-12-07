@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
+use emulebb_metadata::has_usable_peer_user_hash;
 
-use super::super::hello::has_usable_peer_user_hash;
 use super::super::{
     ED2K_SOURCE_EXCHANGE2_VERSION, OP_ANSWERSOURCES, OP_ANSWERSOURCES2, OP_EMULEPROT,
     OP_REQUESTSOURCES, OP_REQUESTSOURCES2,

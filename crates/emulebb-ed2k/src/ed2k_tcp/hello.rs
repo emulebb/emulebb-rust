@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use emulebb_metadata::has_usable_peer_user_hash;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -594,15 +595,6 @@ pub(super) fn decode_emule_info_profile(payload: &[u8]) -> Result<DecodedEmuleIn
         cursor = tag.remaining;
     }
     Ok(profile)
-}
-
-/// Software marker bytes alone do not identify an eD2K peer (aMule IsBadUserHash).
-#[must_use]
-pub fn has_usable_peer_user_hash(user_hash: &[u8; 16]) -> bool {
-    user_hash
-        .iter()
-        .enumerate()
-        .any(|(index, byte)| !matches!(index, 5 | 14) && *byte != 0)
 }
 
 fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<DecodedHelloProfile> {

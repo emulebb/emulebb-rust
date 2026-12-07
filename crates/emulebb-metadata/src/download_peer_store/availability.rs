@@ -142,7 +142,7 @@ impl MetadataStore {
             query.observed_since_s >= 0 && query.observed_until_s >= query.observed_since_s,
             "invalid scarcity observation interval"
         );
-        if query.user_hash == [0; 16] {
+        if !crate::has_usable_peer_user_hash(&query.user_hash) {
             return Ok(None);
         }
         let mut conn = self.connection()?;
