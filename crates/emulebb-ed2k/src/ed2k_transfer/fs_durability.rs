@@ -9,6 +9,8 @@ use emulebb_metadata::{MetadataDeliveryOutputReservation, NativeFileIdentity};
 
 use anyhow::{Context, Result};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use super::ingest::native_directory_mount_id;
 #[cfg(windows)]
 use crate::long_path::long_path;
 
@@ -183,7 +185,9 @@ impl DirectDeliveryParent {
         Ok(Self {
             path,
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            mount_id: direct_delivery_mount_id(&directory),
+            // Mount IDs may change after remount and may be absent on older
+            // kernels. Keep the observation in this live directory guard.
+            mount_id: native_directory_mount_id(&directory),
             directory,
             identity,
         })
@@ -281,16 +285,6 @@ fn direct_delivery_leaf(target: &Path) -> Result<&OsStr> {
     target
         .file_name()
         .context("direct delivery target has no filename")
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn direct_delivery_mount_id(directory: &File) -> Option<u64> {
-    use rustix::fs::{AtFlags, StatxFlags, statx};
-
-    // Mount IDs can change across a reboot/remount and older Android kernels
-    // may not return one. Compare available observations only while pinned.
-    let stat = statx(directory, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
-    (stat.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(stat.stx_mnt_id)
 }
 
 #[cfg(unix)]

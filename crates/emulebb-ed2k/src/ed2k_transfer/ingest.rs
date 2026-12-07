@@ -344,7 +344,7 @@ pub fn native_directory_scan_identity(path: &Path) -> Option<NativeDirectoryScan
     Some(NativeDirectoryScanIdentity {
         identity: native_file_identity_from_handle(&directory, &metadata)?,
         #[cfg(target_os = "linux")]
-        mount_id: linux_directory_mount_id(&directory)?,
+        mount_id: native_directory_mount_id(&directory)?,
     })
 }
 
@@ -354,30 +354,13 @@ fn open_native_directory(path: &Path) -> Option<(File, std::fs::Metadata)> {
     metadata.is_dir().then_some((directory, metadata))
 }
 
-#[cfg(target_os = "linux")]
-fn linux_directory_mount_id(directory: &File) -> Option<u64> {
-    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+/// Read the mount ID of the existing directory handle when the kernel supplies it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn native_directory_mount_id(directory: &File) -> Option<u64> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
 
-    let mut observation = MaybeUninit::<libc::statx>::zeroed();
-    // SAFETY: the directory descriptor and output buffer stay live. An empty
-    // path with AT_EMPTY_PATH selects the existing directory handle.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_statx,
-            directory.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH,
-            libc::STATX_MNT_ID,
-            observation.as_mut_ptr(),
-        )
-    };
-    if result != 0 {
-        return None;
-    }
-    // SAFETY: the storage started initialized to zero, and a successful
-    // statx call populated the advertised fields.
-    let observed = unsafe { observation.assume_init() };
-    (observed.stx_mask & libc::STATX_MNT_ID != 0).then_some(observed.stx_mnt_id)
+    let stat = statx(directory, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
+    (stat.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(stat.stx_mnt_id)
 }
 
 #[cfg(unix)]
