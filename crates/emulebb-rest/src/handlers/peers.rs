@@ -11,7 +11,7 @@ use super::{
     prelude::*,
     resource::{decode_cursor, encode_cursor, identity, invalid, invalid_cursor, page},
 };
-use crate::ErrorCode;
+use crate::{ErrorCode, route_metadata::parse_peer_browse_id};
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -137,13 +137,19 @@ pub(crate) async fn peer_browse(
         return invalid("invalid peerId");
     };
     match state.core.browse_known_peer(id).await {
-        Ok(Some(start)) => api_ok(json!({
-            "ok":true,"alreadyPending":start.already_pending,"searchId":start.search_id.to_string()
-        }))
-        .into_response(),
+        Ok(Some(start)) => browse_start_response(start.search_id, start.already_pending),
         Ok(None) => missing_peer(),
         Err(error) => persistence_error(error),
     }
+}
+
+pub(crate) fn browse_start_response(browse_id: u64, already_pending: bool) -> Response {
+    api_ok(json!({
+        "ok": true,
+        "alreadyPending": already_pending,
+        "browseId": browse_id.to_string(),
+    }))
+    .into_response()
 }
 
 pub(crate) fn browse_page_response(page: emulebb_core::PeerBrowsePage) -> Response {
@@ -160,7 +166,7 @@ pub(crate) fn browse_page_response(page: emulebb_core::PeerBrowsePage) -> Respon
         })
         .collect();
     api_ok(json!({
-        "searchId":page.search_id.to_string(),"status":page.status.as_str(),
+        "browseId":page.search_id.to_string(),"status":page.status.as_str(),
         "offset":page.offset,"total":page.total,"files":files
     }))
     .into_response()
@@ -174,12 +180,9 @@ pub(crate) async fn peer_browse_page(
     let Some(id) = peer_id(&peer) else {
         return invalid("invalid peerId");
     };
-    let Some(search) = browse
-        .parse::<u64>()
-        .ok()
-        .filter(|id| *id != 0 && id.to_string() == browse)
-    else {
-        return invalid("invalid searchId");
+    let browse_id = match parse_peer_browse_id(&browse) {
+        Ok(id) => id,
+        Err(error) => return *error,
     };
     let query = match parse_optional_query::<PeerBrowseQuery>(raw.as_deref()) {
         Ok(value) => value,
@@ -189,7 +192,11 @@ pub(crate) async fn peer_browse_page(
         Ok(page) => page,
         Err(error) => return *error,
     };
-    match state.core.known_peer_browse_page(id, search, query).await {
+    match state
+        .core
+        .known_peer_browse_page(id, browse_id, query)
+        .await
+    {
         Ok(Some(page)) => browse_page_response(page),
         Ok(None) => missing_peer(),
         Err(error) => persistence_error(error),
@@ -216,5 +223,41 @@ pub(crate) async fn peer_browse_snapshot(
         Ok(Some(page)) => api_ok(json!(page)).into_response(),
         Ok(None) => missing_peer(),
         Err(error) => persistence_error(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emulebb_core::{PeerBrowsePage, PeerBrowseStatus};
+
+    #[tokio::test]
+    async fn browse_replies_preserve_the_maximum_id_as_a_string() {
+        let id = u64::MAX;
+        let start = browse_start_response(id, false);
+        let page = browse_page_response(PeerBrowsePage {
+            search_id: id,
+            status: PeerBrowseStatus::Pending,
+            total: 0,
+            offset: 0,
+            files: Vec::new(),
+        });
+        for (response, expected) in [
+            (
+                start,
+                json!({"ok":true,"alreadyPending":false,"browseId":"18446744073709551615"}),
+            ),
+            (
+                page,
+                json!({"browseId":"18446744073709551615","status":"pending","offset":0,"total":0,"files":[]}),
+            ),
+        ] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["data"], expected);
+        }
     }
 }

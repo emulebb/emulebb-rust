@@ -71,10 +71,10 @@ describe("DownloadsView", () => {
       meta: { apiVersion: "v1", nextCursor: null, hasMore: false },
     }));
     vi.spyOn(client, "get").mockImplementation(async (path) => path === "downloads/1" ? download : {
-      status: "complete", searchId: "7", total: 1, offset: 0,
+      status: "complete", browseId: "7", total: 1, offset: 0,
       files: [{ displayName: "Canary.bin", sizeBytes: 8, fileHash: download.hash, directory: null }],
     });
-    const post = vi.spyOn(client, "post").mockResolvedValue({ ok: true, alreadyPending: false, searchId: "7" });
+    const post = vi.spyOn(client, "post").mockResolvedValue({ ok: true, alreadyPending: false, browseId: "7" });
     render(<DownloadsView categories={[]} client={client} refreshGeneration={0} run={async (operation) => { await operation(); }} />);
     fireEvent.click(await screen.findByRole("button", { name: "Sample.bin" }));
     const disclosure = screen.getByText("Sources").closest("details")!;

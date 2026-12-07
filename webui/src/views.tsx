@@ -544,13 +544,14 @@ const peerBrowseStatus: Record<PeerBrowsePage["status"], string> = {
 };
 
 type SavedPeerPage = Pick<PeerBrowsePage, "total" | "offset" | "files"> & { savedAt: number };
+type PeerBrowseListing = Omit<PeerBrowsePage, "browseId">;
 type BrowsedFile = PeerBrowsePage["files"][number];
 
 function SourceBrowsePanel(props: { path: string; peer: string; client: RestClient; close: () => void; snapshot?: string; canBrowse?: boolean }) {
-  const [searchId, setSearchId] = useState("");
+  const [browseId, setBrowseId] = useState("");
   const [request, setRequest] = useState(props.snapshot ? 0 : 1);
   const [offset, setOffset] = useState(0);
-  const [page, setPage] = useState<PeerBrowsePage | null>(null);
+  const [page, setPage] = useState<PeerBrowseListing | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [filter, setFilter] = useState("");
   const [directory, setDirectory] = useState("");
@@ -563,13 +564,13 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
   useEffect(() => {
     if (!request) return;
     let cancelled = false;
-    setSearchId("");
+    setBrowseId("");
     setError("");
     setLoading(true);
     setPage(null);
     setSavedAt(null);
     void props.client.post<PeerBrowseStart>(props.path).then((value) => {
-      if (!cancelled) setSearchId(value.searchId);
+      if (!cancelled) setBrowseId(value.browseId);
     }).catch((caught) => {
       if (!cancelled) {
         setError(errorMessage(caught));
@@ -580,7 +581,7 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
   }, [props.client, props.path, request]);
 
   useEffect(() => {
-    if (!searchId && (!props.snapshot || request)) return;
+    if (!browseId && (!props.snapshot || request)) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const loadPage = async () => {
@@ -588,13 +589,13 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
         const query = new URLSearchParams({ offset: String(offset), limit: String(peerBrowsePageSize) });
         if (filter) query.set("filter", filter);
         if (directory) query.set("directory", directory);
-        let value: PeerBrowsePage;
-        if (searchId) {
-          value = await props.client.get<PeerBrowsePage>(`${props.path}/${encodeSegment(searchId)}?${query}`);
+        let value: PeerBrowseListing;
+        if (browseId) {
+          value = await props.client.get<PeerBrowsePage>(`${props.path}/${encodeSegment(browseId)}?${query}`);
         } else {
           const saved = await props.client.get<SavedPeerPage>(`${props.snapshot}?${query}`);
           if (!cancelled) setSavedAt(saved.savedAt);
-          value = { ...saved, searchId: "", status: "complete" };
+          value = { ...saved, status: "complete" };
         }
         if (cancelled) return;
         setPage(value);
@@ -609,7 +610,7 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
     setError("");
     void loadPage();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [props.client, props.path, props.snapshot, request, searchId, offset, filter, directory]);
+  }, [props.client, props.path, props.snapshot, request, browseId, offset, filter, directory]);
 
   const fileKey = (file: BrowsedFile) => `${file.fileHash}:${file.sizeBytes}`;
   const toggle = (file: BrowsedFile) => setSelection((current) => {

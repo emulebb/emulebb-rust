@@ -229,11 +229,11 @@ export type DownloadSource = {
 export type PeerBrowseStart = {
   ok: true;
   alreadyPending: boolean;
-  searchId: string;
+  browseId: string;
 };
 
 export type PeerBrowsePage = {
-  searchId: string;
+  browseId: string;
   status: "pending" | "complete" | "denied" | "timeout" | "disconnected" | "malformed" | "limit";
   total: number;
   offset: number;

@@ -117,7 +117,7 @@ pub fn router_with_shutdown(
             post(peer_browse),
         )
         .route(
-            "/api/v1/peers/{peerId}/operations/browse/{searchId}",
+            "/api/v1/peers/{peerId}/operations/browse/{browseId}",
             get(peer_browse_page),
         )
         .route(
@@ -229,7 +229,7 @@ pub fn router_with_shutdown(
             post(download_source_browse),
         )
         .route(
-            "/api/v1/downloads/{id}/sources/{sourceId}/operations/browse/{searchId}",
+            "/api/v1/downloads/{id}/sources/{sourceId}/operations/browse/{browseId}",
             get(download_source_browse_page),
         )
         .route(

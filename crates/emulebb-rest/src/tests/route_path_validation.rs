@@ -185,7 +185,7 @@ async fn download_source_browse_page_validates_ids_and_paging() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         body["error"]["message"],
-        "searchId must be a positive decimal u64 string"
+        "browseId must be a positive decimal u64 string"
     );
 
     let (status, _) = request(&app, "GET", &format!("{route}/1?limit=201"), None).await;
@@ -197,6 +197,29 @@ async fn download_source_browse_page_validates_ids_and_paging() {
         body["error"]["message"],
         "download source or browse request not found"
     );
+}
+
+#[tokio::test]
+async fn peer_browse_routes_share_canonical_unsigned_ids() {
+    let app = test_router();
+    for base in [
+        "/api/v1/peers/1/operations/browse",
+        "/api/v1/downloads/1/sources/1/operations/browse",
+    ] {
+        for id in ["0", "01", "%2B1", "18446744073709551616"] {
+            let (status, body) = request(&app, "GET", &format!("{base}/{id}"), None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{base}/{id}");
+            assert_eq!(body["error"]["code"], "INVALID_ARGUMENT");
+            assert_eq!(
+                body["error"]["message"],
+                "browseId must be a positive decimal u64 string"
+            );
+        }
+        for id in ["9223372036854775808", "18446744073709551615"] {
+            let (status, _) = request(&app, "GET", &format!("{base}/{id}"), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{base}/{id}");
+        }
+    }
 }
 
 #[tokio::test]

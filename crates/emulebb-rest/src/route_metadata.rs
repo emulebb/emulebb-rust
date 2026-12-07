@@ -358,9 +358,9 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
         | ("POST", ["peers", peer, "operations", "browse"]) => {
             validate_positive_decimal_id(peer, "peerId")?;
         }
-        ("GET", ["peers", peer, "operations", "browse", search]) => {
+        ("GET", ["peers", peer, "operations", "browse", browse_id]) => {
             validate_positive_decimal_id(peer, "peerId")?;
-            validate_positive_decimal_id(search, "searchId")?;
+            parse_peer_browse_id(&decode_path_parameter(browse_id, "browseId")?)?;
         }
         ("GET" | "DELETE", ["searches", search_id]) | ("POST", ["searches", search_id, "stop"]) => {
             validate_search_id(search_id)?
@@ -378,20 +378,14 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
         ("GET" | "PATCH", ["library", "files", hash]) => validate_lowercase_md4_hex(hash, "hash")?,
         ("GET" | "PATCH", ["downloads", id])
         | ("GET", ["downloads", id, "parts" | "sources" | "comments"]) => {
-            let id = decode_path_parameter(id, "id")?;
-            id.parse::<emulebb_core::JobId>().map_err(|_| {
-                Box::new(
-                    api_error(
-                        StatusCode::BAD_REQUEST,
-                        ErrorCode::InvalidArgument,
-                        "id must be a positive decimal i64 string",
-                    )
-                    .into_response(),
-                )
-            })?;
+            validate_download_id(id)?;
         }
         ("GET", ["downloads", id, "sources", source_id])
-        | (
+        | ("POST", ["downloads", id, "sources", source_id, "operations", _]) => {
+            validate_download_id(id)?;
+            validate_positive_decimal_id(source_id, "sourceId")?;
+        }
+        (
             "GET",
             [
                 "downloads",
@@ -400,22 +394,12 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
                 source_id,
                 "operations",
                 "browse",
-                _,
+                browse_id,
             ],
-        )
-        | ("POST", ["downloads", id, "sources", source_id, "operations", _]) => {
-            let id = decode_path_parameter(id, "id")?;
-            id.parse::<emulebb_core::JobId>().map_err(|_| {
-                Box::new(
-                    api_error(
-                        StatusCode::BAD_REQUEST,
-                        ErrorCode::InvalidArgument,
-                        "id must be a positive decimal i64 string",
-                    )
-                    .into_response(),
-                )
-            })?;
+        ) => {
+            validate_download_id(id)?;
             validate_positive_decimal_id(source_id, "sourceId")?;
+            parse_peer_browse_id(&decode_path_parameter(browse_id, "browseId")?)?;
         }
         ("GET", ["uploads", client_id])
         | ("POST", ["uploads", client_id, "operations", _])
@@ -462,6 +446,41 @@ fn decode_path_parameter(value: &str, field: &'static str) -> Result<String, Box
 
 fn validate_search_id(value: &str) -> Result<(), Box<Response>> {
     validate_positive_decimal_id(value, "searchId")
+}
+
+fn validate_download_id(value: &str) -> Result<(), Box<Response>> {
+    let value = decode_path_parameter(value, "id")?;
+    value
+        .parse::<emulebb_core::JobId>()
+        .map(|_| ())
+        .map_err(|_| {
+            Box::new(
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::InvalidArgument,
+                    "id must be a positive decimal i64 string",
+                )
+                .into_response(),
+            )
+        })
+}
+
+/// Parse a decoded, canonical peer browse token from either browse route.
+pub(crate) fn parse_peer_browse_id(value: &str) -> Result<u64, Box<Response>> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id != 0 && id.to_string() == value)
+        .ok_or_else(|| {
+            Box::new(
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::InvalidArgument,
+                    "browseId must be a positive decimal u64 string",
+                )
+                .into_response(),
+            )
+        })
 }
 
 fn validate_positive_decimal_id(value: &str, field: &'static str) -> Result<(), Box<Response>> {
@@ -614,10 +633,10 @@ fn route_query_fields(
         ("GET", "/api/v1/uploads") => Some(CURSOR_PAGE),
         ("GET", "/api/v1/kad/nodes") => Some(PAGE),
         ("GET", "/api/v1/peers") => Some(KNOWN_PEERS),
-        ("GET", "/api/v1/peers/{peerId}/operations/browse/{searchId}") => Some(BROWSE_PAGE),
+        ("GET", "/api/v1/peers/{peerId}/operations/browse/{browseId}") => Some(BROWSE_PAGE),
         ("GET", "/api/v1/peers/{peerId}/browse-snapshot") => Some(BROWSE_PAGE),
         #[rustfmt::skip]
-        ("GET", "/api/v1/downloads/{id}/sources/{sourceId}/operations/browse/{searchId}") => Some(BROWSE_PAGE),
+        ("GET", "/api/v1/downloads/{id}/sources/{sourceId}/operations/browse/{browseId}") => Some(BROWSE_PAGE),
         ("POST", "/api/v1/library/files/sharing") => Some(NONE),
         ("GET", "/api/v1/library/tags") => Some(LIBRARY_TAGS),
         ("GET", "/api/v1/library/roots") => Some(LIBRARY_TAGS),

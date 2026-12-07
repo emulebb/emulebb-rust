@@ -1,6 +1,7 @@
 use super::*;
 use crate::ErrorCode;
-use crate::handlers::peers::{PeerBrowseQuery, browse_page_response};
+use crate::handlers::peers::{PeerBrowseQuery, browse_page_response, browse_start_response};
+use crate::route_metadata::parse_peer_browse_id;
 use axum::extract::RawQuery;
 use serde_json::json;
 
@@ -75,12 +76,7 @@ pub(crate) async fn download_source_browse(
         Err(error) => return *error,
     };
     match state.core.browse_download_source(id, source_id).await {
-        Ok(Some(start)) => api_ok(json!({
-            "ok": true,
-            "alreadyPending": start.already_pending,
-            "searchId": start.search_id.to_string(),
-        }))
-        .into_response(),
+        Ok(Some(start)) => browse_start_response(start.search_id, start.already_pending),
         Ok(None) => missing_browse(),
         Err(error) => super::super::persistence::persistence_error(error),
     }
@@ -88,7 +84,7 @@ pub(crate) async fn download_source_browse(
 
 pub(crate) async fn download_source_browse_page(
     State(state): State<RestState>,
-    Path((id, source, search_id)): Path<(String, String, String)>,
+    Path((id, source, browse_id)): Path<(String, String, String)>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     let id = match job_id(&id) {
@@ -99,12 +95,9 @@ pub(crate) async fn download_source_browse_page(
         Ok(id) => id,
         Err(error) => return *error,
     };
-    let Some(search_id) = search_id
-        .parse::<u64>()
-        .ok()
-        .filter(|value| *value != 0 && value.to_string() == search_id)
-    else {
-        return invalid("searchId must be a positive decimal u64 string");
+    let browse_id = match parse_peer_browse_id(&browse_id) {
+        Ok(id) => id,
+        Err(error) => return *error,
     };
     let query = match parse_optional_query::<PeerBrowseQuery>(raw.as_deref()) {
         Ok(value) => value,
@@ -116,7 +109,7 @@ pub(crate) async fn download_source_browse_page(
     };
     match state
         .core
-        .filtered_download_source_browse_page(id, source_id, search_id, query)
+        .filtered_download_source_browse_page(id, source_id, browse_id, query)
         .await
     {
         Ok(Some(page)) => browse_page_response(page),
