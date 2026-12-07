@@ -502,7 +502,7 @@ impl EmulebbCore {
             && let Some(size) = size
         {
             self.ed2k_transfers
-                .learn_download_job_size(guard.token(), size)
+                .learn_download_job_size(guard.token(), size, Some(self.download_change_observer()))
                 .await?;
         }
         Ok(())
@@ -846,10 +846,11 @@ impl EmulebbCore {
         .expect("bounded failure fields");
         // Keep ownership while fault persistence is refused. Releasing this
         // guard first would turn a storage failure into an automatic retry.
+        let observer = self.download_change_observer();
         loop {
             match self
                 .ed2k_transfers
-                .fail_download_job_storage(guard.token(), &failure)
+                .fail_download_job_storage(guard.token(), &failure, Some(observer.clone()))
                 .await
             {
                 Ok(_) => return,
@@ -968,6 +969,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(share.hash, hash.to_string());
+        let mut events =
+            core.subscribe_download_events(crate::DownloadEventResetReason::Initial, None);
 
         for shutting_down in [true, false] {
             let job = core.ed2k_transfers.download_job(id).await.unwrap().unwrap();
@@ -991,6 +994,19 @@ mod tests {
             );
             assert!(updated.selected_temp.is_none());
             assert!(updated.storage.is_none());
+            drop(updated);
+            if !shutting_down {
+                assert!(matches!(
+                    events.receiver.try_recv(),
+                    Ok(crate::DownloadEvent::Changed { download_id, .. }) if download_id == id
+                ));
+            }
+            assert!(matches!(
+                events.receiver.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            let detail = core.download_detail(id).await.unwrap().unwrap();
+            assert_eq!(detail.summary.size_bytes, (!shutting_down).then_some(size));
         }
         core.drain_persistence().await.unwrap();
     }
@@ -1033,6 +1049,8 @@ mod tests {
             .try_enter(token, "45454545454545454545454545454545".parse().unwrap())
             .unwrap();
         let (_ticks, mut clock) = watch::channel(());
+        let mut events =
+            core.subscribe_download_events(crate::DownloadEventResetReason::Initial, None);
         let result = core.hydrate_selected_download(&mut guard).await;
         assert!(
             core.finish_download_hydration(&guard, result, &mut clock, &CancellationToken::new())
@@ -1040,6 +1058,24 @@ mod tests {
                 .is_none()
         );
         drop(guard);
+        assert!(matches!(
+            events.receiver.try_recv(),
+            Ok(crate::DownloadEvent::Changed { download_id, .. }) if download_id == id
+        ));
+        assert!(matches!(
+            events.receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        let detail = core.download_detail(id).await.unwrap().unwrap();
+        assert_eq!(
+            detail.summary.state,
+            crate::downloads::DownloadState::Failed
+        );
+        assert_eq!(
+            detail.failure.as_ref().unwrap().code,
+            "STORAGE_PREPARATION_FAILED"
+        );
+        drop(detail);
         let failed = core.ed2k_transfers.download_job(id).await.unwrap().unwrap();
         assert_eq!(
             failed.storage_failure.as_ref().unwrap().code(),

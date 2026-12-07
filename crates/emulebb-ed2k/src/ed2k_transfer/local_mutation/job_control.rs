@@ -22,8 +22,16 @@ enum Control<'a> {
         JobToken,
         transfer::store::ScopedLockGuard<emulebb_metadata::JobId>,
     ),
-    Learn(JobToken, u64),
-    Fail(JobToken, &'a DownloadJobStorageFailure),
+    Learn(
+        JobToken,
+        u64,
+        Option<&'a transfer::DownloadJobChangeObserver>,
+    ),
+    Fail(
+        JobToken,
+        &'a DownloadJobStorageFailure,
+        Option<&'a transfer::DownloadJobChangeObserver>,
+    ),
 }
 enum OwnedControl {
     Admit(DownloadJobRequest, bool, DownloadAdmissionEvidence),
@@ -33,8 +41,12 @@ enum OwnedControl {
         JobToken,
         transfer::store::ScopedLockGuard<emulebb_metadata::JobId>,
     ),
-    Learn(JobToken, u64),
-    Fail(JobToken, DownloadJobStorageFailure),
+    Learn(JobToken, u64, Option<transfer::DownloadJobChangeObserver>),
+    Fail(
+        JobToken,
+        DownloadJobStorageFailure,
+        Option<transfer::DownloadJobChangeObserver>,
+    ),
 }
 enum ControlResult {
     Admission(DownloadJobAdmission),
@@ -74,7 +86,7 @@ impl LocalMutationRegistry {
                     withdrawal_path_charge(path)?;
                 }
             }
-            Control::End(..) | Control::Learn(_, _) | Control::Fail(_, _) => {}
+            Control::End(..) | Control::Learn(..) | Control::Fail(..) => {}
         }
         let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
         Self::reap(&mut state);
@@ -86,8 +98,12 @@ impl LocalMutationRegistry {
             Control::Start(token, path) => OwnedControl::Start(token, path.to_owned()),
             Control::Begin(token, path) => OwnedControl::Begin(token, path.map(Path::to_owned)),
             Control::End(token, guard) => OwnedControl::End(token, guard),
-            Control::Learn(token, size) => OwnedControl::Learn(token, size),
-            Control::Fail(token, failure) => OwnedControl::Fail(token, failure.clone()),
+            Control::Learn(token, size, observer) => {
+                OwnedControl::Learn(token, size, observer.cloned())
+            }
+            Control::Fail(token, failure, observer) => {
+                OwnedControl::Fail(token, failure.clone(), observer.cloned())
+            }
         };
         let metadata = runtime.metadata.clone();
         let publication = super::publication::ContentPublication::new(runtime);
@@ -116,8 +132,8 @@ impl LocalMutationRegistry {
                     OwnedControl::Start(token, _)
                     | OwnedControl::Begin(token, _)
                     | OwnedControl::End(token, _)
-                    | OwnedControl::Learn(token, _)
-                    | OwnedControl::Fail(token, _) => {
+                    | OwnedControl::Learn(token, ..)
+                    | OwnedControl::Fail(token, ..) => {
                         let Some(job) = metadata.download_job(token.job_id)? else {
                             return Ok(RetainedRead::new(
                                 ControlResult::Job(None),
@@ -226,7 +242,7 @@ impl LocalMutationRegistry {
                         committed = value.is_some();
                         ControlResult::Job(value)
                     }
-                    OwnedControl::Learn(token, size) => {
+                    OwnedControl::Learn(token, size, observer) => {
                         // WHY: size discovery precedes execution hydration. Changing
                         // geometry under an active manifest would lose dirty progress.
                         ensure!(
@@ -234,11 +250,18 @@ impl LocalMutationRegistry {
                             "size claim requires an unhydrated execution"
                         );
                         committed = metadata.learn_download_job_size(*token, *size)?;
+                        // The committed event must survive readback or publication failure.
+                        if committed && let Some(observer) = observer {
+                            observer(token.job_id);
+                        }
                         ControlResult::Job(metadata.download_job(token.job_id)?)
                     }
-                    OwnedControl::Fail(token, failure) => {
+                    OwnedControl::Fail(token, failure, observer) => {
                         let value = metadata.fail_download_job_storage(*token, failure)?;
                         committed = value.applied;
+                        if committed && let Some(observer) = observer {
+                            observer(token.job_id);
+                        }
                         ControlResult::Failure(value)
                     }
                 };
@@ -427,10 +450,11 @@ impl transfer::Ed2kTransferRuntime {
         &self,
         token: JobToken,
         size: u64,
+        observer: Option<transfer::DownloadJobChangeObserver>,
     ) -> Result<RetainedRead<Option<DownloadJobRecord>>> {
         let result = self
             .local_mutations
-            .submit_control(self, Control::Learn(token, size))?
+            .submit_control(self, Control::Learn(token, size, observer.as_ref()))?
             .await
             .map_err(|_| LocalMutationError::Unknown)??;
         Ok(result.map(|result| match result {
@@ -444,10 +468,11 @@ impl transfer::Ed2kTransferRuntime {
         &self,
         token: JobToken,
         failure: &DownloadJobStorageFailure,
+        observer: Option<transfer::DownloadJobChangeObserver>,
     ) -> Result<RetainedRead<DownloadJobStorageFailureOutcome>> {
         let result = self
             .local_mutations
-            .submit_control(self, Control::Fail(token, failure))?
+            .submit_control(self, Control::Fail(token, failure, observer.as_ref()))?
             .await
             .map_err(|_| LocalMutationError::Unknown)??;
         Ok(result.map(|result| match result {
@@ -509,6 +534,7 @@ mod tests {
                                 123,
                             )
                             .unwrap(),
+                            None,
                         )
                         .await
                         .unwrap(),
@@ -746,7 +772,7 @@ mod tests {
         let prepared_token = job.token;
         drop(preparation);
         let sized = runtime
-            .learn_download_job_size(prepared_token, 16)
+            .learn_download_job_size(prepared_token, 16, None)
             .await
             .unwrap();
         drop(sized);
@@ -778,7 +804,7 @@ mod tests {
             DownloadJobStorageFailure::new("TEMP_UNAVAILABLE", "Sample storage offline", 1)
                 .unwrap();
         let stale = runtime
-            .fail_download_job_storage(selected_token, &failure)
+            .fail_download_job_storage(selected_token, &failure, None)
             .await
             .unwrap();
         assert!(!stale.applied);
@@ -798,9 +824,21 @@ mod tests {
         assert!(admitted.created);
         let token = admitted.job.token;
         drop(admitted);
-        let size = runtime.learn_download_job_size(token, 16).await.unwrap();
-        assert_eq!(size.as_ref().unwrap().expected_size_bytes, Some(16));
-        drop(size);
+        let (sender, events) = std::sync::mpsc::channel();
+        let observer: transfer::DownloadJobChangeObserver = Arc::new(move |id| {
+            sender.send(id).unwrap();
+        });
+        for applied in [true, false] {
+            let size = runtime
+                .learn_download_job_size(token, 16, Some(Arc::clone(&observer)))
+                .await
+                .unwrap();
+            assert_eq!(size.as_ref().unwrap().expected_size_bytes, Some(16));
+            if applied {
+                assert_eq!(events.try_recv(), Ok(token.job_id));
+            }
+            assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        }
         let started = runtime
             .start_download_job(token, root.path())
             .await
@@ -818,10 +856,12 @@ mod tests {
             DownloadJobStorageFailure::new("TEMP_UNAVAILABLE", "sample storage unavailable", 1)
                 .unwrap();
         let fault = runtime
-            .fail_download_job_storage(started, &failure)
+            .fail_download_job_storage(started, &failure, Some(Arc::clone(&observer)))
             .await
             .unwrap();
         assert!(fault.applied);
+        assert_eq!(events.try_recv(), Ok(started.job_id));
+        assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         let failed_token = fault.job.as_ref().unwrap().token;
         assert_eq!(
             fault.job.as_ref().unwrap().intent,
@@ -848,10 +888,11 @@ mod tests {
         assert!(restart.as_ref().unwrap().storage_failure.is_none());
         drop(restart);
         let stale = runtime
-            .fail_download_job_storage(started, &failure)
+            .fail_download_job_storage(started, &failure, Some(Arc::clone(&observer)))
             .await
             .unwrap();
         assert!(!stale.applied);
+        assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         assert_eq!(stale.job.as_ref().unwrap().token, restarted);
         assert!(stale.job.as_ref().unwrap().storage_failure.is_none());
         drop(stale);
@@ -870,10 +911,11 @@ mod tests {
         assert_ne!(next_token.job_id, restarted.job_id);
         drop(next);
         let old_attempt = runtime
-            .fail_download_job_storage(restarted, &failure)
+            .fail_download_job_storage(restarted, &failure, Some(Arc::clone(&observer)))
             .await
             .unwrap();
         assert!(!old_attempt.applied);
+        assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         assert_eq!(
             old_attempt.job.as_ref().unwrap().token.job_id,
             restarted.job_id

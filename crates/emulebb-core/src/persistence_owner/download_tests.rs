@@ -175,7 +175,7 @@ async fn explicit_verify_preserves_storage_failure_and_stopped_intent_with_real_
             .unwrap();
     let failed = core
         .ed2k_transfers
-        .fail_download_job_storage(token, &failure)
+        .fail_download_job_storage(token, &failure, None)
         .await
         .unwrap();
     assert!(failed.applied);

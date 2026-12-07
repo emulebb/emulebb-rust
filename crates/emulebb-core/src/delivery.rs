@@ -106,7 +106,7 @@ impl EmulebbCore {
                 )?;
                 let outcome = self
                     .ed2k_transfers
-                    .fail_download_job_storage(token, &fault)
+                    .fail_download_job_storage(token, &fault, Some(self.download_change_observer()))
                     .await?;
                 if outcome.applied {
                     self.download_attempts.cancel_execution(token);
@@ -145,11 +145,9 @@ impl EmulebbCore {
             ),
             "delivered output is not eligible under an Incoming or category root"
         );
-        let events = Arc::clone(&self.download_events);
-        let notify = Arc::new(move |id| events.changed(id));
         if !self
             .ed2k_transfers
-            .complete_download_job(token, Some(notify))
+            .complete_download_job(token, Some(self.download_change_observer()))
             .await?
         {
             let current = self.ed2k_transfers.download_job(token.job_id).await?;

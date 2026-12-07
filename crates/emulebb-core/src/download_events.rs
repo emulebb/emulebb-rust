@@ -1,7 +1,8 @@
 //! Bounded identity notifications. Subscribe and baseline share the publish lock.
 use crate::{EmulebbCore, JobId};
+use emulebb_ed2k::ed2k_transfer::DownloadJobChangeObserver;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 const CHANNEL_CAPACITY: usize = 1024;
@@ -174,6 +175,11 @@ impl DownloadEvents {
     }
 }
 impl EmulebbCore {
+    pub(crate) fn download_change_observer(&self) -> DownloadJobChangeObserver {
+        let events = Arc::clone(&self.download_events);
+        Arc::new(move |id| events.changed(id))
+    }
+
     pub fn subscribe_download_events(
         &self,
         reason: DownloadEventResetReason,

@@ -185,7 +185,7 @@ impl EmulebbCore {
         )?;
         let outcome = self
             .ed2k_transfers
-            .fail_download_job_storage(token, &failure)
+            .fail_download_job_storage(token, &failure, Some(self.download_change_observer()))
             .await?;
         if outcome.applied {
             self.download_attempts.cancel_execution(token);

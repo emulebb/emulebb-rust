@@ -6,7 +6,6 @@ use std::sync::atomic::Ordering;
 
 // One exact content projection plus its selected native path/conversions.
 const LIFECYCLE_WORKSPACE: usize = PUBLICATION_WORKSPACE + 512 * 1024;
-type FinalizationObserver = Arc<dyn Fn(JobId) + Send + Sync>;
 #[derive(Clone, Copy)]
 enum LifecycleChange {
     Complete(JobToken),
@@ -27,7 +26,7 @@ impl LocalMutationRegistry {
         &self,
         runtime: &transfer::Ed2kTransferRuntime,
         change: LifecycleChange,
-        finalized: Option<&FinalizationObserver>,
+        finalized: Option<&transfer::DownloadJobChangeObserver>,
     ) -> Result<oneshot::Receiver<Result<bool>>> {
         let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
         Self::reap(&mut state);
@@ -238,7 +237,7 @@ impl transfer::Ed2kTransferRuntime {
     pub async fn complete_download_job(
         &self,
         token: JobToken,
-        finalized: Option<Arc<dyn Fn(JobId) + Send + Sync>>,
+        finalized: Option<transfer::DownloadJobChangeObserver>,
     ) -> Result<bool> {
         self.publish_lifecycle(LifecycleChange::Complete(token), finalized)
             .await
@@ -252,7 +251,7 @@ impl transfer::Ed2kTransferRuntime {
     async fn publish_lifecycle(
         &self,
         change: LifecycleChange,
-        finalized: Option<FinalizationObserver>,
+        finalized: Option<transfer::DownloadJobChangeObserver>,
     ) -> Result<bool> {
         let mut priority = None;
         loop {

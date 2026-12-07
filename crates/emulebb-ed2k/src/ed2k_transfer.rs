@@ -80,6 +80,10 @@ mod ich_salvage;
 mod inbound_admission;
 mod ingest;
 mod local_mutation;
+/// Called by the native owner after a durable change, under the content lock.
+/// The callback must not reenter the transfer owner.
+pub type DownloadJobChangeObserver = Arc<dyn Fn(emulebb_metadata::JobId) + Send + Sync>;
+
 pub use local_mutation::StorageSpaceReservation;
 pub use local_mutation::capacity::{TransferPersistenceLimits, UploadReadPermit};
 pub use local_mutation::{
