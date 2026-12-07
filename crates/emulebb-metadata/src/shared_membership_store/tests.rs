@@ -4,6 +4,48 @@ use crate::{
 };
 
 #[test]
+fn failed_root_scan_respects_newer_completion_and_ignore_generation() {
+    let store = MetadataStore::in_memory().unwrap();
+    let base = std::env::temp_dir().join("emulebb-failed-root-scan");
+    let root = base.join("root");
+    let sibling = base.join("sibling");
+    let original = store
+        .create_library_root(&root, false, true)
+        .unwrap()
+        .unwrap();
+    let other = store
+        .create_library_root(&sibling, false, true)
+        .unwrap()
+        .unwrap();
+    let stale = store.shared_root_scan_watermark(&root).unwrap();
+    store
+        .replace_root_memberships(
+            &root,
+            &stale,
+            std::iter::empty::<(PathBuf, PathBuf, NativeFileFingerprint)>(),
+        )
+        .unwrap();
+    assert!(
+        !store
+            .withdraw_failed_root_scans([(root.clone(), stale)])
+            .unwrap()
+    );
+    assert!(store.library_root(original.id).unwrap().unwrap().accessible);
+
+    let old_policy = store.shared_root_scan_watermark(&root).unwrap();
+    store
+        .add_shared_file_ignore_pattern("*.private.bin")
+        .unwrap();
+    let current_sibling = store.shared_root_scan_watermark(&sibling).unwrap();
+    let error = store
+        .withdraw_failed_root_scans([(sibling, current_sibling), (root, old_policy)])
+        .unwrap_err();
+    assert!(error.is::<crate::SharedIgnorePolicyChanged>());
+    assert!(store.library_root(original.id).unwrap().unwrap().accessible);
+    assert!(store.library_root(other.id).unwrap().unwrap().accessible);
+}
+
+#[test]
 fn overlapping_roots_withdraw_independently_and_keep_hash_cache() {
     let mut store = MetadataStore::in_memory().unwrap();
     let root = std::env::temp_dir().join("emulebb-membership-root");

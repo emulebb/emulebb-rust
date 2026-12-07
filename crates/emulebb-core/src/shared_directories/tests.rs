@@ -1492,6 +1492,7 @@ async fn root_scan_keeps_successful_membership_separate_from_offline_root() {
         })
         .to_vec();
     metadata.replace_shared_directory_roots(&roots).unwrap();
+    let offline_watermark = metadata.shared_root_scan_watermark(&offline).unwrap();
     let scan =
         scan_shared_directory_roots(roots, Arc::new(SharedFileIgnorePolicy::default()), metadata)
             .await
@@ -1504,8 +1505,121 @@ async fn root_scan_keeps_successful_membership_separate_from_offline_root() {
         scan.root_files[0].files[0].source_fingerprint,
         scan.files[0].source_fingerprint
     );
-    assert_eq!(scan.inaccessible_roots, vec![offline]);
+    assert_eq!(scan.inaccessible_roots, vec![(offline, offline_watermark)]);
     fs::remove_dir_all(available).ok();
+}
+
+#[tokio::test]
+async fn failed_full_scan_preserves_replacement_and_withdraws_current_sibling() {
+    let base = scratch_dir("failed-scan-root-incarnation");
+    let incoming = base.join("incoming");
+    let original_path = base.join("original");
+    let original_offline = base.join("original-offline");
+    let sibling_path = base.join("sibling");
+    let sibling_offline = base.join("sibling-offline");
+    for root in [&incoming, &original_path, &sibling_path] {
+        fs::create_dir_all(root).unwrap();
+    }
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap())
+        .unwrap()
+        .with_incoming_dir(incoming);
+    let reload = core.shared_reload_gate.lock().await;
+    let original = core
+        .create_library_root(original_path.to_str().unwrap(), false)
+        .await
+        .unwrap()
+        .unwrap();
+    let sibling = core
+        .create_library_root(sibling_path.to_str().unwrap(), false)
+        .await
+        .unwrap()
+        .unwrap();
+    let sibling_file = sibling_path.join("Sample.bin");
+    fs::write(&sibling_file, b"retained sibling sample").unwrap();
+    let sibling_share = core
+        .share_local_file(LocalShareCreate {
+            path: sibling_file.to_str().unwrap().to_owned(),
+            name: None,
+        })
+        .await
+        .unwrap();
+
+    fs::rename(&original_path, &original_offline).unwrap();
+    fs::rename(&sibling_path, &sibling_offline).unwrap();
+    let failed = scan_shared_files(&core).await.unwrap().inaccessible_roots;
+    assert_eq!(failed.len(), 2);
+
+    fs::rename(&original_offline, &original_path).unwrap();
+    assert!(matches!(
+        core.delete_library_root(original.id).await.unwrap(),
+        emulebb_metadata::MetadataLibraryRootDelete::Deleted(_)
+    ));
+    let replacement = core
+        .create_library_root(original_path.to_str().unwrap(), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(replacement.id, original.id);
+    assert_eq!(replacement.path, original.path);
+    let replacement_file = original_path.join("Sample.bin");
+    fs::write(&replacement_file, b"replacement root sample").unwrap();
+    let replacement_share = core
+        .share_local_file(LocalShareCreate {
+            path: replacement_file.to_str().unwrap().to_owned(),
+            name: None,
+        })
+        .await
+        .unwrap();
+
+    let store = &core.metadata_store;
+    assert_eq!(store.active_shared_content_count().unwrap(), 2);
+    assert!(
+        withdraw_failed_scan_roots(&core, failed.clone())
+            .await
+            .unwrap()
+    );
+    assert!(store.library_root(original.id).unwrap().is_none());
+    assert!(
+        store
+            .library_root(replacement.id)
+            .unwrap()
+            .unwrap()
+            .accessible
+    );
+    assert!(!store.library_root(sibling.id).unwrap().unwrap().accessible);
+    assert!(
+        store
+            .active_local_file_by_hash(&replacement_share.hash)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .active_local_file_by_hash(&sibling_share.hash)
+            .unwrap()
+            .is_none()
+    );
+    assert!(core.shared_root_unpublished.load(Ordering::Acquire));
+    assert!(publish_reload_catalog(&core, true, || true).await.unwrap());
+    assert!(!core.shared_root_unpublished.load(Ordering::Acquire));
+    let offered = core.shares().await;
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].hash, replacement_share.hash);
+
+    assert!(!withdraw_failed_scan_roots(&core, failed).await.unwrap());
+    let epoch = core
+        .ed2k_transfers
+        .begin_category_root_mutation()
+        .await
+        .unwrap()
+        .finish()
+        .expect("an unchanged batch must release its clean fence");
+    core.ed2k_transfers
+        .finish_scoped_root_publication(epoch)
+        .await;
+    drop(reload);
+    core.drain_persistence().await.unwrap();
+    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]

@@ -1080,6 +1080,15 @@ pub(crate) async fn drain_root_sql(core: &EmulebbCore) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) async fn clear_published_root_sql(core: &EmulebbCore, epoch: u64) {
+    // WHY: The rebuild only covers its observed root epoch. Serialize the
+    // check and clear with admission of a newer root SQL writer.
+    let _slot = core.shared_root_sql.lock().await;
+    if core.ed2k_transfers.root_observation_is_current(epoch) {
+        core.shared_root_unpublished.store(false, Ordering::Release);
+    }
+}
+
 async fn reconcile_root_availability(
     core: &EmulebbCore,
     previous: &mut HashMap<PathBuf, bool>,
@@ -1150,11 +1159,12 @@ async fn apply_root_availability(
         }
     }
     if withdrawn || core.shared_root_unpublished.load(Ordering::Acquire) {
+        let rebuild_epoch = core.ed2k_transfers.root_observation_epoch().await;
         core.ed2k_transfers
             .refresh_complete_shared_catalog()
             .await?;
         core.queue_ed2k_shared_catalog_publish();
-        core.shared_root_unpublished.store(false, Ordering::Release);
+        clear_published_root_sql(core, rebuild_epoch).await;
     }
     let Some(publication_epoch) = publication_epoch else {
         return Ok(());
@@ -2904,6 +2914,38 @@ mod tests {
         drop(core);
         let next = emulebb_metadata::ProfileLeaseGuard::try_lock(open_lock()).unwrap();
         drop(next);
+    }
+
+    #[tokio::test]
+    async fn old_catalog_publication_cannot_clear_a_newer_root_sql_marker() {
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap();
+        let rebuild_epoch = core.ed2k_transfers.root_observation_epoch().await;
+        let slot = core.shared_root_sql.lock().await;
+        let mut clear = Box::pin(clear_published_root_sql(&core, rebuild_epoch));
+        assert!(
+            poll_fn(|cx| Poll::Ready(clear.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+
+        // Model the newer retained writer finishing while the old rebuild's
+        // acknowledgement is waiting for the SQL slot.
+        let mutation = core
+            .ed2k_transfers
+            .begin_category_root_mutation()
+            .await
+            .unwrap();
+        core.shared_root_unpublished.store(true, Ordering::Release);
+        drop(mutation);
+        drop(slot);
+        clear.await;
+        assert!(core.shared_root_unpublished.load(Ordering::Acquire));
+
+        let current = core.ed2k_transfers.root_observation_epoch().await;
+        clear_published_root_sql(&core, current).await;
+        assert!(!core.shared_root_unpublished.load(Ordering::Acquire));
     }
 
     #[tokio::test]

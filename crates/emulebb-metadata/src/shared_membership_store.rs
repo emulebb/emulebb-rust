@@ -8,7 +8,9 @@ use std::{
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};
 
-use crate::{MetadataStore, NativeFileFingerprint, NativePath, store::unix_s};
+use crate::{
+    MetadataRootScanWatermark, MetadataStore, NativeFileFingerprint, NativePath, store::unix_s,
+};
 
 const LIBRARY_ROOT_SELECT: &str = "SELECT r.id,p.platform,p.native_path,r.watch_enabled,
     EXISTS(SELECT 1 FROM shared_directory_root_origins o WHERE o.root_id=r.id AND o.origin='implicit'),
@@ -69,6 +71,28 @@ fn active_library_root_paths(conn: &rusqlite::Connection) -> Result<Vec<PathBuf>
     )?;
     let paths = roots.query_map([], |row| crate::native_path::path_from_row(row, 0, 1))?;
     Ok(paths.collect::<rusqlite::Result<_>>()?)
+}
+
+fn set_root_accessibility(
+    tx: &rusqlite::Transaction<'_>,
+    root_id: i64,
+    accessible: bool,
+    removed_at: i64,
+) -> Result<bool> {
+    let changed = tx.execute(
+        "UPDATE shared_directory_roots SET accessible=?2 WHERE id=?1 AND accessible!=?2",
+        params![root_id, i64::from(accessible)],
+    )?;
+    let removed = if accessible {
+        0
+    } else {
+        tx.execute(
+            "UPDATE shared_file_memberships SET removed_at_s=?2
+             WHERE root_id=?1 AND removed_at_s IS NULL",
+            params![root_id, removed_at],
+        )?
+    };
+    Ok(changed != 0 || removed != 0)
 }
 
 #[derive(Debug)]
@@ -828,32 +852,60 @@ impl MetadataStore {
         accessible: bool,
     ) -> Result<bool> {
         let mut conn = self.connection()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut any_changed = false;
         let removed_at = unix_s();
         for root in roots {
             let native_path = NativePath::from(root.as_ref()).storage_bytes();
-            let changed = tx.execute(
-                "UPDATE shared_directory_roots SET accessible = ?3
-                 WHERE path_id = (SELECT id FROM local_paths WHERE platform = ?1 AND native_path = ?2)
-                   AND enabled = 1 AND deleted_at_s IS NULL AND accessible != ?3",
-                params![NativePath::platform(), native_path, i64::from(accessible)],
+            let root_id = tx
+                .query_row(
+                    "SELECT r.id FROM shared_directory_roots r
+                     JOIN local_paths p ON p.id=r.path_id
+                     WHERE p.platform=?1 AND p.native_path=?2 AND r.enabled=1 AND r.deleted_at_s IS NULL",
+                    params![NativePath::platform(), native_path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(root_id) = root_id {
+                any_changed |= set_root_accessibility(&tx, root_id, accessible, removed_at)?;
+            }
+        }
+        tx.commit()?;
+        Ok(any_changed)
+    }
+
+    /// Withdraw unsuccessful scans only for the same active root and scan revision.
+    pub fn withdraw_failed_root_scans(
+        &self,
+        roots: impl IntoIterator<Item = (PathBuf, MetadataRootScanWatermark)>,
+    ) -> Result<bool> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut any_changed = false;
+        let removed_at = unix_s();
+        for (root, watermark) in roots {
+            self.ensure_shared_ignore_rules_revision(watermark.ignore_rules_revision)?;
+            let native_path = NativePath::from(root.as_path()).storage_bytes();
+            let still_current = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM shared_directory_roots r
+                     JOIN local_paths p ON p.id=r.path_id
+                     WHERE r.id=?1 AND r.scan_revision=?2 AND p.platform=?3 AND p.native_path=?4
+                       AND r.enabled=1 AND r.deleted_at_s IS NULL
+                 )",
+                params![
+                    watermark.root_id,
+                    watermark.scan_revision,
+                    NativePath::platform(),
+                    native_path
+                ],
+                |row| row.get(0),
             )?;
-            let removed = if accessible {
-                0
-            } else {
-                tx.execute(
-                    "UPDATE shared_file_memberships SET removed_at_s = ?3
-                     WHERE root_id = (
-                         SELECT shared_directory_roots.id FROM shared_directory_roots
-                         JOIN local_paths ON local_paths.id = shared_directory_roots.path_id
-                         WHERE local_paths.platform = ?1 AND local_paths.native_path = ?2
-                           AND shared_directory_roots.enabled = 1 AND shared_directory_roots.deleted_at_s IS NULL
-                     ) AND removed_at_s IS NULL",
-                    params![NativePath::platform(), native_path, removed_at],
-                )?
-            };
-            any_changed |= changed != 0 || removed != 0;
+            // WHY: a failed walk has no authority over a replacement at the
+            // same path or over a newer successful scan of the original root.
+            if still_current {
+                any_changed |= set_root_accessibility(&tx, watermark.root_id, false, removed_at)?;
+            }
         }
         tx.commit()?;
         Ok(any_changed)

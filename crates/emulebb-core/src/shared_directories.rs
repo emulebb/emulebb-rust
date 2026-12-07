@@ -1056,7 +1056,7 @@ pub(crate) async fn scan_shared_directory_roots(
                 SharedIgnorePolicyChanged
             );
             if !std::fs::metadata(long_path(&root_path)).is_ok_and(|metadata| metadata.is_dir()) {
-                inaccessible_roots.push(root_path);
+                inaccessible_roots.push((root_path, watermark));
                 continue;
             }
             let mut collected = Vec::new();
@@ -1091,7 +1091,7 @@ pub(crate) async fn scan_shared_directory_roots(
                 }
                 Err(error) => {
                     tracing::warn!(root = %root_path.display(), %error, "shared root scan failed");
-                    inaccessible_roots.push(root_path);
+                    inaccessible_roots.push((root_path, watermark));
                 }
             }
         }
@@ -1114,8 +1114,130 @@ pub(crate) struct SharedScanResult {
     ignore_rules_revision: u64,
     files: Vec<ScannedSharedFile>,
     root_files: Vec<ScannedRootSnapshot>,
-    inaccessible_roots: Vec<PathBuf>,
+    inaccessible_roots: Vec<(PathBuf, MetadataRootScanWatermark)>,
     skipped_intake_count: usize,
+}
+
+async fn withdraw_failed_scan_roots(
+    core: &EmulebbCore,
+    roots: Vec<(PathBuf, MetadataRootScanWatermark)>,
+) -> Result<bool> {
+    use crate::shared_dir_monitor::RootSqlResult;
+    if roots.is_empty() {
+        return Ok(false);
+    }
+
+    let mut previously_withdrawn = false;
+    let (mut slot, mutation) = loop {
+        let epoch = core.ed2k_transfers.root_observation_epoch().await;
+        let mut slot = core.shared_root_sql.lock().await;
+        if let Some(task) = slot.as_mut() {
+            let result = task.await;
+            slot.take();
+            match result {
+                Ok(Ok(RootSqlResult::Mutation(changed))) => previously_withdrawn |= changed,
+                Ok(Ok(RootSqlResult::Descriptors(_))) => {}
+                Ok(Err(error)) => {
+                    core.shared_root_fault.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                Err(error) => {
+                    core.shared_root_fault.store(true, Ordering::Release);
+                    return Err(error.into());
+                }
+            }
+        }
+        if core.lifecycle_state_name() != "running" {
+            return Err(crate::persistence_owner::PersistenceError::Closing.into());
+        }
+        // WHY: settle the previous worker's clean fence first. Conditional
+        // begin does not wait for an odd epoch while the SQL slot is held.
+        if let Some(mutation) = core
+            .ed2k_transfers
+            .begin_observed_root_mutation(epoch)
+            .await?
+        {
+            break (slot, mutation);
+        }
+    };
+    if core.lifecycle_state_name() != "running" {
+        let clean_epoch = mutation.finish();
+        drop(slot);
+        if let Some(epoch) = clean_epoch {
+            core.ed2k_transfers
+                .finish_scoped_root_publication(epoch)
+                .await;
+        }
+        return Err(crate::persistence_owner::PersistenceError::Closing.into());
+    }
+    let metadata = core.metadata_store.clone();
+    let runtime = Arc::clone(&core.ed2k_transfers);
+    let unpublished = Arc::clone(&core.shared_root_unpublished);
+    let fault = Arc::clone(&core.shared_root_fault);
+    *slot = Some(tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            let result = metadata.withdraw_failed_root_scans(roots);
+            if matches!(result, Ok(true)) {
+                unpublished.store(true, Ordering::Release);
+            }
+            (result, mutation.finish())
+        })
+        .await;
+        let (result, clean_epoch) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                fault.store(true, Ordering::Release);
+                return Err(error.into());
+            }
+        };
+        let changed = match result {
+            Ok(changed) => changed,
+            // WHY: a superseded scan rolled back the entire batch and is
+            // normal even if its waiter is gone. The reload checks its own
+            // generation again before continuing.
+            Err(error) if error.is::<SharedIgnorePolicyChanged>() => false,
+            Err(error) => return Err(error),
+        };
+        if !changed && let Some(epoch) = clean_epoch {
+            runtime.finish_scoped_root_publication(epoch).await;
+        }
+        Ok(RootSqlResult::Mutation(changed))
+    }));
+    let settled = slot.as_mut().expect("failed scan batch is installed").await;
+    slot.take();
+    match settled {
+        Ok(Ok(RootSqlResult::Mutation(changed))) => Ok(changed || previously_withdrawn),
+        Ok(Ok(RootSqlResult::Descriptors(_))) => unreachable!(),
+        Ok(Err(error)) => Err(error),
+        Err(error) => {
+            core.shared_root_fault.store(true, Ordering::Release);
+            Err(error.into())
+        }
+    }
+}
+
+async fn publish_reload_catalog(
+    core: &EmulebbCore,
+    withdrawn: bool,
+    keep_running: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<bool> {
+    if !keep_running() {
+        return Ok(false);
+    }
+    let pending_epoch = if withdrawn || core.shared_root_unpublished.load(Ordering::Acquire) {
+        Some(core.ed2k_transfers.root_observation_epoch().await)
+    } else {
+        None
+    };
+    let published = core
+        .ed2k_transfers
+        .refresh_complete_shared_catalog_while(keep_running)
+        .await?
+        .is_some();
+    if published && let Some(epoch) = pending_epoch {
+        crate::shared_dir_monitor::clear_published_root_sql(core, epoch).await;
+    }
+    Ok(published)
 }
 
 async fn persist_scanned_roots(
@@ -1939,16 +2061,8 @@ pub(crate) async fn reload_shared_directories(core: &EmulebbCore) -> Result<Vec<
     });
     // Incremental skip: only (re)hash files whose native fingerprint is not
     // safely reusable; unchanged files keep their persisted shares.
-    for root in &scan.inaccessible_roots {
-        let metadata = core.metadata_store.clone();
-        let root = root.clone();
-        let root_mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
-        tokio::task::spawn_blocking(move || {
-            let _root_mutation = root_mutation;
-            metadata.set_shared_root_accessible(&root, false)
-        })
-        .await??;
-    }
+    let withdrawn = withdraw_failed_scan_roots(core, scan.inaccessible_roots).await?;
+    check_scan_ignore_policy(core, revision)?;
     let root_files = scan.root_files;
     let mut plan = plan_incremental_reload(core, scan.files).await?;
     plan.stats.skipped_intake_count = scan.skipped_intake_count;
@@ -1992,9 +2106,10 @@ pub(crate) async fn reload_shared_directories(core: &EmulebbCore) -> Result<Vec<
     persist_scanned_roots(core, root_files).await?;
     // A synchronous caller receives the catalog only after its memberships and
     // complete offer projection agree, including removal of vanished copies.
-    core.ed2k_transfers
-        .refresh_complete_shared_catalog()
-        .await?;
+    anyhow::ensure!(
+        publish_reload_catalog(core, withdrawn, || true).await?,
+        "foreground catalog rebuild did not complete"
+    );
     // WHY: a verified path can be reusable before it has active membership.
     // Resolve the result after admission so those files cannot disappear from
     // a successful synchronous reload, and propagate catalog read failures.
@@ -2541,16 +2656,8 @@ async fn run_shared_directories_reload_pass(core: &EmulebbCore) -> Result<()> {
     check_scan_ignore_policy(core, revision)?;
     let scanned = scan.files.len();
     let skipped_intake_count = scan.skipped_intake_count;
-    for root in &scan.inaccessible_roots {
-        let metadata = core.metadata_store.clone();
-        let root = root.clone();
-        let root_mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
-        tokio::task::spawn_blocking(move || {
-            let _root_mutation = root_mutation;
-            metadata.set_shared_root_accessible(&root, false)
-        })
-        .await??;
-    }
+    let withdrawn = withdraw_failed_scan_roots(core, scan.inaccessible_roots).await?;
+    check_scan_ignore_policy(core, revision)?;
     let root_files = scan.root_files;
     record_reload_progress(core, |diagnostics| {
         diagnostics.phase = "planning".to_string();
@@ -2610,13 +2717,10 @@ async fn run_shared_directories_reload_pass(core: &EmulebbCore) -> Result<()> {
         diagnostics.updated_at = Some(current_time_s());
     });
     tracing::info!("shared-directory reload rebuilding complete catalog");
-    if core
-        .ed2k_transfers
-        .refresh_complete_shared_catalog_while(move || {
-            background_core.lifecycle_state_name() == "running"
-        })
-        .await?
-        .is_none()
+    if !publish_reload_catalog(core, withdrawn, move || {
+        background_core.lifecycle_state_name() == "running"
+    })
+    .await?
     {
         return Ok(());
     }
