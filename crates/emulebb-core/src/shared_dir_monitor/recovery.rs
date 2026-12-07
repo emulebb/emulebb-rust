@@ -375,6 +375,54 @@ mod tests {
             pending.is_none(),
             "a new readability sample must keep the retry backoff"
         );
+        let reload_gate = core.shared_reload_gate.lock().await;
+        run_round(&core, &mut pending, Instant::now() + RETRY_MAX)
+            .await
+            .unwrap();
+        let (entered, entered_rx) = oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *core.shared_root_io_gate.lock().unwrap() = Some((entered, release_rx));
+        drop(reload_gate);
+        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let sibling_edit = tokio::time::timeout(
+            Duration::from_secs(10),
+            core.patch_library_root_watch(sibling_id, false),
+        )
+        .await;
+        release.send(()).unwrap();
+        assert!(!sibling_edit.unwrap().unwrap().unwrap().watch_enabled);
+        assert!(
+            !store
+                .library_root(sibling_id)
+                .unwrap()
+                .unwrap()
+                .watch_enabled
+        );
+
+        let stale = pending.take().unwrap();
+        let stale_token = stale.token;
+        let error = wait(stale).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "root state changed during watched-root identity probe"
+        );
+        crate::shared_directories::drain_reload(&core)
+            .await
+            .unwrap();
+        assert!(!store.library_root(id).unwrap().unwrap().accessible);
+        assert_eq!(
+            store.shared_root_scan_completion(&root).unwrap(),
+            Some(baseline)
+        );
+        assert_eq!(core.shares().await.len(), 1);
+
+        coverage.update(stale_token, State::Degraded, Instant::now());
+        reconcile_root_availability(&core, &mut previous, &mut rejoins, true)
+            .await
+            .unwrap();
         run_round(&core, &mut pending, Instant::now() + RETRY_MAX)
             .await
             .unwrap();

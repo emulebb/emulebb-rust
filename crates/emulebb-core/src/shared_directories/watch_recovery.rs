@@ -1,5 +1,6 @@
 //! Owned, single-root reconciliation after native watcher loss.
 use super::*;
+use crate::shared_dir_monitor::{RootIoRequest, RootIoResult, run_root_io};
 use emulebb_ed2k::ed2k_transfer::{NativeDirectoryScanIdentity, native_directory_scan_identity};
 use tokio::sync::oneshot;
 
@@ -154,14 +155,30 @@ async fn run_watch_recovery(
         "daemon is closing"
     );
 
+    // A native identity probe can block on an unavailable mount. Only
+    // fence the transaction, and reject observations from an older epoch.
+    let epoch = core.ed2k_transfers.root_observation_epoch().await;
+    let RootIoResult::DirectoryIdentity(observed) =
+        run_root_io(core, RootIoRequest::DirectoryIdentity(path.clone())).await?
+    else {
+        unreachable!()
+    };
+    anyhow::ensure!(
+        observed.context("watched-root identity unavailable")? == identity,
+        "watched-root directory changed during recovery"
+    );
+    anyhow::ensure!(
+        core.lifecycle_state_name() == "running",
+        "daemon is closing"
+    );
+    let mutation = core
+        .ed2k_transfers
+        .begin_observed_root_mutation(epoch)
+        .await?
+        .context("root state changed during watched-root identity probe")?;
     let metadata = core.metadata_store.clone();
-    let mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
     let changed = tokio::task::spawn_blocking(move || {
         let _mutation = mutation;
-        anyhow::ensure!(
-            watched_root_identity(&path)? == identity,
-            "watched-root directory changed during recovery"
-        );
         metadata.recover_watched_root_memberships(&path, &watermark, members)
     })
     .await??;

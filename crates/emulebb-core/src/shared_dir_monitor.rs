@@ -10,6 +10,7 @@
 mod recovery;
 
 use anyhow::Context;
+use emulebb_ed2k::ed2k_transfer::{NativeDirectoryScanIdentity, native_directory_scan_identity};
 use emulebb_metadata::NativeFileFingerprint;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -947,6 +948,7 @@ pub(crate) enum RootIoRequest {
         PathBuf,
         NativeFileFingerprint,
     ),
+    DirectoryIdentity(PathBuf),
     Canonical(Vec<String>),
 }
 
@@ -956,6 +958,7 @@ pub(crate) enum RootIoResult {
     WatchesRefreshed(usize),
     Inspected(Vec<(MetadataSharedDirectoryRoot, bool)>),
     Availability(RootAvailabilityObservation),
+    DirectoryIdentity(Option<NativeDirectoryScanIdentity>),
     Canonical(Vec<PathBuf>),
 }
 
@@ -1048,8 +1051,7 @@ pub(crate) async fn run_root_io(
                         && (!root.accessible || pending.contains(&root.path))
                         && let Some(completion) =
                             metadata.shared_root_scan_completion(&root.path)?
-                        && let Some(directory) =
-                            emulebb_ed2k::ed2k_transfer::native_directory_scan_identity(&native)
+                        && let Some(directory) = native_directory_scan_identity(&native)
                     {
                         observation.watched_rejoins.insert(
                             root.path.clone(),
@@ -1064,6 +1066,9 @@ pub(crate) async fn run_root_io(
                 }
                 Ok(RootIoResult::Availability(observation))
             }
+            RootIoRequest::DirectoryIdentity(path) => Ok(RootIoResult::DirectoryIdentity(
+                native_directory_scan_identity(&long_path(&path)),
+            )),
             RootIoRequest::Canonical(paths) => Ok(RootIoResult::Canonical(
                 paths
                     .iter()
