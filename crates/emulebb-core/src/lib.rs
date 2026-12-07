@@ -145,7 +145,7 @@ pub use library_files::{
 mod library_policy;
 pub use library_locations::{LIBRARY_LOCATION_PAGE_BYTES, LibraryLocation, LibraryLocationPage};
 mod library_roots;
-pub use library_policy::LibraryReply;
+pub use library_policy::{LibraryReply, parse_canonical_md4};
 pub use library_roots::{LibraryRoot, LibraryRootPage, LibraryRootWatchState, LibraryScan};
 mod library_sharing;
 pub use library_sharing::{LibraryFileChange, LibrarySharingOutcome, LibrarySharingRequest};

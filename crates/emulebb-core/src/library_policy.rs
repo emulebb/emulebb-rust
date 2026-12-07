@@ -7,11 +7,21 @@ use serde::{Serialize, Serializer};
 
 pub(crate) const RESULT_BYTES: usize = 64 * 1024;
 
+/// Decode the canonical lowercase MD4 identifier used by the native API.
+pub fn parse_canonical_md4(input: &str) -> Option<[u8; 16]> {
+    let mut bytes = [0; 16];
+    if input.len() != bytes.len() * 2 {
+        return None;
+    }
+    data_encoding::HEXLOWER
+        .decode_mut(input.as_bytes(), &mut bytes)
+        .ok()?;
+    Some(bytes)
+}
+
 pub(crate) fn validate_hash(hash: &str) -> Result<()> {
     ensure!(
-        hash.len() == 32
-            && !hash.bytes().any(|b| b.is_ascii_uppercase())
-            && hex::decode_to_slice(hash, &mut [0u8; 16]).is_ok(),
+        parse_canonical_md4(hash).is_some(),
         "hash must be 32 lowercase hexadecimal characters"
     );
     Ok(())

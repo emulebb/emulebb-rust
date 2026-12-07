@@ -502,7 +502,7 @@ fn validate_positive_decimal_id(value: &str, field: &'static str) -> Result<(), 
 }
 
 fn validate_lowercase_md4_hex(value: &str, field: &'static str) -> Result<(), Box<Response>> {
-    if is_lowercase_md4_hex(value) {
+    if emulebb_core::parse_canonical_md4(value).is_some() {
         return Ok(());
     }
     Err(Box::new(
@@ -513,13 +513,6 @@ fn validate_lowercase_md4_hex(value: &str, field: &'static str) -> Result<(), Bo
         )
         .into_response(),
     ))
-}
-
-fn is_lowercase_md4_hex(value: &str) -> bool {
-    value.len() == 32
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn route_query_fields(
