@@ -43,12 +43,12 @@ class TestPlatformGraph(unittest.TestCase):
             "path": "rust", "ref": "${{ github.workflow_sha }}", "persist-credentials": False,
         })
         for path, repo, pin in (
-            ("builder", "emulebb-build", None),
+            ("builder", "emulebb-build", "EMULEBB_RELEASE_VALIDATOR_REF"),
             ("harness", "emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF"),
             ("tooling", "emulebb-tooling", "EMULEBB_TOOLING_REF"),
         ):
             with self.subTest(path=path):
-                revision = release["env"][pin] if pin else "e80f23dc347bdcf1070f9b74e83be53ea21e95f2"
+                revision = release["env"][pin]
                 self.assertEqual(checkouts[path], {
                     "path": path, "repository": f"emulebb/{repo}",
                     "ref": revision, "persist-credentials": False,
