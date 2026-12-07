@@ -1527,7 +1527,7 @@ async fn cancelled_queued_category_delete_publishes_one_bulk_reset_before_drain(
     assert_eq!(reset.id(), events.reset.id() + 1);
     assert_eq!(reset.epoch(), events.reset.epoch());
     assert!(matches!(
-        reset,
+        reset.as_ref(),
         DownloadEvent::SyncReset {
             reason: DownloadEventResetReason::BulkChange,
             missed: None,

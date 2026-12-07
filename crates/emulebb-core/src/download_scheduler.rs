@@ -1075,8 +1075,8 @@ mod tests {
             drop(updated);
             if !shutting_down {
                 assert!(matches!(
-                    events.receiver.try_recv(),
-                    Ok(crate::DownloadEvent::Changed { download_id, .. }) if download_id == id
+                    events.receiver.try_recv().as_deref(),
+                    Ok(crate::DownloadEvent::Changed { download_id, .. }) if *download_id == id
                 ));
             }
             assert!(matches!(
@@ -1137,8 +1137,8 @@ mod tests {
         );
         drop(guard);
         assert!(matches!(
-            events.receiver.try_recv(),
-            Ok(crate::DownloadEvent::Changed { download_id, .. }) if download_id == id
+            events.receiver.try_recv().as_deref(),
+            Ok(crate::DownloadEvent::Changed { download_id, .. }) if *download_id == id
         ));
         assert!(matches!(
             events.receiver.try_recv(),

@@ -1172,8 +1172,8 @@ async fn delivered_job_finalizes_once_after_category_destination_changes() {
     let mut events = core.subscribe_download_events(crate::DownloadEventResetReason::Initial, None);
     assert_eq!(core.maintain_download_delivery().await.unwrap(), 1);
     assert!(matches!(
-        events.receiver.try_recv().unwrap(),
-        crate::DownloadEvent::Changed { download_id, .. } if download_id == token.job_id
+        events.receiver.try_recv().unwrap().as_ref(),
+        crate::DownloadEvent::Changed { download_id, .. } if *download_id == token.job_id
     ));
     assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
     assert!(matches!(
@@ -1337,8 +1337,8 @@ async fn delivered_job_retains_history_and_removal_preserves_output() {
     let mut events = core.subscribe_download_events(crate::DownloadEventResetReason::Initial, None);
     assert!(core.deliver_completed_download(token).await.unwrap());
     assert!(matches!(
-        events.receiver.try_recv().unwrap(),
-        crate::DownloadEvent::Changed { download_id, .. } if download_id == token.job_id
+        events.receiver.try_recv().unwrap().as_ref(),
+        crate::DownloadEvent::Changed { download_id, .. } if *download_id == token.job_id
     ));
     let path = incoming.join("Sample.bin");
     assert_eq!(std::fs::read(&path).unwrap(), payload);
@@ -1384,8 +1384,8 @@ async fn delivered_job_retains_history_and_removal_preserves_output() {
         crate::DownloadChange::Changed
     );
     assert!(matches!(
-        events.receiver.try_recv().unwrap(),
-        crate::DownloadEvent::Removed { download_id, .. } if download_id == token.job_id
+        events.receiver.try_recv().unwrap().as_ref(),
+        crate::DownloadEvent::Removed { download_id, .. } if *download_id == token.job_id
     ));
     core.ed2k_transfers
         .cleanup_removed_download_job(token.job_id)
@@ -1645,8 +1645,8 @@ async fn recorded_delivery_finalizes_after_restart_without_internal_storage() {
     assert_eq!(core.maintain_download_delivery().await.unwrap(), 1);
     assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
     assert!(matches!(
-        events.receiver.try_recv().unwrap(),
-        crate::DownloadEvent::Changed { download_id, .. } if download_id == token.job_id
+        events.receiver.try_recv().unwrap().as_ref(),
+        crate::DownloadEvent::Changed { download_id, .. } if *download_id == token.job_id
     ));
     assert!(matches!(
         events.receiver.try_recv(),

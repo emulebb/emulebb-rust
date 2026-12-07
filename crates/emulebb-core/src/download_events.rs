@@ -2,6 +2,7 @@
 use crate::{EmulebbCore, JobId};
 use emulebb_ed2k::ed2k_transfer::DownloadJobChangeObserver;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
@@ -82,16 +83,38 @@ pub struct DownloadEventDiagnostics {
     pub resume_behavior: String,
 }
 pub struct DownloadEventSubscription {
-    pub receiver: broadcast::Receiver<DownloadEvent>,
+    pub receiver: broadcast::Receiver<Arc<DownloadEvent>>,
     pub reset: DownloadEvent,
 }
+
+/// A baseline applies to one daemon event epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadEventPosition {
+    pub epoch: String,
+    pub revision: u64,
+}
+
+/// Internal consumer result. A reset requires a fresh projection at the
+/// returned baseline before requesting further changes.
+#[derive(Debug)]
+pub enum DownloadChanges {
+    Delta {
+        through: DownloadEventPosition,
+        events: Vec<Arc<DownloadEvent>>,
+    },
+    Reset {
+        through: DownloadEventPosition,
+    },
+}
+
 struct State {
     epoch: String,
     revision: u64,
+    history: VecDeque<Arc<DownloadEvent>>,
 }
 pub(crate) struct DownloadEvents {
     state: Mutex<State>,
-    sender: broadcast::Sender<DownloadEvent>,
+    sender: broadcast::Sender<Arc<DownloadEvent>>,
 }
 impl Default for DownloadEvents {
     fn default() -> Self {
@@ -100,6 +123,7 @@ impl Default for DownloadEvents {
             state: Mutex::new(State {
                 epoch: uuid::Uuid::new_v4().to_string(),
                 revision: 0,
+                history: VecDeque::new(),
             }),
             sender,
         }
@@ -133,15 +157,50 @@ impl DownloadEvents {
         if state.revision == u64::MAX {
             state.epoch = uuid::Uuid::new_v4().to_string();
             state.revision = 0;
-            let _ = self.sender.send(DownloadEvent::SyncReset {
+            state.history.clear();
+            let _ = self.sender.send(Arc::new(DownloadEvent::SyncReset {
                 id: 0,
                 epoch: state.epoch.clone(),
                 reason: DownloadEventResetReason::EpochChanged,
                 missed: None,
-            });
+            }));
         }
         state.revision += 1;
-        let _ = self.sender.send(event(state.revision, state.epoch.clone()));
+        let event = Arc::new(event(state.revision, state.epoch.clone()));
+        if state.history.len() == CHANNEL_CAPACITY {
+            state.history.pop_front();
+        }
+        state.history.push_back(Arc::clone(&event));
+        let _ = self.sender.send(event);
+    }
+
+    fn changes(&self, after: Option<&DownloadEventPosition>) -> DownloadChanges {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let through = DownloadEventPosition {
+            epoch: state.epoch.clone(),
+            revision: state.revision,
+        };
+        let Some(after) =
+            after.filter(|after| after.epoch == state.epoch && after.revision <= state.revision)
+        else {
+            return DownloadChanges::Reset { through };
+        };
+        let count = state.revision - after.revision;
+        if count > state.history.len() as u64 {
+            return DownloadChanges::Reset { through };
+        }
+        // History is contiguous within the epoch. Exclude the caller's baseline.
+        let events = state.history.range(state.history.len() - count as usize..);
+        if events
+            .clone()
+            .any(|event| matches!(event.as_ref(), DownloadEvent::SyncReset { .. }))
+        {
+            return DownloadChanges::Reset { through };
+        }
+        DownloadChanges::Delta {
+            through,
+            events: events.cloned().collect(),
+        }
     }
     fn subscribe(
         &self,
@@ -191,6 +250,13 @@ impl EmulebbCore {
     }
     pub fn download_event_diagnostics(&self) -> DownloadEventDiagnostics {
         self.download_events.diagnostics()
+    }
+
+    /// Read published identity notifications, or acquire the baseline for a
+    /// fresh projection. Capture the baseline before reading the projection so
+    /// subsequent changes are not skipped.
+    pub fn download_changes(&self, after: Option<&DownloadEventPosition>) -> DownloadChanges {
+        self.download_events.changes(after)
     }
 }
 

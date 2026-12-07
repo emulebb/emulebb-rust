@@ -187,7 +187,7 @@ async fn admitted_patch_finishes_core_publication_after_disconnect() {
     gate.release.notify_one();
     owner.close_and_drain().await.unwrap();
     assert!(
-        matches!(events.receiver.try_recv().unwrap(),crate::DownloadEvent::Changed{download_id,..} if download_id==job.token.job_id)
+        matches!(events.receiver.try_recv().unwrap().as_ref(),crate::DownloadEvent::Changed{download_id,..} if *download_id==job.token.job_id)
     );
     assert_eq!(
         core.state.lock().await.transfers[&file_hash].name,

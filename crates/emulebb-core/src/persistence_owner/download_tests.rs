@@ -436,10 +436,10 @@ async fn admitted_batch_finishes_later_jobs_and_execution_cancellation_after_abo
         events.receiver.try_recv().unwrap(),
     ];
     assert!(
-        matches!(changed[0],crate::DownloadEvent::Changed{download_id,..} if download_id==first.job_id)
+        matches!(changed[0].as_ref(),crate::DownloadEvent::Changed{download_id,..} if *download_id==first.job_id)
     );
     assert!(
-        matches!(changed[1],crate::DownloadEvent::Changed{download_id,..} if download_id==last.job_id)
+        matches!(changed[1].as_ref(),crate::DownloadEvent::Changed{download_id,..} if *download_id==last.job_id)
     );
     assert_eq!(tests::usage(&owner), (0, 0));
 }
@@ -480,6 +480,9 @@ async fn committed_start_stop_and_remove_notify_despite_catalogue_publication_fa
             crate::Ed2kHash::from_bytes([0x74; 16]),
         )
         .unwrap();
+    let crate::DownloadChanges::Reset { through: baseline } = core.download_changes(None) else {
+        panic!("initial poll must return a baseline");
+    };
     let mut stream = core.subscribe_download_events(DownloadEventResetReason::Initial, None);
     let sql = rusqlite::Connection::open(&database).unwrap();
     // These durable job transactions do not need the sharing-policy projection.
@@ -517,6 +520,12 @@ async fn committed_start_stop_and_remove_notify_despite_catalogue_publication_fa
     assert!(remove_attempt.cancellation().is_cancelled());
     assert!(!newer_attempt.cancellation().is_cancelled());
 
+    let crate::DownloadChanges::Delta { through, events } = core.download_changes(Some(&baseline))
+    else {
+        panic!("committed changes must be available to polling clients");
+    };
+    assert_eq!(events.len(), 4);
+    assert_eq!(through.revision, baseline.revision + 4);
     for (offset, (token, removed)) in [
         (start, false),
         (stop, false),
@@ -527,11 +536,12 @@ async fn committed_start_stop_and_remove_notify_despite_catalogue_publication_fa
     .enumerate()
     {
         let event = stream.receiver.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&events[offset], &event));
         assert_eq!(event.id(), stream.reset.id() + offset as u64 + 1);
-        match (event, removed) {
+        match (event.as_ref(), removed) {
             (DownloadEvent::Changed { download_id, .. }, false)
             | (DownloadEvent::Removed { download_id, .. }, true) => {
-                assert_eq!(download_id, token.job_id)
+                assert_eq!(*download_id, token.job_id)
             }
             (event, _) => panic!("unexpected download event {event:?}"),
         }

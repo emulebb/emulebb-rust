@@ -156,7 +156,8 @@ pub use library_tags::{
 };
 mod download_events;
 pub use download_events::{
-    DownloadEvent, DownloadEventDiagnostics, DownloadEventResetReason, DownloadEventSubscription,
+    DownloadChanges, DownloadEvent, DownloadEventDiagnostics, DownloadEventPosition,
+    DownloadEventResetReason, DownloadEventSubscription,
 };
 mod download_patch_api;
 pub use emulebb_metadata::{

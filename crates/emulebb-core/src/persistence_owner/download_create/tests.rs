@@ -108,7 +108,7 @@ async fn caller_abort_after_sql_cannot_skip_scheduler_publication() {
     .unwrap();
     owner.close_and_drain().await.unwrap();
     assert!(
-        matches!(events.receiver.try_recv().unwrap(),crate::DownloadEvent::Changed{download_id,..} if download_id.get()==1)
+        matches!(events.receiver.try_recv().unwrap().as_ref(),crate::DownloadEvent::Changed{download_id,..} if download_id.get()==1)
     );
     assert_eq!(super::super::tests::usage(&owner), (0, 0));
 }

@@ -60,7 +60,7 @@ pub(crate) async fn events(
             }
             if let Some(event) = pending_reset {
                 return Some((
-                    Ok::<_, Infallible>(sse_event(event)),
+                    Ok::<_, Infallible>(sse_event(&event)),
                     (receiver, core, None, shutdown),
                 ));
             }
@@ -77,7 +77,7 @@ pub(crate) async fn events(
             };
             match event {
                 Ok(event) => Some((
-                    Ok::<_, Infallible>(sse_event(event)),
+                    Ok::<_, Infallible>(sse_event(&event)),
                     (receiver, core, None, shutdown),
                 )),
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
@@ -85,7 +85,7 @@ pub(crate) async fn events(
                         .subscribe_download_events(DownloadEventResetReason::Lagged, Some(missed));
                     let event = subscription.reset;
                     Some((
-                        Ok::<_, Infallible>(sse_event(event)),
+                        Ok::<_, Infallible>(sse_event(&event)),
                         (subscription.receiver, core, None, shutdown),
                     ))
                 }
@@ -112,10 +112,10 @@ pub(crate) async fn event_status(State(state): State<RestState>) -> impl IntoRes
     api_ok(state.core.download_event_diagnostics())
 }
 
-fn sse_event(event: DownloadEvent) -> Event {
+fn sse_event(event: &DownloadEvent) -> Event {
     let id = event.cursor();
     let event_type = event.sse_name();
-    let data = serde_json::to_string(&event)
+    let data = serde_json::to_string(event)
         .expect("download events contain only serializable scalar identities");
     Event::default().id(id).event(event_type).data(data)
 }
