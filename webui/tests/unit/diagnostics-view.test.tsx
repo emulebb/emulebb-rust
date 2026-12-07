@@ -108,9 +108,11 @@ describe("DiagnosticsView", () => {
 
     render(<DiagnosticsView app={{}} capabilities={{}} runtimeDiagnostics={null}
       eventStreamStatus={{ mode: "polling", enabled: false, connected: false, reconnectAttempts: 0, pollIntervalMs: 1000, retryIntervalMs: 1000 }}
-      client={client} run={async (operation) => { await operation(); }} />);
+      client={client} run={async (operation) => { await operation(); }} focusStorage />);
 
-    const storage = within(screen.getByRole("region", { name: "Storage" }));
+    const storagePanel = screen.getByRole("region", { name: "Storage" });
+    expect(storagePanel).toHaveFocus();
+    const storage = within(storagePanel);
     const refresh = storage.getByRole("button", { name: "Refresh storage" });
     expect(screen.getByRole("heading", { name: "Daemon resources" })).toBeInTheDocument();
     expect(storage.getByRole("status")).toHaveTextContent("Loading storage");

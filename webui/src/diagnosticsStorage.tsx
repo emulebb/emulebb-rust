@@ -1,4 +1,4 @@
-import { useCallback, useId, useState } from "preact/hooks";
+import { useCallback, useEffect, useId, useRef, useState } from "preact/hooks";
 import { RefreshCw } from "lucide-preact";
 import type { RestClient, StorageRole, StorageStatus } from "./api";
 import { EmptyRow, TableScroll } from "./components";
@@ -16,8 +16,12 @@ const roleLabels: Record<StorageRole["kind"], string> = {
   diagnostics: "Diagnostics"
 };
 
-export function DiagnosticsStorage({ client }: { client: RestClient }) {
+export function DiagnosticsStorage({ client, focused }: { client: RestClient; focused?: boolean }) {
   const heading = useId();
+  const section = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (focused) section.current?.focus();
+  }, [focused]);
   const [storage, setStorage] = useState<StorageStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -37,7 +41,7 @@ export function DiagnosticsStorage({ client }: { client: RestClient }) {
   useRefreshRead(read, generation);
 
   return (
-    <section class="panel card" aria-labelledby={heading}>
+    <section class="panel card" aria-labelledby={heading} ref={section} tabIndex={-1}>
       <div class="section-title">
         <h2 id={heading}>Storage</h2>
         <button class="btn" type="button" disabled={loading} onClick={() => setGeneration((value) => value + 1)}>

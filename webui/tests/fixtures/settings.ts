@@ -57,6 +57,7 @@ export const settingsSurfaceFixture: SettingsSurface = {
     { name: "ipFilter", class: "existingSectionResource", route: "/api/v1/ip-filter", uiSection: "IP Filter", description: "Filter state and reload." },
     { name: "vpnGuard", class: "existingSectionResource", route: "/api/v1/vpn-guard", uiSection: "VPN Guard", description: "VPN guard state and probe." },
     { name: "diagnostics", class: "existingSectionResource", route: "/api/v1/diagnostics", uiSection: "Diagnostics", description: "Runtime diagnostics." },
+    { name: "storage", class: "existingSectionResource", route: "/api/v1/storage", uiSection: "Storage diagnostics", description: "Available and total space for daemon paths." },
     { name: "logs", class: "existingSectionResource", route: "/api/v1/logs", uiSection: "Logs", description: "Recent logs." }
   ]
 };

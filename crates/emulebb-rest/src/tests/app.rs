@@ -267,6 +267,13 @@ async fn settings_surface_describes_settings_fields_and_section_resources() {
             .any(|entry| entry["name"] == "libraryRoots"
                 && entry["route"] == "/api/v1/library/roots")
     );
+    assert!(
+        value["data"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["name"] == "storage" && entry["route"] == "/api/v1/storage" })
+    );
 }
 
 #[tokio::test]

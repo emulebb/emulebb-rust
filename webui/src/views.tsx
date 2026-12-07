@@ -3112,6 +3112,7 @@ export function DiagnosticsView(props: {
   capabilities: unknown;
   runtimeDiagnostics: RuntimeDiagnostics | null;
   eventStreamStatus: EventStreamStatus;
+  focusStorage?: boolean;
   client: RestClient;
   run: RunFunction;
 }) {
@@ -3196,7 +3197,7 @@ export function DiagnosticsView(props: {
               : `CPU average over ${(resources.cpuSampleIntervalMs / 1000).toFixed(1)} s.`}`}
         </p>
       </section>
-      <DiagnosticsStorage client={props.client} />
+      <DiagnosticsStorage client={props.client} focused={props.focusStorage} />
       <section class="view-grid">
         <Metric label="Process" value={String(diagnostics.processId ?? "n/a")} />
         <Metric label="Known Files" value={String(diagnostics.knownFileCount ?? 0)} />

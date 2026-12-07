@@ -108,6 +108,7 @@ const settingsSectionTabs: Record<string, Tab> = {
   servers: "servers",
   kad: "kad",
   diagnostics: "diagnostics",
+  storage: "diagnostics",
   logs: "logs",
   network: "network",
   nat: "settings",
@@ -309,6 +310,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   }, []);
 
   const navigateToTab = useCallback((nextTab: Tab) => {
+    setSettingsSectionTarget(null);
     navigate({ tab: nextTab, mobile: route.mobile });
   }, [navigate, route.mobile]);
 
@@ -319,6 +321,7 @@ export function App({ appearance }: { appearance: Appearance }) {
 
   useEffect(() => {
     const syncRoute = () => {
+      setSettingsSectionTarget(null);
       setMobileMenuExpanded(false);
       setAppearanceOpen(false);
       setSupportingReadError("");
@@ -1108,12 +1111,12 @@ export function App({ appearance }: { appearance: Appearance }) {
                   if (!sessionSignal.aborted) setSettings(nextSettings);
                 }}
                 openSection={(name) => {
-                  setSettingsSectionTarget(name);
                   navigateToTab(settingsSectionTabs[name] ?? "settings");
+                  setSettingsSectionTarget(name);
                 }}
               />
             )}
-            {tab === "diagnostics" && <DiagnosticsView app={appInfo} capabilities={capabilities} runtimeDiagnostics={runtimeDiagnostics} eventStreamStatus={eventStreamStatus} client={client} run={run} />}
+            {tab === "diagnostics" && <DiagnosticsView app={appInfo} capabilities={capabilities} runtimeDiagnostics={runtimeDiagnostics} eventStreamStatus={eventStreamStatus} client={client} run={run} focusStorage={settingsSectionTarget === "storage"} />}
                 {tab === "logs" && <LogsView logs={logs} client={client} run={run} />}
               </>
             )}
