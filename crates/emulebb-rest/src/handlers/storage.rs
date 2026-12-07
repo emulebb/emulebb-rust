@@ -11,7 +11,7 @@ use emulebb_diagnostics::{PROFILE_LOG_DIRECTORY_NAME, configured_writer_director
 use emulebb_metadata::MetadataRetainedStoragePaths;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -130,6 +130,8 @@ struct StorageProbe {
     report: Storage,
     results: mpsc::UnboundedReceiver<(usize, StorageCapacity)>,
     workers: JoinSet<()>,
+    // A detached native call retains its own path, but the request owns the queue.
+    _pending: Arc<Mutex<VecDeque<(usize, PathBuf)>>>,
 }
 
 #[derive(Debug)]
@@ -174,17 +176,18 @@ impl StorageProbe {
         deadline: Instant,
         probe: impl Fn(&Path) -> Option<StorageCapacity> + Send + Sync + 'static,
     ) -> Self {
-        let (paths, locations): (Vec<_>, Vec<_>) = directories
+        let (paths, locations): (VecDeque<_>, Vec<_>) = directories
             .into_iter()
-            .map(|(path, roles)| {
+            .enumerate()
+            .map(|(index, (path, roles))| {
                 let location = Location::new(&path, roles);
-                (path, location)
+                ((index, path), location)
             })
             .unzip();
         // Each inventory entry contributes at most one capacity result.
         let (progress, results) = mpsc::unbounded_channel();
         let worker_count = paths.len().min(MAX_PROBE_WORKERS);
-        let pending = Arc::new(Mutex::new(paths.into_iter().enumerate()));
+        let pending = Arc::new(Mutex::new(paths));
         let probe = Arc::new(probe);
         let mut workers = JoinSet::new();
         for _ in 0..worker_count {
@@ -192,14 +195,16 @@ impl StorageProbe {
                 break;
             };
             let pool = Arc::clone(pool);
-            let pending = Arc::clone(&pending);
+            let pending = Arc::downgrade(&pending);
             let probe = Arc::clone(&probe);
             let progress = progress.clone();
             workers.spawn_blocking(move || {
                 // A timed-out mount owns its slot and path until the call returns.
                 let _permit = permit;
                 while !progress.is_closed() && Instant::now() < deadline {
-                    let next = pending.lock().unwrap().next();
+                    let next = pending
+                        .upgrade()
+                        .and_then(|paths| paths.lock().unwrap().pop_front());
                     let Some((index, path)) = next else {
                         break;
                     };
@@ -218,6 +223,7 @@ impl StorageProbe {
             report: Storage { locations },
             results,
             workers,
+            _pending: pending,
         }
     }
 
@@ -383,7 +389,9 @@ mod tests {
         });
         blocked.await.unwrap();
         probe.workers.join_next().await.unwrap().unwrap();
+        let old_queue = Arc::downgrade(&probe._pending);
         let partial = probe.finish(Instant::now()).await.unwrap();
+        assert!(old_queue.upgrade().is_none());
         let free_workers = pool.workers.available_permits();
         let retry_attempts = Arc::clone(&attempts);
         let retry = StorageProbe::start(directories(), &pool, deadline, move |path| {
