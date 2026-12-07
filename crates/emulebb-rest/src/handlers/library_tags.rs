@@ -229,13 +229,17 @@ async fn change(state: RestState, body: Bytes, assigned: bool) -> Response {
                                 "library file not found",
                                 serde_json::json!({}),
                             ),
-                            LibraryTagChange::StorageFailed => HashOutcome::failed(
-                                value.hash,
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                ErrorCode::PersistenceFailed,
-                                "database operation failed",
-                                serde_json::json!({}),
-                            ),
+                            LibraryTagChange::Failed(error) => {
+                                let (status, code, details) =
+                                    super::persistence::persistence_fields(&error);
+                                HashOutcome::failed(
+                                    value.hash,
+                                    status,
+                                    code,
+                                    error.to_string(),
+                                    details,
+                                )
+                            }
                         })
                         .collect::<Vec<_>>()
                 }),

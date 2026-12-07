@@ -16,7 +16,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use emulebb_core::{DownloadCreate, DownloadPatchError, DownloadSummary, DownloadUpdate, JobId};
+use emulebb_core::{
+    DownloadCreate, DownloadPatchError, DownloadSourceId, DownloadSummary, DownloadUpdate, JobId,
+};
 use serde::{Deserialize, Serialize};
 
 fn missing() -> Response {
@@ -31,6 +33,12 @@ fn job_id(value: &str) -> Result<JobId, Box<Response>> {
     value
         .parse()
         .map_err(|_| Box::new(invalid("id must be a positive decimal i64 string")))
+}
+
+fn source_id(value: &str) -> Result<DownloadSourceId, Box<Response>> {
+    value
+        .parse()
+        .map_err(|_| Box::new(invalid("sourceId must be a positive decimal i64 string")))
 }
 
 #[derive(Default, Deserialize)]
@@ -97,7 +105,9 @@ pub(crate) async fn download(State(state): State<RestState>, Path(id): Path<Stri
         Err(error) => return *error,
     };
     match state.core.download_detail(id).await {
-        Ok(Some(value)) => item(StatusCode::OK, &*value),
+        Ok(Some(value)) => {
+            super::resource::retained_json(&value, &super::resource::item_document(&*value))
+        }
         Ok(None) => missing(),
         Err(error) => super::persistence::persistence_error(error),
     }

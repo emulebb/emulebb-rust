@@ -167,6 +167,91 @@ async fn verified_payload(core: &EmulebbCore, payload: &[u8]) -> JobToken {
 }
 
 #[tokio::test]
+async fn uncertain_verification_commit_closes_admission_before_returning_receipt() {
+    for (phase, condition, pending_before_failure) in [
+        (
+            "prepare-rehash",
+            "old.final_rehash_pending=0 AND new.final_rehash_pending=1",
+            false,
+        ),
+        (
+            "publish-verdict",
+            "old.final_rehash_pending=1 AND new.payload_complete=1",
+            true,
+        ),
+        (
+            "retire-execution",
+            "new.execution_generation>old.execution_generation",
+            false,
+        ),
+    ] {
+        let root = crate::unique_runtime_dir(phase);
+        let database = root.join("metadata.sqlite");
+        let core = EmulebbCore::new(
+            "test",
+            FileIndex::open(&database).unwrap(),
+            root.join("transfers"),
+        )
+        .unwrap();
+        let owner = core
+            .persistence_owner
+            .owner(&core.metadata_store, &core.state)
+            .unwrap();
+        let token = verified_payload(&core, b"verified retirement payload").await;
+        let follower = job(&core, 0x65, None);
+        let sql = rusqlite::Connection::open(&database).unwrap();
+        sql.execute_batch(&format!(
+            "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER refuse_verify_write AFTER UPDATE ON download_jobs
+             WHEN new.id=(SELECT min(id) FROM download_jobs) AND ({condition})
+             BEGIN INSERT INTO fixture_child VALUES(1); END;",
+        ))
+        .unwrap();
+
+        let batch = core
+            .control_downloads(DownloadAction::Verify, &[token.job_id, follower.job_id])
+            .await
+            .unwrap();
+        assert_eq!(
+            batch.results()[0].outcome,
+            Err(DownloadControlError::CommitUnknown)
+        );
+        assert_eq!(
+            batch.results()[1].outcome,
+            Err(DownloadControlError::NotAttempted)
+        );
+        assert!(matches!(
+            owner.add("ab".repeat(16), "Peer".into()).await,
+            Err(PersistenceError::CommitUnknown)
+        ));
+        assert_eq!(
+            core.metadata_store
+                .download_job(token.job_id)
+                .unwrap()
+                .unwrap()
+                .token,
+            token
+        );
+        let pending: bool = sql
+            .query_row(
+                "SELECT final_rehash_pending FROM download_jobs WHERE id=?1",
+                [token.job_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, pending_before_failure, "{phase}");
+        assert!(core.download_attempts.verifications().is_empty());
+        drop(batch);
+        assert!(matches!(
+            owner.close_and_drain().await,
+            Err(PersistenceError::Worker)
+        ));
+        assert_eq!(tests::usage(&owner), (0, 0));
+    }
+}
+
+#[tokio::test]
 async fn explicit_verify_preserves_storage_failure_and_stopped_intent_with_real_payloads() {
     let (core, owner) = setup();
     let token = verified_payload(&core, b"failed storage payload").await;
@@ -175,7 +260,7 @@ async fn explicit_verify_preserves_storage_failure_and_stopped_intent_with_real_
             .unwrap();
     let failed = core
         .ed2k_transfers
-        .fail_download_job_storage(token, &failure)
+        .fail_download_job_storage(token, &failure, None)
         .await
         .unwrap();
     assert!(failed.applied);
@@ -230,7 +315,7 @@ async fn completed_verification_reports_output_damage_without_reopening_history(
         .unwrap();
     assert!(
         core.ed2k_transfers
-            .complete_download_job(token)
+            .complete_download_job(token, None)
             .await
             .unwrap()
     );
@@ -269,6 +354,78 @@ async fn completed_verification_reports_output_damage_without_reopening_history(
         before
     );
     assert!(core.download_attempts.snapshot().is_empty());
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test]
+async fn verification_checks_recorded_delivery_before_job_finalization() {
+    use emulebb_ed2k::ed2k_transfer::{Ed2kDeliveryOutcome, LocalMutationError};
+    use emulebb_metadata::MetadataTransferDeliveryState;
+
+    let (core, owner) = setup();
+    let payload = b"delivered output awaiting finalization";
+    let token = verified_payload(&core, payload).await;
+    let Ed2kDeliveryOutcome::Delivered(output) = core
+        .ed2k_transfers
+        .materialize_completed_payload(token, &core.transfer_root.join("incoming"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected newly delivered output");
+    };
+    let before = core
+        .metadata_store
+        .download_job(token.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        before.delivery_state,
+        MetadataTransferDeliveryState::Delivered
+    );
+    assert!(before.finalized_at_s.is_none());
+    assert_eq!(
+        core.verify_download(token.job_id).await.unwrap(),
+        DownloadChange::Changed
+    );
+
+    let error = core
+        .ed2k_transfers
+        .recheck_transfer(token)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<LocalMutationError>(),
+        Some(LocalMutationError::Busy)
+    ));
+
+    // Replacing the delivered file leaves the original internal bytes intact,
+    // even when normal materialization installed a hard link.
+    std::fs::remove_file(&output).unwrap();
+    std::fs::write(&output, vec![b'x'; payload.len()]).unwrap();
+    let error = core.verify_download(token.job_id).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<DownloadControlError>(),
+        Some(&DownloadControlError::OutputDamaged)
+    );
+
+    std::fs::remove_file(&output).unwrap();
+    let error = core.verify_download(token.job_id).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<DownloadControlError>(),
+        Some(&DownloadControlError::OutputMissing)
+    );
+    assert_eq!(
+        std::fs::read(core.ed2k_transfers.payload_path(token.job_id).unwrap()).unwrap(),
+        payload
+    );
+    assert_eq!(
+        core.metadata_store
+            .download_job(token.job_id)
+            .unwrap()
+            .unwrap(),
+        before
+    );
+    assert!(core.download_attempts.verifications().is_empty());
     owner.close_and_drain().await.unwrap();
 }
 
@@ -364,12 +521,238 @@ async fn admitted_batch_finishes_later_jobs_and_execution_cancellation_after_abo
         events.receiver.try_recv().unwrap(),
     ];
     assert!(
-        matches!(changed[0],crate::DownloadEvent::Changed{download_id,..} if download_id==first.job_id)
+        matches!(changed[0].as_ref(),crate::DownloadEvent::Changed{download_id,..} if *download_id==first.job_id)
     );
     assert!(
-        matches!(changed[1],crate::DownloadEvent::Changed{download_id,..} if download_id==last.job_id)
+        matches!(changed[1].as_ref(),crate::DownloadEvent::Changed{download_id,..} if *download_id==last.job_id)
     );
     assert_eq!(tests::usage(&owner), (0, 0));
+}
+
+#[tokio::test]
+async fn committed_start_stop_and_remove_notify_despite_catalogue_publication_failure() {
+    use crate::{DownloadEvent, DownloadEventResetReason};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let root = crate::unique_runtime_dir("durable-download-controls");
+    let database = root.join("metadata.sqlite");
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::open(&database).unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap();
+    let start = job(&core, 0x71, None);
+    let stop = job(&core, 0x72, None);
+    let remove = job(&core, 0x73, None);
+    let newer_stop = job(&core, 0x74, None);
+    assert!(core.metadata_store.stop_download_job(start).unwrap());
+    let stop_attempt = core
+        .download_attempts
+        .try_enter(stop, crate::Ed2kHash::from_bytes([0x72; 16]))
+        .unwrap();
+    let remove_attempt = core
+        .download_attempts
+        .try_enter(remove, crate::Ed2kHash::from_bytes([0x73; 16]))
+        .unwrap();
+    let newer_attempt = core
+        .download_attempts
+        .try_enter(
+            JobToken {
+                generation: newer_stop.generation + 2,
+                ..newer_stop
+            },
+            crate::Ed2kHash::from_bytes([0x74; 16]),
+        )
+        .unwrap();
+    let crate::DownloadChanges::Reset { through: baseline } = core.download_changes(None) else {
+        panic!("initial poll must return a baseline");
+    };
+    let mut stream = core.subscribe_download_events(DownloadEventResetReason::Initial, None);
+    let sql = rusqlite::Connection::open(&database).unwrap();
+    // These durable job transactions do not need the sharing-policy projection.
+    sql.execute_batch("ALTER TABLE library_files RENAME TO unavailable_library_files")
+        .unwrap();
+
+    for (action, token) in [
+        (DownloadAction::Start, start),
+        (DownloadAction::Stop, stop),
+        (DownloadAction::Remove { delete_data: true }, remove),
+        (DownloadAction::Stop, newer_stop),
+    ] {
+        let batch = core
+            .control_downloads(action, &[token.job_id])
+            .await
+            .unwrap();
+        assert_eq!(
+            batch.results()[0].outcome,
+            Err(DownloadControlError::Committed)
+        );
+    }
+    sql.execute_batch("ALTER TABLE unavailable_library_files RENAME TO library_files")
+        .unwrap();
+    let after = [start, stop, remove, newer_stop].map(|token| {
+        core.metadata_store
+            .download_job(token.job_id)
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(after[0].intent, DownloadIntent::Started);
+    assert_eq!(after[1].intent, DownloadIntent::Stopped);
+    assert!(after[2].removed_at_s.is_some());
+    assert_eq!(after[3].intent, DownloadIntent::Stopped);
+    assert!(stop_attempt.cancellation().is_cancelled());
+    assert!(remove_attempt.cancellation().is_cancelled());
+    assert!(!newer_attempt.cancellation().is_cancelled());
+
+    let crate::DownloadChanges::Delta { through, events } = core.download_changes(Some(&baseline))
+    else {
+        panic!("committed changes must be available to polling clients");
+    };
+    assert_eq!(events.len(), 4);
+    assert_eq!(through.revision, baseline.revision + 4);
+    let crate::DownloadContentChanges::Delta {
+        through: content_through,
+        heads,
+    } = core
+        .download_content_changes(Some(&baseline))
+        .await
+        .unwrap()
+    else {
+        panic!("committed controls must resolve to current content heads");
+    };
+    assert_eq!(content_through, through);
+    assert_eq!(heads.len(), 4);
+    assert!(
+        heads
+            .iter()
+            .any(|head| head.hash == [0x71; 16] && head.latest_job == Some(start.job_id))
+    );
+    assert!(
+        heads
+            .iter()
+            .any(|head| head.hash == [0x73; 16] && head.latest_job.is_none())
+    );
+    for (offset, (token, removed)) in [
+        (start, false),
+        (stop, false),
+        (remove, true),
+        (newer_stop, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = stream.receiver.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&events[offset], &event));
+        assert_eq!(event.id(), stream.reset.id() + offset as u64 + 1);
+        match (event.as_ref(), removed) {
+            (DownloadEvent::Changed { download_id, .. }, false)
+            | (DownloadEvent::Removed { download_id, .. }, true) => {
+                assert_eq!(*download_id, token.job_id)
+            }
+            (event, _) => panic!("unexpected download event {event:?}"),
+        }
+    }
+    assert_eq!(
+        core.start_download(start.job_id).await.unwrap(),
+        DownloadChange::Unchanged
+    );
+    assert_eq!(
+        core.stop_download(stop.job_id).await.unwrap(),
+        DownloadChange::Unchanged
+    );
+    assert_eq!(
+        core.remove_download(remove.job_id, true).await.unwrap(),
+        DownloadChange::NotFound
+    );
+    assert!(matches!(
+        stream.receiver.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    core.persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap()
+        .close_and_drain()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn content_bootstrap_bounds_pages_and_replays_overlapping_changes() {
+    let (core, owner) = setup();
+    let first = job(&core, 0x71, None).job_id;
+    let skipped = job(&core, 0x72, None).job_id;
+    let last = job(&core, 0x73, None).job_id;
+    let bootstrap = core.begin_download_content_bootstrap().await.unwrap();
+    let page = core
+        .download_content_bootstrap_page(&bootstrap, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.entries.as_slice(),
+        &[crate::CurrentDownloadContent {
+            hash: [0x71; 16],
+            job_id: first
+        }]
+    );
+    assert_eq!(page.next_after, Some(first));
+    drop(page);
+
+    assert_eq!(
+        core.remove_download(first, false).await.unwrap(),
+        DownloadChange::Changed
+    );
+    assert_eq!(
+        core.remove_download(skipped, false).await.unwrap(),
+        DownloadChange::Changed
+    );
+    let (_, replacement) = core
+        .create_download(crate::DownloadCreate {
+            source: crate::DownloadCreateSource::Ed2kLink {
+                link: format!("ed2k://|file|Sample.bin|16|{}|/", hex::encode([0x71; 16])),
+            },
+            category: None,
+            intent: DownloadIntent::Stopped,
+            redownload: false,
+        })
+        .await
+        .unwrap();
+    assert!(replacement.id > last);
+    let page = core
+        .download_content_bootstrap_page(&bootstrap, Some(first), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.entries.as_slice(),
+        &[crate::CurrentDownloadContent {
+            hash: [0x73; 16],
+            job_id: last
+        }]
+    );
+    assert_eq!(page.next_after, None);
+    drop(page);
+
+    let crate::DownloadContentChanges::Delta { heads, .. } = core
+        .download_content_changes(Some(&bootstrap.baseline))
+        .await
+        .unwrap()
+    else {
+        panic!("expected changes overlapping the bootstrap");
+    };
+    assert_eq!(
+        heads.as_slice(),
+        &[
+            crate::DownloadContentHead {
+                hash: [0x71; 16],
+                latest_job: Some(replacement.id)
+            },
+            crate::DownloadContentHead {
+                hash: [0x72; 16],
+                latest_job: None
+            },
+        ]
+    );
+    owner.close_and_drain().await.unwrap();
 }
 
 #[tokio::test]
@@ -416,6 +799,63 @@ async fn batch_keeps_request_order_and_continues_after_item_failure() {
     assert_eq!(tests::usage(&owner).0, 0);
     assert!(tests::usage(&owner).1 >= 3 * std::mem::size_of::<crate::DownloadControlResult>());
     drop(batch);
+    assert_eq!(tests::usage(&owner), (0, 0));
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test]
+async fn download_receipt_reserves_wire_bytes_until_the_final_body_reference() {
+    use crate::download_controls::download_receipt_wire_limit;
+
+    let (core, owner) = setup();
+    let first = job(&core, 5, None);
+    let next = job(&core, 6, None);
+    let batch = core
+        .control_downloads(DownloadAction::Stop, &[first.job_id])
+        .await
+        .unwrap();
+    assert_eq!(batch.results()[0].outcome, Ok(DownloadChange::Changed));
+    let wire_limit = download_receipt_wire_limit(1);
+    assert_eq!(
+        tests::usage(&owner),
+        (
+            0,
+            wire_limit + std::mem::size_of::<crate::DownloadControlResult>()
+        )
+    );
+
+    // Leave enough capacity for the control itself, with no room for its reply.
+    let control_bytes = FIXED_CHARGE
+        + 4 * core.transfer_root.as_os_str().len()
+        + 2 * (std::mem::size_of::<JobId>() + std::mem::size_of::<crate::DownloadControlResult>());
+    let free = batch.0.lease.output_limit();
+    let pressure = batch.0.lease.reserve_output(free - control_bytes).unwrap();
+    let error = core.stop_download(next.job_id).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<PersistenceError>(),
+        Some(PersistenceError::Busy)
+    ));
+    assert_eq!(
+        core.metadata_store
+            .download_job(next.job_id)
+            .unwrap()
+            .unwrap()
+            .intent,
+        DownloadIntent::Started
+    );
+
+    // Encoding still succeeds when every byte of capacity is spoken for.
+    let fill = batch.0.lease.reserve_output(control_bytes).unwrap();
+    assert_eq!(tests::usage(&owner), (0, MAX_BYTES));
+    let body = batch.into_json(|rows| [rows[0].id.to_string()]).unwrap();
+    assert_eq!(body.as_ref(), format!("[\"{}\"]", first.job_id).as_bytes());
+    let body_size = body.len();
+    let frame = body.slice(0..1);
+    drop(body);
+    drop(fill);
+    drop(pressure);
+    assert_eq!(tests::usage(&owner), (0, body_size));
+    drop(frame);
     assert_eq!(tests::usage(&owner), (0, 0));
     owner.close_and_drain().await.unwrap();
 }

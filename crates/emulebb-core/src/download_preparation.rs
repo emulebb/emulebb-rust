@@ -1,9 +1,9 @@
 //! Bounded waiting-job discovery and availability before hydration.
 use crate::{
-    EmulebbCore, OwnSourceIdentity, download_attempts::DownloadAttemptGuard, drop_self_sources,
+    EmulebbCore, download_attempts::DownloadAttemptGuard, drop_self_sources,
     ed2k_source_batch::DownloadSourceTarget, found_source_from_endpoint,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use emulebb_ed2k::{
     ed2k_server::Ed2kFoundSource,
     ed2k_tcp::{
@@ -13,6 +13,16 @@ use emulebb_ed2k::{
 };
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+pub(crate) fn source_local_capacity_refused(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<emulebb_ed2k::ed2k_transfer::LocalMutationError>(),
+        Some(
+            emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy
+                | emulebb_ed2k::ed2k_transfer::LocalMutationError::Closing
+        )
+    )
+}
 
 #[derive(Clone)]
 pub(crate) struct PreparedSourceReservation {
@@ -44,21 +54,13 @@ impl EmulebbCore {
         deferred: bool,
         error: Option<&anyhow::Error>,
     ) {
-        let local_capacity = error.is_some_and(|error| {
-            matches!(
-                error.downcast_ref(),
-                Some(
-                    emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy
-                        | emulebb_ed2k::ed2k_transfer::LocalMutationError::Closing
-                )
-            )
-        });
+        let local_capacity = error.is_some_and(source_local_capacity_refused);
         // WHY: refused availability persistence is our capacity problem, not a
         // failed source. Keep the exact lease fence and ordinary network cooldown.
         self.finish_download_probe_lease(
             reservation.token,
             &reservation.source,
-            &reservation.hash.to_string(),
+            reservation.hash,
             reservation.lease,
             deferred || local_capacity,
         )
@@ -78,7 +80,7 @@ impl EmulebbCore {
             || state.active_download_peer_endpoints.get(&endpoint) != Some(&reservation.token)
             || state
                 .download_source_registry
-                .source_lease_id(&reservation.source, &reservation.hash.to_string())
+                .source_lease_id(&reservation.source, reservation.hash)
                 != Some(reservation.lease)
         {
             return false;
@@ -147,12 +149,27 @@ impl EmulebbCore {
         let Some(parts) = self
             .ed2k_transfers
             .download_verified_parts(guard.token())
-            .await?
+            .await
+            .context("read verified parts before discovering sources")?
         else {
             return Ok(DownloadPreparation::Waiting);
         };
         if parts.verified_parts.iter().all(|verified| *verified) {
             return Ok(DownloadPreparation::Finalization);
+        }
+        if guard.was_waiting_for_storage() {
+            use crate::disk_guard::DownloadStorageCapacity;
+            match self.check_download_storage_space(guard, shutdown).await? {
+                DownloadStorageCapacity::Ready => {}
+                DownloadStorageCapacity::Waiting => {
+                    self.defer_download_for_storage(guard.token(), guard.hash(), || {
+                        guard.defer_for_storage(None)
+                    })
+                    .await;
+                    return Ok(DownloadPreparation::Waiting);
+                }
+                DownloadStorageCapacity::Ineligible => return Ok(DownloadPreparation::Waiting),
+            }
         }
         let target = DownloadSourceTarget {
             token: guard.token(),
@@ -165,29 +182,26 @@ impl EmulebbCore {
             biased;
             () = shutdown.cancelled() => return Ok(DownloadPreparation::Waiting),
             () = cancel.cancelled() => return Ok(DownloadPreparation::Waiting),
-            result = self.acquire_ed2k_sources(network, &target, guard.hash(), target.size_bytes, true, false) => result?,
+            result = self.acquire_ed2k_sources(network, &target, guard.hash(), target.size_bytes, true, false) =>
+                result.context("discover and retain download sources")?,
         };
         discovered.retain(|source| source.low_id && source.source_server.is_none());
         if !guard.preparation_has_headroom(crate::download_admission::construction_starts(
             self.ed2k_transfers.download_resource_snapshot(),
         )) {
+            tracing::trace!(job_id = %guard.token().job_id, "source preparation has no construction capacity");
             return Ok(DownloadPreparation::Waiting);
         }
-        let reachability = self.ed2k_reachability.snapshot();
-        let server_state = self
-            .ed2k_runtime
-            .lock()
-            .await
-            .as_ref()
-            .map(|runtime| std::sync::Arc::clone(&runtime.server_state));
-        let mut endpoints = vec![(network.bind_ip, network.listen_port)];
-        if let Some(ip) = reachability.public_ip() {
-            endpoints.push((ip, reachability.advertised_tcp_port(network.listen_port)));
-        }
-        let own = OwnSourceIdentity {
-            user_hash: network.user_hash,
-            endpoints,
+        let (server_state, hello_udp_reachability) = {
+            let runtime = self.ed2k_runtime.lock().await;
+            runtime.as_ref().map_or((None, None), |runtime| {
+                (
+                    Some(std::sync::Arc::clone(&runtime.server_state)),
+                    Some(self.peer_hello_udp_reachability(runtime, network.kad_bind_addr.port())),
+                )
+            })
         };
+        let own = self.own_ed2k_source_identity(network);
         let bans = self.ed2k_transfers.ban_store();
         let mut after = 0;
         loop {
@@ -197,43 +211,47 @@ impl EmulebbCore {
             let page = self
                 .ed2k_transfers
                 .download_source_endpoints_after(guard.token(), after, 256)
-                .await?;
+                .await
+                .context("read remembered direct sources")?;
             if page.is_empty() {
                 break;
             }
             after = page.last().expect("nonempty endpoint page").id;
             let hash = guard.hash();
-            let sources = page.try_project(64 * 1024, |page| {
-                let mut sources = page
-                    .iter()
-                    .map(|endpoint| found_source_from_endpoint(hash, endpoint))
-                    .filter(Ed2kFoundSource::is_direct_dialable)
-                    .collect::<Vec<_>>();
-                drop_self_sources(&mut sources, &own);
-                sources.retain(|source| {
-                    !network.ip_filter.is_filtered(source.ip)
-                        && !bans.is_banned(Some(source.ip), source.user_hash.as_ref())
-                });
-                Ok(sources)
-            })?;
+            let sources = page
+                .try_project(64 * 1024, |page| {
+                    let mut sources = page
+                        .iter()
+                        .map(|endpoint| found_source_from_endpoint(hash, endpoint))
+                        .filter(Ed2kFoundSource::is_direct_dialable)
+                        .collect::<Vec<_>>();
+                    drop_self_sources(&mut sources, &own);
+                    sources.retain(|source| {
+                        !network.ip_filter.is_filtered(source.ip)
+                            && !bans.is_banned(Some(source.ip), source.user_hash.as_ref())
+                    });
+                    Ok(sources)
+                })
+                .context("select eligible remembered direct sources")?;
             for source in sources.iter() {
                 if shutdown.is_cancelled() || cancel.is_cancelled() {
                     return Ok(DownloadPreparation::Waiting);
                 }
-                self.register_download_source_candidates(&target, std::slice::from_ref(source))
+                self.register_download_source_candidates(hash, std::slice::from_ref(source))
                     .await;
-                let (leased, _, _) = self
+                let (leased, _, retry_delay) = self
                     .acquire_direct_download_source_leases(
                         guard.token(),
-                        &target.hash,
+                        hash,
                         std::slice::from_ref(source),
                     )
                     .await;
                 if leased.is_empty() {
+                    tracing::trace!(job_id = %guard.token().job_id, ?retry_delay, "remembered direct source lease unavailable");
                     continue;
                 }
                 let Some(lease_id) = self
-                    .capture_download_probe_lease(guard.token(), source, &target.hash)
+                    .capture_download_probe_lease(guard.token(), source, hash)
                     .await
                 else {
                     continue;
@@ -241,7 +259,7 @@ impl EmulebbCore {
                 let reservation = PreparedSourceReservation {
                     source: source.clone(),
                     token: guard.token(),
-                    hash: guard.hash(),
+                    hash,
                     lease: lease_id,
                 };
                 let mut not_started = false;
@@ -253,17 +271,20 @@ impl EmulebbCore {
                         result = probe_file_from_peer(Ed2kPeerProbeOptions {
                             bind_ip: network.bind_ip, egress_route: network.egress_route.clone(),
                             peer: source, hello_identity: self.ed2k_hello_identity(network),
+                            hello_udp_reachability: hello_udp_reachability.clone(),
                             server_state: server_state.clone(),
                             secure_ident: std::sync::Arc::clone(&network.secure_ident),
                             transfer_runtime: std::sync::Arc::clone(&self.ed2k_transfers),
                             job_token: Some(guard.token()),
                             file_size: target.size_bytes, verified_parts: &parts.verified_parts,
                             timeout: Duration::from_secs(network.ed2k.connect_timeout_secs.max(10)),
-                        }) => result?,
+                        }) => result.context("probe direct source availability")?,
                     };
                     match outcome {
                         Ed2kPeerProbeOutcome::Available(peer) => {
-                            peer.remember_availability(guard.token()).await?;
+                            peer.remember_availability(guard.token())
+                                .await
+                                .context("retain probed source availability")?;
                             if cancel.is_cancelled() || shutdown.is_cancelled() {
                                 return Ok(DownloadPreparation::Waiting);
                             }
@@ -285,7 +306,7 @@ impl EmulebbCore {
                             }
                             self.hold_no_needed_parts_sources(
                                 guard.token(),
-                                &target.hash,
+                                hash,
                                 std::slice::from_ref(source),
                             )
                             .await;
@@ -293,12 +314,15 @@ impl EmulebbCore {
                         Ed2kPeerProbeOutcome::FileNotFound => {
                             self.dead_list_file_not_found_sources(
                                 guard.token(),
-                                &target.hash,
+                                hash,
                                 std::slice::from_ref(source),
                             )
                             .await;
                         }
-                        Ed2kPeerProbeOutcome::Deferred => not_started = true,
+                        Ed2kPeerProbeOutcome::Deferred => {
+                            tracing::trace!(job_id = %guard.token().job_id, "direct source probe admission refused");
+                            not_started = true;
+                        }
                     }
                     Ok(DownloadPreparation::Waiting)
                 }
@@ -309,7 +333,7 @@ impl EmulebbCore {
                 self.settle_source_reservation(&reservation, not_started, result.as_ref().err())
                     .await;
                 if let Err(error) = result {
-                    tracing::debug!(job_id = %guard.token().job_id, %error, "source preparation deferred");
+                    tracing::debug!(job_id = %guard.token().job_id, error = %format_args!("{error:#}"), "direct source preparation deferred");
                 }
             }
         }
@@ -324,7 +348,8 @@ impl EmulebbCore {
             }
             if let Some(prepared) = self
                 .prepare_callback_source(guard, &source, &parts.verified_parts, shutdown)
-                .await?
+                .await
+                .context("prepare a discovered callback source")?
             {
                 return Ok(DownloadPreparation::Callback(Box::new(prepared)));
             }
@@ -337,7 +362,8 @@ impl EmulebbCore {
             let page = self
                 .ed2k_transfers
                 .download_server_callback_endpoints_after(guard.token(), after, 256)
-                .await?;
+                .await
+                .context("read remembered callback sources")?;
             if page.is_empty() {
                 break;
             }
@@ -350,8 +376,11 @@ impl EmulebbCore {
                 if own.matches(&source) || bans.is_banned(None, source.user_hash.as_ref()) {
                     continue;
                 }
-                self.register_download_source_candidates(&target, std::slice::from_ref(&source))
-                    .await;
+                self.register_download_source_candidates(
+                    guard.hash(),
+                    std::slice::from_ref(&source),
+                )
+                .await;
                 if let Some(prepared) = self
                     .prepare_callback_source(guard, &source, &parts.verified_parts, shutdown)
                     .await?

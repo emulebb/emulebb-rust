@@ -2,15 +2,92 @@
 use crate::{
     DownloadIntent, DownloadJobAdmission, DownloadJobRecord, DownloadJobRequest,
     ED2K_MAX_FILE_SIZE, JobId, JobToken, MetadataContentConflict, MetadataStore,
-    native_path::optional_path_from_row,
+    native_path::{optional_path_from_row, path_from_row},
     store::{decode_fixed_hex, unix_s, upsert_local_path},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::path::PathBuf;
 
 pub(crate) const MAX_JOB_TEXT_BYTES: usize = 65_536;
 pub(crate) const MAX_JOB_PATH_BYTES: usize = 65_536;
 pub(crate) const JOB_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// A job mutation reached commit without a definite receipt.
+#[derive(Debug)]
+pub struct DownloadJobCommitUncertain;
+
+impl std::fmt::Display for DownloadJobCommitUncertain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("download job commit outcome is uncertain")
+    }
+}
+
+impl std::error::Error for DownloadJobCommitUncertain {}
+
+pub(crate) fn commit_job_write(tx: rusqlite::Transaction<'_>) -> Result<()> {
+    tx.commit().context(DownloadJobCommitUncertain)
+}
+
+const RETAINED_TEMP_PATH_NEXT: &str = "SELECT p.id,p.platform,length(p.native_path),
+    CASE WHEN length(p.native_path)<=?2 THEN p.native_path END
+    FROM local_paths p WHERE p.id=(
+        SELECT min(selected_temp_path_id) FROM download_jobs INDEXED BY download_jobs_live_temp_path_idx
+        WHERE selected_temp_path_id > ?1 AND selected_temp_path_id IS NOT NULL
+            AND internal_storage_retired = 0
+    )";
+
+const RETAINED_DESTINATION_NEXT: &str = "SELECT p.id,p.platform,length(p.native_path),
+    CASE WHEN length(p.native_path)<=?2 THEN p.native_path END
+    FROM local_paths p WHERE p.id=(
+        SELECT min(destination_path_id) FROM download_delivery_attempts
+            INDEXED BY download_delivery_attempts_destination_path_id_idx
+        WHERE destination_path_id > ?1
+    )";
+
+const SHARED_PATH_NEXT: &str = "SELECT p.id,p.platform,length(p.native_path),
+    CASE WHEN length(p.native_path)<=?2 THEN p.native_path END
+    FROM local_paths p WHERE p.id=(
+        SELECT min(r.path_id) FROM shared_directory_roots r
+        WHERE r.path_id>?1 AND r.deleted_at_s IS NULL AND r.enabled=1
+          AND EXISTS (
+              SELECT 1 FROM shared_directory_root_origins o
+              WHERE o.root_id=r.id AND o.origin IN ('explicit','implicit')
+          )
+    )";
+
+const CATEGORY_STORAGE: &str = "SELECT length(CAST(c.name AS BLOB)),c.name,
+    length(t.native_path),t.platform,CASE WHEN length(t.native_path)<=?1 THEN t.native_path END,
+    length(d.native_path),d.platform,CASE WHEN length(d.native_path)<=?1 THEN d.native_path END
+    FROM categories c
+    LEFT JOIN local_paths t ON t.id=c.temp_path_id
+    LEFT JOIN local_paths d ON d.id=c.destination_path_id
+    WHERE c.temp_path_id IS NOT NULL OR c.destination_path_id IS NOT NULL
+    ORDER BY c.id";
+
+pub struct MetadataStorageInventory {
+    pub temp: Vec<PathBuf>,
+    pub incoming: Vec<PathBuf>,
+    pub categories: Vec<MetadataCategoryStorage>,
+    pub shared: Vec<PathBuf>,
+}
+
+pub struct MetadataCategoryStorage {
+    pub name: String,
+    pub temp: Option<PathBuf>,
+    pub incoming: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct MetadataStorageInventoryTooLarge;
+
+impl std::fmt::Display for MetadataStorageInventoryTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("storage inventory exceeds metadata byte allowance")
+    }
+}
+
+impl std::error::Error for MetadataStorageInventoryTooLarge {}
 
 pub(crate) fn validate_job_path(path: &std::path::Path) -> Result<()> {
     #[cfg(windows)]
@@ -183,15 +260,102 @@ pub(crate) fn row_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadJobRe
     })
 }
 
+const JOB_ROW_SOURCE: &str = "FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
+    LEFT JOIN local_paths p ON p.id=j.selected_temp_path_id
+    LEFT JOIN local_paths storage ON storage.id=j.storage_path_id";
+
 pub(crate) fn read_job(conn: &Connection, id: JobId) -> Result<Option<DownloadJobRecord>> {
-    let sql = format!(
-        "SELECT {JOB_COLUMNS} FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
-        LEFT JOIN local_paths p ON p.id=j.selected_temp_path_id LEFT JOIN local_paths storage ON storage.id=j.storage_path_id WHERE j.id=?1"
-    );
+    let sql = format!("SELECT {JOB_COLUMNS} {JOB_ROW_SOURCE} WHERE j.id=?1");
     Ok(conn.query_row(&sql, [id], row_job).optional()?)
 }
 
+fn charge_storage_row(bytes: &mut usize, charge: usize) -> Result<()> {
+    *bytes += charge;
+    ensure!(
+        *bytes <= MetadataStore::STORAGE_INVENTORY_BYTES,
+        MetadataStorageInventoryTooLarge
+    );
+    Ok(())
+}
+
+fn read_storage_paths(
+    conn: &Connection,
+    sql: &str,
+    path_limit: usize,
+    bytes: &mut usize,
+) -> Result<Vec<PathBuf>> {
+    let mut next = conn.prepare_cached(sql)?;
+    let mut result = Vec::new();
+    let mut last = 0i64;
+    // Each index seek skips every owner already represented by the last path.
+    loop {
+        let mut rows = next.query([last, path_limit as i64])?;
+        let Some(row) = rows.next()? else { break };
+        charge_storage_row(bytes, bounded_row_bytes(row, &[(2, path_limit, 4)])?)?;
+        last = row.get(0)?;
+        result.push(path_from_row(row, 1, 3)?);
+    }
+    Ok(result)
+}
+
+fn read_category_storage(
+    conn: &Connection,
+    bytes: &mut usize,
+) -> Result<Vec<MetadataCategoryStorage>> {
+    let path_limit = MetadataStore::STORAGE_INVENTORY_BYTES;
+    let mut stmt = conn.prepare_cached(CATEGORY_STORAGE)?;
+    let mut rows = stmt.query([path_limit as i64])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        charge_storage_row(
+            bytes,
+            bounded_row_bytes(row, &[(0, 64, 2), (2, path_limit, 4), (5, path_limit, 4)])?,
+        )?;
+        result.push(MetadataCategoryStorage {
+            name: row.get(1)?,
+            temp: optional_path_from_row(row, 3, 4)?,
+            incoming: optional_path_from_row(row, 6, 7)?,
+        });
+    }
+    // Sort only admitted rows. SQLite's name sort would retain path rows in
+    // a temporary table before the inventory byte limit can stop traversal.
+    result.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    Ok(result)
+}
+
 impl MetadataStore {
+    /// Shared representation and traversal charge for the entire inventory.
+    pub const STORAGE_INVENTORY_BYTES: usize = JOB_PAGE_BYTES;
+
+    /// Read assigned paths, delivery journals, categories and active sharing roots
+    /// together so Diagnostics can show the roles for one committed state.
+    pub fn storage_inventory(&self) -> Result<MetadataStorageInventory> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        let mut bytes = 0usize;
+        let temp =
+            read_storage_paths(&tx, RETAINED_TEMP_PATH_NEXT, MAX_JOB_PATH_BYTES, &mut bytes)?;
+        let incoming = read_storage_paths(
+            &tx,
+            RETAINED_DESTINATION_NEXT,
+            MAX_JOB_PATH_BYTES,
+            &mut bytes,
+        )?;
+        let categories = read_category_storage(&tx, &mut bytes)?;
+        let shared = read_storage_paths(
+            &tx,
+            SHARED_PATH_NEXT,
+            Self::STORAGE_INVENTORY_BYTES,
+            &mut bytes,
+        )?;
+        Ok(MetadataStorageInventory {
+            temp,
+            incoming,
+            categories,
+            shared,
+        })
+    }
+
     /// Allocate identity and latest pointer together. An unfinished duplicate
     /// returns unchanged, including intent, name, category, and fixed storage.
     pub fn admit_download_job(&self, request: &DownloadJobRequest) -> Result<DownloadJobAdmission> {
@@ -214,14 +378,17 @@ impl MetadataStore {
         gate: Option<crate::DownloadAvailabilityAdmission<'_>>,
     ) -> Result<DownloadJobAdmission> {
         if let Some(gate) = &gate {
-            gate.initial_peers.payload_bytes()?;
+            gate.evidence.payload_bytes()?;
         }
         let hash = decode_fixed_hex(&request.file_hash, 16, "ED2K hash")?;
-        let aich = gate
-            .as_ref()
-            .and_then(|g| g.aich_root)
-            .map(|root| decode_fixed_hex(root, 20, "AICH root"))
-            .transpose()?;
+        use crate::DownloadAichClaim::{OperatorLink, SearchResult};
+
+        let aich = gate.as_ref().and_then(|g| g.evidence.aich_claim);
+        let (claimed_root, operator_root) = match aich.as_ref() {
+            Some(OperatorLink(root)) => (Some(root.as_slice()), Some(root.as_slice())),
+            Some(SearchResult(root)) => (Some(root.as_slice()), None),
+            None => (None, None),
+        };
         ensure!(
             !request.display_name.trim().is_empty()
                 && request.display_name.len() <= MAX_JOB_TEXT_BYTES,
@@ -276,7 +443,7 @@ impl MetadataStore {
                 |row| row.get::<_, JobId>(0),
             )
             .optional()?;
-        crate::content_identity::check_accepted_claims(&tx, &hash, expected, aich.as_deref())?;
+        crate::content_identity::check_accepted_claims(&tx, &hash, expected, claimed_root)?;
         if let Some(id) = existing {
             let job = read_job(&tx, id)?.expect("selected job");
             let stored_aich: Option<Vec<u8>> = tx.query_row(
@@ -287,7 +454,7 @@ impl MetadataStore {
             ensure!(
                 stored_aich
                     .as_deref()
-                    .zip(aich.as_deref())
+                    .zip(claimed_root)
                     .is_none_or(|(a, b)| a == b),
                 MetadataContentConflict("download attempt has conflicting AICH root")
             );
@@ -333,18 +500,35 @@ impl MetadataStore {
             expected.is_none_or(|size| (1..=ED2K_MAX_FILE_SIZE as i64).contains(&size)),
             "unsupported eD2K download size"
         );
+        let md4_hashes = gate
+            .as_ref()
+            .map(|gate| gate.evidence.md4_part_hashes.as_slice())
+            .unwrap_or_default();
         tx.execute("INSERT INTO download_jobs(known_file_id,expected_size_bytes,display_name,part_size_bytes,part_count,
-            intent,category_id,delivery_state,created_at_s,updated_at_s,aich_root,aich_root_origin)
-            VALUES(?1,?2,?3,?4,0,?5,?6,'pending',?7,?7,?8,CASE WHEN ?8 IS NOT NULL THEN 'operator_link' END)",
-            params![known,expected,request.display_name,i64::try_from(request.piece_size)?,request.intent.as_str(),request.category_id,unix_s(),aich])?;
+            intent,category_id,delivery_state,created_at_s,updated_at_s,aich_root,aich_root_origin,md4_hashset_acquired)
+            VALUES(?1,?2,?3,?4,0,?5,?6,'pending',?7,?7,?8,CASE WHEN ?8 IS NOT NULL THEN 'operator_link' END,?9)",
+            params![known,expected,request.display_name,i64::try_from(request.piece_size)?,request.intent.as_str(),request.category_id,unix_s(),operator_root,!md4_hashes.is_empty()])?;
         let id = JobId::new(tx.last_insert_rowid())?;
+        if !md4_hashes.is_empty() {
+            let size = request
+                .expected_size_bytes
+                .context("MD4 admission requires a supplied file size")?;
+            crate::download_hash_store::insert_download_md4_hashes(
+                &tx,
+                id,
+                size,
+                request.piece_size,
+                md4_hashes,
+            )?;
+        }
         tx.execute(
             "UPDATE known_files SET latest_download_job_id=?2 WHERE id=?1",
             params![known, id],
         )?;
         let job = read_job(&tx, id)?.expect("inserted job");
         if let Some(gate) = &gate {
-            gate.initial_peers.insert(&tx, job.token)?;
+            gate.evidence.initial_peers.insert(&tx, job.token)?;
+            crate::download_peer_store::hostname::insert(&tx, id, &gate.evidence.hostname_hints)?;
             gate.check_root()?;
         }
         tx.commit()?;
@@ -389,17 +573,12 @@ impl MetadataStore {
     pub fn latest_download_job(&self, hash: &str) -> Result<Option<DownloadJobRecord>> {
         let raw = decode_fixed_hex(hash, 16, "ED2K hash")?;
         let conn = self.connection()?;
-        let id = conn
-            .query_row(
-                "SELECT latest_download_job_id FROM known_files WHERE ed2k_hash=?1",
-                [raw],
-                |row| row.get::<_, Option<JobId>>(0),
-            )
-            .optional()?
-            .flatten();
-        id.map(|id| read_job(&conn, id))
-            .transpose()
-            .map(Option::flatten)
+        // Read the current head and its row from the same SQLite statement.
+        let sql = format!(
+            "SELECT {JOB_COLUMNS} {JOB_ROW_SOURCE}
+            WHERE k.ed2k_hash=?1 AND j.id=k.latest_download_job_id"
+        );
+        Ok(conn.query_row(&sql, [raw], row_job).optional()?)
     }
 
     /// Logical removal clears only its own head and reserves internal-storage
@@ -409,7 +588,7 @@ impl MetadataStore {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = crate::transfer_store::request_job_removal(&tx, id, false)?;
-        tx.commit()?;
+        commit_job_write(tx)?;
         Ok(changed)
     }
 
@@ -461,7 +640,9 @@ impl MetadataStore {
         } else {
             None
         };
-        tx.commit()?;
+        if changed {
+            commit_job_write(tx)?;
+        }
         Ok(result)
     }
 
@@ -533,7 +714,7 @@ impl MetadataStore {
             params![token.job_id, path_id, generation, unix_s(),storage_path_id,marker],
         )?;
         let result = read_job(&tx, token.job_id)?;
-        tx.commit()?;
+        commit_job_write(tx)?;
         Ok(result)
     }
 
@@ -599,7 +780,7 @@ impl MetadataStore {
             updated_at_s=?3 WHERE id=?1 AND execution_generation=?2 AND intent='started' AND removed_at_s IS NULL AND finalized_at_s IS NULL",
             params![token.job_id,generation,unix_s()])? != 0;
         if changed {
-            tx.commit()?;
+            commit_job_write(tx)?;
         }
         Ok(changed)
     }

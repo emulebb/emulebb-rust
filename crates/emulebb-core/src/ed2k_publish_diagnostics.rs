@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// Path-free snapshot of the queued ED2K shared-catalog advertisement worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,7 +76,7 @@ pub(crate) fn record(
         Err(poisoned) => poisoned.into_inner(),
     };
     update(&mut guard);
-    guard.updated_at = Some(Utc::now().timestamp());
+    guard.updated_at = Some(OffsetDateTime::now_utc().unix_timestamp());
 }
 
 #[cfg(test)]
@@ -90,7 +90,7 @@ mod tests {
         assert!(initial["lastAttemptAt"].is_null());
         assert!(initial["lastSuccessAt"].is_null());
         assert!(initial["updatedAt"].is_null());
-        let before = Utc::now().timestamp();
+        let before = OffsetDateTime::now_utc().unix_timestamp();
         record(&ed2k, |value| {
             value.last_attempt_at = Some(0);
             value.last_success_at = Some(0);
@@ -99,7 +99,8 @@ mod tests {
         assert_eq!(current["lastAttemptAt"], 0);
         assert_eq!(current["lastSuccessAt"], 0);
         assert!(
-            (before..=Utc::now().timestamp()).contains(&current["updatedAt"].as_i64().unwrap())
+            (before..=OffsetDateTime::now_utc().unix_timestamp())
+                .contains(&current["updatedAt"].as_i64().unwrap())
         );
         let kad = crate::kad_publish_diagnostics::new_shared();
         assert!(serde_json::to_value(crate::kad_publish_diagnostics::snapshot(&kad)).unwrap()["updatedAt"].is_null());
@@ -107,6 +108,6 @@ mod tests {
         let time = crate::kad_publish_diagnostics::snapshot(&kad)
             .updated_at
             .unwrap();
-        assert!((before..=Utc::now().timestamp()).contains(&time));
+        assert!((before..=OffsetDateTime::now_utc().unix_timestamp()).contains(&time));
     }
 }

@@ -67,9 +67,49 @@ def expected_workflow(environment: Mapping[str, str], source_sha: str, producer_
     return {"repository": repository, "runId": run_id, "workflowSha": source_sha, "runAttempt": producer_attempt}
 
 
+def check_peer_payload(root: Path, *, materials: dict[str, str], version: str,
+                       environment: Mapping[str, str], universal_api28: bool) -> str:
+    """Reject common native peer input errors before starting the APK matrix."""
+    stem = f"emulebb-rust-v{version}-android-x86_64.tar.zst"
+    manifest = root / (stem + ".manifest.json")
+    if root.is_symlink() or manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 1024**2:
+        raise RuntimeError("Android native peer manifest is missing or invalid")
+    value = json.loads(manifest.read_bytes())
+    if not isinstance(value, dict):
+        raise RuntimeError("Android native peer manifest must be an object")
+    expected = {"schema": "emulebb.android.native-package/1", "asset": stem, "version": version,
+                "channel": "nightly", "abi": "x86_64", "target": "x86_64-linux-android",
+                "distribution": "native-shell", "runtimeExecution": "not-run", "origin": "github-actions"}
+    if any(value.get(key) != entry for key, entry in expected.items()) or value.get("sourceDirty") is not False:
+        raise RuntimeError("Android native peer does not match the Nightly x86_64 payload")
+    source = value.get("source")
+    if (not isinstance(source, dict) or set(source) != set(materials)
+            or any(not isinstance(source[key], dict) or source[key].get("commit") != ref
+                   for key, ref in materials.items())):
+        raise RuntimeError("Android native peer does not match the pinned producing sources")
+    workflow = value.get("workflow")
+    attempt = workflow.get("runAttempt") if isinstance(workflow, dict) else None
+    if not isinstance(attempt, str) or workflow != expected_workflow(
+            environment, materials["emulebbRust"], attempt, universal_api28=universal_api28):
+        raise RuntimeError("Android native peer does not come from this Nightly run")
+    sbom = stem.removesuffix(".tar.zst") + ".sbom.spdx.json"
+    if value.get("sbom") != sbom:
+        raise RuntimeError("Android native peer is missing its canonical SBOM")
+    for name, field in ((stem, "sha256"), (sbom, "sbomSha256")):
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(f"Android native peer is missing {name}")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != value.get(field):
+                raise RuntimeError(f"Android native peer bytes differ from the manifest for {name}")
+    return value["sha256"]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--payload", type=Path, required=True)
+    parser.add_argument("--peer-payload", type=Path, required=True)
+    parser.add_argument("--peer-builder-sha", required=True)
     parser.add_argument("--harness-repo", type=Path, required=True)
     parser.add_argument("--harness-sha", required=True)
     parser.add_argument("--source-sha", required=True)
@@ -90,7 +130,7 @@ def main() -> None:
         "emulebbRust": args.source_sha, "emulebbBuild": args.builder_sha, "emulebbTooling": args.tooling_sha,
         "emulebbMiniupnp": args.miniupnp_sha, "emulebbLibpcpnatpmp": args.pcpnatpmp_sha,
     }
-    if (any(COMMIT_SHA_RE.fullmatch(sha) is None for sha in materials.values())
+    if (any(COMMIT_SHA_RE.fullmatch(sha) is None for sha in (*materials.values(), args.peer_builder_sha))
             or any(SHA256_RE.fullmatch(digest) is None
                    for digest in (args.manifest_sha256, args.apk_sha256, args.signer_sha256))
             or not 1 <= args.version_code <= 2_100_000_000):
@@ -122,9 +162,12 @@ def main() -> None:
     with sbom.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != value.get("sbomSha256"):
             raise RuntimeError("Signed APK SBOM does not match the verified manifest")
+    peer_sha256 = check_peer_payload(args.peer_payload, version=version, environment=os.environ,
+        universal_api28=args.universal_api28, materials={**materials, "emulebbBuild": args.peer_builder_sha})
     checked_checkout(harness, args.harness_sha, label="APK admission Harness")
     print(json.dumps({"apkSha256": args.apk_sha256, "manifestSha256": args.manifest_sha256,
-                      "workflow": workflow, "harnessSha": args.harness_sha, "status": "passed"}))
+                      "peerSha256": peer_sha256, "workflow": workflow,
+                      "harnessSha": args.harness_sha, "status": "passed"}))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 //! Real retained hash/binding work, including cancellation and two identities.
 use super::super::*;
-use emulebb_metadata::{MetadataIngestRoot, MetadataSharedDirectoryRoot};
+use emulebb_metadata::{MetadataIngestRoot, MetadataLocalShareIntent, MetadataSharedDirectoryRoot};
 use std::{
     fs,
     path::Path,
@@ -37,13 +37,14 @@ async fn share(
             &root.join(name),
             name,
             None,
-            LocalIngestOptions {
+            Some(MetadataLocalShareIntent {
                 roots: &[MetadataIngestRoot {
                     root: root.to_path_buf(),
                     relative: name.into(),
                 }],
                 index_type: Some("unknown"),
-            },
+                ignore_revision: runtime.metadata.shared_ignore_rules_revision(),
+            }),
         )
         .await
 }
@@ -73,23 +74,106 @@ async fn reached(ready: tokio::sync::oneshot::Receiver<()>) {
 }
 
 #[tokio::test]
+async fn ignore_edit_during_hash_rejects_binding_before_membership() {
+    let (runtime, root) = runtime("owned-ingest-ignore-edit");
+    let path = root.join("sample.bin");
+    fs::write(&path, b"policy changes while this file is hashing").unwrap();
+    let (observer, ready, release) = hash_gate();
+    let revision = runtime.metadata.shared_ignore_rules_revision();
+    let caller = {
+        let runtime = Arc::clone(&runtime);
+        let path = path.clone();
+        let root = root.clone();
+        tokio::spawn(async move {
+            runtime
+                .ingest_local_file_owned(
+                    &path,
+                    "sample.bin",
+                    Some(observer),
+                    Some(MetadataLocalShareIntent {
+                        roots: &[MetadataIngestRoot {
+                            root,
+                            relative: "sample.bin".into(),
+                        }],
+                        index_type: Some("unknown"),
+                        ignore_revision: revision,
+                    }),
+                )
+                .await
+        })
+    };
+    reached(ready).await;
+    runtime
+        .metadata
+        .add_shared_file_ignore_pattern("*.bin")
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(
+        caller
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is::<emulebb_metadata::SharedIgnorePolicyChanged>()
+    );
+    let native = crate::long_path::long_path(&path);
+    assert!(
+        runtime
+            .metadata
+            .local_file_instance(&native)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !runtime
+            .metadata
+            .local_file_has_root_membership(&native)
+            .unwrap()
+    );
+    runtime.drain_local_mutations().await.unwrap();
+}
+
+#[tokio::test]
+async fn nonmedia_ingest_skips_reopen_even_if_a_later_hash_block_has_media_magic() {
+    let block_len = ED2K_EMBLOCK_SIZE as usize;
+    let mut payload = vec![0x5a; block_len];
+    payload.extend_from_slice(b"RIFFftyp");
+    for name in ["opaque.bin", "mislabeled.mp4"] {
+        let (runtime, root) = runtime("owned-ingest-skip-media");
+        fs::write(root.join(name), &payload).unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        runtime.local_mutations.install_media_gate(started, gate);
+        // Release in advance so an unexpected optional reopen fails the
+        // assertion below instead of leaving the worker blocked.
+        release.send(()).unwrap();
+
+        share(&runtime, &root, name).await.unwrap();
+        runtime.drain_local_mutations().await.unwrap();
+        assert!(ready.await.is_err(), "media reopen reached for {name}");
+        drop(runtime);
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn verified_share_is_published_before_media_and_changed_sources_are_not_enriched() {
     let wave = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
-    for replace in [false, true] {
+    for (name, replace) in [
+        ("sample.wav", false),
+        ("sample.wav", true),
+        ("sample", false),
+    ] {
         let (runtime, root) = runtime("owned-ingest-media");
-        let path = root.join("sample.wav");
+        let path = root.join(name);
         fs::write(&path, wave).unwrap();
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, gate) = std::sync::mpsc::channel();
         runtime.local_mutations.install_media_gate(started, gate);
 
-        let summary = tokio::time::timeout(
-            Duration::from_secs(10),
-            share(&runtime, &root, "sample.wav"),
-        )
-        .await
-        .expect("verified ingest receipt must not wait for the parser")
-        .unwrap();
+        let summary = tokio::time::timeout(Duration::from_secs(10), share(&runtime, &root, name))
+            .await
+            .expect("verified ingest receipt must not wait for the parser")
+            .unwrap();
         reached(ready).await;
         let hash = summary.file_hash.parse().unwrap();
         assert_eq!(
@@ -415,13 +499,14 @@ async fn unrelated_root_epoch_during_hash_does_not_discard_prepared_bytes() {
                     &path,
                     "sample.bin",
                     Some(observer),
-                    LocalIngestOptions {
+                    Some(MetadataLocalShareIntent {
                         roots: &[MetadataIngestRoot {
                             root,
                             relative: "sample.bin".into(),
                         }],
                         index_type: Some("unknown"),
-                    },
+                        ignore_revision: runtime.metadata.shared_ignore_rules_revision(),
+                    }),
                 )
                 .await
         })
@@ -449,35 +534,10 @@ async fn unrelated_root_epoch_during_hash_does_not_discard_prepared_bytes() {
 async fn oversized_sparse_source_is_rejected_before_hashing_and_releases_preparation() {
     let (runtime, root) = runtime("owned-ingest-oversized-sparse");
     let path = root.join("oversized.bin");
-    let file = fs::File::create(&path).unwrap();
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        let mut returned = 0u32;
-        // SAFETY: the owned file handle remains valid through this synchronous
-        // call. Null input requests sparse=true; no output/overlapped buffer is
-        // used. Never extend the file until sparse marking has succeeded.
-        let sparse = unsafe {
-            windows_sys::Win32::System::IO::DeviceIoControl(
-                file.as_raw_handle(),
-                windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE,
-                std::ptr::null(),
-                0,
-                std::ptr::null_mut(),
-                0,
-                &mut returned,
-                std::ptr::null_mut(),
-            )
-        };
-        assert_ne!(
-            sparse,
-            0,
-            "failed to mark fixture sparse: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    file.set_len(0x4000000001).unwrap();
-    drop(file);
+    drop(super::super::test_support::create_sparse_fixture(
+        &path,
+        0x4000000001,
+    ));
     let callbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observer_count = Arc::clone(&callbacks);
     let observer = Arc::new(move |_: LocalIngestProgressEvent| {

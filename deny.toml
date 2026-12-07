@@ -8,11 +8,6 @@
 # (cargo-deny's `unmaintained` takes all/workspace/transitive/none, not a severity.)
 yanked = "deny"
 unmaintained = "all"
-ignore = [
-    # RUSTSEC-2026-0543 reports Chrono's maintenance status for every version.
-    # Remove this exception after the migration to time in RUST-REF-025 (#350).
-    "RUSTSEC-2026-0543",
-]
 
 [bans]
 multiple-versions = "warn"

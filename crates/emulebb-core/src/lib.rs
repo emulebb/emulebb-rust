@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt, fs,
     future::Future,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -12,10 +12,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Utc;
 pub use discovery_fetch::{
-    DiscoveryUrlPolicy, NODES_DAT_MAX_BYTES, SERVER_MET_MAX_BYTES, discovery_client_builder,
-    fetch_discovery_bytes,
+    DiscoveryRouteInterrupted, DiscoveryUrlPolicy, NODES_DAT_MAX_BYTES, SERVER_MET_MAX_BYTES,
+    discovery_client_builder, fetch_discovery_bytes,
 };
 #[cfg(test)]
 use emulebb_ed2k::config::Ed2kUploadQueueRuntimeConfig;
@@ -38,20 +37,22 @@ use emulebb_ed2k::{
         Ed2kServerConnectPlan, Ed2kServerControlHandle, Ed2kServerLoopOptions,
         Ed2kServerSearchHandle, Ed2kServerState, Ed2kUdpCallbackRequestOptions,
         Ed2kUdpKeywordSearchOptions, Ed2kUdpSourceBatchSearchOptions, OfferFilesPublishStats,
-        SearchCriteria, ed2k_server_control_channel, ed2k_server_list_event_channel,
-        emit_server_source_result_applied, emit_server_udp_source_result_applied,
-        new_ed2k_server_search_channel, publish_shared_catalog_via_background_session,
-        request_callback_via_background_session, request_callback_via_udp_server,
-        run_ed2k_server_loop, search_keyword_udp_servers, search_keyword_via_background_session,
-        search_source_batch_via_background_session, search_source_udp_server_batches,
+        SearchCriteria, ServerUdpPollSchedule, ed2k_server_control_channel,
+        ed2k_server_list_event_channel, emit_server_source_result_applied,
+        emit_server_udp_source_result_applied, new_ed2k_server_search_channel,
+        publish_shared_catalog_via_background_session, request_callback_via_background_session,
+        request_callback_via_udp_server, run_ed2k_server_loop, search_keyword_udp_servers,
+        search_keyword_via_background_session, search_source_batch_via_background_session,
+        search_source_udp_server_batches,
     },
     ed2k_tcp::{
-        Ed2kCallbackSessionHandle, Ed2kEstablishedPeerContext, Ed2kHelloIdentity,
+        BuddyLinkEnd, Ed2kCallbackSessionHandle, Ed2kEstablishedPeerContext, Ed2kHelloIdentity,
         Ed2kListenerOptions, Ed2kPeerDownloadFile, Ed2kPeerDownloadOptions,
         Ed2kPeerDownloadOutcome, Ed2kPeerDownloadReport, Ed2kPeerUploadContext, Ed2kSecureIdent,
-        HelloBuddySnapshot, OutboundBuddyLinkOptions, download_files_from_peer,
-        ed2k_callback_session_channel, emule_connect_options, encode_kad_callback_relay_frame,
-        run_ed2k_listener, run_outbound_buddy_link, set_live_hello_buddy_snapshot,
+        HelloBuddySnapshot, OutboundBuddyLinkOptions, PeerHelloUdpReachability,
+        download_files_from_peer, ed2k_callback_session_channel, emule_connect_options,
+        encode_kad_callback_relay_frame, run_ed2k_listener, run_outbound_buddy_link,
+        set_live_hello_buddy_snapshot,
     },
     ed2k_transfer::{
         ED2K_CALLBACK_TICKET_MAX_LIFETIME, ED2K_PART_SIZE, Ed2kCallbackReservation,
@@ -91,12 +92,14 @@ use emulebb_kad_proto::{
 use emulebb_kad_proto::{
     SearchKeyReq, SearchNotesReq, SearchRes, SearchResultEntry, SearchSourceReq,
 };
+pub use emulebb_metadata::DownloadSourceId;
 use emulebb_metadata::{
     MetadataKadOutboundKeyword, MetadataKadOutboundPublish, MetadataKadOutboundPublishKey,
     MetadataLocalShareEntry, MetadataStore, MetadataTransferPublishEntry,
 };
 pub use http_client::http_client_builder;
 pub use persistence_owner::PersistenceError;
+use time::OffsetDateTime;
 use tokio::{
     net::TcpListener,
     sync::{Mutex, RwLock},
@@ -111,7 +114,7 @@ mod categories;
 mod category_api;
 mod core_settings;
 mod settings;
-pub use settings::{SettingsMutationError, SettingsSnapshot};
+pub use settings::{SettingsMutationError, SettingsSnapshot, SettingsWriteReply};
 mod core_state;
 mod delivery;
 mod diag_ed2k_server_udp;
@@ -123,6 +126,8 @@ mod direct_download_runtime;
 mod discovery_fetch;
 mod discovery_fetch_bound;
 mod disk_guard;
+mod storage_paths;
+pub use storage_paths::{StorageCapacity, StoragePaths};
 mod download_admission;
 #[cfg(feature = "persistence-qualification")]
 #[doc(hidden)]
@@ -140,10 +145,12 @@ pub use library_files::{
 mod library_policy;
 pub use library_locations::{LIBRARY_LOCATION_PAGE_BYTES, LibraryLocation, LibraryLocationPage};
 mod library_roots;
-pub use library_policy::LibraryReply;
+pub use library_policy::{LibraryReply, parse_canonical_md4};
 pub use library_roots::{LibraryRoot, LibraryRootPage, LibraryRootWatchState, LibraryScan};
 mod library_sharing;
-pub use library_sharing::{LibraryFileChange, LibrarySharingOutcome, LibrarySharingRequest};
+pub use library_sharing::{
+    LibraryFileChange, LibrarySharingOutcome, LibrarySharingReply, LibrarySharingRequest,
+};
 mod library_tags;
 pub use library_tags::{
     LibraryTag, LibraryTagAssignment, LibraryTagChange, LibraryTagPage, LibraryTagRequest,
@@ -151,12 +158,15 @@ pub use library_tags::{
 };
 mod download_events;
 pub use download_events::{
-    DownloadEvent, DownloadEventDiagnostics, DownloadEventResetReason, DownloadEventSubscription,
+    DownloadChanges, DownloadContentBootstrap, DownloadContentChanges, DownloadEvent,
+    DownloadEventDiagnostics, DownloadEventPosition, DownloadEventResetReason,
+    DownloadEventSubscription,
 };
 mod download_patch_api;
 pub use emulebb_metadata::{
-    DownloadJobQuery, DownloadJobView, DownloadPatchError, JobId, LocalContentAvailability,
-    MetadataContentConflict, MetadataLocalContentChoiceRequired,
+    CurrentDownloadContent, DownloadContentHead, DownloadContentPage, DownloadJobQuery,
+    DownloadJobView, DownloadPatchError, JobId, LocalContentAvailability, MetadataContentConflict,
+    MetadataLocalContentChoiceRequired,
 };
 mod download_maintenance;
 mod download_preparation;
@@ -179,6 +189,7 @@ mod ed2k_buddy_reask;
 mod ed2k_dead_source_list;
 mod ed2k_direct_download_types;
 mod ed2k_download_retry;
+mod ed2k_file_link_sources;
 mod ed2k_file_type;
 mod ed2k_net_drivers;
 mod ed2k_publish_diagnostics;
@@ -204,6 +215,7 @@ mod kad_udp_firewall_check;
 mod lifecycle;
 mod local_search_response;
 mod network_api;
+pub use network_api::AutomaticStartupRouteInterrupted;
 mod network_binding;
 mod network_diagnostics;
 mod persistence_owner;
@@ -291,7 +303,8 @@ use ed2k_sources::{
 };
 use kad_buddy::{
     BuddyNeedInput, FindBuddyReqRefusal, INCOMING_BUDDY_ATTACH_TIMEOUT_SECS, IncomingBuddy,
-    KadBuddyState, OutgoingBuddy, buddy_search_target, find_buddy_res_matches,
+    KadBuddyState, OutgoingBuddy, OutgoingBuddyBinding, buddy_search_target,
+    find_buddy_res_matches, synchronized_outgoing_buddy_binding,
 };
 #[cfg(test)]
 use kad_hello::{
@@ -341,7 +354,6 @@ pub use shared_directories::{
 };
 use shared_directories::{
     is_shared_file_ignore_rule, load_shared_file_ignore_policy, reload_progress_snapshot,
-    shared_file_ignore_rules,
 };
 
 mod network_status_defaults;
@@ -370,9 +382,8 @@ pub use rest_model::{
 };
 use views::{
     ServerLiveDetails, apply_download_source_stats, download_source_from_record,
-    format_ed2k_file_link, kad_status_from_running, preserve_transfer_public_metadata,
-    server_info_from_parts, source_friend_name, transfer_from_manifest, validate_source_client_id,
-    validate_url_import,
+    format_ed2k_file_link, kad_status_from_running, server_info_from_parts, source_friend_name,
+    transfer_from_manifest, validate_url_import,
 };
 
 const LOCAL_KEYWORD_SEARCH_RESPONSE_LIMIT: usize = 300;
@@ -498,6 +509,7 @@ pub struct EmulebbCore {
     kad_publish_cache_writer: Arc<kad_publish_cache::KadPublishCacheWriter>,
     kad_snoop_queue: Option<Arc<Mutex<SnoopQueue>>>,
     ed2k_runtime: Arc<Mutex<Option<Ed2kRuntime>>>,
+    ed2k_server_udp_poll_schedule: Arc<ServerUdpPollSchedule>,
     ed2k_startup_serial: Arc<Mutex<()>>,
     // One walk owns the pacing and charges its successful sends before it can be cancelled.
     ed2k_udp_source_walk: Arc<Mutex<Ed2kUdpSourceWalk>>,
@@ -740,6 +752,11 @@ impl EmulebbCore {
                 &transfer_config,
             )?
         };
+        let download_events = Arc::new(download_events::DownloadEvents::default());
+        let progress_events = Arc::clone(&download_events);
+        let ed2k_transfers = ed2k_transfers.with_download_progress_observer(Arc::new(move |id| {
+            progress_events.changed(id);
+        }));
         if let Some(network) = &ed2k_network {
             server_list::publish_known_server_endpoints(
                 &ed2k_transfers,
@@ -751,15 +768,6 @@ impl EmulebbCore {
         ed2k_transfers.apply_download_coordinator_config(ed2k_download_coordinator_config(
             core_state.settings.values(),
         ));
-        // Upload scoring uses the admitted credit-system choice.
-        ed2k_transfers.set_credit_system_enabled(
-            core_state
-                .settings
-                .values()
-                .transfers
-                .upload
-                .credit_system_enabled,
-        );
         ed2k_transfers.set_shared_files_visibility(
             core_state
                 .settings
@@ -790,7 +798,7 @@ impl EmulebbCore {
                     if snapshot.source_publishes.len() != loaded_source_count {
                         store.reconcile_publish_cache();
                     }
-                    store.merge_publish_snapshot(snapshot, Utc::now());
+                    store.merge_publish_snapshot(snapshot, OffsetDateTime::now_utc());
                 }
                 Err(error) => {
                     tracing::warn!("failed to hydrate Kad publish cache from metadata: {error:#}");
@@ -815,15 +823,9 @@ impl EmulebbCore {
             .unwrap_or_else(|| transfer_root.clone());
         let ed2k_reachability_authority = Arc::new(ReachabilityRuntimeAuthority::new());
         let ed2k_reachability = ed2k_reachability_authority.reader();
-        let egress_state = vpn_guard::EgressProbeState::with_forward_dns(
+        let egress_state = vpn_guard::EgressProbeState::with_hostname_lookup(
             ed2k_network.as_ref(),
-            core_state
-                .settings
-                .values()
-                .network
-                .hostname_lookup
-                .dns_servers
-                .clone(),
+            core_state.settings.values().network.hostname_lookup.clone(),
         );
         Ok(Self {
             started_at: Instant::now(),
@@ -846,6 +848,7 @@ impl EmulebbCore {
             kad_publish_cache_writer: Arc::default(),
             kad_snoop_queue,
             ed2k_runtime: Arc::new(Mutex::new(None)),
+            ed2k_server_udp_poll_schedule: Arc::default(),
             ed2k_startup_serial: Arc::new(Mutex::new(())),
             ed2k_udp_source_walk: Arc::new(Mutex::new(Ed2kUdpSourceWalk::default())),
             ed2k_stop_generation: Arc::default(),
@@ -904,7 +907,7 @@ impl EmulebbCore {
             kad_publish_diagnostics: kad_publish_diagnostics::new_shared(),
             hostname_lookup_cache: Arc::new(hostname_lookup::HostNameLookupCache::default()),
             search_queue: Arc::new(parking_lot::Mutex::new(SearchQueue::new())),
-            download_events: Arc::new(download_events::DownloadEvents::default()),
+            download_events,
             persistence_owner: Arc::new(persistence_owner::PersistenceSlot::default()),
             #[cfg(test)]
             kad_startup_gate: Arc::new(std::sync::Mutex::new(None)),
@@ -1043,7 +1046,7 @@ impl EmulebbCore {
                 };
                 (network, None)
             };
-        let mut config = self.effective_ed2k_config(&network.ed2k).await?;
+        let mut config = self.effective_ed2k_config(&network.ed2k).await;
         if global_egress.is_some() {
             // Keep the route coupled to its source and verdict as server data loads.
             config.egress_route = network.egress_route.clone();
@@ -1237,31 +1240,11 @@ impl EmulebbCore {
         {
             return Ok(None);
         }
-        // A crash may leave every part verified with the durable completion
-        // barrier set. Finish that authoritative whole-file check before any
-        // network prerequisites so restart cannot bypass or unnecessarily
-        // delay delivery.
-        if let Ok(manifest) = self.ed2k_transfers.manifest(job_token).await
-            && manifest.final_rehash_pending
-        {
-            let completed = self
-                .ed2k_transfers
-                .finalize_pending_transfer(job_token)
-                .await?;
-            return Ok(Some(if completed {
-                "completed"
-            } else {
-                "downloading"
-            }));
-        }
         let admitted = self.admitted_ed2k_network();
         let Some(network) = admitted.as_deref() else {
             return Ok(Some("queued"));
         };
-        let config = self.effective_ed2k_config(&network.ed2k).await?;
-        if !self.check_download_storage_space(job_token).await? {
-            return Ok(None);
-        }
+        let config = self.effective_ed2k_config(&network.ed2k).await;
         let file_hash: Ed2kHash = transfer
             .hash
             .parse()
@@ -1300,11 +1283,8 @@ impl EmulebbCore {
                 transfer.size_bytes,
             )));
         }
-        self.register_download_source_candidates(
-            &ed2k_source_batch::DownloadSourceTarget::from(&transfer),
-            &sources,
-        )
-        .await;
+        self.register_download_source_candidates(file_hash, &sources)
+            .await;
         let hello_identity = self.ed2k_hello_identity(network);
         // Direct peer connect stays conservative (~15s); the LowID callback wait
         // gets eMule's full reach (ClientList.cpp:1059 SEC2MS(45)) so a firewalled
@@ -1421,7 +1401,7 @@ impl EmulebbCore {
             let (mut direct_sources, deferred_count, deferred_retry_delay) = self
                 .acquire_direct_download_source_leases(
                     job_token,
-                    &transfer.hash,
+                    file_hash,
                     &candidate_direct_sources,
                 )
                 .await;
@@ -1435,9 +1415,9 @@ impl EmulebbCore {
             }
 
             if acquired_direct_source_count != 0 {
-                let (upload_context, established_context) = {
+                let (upload_context, established_context, hello_udp_reachability) = {
                     let runtime = self.ed2k_runtime.lock().await;
-                    runtime.as_ref().map_or((None, None), |runtime| {
+                    runtime.as_ref().map_or((None, None, None), |runtime| {
                         (
                             Some(Ed2kPeerUploadContext {
                                 server_state: Arc::clone(&runtime.server_state),
@@ -1449,6 +1429,10 @@ impl EmulebbCore {
                                 callback_sessions: runtime.callback_sessions.clone(),
                                 server_state: Arc::clone(&runtime.server_state),
                             }),
+                            Some(self.peer_hello_udp_reachability(
+                                runtime,
+                                network.kad_bind_addr.port(),
+                            )),
                         )
                     })
                 };
@@ -1458,15 +1442,35 @@ impl EmulebbCore {
                     state.download_source_registry.prune_stale_candidates(now);
                     state
                         .download_source_registry
-                        .candidate_count_for_file(now, &transfer.hash)
+                        .candidate_count_for_file(now, file_hash)
                 };
                 let leased_endpoints = direct_sources
                     .iter()
                     .map(source_endpoint_key)
                     .collect::<Vec<_>>();
+                // Capture each ordinary lease before spawning its peer. Only
+                // that reservation may clear its cooldown after local refusal.
+                let ordinary_leases = {
+                    let state = self.state.lock().await;
+                    candidate_direct_sources
+                        .iter()
+                        .filter_map(|source| {
+                            let endpoint = source_endpoint_key(source);
+                            if state.active_download_peer_endpoints.get(&endpoint)
+                                != Some(&job_token)
+                            {
+                                return None;
+                            }
+                            let lease = state
+                                .download_source_registry
+                                .source_lease_id(source, file_hash)?;
+                            Some((source, lease))
+                        })
+                        .collect::<Vec<_>>()
+                };
                 let a4af_alternates = Arc::new(
                     self.a4af_alternate_download_files(
-                        &transfer.hash,
+                        file_hash,
                         &direct_sources,
                         prepared.as_ref(),
                     )
@@ -1544,6 +1548,7 @@ impl EmulebbCore {
                         let upload_context = upload_context.clone();
                         let established_context = established_context.clone();
                         let egress_route = egress_route.clone();
+                        let hello_udp_reachability = hello_udp_reachability.clone();
                         async move {
                             let alternate_files = a4af_alternates
                                 .get(&source_endpoint_key(&source))
@@ -1556,6 +1561,7 @@ impl EmulebbCore {
                                     egress_route,
                                     peer: &source,
                                     hello_identity,
+                                    hello_udp_reachability,
                                     secure_ident: &secure_ident,
                                     transfer_runtime: transfer_runtime.as_ref(),
                                     display_name: file_name,
@@ -1582,10 +1588,29 @@ impl EmulebbCore {
                     Ok(outcome) => outcome.detached_reask_endpoints.iter().copied().collect(),
                     Err(_) => std::collections::HashSet::new(),
                 };
+                if let Ok(outcome) = &outcome {
+                    for (source, lease) in ordinary_leases {
+                        if outcome
+                            .local_retry_endpoints
+                            .contains(&source_endpoint_key(source))
+                        {
+                            tracing::trace!(target: "emulebb_core::download_preparation", job_id = %job_token.job_id, "settling locally deferred direct source lease");
+                            self.finish_download_probe_lease(
+                                job_token, source, file_hash, lease, true,
+                            )
+                            .await;
+                        }
+                    }
+                }
                 let endpoints_to_release: Vec<(Ipv4Addr, u16)> = leased_endpoints
                     .iter()
                     .copied()
                     .filter(|endpoint| !detached_endpoints.contains(endpoint))
+                    .filter(|endpoint| {
+                        !outcome
+                            .as_ref()
+                            .is_ok_and(|outcome| outcome.local_retry_endpoints.contains(endpoint))
+                    })
                     .filter(|endpoint| {
                         prepared_reservation.as_ref().is_none_or(|reservation| {
                             source_endpoint_key(&reservation.source) != *endpoint
@@ -1613,14 +1638,11 @@ impl EmulebbCore {
                 // instead of being dropped — the swap moves the peer's activity,
                 // the hold keeps the NNP relation to this file re-askable.
                 if !outcome.no_needed_parts_sources.is_empty() {
-                    self.swap_no_needed_parts_sources(
-                        &transfer.hash,
-                        &outcome.no_needed_parts_sources,
-                    )
-                    .await;
+                    self.swap_no_needed_parts_sources(file_hash, &outcome.no_needed_parts_sources)
+                        .await;
                     self.hold_no_needed_parts_sources(
                         job_token,
-                        &transfer.hash,
+                        file_hash,
                         &outcome.no_needed_parts_sources,
                     )
                     .await;
@@ -1634,7 +1656,7 @@ impl EmulebbCore {
                 if !outcome.file_not_found_sources.is_empty() {
                     self.dead_list_file_not_found_sources(
                         job_token,
-                        &transfer.hash,
+                        file_hash,
                         &outcome.file_not_found_sources,
                     )
                     .await;
@@ -1643,13 +1665,13 @@ impl EmulebbCore {
                     match alternate.outcome {
                         Ed2kPeerDownloadOutcome::NoNeededParts => {
                             self.swap_no_needed_parts_sources(
-                                &alternate.file_hash,
+                                alternate.file_hash,
                                 std::slice::from_ref(&alternate.source),
                             )
                             .await;
                             self.hold_no_needed_parts_sources(
                                 alternate.job_token,
-                                &alternate.file_hash,
+                                alternate.file_hash,
                                 std::slice::from_ref(&alternate.source),
                             )
                             .await;
@@ -1657,7 +1679,7 @@ impl EmulebbCore {
                         Ed2kPeerDownloadOutcome::FileNotFound => {
                             self.dead_list_file_not_found_sources(
                                 alternate.job_token,
-                                &alternate.file_hash,
+                                alternate.file_hash,
                                 std::slice::from_ref(&alternate.source),
                             )
                             .await;
@@ -1782,11 +1804,8 @@ impl EmulebbCore {
                     Ok(refreshed_sources) => {
                         let refreshed_source_count = refreshed_sources.len();
                         let previous_source_count = sources.len();
-                        self.register_download_source_candidates(
-                            &ed2k_source_batch::DownloadSourceTarget::from(&transfer),
-                            &refreshed_sources,
-                        )
-                        .await;
+                        self.register_download_source_candidates(file_hash, &refreshed_sources)
+                            .await;
                         merge_download_sources(&mut sources, refreshed_sources);
                         let added_source_count =
                             sources.len().saturating_sub(previous_source_count);
@@ -1896,7 +1915,7 @@ impl EmulebbCore {
     async fn acquire_direct_download_source_leases(
         &self,
         token: emulebb_metadata::JobToken,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> (Vec<Ed2kFoundSource>, usize, Option<Duration>) {
         let mut state = self.state.lock().await;
@@ -2005,7 +2024,7 @@ impl EmulebbCore {
         &self,
         token: emulebb_metadata::JobToken,
         source: &Ed2kFoundSource,
-        hash: &str,
+        hash: Ed2kHash,
     ) -> Option<download_source_registry::DownloadSourceLeaseId> {
         let state = self.state.lock().await;
         if state
@@ -2022,7 +2041,7 @@ impl EmulebbCore {
         &self,
         token: emulebb_metadata::JobToken,
         source: &Ed2kFoundSource,
-        hash: &str,
+        hash: Ed2kHash,
         lease: download_source_registry::DownloadSourceLeaseId,
         not_started: bool,
     ) {
@@ -2051,7 +2070,11 @@ impl EmulebbCore {
         }
     }
 
-    async fn release_download_source_file(&self, token: emulebb_metadata::JobToken, hash: &str) {
+    async fn release_download_source_file(
+        &self,
+        token: emulebb_metadata::JobToken,
+        hash: Ed2kHash,
+    ) {
         let mut state = self.state.lock().await;
         let endpoints: Vec<_> = state
             .active_download_peer_endpoints
@@ -2076,7 +2099,7 @@ impl EmulebbCore {
     async fn dead_list_file_not_found_sources(
         &self,
         token: emulebb_metadata::JobToken,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> usize {
         if !self.download_attempts.owns_observation(token) {
@@ -2126,7 +2149,7 @@ impl EmulebbCore {
     async fn dead_list_udp_fnf_source(
         &self,
         token: emulebb_metadata::JobToken,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         source_tcp_endpoint: (Ipv4Addr, u16),
         source_user_hash: Option<[u8; 16]>,
     ) -> bool {
@@ -2180,7 +2203,7 @@ impl EmulebbCore {
     async fn remove_persisted_download_source(
         &self,
         token: emulebb_metadata::JobToken,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         source: &Ed2kFoundSource,
     ) {
         if let Err(error) = self
@@ -2189,7 +2212,7 @@ impl EmulebbCore {
             .await
         {
             tracing::warn!(
-                file_hash,
+                %file_hash,
                 source_ip = %source.ip,
                 source_tcp_port = source.tcp_port,
                 "failed to remove dead-listed source from persisted transfer state: {error:#}"
@@ -2199,28 +2222,28 @@ impl EmulebbCore {
 
     async fn register_download_source_candidates(
         &self,
-        transfer: &ed2k_source_batch::DownloadSourceTarget,
+        file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> (usize, usize) {
         let mut state = self.state.lock().await;
         let now = Instant::now();
         let source_count_before = state
             .download_source_registry
-            .candidate_count_for_file(now, &transfer.hash);
+            .candidate_count_for_file(now, file_hash);
         for source in sources {
             // Admission gate (oracle DownloadQueue.cpp:1420/:1530 CheckAndAdd*
             // paths): a dead-listed (source, file) pair is not re-admitted to
             // the source registry while its 45-minute block runs.
             if state
                 .ed2k_dead_sources
-                .is_dead_source(now, &transfer.hash, source)
+                .is_dead_source(now, file_hash, source)
             {
                 continue;
             }
             state.download_source_registry.add_candidate(
                 now,
                 DownloadSourceCandidate {
-                    file_hash: transfer.hash.clone(),
+                    file_hash,
                     source: source.clone(),
                     last_seen: now,
                 },
@@ -2228,7 +2251,7 @@ impl EmulebbCore {
         }
         let source_count_after = state
             .download_source_registry
-            .candidate_count_for_file(now, &transfer.hash);
+            .candidate_count_for_file(now, file_hash);
         (source_count_before, source_count_after)
     }
 
@@ -2237,7 +2260,7 @@ impl EmulebbCore {
     /// lifecycle, then release state before reading measured reporter scarcity.
     async fn a4af_alternate_download_files(
         &self,
-        current_file_hash: &str,
+        current_file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
         prepared: Option<&crate::download_preparation::PreparedDownloadSource>,
     ) -> HashMap<(Ipv4Addr, u16), Vec<Ed2kPeerDownloadFile>> {
@@ -2260,12 +2283,12 @@ impl EmulebbCore {
                             target.id,
                             Ed2kPeerDownloadFile {
                                 job_token: target.job_token(),
-                                file_hash: candidate.file_hash.parse().ok()?,
+                                file_hash: candidate.file_hash,
                                 display_name: target.name.clone(),
                                 file_size: target.size_bytes,
                                 current_source_count: state
                                     .download_source_registry
-                                    .candidate_count_for_file(now, &target.hash),
+                                    .candidate_count_for_file(now, candidate.file_hash),
                             },
                         ))
                     })
@@ -2318,7 +2341,7 @@ impl EmulebbCore {
     /// number of sources actually swapped (target queued).
     async fn swap_no_needed_parts_sources(
         &self,
-        current_file_hash: &str,
+        current_file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> usize {
         // Collect distinct swap-target transfers under the state lock, then queue
@@ -2378,7 +2401,7 @@ impl EmulebbCore {
     async fn hold_no_needed_parts_sources(
         &self,
         token: emulebb_metadata::JobToken,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> usize {
         if !self.download_attempts.owns_observation(token) {
@@ -2503,8 +2526,16 @@ impl EmulebbCore {
         include_remembered: bool,
     ) -> Result<Vec<Ed2kFoundSource>> {
         let cancel = CancellationToken::new();
-        let config = self.effective_ed2k_config(&network.ed2k).await?;
+        let config = self.effective_ed2k_config(&network.ed2k).await;
+        self.resolve_download_hostname_hints(network, transfer.token)
+            .await?;
         let mut sources = Vec::new();
+        let mut discovery = HashMap::new();
+        let mut remember_discovery = |reported: &[Ed2kFoundSource], mechanism| {
+            for source in reported {
+                discovery.entry(source.identity_key()).or_insert(mechanism);
+            }
+        };
         let background_search = self.connected_ed2k_search_session().await;
         let preferred_endpoint = background_search
             .as_ref()
@@ -2557,7 +2588,7 @@ impl EmulebbCore {
                                 // later UDP/Kad supplements. The caller's aggregate
                                 // registration remains an idempotent refresh.
                                 let (source_count_before, source_count_after) = self
-                                    .register_download_source_candidates(batch_transfer, &results)
+                                    .register_download_source_candidates(result_hash, &results)
                                     .await;
                                 emit_server_source_result_applied(
                                     &result,
@@ -2567,11 +2598,19 @@ impl EmulebbCore {
                                     source_count_after,
                                 );
                                 if result_hash != file_hash {
-                                    self.remember_ed2k_sources(batch_transfer.token, &results)
-                                        .await?;
+                                    self.remember_ed2k_sources(
+                                        batch_transfer.token,
+                                        &results,
+                                        Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
+                                    )
+                                    .await?;
                                 }
                             }
                             if result_hash == file_hash {
+                                remember_discovery(
+                                    &results,
+                                    emulebb_metadata::DownloadDiscoverySource::ServerTcp,
+                                );
                                 merge_download_sources(&mut sources, results);
                             }
                         }
@@ -2589,12 +2628,10 @@ impl EmulebbCore {
         // sessions for ordinary source refreshes: live packet captures showed
         // hundreds of OP_LOGINREQUEST attempts and server closes before
         // OP_IDCHANGE, which is both non-stock and hostile to public servers.
+        let udp_source_cap = self.ed2k_transfers.source_supplement_cap();
         if allow_server_source_refresh
             && has_background_search
-            && should_query_server_udp_source_supplement(
-                sources.len(),
-                config.max_source_per_file_udp(),
-            )
+            && should_query_server_udp_source_supplement(sources.len(), udp_source_cap)
             && let Ok(mut walk) = self.ed2k_udp_source_walk.try_lock()
         {
             let batch = {
@@ -2605,7 +2642,7 @@ impl EmulebbCore {
                     transfer,
                     file_hash,
                     sources.len(),
-                    config.max_source_per_file_udp(),
+                    udp_source_cap,
                     Instant::now(),
                 )
             };
@@ -2655,7 +2692,7 @@ impl EmulebbCore {
                                     // causally applied.
                                     let (source_count_before, source_count_after) = self
                                         .register_download_source_candidates(
-                                            batch_transfer,
+                                            result_hash,
                                             &result.sources,
                                         )
                                         .await;
@@ -2670,11 +2707,16 @@ impl EmulebbCore {
                                         self.remember_ed2k_sources(
                                             batch_transfer.token,
                                             &result.sources,
+                                            Some(emulebb_metadata::DownloadDiscoverySource::ServerUdp),
                                         )
                                         .await?;
                                     }
                                 }
                                 if result_hash == file_hash {
+                                    remember_discovery(
+                                        &result.sources,
+                                        emulebb_metadata::DownloadDiscoverySource::ServerUdp,
+                                    );
                                     merge_download_sources(&mut sources, result.sources);
                                 }
                             }
@@ -2689,7 +2731,10 @@ impl EmulebbCore {
             }
         }
         if file_size != 0
-            && should_query_kad_source_supplement(sources.len(), config.max_source_per_file_udp())
+            && should_query_kad_source_supplement(
+                sources.len(),
+                self.ed2k_transfers.source_supplement_cap(),
+            )
             && {
                 let mut state = self.state.lock().await;
                 claim_kad_source_refresh(&mut state, &transfer.hash, Instant::now())
@@ -2704,6 +2749,7 @@ impl EmulebbCore {
             let existing_source_count = sources.len();
             let kad_sources = collect_kad_ed2k_sources(&dht, file_hash, file_size, timeout).await;
             let kad_source_count = kad_sources.len();
+            remember_discovery(&kad_sources, emulebb_metadata::DownloadDiscoverySource::Kad);
             merge_download_sources(&mut sources, kad_sources);
             tracing::debug!(
                 "ED2K Kad source supplement completed file_hash={} existing_source_count={} kad_source_count={} aggregated_source_count={}",
@@ -2724,18 +2770,7 @@ impl EmulebbCore {
         // treat our own client as a download source. A server or Kad lookup can
         // reflect our own (ip, tcp_port) or user-hash back to us, which would
         // otherwise waste a connect slot dialing ourselves.
-        let own_identity = OwnSourceIdentity {
-            user_hash: network.user_hash,
-            endpoints: {
-                let reachability = self.ed2k_reachability.snapshot();
-                let advertised_tcp = reachability.advertised_tcp_port(network.listen_port);
-                let mut endpoints = vec![(network.bind_ip, network.listen_port)];
-                if let Some(public_ip) = reachability.public_ip() {
-                    endpoints.push((public_ip, advertised_tcp));
-                }
-                endpoints
-            },
-        };
+        let own_identity = self.own_ed2k_source_identity(network);
         let dropped = drop_self_sources(&mut sources, &own_identity);
         if dropped > 0 {
             tracing::debug!(
@@ -2758,7 +2793,12 @@ impl EmulebbCore {
             !acquire_ban_store.is_banned(Some(source.ip), source.user_hash.as_ref())
         });
         for source in &sources {
-            self.remember_ed2k_sources(transfer.token, std::slice::from_ref(source))
+            self.ed2k_transfers
+                .remember_discovered_source(
+                    transfer.token,
+                    source,
+                    discovery.get(&source.identity_key()).copied(),
+                )
                 .await?;
         }
         Ok(sources)
@@ -2768,10 +2808,11 @@ impl EmulebbCore {
         &self,
         token: emulebb_metadata::JobToken,
         sources: &[Ed2kFoundSource],
+        discovery_source: Option<emulebb_metadata::DownloadDiscoverySource>,
     ) -> Result<()> {
         for source in sources {
             self.ed2k_transfers
-                .remember_discovered_source(token, source)
+                .remember_discovered_source(token, source, discovery_source)
                 .await?;
         }
         Ok(())
@@ -2806,15 +2847,31 @@ impl EmulebbCore {
     }
 
     fn ed2k_hello_identity(&self, network: &Ed2kNetworkConfig) -> Ed2kHelloIdentity {
-        let ports = self
-            .ed2k_reachability
-            .snapshot()
-            .advertised_ports(network.listen_port, network.kad_bind_addr.port());
+        let reachability = self.ed2k_reachability.snapshot();
         Ed2kHelloIdentity {
-            tcp_port: ports.tcp,
-            udp_port: ports.udp,
+            tcp_port: reachability.advertised_tcp_port(network.listen_port),
+            udp_port: reachability.gateway_udp_port(network.kad_bind_addr.port()),
             ..Self::ed2k_local_hello_identity(network)
         }
+    }
+
+    fn peer_hello_udp_reachability(
+        &self,
+        runtime: &Ed2kRuntime,
+        fallback_port: u16,
+    ) -> PeerHelloUdpReachability {
+        let bound_port = runtime
+            .local_endpoints
+            .as_ref()
+            .map(|endpoints| endpoints.kad_udp.port())
+            .or_else(|| runtime.dht.bind_addr().ok().map(|addr| addr.port()))
+            .unwrap_or(fallback_port);
+        PeerHelloUdpReachability::new(
+            runtime.dht.clone(),
+            self.ed2k_reachability.clone(),
+            Arc::clone(&runtime.kad_firewall),
+            bound_port,
+        )
     }
 
     fn ed2k_local_hello_identity(network: &Ed2kNetworkConfig) -> Ed2kHelloIdentity {
@@ -2900,7 +2957,7 @@ impl EmulebbCore {
                 .as_ref()?
                 .lock()
                 .await
-                .publish_snapshot(Utc::now()),
+                .publish_snapshot(OffsetDateTime::now_utc()),
         )
     }
 
@@ -3275,7 +3332,7 @@ impl EmulebbCore {
         }
     }
 
-    async fn kad_status(&self, manual_running: bool) -> NetworkStatus {
+    async fn kad_status(&self, requested: bool) -> NetworkStatus {
         if !self
             .state
             .lock()
@@ -3287,12 +3344,16 @@ impl EmulebbCore {
         {
             return kad_status_from_running(false);
         }
-        if !manual_running {
+        if !requested
+            || (self.ed2k_network.is_some()
+                && (self.admitted_ed2k_network().is_none()
+                    || self.vpn_guard_status().startup_blocked))
+        {
             return kad_status_from_running(false);
         }
         let runtime_snapshot = {
             let Ok(runtime_guard) = self.ed2k_runtime.try_lock() else {
-                return kad_starting_status(manual_running);
+                return kad_starting_status(requested);
             };
             runtime_guard
                 .as_ref()
@@ -3300,19 +3361,17 @@ impl EmulebbCore {
         };
         let Some((dht, kad_firewall)) = runtime_snapshot else {
             return if self.p2p_start_is_pending() {
-                kad_starting_status(manual_running)
+                kad_starting_status(requested)
             } else {
-                kad_status_from_running(manual_running)
+                kad_status_from_running(self.ed2k_network.is_none() && requested)
             };
         };
         let contact_count = dht.routing_table_size() as u32;
         let connected = dht.is_bootstrapped();
-        let (wire_firewalled, firewalled) = {
+        let firewalled = {
             let state = kad_firewall.lock().await;
-            (
-                state.is_udp_firewalled(),
-                state.udp_verified.then_some(!state.udp_open),
-            )
+            kad_hello::current_kad_udp_verdict(&dht, &self.ed2k_reachability, &state)
+                .map(|verdict| !verdict.open)
         };
         // Kad DHT population estimate (oracle `CKademlia::GetKademliaUsers` via
         // `CRoutingZone::EstimateCount`) and the derived file estimate (oracle
@@ -3320,7 +3379,7 @@ impl EmulebbCore {
         // does not track the live ed2k-server file average). Only meaningful once the
         // routing tree is populated, so gate on `connected` like the oracle.
         let kad_users = if connected {
-            u64::from(dht.estimate_kad_users(wire_firewalled).await)
+            u64::from(dht.estimate_kad_users(firewalled.unwrap_or(false)).await)
         } else {
             0
         };
@@ -3522,8 +3581,15 @@ struct KadSharedPublishOutcome {
     file_hashes: Vec<String>,
     /// Keyword term and the canonical target used by the completed store request.
     keyword: Option<(String, NodeId)>,
+    source: Option<KadSourcePublishCompletion>,
     started_at: Instant,
     result: Result<PublishAttemptStats, KadSharedPublishError>,
+}
+
+#[derive(Debug)]
+struct KadSourcePublishCompletion {
+    attempt: kad_publish_schedule::SourcePublishAttempt,
+    relay: Option<CancellationToken>,
 }
 
 #[derive(Debug)]
@@ -3581,6 +3647,11 @@ impl KadSharedPublishActiveCounts {
     }
 }
 
+fn unix_time_millis() -> i64 {
+    let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    i64::try_from(nanos.div_euclid(1_000_000)).expect("time's date range fits signed milliseconds")
+}
+
 fn kad_shared_publish_kind_cap(kind: KadSharedPublishKind) -> usize {
     match kind {
         KadSharedPublishKind::Keyword => KAD_KEYWORD_PUBLISH_IN_FLIGHT_CAP,
@@ -3617,7 +3688,7 @@ async fn run_kad_shared_file_publish_loop(
         &runtime.metadata_store,
         &mut schedule,
         Instant::now(),
-        Utc::now().timestamp(),
+        OffsetDateTime::now_utc().unix_timestamp(),
     ) {
         tracing::warn!("failed to restore Kad keyword load deferrals: {error:#}");
     }
@@ -3631,7 +3702,7 @@ async fn run_kad_shared_file_publish_loop(
             schedule.prune_keyword_load_deferrals(last_load_deferral_prune);
             if let Err(error) = runtime
                 .metadata_store
-                .prune_kad_keyword_load_deferrals(Utc::now().timestamp())
+                .prune_kad_keyword_load_deferrals(OffsetDateTime::now_utc().unix_timestamp())
             {
                 tracing::warn!("failed to prune Kad keyword load deferrals: {error:#}");
             }
@@ -3722,7 +3793,7 @@ fn hydrate_kad_outbound_publish_schedule(
     metadata_store: &MetadataStore,
     schedule: &mut kad_publish_schedule::KadPublishSchedule,
 ) {
-    let wall_now_s = Utc::now().timestamp();
+    let wall_now_s = OffsetDateTime::now_utc().unix_timestamp();
     let instant_now = Instant::now();
     let persisted = match metadata_store.load_kad_outbound_publish_schedule() {
         Ok(persisted) => persisted,
@@ -3782,7 +3853,7 @@ fn persist_kad_outbound_publish(
             key: key.clone(),
             published_at_s: published_at_ms / 1000,
         },
-        Utc::now().timestamp(),
+        OffsetDateTime::now_utc().unix_timestamp(),
     ) {
         tracing::warn!(
             file_hash,
@@ -3812,27 +3883,38 @@ fn mark_kad_keyword_publish_started(
 /// MFC advances Kad publish timers when the store search starts, not when ACKs
 /// arrive. Marking at admission avoids timeout-heavy targets being retried every
 /// publish tick and starving the rotating scan.
-fn mark_kad_file_publish_started(
+fn mark_kad_source_publish_started(
     metadata_store: &MetadataStore,
     schedule: &mut kad_publish_schedule::KadPublishSchedule,
     file_hash: &str,
-    key: MetadataKadOutboundPublishKey,
     started_at: Instant,
     published_at_ms: i64,
-    buddy_ip: Option<Ipv4Addr>,
+    buddy_endpoint: Option<SocketAddrV4>,
+) -> kad_publish_schedule::SourcePublishAttempt {
+    let attempt = schedule.mark_source_published(file_hash, started_at, buddy_endpoint);
+    persist_kad_outbound_publish(
+        metadata_store,
+        file_hash,
+        &MetadataKadOutboundPublishKey::Source,
+        published_at_ms,
+    );
+    attempt
+}
+
+fn mark_kad_notes_publish_started(
+    metadata_store: &MetadataStore,
+    schedule: &mut kad_publish_schedule::KadPublishSchedule,
+    file_hash: &str,
+    started_at: Instant,
+    published_at_ms: i64,
 ) {
-    match &key {
-        MetadataKadOutboundPublishKey::Keyword(_) => {
-            unreachable!("keyword publishes must use mark_kad_keyword_publish_started");
-        }
-        MetadataKadOutboundPublishKey::Source => {
-            schedule.mark_source_published(file_hash, started_at, buddy_ip);
-        }
-        MetadataKadOutboundPublishKey::Notes => {
-            schedule.mark_notes_published(file_hash, started_at);
-        }
-    }
-    persist_kad_outbound_publish(metadata_store, file_hash, &key, published_at_ms);
+    schedule.mark_notes_published(file_hash, started_at);
+    persist_kad_outbound_publish(
+        metadata_store,
+        file_hash,
+        &MetadataKadOutboundPublishKey::Notes,
+        published_at_ms,
+    );
 }
 
 /// Roll back a Kad publish clock that was advanced at admission when the store
@@ -3886,7 +3968,10 @@ fn rollback_kad_publish_admission_on_busy(
 /// current firewall + buddy state.
 async fn kad_publish_gate_input(
     runtime: &KadPublishLoopRuntime,
-) -> kad_publish_schedule::KadPublishGateInput {
+) -> (
+    kad_publish_schedule::KadPublishGateInput,
+    Option<kad_hello::CurrentKadUdpVerdict>,
+) {
     let kad_connected = runtime.dht.is_bootstrapped();
     let tcp_firewalled = current_ed2k_tcp_firewalled(
         &runtime.ed2k_listener,
@@ -3894,19 +3979,21 @@ async fn kad_publish_gate_input(
         &runtime.kad_firewall,
     )
     .await;
-    let udp_open = {
+    let verified_open = {
         let firewall = runtime.kad_firewall.lock().await;
-        // The master term (IsFirewalledUDP(true) || !IsVerified()) is false only
-        // when the UDP port is verified open.
-        firewall.udp_open && firewall.udp_verified
+        kad_hello::current_kad_udp_verdict(&runtime.dht, &runtime.reachability, &firewall)
+            .filter(|verdict| verdict.open)
     };
     let buddy_connected = runtime.kad_buddy.lock().await.has_outgoing_buddy();
-    kad_publish_schedule::KadPublishGateInput {
-        kad_connected,
-        tcp_firewalled,
-        buddy_connected,
-        udp_open,
-    }
+    (
+        kad_publish_schedule::KadPublishGateInput {
+            kad_connected,
+            tcp_firewalled,
+            buddy_connected,
+            udp_open: verified_open.is_some(),
+        },
+        verified_open,
+    )
 }
 
 /// One publish cycle: republish only the shared files whose per-file, per-kind
@@ -3989,7 +4076,7 @@ async fn publish_kad_due_shared_files(
 
     // Master CSharedFileList::Publish gate (SharedFileList.cpp:3066-3076): do not
     // emit PUBLISH_*_REQ while firewalled-and-unreachable (no buddy, UDP closed).
-    let gate = kad_publish_gate_input(runtime).await;
+    let (gate, verified_open) = kad_publish_gate_input(runtime).await;
     if !kad_publish_schedule::kad_publish_allowed(gate) {
         let gate_block_reason = if !gate.kad_connected {
             "kadNotConnected"
@@ -4031,7 +4118,12 @@ async fn publish_kad_due_shared_files(
     let network = &runtime.network;
     let explicit_udp_port = {
         let firewall = runtime.kad_firewall.lock().await;
-        kad_hello::kad_explicit_udp_port(&runtime.dht, &firewall, runtime.dht.bind_addr()?.port())
+        kad_hello::kad_explicit_udp_port(
+            &runtime.dht,
+            &runtime.reachability,
+            &firewall,
+            runtime.dht.bind_addr()?.port(),
+        )
     };
     let source_publish_identity = source_publish_client_hash(network.user_hash);
     let source_publish_settings = SourcePublishSettings {
@@ -4063,8 +4155,11 @@ async fn publish_kad_due_shared_files(
             buddy.outgoing_publication_lease(),
         )
     };
-    let source_publish_buddy_ip = match source_publish_reachability {
-        Some(SourcePublishReachability::BuddyRelay { buddy_ip, .. }) => Some(buddy_ip),
+    let source_publish_buddy_endpoint = match source_publish_reachability {
+        Some(SourcePublishReachability::BuddyRelay {
+            buddy_ip,
+            buddy_kad_port,
+        }) => Some(SocketAddrV4::new(buddy_ip, buddy_kad_port)),
         _ => None,
     };
     let own_kad_id = runtime.dht.own_id();
@@ -4157,7 +4252,7 @@ async fn publish_kad_due_shared_files(
     // to publishing (past the gate / DHT-busy / in-flight-budget short-circuits),
     // so a gate-blocked, DHT-busy or in-flight-full tick never pays for the
     // clone+rank+sort — only the cheap hash read above ran on those ticks.
-    let now_unix_ms = Utc::now().timestamp_millis();
+    let now_unix_ms = unix_time_millis();
     let KadPublishCandidateSets {
         source_scan,
         source_item_count,
@@ -4215,7 +4310,7 @@ async fn publish_kad_due_shared_files(
         };
         let keyword_due = due_keyword.is_some();
         let source_due = source_publish_reachability.is_some()
-            && schedule.source_due(&entry.file_hash, now, source_publish_buddy_ip);
+            && schedule.source_due(&entry.file_hash, now, source_publish_buddy_endpoint);
         let notes_due =
             kad_publish_schedule::file_has_publishable_note(&entry.comment, entry.rating)
                 && schedule.notes_due(&entry.file_hash, now);
@@ -4280,20 +4375,41 @@ async fn publish_kad_due_shared_files(
                 let file_hash_text = entry.file_hash.clone();
                 let fanout = network.kad_publish_contact_fanout;
                 let started_at = now;
-                mark_kad_file_publish_started(
+                let attempt = mark_kad_source_publish_started(
                     &runtime.metadata_store,
                     schedule,
                     &file_hash_text,
-                    MetadataKadOutboundPublishKey::Source,
                     started_at,
-                    Utc::now().timestamp_millis(),
-                    source_publish_buddy_ip,
+                    unix_time_millis(),
+                    source_publish_buddy_endpoint,
                 );
                 runtime.file_publication.source_started(&file_hash_text);
                 available_publish_starts = available_publish_starts.saturating_sub(1);
                 active_counts.started(KadSharedPublishKind::Source);
                 let buddy_lease = buddy_publication_lease.clone();
+                let direct_route = if matches!(
+                    source_publish_reachability,
+                    Some(SourcePublishReachability::DirectUdpCallback),
+                ) {
+                    verified_open.map(|verdict| {
+                        (
+                            verdict,
+                            runtime.reachability.clone(),
+                            Arc::clone(&runtime.kad_firewall),
+                        )
+                    })
+                } else {
+                    None
+                };
                 publish_tasks.spawn(async move {
+                    let route_is_current =
+                        if let Some((verdict, reachability, firewall)) = direct_route {
+                            let firewall = firewall.lock().await;
+                            kad_hello::current_kad_udp_verdict(&dht, &reachability, &firewall)
+                                == Some(verdict)
+                        } else {
+                            true
+                        };
                     let publish = dht.publish_source_while_relay_is_live(
                         file_hash,
                         source_publish_identity,
@@ -4302,7 +4418,10 @@ async fn publish_kad_due_shared_files(
                         fanout,
                         buddy_lease.clone(),
                     );
-                    let result = if let Some(lease) = buddy_lease {
+                    let result = if !route_is_current {
+                        // No store was sent. Retry against a usable route on a later tick.
+                        Err(DhtError::SearchBusy)
+                    } else if let Some(lease) = buddy_lease.as_ref() {
                         tokio::select! {
                             biased;
                             () = lease.cancelled() => Err(DhtError::SearchBusy),
@@ -4315,6 +4434,10 @@ async fn publish_kad_due_shared_files(
                         kind: KadSharedPublishKind::Source,
                         file_hashes: vec![file_hash_text],
                         keyword: None,
+                        source: Some(KadSourcePublishCompletion {
+                            attempt,
+                            relay: buddy_lease,
+                        }),
                         started_at,
                         result: match result {
                             Ok(stats) => Ok(stats),
@@ -4388,7 +4511,7 @@ async fn publish_kad_due_shared_files(
                         &keyword_file_hashes,
                         &keyword,
                         started_at,
-                        Utc::now().timestamp_millis(),
+                        unix_time_millis(),
                     );
                     runtime
                         .file_publication
@@ -4408,6 +4531,7 @@ async fn publish_kad_due_shared_files(
                             kind: KadSharedPublishKind::Keyword,
                             file_hashes: keyword_file_hashes,
                             keyword: Some((keyword, keyword_hash)),
+                            source: None,
                             started_at,
                             result: match result {
                                 Ok(stats) => Ok(stats),
@@ -4458,14 +4582,12 @@ async fn publish_kad_due_shared_files(
                 let file_hash_text = entry.file_hash.clone();
                 let fanout = network.kad_publish_contact_fanout;
                 let started_at = now;
-                mark_kad_file_publish_started(
+                mark_kad_notes_publish_started(
                     &runtime.metadata_store,
                     schedule,
                     &file_hash_text,
-                    MetadataKadOutboundPublishKey::Notes,
                     started_at,
-                    Utc::now().timestamp_millis(),
-                    None,
+                    unix_time_millis(),
                 );
                 available_publish_starts = available_publish_starts.saturating_sub(1);
                 active_counts.started(KadSharedPublishKind::Notes);
@@ -4483,6 +4605,7 @@ async fn publish_kad_due_shared_files(
                         kind: KadSharedPublishKind::Notes,
                         file_hashes: vec![file_hash_text],
                         keyword: None,
+                        source: None,
                         started_at,
                         result: match result {
                             Ok(stats) => Ok(stats),
@@ -4638,7 +4761,23 @@ async fn drain_completed_kad_publish_tasks(
         let primary_file_hash = outcome.file_hashes.first().cloned().unwrap_or_default();
         let keyword = outcome.keyword.as_ref().map(|(term, _)| term.as_str());
         active_counts.finished(outcome.kind);
-        match outcome.result {
+        let result = if outcome.kind == KadSharedPublishKind::Source {
+            let Some(source) = outcome.source else {
+                continue;
+            };
+            if !schedule.owns_source_attempt(&primary_file_hash, source.attempt) {
+                continue;
+            }
+            // A relay can retire after the publish task queues its outcome.
+            if source.relay.is_some_and(|lease| lease.is_cancelled()) {
+                Err(KadSharedPublishError::Busy)
+            } else {
+                outcome.result
+            }
+        } else {
+            outcome.result
+        };
+        match result {
             Ok(stats) => match outcome.kind {
                 KadSharedPublishKind::Keyword => {
                     let batch_acknowledged = stats.fully_acked_keyword_contacts > 0;
@@ -4651,7 +4790,7 @@ async fn drain_completed_kad_publish_tasks(
                         runtime.file_publication.keyword_finished(
                             &outcome.file_hashes,
                             keyword,
-                            batch_acknowledged.then(|| Utc::now().timestamp()),
+                            batch_acknowledged.then(|| OffsetDateTime::now_utc().unix_timestamp()),
                         );
                     }
                     record_kad_publish_completion(runtime, outcome.kind, published_count, stats);
@@ -4665,7 +4804,7 @@ async fn drain_completed_kad_publish_tasks(
                             *target,
                             stats,
                             Instant::now(),
-                            Utc::now().timestamp(),
+                            OffsetDateTime::now_utc().unix_timestamp(),
                         ) {
                             Ok(true) => tracing::debug!(
                                 keyword = term.as_str(),
@@ -4690,7 +4829,8 @@ async fn drain_completed_kad_publish_tasks(
                 KadSharedPublishKind::Source => {
                     runtime.file_publication.source_finished(
                         &primary_file_hash,
-                        (stats.acked_contacts > 0).then(|| Utc::now().timestamp()),
+                        (stats.acked_contacts > 0)
+                            .then(|| OffsetDateTime::now_utc().unix_timestamp()),
                     );
                     record_kad_publish_completion(runtime, outcome.kind, 1, stats);
                     accumulate_publish_stats(source_totals, stats);
@@ -5614,9 +5754,9 @@ const KAD_BUDDY_TICK_SECS: u64 = 30;
 const KAD_BUDDY_LINK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Buddy-management driver (oracle `ClientList` buddy upkeep + `Kademlia`
-/// find-buddy timer): when we are TCP-firewalled (LowID) with a verified-
-/// firewalled UDP status and Kad is bootstrapped, search Kad near our derived
-/// buddy target and ask a reachable candidate to be our buddy
+/// find-buddy timer): when we are TCP-firewalled (LowID) and UDP has been
+/// verified closed or stayed unverified, search Kad near our derived buddy
+/// target and ask a reachable candidate to be our buddy
 /// (`KADEMLIA_FINDBUDDY_REQ`). The `FINDBUDDY_RES` reply is recorded by the
 /// inbound dispatch. Re-search resumes automatically after a buddy is lost.
 async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>) {
@@ -5640,7 +5780,7 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
             break;
         }
 
-        let need = current_buddy_need(&runtime).await;
+        let (need, binding) = current_buddy_need(&runtime).await;
         if !need.needs_buddy() {
             searches.abort_all();
         }
@@ -5659,8 +5799,8 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
             counts,
         );
 
-        let now = Utc::now();
-        {
+        let now = OffsetDateTime::now_utc();
+        let search_binding = {
             let mut state = runtime.kad_buddy.lock().await;
             // Drop buddies we no longer need (became reachable / firewalled),
             // mirroring the oracle ClientList buddy upkeep.
@@ -5693,20 +5833,27 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
             if state.reconcile_incoming_buddy(
                 buddy_attached,
                 now,
-                chrono::Duration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS),
+                time::SignedDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS),
             ) {
                 tracing::debug!(
                     "released a stale incoming Kad buddy claim (no attached buddy session)"
                 );
                 runtime.buddy_registry.clear_inbound();
             }
-            if !searches.is_empty() || !state.should_search(need, now) {
+            let Some(binding) = binding else {
+                continue;
+            };
+            if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
+                || !searches.is_empty()
+                || !state.should_search(need, now)
+            {
                 continue;
             }
-            state.mark_search_started(now);
-        }
+            state.mark_search_started(now, binding);
+            binding
+        };
         let search_runtime = runtime.clone();
-        searches.spawn(async move { run_kad_buddy_search(&search_runtime).await });
+        searches.spawn(async move { run_kad_buddy_search(&search_runtime, search_binding).await });
     }
     let mut state = runtime.kad_buddy.lock().await;
     state.clear_outgoing_buddy();
@@ -5716,32 +5863,58 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
 }
 
 /// Evaluate the current "do we need a buddy?" inputs from live state.
-async fn current_buddy_need(runtime: &KadBuddyRuntime) -> BuddyNeedInput {
+async fn current_buddy_need(
+    runtime: &KadBuddyRuntime,
+) -> (BuddyNeedInput, Option<OutgoingBuddyBinding>) {
     read_buddy_need(
         &runtime.dht,
+        &runtime.reachability,
         &runtime.ed2k_listener,
         &runtime.server_state,
         &runtime.kad_firewall,
+        &runtime.kad_buddy,
     )
     .await
 }
 
+fn outgoing_buddy_binding(
+    dht: &DhtNode,
+    reachability: &ExternalReachability,
+) -> Option<OutgoingBuddyBinding> {
+    let binding = dht.udp_probe_binding();
+    // The live address can change before the Kad key binding is refreshed.
+    synchronized_outgoing_buddy_binding(binding, reachability.get())
+}
+
 async fn read_buddy_need(
     dht: &DhtNode,
+    reachability: &ExternalReachability,
     listener: &TcpListener,
     server_state: &Arc<RwLock<Ed2kServerState>>,
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
-) -> BuddyNeedInput {
+    kad_buddy: &Arc<Mutex<KadBuddyState>>,
+) -> (BuddyNeedInput, Option<OutgoingBuddyBinding>) {
     let tcp_firewalled = current_kad_tcp_firewalled(listener, server_state, kad_firewall).await;
-    let udp_firewalled_verified = {
+    let udp_verdict = {
         let firewall = kad_firewall.lock().await;
-        firewall.udp_verified && !firewall.udp_open
+        outgoing_buddy_binding(dht, reachability).and_then(|binding| {
+            firewall
+                .current_udp_verdict(binding, OffsetDateTime::now_utc())
+                .map(|open| (binding, open))
+        })
     };
-    BuddyNeedInput {
+    let mut state = kad_buddy.lock().await;
+    let binding = outgoing_buddy_binding(dht, reachability);
+    let udp_open = udp_verdict
+        .and_then(|(verdict_binding, open)| (binding == Some(verdict_binding)).then_some(open));
+    let need = state.observe_outgoing_buddy_need(
+        Instant::now(),
+        binding,
         tcp_firewalled,
-        udp_firewalled_verified,
-        kad_connected: dht.is_running() && dht.is_bootstrapped(),
-    }
+        dht.is_running() && dht.is_bootstrapped(),
+        udp_open,
+    );
+    (need, binding)
 }
 
 /// Run one buddy search (oracle `CSearchManager::FindBuddy` -> `CSearch` type
@@ -5751,7 +5924,13 @@ async fn read_buddy_need(
 /// the oracle answer target within the FINDBUDDY search lifetime
 /// (Search.cpp:864-896,1653-1657). Each `FINDBUDDY_RES` reply is recorded by
 /// the unsolicited inbound dispatch into [`KadBuddyState`].
-async fn run_kad_buddy_search(runtime: &KadBuddyRuntime) -> Result<()> {
+async fn run_kad_buddy_search(
+    runtime: &KadBuddyRuntime,
+    binding: OutgoingBuddyBinding,
+) -> Result<()> {
+    if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding) {
+        return Ok(());
+    }
     let request = build_kad_find_buddy_request(
         runtime.dht.own_id(),
         runtime.network.user_hash,
@@ -5762,9 +5941,17 @@ async fn run_kad_buddy_search(runtime: &KadBuddyRuntime) -> Result<()> {
         "starting Kad FINDBUDDY walk near {} (we are firewalled, seeking a buddy)",
         request.buddy_id
     );
+    let refused_ips = runtime
+        .kad_buddy
+        .lock()
+        .await
+        .refused_outgoing_buddy_ips(binding, Instant::now());
+    if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding) {
+        return Ok(());
+    }
     runtime
         .dht
-        .find_buddy_search(request, RpcWorkClass::Interactive)
+        .find_buddy_search(request, RpcWorkClass::Interactive, refused_ips)
         .await;
     Ok(())
 }
@@ -6141,7 +6328,7 @@ async fn handle_kad_local_store_packet(
             // externally observed IP (oracle Process_KADEMLIA_FIREWALLED_RES).
             // Accept it only from an IP we actually probed (IsKadFirewallCheckIP)
             // and record it against the active recheck round.
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             let reported_ip = IpAddr::V4(Ipv4Addr::from(res.ip.to_be_bytes()));
             let outcome = {
                 let mut firewall = kad_firewall.lock().await;
@@ -6178,7 +6365,7 @@ async fn handle_kad_local_store_packet(
                     from.ip(),
                     packet.error_code,
                     packet.udp_port,
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                 )
             };
             match outcome {
@@ -6286,7 +6473,7 @@ async fn handle_kad_local_store_packet(
             }
         }
         KadPacket::SearchKeyReq(req) => {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             if let Some(snoop_queue) = snoop_queue {
                 record_kad_snoop_entry(snoop_queue, build_keyword_snoop_entry(&req, now)).await;
             }
@@ -6305,7 +6492,7 @@ async fn handle_kad_local_store_packet(
             send_local_search_response(dht, reply, response).await;
         }
         KadPacket::SearchSourceReq(req) => {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             if let Some(snoop_queue) = snoop_queue {
                 record_kad_snoop_entry(snoop_queue, build_source_snoop_entry(&req, now)).await;
             }
@@ -6324,7 +6511,7 @@ async fn handle_kad_local_store_packet(
             send_local_search_response(dht, reply, response).await;
         }
         KadPacket::SearchNotesReq(req) => {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             if let Some(snoop_queue) = snoop_queue {
                 record_kad_snoop_entry(snoop_queue, build_notes_snoop_entry(&req, now)).await;
             }
@@ -6372,7 +6559,7 @@ async fn handle_kad_local_store_packet(
                     req.target,
                     &req.entries,
                     publisher_ip,
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                 )
             };
             let _ = dht
@@ -6419,7 +6606,7 @@ async fn handle_kad_local_store_packet(
                     source_ip,
                     from.port(),
                     &req.tags,
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                 )
             } else {
                 None
@@ -6460,7 +6647,7 @@ async fn handle_kad_local_store_packet(
                     req.publisher_id,
                     publisher_ip,
                     &req.tags,
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                 )
             } else {
                 None
@@ -6630,7 +6817,7 @@ async fn handle_kad_find_buddy_req(
     // wired (the fwcheck-collision guard covers the main conflicting relationship).
     {
         let firewall = kad_firewall.lock().await;
-        if firewall.is_tcp_firewall_check_ip(from.ip(), Utc::now()) {
+        if firewall.is_tcp_firewall_check_ip(from.ip(), OffsetDateTime::now_utc()) {
             diag_kad_event::buddy_request(
                 diag_kad_event::KadBuddyRequestDecision::TcpFirewallCheckCollision,
                 from,
@@ -6657,7 +6844,7 @@ async fn handle_kad_find_buddy_req(
         buddy_id: req.buddy_id,
         tcp_addr: SocketAddr::new(from.ip(), req.tcp_port),
         udp_addr: from,
-        registered_at: Utc::now(),
+        registered_at: OffsetDateTime::now_utc(),
     };
 
     {
@@ -6752,17 +6939,31 @@ async fn handle_kad_find_buddy_res(
     if !from.is_ipv4() || res.tcp_port == 0 || !runtime.dht.is_running() {
         return;
     }
+    let (need, binding) = read_buddy_need(
+        &runtime.dht,
+        &runtime.reachability,
+        &runtime.ed2k_listener,
+        &runtime.server_state,
+        &runtime.kad_firewall,
+        &runtime.kad_buddy,
+    )
+    .await;
+    let Some(binding) = binding.filter(|_| need.needs_buddy()) else {
+        return;
+    };
     let buddy = OutgoingBuddy {
         client_hash: res.client_hash,
         tcp_addr: SocketAddr::new(from.ip(), res.tcp_port),
         udp_addr: from,
         connect_options: res.connect_options.unwrap_or(0),
-        acquired_at: Utc::now(),
+        acquired_at: OffsetDateTime::now_utc(),
     };
     let cancel = CancellationToken::new();
     {
         let mut state = runtime.kad_buddy.lock().await;
-        if !state.offer_outgoing_buddy(&buddy) {
+        if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
+            || !state.offer_outgoing_buddy(&buddy, binding, Instant::now())
+        {
             return;
         }
         if let Some(previous) = runtime
@@ -6778,7 +6979,7 @@ async fn handle_kad_find_buddy_res(
         runtime.clone(),
         buddy,
         cancel,
-        runtime.dht.udp_probe_binding(),
+        binding,
     ));
 }
 
@@ -6786,7 +6987,7 @@ async fn run_outgoing_buddy_offers(
     runtime: KadLocalStoreRuntime,
     mut buddy: OutgoingBuddy,
     cancel: CancellationToken,
-    kad_binding: (Option<Ipv4Addr>, u64),
+    kad_binding: OutgoingBuddyBinding,
 ) {
     let network = &runtime.network;
     let binding =
@@ -6801,6 +7002,15 @@ async fn run_outgoing_buddy_offers(
                     buddy_user_hash: buddy.client_hash.0,
                     buddy_connect_options: buddy.connect_options,
                     hello_identity: buddy_hello_identity(network, &runtime.reachability),
+                    hello_udp_reachability: Some(PeerHelloUdpReachability::new(
+                        runtime.dht.clone(),
+                        runtime.reachability.clone(),
+                        Arc::clone(&runtime.kad_firewall),
+                        runtime
+                            .dht
+                            .bind_addr()
+                            .map_or(network.kad_bind_addr.port(), |addr| addr.port()),
+                    )),
                     dht: runtime.dht.clone(),
                     transfer_runtime: Arc::clone(&runtime.transfer_runtime),
                     callback_sessions: runtime.callback_sessions.clone(),
@@ -6821,7 +7031,8 @@ async fn run_outgoing_buddy_offers(
                 result = &mut link => result,
             }
         };
-        let failed_before_end = result.is_err();
+        let refused = matches!(&result, Ok(BuddyLinkEnd::CandidateRefused));
+        let failed_before_end = refused || result.is_err();
         if let Err(error) = result {
             tracing::debug!(peer = %buddy.tcp_addr, "outbound Kad buddy link failed: {error:#}");
         }
@@ -6841,12 +7052,24 @@ async fn run_outgoing_buddy_offers(
         if current_cancel.as_ref() != Some(&cancel) {
             return;
         }
-        if !failed_before_end {
+        if !failed_before_end
+            || cancel.is_cancelled()
+            || outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(kad_binding)
+        {
             state.clear_outgoing_buddy();
             current_cancel.take();
             return;
         }
-        let Some(next) = state.next_outgoing_buddy_offer(buddy.tcp_addr, Utc::now()) else {
+        let now = Instant::now();
+        if refused && runtime.dht.is_running() {
+            state.record_outgoing_buddy_refusal(buddy.tcp_addr, kad_binding, now);
+        }
+        let Some(next) = state.next_outgoing_buddy_offer(
+            buddy.tcp_addr,
+            OffsetDateTime::now_utc(),
+            kad_binding,
+            now,
+        ) else {
             current_cancel.take();
             return;
         };
@@ -6856,18 +7079,21 @@ async fn run_outgoing_buddy_offers(
 
 async fn wait_for_buddy_binding_change(
     runtime: &KadLocalStoreRuntime,
-    binding: (Option<Ipv4Addr>, u64),
+    binding: OutgoingBuddyBinding,
 ) {
-    while runtime.dht.udp_probe_binding() == binding
-        && read_buddy_need(
+    loop {
+        let (need, current_binding) = read_buddy_need(
             &runtime.dht,
+            &runtime.reachability,
             &runtime.ed2k_listener,
             &runtime.server_state,
             &runtime.kad_firewall,
+            &runtime.kad_buddy,
         )
-        .await
-        .needs_buddy()
-    {
+        .await;
+        if current_binding != Some(binding) || !need.needs_buddy() {
+            return;
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -6876,17 +7102,18 @@ async fn authorize_outgoing_buddy(
     runtime: &KadLocalStoreRuntime,
     buddy: &OutgoingBuddy,
     cancel: &CancellationToken,
-    binding: (Option<Ipv4Addr>, u64),
+    binding: OutgoingBuddyBinding,
 ) -> Option<emulebb_ed2k::buddy_socket::OutboundBuddyToken> {
-    if !read_buddy_need(
+    let (need, current_binding) = read_buddy_need(
         &runtime.dht,
+        &runtime.reachability,
         &runtime.ed2k_listener,
         &runtime.server_state,
         &runtime.kad_firewall,
+        &runtime.kad_buddy,
     )
-    .await
-    .needs_buddy()
-    {
+    .await;
+    if current_binding != Some(binding) || !need.needs_buddy() {
         return None;
     }
     let IpAddr::V4(ip) = buddy.udp_addr.ip() else {
@@ -6897,8 +7124,8 @@ async fn authorize_outgoing_buddy(
     if cancel.is_cancelled()
         || current.as_ref() != Some(cancel)
         || !runtime.dht.is_running()
-        || runtime.dht.udp_probe_binding() != binding
-        || !state.can_establish_outgoing_buddy(Utc::now())
+        || outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
+        || !state.can_establish_outgoing_buddy(OffsetDateTime::now_utc(), binding)
     {
         return None;
     }
@@ -6943,15 +7170,13 @@ fn buddy_hello_identity(
     network: &Ed2kNetworkConfig,
     reachability: &ExternalReachability,
 ) -> Ed2kHelloIdentity {
-    let ports = reachability
-        .snapshot()
-        .advertised_ports(network.listen_port, network.kad_bind_addr.port());
+    let reachability = reachability.snapshot();
     Ed2kHelloIdentity {
         advertisement: Arc::clone(&network.ed2k.advertisement),
         user_hash: network.user_hash,
         client_id: 0,
-        tcp_port: ports.tcp,
-        udp_port: ports.udp,
+        tcp_port: reachability.advertised_tcp_port(network.listen_port),
+        udp_port: reachability.gateway_udp_port(network.kad_bind_addr.port()),
         server_ip: 0,
         server_port: 0,
         connect_options: emule_connect_options(network.ed2k.obfuscation_enabled),
@@ -7165,7 +7390,8 @@ struct ParsedEd2kLink {
     name: String,
     size_bytes: Option<u64>,
     aich_root: Option<[u8; 20]>,
-    sources: Vec<Ed2kSourceHint>,
+    md4_part_hashes: Vec<[u8; 16]>,
+    sources: Vec<emulebb_ed2k::Ed2kFileLinkSourceHint>,
 }
 
 /// Validate an external file-link handoff without opening a profile or queuing work.
@@ -7176,6 +7402,14 @@ pub fn validate_ed2k_file_link(link: &str) -> Result<()> {
 
 const MAX_ED2K_LINK_CHARACTERS: usize = 2048;
 
+/// Recognize a file URI prefix before any field validation.
+fn ed2k_file_link_body(link: &str) -> Option<&str> {
+    let (_, rest) = link
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("ed2k"))?;
+    rest.strip_prefix("|file|")
+}
+
 fn parse_ed2k_link(link: &str) -> Result<ParsedEd2kLink> {
     ensure!(
         link.chars().take(MAX_ED2K_LINK_CHARACTERS + 1).count() <= MAX_ED2K_LINK_CHARACTERS
@@ -7184,10 +7418,7 @@ fn parse_ed2k_link(link: &str) -> Result<ParsedEd2kLink> {
                 .any(|c| c.is_whitespace() || c.is_control() || c == '\u{feff}'),
         "ED2K file link must be bounded and contain no whitespace or controls"
     );
-    let parts = link
-        .split_once("://")
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("ed2k"))
-        .and_then(|(_, rest)| rest.strip_prefix("|file|"))
+    let parts = ed2k_file_link_body(link)
         .and_then(|rest| rest.strip_suffix("|/"))
         .ok_or_else(|| anyhow::anyhow!("invalid ED2K link"))?
         .split('|')
@@ -7212,13 +7443,47 @@ fn parse_ed2k_link(link: &str) -> Result<ParsedEd2kLink> {
         Some(size)
     };
     let sections = &parts[3..];
+    let file_hash = file_hash.to_string();
+    let md4_part_hashes = size_bytes
+        .and_then(|size| parse_ed2k_link_md4_hashset(sections, &file_hash, size))
+        .unwrap_or_default();
     Ok(ParsedEd2kLink {
-        file_hash: file_hash.to_string(),
+        file_hash,
         name: name.into_owned(),
         size_bytes,
         aich_root: parse_ed2k_link_aich_root(sections.iter().copied())?,
+        md4_part_hashes,
         sources: parse_ed2k_link_sources(sections.iter().copied()),
     })
+}
+
+fn parse_ed2k_link_md4_hashset(
+    sections: &[&str],
+    file_hash: &str,
+    size: u64,
+) -> Option<Vec<[u8; 16]>> {
+    use emulebb_ed2k::ed2k_transfer::{expected_md4_hash_count, validate_md4_hashset};
+
+    let mut hints = sections
+        .iter()
+        .filter_map(|section| section.strip_prefix("p="));
+    let encoded = hints.next()?;
+    if hints.next().is_some() {
+        return None;
+    }
+    let count = usize::from(expected_md4_hash_count(size).ok()?);
+    let hashes = encoded.split(':');
+    if count == 0 || hashes.clone().count() != count {
+        return None;
+    }
+    let mut part_hashes = Vec::with_capacity(count);
+    for hash in hashes {
+        let mut digest = [0; 16];
+        hex::decode_to_slice(hash, &mut digest).ok()?;
+        part_hashes.push(digest);
+    }
+    validate_md4_hashset(file_hash, &part_hashes).ok()?;
+    Some(part_hashes)
 }
 
 fn parse_ed2k_link_aich_root<'a>(
@@ -7243,71 +7508,36 @@ fn parse_ed2k_link_aich_root<'a>(
     Ok(root)
 }
 
-fn parse_ed2k_link_sources<'a>(sections: impl Iterator<Item = &'a str>) -> Vec<Ed2kSourceHint> {
-    let mut sources: Vec<Ed2kSourceHint> = Vec::new();
+fn parse_ed2k_link_sources<'a>(
+    sections: impl Iterator<Item = &'a str>,
+) -> Vec<emulebb_ed2k::Ed2kFileLinkSourceHint> {
+    use emulebb_ed2k::{Ed2kFileLinkSourceHint, parse_ed2k_file_link_source_hint};
+
+    let mut sources: Vec<Ed2kFileLinkSourceHint> = Vec::new();
     for section in sections {
         let Some(rest) = section.strip_prefix("sources,") else {
             continue;
         };
         for item in rest.split(',') {
-            let parts = item.split(':').collect::<Vec<_>>();
-            let (address, port, user_hash, connect_options) = match parts.as_slice() {
-                [address, port] => (*address, *port, None, None),
-                [address, port, user_hash] => {
-                    let Some(user_hash) = parse_ed2k_source_user_hash(user_hash) else {
-                        continue;
-                    };
-                    (*address, *port, Some(user_hash), None)
-                }
-                [address, port, user_hash, connect_options] => {
-                    let Some(user_hash) = parse_ed2k_source_user_hash(user_hash) else {
-                        continue;
-                    };
-                    let Ok(connect_options) = connect_options.parse::<u8>() else {
-                        continue;
-                    };
-                    (*address, *port, Some(user_hash), Some(connect_options))
-                }
-                _ => continue,
-            };
-            let Ok(ip) = address.parse::<Ipv4Addr>() else {
+            let Some(hint) = parse_ed2k_file_link_source_hint(item) else {
                 continue;
             };
-            let Ok(tcp_port) = port.parse::<u16>() else {
-                continue;
-            };
-            if ip.is_unspecified() || tcp_port == 0 {
-                continue;
-            };
-            let ip = ip.to_string();
             if let Some(existing) = sources
                 .iter_mut()
-                .find(|source| source.ip == ip && source.tcp_port == tcp_port)
+                .find(|source| source.host == hint.host && source.tcp_port == hint.tcp_port)
             {
-                if existing.user_hash.is_none() {
-                    existing.user_hash = user_hash;
-                }
-                if existing.connect_options.is_none() {
-                    existing.connect_options = connect_options;
+                if existing.user_hash.is_none() && hint.user_hash.is_some() {
+                    existing.user_hash = hint.user_hash;
+                    existing.connect_options = hint.connect_options;
+                } else if existing.connect_options.is_none() {
+                    existing.connect_options = hint.connect_options;
                 }
             } else {
-                sources.push(Ed2kSourceHint {
-                    ip: ip.to_string(),
-                    tcp_port,
-                    user_hash,
-                    connect_options,
-                    file_comment: String::new(),
-                    file_rating: 0,
-                });
+                sources.push(hint);
             }
         }
     }
     sources
-}
-
-fn parse_ed2k_source_user_hash(value: &str) -> Option<String> {
-    (value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| value.to_ascii_lowercase())
 }
 
 fn should_retry_download_attempt_state(state: &str) -> bool {
@@ -7319,7 +7549,7 @@ fn should_retry_download_attempt_state(state: &str) -> bool {
 fn wanted_a4af_swap_target(
     state: &CoreState,
     source: &Ed2kFoundSource,
-    current_file_hash: &str,
+    current_file_hash: Ed2kHash,
 ) -> Option<Transfer> {
     state
         .download_source_registry

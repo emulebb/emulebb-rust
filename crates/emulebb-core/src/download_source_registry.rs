@@ -5,6 +5,7 @@ use std::{
 };
 
 use emulebb_ed2k::ed2k_server::Ed2kFoundSource;
+use emulebb_kad_proto::Ed2kHash;
 
 /// Liveness TTL for a per-file source candidate. A candidate is "live" while it
 /// was last refreshed (re-seen on a requery / source-exchange round) within this
@@ -35,7 +36,7 @@ const NNP_PURGE_INTERVAL: Duration = Duration::from_secs(40);
 /// File-scoped source candidate retained by the peer-centric download registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DownloadSourceCandidate {
-    pub file_hash: String,
+    pub file_hash: Ed2kHash,
     pub source: Ed2kFoundSource,
     /// When this candidate was last added/refreshed. Stamped by
     /// [`DownloadSourceRegistry::add_candidate`]; the value supplied at
@@ -67,7 +68,7 @@ pub(crate) struct DownloadSourceRegistry {
     /// file B for the whole cooldown, serializing multi-file downloads from
     /// one peer with 20-minute gaps and dead-locking the A4AF NNP swap (the
     /// swapped-to file deferred against the stamp the swapped-from file left).
-    last_attempted_endpoints: HashMap<((Ipv4Addr, u16), String), SourceAttempt>,
+    last_attempted_endpoints: HashMap<((Ipv4Addr, u16), Ed2kHash), SourceAttempt>,
     /// Per-(endpoint, file) No-Needed-Parts hold stamps (oracle
     /// `DS_NONEEDEDPARTS` + `SetLastAskedTime`, DownloadClient.cpp:848-852):
     /// while a stamp is younger than [`NNP_REASK_HOLD`] the source is not
@@ -75,10 +76,10 @@ pub(crate) struct DownloadSourceRegistry {
     /// [`Self::lease_best_for_file`], which mirrors the oracle reset to
     /// `DS_ONQUEUE` at reask time (PartFile.cpp:3067-3068): the re-ask session
     /// re-marks the pair only if the peer is still NNP.
-    nnp_holds: HashMap<((Ipv4Addr, u16), String), Instant>,
+    nnp_holds: HashMap<((Ipv4Addr, u16), Ed2kHash), Instant>,
     /// Per-file stamp of the last NNP retention purge (oracle per-file
     /// `m_lastpurgetime`, PartFile.cpp:3056-3057).
-    last_nnp_purge: HashMap<String, Instant>,
+    last_nnp_purge: HashMap<Ed2kHash, Instant>,
 }
 
 impl DownloadSourceRegistry {
@@ -104,7 +105,7 @@ impl DownloadSourceRegistry {
     /// seen). Leases are untouched: a leased (engaged/detached) source is being
     /// actively worked and its lease is released through its own lifecycle.
     pub(crate) fn prune_stale_candidates(&mut self, now: Instant) {
-        let mut removed: Vec<((Ipv4Addr, u16), String)> = Vec::new();
+        let mut removed: Vec<((Ipv4Addr, u16), Ed2kHash)> = Vec::new();
         self.peers.retain(|_, candidates| {
             candidates.retain(|candidate| {
                 if is_stale(candidate, now) {
@@ -112,10 +113,10 @@ impl DownloadSourceRegistry {
                     // window and is dropped from tracking. This is the rust analogue
                     // of the MFC oracle source_dropped (source removed from a part
                     // file's srclist) — the only place it should fire.
-                    crate::diag_sched::source_dropped(&candidate.file_hash, &candidate.source);
+                    crate::diag_sched::source_dropped(candidate.file_hash, &candidate.source);
                     removed.push((
                         (candidate.source.ip, candidate.source.tcp_port),
-                        candidate.file_hash.clone(),
+                        candidate.file_hash,
                     ));
                     false
                 } else {
@@ -149,7 +150,7 @@ impl DownloadSourceRegistry {
     /// sources we are tracking for this file rather than how many distinct peers
     /// were ever seen, so a long-lived transfer keeps accepting fresh sources.
     /// The same per-file source state full A4AF reads to order live file switches.
-    pub(crate) fn candidate_count_for_file(&self, now: Instant, file_hash: &str) -> usize {
+    pub(crate) fn candidate_count_for_file(&self, now: Instant, file_hash: Ed2kHash) -> usize {
         self.peers
             .values()
             .flat_map(|candidates| candidates.iter())
@@ -171,11 +172,11 @@ impl DownloadSourceRegistry {
     /// as distinct from [`Self::a4af_candidate_count`] which sums A4AF source
     /// relationships.
     pub(crate) fn a4af_file_count(&self) -> usize {
-        let mut a4af_files: HashSet<&str> = HashSet::new();
+        let mut a4af_files = HashSet::new();
         for candidates in self.peers.values() {
             if candidates.len() > 1 {
                 for candidate in candidates {
-                    a4af_files.insert(candidate.file_hash.as_str());
+                    a4af_files.insert(candidate.file_hash);
                 }
             }
         }
@@ -191,7 +192,7 @@ impl DownloadSourceRegistry {
         now: Instant,
         retry_cooldown: Duration,
         source: &Ed2kFoundSource,
-        file_hash: &str,
+        file_hash: Ed2kHash,
     ) -> Option<DownloadSourceCandidate> {
         let peer_key = DownloadPeerKey::from_source(source);
         let endpoint = (source.ip, source.tcp_port);
@@ -200,7 +201,7 @@ impl DownloadSourceRegistry {
         });
         if self
             .last_attempted_endpoints
-            .get(&(endpoint, file_hash.to_string()))
+            .get(&(endpoint, file_hash))
             .is_some_and(|last_attempted| {
                 now.saturating_duration_since(last_attempted.at) < retry_cooldown
             })
@@ -216,10 +217,7 @@ impl DownloadSourceRegistry {
         // the meantime resumes the normal cadence.
         self.nnp_holds
             .retain(|_, held_at| now.saturating_duration_since(*held_at) < NNP_REASK_HOLD);
-        if self
-            .nnp_holds
-            .contains_key(&(endpoint, file_hash.to_string()))
-        {
+        if self.nnp_holds.contains_key(&(endpoint, file_hash)) {
             return None;
         }
         let candidates = self.peers.get(&peer_key)?;
@@ -232,24 +230,22 @@ impl DownloadSourceRegistry {
         self.next_lease = self.next_lease.checked_add(1)?;
         let lease_id = DownloadSourceLeaseId(self.next_lease);
         self.leased_peers.insert(peer_key, lease_id);
-        self.last_attempted_endpoints.insert(
-            (endpoint, file_hash.to_string()),
-            SourceAttempt { at: now, lease_id },
-        );
+        self.last_attempted_endpoints
+            .insert((endpoint, file_hash), SourceAttempt { at: now, lease_id });
         Some(candidate.clone())
     }
 
     pub(crate) fn source_lease_id(
         &self,
         source: &Ed2kFoundSource,
-        file_hash: &str,
+        file_hash: Ed2kHash,
     ) -> Option<DownloadSourceLeaseId> {
         let id = *self
             .leased_peers
             .get(&DownloadPeerKey::from_source(source))?;
         let attempt = self
             .last_attempted_endpoints
-            .get(&((source.ip, source.tcp_port), file_hash.to_string()))?;
+            .get(&((source.ip, source.tcp_port), file_hash))?;
         (attempt.lease_id == id).then_some(id)
     }
 
@@ -258,7 +254,7 @@ impl DownloadSourceRegistry {
     pub(crate) fn finish_probe_lease(
         &mut self,
         source: &Ed2kFoundSource,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         id: DownloadSourceLeaseId,
         not_started: bool,
     ) -> bool {
@@ -267,7 +263,7 @@ impl DownloadSourceRegistry {
             return false;
         }
         self.leased_peers.remove(&peer);
-        let key = ((source.ip, source.tcp_port), file_hash.to_string());
+        let key = ((source.ip, source.tcp_port), file_hash);
         // WHY: the same job can reacquire the same peer, even within one clock
         // tick; token/time checks alone could erase that newer attempt's stamp.
         if not_started
@@ -290,11 +286,11 @@ impl DownloadSourceRegistry {
         now: Instant,
         retry_cooldown: Duration,
         source: &Ed2kFoundSource,
-        file_hash: &str,
+        file_hash: Ed2kHash,
     ) -> Option<Duration> {
         let cooldown_remaining = self
             .last_attempted_endpoints
-            .get(&((source.ip, source.tcp_port), file_hash.to_string()))
+            .get(&((source.ip, source.tcp_port), file_hash))
             .and_then(|last| retry_cooldown.checked_sub(now.saturating_duration_since(last.at)));
         let nnp_remaining = self.nnp_hold_remaining(now, source, file_hash);
         match (cooldown_remaining, nnp_remaining) {
@@ -316,7 +312,7 @@ impl DownloadSourceRegistry {
         &mut self,
         now: Instant,
         source: &Ed2kFoundSource,
-        file_hash: &str,
+        file_hash: Ed2kHash,
     ) -> bool {
         let peer_key = DownloadPeerKey::from_source(source);
         let Some(candidate) = self.peers.get_mut(&peer_key).and_then(|candidates| {
@@ -328,7 +324,7 @@ impl DownloadSourceRegistry {
         };
         candidate.last_seen = now;
         self.nnp_holds
-            .insert(((source.ip, source.tcp_port), file_hash.to_string()), now);
+            .insert(((source.ip, source.tcp_port), file_hash), now);
         true
     }
 
@@ -338,11 +334,11 @@ impl DownloadSourceRegistry {
         &self,
         now: Instant,
         source: &Ed2kFoundSource,
-        file_hash: &str,
+        file_hash: Ed2kHash,
     ) -> Option<Duration> {
         let held_at = *self
             .nnp_holds
-            .get(&((source.ip, source.tcp_port), file_hash.to_string()))?;
+            .get(&((source.ip, source.tcp_port), file_hash))?;
         NNP_REASK_HOLD
             .checked_sub(now.saturating_duration_since(held_at))
             .filter(|remaining| !remaining.is_zero())
@@ -362,11 +358,11 @@ impl DownloadSourceRegistry {
     /// per-file `m_lastpurgetime + SEC2MS(40)` throttle, PartFile.cpp:3056-3057:
     /// at most one NNP source is purged per 40-second window even under
     /// source-cap pressure). Stamps the window when it grants.
-    pub(crate) fn try_nnp_purge(&mut self, now: Instant, file_hash: &str) -> bool {
-        match self.last_nnp_purge.get(file_hash) {
+    pub(crate) fn try_nnp_purge(&mut self, now: Instant, file_hash: Ed2kHash) -> bool {
+        match self.last_nnp_purge.get(&file_hash) {
             Some(last) if now.saturating_duration_since(*last) < NNP_PURGE_INTERVAL => false,
             _ => {
-                self.last_nnp_purge.insert(file_hash.to_string(), now);
+                self.last_nnp_purge.insert(file_hash, now);
                 true
             }
         }
@@ -378,7 +374,7 @@ impl DownloadSourceRegistry {
     pub(crate) fn swap_targets_for_peer<'a>(
         &'a self,
         source: &Ed2kFoundSource,
-        current_file_hash: &'a str,
+        current_file_hash: Ed2kHash,
     ) -> impl Iterator<Item = &'a DownloadSourceCandidate> {
         let peer_key = DownloadPeerKey::from_source(source);
         self.peers
@@ -397,7 +393,7 @@ impl DownloadSourceRegistry {
         &self,
         endpoint: (Ipv4Addr, u16),
         user_hash: Option<[u8; 16]>,
-        file_hash: &str,
+        file_hash: Ed2kHash,
     ) -> Option<Ed2kFoundSource> {
         let matches = self
             .peers
@@ -430,7 +426,11 @@ impl DownloadSourceRegistry {
     /// removal paths; the peer is forgotten when no candidate remains. Its
     /// lease, if held, stays with the caller's endpoint-release lifecycle.
     /// Returns whether a candidate was removed.
-    pub(crate) fn remove_candidate(&mut self, source: &Ed2kFoundSource, file_hash: &str) -> bool {
+    pub(crate) fn remove_candidate(
+        &mut self,
+        source: &Ed2kFoundSource,
+        file_hash: Ed2kHash,
+    ) -> bool {
         let peer_key = DownloadPeerKey::from_source(source);
         let Some(candidates) = self.peers.get_mut(&peer_key) else {
             return false;
@@ -438,7 +438,7 @@ impl DownloadSourceRegistry {
         let before = candidates.len();
         candidates.retain(|candidate| {
             if candidate.file_hash == file_hash {
-                crate::diag_sched::source_dropped(&candidate.file_hash, &candidate.source);
+                crate::diag_sched::source_dropped(candidate.file_hash, &candidate.source);
                 false
             } else {
                 true
@@ -450,7 +450,7 @@ impl DownloadSourceRegistry {
         }
         if removed {
             self.nnp_holds
-                .remove(&((source.ip, source.tcp_port), file_hash.to_string()));
+                .remove(&((source.ip, source.tcp_port), file_hash));
         }
         removed
     }
@@ -478,7 +478,7 @@ impl DownloadSourceRegistry {
     /// requery. A peer that still serves ANOTHER file keeps its lease (its other
     /// engagement is untouched); only a peer left serving no file is released, so
     /// an A4AF peer shared with a live transfer is not yanked out from under it.
-    pub(crate) fn release_file(&mut self, file_hash: &str) -> Vec<(Ipv4Addr, u16)> {
+    pub(crate) fn release_file(&mut self, file_hash: Ed2kHash) -> Vec<(Ipv4Addr, u16)> {
         // Drop this file's candidates and forget peers left with nothing. Each
         // candidate removed here is a genuine source removal (the file was deleted /
         // cancelled), so emit source_dropped per candidate — mirroring MFC
@@ -487,7 +487,7 @@ impl DownloadSourceRegistry {
         self.peers.retain(|_, candidates| {
             candidates.retain(|candidate| {
                 if candidate.file_hash == file_hash {
-                    crate::diag_sched::source_dropped(&candidate.file_hash, &candidate.source);
+                    crate::diag_sched::source_dropped(candidate.file_hash, &candidate.source);
                     false
                 } else {
                     true
@@ -496,8 +496,8 @@ impl DownloadSourceRegistry {
             !candidates.is_empty()
         });
         // The cleared file's NNP holds and purge stamp go with its candidates.
-        self.nnp_holds.retain(|(_, file), _| file != file_hash);
-        self.last_nnp_purge.remove(file_hash);
+        self.nnp_holds.retain(|(_, file), _| *file != file_hash);
+        self.last_nnp_purge.remove(&file_hash);
         // Release the lease of every peer that no longer has any candidate (it was
         // engaged only for the file just cleared). A peer still present in `peers`
         // serves another file and keeps its lease.

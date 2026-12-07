@@ -1,13 +1,14 @@
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
 use emulebb_ed2k::bound_dns::resolve_ipv4_endpoint;
+use time::OffsetDateTime;
 
 use crate::{EmulebbCore, KadNode, NetworkStatus};
 
 impl EmulebbCore {
     pub async fn set_kad_running(&self, running: bool) {
-        self.state.lock().await.kad_running = running;
-        if let Some(runtime) = self.ed2k_runtime.lock().await.as_ref() {
+        let runtime = self.ed2k_runtime.lock().await;
+        self.state.lock().await.kad_requested = running;
+        if let Some(runtime) = runtime.as_ref() {
             let mut firewall = runtime.kad_firewall.lock().await;
             runtime.dht.set_running(running);
             if !running {
@@ -122,8 +123,8 @@ impl EmulebbCore {
                     tcp_firewalled: contact.tcp_firewalled,
                     received_hello_packet: contact.received_hello_packet,
                     bootstrap: contact.bootstrap,
-                    created_at: DateTime::<Utc>::from(contact.created_at),
-                    last_seen: DateTime::<Utc>::from(contact.last_seen),
+                    created_at: OffsetDateTime::from(contact.created_at),
+                    last_seen: OffsetDateTime::from(contact.last_seen),
                 }
             })
             .collect())

@@ -7,12 +7,12 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use binrw::{BinRead, BinWrite};
-use chrono::{DateTime, Utc};
 use emulebb_kad_proto::{Ed2kHash, NodeId, Tag};
 use emulebb_metadata::{
     MetadataKadKeywordPublish, MetadataKadNotePublish, MetadataKadPublishCache,
     MetadataKadSourcePublish,
 };
+use time::OffsetDateTime;
 
 // Stock bounds one publisher list at 100. A 1 KiB UTF-8 name covers normal
 // filesystem components on all supported targets and bounds cache expansion.
@@ -32,7 +32,7 @@ pub struct KadPublishCacheSnapshot {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct KadKeywordPublishSnapshot {
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: OffsetDateTime,
     pub target: NodeId,
     pub file_hash: Ed2kHash,
     pub tags: Vec<Tag>,
@@ -44,14 +44,14 @@ pub struct KadKeywordPublishSnapshot {
 pub struct KadKeywordPublisherObservation {
     pub publisher: Ipv4Addr,
     pub name: Option<Arc<str>>,
-    pub first_seen: DateTime<Utc>,
-    pub last_seen: DateTime<Utc>,
+    pub first_seen: OffsetDateTime,
+    pub last_seen: OffsetDateTime,
     pub aich_root: Option<[u8; 20]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct KadSourcePublishSnapshot {
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: OffsetDateTime,
     pub target: NodeId,
     pub publisher_id: NodeId,
     pub source_ip: Ipv4Addr,
@@ -63,7 +63,7 @@ pub struct KadSourcePublishSnapshot {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct KadNotePublishSnapshot {
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: OffsetDateTime,
     pub target: NodeId,
     pub publisher_id: NodeId,
     pub publisher_ip: Ipv4Addr,
@@ -125,7 +125,7 @@ pub(crate) fn metadata_keyword_publish(
         raw_tags: encode_tags(&publish.tags)?,
         publisher_observations: encode_publisher_observations(&publish.publisher_observations)?,
         load: publish.load,
-        observed_at_s: publish.observed_at.timestamp(),
+        observed_at_s: publish.observed_at.unix_timestamp(),
     })
 }
 
@@ -141,7 +141,7 @@ pub(crate) fn metadata_source_publish(
         source_udp_port: publish.source_udp_port,
         raw_tags: encode_tags(&publish.tags)?,
         load: publish.load,
-        observed_at_s: publish.observed_at.timestamp(),
+        observed_at_s: publish.observed_at.unix_timestamp(),
     })
 }
 
@@ -155,7 +155,7 @@ pub(crate) fn metadata_note_publish(
         file_hash: Some(target_file_hash(publish.target).to_string()),
         raw_tags: encode_tags(&publish.tags)?,
         load: publish.load,
-        observed_at_s: publish.observed_at.timestamp(),
+        observed_at_s: publish.observed_at.unix_timestamp(),
     })
 }
 
@@ -198,13 +198,9 @@ fn encode_publisher_observations(
             vote.first_seen <= vote.last_seen,
             "inverted Kad publisher observation times"
         );
-        let first_seen = vote
-            .first_seen
-            .timestamp_nanos_opt()
+        let first_seen = i64::try_from(vote.first_seen.unix_timestamp_nanos())
             .context("invalid Kad publisher observation time")?;
-        let last_seen = vote
-            .last_seen
-            .timestamp_nanos_opt()
+        let last_seen = i64::try_from(vote.last_seen.unix_timestamp_nanos())
             .context("invalid Kad publisher observation time")?;
         data.extend_from_slice(&vote.publisher.octets());
         data.extend_from_slice(&first_seen.to_le_bytes());
@@ -251,8 +247,10 @@ fn decode_publisher_observations(raw: &[u8]) -> Result<Vec<KadKeywordPublisherOb
             publishers.insert(publisher),
             "duplicate cached Kad publisher"
         );
-        let first_seen = DateTime::from_timestamp_nanos(i64::read_le(&mut cursor)?);
-        let last_seen = DateTime::from_timestamp_nanos(i64::read_le(&mut cursor)?);
+        let first_seen =
+            OffsetDateTime::from_unix_timestamp_nanos(i64::read_le(&mut cursor)?.into())?;
+        let last_seen =
+            OffsetDateTime::from_unix_timestamp_nanos(i64::read_le(&mut cursor)?.into())?;
         ensure!(
             first_seen <= last_seen,
             "inverted Kad publisher observation times"
@@ -352,14 +350,13 @@ fn target_file_hash(target: NodeId) -> Ed2kHash {
     Ed2kHash::from_bytes(target.to_be_bytes())
 }
 
-fn timestamp_s(value: i64, label: &str) -> Result<DateTime<Utc>> {
-    DateTime::<Utc>::from_timestamp(value, 0).with_context(|| format!("invalid {label}: {value}"))
+fn timestamp_s(value: i64, label: &str) -> Result<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp(value).with_context(|| format!("invalid {label}: {value}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use emulebb_kad_proto::{
         SearchKeyReq, SearchNotesReq, SearchSourceReq, TagName, TagValue, tag_name,
     };
@@ -369,7 +366,7 @@ mod tests {
 
     #[test]
     fn publisher_observations_reject_bad_counts_duplicates_and_partial_records() {
-        let now = DateTime::from_timestamp(100, 123).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp_nanos(-100_000_000_123).unwrap();
         let vote = KadKeywordPublisherObservation {
             publisher: Ipv4Addr::new(192, 0, 2, 1),
             name: Some(Arc::from("Release.iso")),
@@ -378,6 +375,7 @@ mod tests {
             aich_root: Some([0x44; 20]),
         };
         let encoded = encode_publisher_observations(std::slice::from_ref(&vote)).unwrap();
+        assert_eq!(&encoded[5..13], &(-100_000_000_123i64).to_le_bytes());
         assert_eq!(
             decode_publisher_observations(&encoded).unwrap(),
             vec![vote.clone()]
@@ -395,7 +393,7 @@ mod tests {
 
     #[test]
     fn large_keyword_row_retains_only_the_serialized_bytes() {
-        let now = DateTime::from_timestamp(100, 0).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(100).unwrap();
         let name: Arc<str> = Arc::from("x".repeat(MAX_KEYWORD_FILENAME_BYTES));
         let snapshot = KadKeywordPublishSnapshot {
             observed_at: now,
@@ -434,7 +432,7 @@ mod tests {
     #[test]
     fn observation_storage_uses_calendar_seconds_without_changing_wire_tags() {
         let snapshot = KadKeywordPublishSnapshot {
-            observed_at: Utc.timestamp_millis_opt(1_234).single().unwrap(),
+            observed_at: OffsetDateTime::from_unix_timestamp_nanos(1_234_000_000).unwrap(),
             target: "00112233445566778899aabbccddeeff".parse().unwrap(),
             file_hash: "11112222333344445555666677778888".parse().unwrap(),
             tags: vec![Tag::filename("Sample.bin")],
@@ -447,7 +445,7 @@ mod tests {
         let restored = keyword_publish_from_metadata(stored).unwrap();
         assert_eq!(
             restored.observed_at,
-            Utc.timestamp_opt(1, 0).single().unwrap()
+            OffsetDateTime::from_unix_timestamp(1).unwrap()
         );
         assert_eq!(restored.tags, snapshot.tags);
     }
@@ -456,7 +454,7 @@ mod tests {
     fn publish_snapshot_roundtrips_through_metadata() {
         let snapshot = KadPublishCacheSnapshot {
             keyword_publishes: vec![KadKeywordPublishSnapshot {
-                observed_at: Utc.timestamp_millis_opt(1_000).single().unwrap(),
+                observed_at: OffsetDateTime::from_unix_timestamp_nanos(1_000_000_000).unwrap(),
                 target: "00112233445566778899aabbccddeeff".parse().unwrap(),
                 file_hash: "11112222333344445555666677778888".parse().unwrap(),
                 tags: vec![
@@ -467,7 +465,7 @@ mod tests {
                 publisher_observations: Vec::new(),
             }],
             source_publishes: vec![KadSourcePublishSnapshot {
-                observed_at: Utc.timestamp_millis_opt(2_000).single().unwrap(),
+                observed_at: OffsetDateTime::from_unix_timestamp_nanos(2_000_000_000).unwrap(),
                 target: "22222222333333334444444455555555".parse().unwrap(),
                 publisher_id: "aaaaaaaaaaaabbbbbbbbbbbbcccccccc".parse().unwrap(),
                 source_ip: Ipv4Addr::new(192, 0, 2, 20),
@@ -477,7 +475,7 @@ mod tests {
                 load: Some(2),
             }],
             note_publishes: vec![KadNotePublishSnapshot {
-                observed_at: Utc.timestamp_millis_opt(3_000).single().unwrap(),
+                observed_at: OffsetDateTime::from_unix_timestamp_nanos(3_000_000_000).unwrap(),
                 target: "33333333444444445555555566666666".parse().unwrap(),
                 publisher_id: "bbbbbbbbbbbbccccccccccccdddddddd".parse().unwrap(),
                 publisher_ip: Ipv4Addr::new(192, 0, 2, 21),
@@ -670,8 +668,8 @@ mod tests {
         }
     }
 
-    fn ts(seconds: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(seconds, 0).single().unwrap()
+    fn ts(seconds: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(seconds).unwrap()
     }
 
     fn source_publish_tags(source_tcp_port: u16) -> Vec<Tag> {

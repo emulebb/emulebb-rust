@@ -181,6 +181,7 @@ fn test_network_config(
         source_server_attempt_budget: 1,
         upload_queue: Ed2kUploadQueueRuntimeConfig {
             base_slots: 2,
+            credit_system_enabled: true,
             elastic_percent: 0,
             upload_limit_bytes_per_sec: 0,
             elastic_underfill_bytes_per_sec: 0,

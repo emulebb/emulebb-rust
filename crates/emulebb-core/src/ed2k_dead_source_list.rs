@@ -31,6 +31,7 @@ use std::{
 };
 
 use emulebb_ed2k::ed2k_server::Ed2kFoundSource;
+use emulebb_kad_proto::Ed2kHash;
 
 /// Oracle `BLOCKTIME`/`BLOCKTIMEFW` for the local (per-file) list: 45 minutes
 /// (`DeadSourceList.cpp:32-33`).
@@ -112,8 +113,8 @@ impl DeadSourceKey {
 /// Per-(file, source) dead-source list with the oracle 45-minute block.
 #[derive(Debug, Default)]
 pub(crate) struct DeadSourceList {
-    /// (file hash hex, source identity) -> block expiry.
-    entries: HashMap<(String, DeadSourceKey), Instant>,
+    /// (file hash, source identity) -> block expiry.
+    entries: HashMap<(Ed2kHash, DeadSourceKey), Instant>,
     last_cleanup: Option<Instant>,
 }
 
@@ -125,7 +126,7 @@ impl DeadSourceList {
     pub(crate) fn add_dead_source(
         &mut self,
         now: Instant,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         source: &Ed2kFoundSource,
     ) -> bool {
         let Some(key) = DeadSourceKey::for_source(source) else {
@@ -141,20 +142,20 @@ impl DeadSourceList {
     pub(crate) fn is_dead_source(
         &self,
         now: Instant,
-        file_hash: &str,
+        file_hash: Ed2kHash,
         source: &Ed2kFoundSource,
     ) -> bool {
         let Some(key) = DeadSourceKey::for_source(source) else {
             return false;
         };
         self.entries
-            .get(&(file_hash.to_string(), key))
+            .get(&(file_hash, key))
             .is_some_and(|expiry| now < *expiry)
     }
 
-    fn insert(&mut self, now: Instant, file_hash: &str, key: DeadSourceKey) {
+    fn insert(&mut self, now: Instant, file_hash: Ed2kHash, key: DeadSourceKey) {
         self.entries
-            .insert((file_hash.to_string(), key), now + DEAD_SOURCE_BLOCK);
+            .insert((file_hash, key), now + DEAD_SOURCE_BLOCK);
         // Opportunistic expiry sweep, at most once per CLEANUPTIME (oracle
         // piggybacks it on AddDeadSource the same way).
         if self
@@ -182,8 +183,8 @@ mod tests {
 
     use super::{DEAD_SOURCE_BLOCK, DeadSourceList};
 
-    const FILE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const FILE_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const FILE_A: Ed2kHash = Ed2kHash([0xaa; 16]);
+    const FILE_B: Ed2kHash = Ed2kHash([0xbb; 16]);
 
     fn high_id_source(last_octet: u8, tcp_port: u16) -> Ed2kFoundSource {
         Ed2kFoundSource {

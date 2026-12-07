@@ -115,6 +115,7 @@ pub(crate) async fn status_response(state: &RestState) -> Result<Value> {
     let shared_file_count = state.core.shared_catalog_count().await;
     let download_file_count = transfers.total;
     let stats = stats_response(&status, &transfers, &upload_policy, &throughput, &scan);
+    drop(transfers);
     let runtime_diagnostics = runtime_diagnostics_response_with(
         state,
         shared_file_count,
@@ -135,14 +136,14 @@ pub(crate) async fn status_response(state: &RestState) -> Result<Value> {
 }
 
 pub(crate) async fn runtime_diagnostics_response(state: &RestState) -> Result<Value> {
-    let transfers = state.core.transfer_stats().await?;
+    let download_file_count = state.core.transfer_stats().await?.total;
     let upload_policy = state.core.upload_policy_metrics().await;
     let scan = state.core.library_scan();
     let shared_file_count = state.core.shared_catalog_count().await;
     Ok(runtime_diagnostics_response_with(
         state,
         shared_file_count,
-        transfers.total,
+        download_file_count,
         scan.hashing_count,
         scan.reload_progress,
         &upload_policy,
@@ -335,7 +336,7 @@ pub(crate) fn server_response(server: &ServerInfo) -> Value {
         "files": server.files,
         "hostName": server.host_name,
         "hostNameStatus": server.host_name_status,
-        "hostNameResolvedAt": server.host_name_resolved_at.map(|time| time.timestamp()),
+        "hostNameResolvedAt": server.host_name_resolved_at.map(|time| time.unix_timestamp()),
         "hostNameError": server.host_name_error
     });
     let object = response
@@ -425,7 +426,7 @@ pub(crate) fn search_created_response(search: &Search) -> Value {
     json!({"id":search.id,"parentSearchId":search.spec.parent_search_id.map(|id|id.to_string()),"query":search.spec.query,"requestedMethod":search.spec.method,
         "resolvedMethod":search.resolved_method,"type":search.spec.r#type,"criteria":search_criteria_response(&search.spec),
         "status":search.status,"statusReason":search.status_reason,"progress":search.progress,
-        "resultCount":0,"createdAt":search.created_at.timestamp(),"updatedAt":search.updated_at.timestamp(),"completedAt":null})
+        "resultCount":0,"createdAt":search.created_at.unix_timestamp(),"updatedAt":search.updated_at.unix_timestamp(),"completedAt":null})
 }
 pub(crate) fn search_header_response(
     header: &emulebb_metadata::MetadataSearchHeader,
@@ -835,7 +836,10 @@ mod tests {
         );
         for seconds in [0, 1_800_000_000] {
             summary.current.as_mut().unwrap().host_name_resolved_at =
-                chrono::DateTime::from_timestamp(seconds, 456_000_000);
+                time::OffsetDateTime::from_unix_timestamp_nanos(
+                    i128::from(seconds) * 1_000_000_000 + 456_000_000,
+                )
+                .ok();
             let value = server_status_value(&status, &summary);
             assert_eq!(value["currentServer"]["hostNameResolvedAt"], seconds);
         }

@@ -33,7 +33,7 @@ for (const [width, theme] of [[1280, "light"], [1280, "dark"], [1440, "light"], 
         case "/api/v1/searches/1":
           return route.fulfill({ json: { data: search } });
         case "/api/v1/searches/1/results":
-          return route.fulfill({ json: { data: [{ id: "11", hash: jobs[0].hash, displayName: longName, sizeBytes: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }], meta } });
+          return route.fulfill({ json: { data: [{ id: "11", hash: jobs[0].hash, displayName: longName, sizeBytes: null, rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }], meta } });
         default:
           return mock(route);
       }
@@ -57,11 +57,12 @@ for (const [width, theme] of [[1280, "light"], [1280, "dark"], [1440, "light"], 
   });
 }
 
-test("Search marks acknowledged downloads across results and clears the label after removal", async ({ page }) => {
+test("Search refreshes download state on the exact claim and offers it again after removal", async ({ page }) => {
   const job = mockDownloadFixture()[0];
   const search = { id: "1", query: "Sample", status: "completed", resultCount: 2 };
   const mock = installMockApi([]);
   let posts = 0;
+  let inDownloads = false;
   let finishDownload = () => {};
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname.slice("/api/v1/".length);
@@ -71,8 +72,9 @@ test("Search marks acknowledged downloads across results and clears the label af
     if (path === "searches/1") return route.fulfill({ json: { data: search } });
     if (path === "searches/1/results") return route.fulfill({ json: {
       data: [
-        { id: "11", hash: job.hash, displayName: "Sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), reportedSourceCounts: null, local: emptySearchLocalEvidence },
-        { id: "12", hash: job.hash.toUpperCase(), displayName: "Other sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), reportedSourceCounts: null, local: emptySearchLocalEvidence }
+        { id: "11", hash: job.hash, displayName: "Sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), rating: null, reportedSourceCounts: null,
+          local: { ...emptySearchLocalEvidence, downloadId: inDownloads ? job.id : null } },
+        { id: "12", hash: job.hash, displayName: "Other sample result", sizeBytes: "8192", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }
       ],
       meta: pageMeta
     } });
@@ -83,9 +85,13 @@ test("Search marks acknowledged downloads across results and clears the label af
         error: { code: "LOCAL_CONTENT_CHOICE_REQUIRED", message: "Choose whether to download again" }
       } });
       await new Promise<void>((resolve) => { finishDownload = resolve; });
+      inDownloads = true;
       return route.fulfill({ status: 201, json: { data: job } });
     }
-    if (path === "downloads/remove") return route.fulfill({ json: { data: [{ id: job.id, status: "accepted" }] } });
+    if (path === "downloads/remove") {
+      inDownloads = false;
+      return route.fulfill({ json: { data: [{ id: job.id, status: "accepted" }] } });
+    }
     return mock(route);
   });
   await page.goto("/searches/1");
@@ -102,19 +108,19 @@ test("Search marks acknowledged downloads across results and clears the label af
   await download.click();
   await expect.poll(() => posts).toBe(3);
   const pending = results.getByRole("button", { name: "Queuing…" });
-  await expect(pending).toHaveCount(2);
-  for (const button of await pending.all()) {
-    await expect(button).toBeDisabled();
-    await button.dispatchEvent("click");
-  }
-  await expect(results.getByText("Queued", { exact: true })).toHaveCount(0);
+  await expect(pending).toHaveCount(1);
+  await expect(pending).toBeDisabled();
+  await pending.dispatchEvent("click");
+  await expect(results.getByRole("button", { name: "Download", exact: true })).toHaveCount(1);
+  await expect(results.getByText("In downloads", { exact: true })).toHaveCount(0);
   expect(posts).toBe(3);
   finishDownload();
-  await expect(results.getByText("Queued", { exact: true })).toHaveCount(2);
+  await expect(row.getByText("In downloads", { exact: true })).toBeVisible();
+  await expect(results.getByText("In downloads", { exact: true })).toHaveCount(1);
 
   await page.getByRole("link", { name: "Downloads", exact: true }).click();
   await page.getByRole("link", { name: "Search", exact: true }).click();
-  await expect(results.getByText("Queued", { exact: true })).toHaveCount(2);
+  await expect(row.getByText("In downloads", { exact: true })).toBeVisible();
   await page.getByRole("link", { name: "Downloads", exact: true }).click();
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Remove from list", exact: true }).click();
@@ -126,8 +132,8 @@ test("Search marks acknowledged downloads across results and clears the label af
 test("Search refresh keeps results visible and reads once per cadence despite event bursts", async ({ page }) => {
   const search = { id: "1", query: "Sample", status: "running", resultCount: 2 };
   const results = [
-    { id: "11", hash: "11".repeat(16), displayName: "First sample", sizeBytes: "1", reportedSourceCounts: null, local: emptySearchLocalEvidence },
-    { id: "12", hash: "22".repeat(16), displayName: "Second sample", sizeBytes: "2", reportedSourceCounts: null, local: emptySearchLocalEvidence }
+    { id: "11", hash: "11".repeat(16), displayName: "First sample", sizeBytes: "1", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence },
+    { id: "12", hash: "22".repeat(16), displayName: "Second sample", sizeBytes: "2", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }
   ];
   const mock = installMockApi([]);
   let resultReads = 0;
@@ -624,7 +630,7 @@ test("loads a selected search session from a deep link", async ({ page }) => {
       expect(requestUrl.searchParams.get("sort")).toBe("sources");
       expect(requestUrl.searchParams.get("order")).toBe("desc");
       await route.fulfill({ json: { data: [{ id: "13", searchId: "7", hash: "00112233445566778899aabbccddeeff",
-        displayName: "Synthetic Archive.bin", sizeBytes: "4096", sources: 3, fileType: "arc", reportedSourceCounts: null, local: emptySearchLocalEvidence }],
+        displayName: "Synthetic Archive.bin", sizeBytes: "4096", sources: 3, fileType: "arc", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }],
         meta: { apiVersion: "v1", nextCursor: null, hasMore: false } } });
       return;
     }
@@ -779,7 +785,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
               media: { artist: "Example Author", album: "", title: "Linux Guide", lengthSeconds: 0, bitrateKbps: 0, codec: "PDF" },
 
             }]
-          : [{ id: "14", hash: "00112233445566778899AABBCCDDEEFF", displayName: "Older Result.bin", sizeBytes: "4096", sources: 1, reportedSourceCounts: null, local: emptySearchLocalEvidence }]
+          : [{ id: "14", hash: "00112233445566778899AABBCCDDEEFF", displayName: "Older Result.bin", sizeBytes: "4096", sources: 1, rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }]
       } });
       return;
     }
@@ -843,7 +849,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
     }
     if (method === "GET" && path === "downloads/2") {
       record();
-      await fulfill({ ...downloadRows[0], payloadVerified: false, delivery: { path: null, state: "pending", ownership: "none" }, failure: null });
+      await fulfill({ ...downloadRows[0], payloadVerified: false, delivery: { path: null, displayPath: null, state: "pending", ownership: "none" }, failure: null });
       return;
     }
     if (method === "GET" && /^downloads\/2\/(sources|parts|comments)$/.test(path)) {
@@ -1349,6 +1355,108 @@ test("shared file metadata form validates rating and priority contract", async (
   const sharedFilePatch = requests.find((request) => request.method === "PATCH" && request.path.startsWith("library/files/"));
   expect(sharedFilePatch).toBeDefined();
   expect(JSON.parse(sharedFilePatch?.body ?? "{}")).toEqual({ uploadPriority: "release", comment: "Verified release", rating: 5 });
+});
+
+for (const switchFile of [false, true]) {
+  test(`a delayed Library save preserves ${switchFile ? "the next file's" : "the same file's"} newer draft`, async ({ page }) => {
+    const requests: RecordedApiRequest[] = [];
+    const mock = installMockApi(requests);
+    let releaseSave = () => {};
+    const heldSave = new Promise<void>((resolve) => { releaseSave = resolve; });
+    const submitted: unknown[] = [];
+    await page.route("**/api/v1/**", async (route) => {
+      const request = route.request();
+      if (request.method() === "PATCH" && new URL(request.url()).pathname.startsWith("/api/v1/library/files/")) {
+        submitted.push(request.postDataJSON());
+        await heldSave;
+      }
+      return mock(route);
+    });
+
+    await page.goto("/library");
+    const metadata = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Metadata" }) });
+    const comment = metadata.getByLabel("Comment");
+    const save = metadata.getByRole("button", { name: "Save" });
+    await comment.fill("Submitted first draft");
+    await save.click();
+    await expect.poll(() => submitted.length).toBe(1);
+    await expect(save).toBeDisabled();
+    await save.evaluate((button: HTMLButtonElement) => button.form!.requestSubmit());
+
+    if (switchFile) {
+      await page.getByRole("button", { name: "Next", exact: true }).click();
+      await expect(metadata.getByText("Second Shared Sample.bin", { exact: true })).toBeVisible();
+    }
+    await comment.fill("Keep this newer draft");
+    const detailReads = () => requests.filter((request) => request.method === "GET" && /^library\/files\/[a-f0-9]{32}$/.test(request.path)).length;
+    const readsBeforeAcknowledgement = detailReads();
+    releaseSave();
+
+    await expect(page.getByText("Library file metadata saved for Shared Sample.bin", { exact: true })).toBeVisible();
+    await expect(comment).toHaveValue("Keep this newer draft");
+    await expect(comment).toBeFocused();
+    expect(detailReads()).toBe(readsBeforeAcknowledgement);
+    expect(submitted).toEqual([expect.objectContaining({ comment: "Submitted first draft" })]);
+    expect(requests.filter((request) => request.method === "PATCH").map((request) => request.path))
+      .toEqual(["library/files/ffeeddccbbaa99887766554433221100"]);
+  });
+}
+
+test("Library metadata save failure preserves the draft for retry", async ({ page }) => {
+  const mock = installMockApi([]);
+  const submitted: unknown[] = [];
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    if (request.method() === "PATCH" && new URL(request.url()).pathname.startsWith("/api/v1/library/files/")) {
+      submitted.push(request.postDataJSON());
+      if (submitted.length === 1) return route.fulfill({ status: 503, json: { error: { message: "Try again" } } });
+    }
+    return mock(route);
+  });
+
+  await page.goto("/library");
+  const metadata = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Metadata" }) });
+  const comment = metadata.getByLabel("Comment");
+  const save = metadata.getByRole("button", { name: "Save" });
+  await comment.fill("Retry this draft");
+  await save.click();
+  await expect(page.getByText("Could not save metadata for Shared Sample.bin.", { exact: false })).toBeVisible();
+  await expect(comment).toHaveValue("Retry this draft");
+  await save.click();
+  await expect(page.getByText("Library file metadata saved for Shared Sample.bin", { exact: true })).toBeVisible();
+  expect(submitted).toHaveLength(2);
+  expect(submitted[0]).toMatchObject({ comment: "Retry this draft" });
+  expect(submitted[1]).toEqual(submitted[0]);
+});
+
+test("a Library save acknowledgement from before logout does not show after sign-in", async ({ page }) => {
+  const mock = installMockApi([]);
+  let releaseSave = () => {};
+  const heldSave = new Promise<void>((resolve) => { releaseSave = resolve; });
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    if (request.method() === "PATCH" && new URL(request.url()).pathname.startsWith("/api/v1/library/files/")) {
+      await heldSave;
+    }
+    return mock(route);
+  });
+
+  await page.goto("/library");
+  const metadata = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Metadata" }) });
+  await metadata.getByLabel("Comment").fill("Previous session draft");
+  const submitted = page.waitForRequest((request) => request.method() === "PATCH" && request.url().includes("/api/v1/library/files/"));
+  await metadata.getByRole("button", { name: "Save" }).click();
+  const patch = await submitted;
+  await page.getByRole("button", { name: "Log out", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Connect to the local daemon" })).toBeVisible();
+  await page.getByPlaceholder("X-API-Key").fill("sample-key");
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByText("API key verified")).toBeVisible();
+  const response = page.waitForResponse((candidate) => candidate.request() === patch);
+  releaseSave();
+  expect((await response).status()).toBe(204);
+  await expect(page.getByText("API key verified")).toBeVisible();
+  await expect(page.getByText("Library file metadata saved", { exact: false })).toHaveCount(0);
 });
 
 test("background updates preserve the Library query, page, and selection", async ({ page }) => {

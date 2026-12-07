@@ -628,6 +628,8 @@ pub enum Ed2kFoundSourceKey {
     },
     /// Kad-discovered firewalled peer with a protocol user hash.
     HashedLowId { user_hash: [u8; 16] },
+    /// Anonymous Kad buddy route, identified by its legacy reask reply endpoint.
+    AnonymousKadBuddy { reply_endpoint: (Ipv4Addr, u16) },
     /// Legacy firewalled peer without server or hash provenance.
     UnscopedLowId { client_id: u32, tcp_port: u16 },
 }
@@ -651,6 +653,9 @@ impl Ed2kFoundSource {
         if let Some(user_hash) = self.user_hash {
             return Ed2kFoundSourceKey::HashedLowId { user_hash };
         }
+        if let Some(reply_endpoint) = self.kad_buddy_reask_reply_endpoint() {
+            return Ed2kFoundSourceKey::AnonymousKadBuddy { reply_endpoint };
+        }
         Ed2kFoundSourceKey::UnscopedLowId {
             client_id: self.client_id,
             tcp_port: self.tcp_port,
@@ -660,7 +665,16 @@ impl Ed2kFoundSource {
     /// Enrich an already-known route with optional data learned from another
     /// observation of the same source without replacing established values.
     pub fn merge_discovery_metadata_from(&mut self, incoming: &Self) {
-        debug_assert_eq!(self.identity_key(), incoming.identity_key());
+        let key = self.identity_key();
+        debug_assert_eq!(key, incoming.identity_key());
+        // An anonymous endpoint can represent several peers. Keep the first
+        // whole offer, including any buddy tuple and its flags.
+        if matches!(
+            key,
+            Ed2kFoundSourceKey::AnonymousKadBuddy { .. } | Ed2kFoundSourceKey::UnscopedLowId { .. }
+        ) {
+            return;
+        }
         self.obfuscated |= incoming.obfuscated;
         self.obfuscation_options = self.obfuscation_options.or(incoming.obfuscation_options);
         self.user_hash = self.user_hash.or(incoming.user_hash);
@@ -695,6 +709,13 @@ impl Ed2kFoundSource {
     #[must_use]
     pub fn has_kad_buddy_reask_target(&self) -> bool {
         self.low_id && self.buddy_id.is_some() && self.buddy_endpoint.is_some()
+    }
+
+    /// Endpoint from which a buddy reask reply is expected.
+    #[must_use]
+    pub fn kad_buddy_reask_reply_endpoint(&self) -> Option<(Ipv4Addr, u16)> {
+        self.has_kad_buddy_reask_target()
+            .then_some((self.ip, self.source_udp_port.unwrap_or(self.tcp_port)))
     }
 
     /// Returns `true` when this is a firewalled Kad source reachable only via a
@@ -784,6 +805,8 @@ pub struct Ed2kServerLoopOptions {
     /// Learned public-IP cell (eMule `theApp` public IP), set from the HighID
     /// `OP_IDCHANGE`. Created by core and shared with the UDP reask loop.
     pub public_ip: crate::reachability::ExternalReachability,
+    /// Daemon-owned probe history retained when this P2P runtime is replaced.
+    pub udp_poll_schedule: Arc<super::ServerUdpPollSchedule>,
     /// Runtime-scoped authority used to issue one pending reachability lease per
     /// server attempt. Only the selected session's lease is activated.
     pub reachability_writer: crate::reachability::RuntimeReachabilityWriter,

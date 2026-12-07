@@ -39,7 +39,7 @@ async fn active_download_applies_callback_but_rejects_outbound_firewall_ack() {
     .unwrap();
     let kad_firewall = Arc::new(Mutex::new(KadFirewallState::default()));
     {
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let mut firewall = kad_firewall.lock().await;
         firewall.begin_tcp_recheck(now);
         assert!(firewall.try_begin_tcp_firewall_probe(peer_addr.ip(), now));
@@ -136,6 +136,29 @@ async fn active_download_applies_callback_but_rejects_outbound_firewall_ack() {
         let (requested_hash, ranges) =
             accept_upload_and_read_parts_request(&mut stream, false).await;
         assert_eq!(requested_hash, file_hash);
+        let udp = tokio::net::UdpSocket::bind((test_bind_ip(), 0))
+            .await
+            .unwrap();
+        let request = FirewallCheckUdpRequest {
+            internal_udp_port: udp.local_addr().unwrap().port(),
+            external_udp_port: 0,
+            sender_udp_key: 0,
+        };
+        stream
+            .write_all(&encode_packet(
+                OP_EMULEPROT,
+                OP_FWCHECKUDPREQ,
+                &request.encode(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_firewall_udp_reply(&udp).await,
+            FirewallUdp {
+                error_code: 1,
+                udp_port: request.internal_udp_port
+            },
+        );
         stream
             .write_all(&encode_packet(OP_EDONKEYPROT, OP_ASKSHAREDFILES, &[]))
             .await
@@ -224,10 +247,11 @@ async fn active_download_applies_callback_but_rejects_outbound_firewall_ack() {
             .iter()
             .any(|entry| entry.observation.raw_name == "captured.epub")
     );
-    let sources = transfer_runtime
+    let source_page = transfer_runtime
         .download_sources_after(job.token, 0, 10)
         .await
         .unwrap();
+    let sources = &source_page.sources;
     assert_eq!(manifest.file_size, payload.len() as u64);
     assert!(sources.iter().any(|entry| entry.source
         == emulebb_metadata::MetadataTransferSource {
@@ -460,6 +484,7 @@ async fn a4af_switch_requests_two_files_on_one_peer_connection() {
     };
     let report = download_files_from_peer(
         Ed2kPeerDownloadOptions {
+            hello_udp_reachability: None,
             job_token: primary_job.token,
             egress_route: crate::networking::EgressRoute::StrictInterface,
             bind_ip: test_bind_ip(),

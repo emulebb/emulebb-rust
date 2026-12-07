@@ -141,8 +141,9 @@ fn fixed_delivery_attempt_blocks_rename_but_allows_category_metadata_only() {
             upsert_local_path(&tx, &std::env::temp_dir().join("patch-target.bin")).unwrap();
         let staging =
             upsert_local_path(&tx, &std::env::temp_dir().join("patch-staging.bin")).unwrap();
-        tx.execute("INSERT INTO download_delivery_attempts(job_id,attempt_id,phase,target_path_id,staging_path_id,created_at_s,updated_at_s)
-            VALUES(?1,?2,'prepared',?3,?4,1,1)", params![job.token.job_id, uuid::Uuid::new_v4().to_string(), target, staging]).unwrap();
+        let destination = upsert_local_path(&tx, &std::env::temp_dir()).unwrap();
+        tx.execute("INSERT INTO download_delivery_attempts(job_id,attempt_id,phase,target_path_id,staging_path_id,destination_path_id,created_at_s,updated_at_s)
+            VALUES(?1,?2,'prepared',?3,?4,?5,1,1)", params![job.token.job_id, uuid::Uuid::new_v4().to_string(), target, staging, destination]).unwrap();
         tx.commit().unwrap();
         (target, staging)
     };

@@ -24,7 +24,8 @@ use tokio::sync::broadcast;
 use crate::diagnostic_bundle::{
     MAX_DIAGNOSTIC_BUNDLE_BYTES, MIN_DIAGNOSTIC_BUNDLE_BYTES, capture as capture_bundle,
 };
-use crate::handlers::{logs::recent_log_values, prelude::*};
+use crate::handlers::prelude::*;
+use crate::log_buffer::{LogRecord, SNAPSHOT_LOGS_WIRE_BYTES, snapshot_logs};
 
 pub(crate) async fn app(State(state): State<RestState>) -> impl IntoResponse {
     api_ok(app_info_response(state.core.app_info()))
@@ -59,7 +60,7 @@ pub(crate) async fn events(
             }
             if let Some(event) = pending_reset {
                 return Some((
-                    Ok::<_, Infallible>(sse_event(event)),
+                    Ok::<_, Infallible>(sse_event(&event)),
                     (receiver, core, None, shutdown),
                 ));
             }
@@ -76,7 +77,7 @@ pub(crate) async fn events(
             };
             match event {
                 Ok(event) => Some((
-                    Ok::<_, Infallible>(sse_event(event)),
+                    Ok::<_, Infallible>(sse_event(&event)),
                     (receiver, core, None, shutdown),
                 )),
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
@@ -84,7 +85,7 @@ pub(crate) async fn events(
                         .subscribe_download_events(DownloadEventResetReason::Lagged, Some(missed));
                     let event = subscription.reset;
                     Some((
-                        Ok::<_, Infallible>(sse_event(event)),
+                        Ok::<_, Infallible>(sse_event(&event)),
                         (subscription.receiver, core, None, shutdown),
                     ))
                 }
@@ -111,10 +112,10 @@ pub(crate) async fn event_status(State(state): State<RestState>) -> impl IntoRes
     api_ok(state.core.download_event_diagnostics())
 }
 
-fn sse_event(event: DownloadEvent) -> Event {
+fn sse_event(event: &DownloadEvent) -> Event {
     let id = event.cursor();
     let event_type = event.sse_name();
-    let data = serde_json::to_string(&event)
+    let data = serde_json::to_string(event)
         .expect("download events contain only serializable scalar identities");
     Event::default().id(id).event(event_type).data(data)
 }
@@ -294,15 +295,26 @@ pub(crate) async fn snapshot(
         Ok(downloads) => downloads,
         Err(error) => return super::persistence::persistence_error(error),
     };
+    // The encoded array allowance also bounds the strings cloned into the projection.
+    let projection_bytes = SNAPSHOT_LOGS_WIRE_BYTES
+        + limit * size_of::<LogRecord>()
+        + size_of::<emulebb_core::DownloadCounts>();
+    let snapshot = match downloads.try_project(projection_bytes, |downloads| {
+        Ok((downloads, snapshot_logs(limit)))
+    }) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return super::persistence::persistence_error(error),
+    };
+    let (downloads, logs) = &*snapshot;
     super::resource::retained_json(
-        &downloads,
+        &snapshot,
         &super::resource::item_document(SnapshotResponse {
             app: app_info_response(state.core.app_info()),
             status,
-            downloads: &downloads,
+            downloads,
             kad,
             network,
-            logs: recent_log_values(limit),
+            logs,
         }),
     )
 }
@@ -316,5 +328,5 @@ struct SnapshotResponse<'a> {
     downloads: &'a emulebb_core::DownloadCounts,
     kad: serde_json::Value,
     network: serde_json::Value,
-    logs: Vec<serde_json::Value>,
+    logs: &'a [LogRecord],
 }

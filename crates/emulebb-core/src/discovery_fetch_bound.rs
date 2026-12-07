@@ -30,7 +30,7 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use url::{Host, Position, Url};
 
-use crate::discovery_fetch::{DiscoveryUrlPolicy, parse_discovery_url};
+use crate::discovery_fetch::{DiscoveryRouteInterrupted, DiscoveryUrlPolicy, parse_discovery_url};
 
 const MAX_REDIRECTS: usize = 3;
 const MAX_HTTP_HEADERS: usize = 48;
@@ -82,7 +82,7 @@ pub async fn fetch_bound_discovery_bytes(
     };
     tokio::select! {
         biased;
-        () = cancel.cancelled() => bail!("discovery route was revoked"),
+        () = cancel.cancelled() => bail!(DiscoveryRouteInterrupted::Revoked),
         result = tokio::time::timeout(budget, operation) => {
             result.context("discovery fetch exceeded its elapsed-time budget")?
         }

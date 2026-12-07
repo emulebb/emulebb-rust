@@ -1,7 +1,11 @@
 //! Explicit complete-library sharing changes, ordered by the profile owner.
 use crate::{EmulebbCore, LibraryReply, PersistenceError};
 use anyhow::Result;
+use bytes::Bytes;
 use std::sync::Arc;
+
+// At most 100 outcomes, each with a fixed-size hash and bounded error text.
+pub(crate) const SHARING_WIRE_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct LibrarySharingRequest {
@@ -37,13 +41,32 @@ pub struct LibrarySharingOutcome {
     pub outcome: std::result::Result<LibraryFileChange, PersistenceError>,
 }
 
+/// An ordered batch receipt with response bytes admitted before any item runs.
+pub struct LibrarySharingReply(pub(crate) LibraryReply<Vec<LibrarySharingOutcome>>);
+
+impl LibrarySharingReply {
+    pub fn value(&self) -> &[LibrarySharingOutcome] {
+        self.0.value()
+    }
+
+    pub fn into_json<T: serde::Serialize>(
+        self,
+        project: impl FnOnce(Vec<LibrarySharingOutcome>) -> T,
+    ) -> Result<Bytes, PersistenceError> {
+        self.0
+            .into_reserved_json(SHARING_WIRE_BYTES, project)
+            // A lost batch receipt cannot describe which individual writes committed.
+            .map_err(|_| PersistenceError::CommitUnknown)
+    }
+}
+
 impl EmulebbCore {
     /// Validate before admission; admitted batches remain owned through commit,
     /// publication and all request-order outcomes after caller disconnect.
     pub async fn set_library_sharing(
         &self,
         request: &LibrarySharingRequest,
-    ) -> Result<LibraryReply<Vec<LibrarySharingOutcome>>> {
+    ) -> Result<LibrarySharingReply> {
         request.validate()?;
         let owner = self
             .persistence_owner

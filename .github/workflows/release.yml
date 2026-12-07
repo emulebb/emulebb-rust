@@ -76,10 +76,11 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 4e8d55196736331a13c60793db5965951042d7f8
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:db218575bd4e6087bc59237db9730c4055b65b160624c3a0c688450e5e207415
-  EMULEBB_BUILD_TESTS_REF: 28d07c687bb6db2fb44053fa45eda8d90d5a6f32
-  EMULEBB_TOOLING_REF: 459f0d74dfc02c3735d388b9475a1471495d0a9c
-  # The signed APK producer assembles its runtime proofs from its own checkout.
-  EMULEBB_RELEASE_VALIDATOR_REF: 657d834008c0ee77d15e2b0382da9f50a55ab987
+  EMULEBB_BUILD_TESTS_REF: 663911f71cc834a22266b8fbe7bfafd1670e0c22
+  EMULEBB_TOOLING_REF: ecd61279e217c42a994ee0e144871804f4ce2d12
+  # OCI production and native proof assembly share their own immutable Builder.
+  EMULEBB_OCI_BUILD_REF: 70a16633f49153f5b65273f85e10f57ca7c7dc89
+  EMULEBB_RELEASE_VALIDATOR_REF: 70a16633f49153f5b65273f85e10f57ca7c7dc89
   EMULEBB_APK_BUILD_REF: 4e8d55196736331a13c60793db5965951042d7f8
   EMULEBB_APK_BUILD_TESTS_REF: 1782e8aa19a7b3f1b8470a8f1516d04a91ec9f8f
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
@@ -332,6 +333,24 @@ jobs:
       - name: Install pinned Rust
         if: matrix.os != 'linux'
         uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
+      - name: Provision MSVC x86 target and pinned NASM
+        if: matrix.os == 'windows' && matrix.arch == 'x86'
+        shell: pwsh
+        run: |
+          rustup target add --toolchain 1.98.1 i686-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust i686 target installation failed' }
+          $installer = Join-Path $env:RUNNER_TEMP 'nasm-2.16.03-installer-x64.exe'
+          $destination = Join-Path $env:RUNNER_TEMP 'nasm-2.16.03'
+          $uri = 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-installer-x64.exe'
+          Invoke-WebRequest -Uri $uri -OutFile $installer
+          $actual = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne '657e1252676cfb26a008835c20a760f731c8e0414469a4ed0f83f0fb059cdd35') { throw 'NASM installer checksum differs' }
+          $extractor = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+          & $extractor e -y "-o$destination" $installer 'nasm.exe' -r
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $destination 'nasm.exe') -PathType Leaf)) {
+            throw 'NASM extraction failed'
+          }
+          $destination | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -340,7 +359,7 @@ jobs:
         run: python -m pip install -r tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3
       - name: Set up Node.js
         if: matrix.os != 'linux'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26.13.0"
           package-manager-cache: false
@@ -480,6 +499,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  optional-windows-x86-package:
+    name: Package the Windows 10 x86 Nightly candidate
+    needs: [prepare, verify-source]
+    if: >-
+      ${{ !inputs.android_api28_candidate && inputs.channel == 'nightly' &&
+          needs.prepare.outputs.platform_profile == 'full' &&
+          (inputs.publish || inputs.rehearse_optional_distributions) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    continue-on-error: true
+    strategy:
+      matrix:
+        include:
+          - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
+    env:
+      NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
+      EMULEBB_BUILD_REF: e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      EMULEBB_RUST_REPO: ${{ github.workspace }}
+      EMULEBB_TOOLING_REPO: ${{ github.workspace }}/.ci/emulebb-tooling
+      MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
+      PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
+    # The hosted x64 build yields the exact guest test input. Windows 10 x86
+    # lifecycle proof is required before admission into the public candidate.
+    steps: *native-package-steps
+
   optional-macos-package:
     if: ${{ needs.prepare.outputs.platform_profile == 'windows-linux' }}
     name: ${{ matrix.os }}-${{ matrix.arch }} package
@@ -606,7 +652,7 @@ jobs:
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26.13.0"
           package-manager-cache: false
@@ -715,7 +761,7 @@ jobs:
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26.13.0"
           package-manager-cache: false
@@ -832,7 +878,7 @@ jobs:
         name: Install pinned APK owner dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up pinned APK Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26.13.0"
           package-manager-cache: false
@@ -901,9 +947,9 @@ jobs:
           retention-days: 30
 
   android-apk-admission:
-    name: Admit signed APK before emulator fan-out
+    name: Admit signed APK and its native peer before emulator fan-out
     if: ${{ inputs.channel == 'nightly' }}
-    needs: [prepare, android-apk-package]
+    needs: [prepare, android-apk-package, android-package]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -931,9 +977,15 @@ jobs:
           artifact-ids: ${{ needs.android-apk-package.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/emulebb-rust-out/apk-input
+      - name: Download the same-source native x86_64 peer archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emulebb-rust-android-developer-payload-x86_64
+          path: ${{ runner.temp }}/emulebb-rust-out/peer-input
       - name: Verify producer bytes and pinned Harness admission
         env:
           APK_PAYLOAD: ${{ runner.temp }}/emulebb-rust-out/apk-input
+          PEER_PAYLOAD: ${{ runner.temp }}/emulebb-rust-out/peer-input
           APK_MANIFEST_SHA256: ${{ needs.android-apk-package.outputs.manifest_sha256 }}
           APK_SHA256: ${{ needs.android-apk-package.outputs.apk_sha256 }}
           APK_PRODUCER_ATTEMPT: ${{ needs.android-apk-package.outputs.producer_attempt }}
@@ -944,7 +996,8 @@ jobs:
           EMULEBB_ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.apk_version_code }}
         run: >-
           python -B .ci/release-control/tools/check_release_apk.py
-          --payload "$APK_PAYLOAD" --harness-repo .ci/emulebb-build-tests
+          --payload "$APK_PAYLOAD" --peer-payload "$PEER_PAYLOAD" --peer-builder-sha "$EMULEBB_BUILD_REF"
+          --harness-repo .ci/emulebb-build-tests
           --harness-sha "$APK_HARNESS_REF" --source-sha "$EXPECTED_SOURCE_SHA"
           --builder-sha "$APK_BUILD_REF" --tooling-sha "$EMULEBB_TOOLING_REF"
           --miniupnp-sha "$MINIUPNP_REF" --pcpnatpmp-sha "$PCPNATPMP_REF"
@@ -1045,7 +1098,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [ubuntu, alpine]
+        variant: [debian, alpine]
     permissions:
       contents: read
       packages: read
@@ -1068,7 +1121,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ env.EMULEBB_BUILD_REF }}
+          ref: ${{ env.EMULEBB_OCI_BUILD_REF }}
           path: .ci/emulebb-build
           persist-credentials: false
       - name: Set up Python
@@ -1100,8 +1153,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Download GNU Linux inputs for Ubuntu
-        if: matrix.variant == 'ubuntu'
+      - name: Download GNU Linux inputs for Debian
+        if: matrix.variant == 'debian'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: emulebb-rust-native-payload-linux-*
@@ -1120,7 +1173,7 @@ jobs:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
         run: >-
           python -B -m emule_workspace package-emulebb-rust-image-ci
-          --use-ci-image-mirrors
+          --use-ci-image-mirrors --package-builder-sha "$EMULEBB_BUILD_REF"
           --variant ${{ matrix.variant }} --release-version "$RELEASE_VERSION"
           --assets-dir "${{ runner.temp }}/emulebb-rust-out/image-inputs"
           --control-rust-repo "${{ github.workspace }}/.ci/control"
@@ -1150,7 +1203,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [ubuntu, alpine]
+        variant: [debian, alpine]
         architecture: [amd64, arm64]
         include:
           - {architecture: amd64, runner: ubuntu-24.04}
@@ -1175,7 +1228,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ env.EMULEBB_BUILD_REF }}
+          ref: ${{ env.EMULEBB_OCI_BUILD_REF }}
           path: .ci/emulebb-build
           persist-credentials: false
       - name: Checkout pinned image lifecycle harness
@@ -1301,12 +1354,19 @@ jobs:
           path: emulebb-apk-build
           persist-credentials: false
       - &release-producer-checkout
-        name: Checkout the pinned producer for release evidence
+        name: Checkout pinned native package producer for release evidence
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
           ref: ${{ env.EMULEBB_BUILD_REF }}
-          path: emulebb-image-build
+          path: emulebb-native-build
+          persist-credentials: false
+      - name: Checkout pinned OCI Builder for image evidence assembly
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ env.EMULEBB_OCI_BUILD_REF }}
+          path: emulebb-oci-build
           persist-credentials: false
       - &candidate-harness
         name: Checkout pinned image evidence reader
@@ -1388,12 +1448,12 @@ jobs:
           pattern: emulebb-rust-image-archive-*
           merge-multiple: true
           path: ${{ runner.temp }}/emulebb-rust-out/artifacts
-      - name: Download both native Ubuntu proofs
+      - name: Download both native Debian proofs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: emulebb-rust-image-native-proof-ubuntu-*
+          pattern: emulebb-rust-image-native-proof-debian-*
           merge-multiple: true
-          path: ${{ runner.temp }}/emulebb-rust-out/image-evidence/ubuntu
+          path: ${{ runner.temp }}/emulebb-rust-out/image-evidence/debian
       - name: Download both native Alpine proofs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1401,14 +1461,14 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/emulebb-rust-out/image-evidence/alpine
       - name: Bind both native CPU proofs to each exact OCI archive
-        working-directory: emulebb-image-build
+        working-directory: emulebb-oci-build
         shell: bash
         env:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
           RELEASE_DIR: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
         run: |
           set -euo pipefail
-          for variant in ubuntu alpine; do
+          for variant in debian alpine; do
             python -B -m emule_workspace assemble-emulebb-rust-image-evidence-ci \
               --archive "$EMULEBB_WORKSPACE_OUTPUT_ROOT/artifacts/emulebb-rust-v$RELEASE_VERSION-$variant-multiarch.oci.tar" \
               --evidence-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/image-evidence/$variant" \
@@ -1457,7 +1517,7 @@ jobs:
             --release-dir "$RELEASE_DIR" \
             --output "$RELEASE_DIR/emulebb-rust-v$RELEASE_VERSION-candidate-manifest.json" \
             --archives-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/artifacts" \
-            --build-repo emulebb-build --producer-build-repo emulebb-image-build \
+            --build-repo emulebb-build --producer-build-repo emulebb-native-build \
             --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests \
             --github-output "$GITHUB_OUTPUT"
       - name: Retain the verified base release candidate
@@ -1475,13 +1535,13 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions) }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@657d834008c0ee77d15e2b0382da9f50a55ab987
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@70a16633f49153f5b65273f85e10f57ca7c7dc89
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 657d834008c0ee77d15e2b0382da9f50a55ab987
+      builder_ref: 70a16633f49153f5b65273f85e10f57ca7c7dc89
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1490,14 +1550,48 @@ jobs:
     name: Qualify NAS Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@657d834008c0ee77d15e2b0382da9f50a55ab987
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 657d834008c0ee77d15e2b0382da9f50a55ab987
-      harness_ref: 28d07c687bb6db2fb44053fa45eda8d90d5a6f32
+      builder_ref: e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
+      harness_ref: 663911f71cc834a22266b8fbe7bfafd1670e0c22
+      base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
+      base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
+      base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
+
+  optional-compose:
+    name: Qualify direct Compose on native amd64 and arm64
+    needs: [prepare, assemble-candidate]
+    if: *prepublication-optional-condition
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
+    permissions:
+      contents: read
+      actions: read
+    with:
+      distribution: compose
+      release_version: ${{ needs.prepare.outputs.release_version }}
+      builder_ref: e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
+      harness_ref: 663911f71cc834a22266b8fbe7bfafd1670e0c22
+      base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
+      base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
+      base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
+
+  gluetun-controlled:
+    name: Exercise the controlled Gluetun tunnel on both native CPUs
+    needs: [prepare, assemble-candidate]
+    if: *prepublication-optional-condition
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@23212be17e492b5672384526bc7c7e04fbba4caf
+    permissions:
+      contents: read
+      actions: read
+    with:
+      distribution: gluetun
+      release_version: ${{ needs.prepare.outputs.release_version }}
+      builder_ref: 23212be17e492b5672384526bc7c7e04fbba4caf
+      harness_ref: 663911f71cc834a22266b8fbe7bfafd1670e0c22
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1506,25 +1600,26 @@ jobs:
     name: Qualify Scoop on native Windows x64 and ARM64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@657d834008c0ee77d15e2b0382da9f50a55ab987
+    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 657d834008c0ee77d15e2b0382da9f50a55ab987
-      harness_ref: 28d07c687bb6db2fb44053fa45eda8d90d5a6f32
+      builder_ref: e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
+      harness_ref: 663911f71cc834a22266b8fbe7bfafd1670e0c22
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
 
   seal-distributions:
     name: Seal base candidate and qualified optional packages
-    needs: [prepare, assemble-candidate, optional-distributions, optional-fedora, optional-nas, optional-scoop]
-    # An individual optional job may fail after other lanes have retained proof.
+    needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop]
+    # The daemon recovery fix ships in every Nightly. Optional bundle lanes qualify independently.
     if: >-
       ${{ !cancelled() && needs.prepare.result == 'success' &&
           needs.assemble-candidate.result == 'success' &&
+          needs.gluetun-controlled.result == 'success' &&
           (inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1581,7 +1676,7 @@ jobs:
             --base-release-dir "$OUTPUT_ROOT/base-candidate" --base-manifest-sha256 "$BASE_MANIFEST_SHA256" \
             --qualified-distributions-dir "$OUTPUT_ROOT/qualified-distributions" \
             --release-dir "$OUTPUT_ROOT/release/rust-v$RELEASE_VERSION" --archives-dir "$OUTPUT_ROOT/artifacts" \
-            --build-repo emulebb-build --producer-build-repo emulebb-image-build \
+            --build-repo emulebb-build --producer-build-repo emulebb-native-build \
             --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests \
             --github-output "$GITHUB_OUTPUT" --summary-output "$GITHUB_STEP_SUMMARY"
       - name: Retain the exact public release candidate
@@ -1673,7 +1768,7 @@ jobs:
       id-token: write
     outputs:
       candidate_sha256: ${{ steps.published.outputs.candidate_sha256 }}
-      ubuntu_digest: ${{ steps.published.outputs.ubuntu_digest }}
+      debian_digest: ${{ steps.published.outputs.debian_digest }}
       alpine_digest: ${{ steps.published.outputs.alpine_digest }}
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
@@ -1742,20 +1837,22 @@ jobs:
         run: >-
           python -B emulebb-rust/tools/release_publish.py publish-images
           --release-dir "$RELEASE_DIR" --archives-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/artifacts"
-          --build-repo emulebb-build --producer-build-repo emulebb-image-build --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests
+          --build-repo emulebb-build --producer-build-repo emulebb-native-build --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests
           --assembled-candidate-sha256 "$ASSEMBLED_CANDIDATE_SHA" --github-output "$GITHUB_OUTPUT"
-      - name: Attest the published Ubuntu digest
+      - name: Attest the published Debian digest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/emulebb/emulebb-rust
-          subject-digest: ${{ steps.published.outputs.ubuntu_digest }}
+          subject-digest: ${{ steps.published.outputs.debian_digest }}
           push-to-registry: true
+          create-storage-record: false
       - name: Attest the published Alpine digest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/emulebb/emulebb-rust
           subject-digest: ${{ steps.published.outputs.alpine_digest }}
           push-to-registry: true
+          create-storage-record: false
 
   publish-native:
     name: Publish verified native release assets
@@ -1817,7 +1914,7 @@ jobs:
         run: |
           set -euo pipefail
           python -B emulebb-rust/tools/release_publish.py release-assets \
-            --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-image-build --apk-harness-repo emulebb-apk-tests \
+            --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-native-build --apk-harness-repo emulebb-apk-tests \
             --verified-candidate-sha256 "$VERIFIED_CANDIDATE_SHA" --phase before-upload --github-output "$GITHUB_OUTPUT"
       - name: Attest the exact native release candidate
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -1826,7 +1923,7 @@ jobs:
       - name: Upload immutable assets to a draft prerelease
         id: draft-release
         if: steps.draft-preflight.outputs.complete_draft_id == ''
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: rust-v${{ env.RELEASE_VERSION }}
           target_commitish: ${{ needs.prepare.outputs.source_sha }}
@@ -1844,7 +1941,7 @@ jobs:
         run: |
           set -euo pipefail
           python -B emulebb-rust/tools/release_publish.py release-assets \
-            --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-image-build --apk-harness-repo emulebb-apk-tests \
+            --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-native-build --apk-harness-repo emulebb-apk-tests \
             --verified-candidate-sha256 "$VERIFIED_CANDIDATE_SHA" --phase after-upload --release-id "$RELEASE_ID"
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false
 
@@ -1890,7 +1987,7 @@ jobs:
       - name: Recheck source and immutable versions, then promote only bound digests
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          UBUNTU_DIGEST: ${{ needs.publish-image.outputs.ubuntu_digest }}
+          DEBIAN_DIGEST: ${{ needs.publish-image.outputs.debian_digest }}
           ALPINE_DIGEST: ${{ needs.publish-image.outputs.alpine_digest }}
         run: python -B tools/release_publish.py promote-nightly
 

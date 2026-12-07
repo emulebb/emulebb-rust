@@ -19,12 +19,13 @@ impl EmulebbCore {
         {
             return Ok(None);
         }
+        let hash: Ed2kHash = job.file_hash.parse()?;
         drop(job);
         let state = self.state.lock().await;
         let mut transfer = state
             .transfers
-            .values()
-            .find(|transfer| transfer.job_token() == token)
+            .get(&hash)
+            .filter(|transfer| transfer.job_token() == token)
             .cloned();
         drop(state);
         if let Some(transfer) = &mut transfer {
@@ -38,37 +39,23 @@ impl EmulebbCore {
     pub(crate) async fn refresh_transfer_from_manifest(
         &self,
         token: emulebb_metadata::JobToken,
+        hash: &str,
         state_name: &str,
     ) -> Result<Option<Transfer>> {
-        let transfer = self
-            .refresh_transfer_from_manifest_silent(token, state_name)
-            .await?;
-        if let Some(transfer) = &transfer {
-            self.download_events.changed(transfer.job_token().job_id);
-        }
-        Ok(transfer)
-    }
-
-    async fn refresh_transfer_from_manifest_silent(
-        &self,
-        token: emulebb_metadata::JobToken,
-        state_name: &str,
-    ) -> Result<Option<Transfer>> {
-        let Some(manifest) = self.ed2k_transfers.manifest_optional(token).await? else {
+        let hash: Ed2kHash = hash.parse()?;
+        let Some(projection) = self
+            .ed2k_transfers
+            .download_execution_projection(token, hash)
+            .await?
+        else {
             return Ok(None);
         };
-        let mut transfer = self.transfer_from_manifest(&manifest, state_name)?;
-        let _fence = self.ed2k_transfers.lock_category_publication().await;
-        let Some(job) = self.ed2k_transfers.download_job(token.job_id).await? else {
-            return Ok(None);
-        };
-        if job.token != token || job.removed_at_s.is_some() {
-            return Ok(None);
-        }
+        let job = &projection.job;
+        let mut transfer = self.transfer_from_manifest(&projection.manifest, state_name)?;
         let mut state = self.state.lock().await;
         if state
             .transfers
-            .get(&transfer.hash)
+            .get(&hash)
             .is_some_and(|current| current.job_token() != token)
         {
             return Ok(None);
@@ -80,12 +67,8 @@ impl EmulebbCore {
             .map(|category| category.name.clone());
         transfer.added_at = Some(job.created_at_s);
         transfer.completed_at = job.finalized_at_s;
-        if let Some(existing) = state.transfers.get(&transfer.hash) {
-            preserve_transfer_public_metadata(&mut transfer, existing);
-        }
-        state
-            .transfers
-            .insert(transfer.hash.clone(), transfer.clone());
+        state.transfers.insert(hash, transfer.clone());
+        self.download_events.changed(token.job_id);
         Ok(Some(transfer))
     }
 

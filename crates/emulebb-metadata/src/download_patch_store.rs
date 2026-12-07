@@ -51,7 +51,6 @@ impl std::error::Error for DownloadPatchError {}
 #[derive(Debug)]
 pub struct MetadataDownloadPatched {
     pub token: JobToken,
-    pub file_hash: String,
     pub name: String,
     pub category_id: Option<i64>,
     pub size_bytes: Option<u64>,
@@ -179,7 +178,6 @@ impl MetadataStore {
         }
         let result = MetadataDownloadPatched {
             token,
-            file_hash: hash,
             name: name.to_owned(),
             category_id: category,
             size_bytes: size,

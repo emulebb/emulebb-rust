@@ -259,7 +259,7 @@ mod tests {
 
         assert!(
             restarted
-                .remove_download_job(job.token.job_id, false)
+                .remove_download_job(job.token.job_id, false, None)
                 .await
                 .unwrap()
         );
@@ -294,7 +294,7 @@ mod tests {
         fs::write(old_path.join(super::super::PAYLOAD_FILE_NAME), b"old data").unwrap();
         assert!(
             runtime
-                .remove_download_job(old.token.job_id, false)
+                .remove_download_job(old.token.job_id, false, None)
                 .await
                 .unwrap()
         );

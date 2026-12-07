@@ -37,7 +37,7 @@ async fn copyless_library_metadata_remains_editable_after_job_removal() {
     );
     assert!(
         runtime
-            .remove_download_job(job.token.job_id, false)
+            .remove_download_job(job.token.job_id, false, None)
             .await
             .unwrap()
     );
@@ -175,6 +175,32 @@ async fn payload() -> (
         .await
         .unwrap();
     (root, runtime, hash)
+}
+
+#[tokio::test]
+async fn uncertain_sharing_commit_invalidates_runtime_publication() {
+    let (root, runtime, hash) = payload().await;
+    assert!(!runtime.share_eligibility.publication_is_faulted());
+    let sql = rusqlite::Connection::open(root.path().join("metadata.sqlite")).unwrap();
+    sql.execute_batch(
+        "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse_sharing_commit AFTER UPDATE OF sharing_enabled ON known_files
+         BEGIN INSERT INTO fixture_child VALUES(1); END;",
+    )
+    .unwrap();
+
+    let error = runtime
+        .set_library_sharing_enabled(hash, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<LocalMutationError>(),
+        Some(LocalMutationError::Unknown)
+    ));
+    assert!(runtime.share_eligibility.publication_is_faulted());
+    assert!(runtime.share_eligibility.requires_revalidation());
+    assert!(runtime.drain_local_mutations().await.is_err());
 }
 
 #[tokio::test]

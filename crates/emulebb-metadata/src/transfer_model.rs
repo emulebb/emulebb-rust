@@ -43,6 +43,7 @@ pub struct MetadataDeliveryOutputReservation {
     pub originating_job_id: JobId,
     pub reservation_id: Uuid,
     pub path: PathBuf,
+    pub parent_identity: NativeFileIdentity,
     /// Exclusion only; never grants permission to delete the output.
     pub output_identity: Option<NativeFileIdentity>,
     pub secondary_identity: Option<NativeFileIdentity>,
@@ -178,6 +179,34 @@ pub struct MetadataTransferAichIdentity {
     pub root: Option<String>,
     pub origin: Option<Ed2kAichRootOrigin>,
     pub generation: u64,
+}
+
+/// Durable output-deletion authorization and its effect on job visibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDeletionRequestOutcome {
+    Ineligible,
+    NewlyRemoved,
+    AlreadyRemoved,
+}
+
+impl TransferDeletionRequestOutcome {
+    pub fn accepted(self) -> bool {
+        self != Self::Ineligible
+    }
+}
+
+/// SQL result of a generation-fenced request to finalize delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferRetirementRequestOutcome {
+    Ineligible,
+    Finalized,
+    AlreadyFinalized,
+}
+
+impl TransferRetirementRequestOutcome {
+    pub fn accepted(self) -> bool {
+        self != Self::Ineligible
+    }
 }
 
 /// Small canonical state needed when publishing a transfer's shared entry.

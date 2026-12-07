@@ -401,10 +401,10 @@ async fn in_flight_recovery_cannot_publish_after_stop_deletion_or_trust_change()
         assert_eq!(runtime.recovery_payload_reads(), 1);
         tokio::time::timeout(GATE_TIMEOUT, async {
             match action {
-                Retire::Stop => assert!(runtime.stop_download_job(token).await.unwrap()),
+                Retire::Stop => assert!(runtime.stop_download_job(token, None).await.unwrap()),
                 Retire::Delete => assert!(
                     runtime
-                        .remove_download_job(token.job_id, true)
+                        .remove_download_job(token.job_id, true, None)
                         .await
                         .unwrap()
                 ),

@@ -509,9 +509,38 @@ impl PersistenceOwner {
         })
     }
 
+    /// eD2K startup serializes these admissions. Wait only before sending a
+    /// command. In particular, KadAttach may report Busy after its worker sees
+    /// another live attachment, which must never requeue the original request.
+    async fn submit_kad_startup(
+        &self,
+        charge: usize,
+        make_command: impl Fn() -> Command,
+    ) -> Result<Response, PersistenceError> {
+        let available = self.kad_persistence_available()?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let receipt = loop {
+            let wake = available.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            match self.try_submit_reserved(charge, false, || Ok(make_command())) {
+                Err(PersistenceError::Busy) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(PersistenceError::Busy);
+                    }
+                    tokio::time::timeout_at(deadline, wake)
+                        .await
+                        .map_err(|_| PersistenceError::Busy)?;
+                }
+                other => break other?,
+            }
+        };
+        receipt.finish().await
+    }
+
     pub(crate) async fn load_or_create_kad_node_id(&self) -> Result<KadNodeId, PersistenceError> {
         match self
-            .submit_reserved(FIXED_CHARGE, || Ok(Command::KadIdentity))
+            .submit_kad_startup(FIXED_CHARGE, || Command::KadIdentity)
             .await?
         {
             Response::KadIdentity(id) => Ok(id),
@@ -524,9 +553,7 @@ impl PersistenceOwner {
         dht: &DhtNode,
     ) -> Result<KadAttachGuard, PersistenceError> {
         match self
-            .submit_reserved(kad_runtime_charge()?, || {
-                Ok(Command::KadAttach(dht.clone()))
-            })
+            .submit_kad_startup(kad_runtime_charge()?, || Command::KadAttach(dht.clone()))
             .await?
         {
             Response::KadAttached(handoff) => Ok(handoff),

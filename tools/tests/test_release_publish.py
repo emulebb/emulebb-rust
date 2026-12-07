@@ -366,7 +366,7 @@ class TestRegistryPublication(unittest.TestCase):
     def setUp(self) -> None:
         self.repository = "registry.invalid/example/image"
         self.version = "0.1.0-beta.2"
-        self.digests = {"ubuntu": "sha256:" + "a" * 64, "alpine": "sha256:" + "b" * 64}
+        self.digests = {"debian": "sha256:" + "a" * 64, "alpine": "sha256:" + "b" * 64}
         self.archives = {variant: Path(variant + ".oci.tar") for variant in self.digests}
         self.references = {}
         self.calls = []
@@ -381,7 +381,7 @@ class TestRegistryPublication(unittest.TestCase):
             return self.references[arguments[2]]
         if operation == ("image", "import"):
             self.writes.append(arguments)
-            variant = "alpine" if arguments[2].endswith("-alpine") else "ubuntu"
+            variant = "alpine" if arguments[2].endswith("-alpine") else "debian"
             self.references[arguments[2]] = self.digests[variant]
             return ""
         if operation == ("image", "copy"):
@@ -395,7 +395,7 @@ class TestRegistryPublication(unittest.TestCase):
     def seed_versions(self) -> None:
         self.references = {self.repository + ":" + self.version + "-" + variant: digest
                            for variant, digest in self.digests.items()}
-        self.references[self.repository + ":" + self.version] = self.digests["ubuntu"]
+        self.references[self.repository + ":" + self.version] = self.digests["debian"]
 
     def publish(self, **changes) -> None:
         PUBLISH.publish_verified_images(**{
@@ -412,12 +412,12 @@ class TestRegistryPublication(unittest.TestCase):
     def test_both_imports_and_default_alias_use_only_bound_digests(self) -> None:
         self.publish()
         self.assertEqual([row[:2] for row in self.writes], [("image", "import"), ("image", "import"), ("image", "copy")])
-        self.assertEqual(self.references[self.repository + ":" + self.version], self.digests["ubuntu"])
+        self.assertEqual(self.references[self.repository + ":" + self.version], self.digests["debian"])
         self.assertEqual(self.references[self.repository + ":" + self.version + "-alpine"], self.digests["alpine"])
         self.assertEqual(self.calls.count(("tag", "ls", self.repository)), 1)
 
     def test_conflict_in_any_immutable_tag_blocks_every_write(self) -> None:
-        for suffix in ("-ubuntu", "-alpine", ""):
+        for suffix in ("-debian", "-alpine", ""):
             with self.subTest(suffix=suffix):
                 self.seed_versions()
                 self.calls.clear()
@@ -432,8 +432,8 @@ class TestRegistryPublication(unittest.TestCase):
         self.publish()
         self.assertFalse(self.writes)
 
-    def test_partial_import_retry_keeps_the_already_verified_ubuntu_tag(self) -> None:
-        self.references[self.repository + ":" + self.version + "-ubuntu"] = self.digests["ubuntu"]
+    def test_partial_import_retry_keeps_the_already_verified_debian_tag(self) -> None:
+        self.references[self.repository + ":" + self.version + "-debian"] = self.digests["debian"]
         self.publish()
         self.assertEqual([row[:2] for row in self.writes], [("image", "import"), ("image", "copy")])
         self.assertTrue(self.writes[0][2].endswith("-alpine"))
@@ -455,7 +455,7 @@ class TestRegistryPublication(unittest.TestCase):
         self.assertEqual(len(self.writes), 1)
 
     def test_nightly_checks_all_versions_before_any_alias_change(self) -> None:
-        for suffix in ("-ubuntu", "-alpine", ""):
+        for suffix in ("-debian", "-alpine", ""):
             with self.subTest(suffix=suffix):
                 self.seed_versions()
                 self.writes.clear()
@@ -466,15 +466,19 @@ class TestRegistryPublication(unittest.TestCase):
 
     def test_every_nightly_alias_copies_a_digest_and_is_verified_after_copy(self) -> None:
         self.seed_versions()
+        historical = {self.repository + ":" + tag: "sha256:" + "c" * 64
+                      for tag in ("nightly-ubuntu", "0.1.0-beta.1-ubuntu", "0.1.0-beta.1")}
+        self.references.update(historical)
         self.promote()
         self.assertEqual(len(self.writes), 3)
-        for tag, digest in (("nightly-ubuntu", self.digests["ubuntu"]),
-                            ("nightly-alpine", self.digests["alpine"]), ("nightly", self.digests["ubuntu"])):
+        for tag, digest in (("nightly-debian", self.digests["debian"]),
+                            ("nightly-alpine", self.digests["alpine"]), ("nightly", self.digests["debian"])):
             self.assertEqual(self.references[self.repository + ":" + tag], digest)
+        self.assertEqual({reference: self.references[reference] for reference in historical}, historical)
         self.assertEqual(self.calls[-1], ("image", "digest", self.repository + ":nightly"))
 
     def test_invalid_or_missing_digest_is_rejected_before_registry_access(self) -> None:
-        for value in ({"ubuntu": self.digests["ubuntu"]}, {"ubuntu": "latest", "alpine": self.digests["alpine"]}):
+        for value in ({"debian": self.digests["debian"]}, {"debian": "latest", "alpine": self.digests["alpine"]}):
             with self.subTest(digests=value):
                 with self.assertRaisesRegex(RuntimeError, "both bound OCI digests"):
                     self.publish(digests=value)
@@ -502,7 +506,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         data["androidApk"] = {"asset": stem + "android-universal.apk",
                               "runtimeExecution": "executed", "deviceQualification": "emulator-only"}
         digest = "sha256:" + "a" * 64
-        data["images"] = {"ubuntu": {"ociManifestDigest": digest, "archiveSha256": "b" * 64,
+        data["images"] = {"debian": {"ociManifestDigest": digest, "archiveSha256": "b" * 64,
                                      "platforms": {"linux/amd64": {}, "linux/arm64": {}}}}
         layout = {"windows-x64": (stem + "windows-x64.zip",),
                   "linux-x64-musl": (stem + "linux-amd64-musl.tar.zst",)}
@@ -608,11 +612,11 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertNotIn("Fedora x86_64", rendered)
 
     def test_unpublished_candidate_uses_exact_local_urls_without_hosted_provenance(self) -> None:
-        data = self.inventory(("windows-x64.zip", "android-universal.apk", "ubuntu-multiarch.oci.tar"))
+        data = self.inventory(("windows-x64.zip", "android-universal.apk", "debian-multiarch.oci.tar"))
         data.update(origin="local-development", workflow=None, publicationEligible=False, channel="nightly")
         data["artifacts"].append({"name": "SHA256SUMS"})
         windows, _apk, oci, _checksums = (item["name"] for item in data["artifacts"])
-        data["images"] = {"ubuntu": {"archiveName": oci, "ociManifestDigest": "sha256:" + "a" * 64,
+        data["images"] = {"debian": {"archiveName": oci, "ociManifestDigest": "sha256:" + "a" * 64,
                                      "platforms": {"linux/amd64": {}, "linux/arm64": {}}}}
         manifest = "candidate-inventory.json"
         urls = {item["name"]: f"../../verified/{item['name']}" for item in data["artifacts"]}
@@ -988,7 +992,7 @@ class TestCandidateControl(unittest.TestCase):
                 path = root / "emulebb-rust-v0.1.0-beta.2-candidate-manifest.json"
                 data = {"images": {variant: {"archive": variant + ".oci.tar",
                                              "ociManifestDigest": "sha256:" + character * 64}
-                                   for variant, character in (("ubuntu", "a"), ("alpine", "b"))}}
+                                   for variant, character in (("debian", "a"), ("alpine", "b"))}}
                 path.write_text(json.dumps(data), encoding="utf-8")
                 owner = mock.Mock()
                 owner.candidate_path.return_value = path
@@ -1041,6 +1045,7 @@ class TestCandidateControl(unittest.TestCase):
             values = owner.CandidateContext.call_args.kwargs
             self.assertEqual(values["source"]["emulebbBuild"], "2" * 40)
             self.assertEqual(values["release_validator_build_sha"], "8" * 40)
+            self.assertEqual(values["oci_builder_sha"], "c" * 40)
             owner.ApkSourceContext.assert_called_once_with("9" * 40, "a" * 40)
             self.assertEqual(values["apk_version_code"], 216000001)
             self.assertEqual(values["apk_signer_sha256"], "b" * 64)
@@ -1054,7 +1059,7 @@ class TestCandidateControl(unittest.TestCase):
             "RELEASE_VERSION": "0.1.0-beta.2", "RELEASE_CHANNEL": "candidate",
             "EMULEBB_SOURCE_REVISION": "1" * 40, "EMULEBB_BUILD_REF": "2" * 40,
             "EMULEBB_BUILD_TESTS_REF": "3" * 40, "EMULEBB_TOOLING_REF": "4" * 40,
-            "EMULEBB_RELEASE_VALIDATOR_REF": "8" * 40,
+            "EMULEBB_RELEASE_VALIDATOR_REF": "8" * 40, "EMULEBB_OCI_BUILD_REF": "c" * 40,
             "MINIUPNP_REF": "5" * 40, "PCPNATPMP_REF": "6" * 40,
             "GITHUB_REPOSITORY": "example/project", "GITHUB_RUN_ID": "101",
             "GITHUB_RUN_ATTEMPT": "2", "GITHUB_WORKFLOW_SHA": "7" * 40,
@@ -1066,6 +1071,7 @@ class TestCandidateControl(unittest.TestCase):
             ])
         self.assertEqual(args.source_sha, "1" * 40)
         self.assertEqual(args.emulebb_build_ref, "2" * 40)
+        self.assertEqual(args.oci_builder_ref, "c" * 40)
         self.assertEqual(args.emulebb_build_tests_ref, "3" * 40)
         self.assertEqual(args.workflow_sha, "7" * 40)
         self.assertEqual((args.repository, args.run_id, args.run_attempt), ("example/project", "101", "2"))
@@ -1075,7 +1081,8 @@ class TestCandidateControl(unittest.TestCase):
         return [
             "--release-dir", str(root), "--release-version", "0.1.0-beta.2", "--channel", "candidate",
             "--source-sha", "1" * 40, "--emulebb-build-ref", "2" * 40,
-            "--release-validator-build-ref", "8" * 40, "--emulebb-build-tests-ref", "3" * 40, "--emulebb-tooling-ref", "4" * 40,
+            "--release-validator-build-ref", "8" * 40, "--oci-builder-ref", "c" * 40,
+            "--emulebb-build-tests-ref", "3" * 40, "--emulebb-tooling-ref", "4" * 40,
             "--emulebb-miniupnp-ref", "5" * 40, "--emulebb-libpcpnatpmp-ref", "6" * 40,
             "--repository", "example/project", "--run-id", "101", "--run-attempt", "2",
             "--workflow-sha", "7" * 40, "--build-repo", str(root / "build"),
@@ -1086,7 +1093,7 @@ class TestCandidateControl(unittest.TestCase):
             with self.subTest(command=command), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve()
                 path = root / "emulebb-rust-v0.1.0-beta.2-candidate-manifest.json"
-                data = {"images": {"ubuntu": {"ociManifestDigest": "sha256:" + "a" * 64},
+                data = {"images": {"debian": {"ociManifestDigest": "sha256:" + "a" * 64},
                                    "alpine": {"ociManifestDigest": "sha256:" + "b" * 64}}}
                 path.write_text(json.dumps(data), encoding="utf-8")
                 owner = mock.Mock()
@@ -1129,7 +1136,7 @@ class TestCandidateControl(unittest.TestCase):
                     )
                 outputs = (root / "github-output").read_text(encoding="utf-8")
                 self.assertIn("candidate_sha256=" + hashlib.sha256(path.read_bytes()).hexdigest(), outputs)
-                self.assertIn("ubuntu_digest=sha256:" + "a" * 64, outputs)
+                self.assertIn("debian_digest=sha256:" + "a" * 64, outputs)
                 self.assertIn("alpine_digest=sha256:" + "b" * 64, outputs)
 
     def test_existing_candidate_cannot_trigger_notes_or_checksum_rewrites(self) -> None:

@@ -10,7 +10,7 @@ use crate::{
     },
     ed2k_transfer::{
         Ed2kTransferRuntime, Ed2kUploadPeerIdentity, Ed2kUploadRangeAdmission,
-        Ed2kUploadSessionHandle, Ed2kUploadSessionStatus, Ed2kUploadWorkGuard,
+        Ed2kUploadSessionHandle, Ed2kUploadSessionStatus, Ed2kUploadTcpAsk, Ed2kUploadWorkGuard,
         Ed2kVerifiedRangeReader, diag_sched,
     },
 };
@@ -32,9 +32,18 @@ pub(in crate::ed2k_tcp) enum ListenerQueueDecision {
     Stale,
 }
 
+struct PendingTcpUploadAsk {
+    file_hash: Ed2kHash,
+    user_hash: [u8; 16],
+    connection_id: u64,
+    requested_at: std::time::Instant,
+    requested_at_s: i64,
+}
+
 pub(in crate::ed2k_tcp) struct ListenerUploadQueue {
     session: Option<Ed2kUploadSessionHandle>,
     file_hash: Option<Ed2kHash>,
+    pending_tcp_ask: Option<PendingTcpUploadAsk>,
     pub(in crate::ed2k_tcp) requester_file_state: Option<RequesterFileState>,
     granted_sent: bool,
     // Sticky: this peer was granted a slot at some point in this connection (never
@@ -77,6 +86,7 @@ impl ListenerUploadQueue {
         Self {
             session: None,
             file_hash: None,
+            pending_tcp_ask: None,
             requester_file_state: None,
             granted_sent: false,
             ever_granted: false,
@@ -176,7 +186,24 @@ impl ListenerUploadQueue {
         let status = transfer_runtime
             .refresh_upload_session_peer(handle, peer_identity.clone())
             .await;
+        self.finish_peer_refresh(peer_identity, status);
+        Some(status)
+    }
+
+    fn finish_peer_refresh(
+        &mut self,
+        peer_identity: &Ed2kUploadPeerIdentity,
+        status: Ed2kUploadSessionStatus,
+    ) {
         self.record_diag_peer(peer_identity);
+        if !matches!(status, Ed2kUploadSessionStatus::Waiting { .. })
+            || self
+                .pending_tcp_ask
+                .as_ref()
+                .is_some_and(|pending| Some(pending.user_hash) != peer_identity.user_hash)
+        {
+            self.pending_tcp_ask = None;
+        }
         if matches!(
             status,
             Ed2kUploadSessionStatus::Rejected | Ed2kUploadSessionStatus::Stale
@@ -185,7 +212,47 @@ impl ListenerUploadQueue {
             self.file_hash = None;
             self.verified_reader = None;
         }
-        Some(status)
+    }
+
+    pub(in crate::ed2k_tcp) fn clear_pending_tcp_ask(&mut self) {
+        self.pending_tcp_ask = None;
+    }
+
+    /// Secure Ident may finish after the initial TCP ask. Reuse that ask only
+    /// while it still names this connection's waiting session and verified peer.
+    pub(in crate::ed2k_tcp) async fn complete_pending_tcp_ask(
+        &mut self,
+        transfer_runtime: &Ed2kTransferRuntime,
+        mut peer_identity: Ed2kUploadPeerIdentity,
+        verified_peer: Option<([u8; 16], &[u8])>,
+    ) -> bool {
+        let Some((user_hash, public_key)) = verified_peer else {
+            return false;
+        };
+        let Some(pending) = self.pending_tcp_ask.take() else {
+            return false;
+        };
+        let Some(handle) = self.session.as_mut() else {
+            return false;
+        };
+        if self.file_hash != Some(pending.file_hash)
+            || handle.connection_id() != pending.connection_id
+            || peer_identity.user_hash != Some(pending.user_hash)
+            || user_hash != pending.user_hash
+        {
+            return false;
+        }
+        peer_identity.ident_verified = true;
+        let ask = Ed2kUploadTcpAsk {
+            requested_at: pending.requested_at,
+            requested_at_s: pending.requested_at_s,
+            verified_public_key: Some(public_key.to_vec()),
+        };
+        let status = transfer_runtime
+            .refresh_tcp_upload_session_peer(handle, peer_identity.clone(), ask)
+            .await;
+        self.finish_peer_refresh(&peer_identity, status);
+        true
     }
 
     /// Whether a slot demotion/recycle owes the peer the OP_OUTOFPARTREQS
@@ -383,37 +450,60 @@ impl ListenerUploadQueue {
     pub(in crate::ed2k_tcp) async fn start_upload_reply(
         &mut self,
         transfer_runtime: &Ed2kTransferRuntime,
-        peer_identity: Ed2kUploadPeerIdentity,
+        mut peer_identity: Ed2kUploadPeerIdentity,
         requested: &Ed2kHash,
+        verified_peer: Option<([u8; 16], &[u8])>,
     ) -> Option<Vec<u8>> {
+        self.pending_tcp_ask = None;
+        let verified_key = verified_peer
+            .filter(|(hash, _)| peer_identity.user_hash == Some(*hash))
+            .map(|(_, key)| key.to_vec());
+        if verified_key.is_some() {
+            peer_identity.ident_verified = true;
+        }
+        let ask = Ed2kUploadTcpAsk::new(verified_key);
+        let requested_at = ask.requested_at;
+        let requested_at_s = ask.requested_at_s;
+        let unverified_hash = if ask.verified_public_key.is_none() {
+            peer_identity.user_hash.filter(|hash| *hash != [0; 16])
+        } else {
+            None
+        };
         // OP_EMULEINFO may upgrade the peer to eMule after admission; refresh
         // the rank-packet family gate on every ask.
         self.peer_ext_protocol = peer_identity.is_emule_client;
-        let mut status = if self.file_hash.as_ref() == Some(requested) {
-            self.refresh_peer_state(transfer_runtime, &peer_identity)
-                .await
-                .unwrap_or(Ed2kUploadSessionStatus::Stale)
-        } else {
-            self.admit_fresh(transfer_runtime, peer_identity.clone(), requested)
-                .await
-        };
-        if status == Ed2kUploadSessionStatus::Stale {
-            // A re-ask from a peer the queue no longer tracks is a FRESH
-            // admission (oracle AddClientToQueue: an untracked client is
-            // enqueued anew and told its real rank via SendRankingInfo,
-            // UploadQueue.cpp:1986, or silently refused). Never synthesize a
-            // rank for a stale session.
-            self.session = None;
-            status = self
-                .admit_fresh(transfer_runtime, peer_identity, requested)
+        let status = if self.file_hash == Some(*requested)
+            && let Some(handle) = self.session.as_mut()
+        {
+            let status = transfer_runtime
+                .refresh_tcp_upload_session_peer(handle, peer_identity.clone(), ask.clone())
                 .await;
-        }
+            self.finish_peer_refresh(&peer_identity, status);
+            status
+        } else {
+            Ed2kUploadSessionStatus::Stale
+        };
+        let status = if status == Ed2kUploadSessionStatus::Stale {
+            self.admit_tcp_ask(transfer_runtime, peer_identity.clone(), requested, ask)
+                .await
+        } else {
+            status
+        };
         match status {
             Ed2kUploadSessionStatus::Granted => {
                 self.mark_granted_sent();
                 Some(encode_accept_upload_req())
             }
             Ed2kUploadSessionStatus::Waiting { rank } => {
+                if let (Some(user_hash), Some(handle)) = (unverified_hash, self.session.as_ref()) {
+                    self.pending_tcp_ask = Some(PendingTcpUploadAsk {
+                        file_hash: *requested,
+                        user_hash,
+                        connection_id: handle.connection_id(),
+                        requested_at,
+                        requested_at_s,
+                    });
+                }
                 self.mark_waiting();
                 self.rank_packet(rank)
             }
@@ -446,30 +536,21 @@ impl ListenerUploadQueue {
     /// Run one fresh queue admission for this connection (oracle
     /// `AddClientToQueue`). A rejected candidate was never enqueued, so no
     /// dangling session handle is retained for it.
-    async fn admit_fresh(
+    async fn admit_tcp_ask(
         &mut self,
         transfer_runtime: &Ed2kTransferRuntime,
         peer_identity: Ed2kUploadPeerIdentity,
         requested: &Ed2kHash,
+        ask: Ed2kUploadTcpAsk,
     ) -> Ed2kUploadSessionStatus {
         self.record_diag_peer(&peer_identity);
-        let admission = match self.session.as_ref() {
-            Some(handle) => {
-                transfer_runtime
-                    .begin_upload_session_on_connection(
-                        peer_identity,
-                        requested,
-                        handle.connection_id(),
-                    )
-                    .await
-            }
-            None => {
-                transfer_runtime
-                    .begin_upload_session(peer_identity, requested)
-                    .await
-            }
-        };
-        let (session_handle, status) = admission;
+        let connection_id = self
+            .session
+            .as_ref()
+            .map(Ed2kUploadSessionHandle::connection_id);
+        let (session_handle, status) = transfer_runtime
+            .begin_tcp_upload_session(peer_identity, requested, connection_id, ask)
+            .await;
         if status != Ed2kUploadSessionStatus::Rejected {
             self.session = Some(session_handle);
             self.file_hash = Some(*requested);
@@ -719,6 +800,7 @@ impl ListenerUploadQueue {
         }
         self.session = None;
         self.file_hash = None;
+        self.pending_tcp_ask = None;
         self.granted_sent = false;
         self.close_reason = None;
         self.diag_peer = None;
@@ -799,6 +881,7 @@ impl ListenerUploadQueue {
     }
 
     fn mark_granted_sent(&mut self) {
+        self.pending_tcp_ask = None;
         let newly_granted = !self.granted_sent;
         self.granted_sent = true;
         self.ever_granted = true;

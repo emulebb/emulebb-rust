@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::Result;
 use emulebb_kad_dht::DhtNode;
+use emulebb_kad_proto::{FirewallUdp, KadPacket};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::{
@@ -16,7 +17,8 @@ use crate::{
 };
 
 use super::{
-    Ed2kCallbackSessionHandle, Ed2kPeerConnectionOrigin, OP_EDONKEYPROT, OP_EMULEPROT,
+    Ed2kCallbackSessionHandle, Ed2kPeerConnectionOrigin, FirewallCheckUdpRequest, OP_EDONKEYPROT,
+    OP_EMULEPROT,
     codec::{ClientIdChange, KadCallbackRequest, decode_client_id_change_payload},
     firewall_helper::{complete_authorized_kad_callback, decode_kad_callback_if_running},
     hello::DecodedHelloProfile,
@@ -33,6 +35,47 @@ pub struct Ed2kEstablishedPeerContext {
     pub callback_sessions: Ed2kCallbackSessionHandle,
     /// Current server session, used to resolve a changed LowID's server route.
     pub server_state: Arc<RwLock<Ed2kServerState>>,
+}
+
+/// Answer the probe on the requester's advertised ports. A known Kad or transfer
+/// relationship can bias the result, so mark both replies accordingly.
+pub(crate) async fn reply_with_firewall_udp(
+    dht: &DhtNode,
+    peer_ip: IpAddr,
+    request: FirewallCheckUdpRequest,
+    has_transfer_relationship: bool,
+) {
+    if !dht.is_running() || request.internal_udp_port == 0 {
+        return;
+    }
+    let IpAddr::V4(peer_ip) = peer_ip else {
+        return;
+    };
+    let biased = has_transfer_relationship || dht.is_known_kad_ip(peer_ip).await;
+    let external_port = (request.external_udp_port != 0
+        && request.external_udp_port != request.internal_udp_port)
+        .then_some(request.external_udp_port);
+    for port in [Some(request.internal_udp_port), external_port]
+        .into_iter()
+        .flatten()
+    {
+        let target = SocketAddr::from((peer_ip, port));
+        if request.sender_udp_key != 0 {
+            dht.register_peer_key(target, request.sender_udp_key);
+        }
+        if let Err(error) = dht
+            .send_packet(
+                target,
+                &KadPacket::FirewallUdp(FirewallUdp {
+                    error_code: u8::from(biased),
+                    udp_port: port,
+                }),
+            )
+            .await
+        {
+            tracing::debug!(%target, %error, "could not send Kad UDP firewall reply");
+        }
+    }
 }
 
 /// Mutable network identity retained for the lifetime of one peer connection.
@@ -175,7 +218,8 @@ pub(in crate::ed2k_tcp) async fn record_established_kad_firewall_ack(
         return false;
     }
     let mut firewall = context.kad_firewall.lock().await;
-    context.dht.is_running() && firewall.record_tcp_open_ack(peer_ip, chrono::Utc::now())
+    context.dht.is_running()
+        && firewall.record_tcp_open_ack(peer_ip, time::OffsetDateTime::now_utc())
 }
 
 /// Stock ignores unknown opcodes inside either recognized peer protocol after

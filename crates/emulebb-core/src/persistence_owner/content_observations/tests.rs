@@ -67,7 +67,7 @@ pub(in crate::persistence_owner) async fn search_fixture() -> (
         method: "server".into(),
         ..Default::default()
     };
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let mut search = crate::Search {
         id: String::new(),
         spec: request.clone(),

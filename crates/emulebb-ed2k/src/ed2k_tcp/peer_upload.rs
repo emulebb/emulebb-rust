@@ -20,6 +20,7 @@ use super::{
     dump::dump_ed2k_tcp_listener_meta,
     established_peer::EstablishedPeerIdentity,
     hello::{DecodedEmuleInfoProfile, DecodedHelloProfile, ExtendedRequestNegotiation},
+    identity::Ed2kPeerSecureIdentState,
     listener::session::{
         PeerHelloStateRefs, apply_peer_hello_profile,
         shared_file::{
@@ -200,11 +201,37 @@ impl PeerUploadFacet {
         self.requested_file_hash = None;
     }
 
+    pub(in crate::ed2k_tcp) async fn complete_pending_tcp_ask(
+        &mut self,
+        transfer_runtime: &Ed2kTransferRuntime,
+        upload_context: Option<&Ed2kPeerUploadContext>,
+        peer_secure_ident: &Ed2kPeerSecureIdentState,
+    ) {
+        let verified_peer = peer_secure_ident.verified_browse_key();
+        let verified = verified_peer
+            .is_some_and(|(hash, _)| self.peer_upload_identity.user_hash == Some(hash));
+        let changed = self.peer_upload_identity.ident_verified != verified;
+        if !changed && verified_peer.is_none() {
+            return;
+        }
+        self.peer_upload_identity.ident_verified = verified;
+        let peer_identity = self.peer_identity_for_admission(upload_context).await;
+        let completed = self
+            .upload_queue
+            .complete_pending_tcp_ask(transfer_runtime, peer_identity.clone(), verified_peer)
+            .await;
+        if changed && !completed {
+            self.upload_queue
+                .refresh_peer_state(transfer_runtime, &peer_identity)
+                .await;
+        }
+    }
+
     pub(in crate::ed2k_tcp) async fn handle_packet(
         &mut self,
         transfer_runtime: &Ed2kTransferRuntime,
         upload_context: Option<&Ed2kPeerUploadContext>,
-        peer_ident_verified: bool,
+        peer_secure_ident: &Ed2kPeerSecureIdentState,
         transport: &mut Ed2kPeerDispatcher,
         peer_addr: SocketAddr,
         packet: &EmuleTcpPacket,
@@ -289,6 +316,7 @@ impl PeerUploadFacet {
             (OP_EDONKEYPROT, OP_STARTUPLOADREQ) => {
                 let requested =
                     decode_exact_file_hash_payload(&packet.payload, "OP_STARTUPLOADREQ")?;
+                self.upload_queue.clear_pending_tcp_ask();
                 self.requested_file_hash = Some(requested);
                 if transfer_runtime
                     .local_servable_entry(&requested)
@@ -298,7 +326,12 @@ impl PeerUploadFacet {
                     let peer_identity = self.peer_identity_for_admission(upload_context).await;
                     if let Some(reply) = self
                         .upload_queue
-                        .start_upload_reply(transfer_runtime, peer_identity, &requested)
+                        .start_upload_reply(
+                            transfer_runtime,
+                            peer_identity,
+                            &requested,
+                            peer_secure_ident.verified_browse_key(),
+                        )
                         .await
                     {
                         transport
@@ -409,7 +442,7 @@ impl PeerUploadFacet {
                     transfer_runtime,
                     upload_queue: &mut self.upload_queue,
                     peer_upload_identity: peer_identity,
-                    peer_ident_verified,
+                    peer_ident_verified: peer_secure_ident.peer_ident_verified,
                     peer_supports_secure_ident: self.peer_supports_secure_ident,
                     transport,
                     peer_addr,

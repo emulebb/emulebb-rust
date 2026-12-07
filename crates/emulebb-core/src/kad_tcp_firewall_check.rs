@@ -28,7 +28,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use time::OffsetDateTime;
 use tokio::{net::TcpListener, sync::Mutex};
 
 use emulebb_ed2k::ed2k_tcp::emule_connect_options;
@@ -139,7 +139,7 @@ async fn run_kad_tcp_firewall_check_round(
         if !dht.is_running() {
             return Ok(());
         }
-        firewall.begin_tcp_recheck(Utc::now());
+        firewall.begin_tcp_recheck(OffsetDateTime::now_utc());
         dht.udp_probe_binding()
     };
     let current = || dht.is_running() && dht.udp_probe_binding() == binding;
@@ -153,7 +153,7 @@ async fn run_kad_tcp_firewall_check_round(
         let helper_udp = SocketAddr::new(helper_ip, helper.udp_port);
         let reserved = {
             let mut firewall = kad_firewall.lock().await;
-            current() && firewall.try_begin_tcp_firewall_probe(helper_ip, Utc::now())
+            current() && firewall.try_begin_tcp_firewall_probe(helper_ip, OffsetDateTime::now_utc())
         };
         if !reserved {
             continue;
@@ -212,7 +212,7 @@ async fn run_kad_tcp_firewall_check_round(
             firewall.cancel_tcp_recheck();
             return Ok(());
         }
-        firewall.finish_tcp_recheck(Utc::now());
+        firewall.finish_tcp_recheck(OffsetDateTime::now_utc());
         firewall.tcp_firewalled()
     };
     match verdict {

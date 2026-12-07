@@ -9,6 +9,7 @@ pub(crate) fn ed2k_upload_queue_policy(
 ) -> Ed2kUploadQueueRuntimeConfig {
     let mut policy = base.cloned().unwrap_or_default();
     policy.base_slots = values.transfers.upload.base_slots as usize;
+    policy.credit_system_enabled = values.transfers.upload.credit_system_enabled;
     policy.elastic_percent = values.transfers.upload.elastic_percent;
     policy.upload_limit_bytes_per_sec = values.transfers.upload_limit_bytes_per_second;
     policy.elastic_underfill_bytes_per_sec =

@@ -2,13 +2,13 @@
 
 use std::net::SocketAddr;
 
-use chrono::Utc;
 use emulebb_ed2k::ed2k_server::Ed2kSearchFile;
 use emulebb_kad_dht::SearchResult as KadSearchResult;
 use emulebb_metadata::{
     MetadataContentClaim, MetadataContentMetadata, MetadataContentObservationEvent,
     MetadataObservationOrigin,
 };
+use time::OffsetDateTime;
 
 use crate::{SearchCreate, SearchResult, search_queue_runtime::SearchLiveUpdate};
 
@@ -112,7 +112,7 @@ pub(crate) fn ed2k(
             comment: None,
             publisher_id: None,
         },
-        observed_at_s: Utc::now().timestamp(),
+        observed_at_s: OffsetDateTime::now_utc().unix_timestamp(),
     };
     SearchLiveUpdate::Result {
         result: Box::new(result),
@@ -140,7 +140,7 @@ pub(crate) fn kad(result: SearchResult, raw: &KadSearchResult) -> SearchLiveUpda
             aich_root: raw.aich_candidate.map(|candidate| candidate.root),
             ..Default::default()
         },
-        observed_at_s: Utc::now().timestamp(),
+        observed_at_s: OffsetDateTime::now_utc().unix_timestamp(),
     };
     let mut observations = Vec::new();
     let mut seen = std::collections::HashSet::new();

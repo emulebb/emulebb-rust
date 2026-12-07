@@ -24,8 +24,8 @@ use emulebb_metadata::{
     MetadataKadOutboundPublishKey,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
+use std::{net::SocketAddrV4, num::NonZeroU64};
 
 /// Master keyword republish interval: `KADEMLIAREPUBLISHTIMEK = HR2S(24)` (24h),
 /// Opcodes.h:78.
@@ -93,11 +93,20 @@ fn elapsed_since_publish(now_nanos: i64, published_nanos: i64) -> Duration {
 
 #[derive(Debug, Clone, Default)]
 struct FilePublishState {
-    last_source: Option<i64>,
-    last_source_buddy_ip: Option<Ipv4Addr>,
+    last_source: Option<SourcePublication>,
     last_notes: Option<i64>,
     keywords: HashMap<String, i64>,
     keyword_terms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourcePublishAttempt(NonZeroU64);
+
+#[derive(Debug, Clone, Copy)]
+struct SourcePublication {
+    at_nanos: i64,
+    buddy_endpoint: Option<SocketAddrV4>,
+    attempt: Option<SourcePublishAttempt>,
 }
 
 /// Node-load average above which a completed keyword store defers that
@@ -158,6 +167,7 @@ pub(crate) struct KadPublishSchedule {
     /// keyword target id — global across files sharing the keyword).
     keyword_load_deferrals: KeywordLoadDeferrals,
     next_cursor: usize,
+    last_source_attempt: u64,
 }
 
 impl KadPublishSchedule {
@@ -167,6 +177,7 @@ impl KadPublishSchedule {
             files: HashMap::new(),
             keyword_load_deferrals: KeywordLoadDeferrals::default(),
             next_cursor: 0,
+            last_source_attempt: 0,
         }
     }
 
@@ -259,29 +270,23 @@ impl KadPublishSchedule {
         self.keyword_load_deferrals.prune(now);
     }
 
-    /// Whether the file's source publish is due (never published, or the 5h
-    /// source interval has elapsed since the last source publish).
+    /// A verified Buddy endpoint change makes the source due before its usual interval.
     pub(crate) fn source_due(
         &self,
         file_hash: &str,
         now: Instant,
-        current_buddy_ip: Option<Ipv4Addr>,
+        current_buddy_endpoint: Option<SocketAddrV4>,
     ) -> bool {
-        match self.files.get(file_hash) {
-            None => true,
-            Some(state) if state.last_source.is_none() => true,
-            Some(state)
-                if current_buddy_ip.is_some() && state.last_source_buddy_ip != current_buddy_ip =>
-            {
-                true
-            }
-            Some(state) => {
-                elapsed_since_publish(
-                    self.monotonic_nanos(now),
-                    state.last_source.expect("checked above"),
-                ) >= KAD_SOURCE_REPUBLISH_INTERVAL
-            }
-        }
+        let Some(source) = self
+            .files
+            .get(file_hash)
+            .and_then(|state| state.last_source)
+        else {
+            return true;
+        };
+        (current_buddy_endpoint.is_some() && current_buddy_endpoint != source.buddy_endpoint)
+            || elapsed_since_publish(self.monotonic_nanos(now), source.at_nanos)
+                >= KAD_SOURCE_REPUBLISH_INTERVAL
     }
 
     /// Record that the file's keyword was (re)published at `now`.
@@ -299,12 +304,37 @@ impl KadPublishSchedule {
         &mut self,
         file_hash: &str,
         now: Instant,
-        buddy_ip: Option<Ipv4Addr>,
-    ) {
-        let published_at = self.monotonic_nanos(now);
-        let state = self.files.entry(file_hash.to_string()).or_default();
-        state.last_source = Some(published_at);
-        state.last_source_buddy_ip = buddy_ip;
+        buddy_endpoint: Option<SocketAddrV4>,
+    ) -> SourcePublishAttempt {
+        let generation = self
+            .last_source_attempt
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .expect("source publish attempt counter exhausted");
+        self.last_source_attempt = generation.get();
+        let attempt = SourcePublishAttempt(generation);
+        let at_nanos = self.monotonic_nanos(now);
+        self.files
+            .entry(file_hash.to_string())
+            .or_default()
+            .last_source = Some(SourcePublication {
+            at_nanos,
+            buddy_endpoint,
+            attempt: Some(attempt),
+        });
+        attempt
+    }
+
+    pub(crate) fn owns_source_attempt(
+        &self,
+        file_hash: &str,
+        attempt: SourcePublishAttempt,
+    ) -> bool {
+        self.files
+            .get(file_hash)
+            .and_then(|state| state.last_source)
+            .and_then(|source| source.attempt)
+            == Some(attempt)
     }
 
     /// Whether the file's notes (comment/rating) publish is due (never published,
@@ -343,7 +373,6 @@ impl KadPublishSchedule {
     pub(crate) fn reset_source(&mut self, file_hash: &str) {
         if let Some(state) = self.files.get_mut(file_hash) {
             state.last_source = None;
-            state.last_source_buddy_ip = None;
         }
     }
 
@@ -383,7 +412,7 @@ impl KadPublishSchedule {
         self.files
             .get(file_hash)
             .and_then(|state| state.last_source)
-            .map(|last| self.publish_wall_ms(last, now_instant, now_unix_ms))
+            .map(|source| self.publish_wall_ms(source.at_nanos, now_instant, now_unix_ms))
             .unwrap_or(0)
     }
 
@@ -423,8 +452,11 @@ impl KadPublishSchedule {
                     .insert(keyword.as_str().to_owned(), published_at);
             }
             MetadataKadOutboundPublishKey::Source => {
-                state.last_source = Some(published_at);
-                state.last_source_buddy_ip = None;
+                state.last_source = Some(SourcePublication {
+                    at_nanos: published_at,
+                    buddy_endpoint: None,
+                    attempt: None,
+                });
             }
             MetadataKadOutboundPublishKey::Notes => state.last_notes = Some(published_at),
         }
@@ -656,18 +688,35 @@ mod tests {
     }
 
     #[test]
-    fn source_republishes_when_firewalled_buddy_ip_changes() {
+    fn source_republishes_when_verified_buddy_endpoint_changes() {
         let mut sched = KadPublishSchedule::new();
         let t0 = Instant::now();
-        let old_buddy = Ipv4Addr::new(198, 51, 100, 10);
-        let new_buddy = Ipv4Addr::new(198, 51, 100, 11);
-        sched.mark_source_published(HASH, t0, Some(old_buddy));
+        let old_buddy = "198.51.100.10:4672".parse().unwrap();
+        let new_buddy_port = "198.51.100.10:4680".parse().unwrap();
+        let new_buddy_ip = "198.51.100.11:4672".parse().unwrap();
+        let old_attempt = sched.mark_source_published(HASH, t0, Some(old_buddy));
 
         let almost = t0 + KAD_SOURCE_REPUBLISH_INTERVAL - Duration::from_secs(1);
 
         assert!(!sched.source_due(HASH, almost, Some(old_buddy)));
-        assert!(sched.source_due(HASH, almost, Some(new_buddy)));
+        assert!(sched.source_due(HASH, almost, Some(new_buddy_port)));
+        assert!(sched.source_due(HASH, almost, Some(new_buddy_ip)));
         assert!(!sched.source_due(HASH, almost, None));
+        let new_attempt = sched.mark_source_published(HASH, almost, Some(new_buddy_port));
+        assert!(!sched.source_due(HASH, almost, Some(new_buddy_port)));
+        assert!(!sched.owns_source_attempt(HASH, old_attempt));
+        assert!(sched.owns_source_attempt(HASH, new_attempt));
+
+        let mut previous = new_attempt;
+        for port in 4681..4713 {
+            let endpoint = SocketAddrV4::new(*new_buddy_port.ip(), port);
+            assert!(sched.source_due(HASH, almost, Some(endpoint)));
+            let current = sched.mark_source_published(HASH, almost, Some(endpoint));
+            assert!(!sched.owns_source_attempt(HASH, previous));
+            assert!(sched.owns_source_attempt(HASH, current));
+            previous = current;
+        }
+        assert_eq!(sched.files.len(), 1);
     }
 
     #[test]

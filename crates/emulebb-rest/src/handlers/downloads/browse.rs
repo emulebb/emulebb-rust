@@ -1,3 +1,4 @@
+use super::super::resource;
 use super::*;
 use crate::ErrorCode;
 use axum::extract::RawQuery;
@@ -74,13 +75,13 @@ pub(crate) async fn downloads(State(state): State<RestState>, RawQuery(raw): Raw
         })
         .await
     {
-        Ok(value) => page(
-            &value.downloads,
-            value
+        Ok(value) => {
+            let next = value
                 .next_before
-                .map(|id| encode_cursor(&scope, id.get() as u64)),
-            value.has_more,
-        ),
+                .map(|id| encode_cursor(&scope, id.get() as u64));
+            let document = resource::page_document(&value.downloads, next, value.has_more, None);
+            resource::retained_json(&value, &document)
+        }
         Err(error) => super::super::persistence::persistence_error(error),
     }
 }
@@ -114,13 +115,13 @@ async fn evidence(
             Err(_) => return invalid_cursor(),
         };
         return match state.core.download_parts_page(id, after, limit).await {
-            Ok(Some(value)) => page(
-                &value.parts,
-                value
+            Ok(Some(value)) => {
+                let next = value
                     .next_after
-                    .map(|position| encode_cursor(&scope, u64::from(position))),
-                value.has_more,
-            ),
+                    .map(|position| encode_cursor(&scope, u64::from(position)));
+                let document = resource::page_document(&value.parts, next, value.has_more, None);
+                resource::retained_json(&value, &document)
+            }
             Ok(None) => missing(),
             Err(error) => super::super::persistence::persistence_error(error),
         };
@@ -131,25 +132,25 @@ async fn evidence(
     };
     if kind == "sources" {
         return match state.core.download_sources_page(id, after, limit).await {
-            Ok(Some(value)) => page(
-                &value.sources,
-                value
+            Ok(Some(value)) => {
+                let next = value
                     .next_after
-                    .map(|position| encode_cursor(&scope, position as u64)),
-                value.has_more,
-            ),
+                    .map(|position| encode_cursor(&scope, position as u64));
+                let document = resource::page_document(&value.sources, next, value.has_more, None);
+                resource::retained_json(&value, &document)
+            }
             Ok(None) => missing(),
             Err(error) => super::super::persistence::persistence_error(error),
         };
     }
     match state.core.download_comments_page(id, after, limit).await {
-        Ok(Some(value)) => page(
-            &value.comments,
-            value
+        Ok(Some(value)) => {
+            let next = value
                 .next_after
-                .map(|position| encode_cursor(&scope, position as u64)),
-            value.has_more,
-        ),
+                .map(|position| encode_cursor(&scope, position as u64));
+            let document = resource::page_document(&value.comments, next, value.has_more, None);
+            resource::retained_json(&value, &document)
+        }
         Ok(None) => missing(),
         Err(error) => super::super::persistence::persistence_error(error),
     }
@@ -177,14 +178,18 @@ pub(crate) async fn download_parts(
 }
 pub(crate) async fn download_source(
     State(state): State<RestState>,
-    Path((id, client)): Path<(String, String)>,
+    Path((id, source)): Path<(String, String)>,
 ) -> Response {
     let id = match job_id(&id) {
         Ok(id) => id,
         Err(error) => return *error,
     };
-    match state.core.download_source(id, &client).await {
-        Ok(Some(value)) => item(StatusCode::OK, &*value),
+    let source_id = match source_id(&source) {
+        Ok(id) => id,
+        Err(error) => return *error,
+    };
+    match state.core.download_source(id, source_id).await {
+        Ok(Some(value)) => resource::retained_json(&value, &resource::item_document(&*value)),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
             ErrorCode::NotFound,
@@ -194,3 +199,6 @@ pub(crate) async fn download_source(
         Err(error) => super::super::persistence::persistence_error(error),
     }
 }
+
+#[cfg(test)]
+mod tests;

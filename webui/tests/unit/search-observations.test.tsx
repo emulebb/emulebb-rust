@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/preact";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/preact";
 import { describe, expect, it, vi } from "vitest";
 import { RestClient, type SearchObservation } from "../../src/api";
 import { SearchObservations } from "../../src/searchObservations";
@@ -55,6 +55,55 @@ describe("filename disagreement", () => {
 });
 
 describe("SearchObservations", () => {
+  it("resets pagination when switching between search observations and retained Kad notes", async () => {
+    const client = new RestClient();
+    vi.spyOn(client, "get").mockResolvedValue({ local: emptySearchLocalEvidence });
+    const getPage = vi.spyOn(client, "getPage")
+      .mockResolvedValueOnce({ data: [row("1", "Initial result")], meta: meta("member-next") })
+      .mockResolvedValueOnce({ data: [row("2", "Later result")], meta: meta(null) })
+      .mockResolvedValueOnce({ data: [{ ...row("3", "Remote name"), origin: "kad",
+        comment: "Retained Kad comment", rating: 0, observationCount: 2 }], meta: meta("note-next") })
+      .mockResolvedValueOnce({ data: [row("4", "Initial result")], meta: meta(null) });
+    render(<SearchObservations client={client} session="7" claim="11" close={() => {}} />);
+
+    await screen.findByText("Initial result");
+    fireEvent.click(screen.getByRole("button", { name: "Next observations page" }));
+    await screen.findByText("Later result");
+    fireEvent.click(screen.getByRole("button", { name: "Kad notes" }));
+    await screen.findByText("Retained Kad comment");
+    expect(screen.getByRole("button", { name: "Kad notes" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("0/5")).toBeVisible();
+    expect(screen.getByText("Times received for this file claim")).toBeInTheDocument();
+    expect(getPage).toHaveBeenNthCalledWith(3, "searches/7/results/11/observations?limit=50&scope=notes", expect.any(AbortSignal));
+
+    fireEvent.click(screen.getByRole("button", { name: "Search observations" }));
+    await screen.findByText("Initial result");
+    expect(screen.queryByText("Retained Kad comment")).not.toBeInTheDocument();
+    expect(getPage).toHaveBeenNthCalledWith(4, "searches/7/results/11/observations?limit=50", expect.any(AbortSignal));
+  });
+
+  it("invalidates a pending membership read before selecting Kad notes", async () => {
+    const client = new RestClient();
+    vi.spyOn(client, "get").mockResolvedValue({ local: emptySearchLocalEvidence });
+    let settleMembership!: (value: { data: SearchObservation[]; meta: ReturnType<typeof meta> }) => void;
+    const getPage = vi.spyOn(client, "getPage")
+      .mockImplementationOnce(() => new Promise((resolve) => { settleMembership = resolve; }))
+      .mockResolvedValueOnce({ data: [], meta: meta(null) });
+    render(<SearchObservations client={client} session="7" claim="11" close={() => {}} />);
+    await waitFor(() => expect(getPage).toHaveBeenCalledOnce());
+    const signal = getPage.mock.calls[0][1];
+    expect(signal?.aborted).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Kad notes" }));
+    expect(signal?.aborted).toBe(true);
+    await act(async () => {
+      settleMembership({ data: [row("1", "Late member")], meta: meta("old-cursor") });
+    });
+    await screen.findByText("No Kad notes for this file claim.");
+    expect(screen.queryByText("Late member")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Next observations page" })).toBeDisabled();
+  });
+
   it("retains the advisory from the first page without additional provenance reads", async () => {
     const client = new RestClient();
     vi.spyOn(client, "get").mockResolvedValue({ local: emptySearchLocalEvidence });
@@ -89,7 +138,7 @@ describe("SearchObservations", () => {
     fireEvent.click(screen.getByRole("button", { name: "Next observations page" }));
     await screen.findByText("Beta.bin");
     expect(screen.queryByText("Alpha.bin")).not.toBeInTheDocument();
-    expect(get).toHaveBeenNthCalledWith(2, "searches/7/results/11/observations?limit=50&cursor=next");
+    expect(get).toHaveBeenNthCalledWith(2, "searches/7/results/11/observations?limit=50&cursor=next", expect.any(AbortSignal));
     expect(screen.getByRole("button", { name: "Next observations page" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "First observations page" }));
     await screen.findByText("Alpha.bin");

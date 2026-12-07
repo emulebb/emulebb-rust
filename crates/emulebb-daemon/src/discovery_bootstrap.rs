@@ -1,7 +1,10 @@
 use std::{future::Future, time::Duration};
 
 use anyhow::Result;
-use emulebb_core::{DiscoveryUrlPolicy, EmulebbCore, SERVER_MET_MAX_BYTES};
+use emulebb_core::{
+    DiscoveryRouteInterrupted, DiscoveryUrlPolicy, EmulebbCore, SERVER_MET_MAX_BYTES,
+};
+use tokio::sync::watch;
 
 use tracing::{info, warn};
 
@@ -14,8 +17,66 @@ pub(crate) const TRUSTED_NODES_DAT_URL: &str = "https://upd.emule-security.org/n
 
 const DISCOVERY_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub(crate) async fn initialize_discovery(
+    core: &EmulebbCore,
+    stop_generation: u64,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    initialize_with(core, stop_generation, shutdown, || async {
+        if let Err(error) = seed_empty_discovery(core).await {
+            if error.is::<DiscoveryRouteInterrupted>() {
+                return Err(error);
+            }
+            warn!(%error, "server discovery initialization unavailable");
+        }
+        if let Err(error) = seed_pending_kad(core).await {
+            if error.is::<DiscoveryRouteInterrupted>() {
+                return Err(error);
+            }
+            warn!(%error, "Kad discovery initialization unavailable; retrying next launch");
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn initialize_with<F, Fut>(
+    core: &EmulebbCore,
+    stop_generation: u64,
+    shutdown: &mut watch::Receiver<bool>,
+    mut seed: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let mut delay = Duration::ZERO;
+    loop {
+        if !super::wait_for_automatic_p2p_route(core, stop_generation, shutdown, delay).await {
+            return false;
+        }
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopping| *stopping) => return false,
+            () = core.wait_for_p2p_stop(stop_generation) => return false,
+            result = seed() => result,
+        };
+        match result {
+            Ok(()) => return true,
+            Err(error) if error.is::<DiscoveryRouteInterrupted>() => {
+                delay = super::P2P_ROUTE_RETRY_DELAY;
+                info!("discovery initialization waiting for route readmission");
+            }
+            Err(error) => {
+                warn!(%error, "discovery initialization deferred; retrying next launch");
+                return true;
+            }
+        }
+    }
+}
+
 /// Seeds discovery data only where the profile has no usable data already.
-pub(crate) async fn seed_empty_discovery(core: &EmulebbCore) -> Result<()> {
+async fn seed_empty_discovery(core: &EmulebbCore) -> Result<()> {
     seed_servers_with(core, |url| {
         core.fetch_p2p_discovery_bytes(
             url,
@@ -27,7 +88,7 @@ pub(crate) async fn seed_empty_discovery(core: &EmulebbCore) -> Result<()> {
     .await
 }
 
-pub(crate) async fn seed_pending_kad(core: &EmulebbCore) -> Result<()> {
+async fn seed_pending_kad(core: &EmulebbCore) -> Result<()> {
     seed_kad_with(core, || {
         core.initialize_kad_discovery_url(TRUSTED_NODES_DAT_URL)
     })
@@ -45,6 +106,7 @@ where
     match fetch().await {
         Ok(count) if count > 0 => info!(count, "Kad discovery initialized"),
         Ok(_) => info!("Kad discovery source admitted no contacts"),
+        Err(error) if error.is::<DiscoveryRouteInterrupted>() => return Err(error),
         Err(error) => warn!(%error, "Kad discovery import failed; retrying next launch"),
     }
     Ok(())
@@ -69,6 +131,7 @@ where
                 }
                 return Ok(());
             }
+            Err(error) if error.is::<DiscoveryRouteInterrupted>() => return Err(error),
             Err(error) => warn!(url, %error, "trusted server.met initialization failed"),
         }
     }
@@ -134,6 +197,16 @@ mod tests {
         data
     }
 
+    fn one_nodes_dat() -> Vec<u8> {
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[7; 16]);
+        bytes.extend_from_slice(&u32::from_be_bytes([192, 0, 2, 7]).to_le_bytes());
+        bytes.extend_from_slice(&4672u16.to_le_bytes());
+        bytes.extend_from_slice(&4662u16.to_le_bytes());
+        bytes.push(0);
+        bytes
+    }
+
     #[tokio::test]
     async fn pending_kad_retries_on_next_initialization_attempt_only() {
         let core = emulebb_core::EmulebbCore::new_in_memory(
@@ -147,13 +220,7 @@ mod tests {
         .await
         .unwrap();
         assert!(core.kad_discovery_pending().await.unwrap());
-        let mut bytes = 1u32.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&[7; 16]);
-        bytes.extend_from_slice(&u32::from_be_bytes([192, 0, 2, 7]).to_le_bytes());
-        bytes.extend_from_slice(&4672u16.to_le_bytes());
-        bytes.extend_from_slice(&4662u16.to_le_bytes());
-        bytes.push(0);
-        seed_kad_with(&core, || core.import_kad_nodes_bytes(bytes))
+        seed_kad_with(&core, || core.import_kad_nodes_bytes(one_nodes_dat()))
             .await
             .unwrap();
         assert!(!core.kad_discovery_pending().await.unwrap());
@@ -163,6 +230,66 @@ mod tests {
         .await
         .unwrap();
         core.drain_persistence().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn route_interruption_retries_only_pending_discovery_after_readmission() {
+        use std::cell::Cell;
+
+        for interrupted in [DiscoveryDomain::Servers, DiscoveryDomain::Kad] {
+            let metadata = MetadataStore::in_memory().unwrap();
+            let core = core_for_store(&metadata);
+            // The old fetch can report revocation after the current route is
+            // already ready. Only the typed error can distinguish that case.
+            let (_sender, mut shutdown) = watch::channel(false);
+            let server_fetches = Cell::new(0);
+            let kad_fetches = Cell::new(0);
+            let started = tokio::time::Instant::now();
+            assert!(
+                initialize_with(
+                    &core,
+                    core.initial_p2p_generation(),
+                    &mut shutdown,
+                    || async {
+                        seed_servers_with(&core, |url| {
+                            let fetches = &server_fetches;
+                            async move {
+                                assert_eq!(url, TRUSTED_SERVER_MET_URLS[0]);
+                                let attempt = fetches.get();
+                                fetches.set(attempt + 1);
+                                if interrupted == DiscoveryDomain::Servers && attempt < 2 {
+                                    return Err(DiscoveryRouteInterrupted::Revoked.into());
+                                }
+                                Ok(one_server_met())
+                            }
+                        })
+                        .await?;
+                        seed_kad_with(&core, || async {
+                            let attempt = kad_fetches.get();
+                            kad_fetches.set(attempt + 1);
+                            if interrupted == DiscoveryDomain::Kad && attempt < 2 {
+                                return Err(DiscoveryRouteInterrupted::Revoked.into());
+                            }
+                            core.import_kad_nodes_bytes(one_nodes_dat()).await
+                        })
+                        .await
+                    }
+                )
+                .await
+            );
+            assert!(started.elapsed() >= 2 * crate::P2P_ROUTE_RETRY_DELAY);
+            assert_eq!(
+                server_fetches.get(),
+                1 + 2 * usize::from(interrupted == DiscoveryDomain::Servers)
+            );
+            assert_eq!(
+                kad_fetches.get(),
+                1 + 2 * usize::from(interrupted == DiscoveryDomain::Kad)
+            );
+            assert_eq!(core.servers().await.len(), 1);
+            assert!(!core.kad_discovery_pending().await.unwrap());
+            core.drain_persistence().await.unwrap();
+        }
     }
 
     #[tokio::test]

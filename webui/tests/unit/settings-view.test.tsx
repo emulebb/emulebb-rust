@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/preact";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/preact";
 import { useState } from "preact/hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RestClient, RestError, type NatStatus, type NetworkStatus, type SettingsSnapshot, type VpnGuardStatus } from "../../src/api";
@@ -10,6 +10,7 @@ afterEach(() => vi.restoreAllMocks());
 
 function mount(initial = settingsFixture(), natStatus: NatStatus | null = null, vpnGuardStatus: VpnGuardStatus | null = null, networkStatus: NetworkStatus | null = null) {
   const client = new RestClient();
+  const session = new AbortController();
   let current = initial;
   const patch = vi.spyOn(client, "patchSettings").mockImplementation(async (edit) => {
     current = applySettingsFixture(current, edit);
@@ -21,11 +22,13 @@ function mount(initial = settingsFixture(), natStatus: NatStatus | null = null, 
     const [snapshot, setSnapshot] = useState(initial);
     return <SettingsView settings={snapshot} surface={settingsSurfaceFixture}
       networkStatus={networkStatus} natStatus={natStatus} ipFilterStatus={null} vpnGuardStatus={vpnGuardStatus} focusedSection={null}
-      client={client} run={async (operation) => { try { await operation(); } catch { /* Parent displays the same error. */ } }}
+      editorReadError="" statusReadErrors={{}} refreshNat={() => undefined} probeVpnGuard={() => undefined} reloadIpFilter={() => undefined}
+      client={client} sessionSignal={session.signal}
+      run={async (operation) => { try { await operation(); } catch { /* Parent displays the same error. */ } }}
       onSettingsSaved={(next) => { saved(next); setSnapshot(next); }} openSection={() => undefined} />;
   }
   render(<Host />);
-  return { patch, read, saved };
+  return { patch, read, saved, session };
 }
 const useCustom = (label: string) => fireEvent.click(screen.getByLabelText(`Use default for ${label}`));
 const fill = (label: string, value: string) => fireEvent.input(screen.getByLabelText(label, { exact: true }), { target: { value } });
@@ -81,7 +84,7 @@ describe("NAT status", () => {
 
 describe("canonical settings", () => {
   it("selects the stock client identity and shows it is pending restart", async () => {
-    const { patch } = mount();
+    const { patch, session } = mount();
     const identity = screen.getByLabelText("Client identity", { exact: true });
     expect(identity).toHaveDisplayValue("eMuleBB Rust");
     expect(identity).toBeDisabled();
@@ -90,21 +93,21 @@ describe("canonical settings", () => {
     save();
     await waitFor(() => expect(patch).toHaveBeenCalledWith({
       expectedRevision: "9007199254740993", set: { network: { wireIdentity: "stockEmule072a" } }
-    }));
+    }, session.signal));
     await waitFor(() => expect(screen.getByText("Saved changes require a daemon restart.")).toBeInTheDocument());
     expect(identity).toHaveDisplayValue("Stock eMule 0.72a");
     expect(screen.getByText("Running: eMuleBB Rust")).toBeInTheDocument();
-    expect(screen.getByLabelText("Nickname", { exact: true })).toHaveValue("https://emulebb.github.io");
+    expect(screen.getByLabelText("Nickname", { exact: true })).toHaveValue("https://emulebb.org");
   });
 
   it("resets a custom leaf and shows saved versus running state", async () => {
     const snapshot = settingsFixture();
     Object.assign(savedSetting(snapshot.data.saved, "storage.incomingDirectory"), { mode: "custom", value: "custom-incoming" });
     setSetting(snapshot.data.effective, "storage.incomingDirectory", "custom-incoming");
-    const { patch } = mount(snapshot);
+    const { patch, session } = mount(snapshot);
     useCustom("Incoming directory");
     save();
-    await waitFor(() => expect(patch).toHaveBeenCalledWith({ expectedRevision: "9007199254740993", reset: ["storage.incomingDirectory"] }));
+    await waitFor(() => expect(patch).toHaveBeenCalledWith({ expectedRevision: "9007199254740993", reset: ["storage.incomingDirectory"] }, session.signal));
     await waitFor(() => expect(screen.getByText("Saved changes require a daemon restart.")).toBeInTheDocument());
     expect(screen.getByText("Running: custom-incoming")).toBeInTheDocument();
     expect(screen.getByLabelText("Incoming directory", { exact: true })).toHaveValue("incoming");
@@ -112,22 +115,22 @@ describe("canonical settings", () => {
   });
 
   it("keeps nullable automatic selection distinct from a custom integer", async () => {
-    const { patch } = mount();
+    const { patch, session } = mount();
     useCustom("Max concurrent downloads");
     expect(screen.getByLabelText("Not set for Max concurrent downloads")).toBeChecked();
     fireEvent.click(screen.getByLabelText("Not set for Max concurrent downloads"));
     fill("Max concurrent downloads", "16");
     save();
-    await waitFor(() => expect(patch).toHaveBeenCalledWith({ expectedRevision: "9007199254740993", set: { transfers: { maxConcurrentDownloads: 16 } } }));
+    await waitFor(() => expect(patch).toHaveBeenCalledWith({ expectedRevision: "9007199254740993", set: { transfers: { maxConcurrentDownloads: 16 } } }, session.signal));
     await waitFor(() => expect(screen.getByLabelText("Use default for Max concurrent downloads")).toBeEnabled());
     useCustom("Max concurrent downloads");
     await waitFor(() => expect(screen.getByRole("button", { name: /^Save$/ })).toBeEnabled());
     save();
-    await waitFor(() => expect(patch).toHaveBeenLastCalledWith({ expectedRevision: "9007199254740994", reset: ["transfers.maxConcurrentDownloads"] }));
+    await waitFor(() => expect(patch).toHaveBeenLastCalledWith({ expectedRevision: "9007199254740994", reset: ["transfers.maxConcurrentDownloads"] }, session.signal));
   });
 
   it("validates metadata bounds and sends only the edited nested keys", async () => {
-    const { patch } = mount();
+    const { patch, session } = mount();
     useCustom("Servers · Keepalive minutes");
     fill("Servers · Keepalive minutes", "1441");
     expect(screen.getByRole("button", { name: /^Save$/ })).toBeDisabled();
@@ -137,7 +140,7 @@ describe("canonical settings", () => {
     fireEvent.click(screen.getByLabelText("Servers · Safe connect", { exact: true }));
     save();
     await waitFor(() => expect(patch).toHaveBeenCalledWith({ expectedRevision: "9007199254740993",
-      set: { network: { servers: { keepaliveMinutes: 20, safeConnect: true } } } }));
+      set: { network: { servers: { keepaliveMinutes: 20, safeConnect: true } } } }, session.signal));
   });
 
   it("retains edits on conflict and reloads only after an explicit discard", async () => {
@@ -151,7 +154,7 @@ describe("canonical settings", () => {
     expect(patch).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "Discard and reload" }));
     await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(screen.getByLabelText("Nickname", { exact: true })).toHaveValue("https://emulebb.github.io"));
+    await waitFor(() => expect(screen.getByLabelText("Nickname", { exact: true })).toHaveValue("https://emulebb.org"));
     expect(patch).toHaveBeenCalledTimes(1);
   });
 
@@ -173,6 +176,39 @@ describe("canonical settings", () => {
     await waitFor(() => expect(patch).toHaveBeenCalledTimes(1));
     complete(applySettingsFixture(settingsFixture(), { expectedRevision: "9007199254740993", set: { network: { nickname: "Sample Client" } } }));
     await waitFor(() => expect(screen.getByRole("button", { name: /^Save$/ })).toBeDisabled());
+  });
+
+  it.each(["PATCH", "GET"])("does not publish a late %s response from an ended Settings session", async (method) => {
+    const { patch, read, saved, session } = mount();
+    let complete!: (value: SettingsSnapshot) => void;
+    const held = new Promise<SettingsSnapshot>((resolve) => { complete = resolve; });
+    const nickname = screen.getByLabelText<HTMLInputElement>("Nickname", { exact: true });
+    let expectedNickname = nickname.value;
+    if (method === "PATCH") {
+      patch.mockReturnValueOnce(held);
+      expectedNickname = "Held draft";
+      useCustom("Nickname");
+      fill("Nickname", expectedNickname);
+      save();
+      expect(patch).toHaveBeenCalledExactlyOnceWith(
+        { expectedRevision: "9007199254740993", set: { network: { nickname: expectedNickname } } },
+        session.signal,
+      );
+    } else {
+      read.mockReturnValueOnce(held);
+      fireEvent.click(screen.getByRole("button", { name: /^Reload$/ }));
+      expect(read).toHaveBeenCalledExactlyOnceWith(session.signal);
+    }
+
+    await act(async () => {
+      session.abort();
+      complete(applySettingsFixture(settingsFixture(), {
+        expectedRevision: "9007199254740993", set: { network: { nickname: "Previous session" } },
+      }));
+      await held;
+    });
+    expect(saved).not.toHaveBeenCalled();
+    expect(nickname).toHaveValue(expectedNickname);
   });
 
   it("reports live application failure without claiming that saved values are running", () => {

@@ -1061,7 +1061,7 @@ mod tests {
 
         assert!(
             runtime
-                .remove_download_job(job.token.job_id, true)
+                .remove_download_job(job.token.job_id, true, None)
                 .await
                 .unwrap()
         );
@@ -1157,7 +1157,7 @@ mod tests {
         fs::write(&target, b"operator output").unwrap();
         assert!(
             runtime
-                .remove_download_job(job.token.job_id, false)
+                .remove_download_job(job.token.job_id, false, None)
                 .await
                 .unwrap()
         );
@@ -1344,7 +1344,12 @@ mod tests {
             .await
             .unwrap();
         let payload_path = runtime.payload_path(job.token.job_id).unwrap();
-        assert!(runtime.complete_download_job(job.token).await.unwrap());
+        assert!(
+            runtime
+                .complete_download_job(job.token, None)
+                .await
+                .unwrap()
+        );
         let before = runtime
             .metadata
             .download_job(job.token.job_id)

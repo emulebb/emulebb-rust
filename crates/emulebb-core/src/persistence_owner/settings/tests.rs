@@ -45,6 +45,63 @@ async fn invalid_whole_candidate_changes_neither_saved_document_nor_runtime() {
 }
 
 #[tokio::test]
+async fn loopback_dns_servers_are_rejected_before_publishing_settings() {
+    let core = core();
+    let saved = core.metadata_store.load_app_settings().unwrap();
+    let effective = core.effective_settings().await.unwrap();
+    let error = core
+        .update_settings(&patch(
+            "1",
+            json!({"network":{"hostnameLookup":{"dnsServers":["127.0.0.11:53"]}}}),
+        ))
+        .await
+        .err()
+        .unwrap();
+    let Some(SettingsMutationError::Invalid(SettingsError::Validation(issues))) =
+        error.downcast_ref::<SettingsMutationError>()
+    else {
+        panic!("unexpected settings error: {error}");
+    };
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].key.as_str(), "network.hostnameLookup.dnsServers");
+    assert_eq!(core.metadata_store.load_app_settings().unwrap(), saved);
+    assert_eq!(core.effective_settings().await.unwrap(), effective);
+}
+
+#[tokio::test]
+async fn hostname_lookup_settings_retire_active_resolution_generations() {
+    let core = core();
+    assert!(core.hostname_lookup_context().is_none());
+    core.update_settings(&patch(
+        "1",
+        json!({"network":{"hostnameLookup":{"enabled":true,"dnsServers":["192.0.2.53:53"]}}}),
+    ))
+    .await
+    .unwrap();
+    let first = core.hostname_lookup_context().unwrap();
+    assert_eq!(first.dns_servers[0], "192.0.2.53:53".parse().unwrap());
+
+    core.update_settings(&patch(
+        "2",
+        json!({"network":{"hostnameLookup":{"dnsServers":["198.51.100.53:53"]}}}),
+    ))
+    .await
+    .unwrap();
+    assert!(first.generation.is_cancelled());
+    let second = core.hostname_lookup_context().unwrap();
+    assert_eq!(second.dns_servers[0], "198.51.100.53:53".parse().unwrap());
+
+    core.update_settings(&patch(
+        "3",
+        json!({"network":{"hostnameLookup":{"enabled":false}}}),
+    ))
+    .await
+    .unwrap();
+    assert!(second.generation.is_cancelled());
+    assert!(core.hostname_lookup_context().is_none());
+}
+
+#[tokio::test]
 async fn concurrent_same_revision_writers_commit_only_one_whole_candidate() {
     let core = core();
     let a = patch(
@@ -134,6 +191,130 @@ async fn caller_disconnect_after_commit_cannot_abandon_runtime_publication() {
     );
     drop(read);
     wait_for_slots(&owner, 0).await;
+}
+
+#[cfg(feature = "persistence-qualification")]
+#[tokio::test]
+async fn unrelated_settings_patch_preserves_booked_download_pacing() {
+    let core = core();
+    let runtime = &core.ed2k_transfers;
+    let initial_rate = runtime.download_limit_bytes_per_sec().await;
+    assert!(initial_rate > 0);
+    assert_ne!(runtime.source_supplement_cap(), 15);
+    let now = std::time::Instant::now();
+    assert_eq!(
+        runtime
+            .qualification_download_pacing_delay(initial_rate, now)
+            .await,
+        Duration::ZERO
+    );
+
+    let unrelated = core
+        .update_settings(&patch("1", json!({"transfers":{"maxSourcesPerFile":20}})))
+        .await
+        .unwrap();
+    assert_eq!(
+        unrelated
+            .value()
+            .data()
+            .effective()
+            .transfers
+            .max_sources_per_file,
+        20
+    );
+    assert_eq!(runtime.source_supplement_cap(), 15);
+    assert_eq!(runtime.download_limit_bytes_per_sec().await, initial_rate);
+    assert_eq!(
+        runtime
+            .qualification_download_pacing_delay(initial_rate, now)
+            .await,
+        Duration::from_secs(1)
+    );
+    drop(unrelated);
+
+    let new_rate = 1024;
+    assert_ne!(initial_rate, new_rate);
+    let changed = core
+        .update_settings(&patch(
+            "2",
+            json!({"transfers":{"downloadLimitBytesPerSecond":new_rate}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        changed
+            .value()
+            .data()
+            .effective()
+            .transfers
+            .download_limit_bytes_per_second,
+        new_rate
+    );
+    assert_eq!(runtime.download_limit_bytes_per_sec().await, new_rate);
+    assert_eq!(
+        runtime
+            .qualification_download_pacing_delay(new_rate * 2, now)
+            .await,
+        Duration::ZERO
+    );
+    assert_eq!(
+        runtime
+            .qualification_download_pacing_delay(new_rate, now)
+            .await,
+        Duration::from_secs(2)
+    );
+}
+
+#[tokio::test]
+async fn live_source_limit_updates_the_active_supplementation_cap() {
+    use crate::ed2k_sources::{
+        should_query_kad_source_supplement, should_query_server_udp_source_supplement,
+    };
+
+    let core = core();
+    assert_eq!(core.ed2k_transfers.source_supplement_cap(), 100);
+
+    drop(
+        core.update_settings(&patch("1", json!({"transfers":{"maxSourcesPerFile":20}})))
+            .await
+            .unwrap(),
+    );
+    let read = core.settings().await.unwrap();
+    let values = read.value().data();
+    assert_eq!(values.saved().values().transfers.max_sources_per_file, 20);
+    assert_eq!(values.effective().transfers.max_sources_per_file, 20);
+    assert!(values.application().pending_restart().is_empty());
+
+    let cap = core.ed2k_transfers.source_supplement_cap();
+    assert_eq!(cap, 15);
+    assert!(should_query_server_udp_source_supplement(14, cap));
+    assert!(should_query_kad_source_supplement(14, cap));
+    assert!(!should_query_server_udp_source_supplement(15, cap));
+    assert!(!should_query_kad_source_supplement(15, cap));
+}
+
+#[tokio::test]
+async fn live_upload_credit_policy_matches_saved_and_effective_settings() {
+    let core = core();
+    let patch = patch(
+        "1",
+        json!({"transfers":{"upload":{"creditSystemEnabled":false}}}),
+    );
+    drop(core.update_settings(&patch).await.unwrap());
+    let read = core.settings().await.unwrap();
+    let values = read.value().data();
+    assert!(
+        !values
+            .saved()
+            .values()
+            .transfers
+            .upload
+            .credit_system_enabled
+    );
+    assert!(!values.effective().transfers.upload.credit_system_enabled);
+    assert!(values.application().pending_restart().is_empty());
+    let policy = core.ed2k_transfers.upload_queue_policy_snapshot().await;
+    assert!(!policy.credit_system_enabled);
 }
 
 #[tokio::test]

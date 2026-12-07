@@ -22,6 +22,34 @@ fn remove_store_files(path: &std::path::Path) {
     fs::remove_file(path.with_extension("sqlite-shm")).ok();
 }
 
+fn native_path_row_id(store: &MetadataStore, path: &Path) -> Option<i64> {
+    store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM local_paths WHERE platform=?1 AND native_path=?2",
+            params![
+                NativePath::platform(),
+                NativePath::from(path).storage_bytes()
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+fn persisted_job_outcome(store: &MetadataStore, id: JobId) -> String {
+    store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT outcome FROM download_job_outcomes WHERE job_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 fn completed_download_manifest(store: &MetadataStore) -> MetadataTransferManifest {
     MetadataTransferManifest {
         token: store
@@ -357,7 +385,7 @@ fn recovery_settlement_rejects_changed_generation_and_journal_snapshot() {
         .unwrap();
     assert!(
         store
-            .reserve_delivery_output(manifest.token, &target, attempt)
+            .reserve_fixture_delivery_output(manifest.token, &target, attempt)
             .unwrap()
     );
     let reservation = store
@@ -499,7 +527,7 @@ fn live_journal_callbacks_cannot_advance_or_release_after_stop() {
     );
     assert!(
         store
-            .reserve_delivery_output(resumed.token, &target, attempt)
+            .reserve_fixture_delivery_output(resumed.token, &target, attempt)
             .unwrap()
     );
     let reservation = store
@@ -519,7 +547,7 @@ fn live_journal_callbacks_cannot_advance_or_release_after_stop() {
     );
     assert!(
         !store
-            .publish_reserved_delivery_attempt(resumed.token, attempt, &proof)
+            .publish_reserved_delivery_attempt(resumed.token, &reservation, &proof)
             .unwrap()
             .is_some()
     );
@@ -575,7 +603,12 @@ fn retirement_creation_is_generation_fenced_and_pending_authority_blocks_job_del
     manifest.delivered_path = Some(std::env::temp_dir().join("retirement-generation.bin"));
     store.upsert_transfer_manifest(&manifest).unwrap();
     assert!(store.stop_download_job(manifest.token).unwrap());
-    assert!(!store.request_transfer_retirement(manifest.token).unwrap());
+    assert!(
+        !store
+            .request_transfer_retirement(manifest.token)
+            .unwrap()
+            .accepted()
+    );
     assert!(
         !store
             .transfer_retirement_pending(manifest.token.job_id)
@@ -586,11 +619,17 @@ fn retirement_creation_is_generation_fenced_and_pending_authority_blocks_job_del
         .start_download_job(stopped.token, &std::env::temp_dir())
         .unwrap()
         .unwrap();
-    assert!(store.request_transfer_retirement(resumed.token).unwrap());
+    assert!(
+        store
+            .request_transfer_retirement(resumed.token)
+            .unwrap()
+            .accepted()
+    );
     assert!(
         store
             .request_transfer_deletion(resumed.token.job_id)
             .unwrap()
+            .accepted()
     );
     assert!(
         store
@@ -627,6 +666,80 @@ fn retirement_creation_is_generation_fenced_and_pending_authority_blocks_job_del
 }
 
 #[test]
+fn retirement_reclaims_only_an_unreferenced_target_path_and_keeps_job_outcome() {
+    for target_has_owner in [false, true] {
+        let store = MetadataStore::in_memory().unwrap();
+        let temp = std::env::temp_dir().join("isolated-retirement-paths");
+        let job = completed_download_manifest(&store).token;
+        let storage = store
+            .start_download_job(job, &temp)
+            .unwrap()
+            .unwrap()
+            .storage
+            .unwrap();
+        assert!(store.remove_download_job(job.job_id).unwrap());
+        let journal = store.download_job_retirement(job.job_id).unwrap().unwrap();
+        assert_eq!(journal.source_path.as_ref(), Some(&storage.path));
+        let target = journal.target_path.unwrap();
+        let path_id = |path: &Path| native_path_row_id(&store, path);
+        let target_id = path_id(&target).unwrap();
+        let category = target_has_owner.then(|| {
+            store
+                .create_category("Other", Some(target.to_str().unwrap()), None, "", &temp)
+                .unwrap()
+        });
+        if !target_has_owner {
+            store
+                .connection()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_retired_path_delete BEFORE DELETE ON local_paths
+                 BEGIN SELECT RAISE(ABORT, 'injected storage metadata failure'); END;",
+                )
+                .unwrap();
+            assert!(store.finalize_transfer_retirement(job.job_id).is_err());
+            let pending = store.download_job_retirement(job.job_id).unwrap().unwrap();
+            assert_eq!(pending.target_path.as_ref(), Some(&target));
+            assert_eq!(path_id(&target), Some(target_id));
+            store
+                .connection()
+                .unwrap()
+                .execute_batch("DROP TRIGGER fail_retired_path_delete")
+                .unwrap();
+        }
+
+        assert!(store.finalize_transfer_retirement(job.job_id).unwrap());
+        assert!(!store.finalize_transfer_retirement(job.job_id).unwrap());
+        assert_eq!(path_id(&target), target_has_owner.then_some(target_id));
+        assert!(path_id(&storage.path).is_some());
+        assert!(path_id(&temp).is_some());
+        if !target_has_owner {
+            let other = temp.join("scan-failure.bin");
+            store
+                .upsert_shared_source_failure(&other, 16, None, "fixture")
+                .unwrap();
+            assert_eq!(path_id(&other), Some(target_id));
+            assert!(!store.clear_shared_source_failure(&target).unwrap());
+            assert_eq!(
+                store.shared_source_failures().unwrap()[0].source_path,
+                other
+            );
+        }
+        assert_eq!(
+            store.load_categories().unwrap(),
+            category.into_iter().collect::<Vec<_>>()
+        );
+        let cleanup = store
+            .removed_download_cleanup_snapshot(job.job_id)
+            .unwrap()
+            .unwrap();
+        assert!(store.finalize_removed_download_job(cleanup.token).unwrap());
+        assert!(store.download_job(job.job_id).unwrap().is_none());
+        assert_eq!(persisted_job_outcome(&store, job.job_id), "cancelled");
+    }
+}
+
+#[test]
 fn publication_collapses_history_and_preserves_current_partial_claim_size() {
     let mut store = MetadataStore::in_memory().unwrap();
     for _ in 0..2 {
@@ -641,7 +754,12 @@ fn publication_collapses_history_and_preserves_current_partial_claim_size() {
                 .join(format!("{}.bin", manifest.token.job_id)),
         );
         store.upsert_transfer_manifest(&manifest).unwrap();
-        assert!(store.request_transfer_retirement(manifest.token).unwrap());
+        assert!(
+            store
+                .request_transfer_retirement(manifest.token)
+                .unwrap()
+                .accepted()
+        );
         assert!(
             store
                 .finalize_transfer_retirement(manifest.token.job_id)
@@ -722,6 +840,95 @@ fn publication_collapses_history_and_preserves_current_partial_claim_size() {
             .file_size,
         73
     );
+}
+
+#[test]
+fn retained_delivery_destinations_charge_once_and_survive_until_last_journal_settles() {
+    let store = MetadataStore::in_memory().unwrap();
+    let destination = std::env::temp_dir().join("retained-delivery-destination");
+    let mut attempts = Vec::new();
+    for number in 0_u128..1025 {
+        let job = store
+            .admit_download_job(&crate::DownloadJobRequest {
+                file_hash: hex::encode((number + 1).to_be_bytes()),
+                display_name: format!("{number}.bin"),
+                expected_size_bytes: Some(16),
+                category_id: None,
+                intent: crate::DownloadIntent::Started,
+                piece_size: 16,
+            })
+            .unwrap()
+            .job;
+        let mut manifest = store
+            .download_job_manifest(job.token.job_id)
+            .unwrap()
+            .unwrap();
+        manifest.completed = true;
+        store.upsert_transfer_manifest(&manifest).unwrap();
+        let attempt_id = Uuid::new_v4();
+        let attempt = store
+            .begin_transfer_delivery_attempt(
+                job.token,
+                attempt_id,
+                &destination.join(format!("{number}.bin")),
+                &destination.join(format!(".emulebb-delivery-{attempt_id}.tmp")),
+            )
+            .unwrap();
+        attempts.push((job.token, attempt));
+    }
+    let destination_id = native_path_row_id(&store, &destination).unwrap();
+    assert_eq!(
+        store.table_count("download_delivery_attempts").unwrap(),
+        1025
+    );
+    assert_eq!(
+        store.storage_inventory().unwrap().incoming,
+        [destination.clone()]
+    );
+
+    // Narrow the cohort to two real journals before exercising their exact
+    // settlement authority and last-owner cleanup.
+    let [(first_token, first), (last_token, last), ..] = attempts.as_slice() else {
+        unreachable!("delivery attempt cohort is populated");
+    };
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "DELETE FROM download_delivery_attempts WHERE job_id NOT IN (?1,?2)",
+            params![first_token.job_id, last_token.job_id],
+        )
+        .unwrap();
+    let mut wrong = first.clone();
+    wrong.attempt_id = Uuid::new_v4();
+    assert!(
+        !store
+            .settle_recovered_delivery_attempt(*first_token, &wrong)
+            .unwrap()
+    );
+    assert_eq!(store.table_count("download_delivery_attempts").unwrap(), 2);
+    assert!(
+        store
+            .settle_recovered_delivery_attempt(*first_token, first)
+            .unwrap()
+    );
+    assert_eq!(
+        native_path_row_id(&store, &destination),
+        Some(destination_id)
+    );
+    assert_eq!(
+        store.storage_inventory().unwrap().incoming,
+        [destination.clone()]
+    );
+    assert!(
+        store
+            .settle_recovered_delivery_attempt(*last_token, last)
+            .unwrap()
+    );
+    assert_eq!(native_path_row_id(&store, &destination), None);
+    assert!(store.storage_inventory().unwrap().incoming.is_empty());
+    assert!(native_path_row_id(&store, &first.target_path).is_some());
+    assert!(native_path_row_id(&store, &last.target_path).is_some());
 }
 
 #[test]
@@ -924,7 +1131,14 @@ fn terminal_job_survives_retirement_and_old_callbacks_cannot_touch_redownload() 
         ich_corrupted: false,
     }];
     store.upsert_transfer_manifest(&manifest).unwrap();
-    assert!(store.request_transfer_retirement(manifest.token).unwrap());
+    assert_eq!(
+        store.request_transfer_retirement(manifest.token).unwrap(),
+        crate::TransferRetirementRequestOutcome::Finalized
+    );
+    assert_eq!(
+        store.request_transfer_retirement(manifest.token).unwrap(),
+        crate::TransferRetirementRequestOutcome::AlreadyFinalized
+    );
     let completed = store.download_job(manifest.token.job_id).unwrap().unwrap();
     assert!(completed.finalized_at_s.is_some());
     assert_eq!(completed.checkpointed_bytes, 16);
@@ -2159,11 +2373,15 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
     store.upsert_transfer_manifest(&manifest).unwrap();
 
     let attempt_id = Uuid::new_v4();
-    let target_path = std::env::temp_dir().join("Delivery.Attempt.bin");
-    let staging_path = std::env::temp_dir().join(format!(".emulebb-delivery-{attempt_id}.tmp"));
+    let destination = std::env::temp_dir().join("delivery-attempt-roundtrip");
+    let target_path = destination.join("Delivery.Attempt.bin");
+    let staging_path = destination.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
     let prepared = store
         .begin_transfer_delivery_attempt(manifest.token, attempt_id, &target_path, &staging_path)
         .unwrap();
+    let target_id = native_path_row_id(&store, &target_path).unwrap();
+    let staging_id = native_path_row_id(&store, &staging_path).unwrap();
+    let destination_id = native_path_row_id(&store, &destination).unwrap();
     assert_eq!(prepared.file_hash, hash);
     assert_eq!(prepared.attempt_id, attempt_id);
     assert_eq!(
@@ -2303,6 +2521,22 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
         delivered_manifest.expected_size_bytes.unwrap(),
         92,
     ));
+    let rejected: Result<()> = store
+        .upsert_transfer_manifest_reconciled(&delivered_manifest, |_| {
+            anyhow::bail!("synthetic delivery projection failure")
+        });
+    assert!(rejected.is_err());
+    assert_eq!(native_path_row_id(&store, &staging_path), Some(staging_id));
+    assert_eq!(
+        native_path_row_id(&store, &destination),
+        Some(destination_id)
+    );
+    assert_eq!(
+        store
+            .download_job_delivery_attempt(manifest.token.job_id)
+            .unwrap(),
+        Some(published)
+    );
     store.upsert_transfer_manifest(&delivered_manifest).unwrap();
     assert!(
         store
@@ -2310,6 +2544,13 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
             .unwrap()
             .is_none(),
         "delivered manifest commit must atomically clear its attempt"
+    );
+    assert_eq!(native_path_row_id(&store, &staging_path), None);
+    assert_eq!(native_path_row_id(&store, &destination), None);
+    assert_eq!(native_path_row_id(&store, &target_path), Some(target_id));
+    assert_eq!(
+        persisted_job_outcome(&store, manifest.token.job_id),
+        "completed"
     );
 
     let mut pending_manifest = delivered_manifest;
@@ -2326,6 +2567,9 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
     let prepared = store
         .begin_transfer_delivery_attempt(manifest.token, attempt_id, &target_path, &staging_path)
         .unwrap();
+    let target_id = native_path_row_id(&store, &target_path).unwrap();
+    let staging_id = native_path_row_id(&store, &staging_path).unwrap();
+    let destination_id = native_path_row_id(&store, &destination).unwrap();
     assert_eq!(
         prepared.phase,
         MetadataTransferDeliveryAttemptPhase::Prepared
@@ -2338,11 +2582,20 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
             .settle_recovered_delivery_attempt(manifest.token, &wrong_attempt)
             .unwrap()
     );
+    assert_eq!(native_path_row_id(&store, &staging_path), Some(staging_id));
+    assert_eq!(
+        native_path_row_id(&store, &destination),
+        Some(destination_id)
+    );
     assert!(
         store
             .settle_recovered_delivery_attempt(manifest.token, &prepared)
             .unwrap()
     );
+    assert_eq!(native_path_row_id(&store, &staging_path), None);
+    assert_eq!(native_path_row_id(&store, &destination), None);
+    assert_eq!(native_path_row_id(&store, &target_path), Some(target_id));
+    assert_eq!(store.table_count("download_job_outcomes").unwrap(), 0);
     assert!(
         store
             .download_job_delivery_attempt(manifest.token.job_id)
@@ -2378,6 +2631,7 @@ fn delivery_attempt_requires_an_authoritative_pending_download() {
         store
             .request_transfer_deletion(manifest.token.job_id)
             .unwrap()
+            .accepted()
     );
     // Simulate completed exact internal cleanup while independent output
     // authority remains. It alone must prevent physical owner-row deletion.
@@ -2633,11 +2887,13 @@ fn destructive_deletion_intent_is_idempotent_and_required_for_finalization() {
         store
             .request_transfer_deletion(manifest.token.job_id)
             .unwrap()
+            .accepted()
     );
     assert!(
         store
             .request_transfer_deletion(manifest.token.job_id)
             .unwrap()
+            .accepted()
     );
     assert_eq!(
         store
@@ -2772,6 +3028,7 @@ fn destructive_deletion_intent_is_idempotent_and_required_for_finalization() {
         store
             .request_transfer_deletion(manifest.token.job_id)
             .unwrap()
+            .accepted()
     );
     let timestamps = store
         .connection()
@@ -2841,15 +3098,23 @@ fn deletion_intent_never_adopts_a_later_transfer_directory() {
     let manifest = completed_pending_download_manifest(&store);
     store.upsert_transfer_manifest(&manifest).unwrap();
 
-    assert!(
+    assert_eq!(
         store
             .request_transfer_deletion(manifest.token.job_id)
-            .unwrap()
+            .unwrap(),
+        crate::TransferDeletionRequestOutcome::NewlyRemoved
     );
-    assert!(
+    assert_eq!(
         store
             .request_transfer_deletion(manifest.token.job_id)
-            .unwrap()
+            .unwrap(),
+        crate::TransferDeletionRequestOutcome::AlreadyRemoved
+    );
+    assert_eq!(
+        store
+            .request_transfer_deletion(JobId::new(i64::MAX).unwrap())
+            .unwrap(),
+        crate::TransferDeletionRequestOutcome::Ineligible
     );
     assert_eq!(
         store
@@ -2875,6 +3140,7 @@ fn deletion_tombstone_roundtrips_and_transitions_idempotently() {
         store
             .request_transfer_deletion(manifest.token.job_id)
             .unwrap()
+            .accepted()
     );
     // Simulate completed exact internal cleanup while independent output
     // authority remains. It alone must prevent physical owner-row deletion.
@@ -2898,6 +3164,8 @@ fn deletion_tombstone_roundtrips_and_transitions_idempotently() {
             &source_fingerprint,
         )
         .unwrap();
+    let original_id = native_path_row_id(&store, &original_path).unwrap();
+    let abandoned_path_id = native_path_row_id(&store, &abandoned_path).unwrap();
     assert_eq!(
         prepared.phase,
         MetadataTransferDeletionTombstonePhase::Prepared
@@ -2920,10 +3188,39 @@ fn deletion_tombstone_roundtrips_and_transitions_idempotently() {
             .settle_recovered_output_tombstone(cleanup_token, &changed_prepared)
             .unwrap()
     );
+    assert_eq!(
+        native_path_row_id(&store, &abandoned_path),
+        Some(abandoned_path_id)
+    );
     assert!(
         store
             .settle_recovered_output_tombstone(cleanup_token, &prepared)
             .unwrap()
+    );
+    assert_eq!(native_path_row_id(&store, &abandoned_path), None);
+    assert_eq!(
+        native_path_row_id(&store, &original_path),
+        Some(original_id)
+    );
+
+    store
+        .begin_transfer_deletion_tombstone(
+            manifest.token.job_id,
+            abandoned_id,
+            &original_path,
+            &abandoned_path,
+            &source_fingerprint,
+        )
+        .unwrap();
+    assert!(
+        store
+            .clear_prepared_transfer_deletion_tombstone(manifest.token.job_id, abandoned_id)
+            .unwrap()
+    );
+    assert_eq!(native_path_row_id(&store, &abandoned_path), None);
+    assert_eq!(
+        native_path_row_id(&store, &original_path),
+        Some(original_id)
     );
 
     let tombstone_id = Uuid::new_v4();
@@ -3054,11 +3351,13 @@ fn deletion_tombstone_roundtrips_and_transitions_idempotently() {
             .unwrap()
             .is_some()
     );
+    assert!(native_path_row_id(&store, &tombstone_path).is_some());
     assert!(
         store
             .settle_recovered_output_tombstone(recovery_token, &moved)
             .unwrap()
     );
+    assert_eq!(native_path_row_id(&store, &tombstone_path), None);
     if store
         .transfer_retirement_pending(manifest.token.job_id)
         .unwrap()
@@ -3080,6 +3379,14 @@ fn deletion_tombstone_roundtrips_and_transitions_idempotently() {
             .unwrap()
             .is_none()
     );
+    assert_eq!(
+        native_path_row_id(&store, &original_path),
+        Some(original_id)
+    );
+    assert_eq!(
+        persisted_job_outcome(&store, manifest.token.job_id),
+        "completed"
+    );
 }
 
 #[test]
@@ -3097,6 +3404,7 @@ fn deletion_tombstone_requires_owned_delivered_output() {
         store
             .request_transfer_deletion(manifest.token.job_id)
             .unwrap()
+            .accepted()
     );
     let tombstone_id = Uuid::new_v4();
     let tombstone_path = original_path
@@ -3241,7 +3549,7 @@ fn deleting_last_job_preserves_known_file_knowledge_and_search_links() {
                     media_length_seconds: 0,
                     media_bitrate_kbps: 0,
                     media_codec: String::new(),
-                    rating: 0,
+                    rating: None,
                     aich_hash: String::new(),
                     complete: false,
                     directory: String::new(),
@@ -3377,7 +3685,12 @@ fn delivered_verification_refresh_is_exact_unowned_and_preserves_terminal_histor
     manifest.source_fingerprint = Some(original.clone());
     store.upsert_transfer_manifest(&manifest).unwrap();
     register_shared_test_job(&store, manifest.token.job_id);
-    assert!(store.request_transfer_retirement(manifest.token).unwrap());
+    assert!(
+        store
+            .request_transfer_retirement(manifest.token)
+            .unwrap()
+            .accepted()
+    );
     let completed = store.download_job(manifest.token.job_id).unwrap().unwrap();
     let mut timestamp_only = original.clone();
     timestamp_only.modified = fingerprint(16, 92).modified;
@@ -3589,7 +3902,12 @@ fn delivered_before_retirement_survives_reopen_without_becoming_pending() {
         manifest
     );
     register_shared_test_job(&store, manifest.token.job_id);
-    assert!(store.request_transfer_retirement(manifest.token).unwrap());
+    assert!(
+        store
+            .request_transfer_retirement(manifest.token)
+            .unwrap()
+            .accepted()
+    );
     assert!(
         store
             .pending_delivery_jobs_after(None, 256)

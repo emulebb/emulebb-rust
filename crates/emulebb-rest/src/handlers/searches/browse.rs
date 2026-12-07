@@ -7,6 +7,7 @@ use crate::ErrorCode;
 use axum::response::Response;
 use emulebb_metadata::{
     MetadataSearchResultSort as Sort, MetadataSearchResultsQuery, MetadataSearchSortOrder as Order,
+    MetadataSortedSearchResults,
 };
 use serde::Deserialize;
 
@@ -59,12 +60,11 @@ pub(crate) async fn searches(State(state): State<RestState>, RawQuery(raw): RawQ
             } else {
                 None
             };
-            let values = page
-                .items
-                .iter()
-                .map(|row| search_header_response(row, None))
-                .collect::<Vec<_>>();
-            resource::page(values, cursor, page.has_more)
+            let values = ProjectedRows::new(&page.items, |row| search_header_response(row, None));
+            resource::library_reply_json(
+                &reply,
+                &resource::page_document(values, cursor, page.has_more, None),
+            )
         }
         Err(error) => super::super::persistence::persistence_error(error),
     }
@@ -76,10 +76,13 @@ pub(crate) async fn search(State(state): State<RestState>, Path(id): Path<String
     };
     match state.core.search_header(key).await {
         Ok(reply) => match reply.value() {
-            Some(header) => resource::item(
-                StatusCode::OK,
-                search_header_response(header, state.core.search_progress(&id).await.as_ref()),
-            ),
+            Some(header) => {
+                let progress = state.core.search_progress(&id).await;
+                resource::library_reply_json(
+                    &reply,
+                    &resource::item_document(search_header_response(header, progress.as_ref())),
+                )
+            }
             None => missing(),
         },
         Err(error) => super::super::persistence::persistence_error(error),
@@ -134,8 +137,17 @@ pub(crate) async fn search_results(
         .await
     {
         Ok(reply) => {
-            let Some(page) = reply.value() else {
-                return missing();
+            let page = match reply.value() {
+                MetadataSortedSearchResults::Page(page) => page,
+                MetadataSortedSearchResults::MissingSession => return missing(),
+                MetadataSortedSearchResults::MissingAnchor => {
+                    return api_error(
+                        StatusCode::CONFLICT,
+                        ErrorCode::CursorExpired,
+                        "search results cursor expired; refresh from the first page",
+                    )
+                    .into_response();
+                }
             };
             let cursor = if page.has_more {
                 page.items
@@ -144,12 +156,12 @@ pub(crate) async fn search_results(
             } else {
                 None
             };
-            let values = page
-                .items
-                .iter()
-                .map(|row| search_summary_response(session, row))
-                .collect::<Vec<_>>();
-            resource::page(values, cursor, page.has_more)
+            let values =
+                ProjectedRows::new(&page.items, |row| search_summary_response(session, row));
+            resource::library_reply_json(
+                &reply,
+                &resource::page_document(values, cursor, page.has_more, None),
+            )
         }
         Err(error) => super::super::persistence::persistence_error(error),
     }
@@ -165,7 +177,10 @@ pub(crate) async fn search_result(
         };
     match state.core.search_result_header(session, claim).await {
         Ok(reply) => match reply.value() {
-            Some(row) => resource::item(StatusCode::OK, search_summary_response(session, row)),
+            Some(row) => resource::library_reply_json(
+                &reply,
+                &resource::item_document(search_summary_response(session, row)),
+            ),
             None => missing(),
         },
         Err(error) => super::super::persistence::persistence_error(error),

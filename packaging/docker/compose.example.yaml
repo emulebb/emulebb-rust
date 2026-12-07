@@ -1,0 +1,19 @@
+name: emulebb-rust
+services:
+  emulebb-rust:
+    image: ${EMULEBB_IMAGE:?set to the qualified Debian OCI index reference}
+    environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      TZ: "${TZ:-UTC}"
+    ports:
+      - "${EMULEBB_WEBUI_BIND:-127.0.0.1}:20017:20017/tcp"
+      - "${EMULEBB_PEER_BIND:-0.0.0.0}:20019:20019/tcp"
+      - "${EMULEBB_PEER_BIND:-0.0.0.0}:20020:20020/udp"
+    volumes:
+      - emulebb-rust-config:/config
+      - emulebb-rust-data:/data
+    restart: unless-stopped
+volumes:
+  emulebb-rust-config:
+  emulebb-rust-data:

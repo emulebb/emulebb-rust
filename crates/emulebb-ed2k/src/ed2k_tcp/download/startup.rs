@@ -12,8 +12,8 @@ use crate::ed2k_transfer::{Ed2kSourceHint, Ed2kTransferRuntime, new_transfer_job
 
 use super::super::{
     Ed2kEstablishedPeerContext, Ed2kHelloIdentity, Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher,
-    Ed2kPeerUploadContext, Ed2kSecureIdent, Ed2kTransport, PeerUploadFacet,
-    dump_ed2k_tcp_download_meta, encode_hello_request_with_share_policy,
+    Ed2kPeerUploadContext, Ed2kSecureIdent, Ed2kTransport, PeerHelloUdpReachability,
+    PeerUploadFacet, dump_ed2k_tcp_download_meta, encode_hello_request_with_share_policy,
 };
 use super::session::{
     DownloadConnectionState, DownloadSessionOptions, Ed2kPeerDownloadOutcome,
@@ -47,6 +47,7 @@ pub struct Ed2kPeerDownloadOptions<'a> {
     pub egress_route: crate::networking::EgressRoute,
     pub peer: &'a Ed2kFoundSource,
     pub hello_identity: Ed2kHelloIdentity,
+    pub hello_udp_reachability: Option<PeerHelloUdpReachability>,
     pub secure_ident: &'a Arc<Ed2kSecureIdent>,
     pub transfer_runtime: &'a Ed2kTransferRuntime,
     pub display_name: String,
@@ -138,6 +139,7 @@ pub async fn download_files_from_peer(
         egress_route,
         peer,
         hello_identity,
+        hello_udp_reachability,
         secure_ident,
         transfer_runtime,
         display_name,
@@ -201,7 +203,8 @@ pub async fn download_files_from_peer(
             transport,
             peer_addr,
             Ed2kPeerConnectionOrigin::OutboundEstablished,
-        );
+        )
+        .with_hello_udp_reachability(hello_udp_reachability);
         let mut upload_facet = PeerUploadFacet::new(peer_addr);
         let _peer_connection_guard = transfer_runtime.register_peer_connection(peer_addr.ip());
         dump_ed2k_tcp_download_meta(peer_addr, Some(transport.mode), "connect_ready", || {
@@ -212,8 +215,9 @@ pub async fn download_files_from_peer(
         // half-open to established (eMule `m_nHalfOpen` decrement on OnConnect),
         // freeing the half-open budget for the next pending source connect.
         transfer_runtime.mark_connection_established();
+        let wire_identity = transport.current_hello_identity(&hello_identity).await;
         let hello = encode_hello_request_with_share_policy(
-            &hello_identity,
+            &wire_identity,
             !transfer_runtime.advertises_shared_files(),
         );
         transport

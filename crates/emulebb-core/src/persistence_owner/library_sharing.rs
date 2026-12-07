@@ -1,7 +1,11 @@
 //! Bulk sharing uses the existing coordinator and retained native mutation owner.
 use super::*;
 use crate::library_policy::RESULT_BYTES;
-use crate::{LibraryFileChange, LibraryReply, LibrarySharingOutcome, LibrarySharingRequest};
+use crate::library_sharing::SHARING_WIRE_BYTES;
+use crate::{
+    LibraryFileChange, LibraryReply, LibrarySharingOutcome, LibrarySharingReply,
+    LibrarySharingRequest,
+};
 use emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime;
 
 pub(super) struct SharingCommand {
@@ -9,16 +13,18 @@ pub(super) struct SharingCommand {
     runtime: Arc<Ed2kTransferRuntime>,
 }
 
+const REPLY_BYTES: usize = RESULT_BYTES + SHARING_WIRE_BYTES;
+
 impl PersistenceOwner {
     pub(crate) async fn library_sharing(
         &self,
         request: &LibrarySharingRequest,
         runtime: impl FnOnce() -> Arc<Ed2kTransferRuntime>,
-    ) -> Result<LibraryReply<Vec<LibrarySharingOutcome>>, PersistenceError> {
+    ) -> Result<LibrarySharingReply, PersistenceError> {
         let charge = request
             .payload_bytes()
             .and_then(|bytes| bytes.checked_mul(4))
-            .and_then(|bytes| bytes.checked_add(FIXED_CHARGE + RESULT_BYTES))
+            .and_then(|bytes| bytes.checked_add(FIXED_CHARGE + REPLY_BYTES))
             .ok_or(PersistenceError::TooLarge)?;
         match self
             .submit_reserved(charge, || {
@@ -44,7 +50,7 @@ pub(super) async fn process(
     else {
         unreachable!()
     };
-    let lease = request.permit.transfer_bytes(RESULT_BYTES)?;
+    let lease = request.permit.transfer_bytes(REPLY_BYTES)?;
     #[cfg(test)]
     let gate = publication_gate.lock().unwrap().clone();
     #[cfg(test)]
@@ -53,7 +59,15 @@ pub(super) async fn process(
         gate.release.notified().await;
     }
     let mut results = Vec::with_capacity(command.request.hashes.len());
+    let mut commit_uncertain = false;
     for hash in command.request.hashes {
+        if commit_uncertain {
+            results.push(LibrarySharingOutcome {
+                hash,
+                outcome: Err(PersistenceError::Closing),
+            });
+            continue;
+        }
         let value = hash.parse().expect("validated library hash selection");
         let outcome = match command
             .runtime
@@ -73,12 +87,15 @@ pub(super) async fn process(
                     }))
             }
         };
+        commit_uncertain = matches!(&outcome, Err(PersistenceError::CommitUnknown));
         results.push(LibrarySharingOutcome { hash, outcome });
     }
-    Ok(Response::LibrarySharing(LibraryReply {
-        value: results,
-        lease,
-    }))
+    Ok(Response::LibrarySharing(LibrarySharingReply(
+        LibraryReply {
+            value: results,
+            lease,
+        },
+    )))
 }
 
 #[cfg(test)]

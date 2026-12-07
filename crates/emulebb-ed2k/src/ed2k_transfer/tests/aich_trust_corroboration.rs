@@ -837,7 +837,7 @@ async fn deleting_transfer_releases_its_bounded_votes() {
     );
     assert!(
         runtime
-            .remove_download_job(file_hash.token.job_id, false)
+            .remove_download_job(file_hash.token.job_id, false, None)
             .await
             .unwrap()
     );

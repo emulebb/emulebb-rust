@@ -179,6 +179,8 @@ pub struct Ed2kRuntimeConfig {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Ed2kUploadQueueRuntimeConfig {
     pub base_slots: usize,
+    /// Apply verified peer credit to upload queue scores.
+    pub credit_system_enabled: bool,
     pub elastic_percent: u32,
     pub upload_limit_bytes_per_sec: u64,
     pub elastic_underfill_bytes_per_sec: u64,
@@ -261,20 +263,6 @@ impl Ed2kRuntimeConfig {
             std::time::Duration::from_secs(self.server_keepalive_minutes.saturating_mul(60))
         })
     }
-
-    /// Per-file UDP source cap (`GetMaxSourcePerFileUDP` =
-    /// `min(maxSources * 3 / 4, MAX_SOURCES_FILE_UDP)`, eMuleBB MFC default
-    /// 100): global
-    /// UDP server walks and Kad source searches keep supplementing a file
-    /// until it holds this many sources. 0 means uncapped (like the derived
-    /// caps in `Ed2kDownloadCoordinatorConfig`).
-    #[must_use]
-    pub fn max_source_per_file_udp(&self) -> usize {
-        if self.max_sources_per_file == 0 {
-            return 0;
-        }
-        ((self.max_sources_per_file * 3) / 4).min(crate::ed2k_transfer::MAX_SOURCES_FILE_UDP)
-    }
 }
 
 impl Default for Ed2kRuntimeConfig {
@@ -340,6 +328,7 @@ impl Default for Ed2kUploadQueueRuntimeConfig {
     fn default() -> Self {
         Self {
             base_slots: 12,
+            credit_system_enabled: true,
             elastic_percent: 80,
             upload_limit_bytes_per_sec: 6_200 * 1024,
             elastic_underfill_bytes_per_sec: 32 * 1024,
@@ -373,7 +362,6 @@ mod tests {
         assert_eq!(config.keyword_server_attempt_budget, 3);
         assert_eq!(config.exact_hash_keyword_server_attempt_budget, 4);
         assert_eq!(config.source_server_attempt_budget, 3);
-        assert_eq!(config.max_source_per_file_udp(), 100);
         assert!(config.enable_udp_reask);
         assert!(config.offer_files_capability_enabled);
         // Download throttle is unlimited (0) by default, matching today's

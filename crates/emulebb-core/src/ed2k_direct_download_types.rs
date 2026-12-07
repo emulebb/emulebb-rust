@@ -12,13 +12,14 @@ use emulebb_ed2k::{
     },
     ed2k_transfer::Ed2kTransferRuntime,
 };
+use emulebb_kad_proto::Ed2kHash;
 
 pub(crate) type DirectDownloadJoin = (SocketAddr, Ed2kFoundSource, Result<Ed2kPeerDownloadReport>);
 
 #[derive(Debug, Clone)]
 pub(crate) struct DirectDownloadAlternateOutcome {
     pub(crate) job_token: emulebb_metadata::JobToken,
-    pub(crate) file_hash: String,
+    pub(crate) file_hash: Ed2kHash,
     pub(crate) source: Ed2kFoundSource,
     pub(crate) outcome: Ed2kPeerDownloadOutcome,
 }
@@ -32,6 +33,8 @@ pub(crate) struct DirectDownloadOutcome {
     /// source leases are deliberately NOT released so the next download cycle
     /// does not re-connect them over TCP while the reask loop holds them.
     pub(crate) detached_reask_endpoints: Vec<(Ipv4Addr, u16)>,
+    /// Ordinary sources that need to retry without a peer cooldown after local refusal.
+    pub(crate) local_retry_endpoints: std::collections::HashSet<(Ipv4Addr, u16)>,
     /// Sources that reported No Needed Parts for this file. The driver applies
     /// the A4AF source-set transition and NNP hold to each relation.
     pub(crate) no_needed_parts_sources: Vec<Ed2kFoundSource>,

@@ -1,5 +1,8 @@
 use super::*;
-use emulebb_metadata::{DownloadIntent, DownloadJobRequest, MetadataLocalContentChoiceRequired};
+use emulebb_metadata::{
+    DownloadAdmissionEvidence, DownloadAichClaim, DownloadIntent, DownloadJobRequest,
+    MetadataLocalContentChoiceRequired,
+};
 
 fn request(hash: &str) -> DownloadJobRequest {
     DownloadJobRequest {
@@ -45,13 +48,13 @@ async fn present_requires_choice_and_active_redownload_is_unchanged() {
     let (_root, runtime, _path, hash) = fixture().await;
     choice(
         runtime
-            .admit_download_job(&request(&hash), false, None, &Default::default())
+            .admit_download_job(&request(&hash), false, &Default::default(), None)
             .await
             .unwrap_err(),
         Availability::Present,
     );
     let admitted = runtime
-        .admit_download_job(&request(&hash), true, None, &Default::default())
+        .admit_download_job(&request(&hash), true, &Default::default(), None)
         .await
         .unwrap();
     assert!(admitted.created);
@@ -61,7 +64,7 @@ async fn present_requires_choice_and_active_redownload_is_unchanged() {
     changed.display_name = "different.bin".into();
     changed.intent = DownloadIntent::Stopped;
     let duplicate = runtime
-        .admit_download_job(&changed, true, None, &Default::default())
+        .admit_download_job(&changed, true, &Default::default(), None)
         .await
         .unwrap();
     assert!(!duplicate.created);
@@ -70,7 +73,7 @@ async fn present_requires_choice_and_active_redownload_is_unchanged() {
     changed.expected_size_bytes = Some(9);
     assert!(
         runtime
-            .admit_download_job(&changed, true, None, &Default::default())
+            .admit_download_job(&changed, true, &Default::default(), None)
             .await
             .unwrap_err()
             .is::<emulebb_metadata::MetadataContentConflict>()
@@ -80,8 +83,11 @@ async fn present_requires_choice_and_active_redownload_is_unchanged() {
             .admit_download_job(
                 &request(&hash),
                 true,
-                Some(&"11".repeat(20)),
-                &Default::default()
+                &DownloadAdmissionEvidence {
+                    aich_claim: Some(DownloadAichClaim::OperatorLink([0x11; 20])),
+                    ..Default::default()
+                },
+                None,
             )
             .await
             .unwrap_err()
@@ -95,7 +101,7 @@ async fn leaf_absence_admits_but_missing_root_and_changed_fingerprint_require_ch
     std::fs::write(&path, b"87654321").unwrap();
     choice(
         runtime
-            .admit_download_job(&request(&hash), false, None, &Default::default())
+            .admit_download_job(&request(&hash), false, &Default::default(), None)
             .await
             .unwrap_err(),
         Availability::Unavailable,
@@ -106,14 +112,14 @@ async fn leaf_absence_admits_but_missing_root_and_changed_fingerprint_require_ch
     std::fs::rename(parent, &moved).unwrap();
     choice(
         runtime
-            .admit_download_job(&request(&hash), false, None, &Default::default())
+            .admit_download_job(&request(&hash), false, &Default::default(), None)
             .await
             .unwrap_err(),
         Availability::Unavailable,
     );
     std::fs::rename(moved, parent).unwrap();
     let admitted = runtime
-        .admit_download_job(&request(&hash), false, None, &Default::default())
+        .admit_download_job(&request(&hash), false, &Default::default(), None)
         .await
         .unwrap();
     assert!(admitted.created);
@@ -135,7 +141,7 @@ async fn offline_root_is_not_hidden_and_another_present_copy_wins() {
         .unwrap();
     choice(
         runtime
-            .admit_download_job(&request(&hash), false, None, &Default::default())
+            .admit_download_job(&request(&hash), false, &Default::default(), None)
             .await
             .unwrap_err(),
         Availability::Unavailable,
@@ -167,7 +173,7 @@ async fn native_sharing_denial_is_unavailable() {
         .unwrap();
     choice(
         runtime
-            .admit_download_job(&request(&hash), false, None, &Default::default())
+            .admit_download_job(&request(&hash), false, &Default::default(), None)
             .await
             .unwrap_err(),
         Availability::Unavailable,
@@ -188,14 +194,14 @@ async fn history_work_budget_does_not_become_absence() {
     }
     choice(
         runtime
-            .admit_download_job(&input, false, None, &Default::default())
+            .admit_download_job(&input, false, &Default::default(), None)
             .await
             .unwrap_err(),
         Availability::Unavailable,
     );
     assert!(
         runtime
-            .admit_download_job(&input, true, None, &Default::default())
+            .admit_download_job(&input, true, &Default::default(), None)
             .await
             .unwrap()
             .created
@@ -216,7 +222,7 @@ async fn content_or_root_change_after_probe_refuses_without_creating() {
         let input = request(&hash);
         let task = tokio::spawn(async move {
             worker
-                .admit_download_job(&input, false, None, &Default::default())
+                .admit_download_job(&input, false, &Default::default(), None)
                 .await
         });
         ready.await.unwrap();
@@ -261,7 +267,7 @@ async fn cancelled_native_admission_and_drain_keep_probe_owned() {
     let worker = Arc::clone(&runtime);
     let caller = tokio::spawn(async move {
         worker
-            .admit_download_job(&request(&"45".repeat(16)), false, None, &Default::default())
+            .admit_download_job(&request(&"45".repeat(16)), false, &Default::default(), None)
             .await
     });
     ready.await.unwrap();
@@ -300,7 +306,7 @@ async fn physical_reappearance_after_probe_does_not_admit_from_stale_absence() {
     let input = request(&hash);
     let caller = tokio::spawn(async move {
         worker
-            .admit_download_job(&input, false, None, &Default::default())
+            .admit_download_job(&input, false, &Default::default(), None)
             .await
     });
     ready.await.unwrap();
@@ -335,7 +341,7 @@ async fn publication_capacity_contention_refuses_before_creating() {
     let input = request(&hash);
     let caller = tokio::spawn(async move {
         worker
-            .admit_download_job(&input, false, None, &Default::default())
+            .admit_download_job(&input, false, &Default::default(), None)
             .await
     });
     ready.await.unwrap();

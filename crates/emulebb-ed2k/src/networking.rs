@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 #[cfg(any(target_os = "android", test))]
 use std::net::SocketAddrV4;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 use std::process::Command;
 use std::{net::Ipv4Addr, sync::Arc};
 
@@ -464,12 +464,23 @@ fn platform_default_route_interfaces() -> HashSet<String> {
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .map(|output| parse_macos_default_route_interface(&String::from_utf8_lossy(&output.stdout)))
+        .map(|output| parse_bsd_default_route_interface(&String::from_utf8_lossy(&output.stdout)))
         .unwrap_or_default()
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn parse_macos_default_route_interface(route: &str) -> HashSet<String> {
+#[cfg(target_os = "freebsd")]
+fn platform_default_route_interfaces() -> HashSet<String> {
+    Command::new("/sbin/route")
+        .args(["-n", "get", "-inet", "default"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| parse_bsd_default_route_interface(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default()
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd", test))]
+fn parse_bsd_default_route_interface(route: &str) -> HashSet<String> {
     route
         .lines()
         .filter_map(|line| line.split_once(':'))
@@ -536,6 +547,7 @@ fn android_route_hint_interfaces(
     windows,
     target_os = "linux",
     target_os = "macos",
+    target_os = "freebsd",
     target_os = "android"
 )))]
 fn platform_default_route_interfaces() -> HashSet<String> {
@@ -547,8 +559,8 @@ mod tests {
     use super::{
         InterfaceAddressFamily, InterfaceSelectionState, NetworkInterface, NetworkInterfaceAddress,
         ResolvedInterfaceBindingReport, android_route_hint_interfaces,
-        build_interface_binding_report, parse_linux_default_route_interfaces,
-        parse_macos_default_route_interface, recommend_interface, require_bind_if_index,
+        build_interface_binding_report, parse_bsd_default_route_interface,
+        parse_linux_default_route_interfaces, recommend_interface, require_bind_if_index,
         resolve_bind_if_index, resolve_bind_ip,
     };
     use if_addrs::IfAddr;
@@ -585,9 +597,21 @@ mod tests {
     fn macos_default_route_inventory_reads_interface_field() {
         let route = "   route to: default\ndestination: default\n    gateway: 192.0.2.1\n  interface: en0\n";
         assert_eq!(
-            parse_macos_default_route_interface(route),
+            parse_bsd_default_route_interface(route),
             ["en0".to_string()].into()
         );
+    }
+
+    #[test]
+    fn freebsd_default_route_inventory_reads_interface_field() {
+        let route = "   route to: default\ndestination: default\n       mask: default\n\
+                       gateway: 10.0.2.2\n        fib: 0\n  interface: vtnet0\n\
+                          flags: <UP,GATEWAY,DONE,STATIC>\n";
+        assert_eq!(
+            parse_bsd_default_route_interface(route),
+            ["vtnet0".to_string()].into()
+        );
+        assert!(parse_bsd_default_route_interface("route: route has not been found").is_empty());
     }
 
     #[test]

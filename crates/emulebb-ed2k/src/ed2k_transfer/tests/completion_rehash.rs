@@ -128,6 +128,7 @@ async fn partial_recheck_uses_trusted_part_roots_when_the_payload_is_incomplete(
         &mut payload.as_slice(),
         payload.len() as u64,
         None,
+        None,
     )
     .unwrap()
     .aich_hashset;
@@ -748,7 +749,7 @@ async fn missing_pending_payload_requires_explicit_restart_before_redownload() {
         );
         assert_eq!(runtime.manifest(job.token).await.unwrap(), before);
     }
-    assert!(runtime.stop_download_job(job.token).await.unwrap());
+    assert!(runtime.stop_download_job(job.token, None).await.unwrap());
     let stopped = runtime
         .metadata
         .download_job(job.token.job_id)

@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 pub(super) fn persistence_fields(error: &PersistenceError) -> (StatusCode, ErrorCode, Value) {
     let (status, code) = match error {
         PersistenceError::CommittedAfterWorkerFailure
-        | PersistenceError::CommittedPublicationFailed => {
+        | PersistenceError::CommittedPublicationFailed
+        | PersistenceError::CommittedReplyTooLarge => {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::PersistenceCommitted,

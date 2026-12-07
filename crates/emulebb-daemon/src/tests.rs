@@ -4,6 +4,8 @@ use emulebb_settings::{BOOTSTRAP_SETTINGS_SURFACE, SettingSurfaceClass};
 use std::collections::BTreeSet;
 use std::io::Write;
 
+mod automatic_startup;
+
 fn metadata_store(profile: &DaemonProfile) -> MetadataStore {
     MetadataStore::open(profile.metadata_path()).unwrap()
 }
@@ -1676,7 +1678,12 @@ async fn teardown_sequence_finishes_snapshot_before_timeout_and_cleans_up_after_
         Duration::from_secs(1),
     )
     .await;
-    assert!(result.unwrap_err().to_string().contains("final Kad state"));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("injected snapshot failure")
+    );
     assert_eq!(phase.load(Ordering::SeqCst), 3);
 }
 

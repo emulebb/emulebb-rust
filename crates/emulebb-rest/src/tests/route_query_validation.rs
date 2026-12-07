@@ -4,7 +4,7 @@ use crate::rest_test_support::*;
 async fn known_peer_cursor_keeps_id_order_and_normalizes_the_filter() {
     let index = FileIndex::in_memory().unwrap();
     let metadata = index.metadata_store();
-    let now = chrono::Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let hash = [0xab; 16];
     let remember = |hash, port, at| {
         metadata

@@ -129,6 +129,7 @@ impl EmulebbCore {
         if guard.cancellation().is_cancelled() {
             return Ok(None);
         }
+        let hash = guard.hash();
         let observations = {
             let mut state = self.state.lock().await;
             let live = self.download_attempts.snapshot();
@@ -140,9 +141,7 @@ impl EmulebbCore {
                 .and_then(|id| state.categories.get(&id))
                 .map(|category| category.name.clone());
             transfer.added_at = Some(selected.created_at);
-            state
-                .transfers
-                .insert(transfer.hash.clone(), transfer.clone());
+            state.transfers.insert(hash, transfer.clone());
             state
                 .kad_aich_search_votes
                 .observations_for_hash(&transfer.hash)

@@ -1075,6 +1075,56 @@ fn source_exchange2_v1_through_v4_preserve_their_wire_capabilities() {
 }
 
 #[test]
+fn sx2_v4_keeps_marker_only_source_addresses_without_a_peer_identity() {
+    use crate::ed2k_server::Ed2kFoundSource;
+
+    let file_hash = Ed2kHash([0x5C; 16]);
+    let mut marker_hash = [0; 16];
+    marker_hash[5] = 14;
+    marker_hash[14] = 111;
+    let anonymous = SourceExchangePeer {
+        ip: [198, 51, 100, 20],
+        low_client_id: None,
+        tcp_port: 4662,
+        server_ip: u32::from_le_bytes([203, 0, 113, 8]),
+        server_port: 4242,
+        user_hash: Some(marker_hash),
+        connect_options: Some(0x07),
+    };
+    let mut real_hash = marker_hash;
+    real_hash[0] = 0x42;
+    let identified = SourceExchangePeer {
+        ip: [198, 51, 100, 21],
+        user_hash: Some(real_hash),
+        ..anonymous
+    };
+
+    let packet = encode_answer_sources2(&file_hash, 4, &[anonymous, identified]).unwrap();
+    let (decoded_hash, sources) = decode_answer_sources2_payload(&packet[6..]).unwrap();
+    assert_eq!(decoded_hash, file_hash);
+    assert_eq!(
+        sources,
+        [
+            SourceExchangePeer {
+                user_hash: None,
+                ..anonymous
+            },
+            identified
+        ]
+    );
+    assert!(!Ed2kFoundSource::can_dial_directly(
+        false,
+        sources[0].connect_options,
+        sources[0].user_hash,
+    ));
+    assert!(Ed2kFoundSource::can_dial_directly(
+        false,
+        sources[1].connect_options,
+        sources[1].user_hash,
+    ));
+}
+
+#[test]
 fn sx2_v4_advertises_hybrid_high_id_and_omits_server_low_id() {
     let file_hash = Ed2kHash([0x5B; 16]);
     let high = SourceExchangePeer {

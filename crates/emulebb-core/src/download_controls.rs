@@ -1,5 +1,8 @@
 //! Durable job-ID controls; execution is selected separately by the bounded scheduler.
-use crate::{EmulebbCore, core_state::CoreState, download_attempts::DownloadAttemptControl};
+use crate::{
+    EmulebbCore, LibraryReply, PersistenceError, core_state::CoreState,
+    download_attempts::DownloadAttemptControl,
+};
 use anyhow::{Context, Result, ensure};
 use emulebb_ed2k::ed2k_transfer::{Ed2kTransferRuntime, LocalMutationError};
 use emulebb_metadata::{DownloadIntent, JobId};
@@ -27,6 +30,9 @@ pub enum DownloadAction {
 pub enum DownloadControlError {
     Completed,
     Unavailable,
+    Committed,
+    CommitUnknown,
+    NotAttempted,
     Failed,
     OutputMissing,
     OutputDamaged,
@@ -36,6 +42,11 @@ impl std::fmt::Display for DownloadControlError {
         f.write_str(match self {
             Self::Completed => "a completed job cannot be started again",
             Self::Unavailable => "download control is temporarily unavailable",
+            Self::Committed => {
+                "download control committed but derived publication did not complete"
+            }
+            Self::CommitUnknown => "download control commit outcome is uncertain",
+            Self::NotAttempted => "download control was not attempted",
             Self::Failed => "download control failed",
             Self::OutputMissing => "completed output is missing",
             Self::OutputDamaged => "completed output failed verification",
@@ -50,16 +61,29 @@ pub struct DownloadControlResult {
     pub outcome: std::result::Result<DownloadChange, DownloadControlError>,
 }
 
-/// Request-order results retain their backing charge until the caller drops
-/// them, independently of the owner's request slot.
-pub struct DownloadControlBatch {
-    pub(crate) results: Vec<DownloadControlResult>,
-    pub(crate) _lease: crate::persistence_owner::ByteLease,
+/// A decimal i64 ID and fixed error fields have a bounded wire representation.
+pub(crate) fn download_receipt_wire_limit(items: usize) -> usize {
+    256 + 384 * items
 }
+
+/// Ordered results retain their domain and wire reservations independently of
+/// the owner's request slot.
+pub struct DownloadControlBatch(pub(crate) LibraryReply<Vec<DownloadControlResult>>);
 
 impl DownloadControlBatch {
     pub fn results(&self) -> &[DownloadControlResult] {
-        &self.results
+        self.0.value()
+    }
+
+    pub fn into_json<T: serde::Serialize>(
+        self,
+        project: impl FnOnce(Vec<DownloadControlResult>) -> T,
+    ) -> Result<bytes::Bytes, PersistenceError> {
+        let wire_limit = download_receipt_wire_limit(self.results().len());
+        self.0
+            .into_reserved_json(wire_limit, project)
+            // Losing the receipt leaves the caller unable to reconcile individual writes.
+            .map_err(|_| PersistenceError::CommitUnknown)
     }
 }
 
@@ -116,11 +140,11 @@ impl EmulebbCore {
 
     async fn control_download(&self, id: JobId, action: DownloadAction) -> Result<DownloadChange> {
         let batch = self.control_downloads(action, &[id]).await?;
-        Ok(batch.results[0].outcome?)
+        Ok(batch.results()[0].outcome?)
     }
 
-    /// Admit one bounded batch before changing any job. The persistence owner
-    /// completes every item after admission, including after caller abort.
+    /// Admit a bounded batch and its receipt before changing any job. The owner
+    /// continues after caller abort and stops later items on an uncertain commit.
     pub async fn control_downloads(
         &self,
         action: DownloadAction,
@@ -163,25 +187,18 @@ impl DownloadControlContext {
             DownloadAction::Verify => self.verify(id).await,
             DownloadAction::Remove { delete_data } => self.remove(id, delete_data).await,
         };
-        if matches!(result, Ok(DownloadChange::Changed))
-            && !matches!(action, DownloadAction::Verify)
-        {
-            if matches!(action, DownloadAction::Remove { .. }) {
-                self.events.removed(id);
-            } else {
-                self.events.changed(id);
-            }
-        }
         let outcome = result.map_err(|error| {
             let kind = if let Some(error) = error.downcast_ref::<DownloadControlError>() {
                 *error
-            } else if matches!(
-                error.downcast_ref::<LocalMutationError>(),
-                Some(LocalMutationError::Busy | LocalMutationError::Closing)
-            ) {
-                DownloadControlError::Unavailable
             } else {
-                DownloadControlError::Failed
+                match error.downcast_ref::<LocalMutationError>() {
+                    Some(LocalMutationError::Committed) => DownloadControlError::Committed,
+                    Some(LocalMutationError::Unknown) => DownloadControlError::CommitUnknown,
+                    Some(LocalMutationError::Busy | LocalMutationError::Closing) => {
+                        DownloadControlError::Unavailable
+                    }
+                    _ => DownloadControlError::Failed,
+                }
             };
             tracing::warn!(job_id = %id, %error, "download control item failed");
             kind
@@ -214,7 +231,11 @@ impl DownloadControlContext {
             }
         };
         drop(job);
-        let started = self.runtime.start_download_job(token, &temp).await?;
+        let events = Arc::clone(&self.events);
+        let started = self
+            .runtime
+            .start_download_job(token, &temp, Some(Arc::new(move |id| events.changed(id))))
+            .await?;
         let Some(started) = started.as_ref() else {
             return Ok(DownloadChange::NotFound);
         };
@@ -231,7 +252,8 @@ impl DownloadControlContext {
 
     async fn verify(&self, id: JobId) -> Result<DownloadChange> {
         use crate::download_attempts::AdmissionDenied;
-        use emulebb_ed2k::ed2k_transfer::CompletedOutputVerification;
+        use emulebb_ed2k::ed2k_transfer::DeliveredOutputVerification;
+        use emulebb_metadata::MetadataTransferDeliveryState;
         let Some(job) = self.runtime.download_job(id).await? else {
             return Ok(DownloadChange::NotFound);
         };
@@ -256,15 +278,15 @@ impl DownloadControlContext {
         }
         guard.rebind(job.token);
         let token = job.token;
-        if job.finalized_at_s.is_some() {
+        if job.delivery_state == MetadataTransferDeliveryState::Delivered {
             drop(job);
-            return match self.runtime.verify_completed_output(token).await? {
+            return match self.runtime.verify_delivered_output(token).await? {
                 None => Ok(DownloadChange::NotFound),
-                Some(CompletedOutputVerification::Verified) => Ok(DownloadChange::Changed),
-                Some(CompletedOutputVerification::Missing) => {
+                Some(DeliveredOutputVerification::Verified) => Ok(DownloadChange::Changed),
+                Some(DeliveredOutputVerification::Missing) => {
                     Err(DownloadControlError::OutputMissing.into())
                 }
-                Some(CompletedOutputVerification::Damaged) => {
+                Some(DeliveredOutputVerification::Damaged) => {
                     Err(DownloadControlError::OutputDamaged.into())
                 }
             };
@@ -284,13 +306,31 @@ impl DownloadControlContext {
             self.runtime.recheck_transfer(token).await
         }
         .await;
-        // Both success and failure retire this quiesced view. Otherwise a large
-        // explicit selection would leave stopped/faulted jobs resident forever.
-        let released = self.runtime.release_download_job_execution(token).await;
+        let persistence_fault = |error: &anyhow::Error| {
+            matches!(
+                error.downcast_ref::<LocalMutationError>(),
+                Some(LocalMutationError::Unknown | LocalMutationError::Committed)
+            )
+        };
+        // Retire the quiesced view after an ordinary failure. A commit or
+        // publication fault ends this operation before any further write.
+        let released = if checked.as_ref().is_err_and(persistence_fault) {
+            Ok(None)
+        } else {
+            self.runtime.release_download_job_execution(token).await
+        };
         drop(guard);
         self.events.changed(id);
-        checked?;
-        released?;
+        match released {
+            // Preserve the durable outcome of retirement even if the scan failed.
+            Err(error) if persistence_fault(&error) => {
+                return Err(error);
+            }
+            result => {
+                checked?;
+                result?;
+            }
+        }
         Ok(DownloadChange::Changed)
     }
 
@@ -306,12 +346,19 @@ impl DownloadControlContext {
         }
         let token = job.token;
         drop(job);
-        let changed = self.runtime.stop_download_job(token).await?;
-        if changed {
-            // WHY: cancel only through the captured cut; a later execution
-            // selected during native retirement must never be canceled here.
-            self.attempts.cancel_through(token);
-        }
+        let attempts = Arc::clone(&self.attempts);
+        let events = Arc::clone(&self.events);
+        let changed = self
+            .runtime
+            .stop_download_job(
+                token,
+                Some(Arc::new(move |id| {
+                    // A delayed predecessor must never cancel a newer start.
+                    attempts.cancel_through(token);
+                    events.changed(id);
+                })),
+            )
+            .await?;
         Ok(if changed {
             DownloadChange::Changed
         } else {
@@ -327,10 +374,19 @@ impl DownloadControlContext {
             return Ok(DownloadChange::NotFound);
         }
         drop(job);
-        let changed = self.runtime.remove_download_job(id, delete_data).await?;
-        if changed {
-            self.attempts.cancel(id);
-        }
+        let attempts = Arc::clone(&self.attempts);
+        let events = Arc::clone(&self.events);
+        let changed = self
+            .runtime
+            .remove_download_job(
+                id,
+                delete_data,
+                Some(Arc::new(move |id| {
+                    attempts.cancel(id);
+                    events.removed(id);
+                })),
+            )
+            .await?;
         Ok(if changed {
             DownloadChange::Changed
         } else {

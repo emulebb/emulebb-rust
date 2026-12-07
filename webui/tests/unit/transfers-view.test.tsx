@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { RestClient, RestError, type DownloadSummary } from "../../src/api";
+import { RestClient, RestError, type DownloadDetail, type DownloadSummary } from "../../src/api";
 import { DownloadsView, FriendsView } from "../../src/views";
 
 afterEach(() => {
@@ -61,20 +61,24 @@ describe("DownloadsView", () => {
 
   it("browses a remembered direct source without an active transfer session", async () => {
     const client = new RestClient();
-    const download = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped" };
+    const download: DownloadSummary = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped", waitingReason: null };
+    const detail: DownloadDetail = {
+      ...download, payloadVerified: false, failure: null,
+      delivery: { path: null, displayPath: null, state: "pending", ownership: "none" },
+    };
     const sources = [
-      { clientId: "direct", userName: "Direct source", downloadState: "remembered", port: 4662, lowId: false, viewSharedFiles: false },
-      { clientId: "lowid", userName: "LowID source", downloadState: "remembered", port: 4662, lowId: true, viewSharedFiles: false },
+      { id: "7", userName: "Direct source", downloadState: "remembered", port: 4662, lowId: false, viewSharedFiles: false },
+      { id: "8", userName: "LowID source", downloadState: "remembered", port: 4662, lowId: true, viewSharedFiles: false },
     ];
     vi.spyOn(client, "getPage").mockImplementation(async (path) => ({
       data: path.startsWith("downloads?") ? [download] : sources,
       meta: { apiVersion: "v1", nextCursor: null, hasMore: false },
     }));
-    vi.spyOn(client, "get").mockImplementation(async (path) => path === "downloads/1" ? download : {
-      status: "complete", searchId: "7", total: 1, offset: 0,
+    vi.spyOn(client, "get").mockImplementation(async (path) => path === "downloads/1" ? detail : {
+      status: "complete", browseId: "7", total: 1, offset: 0,
       files: [{ displayName: "Canary.bin", sizeBytes: 8, fileHash: download.hash, directory: null }],
     });
-    const post = vi.spyOn(client, "post").mockResolvedValue({ ok: true, alreadyPending: false, searchId: "7" });
+    const post = vi.spyOn(client, "post").mockResolvedValue({ ok: true, alreadyPending: false, browseId: "7" });
     render(<DownloadsView categories={[]} client={client} refreshGeneration={0} run={async (operation) => { await operation(); }} />);
     fireEvent.click(await screen.findByRole("button", { name: "Sample.bin" }));
     const disclosure = screen.getByText("Sources").closest("details")!;
@@ -86,7 +90,7 @@ describe("DownloadsView", () => {
     expect(within(lowId).getByRole("button", { name: "Shared-file browsing unavailable" })).toBeDisabled();
     fireEvent.click(within(direct).getByRole("button", { name: "Browse shared files" }));
     expect(await screen.findByText("Canary.bin")).toBeVisible();
-    expect(post).toHaveBeenCalledWith("downloads/1/sources/direct/operations/browse");
+    expect(post).toHaveBeenCalledWith("downloads/1/sources/7/operations/browse");
   });
 
   it.each([
@@ -135,9 +139,11 @@ describe("DownloadsView", () => {
     await waitFor(() => expect(get).toHaveBeenLastCalledWith("downloads/1", expect.any(AbortSignal)));
     fireEvent.click(screen.getByRole("button", { name: "Second copy.bin" }));
     await waitFor(() => expect(get).toHaveBeenLastCalledWith("downloads/2", expect.any(AbortSignal)));
-    second({ ...job("2", "Current detail.bin"), payloadVerified: false, delivery: { path: null, state: "pending", ownership: "none" }, failure: null });
+    const displayPath = String.raw`/downloads/incoming-\xFF/Sample.bin`;
+    second({ ...job("2", "Current detail.bin"), payloadVerified: true, delivery: { path: null, displayPath, state: "delivered", ownership: "owned" }, failure: null });
     await screen.findByText("Current detail.bin", { selector: ".section-title span" });
-    first({ ...job("1", "Stale detail.bin"), payloadVerified: false, delivery: { path: null, state: "pending", ownership: "none" }, failure: null });
+    expect(screen.getByText(displayPath)).toBeVisible();
+    first({ ...job("1", "Stale detail.bin"), payloadVerified: false, delivery: { path: null, displayPath: null, state: "pending", ownership: "none" }, failure: null });
     await waitFor(() => expect(screen.queryByText("Stale detail.bin")).not.toBeInTheDocument());
     expect(screen.getByText("Current detail.bin", { selector: ".section-title span" })).toBeVisible();
   });
@@ -145,7 +151,7 @@ describe("DownloadsView", () => {
   it("keeps selected details visible while an overlapping refresh recovers from failure", async () => {
     const client = new RestClient();
     const download = job("1", "Sample.bin");
-    const detail = { ...download, name: "Loaded detail.bin", payloadVerified: false, delivery: null, failure: null };
+    const detail = { ...download, name: "Loaded detail.bin", payloadVerified: false, delivery: { path: null, displayPath: null, state: "pending", ownership: "none" }, failure: null };
     vi.spyOn(client, "getPage").mockImplementation(async (path) => ({
       data: path.startsWith("downloads?") ? [download] : [],
       meta: { apiVersion: "2.0.0", nextCursor: null, hasMore: false },

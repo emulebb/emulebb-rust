@@ -128,9 +128,9 @@ setting_group!(SharingValues,SavedSharing,SharingPartial,"sharing", { leaves {
 setting_group!(StorageValues,SavedStorage,StoragePartial,"storage", { leaves {
     incoming_directory:PathBuf = PathBuf::from("incoming") => ("incomingDirectory",Rule::Path,Restart,"none"),
     temp_directory:PathBuf = PathBuf::from("temp") => ("tempDirectory",Rule::Path,Restart,"none"),
-    min_free_profile_bytes:u64 = 1073741824 => ("minFreeProfileBytes",Rule::Integer {min:1073741824,max:5497558138880,step:1},Live,"bytes"),
-    min_free_temp_bytes:u64 = 5368709120 => ("minFreeTempBytes",Rule::Integer {min:5368709120,max:5497558138880,step:1},Live,"bytes"),
-    min_free_incoming_bytes:u64 = 5368709120 => ("minFreeIncomingBytes",Rule::Integer {min:5368709120,max:5497558138880,step:1},Live,"bytes"),
+    min_free_profile_bytes:u64 = 0 => ("minFreeProfileBytes",Rule::Integer {min:0,max:5497558138880,step:1},Live,"bytes"),
+    min_free_temp_bytes:u64 = 0 => ("minFreeTempBytes",Rule::Integer {min:0,max:5497558138880,step:1},Live,"bytes"),
+    min_free_incoming_bytes:u64 = 0 => ("minFreeIncomingBytes",Rule::Integer {min:0,max:5497558138880,step:1},Live,"bytes"),
 } branches {
 }});
 

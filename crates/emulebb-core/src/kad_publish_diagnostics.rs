@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// Path-free snapshot of the latest Kad shared-file publish loop state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,5 +154,5 @@ pub(crate) fn record(
         Err(poisoned) => poisoned.into_inner(),
     };
     update(&mut guard);
-    guard.updated_at = Some(Utc::now().timestamp());
+    guard.updated_at = Some(OffsetDateTime::now_utc().unix_timestamp());
 }

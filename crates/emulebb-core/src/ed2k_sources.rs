@@ -23,6 +23,7 @@ use emulebb_ed2k::{
 use emulebb_kad_dht::{DhtNode, RpcWorkClass, SearchResult as KadSearchResult, SourceResult};
 pub(crate) use emulebb_kad_proto::kad_lowercase as kad_keyword_lowercase;
 use emulebb_kad_proto::{Ed2kHash, NodeId};
+use emulebb_metadata::has_usable_peer_user_hash;
 use md4::{Digest, Md4};
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -514,12 +515,10 @@ pub(crate) fn kad_source_result_to_ed2k_found_source(
     // sources reachable only through their Kad buddy (server-/buddy-assisted
     // callback). For those we carry the buddy id + buddy relay endpoint so the
     // source can be reasked via its buddy (OP_REASKCALLBACKUDP) rather than dialed.
-    // Type 2 is never used ("Some clients will process it wrong"); type 6 is a
-    // firewalled peer reachable ONLY via a direct UDP callback and is dropped
-    // when its connect options lack the direct-callback bit (0x08), both
-    // mirroring the oracle switch.
+    // Type 6 is firewalled and requires the direct-callback bit (0x08).
+    // Only the recognized IPv4 types supply a usable route. The DHT parser
+    // can still retain a source observation with a missing or reserved type.
     match result.source_type {
-        2 => return None,
         6 if result
             .obfuscation_options
             .is_none_or(|options| options & 0x08 == 0) =>
@@ -529,7 +528,8 @@ pub(crate) fn kad_source_result_to_ed2k_found_source(
             );
             return None;
         }
-        _ => {}
+        1 | 3 | 4 | 5 | 6 => {}
+        _ => return None,
     }
     let direct_callback_only = result.source_type == 6;
     let firewalled_buddy = result.is_firewalled_buddy_source();
@@ -554,12 +554,34 @@ pub(crate) fn kad_source_result_to_ed2k_found_source(
         low_id: firewalled_buddy || direct_callback_only,
         obfuscated: result.obfuscation_options.is_some(),
         obfuscation_options: result.obfuscation_options,
-        user_hash: Some(result.source_id.0),
+        user_hash: has_usable_peer_user_hash(&result.source_id.0).then_some(result.source_id.0),
         source_server: None,
         buddy_id,
         buddy_endpoint,
         source_udp_port: (result.udp_port != 0).then_some(result.udp_port),
     })
+}
+
+fn admit_kad_download_source(sources: &mut Vec<Ed2kFoundSource>, result: SourceResult) {
+    let source_type = result.source_type;
+    let Some(source) = kad_source_result_to_ed2k_found_source(result) else {
+        return;
+    };
+    let actionable = match source_type {
+        1 | 4 => source.is_direct_dialable() && !source.ip.is_unspecified(),
+        3 | 5 => {
+            source.has_kad_buddy_reask_target()
+                || crate::kad_callback_initiator::kad_callback_key(&source).is_some()
+        }
+        6 => source.is_direct_callback_source() && source.user_hash.is_some(),
+        _ => false,
+    };
+    // WHY: route deduplication and enrichment require a usable observation.
+    // Merging partial or anonymous crypt-required reports can hide a later
+    // usable report or combine unrelated fields into a route never reported.
+    if actionable {
+        merge_download_sources(sources, vec![source]);
+    }
 }
 
 pub(crate) async fn collect_kad_download_size(
@@ -692,12 +714,7 @@ pub(crate) async fn collect_kad_ed2k_sources(
             };
             match tokio::time::timeout(wait, stream.next()).await {
                 Ok(Some(result)) => {
-                    merge_download_sources(
-                        &mut sources,
-                        kad_source_result_to_ed2k_found_source(result)
-                            .into_iter()
-                            .collect(),
-                    );
+                    admit_kad_download_source(&mut sources, result);
                     if sources.len() >= ED2K_DOWNLOAD_KAD_SOURCE_CAP {
                         cancel.cancel();
                         tracing::debug!(
@@ -780,12 +797,16 @@ impl OwnSourceIdentity {
     /// `true` when `source` is us (same user-hash, or same `(ip, tcp_port)`),
     /// mirroring eMule's self-source rejection in `CheckAndAddSource`.
     pub(crate) fn matches(&self, source: &Ed2kFoundSource) -> bool {
-        if source.user_hash == Some(self.user_hash) {
-            return true;
-        }
-        self.endpoints
-            .iter()
-            .any(|(ip, port)| *ip == source.ip && *port == source.tcp_port && *port != 0)
+        self.matches_endpoint(source.ip, source.tcp_port, source.user_hash.as_ref())
+    }
+
+    pub(crate) fn matches_endpoint(
+        &self,
+        ip: Ipv4Addr,
+        port: u16,
+        user_hash: Option<&[u8; 16]>,
+    ) -> bool {
+        user_hash == Some(&self.user_hash) || (port != 0 && self.endpoints.contains(&(ip, port)))
     }
 }
 

@@ -2,18 +2,17 @@
 use super::*;
 use crate::{DownloadSummary, download_attempts::DownloadAttemptControl};
 use anyhow::Context;
-use emulebb_ed2k::ed2k_transfer::{Ed2kTransferRuntime, RetainedRead};
-use emulebb_metadata::{DownloadJobRequest, MetadataDownloadInitialPeers};
+use emulebb_ed2k::ed2k_transfer::{DownloadJobChangeObserver, Ed2kTransferRuntime, RetainedRead};
+use emulebb_metadata::{DownloadAdmissionEvidence, DownloadJobRequest};
 
 pub(crate) struct DownloadCreateCommand {
     pub request: DownloadJobRequest,
     pub category: Option<String>,
     pub redownload: bool,
-    pub aich: Option<String>,
-    pub peers: MetadataDownloadInitialPeers,
+    pub evidence: DownloadAdmissionEvidence,
     pub runtime: Arc<Ed2kTransferRuntime>,
     pub attempts: Arc<DownloadAttemptControl>,
-    pub events: Arc<crate::download_events::DownloadEvents>,
+    pub on_created: DownloadJobChangeObserver,
     pub transport_available: bool,
 }
 
@@ -24,8 +23,7 @@ impl DownloadCreateCommand {
             .capacity()
             .saturating_add(self.request.display_name.capacity())
             .saturating_add(self.category.as_ref().map_or(0, String::capacity))
-            .saturating_add(self.aich.as_ref().map_or(0, String::capacity))
-            .saturating_add(self.peers.payload_bytes().unwrap_or(usize::MAX))
+            .saturating_add(self.evidence.payload_bytes().unwrap_or(usize::MAX))
     }
 }
 
@@ -34,7 +32,7 @@ impl PersistenceOwner {
         &self,
         command: DownloadCreateCommand,
     ) -> anyhow::Result<(bool, RetainedRead<DownloadSummary>)> {
-        command.peers.payload_bytes()?;
+        command.evidence.payload_bytes()?;
         let charge = command
             .bytes()
             .checked_mul(2)
@@ -88,8 +86,8 @@ pub(super) async fn process(
         .admit_download_job(
             &command.request,
             command.redownload,
-            command.aich.as_deref(),
-            &command.peers,
+            &command.evidence,
+            Some(command.on_created),
         )
         .await?;
     #[cfg(test)]
@@ -99,11 +97,10 @@ pub(super) async fn process(
         gate.entered.notify_one();
         gate.release.notified().await;
     }
-    // Publish immediately after durable admission, before response projection
-    // can fail or the requesting connection can discard its reply.
+    // The native admission owner already notified observers at commit.
+    // Wake scheduling after successful catalog publication.
     if admitted.created {
         command.attempts.changed.notify_one();
-        command.events.changed(admitted.job.token.job_id);
     }
     let _fence = command.runtime.lock_category_publication().await;
     let running = command.attempts.snapshot();

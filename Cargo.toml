@@ -40,7 +40,6 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["macros"] }
 binrw = "0.15"
 bytes = "1"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 cc = "1"
 data-encoding = "2"
@@ -94,6 +93,7 @@ symphonia = { version = "0.6.1", default-features = false, features = [
 ] }
 thiserror = "2"
 tempfile = "3"
+time = "0.3.55"
 tokio = "1"
 tokio-stream = "0.1"
 tokio-util = "0.7"

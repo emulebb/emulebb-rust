@@ -21,6 +21,7 @@ const FILE_HASH: &str = "00112233445566778899aabbccddeeff";
 fn rotation_config() -> Ed2kUploadQueueConfig {
     Ed2kUploadQueueConfig {
         base_slots: 1,
+        credit_system_enabled: true,
         elastic_percent: 0,
         upload_limit_bytes_per_sec: 0,
         elastic_underfill_bytes_per_sec: 0,

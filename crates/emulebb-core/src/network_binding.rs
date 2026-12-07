@@ -1,11 +1,12 @@
 //! REST-facing P2P bind status derivation.
 
 use std::{
-    net::SocketAddrV4,
     sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
 
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use emulebb_ed2k::{
@@ -14,8 +15,12 @@ use emulebb_ed2k::{
     detect_interfaces,
     networking::{EgressBinding, EgressRoute},
 };
+use emulebb_settings::product::NetworkHostnameLookupValues;
 
-use crate::{EmulebbCore, VpnGuardStatus, vpn_guard};
+use crate::network_api::PeerStartupInterrupted;
+use crate::{EmulebbCore, VpnGuardStatus, hostname_lookup::HostNameLookupContext, vpn_guard};
+
+const P2P_RECOVERY_RETRY: Duration = Duration::from_secs(10);
 
 /// REST-facing snapshot of the configured and resolved P2P network binding.
 #[derive(Debug, Clone, Default)]
@@ -56,12 +61,12 @@ impl CurrentP2pBinding {
 }
 
 impl vpn_guard::EgressProbeState {
-    pub(crate) fn with_forward_dns(
+    pub(crate) fn with_hostname_lookup(
         network: Option<&crate::Ed2kNetworkConfig>,
-        dns_servers: Vec<SocketAddrV4>,
+        hostname_lookup: NetworkHostnameLookupValues,
     ) -> Self {
         let mut state = Self::default();
-        state.dns_servers = dns_servers;
+        state.hostname_lookup = hostname_lookup;
         if let Some(network) = network.filter(|network| {
             !matches!(
                 network.egress_route,
@@ -85,11 +90,11 @@ impl vpn_guard::EgressProbeState {
         }
         let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
         let discovered;
-        let servers = if self.dns_servers.is_empty() {
+        let servers = if self.hostname_lookup.dns_servers.is_empty() {
             discovered = selected_interface_nameservers(&binding);
             &discovered
         } else {
-            &self.dns_servers
+            &self.hostname_lookup.dns_servers
         };
         if servers.is_empty() {
             tracing::info!(
@@ -207,8 +212,18 @@ impl EmulebbCore {
         Ok((network, cancel))
     }
 
+    /// Read the route and its revocation fence together for an automatic attach.
+    pub(super) fn automatic_startup_egress(
+        &self,
+    ) -> Option<(Arc<crate::Ed2kNetworkConfig>, CancellationToken)> {
+        let state = self.vpn_guard_egress.borrow();
+        let network = self.standalone_p2p_network(&state).ok()?;
+        Some((Arc::clone(network), state.standalone_p2p_cancel.clone()))
+    }
+
     fn invalidate_binding_probe(&self, state: &mut vpn_guard::EgressProbeState) {
         state.invalidate();
+        self.hostname_lookup_cache.invalidate();
         if let Some(network) = self.current_p2p_network(state) {
             let mut network = network.as_ref().clone();
             state.assign_forward_dns(&mut network);
@@ -216,17 +231,37 @@ impl EmulebbCore {
         }
     }
 
-    pub(crate) fn apply_forward_dns_settings(&self, servers: &[SocketAddrV4]) -> bool {
+    pub(crate) fn hostname_lookup_context(&self) -> Option<HostNameLookupContext> {
+        self.persistence_owner.check_coherent_state().ok()?;
+        let state = self.vpn_guard_egress.borrow();
+        state
+            .hostname_lookup
+            .enabled
+            .then(|| HostNameLookupContext {
+                dns_servers: state.hostname_lookup.dns_servers.clone(),
+                network: self.current_p2p_network(&state).cloned(),
+                generation: self.hostname_lookup_cache.generation(),
+            })
+    }
+
+    pub(crate) fn apply_hostname_lookup_settings(
+        &self,
+        settings: &NetworkHostnameLookupValues,
+    ) -> bool {
         self.vpn_guard_egress.send_if_modified(|state| {
-            if state.dns_servers == servers {
+            if &state.hostname_lookup == settings {
                 return false;
             }
-            state.dns_servers = servers.to_vec();
-            if let Some(network) = self.current_p2p_network(state).cloned()
+            let dns_changed = state.hostname_lookup.dns_servers != settings.dns_servers;
+            state.hostname_lookup = settings.clone();
+            if dns_changed
+                && let Some(network) = self.current_p2p_network(state).cloned()
                 && network.egress_route != EgressRoute::DirectSystemRoute
             {
                 self.invalidate_binding_probe(state);
                 self.revoke_guarded_p2p_if_blocked(&network, state);
+            } else {
+                self.hostname_lookup_cache.invalidate();
             }
             true
         })
@@ -328,31 +363,60 @@ impl EmulebbCore {
             });
             true
         });
-        anyhow::ensure!(
-            registered,
-            "P2P startup route is unavailable or blocked by VPN Guard"
-        );
+        anyhow::ensure!(registered, PeerStartupInterrupted::RegistrationUnavailable);
         Ok(Some(VpnP2pRegistration {
             cancel: Arc::clone(cancel),
             changes: self.vpn_guard_egress.clone(),
         }))
     }
 
-    /// Retire stopped generations while local control and route observation continue.
+    /// Replace a revoked runtime only after the current binding and guard admit it.
     pub async fn run_vpn_guard_p2p_revocations(&self) {
         let mut changes = self.vpn_guard_egress.subscribe();
+        let mut recovery = None;
+        let mut retry_at = Instant::now();
         loop {
-            let retiring = changes
-                .borrow_and_update()
-                .p2p
-                .as_ref()
-                .filter(|p2p| p2p.cancel.is_cancelled())
-                .map(|p2p| Arc::clone(&p2p.cancel));
-            if let Some(retiring) = retiring {
-                self.retire_vpn_guard_runtime(&retiring).await;
+            let (retiring, route_ready) = {
+                let state = changes.borrow_and_update();
+                let retiring = state
+                    .p2p
+                    .as_ref()
+                    .filter(|p2p| p2p.cancel.is_cancelled())
+                    .map(|p2p| Arc::clone(&p2p.cancel));
+                let route_ready = state.p2p.is_none()
+                    && self.current_p2p_network(&state).is_some_and(|network| {
+                        !vpn_guard::status(network, self.ed2k_reachability.get(), &state.report)
+                            .startup_blocked
+                    });
+                (retiring, route_ready)
+            };
+            if let Some(retiring) = retiring
+                && let Some(previous) = self.retire_vpn_guard_runtime(&retiring).await
+            {
+                recovery = Some(previous);
+                retry_at = Instant::now();
+                continue;
             }
-            if changes.changed().await.is_err() {
-                return;
+            if route_ready
+                && Instant::now() >= retry_at
+                && let Some(previous) = recovery.as_ref()
+            {
+                match self.recover_peer_runtime(previous).await {
+                    Ok(()) => recovery = None,
+                    Err(error) => {
+                        tracing::warn!(%error, "selected-route P2P recovery deferred");
+                        retry_at = Instant::now() + P2P_RECOVERY_RETRY;
+                    }
+                }
+                continue;
+            }
+            tokio::select! {
+                change = changes.changed() => {
+                    if change.is_err() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep_until(retry_at), if route_ready && recovery.is_some() => {}
             }
         }
     }
@@ -410,10 +474,17 @@ impl EmulebbCore {
 
     /// Wait for the guard to open before an automatic startup attempt.
     pub async fn wait_for_vpn_guard_startup(&self) {
+        if self.ed2k_network.is_none() {
+            return;
+        }
         let mut changes = self.vpn_guard_egress.subscribe();
-        while self.vpn_guard_status().startup_blocked
-            || (self.ed2k_network.is_some() && self.admitted_ed2k_network().is_none())
-        {
+        loop {
+            if self
+                .standalone_p2p_network(&changes.borrow_and_update())
+                .is_ok()
+            {
+                return;
+            }
             if changes.changed().await.is_err() {
                 return;
             }
@@ -717,7 +788,8 @@ mod tests {
         );
         network.egress_route = EgressRoute::StrictInterface;
         let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
-        let mut state = vpn_guard::EgressProbeState::with_forward_dns(Some(&network), vec![]);
+        let mut state =
+            vpn_guard::EgressProbeState::with_hostname_lookup(Some(&network), Default::default());
         let retired = state.binding.dns_for(&binding).unwrap();
 
         state.invalidate();

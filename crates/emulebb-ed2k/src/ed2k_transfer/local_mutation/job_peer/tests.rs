@@ -136,6 +136,7 @@ async fn cancelled_status_observer_preserves_owned_commit_and_releases_work_budg
             job.token,
             &delta,
             runtime.lock_manifest(job.token).await,
+            None,
         )
         .unwrap();
     ready.await.unwrap();

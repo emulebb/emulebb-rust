@@ -9,8 +9,8 @@
 
 use std::{future::Future, time::Instant};
 
-use chrono::Utc;
 use emulebb_ed2k::ed2k_server::Ed2kBackgroundSearchInterrupted;
+use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -419,7 +419,7 @@ impl EmulebbCore {
             return;
         }
         search.progress = progress;
-        search.updated_at = Utc::now();
+        search.updated_at = OffsetDateTime::now_utc();
     }
 
     /// Re-queues a dispatched-but-not-completed search (bounded retries) or

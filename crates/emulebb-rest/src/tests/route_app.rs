@@ -90,6 +90,129 @@ async fn settings_get_captures_complete_saved_effective_and_application_state() 
 }
 
 #[tokio::test]
+async fn settings_response_frames_hold_profile_capacity_until_final_drop() {
+    use http_body_util::BodyExt;
+
+    let (app, _, _, sql) = atomic_settings_router();
+    let (status, written) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"1","set":{"storage":{"incomingDirectory":"x".repeat(120_000)}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{written}");
+    assert_eq!(written["meta"]["settingsRevision"], "2");
+    let saved = saved_settings_row(&sql);
+    let request = || {
+        Request::builder()
+            .uri("/api/v1/settings")
+            .header("X-API-Key", "secret")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let mut retained = Vec::new();
+    let mut refused = false;
+    for _ in 0..96 {
+        let response = app.clone().oneshot(request()).await.unwrap();
+        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            let error: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(error["error"]["code"], "PERSISTENCE_BUSY");
+            refused = true;
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(frame.len() >= 120_000);
+        if retained.is_empty() {
+            let document: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(document["meta"]["settingsRevision"], "2");
+            assert_eq!(document["data"], written["data"]);
+        }
+        retained.push(frame.clone());
+        drop(frame);
+        drop(body);
+    }
+
+    assert!(!retained.is_empty());
+    assert!(
+        refused,
+        "queued Settings response frames must exhaust the profile quota"
+    );
+    drop(retained);
+
+    let (status, read) = atomic_settings_response(&app, "GET", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read["meta"]["settingsRevision"], "2");
+    assert_eq!(saved_settings_row(&sql), saved);
+}
+
+#[tokio::test]
+async fn settings_patch_reserves_wire_capacity_before_commit() {
+    use http_body_util::BodyExt;
+
+    let (app, _, _, sql) = atomic_settings_router();
+    let (status, _) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"1","set":{"storage":{"incomingDirectory":"x".repeat(120_000)}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let edit = |revision: i64| json!({"expectedRevision":revision.to_string(),"set":{"network":{"nickname":"Retained response"}}});
+    let mut revision = 2;
+    let mut retained = Vec::new();
+    let mut refused = false;
+    for _ in 0..96 {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/settings")
+                    .header("X-API-Key", "secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(edit(revision).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let mut body = response.into_body();
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        let document: Value = serde_json::from_slice(&frame).unwrap();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(document["error"]["code"], "PERSISTENCE_BUSY");
+            refused = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::OK);
+        revision += 1;
+        assert_eq!(document["meta"]["settingsRevision"], revision.to_string());
+        assert!(frame.len() >= 120_000);
+        retained.push(frame.slice(..1));
+    }
+
+    assert!(!retained.is_empty());
+    assert!(
+        refused,
+        "retained PATCH bodies must exhaust the profile quota"
+    );
+    assert_eq!(saved_settings_row(&sql).0, revision);
+    drop(retained);
+
+    let (status, document) = atomic_settings_response(&app, "PATCH", edit(revision)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        document["meta"]["settingsRevision"],
+        (revision + 1).to_string()
+    );
+    assert_eq!(saved_settings_row(&sql).0, revision + 1);
+}
+
+#[tokio::test]
 async fn settings_patch_saves_restart_values_and_applies_only_admitted_live_values() {
     let (app, core, database, _) = atomic_settings_router();
     let (status,updated)=atomic_settings_response(&app,"PATCH",json!({"expectedRevision":"1","set":{
@@ -254,9 +377,16 @@ async fn settings_validation_reports_independent_issues_and_preserves_saved_and_
     let (app, core, _, sql) = atomic_settings_router();
     let before = saved_settings_row(&sql);
     let effective = core.effective_settings().await.unwrap();
-    let (status,error)=atomic_settings_response(&app,"PATCH",json!({"expectedRevision":"1","set":{
-        "network":{"nickname":"","nat":{"enabled":"private-input"}},"transfers":{"upload":{"baseSlots":0}}
-    }})).await;
+    let (status, error) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"1","set":{
+            "network":{"nickname":"","nat":{"enabled":"private-input"}},
+            "transfers":{"upload":{"baseSlots":0}},
+            "security":{"vpnGuard":{"allowedPublicIpCidrs":["240.0.0.0/4"]}}
+        }}),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
     assert_eq!(error["error"]["code"], "INVALID_ARGUMENT");
     let issues = error["error"]["details"]["issues"].as_array().unwrap();
@@ -268,12 +398,102 @@ async fn settings_validation_reports_independent_issues_and_preserves_saved_and_
         vec![
             "network.nickname",
             "network.nat.enabled",
-            "transfers.upload.baseSlots"
+            "transfers.upload.baseSlots",
+            "security.vpnGuard.allowedPublicIpCidrs"
         ]
     );
     assert!(!error.to_string().contains("private-input"));
     assert_eq!(saved_settings_row(&sql), before);
     assert_eq!(core.effective_settings().await.unwrap(), effective);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn settings_windows_paths_require_profile_relative_or_fully_qualified_forms() {
+    let (app, core, _, sql) = atomic_settings_router();
+    let before = saved_settings_row(&sql);
+    let effective_before = core.effective_settings().await.unwrap();
+    for settings in [
+        json!({
+            "storage":{
+                "incomingDirectory":r"\Incoming",
+                "tempDirectory":r"C:Temp"
+            },
+            "security":{"ipFilter":{"filePath":r"\ipfilter.dat"}}
+        }),
+        json!({
+            "storage":{
+                "incomingDirectory":r"\\.\pipe\Incoming",
+                "tempDirectory":r"C:\media\bad*name"
+            },
+            "security":{"ipFilter":{"filePath":r"\\server\bad?share\ipfilter.dat"}}
+        }),
+    ] {
+        let (status, error) = atomic_settings_response(
+            &app,
+            "PATCH",
+            json!({"expectedRevision":"1","set":settings}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"]["code"], "INVALID_ARGUMENT");
+        let issues = error["error"]["details"]["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 3);
+        for key in [
+            "storage.incomingDirectory",
+            "storage.tempDirectory",
+            "security.ipFilter.filePath",
+        ] {
+            assert!(
+                issues.iter().any(|issue| issue["key"] == key),
+                "{key}: {error}"
+            );
+        }
+    }
+    assert_eq!(saved_settings_row(&sql), before);
+    assert_eq!(core.effective_settings().await.unwrap(), effective_before);
+
+    let (status, saved) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"1","set":{
+            "storage":{
+                "incomingDirectory":r"media\incoming",
+                "tempDirectory":r"C:\media\temp"
+            },
+            "security":{"ipFilter":{"filePath":r"\\server\share\ipfilter.dat"}}
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["meta"]["settingsRevision"], "2");
+    assert_eq!(
+        saved["data"]["saved"]["storage"]["incomingDirectory"]["value"],
+        r"media\incoming"
+    );
+    assert_eq!(
+        saved["data"]["saved"]["storage"]["tempDirectory"]["value"],
+        r"C:\media\temp"
+    );
+    assert_eq!(
+        saved["data"]["saved"]["security"]["ipFilter"]["filePath"]["value"],
+        r"\\server\share\ipfilter.dat"
+    );
+
+    let volume_path = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Incoming";
+    let (status, saved) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"2","set":{"storage":{"incomingDirectory":volume_path}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["meta"]["settingsRevision"], "3");
+    assert_eq!(
+        saved["data"]["saved"]["storage"]["incomingDirectory"]["value"],
+        volume_path
+    );
+    assert_eq!(core.effective_settings().await.unwrap(), effective_before);
 }
 
 #[tokio::test]
@@ -527,7 +747,7 @@ async fn app_shutdown_requires_confirmation_and_signals_daemon() {
 
 #[tokio::test]
 async fn diagnostic_bundle_is_returned_inline_without_daemon_persistence() {
-    let capture_started_at = chrono::Utc::now().timestamp();
+    let capture_started_at = time::OffsetDateTime::now_utc().unix_timestamp();
     let runtime_dir = unique_test_dir("diagnostic-bundle");
     let transfer_root = runtime_dir.join("transfers");
     let core = Arc::new(
@@ -606,7 +826,10 @@ async fn diagnostic_bundle_is_returned_inline_without_daemon_persistence() {
     assert!(value.get("byteCount").is_none());
     assert_eq!(value["schema"], "emulebb.diagnostic-bundle.v8");
     let captured_at = value["capturedAt"].as_i64().unwrap();
-    assert!((capture_started_at..=chrono::Utc::now().timestamp()).contains(&captured_at));
+    assert!(
+        (capture_started_at..=time::OffsetDateTime::now_utc().unix_timestamp())
+            .contains(&captured_at)
+    );
     assert_eq!(value["budget"]["maxBytes"], 4_194_304);
     assert_eq!(value["budget"]["encodedBytes"], body.len());
     assert_eq!(value["summary"]["artifactFileCount"], 0);

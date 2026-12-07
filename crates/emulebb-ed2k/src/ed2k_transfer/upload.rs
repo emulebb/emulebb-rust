@@ -2,12 +2,14 @@
 
 use std::{
     str::FromStr,
-    sync::atomic::Ordering,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use emulebb_kad_proto::Ed2kHash;
-use emulebb_metadata::MetadataPeerCredit;
+use emulebb_metadata::{
+    MetadataPeerCredit, MetadataStore, MetadataUploadWaitObservation, has_usable_peer_user_hash,
+};
 
 use crate::config::Ed2kUploadQueueRuntimeConfig;
 
@@ -15,22 +17,58 @@ use super::{
     Ed2kTransferRuntime, Ed2kUploadPeerIdentity, Ed2kUploadQueueCapacitySnapshot,
     Ed2kUploadQueueSnapshotEntry, Ed2kUploadRangeAdmission, Ed2kUploadSessionHandle,
     Ed2kUploadSessionStatus, Ed2kUploadThrottleReservation, Ed2kUploadWorkGuard,
-    upload_queue::{DEFAULT_CREDIT_SCORE_PERMILLE, credit_score_permille, upload_priority_score},
+    upload_queue::{
+        DEFAULT_CREDIT_SCORE_PERMILLE, Ed2kUploadQueueState, credit_score_permille,
+        upload_priority_score,
+    },
     upload_queue_config_from_policy, upload_queue_policy_from_config,
 };
 
+const UPLOAD_WAIT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Default)]
+pub(super) struct UploadWaitCheckpointWriter {
+    last_attempt: Option<Instant>,
+    last_written: Option<Vec<MetadataUploadWaitObservation>>,
+}
+
+impl UploadWaitCheckpointWriter {
+    fn replace(
+        &mut self,
+        metadata: &MetadataStore,
+        rows: Vec<MetadataUploadWaitObservation>,
+    ) -> anyhow::Result<()> {
+        if self.last_written.as_ref() != Some(&rows) {
+            metadata.replace_upload_wait_observations(&rows)?;
+            self.last_written = Some(rows);
+        }
+        Ok(())
+    }
+}
+
+/// Exact TCP upload request and the pinned key verified on that transport.
+#[derive(Clone)]
+pub(crate) struct Ed2kUploadTcpAsk {
+    pub(crate) requested_at: Instant,
+    pub(crate) requested_at_s: i64,
+    pub(crate) verified_public_key: Option<Vec<u8>>,
+}
+
+impl Ed2kUploadTcpAsk {
+    pub(crate) fn new(verified_public_key: Option<Vec<u8>>) -> Self {
+        Self {
+            requested_at: Instant::now(),
+            requested_at_s: unix_time_s(),
+            verified_public_key,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ed2kSecureIdentBindOutcome {
-    BoundFirstKey {
-        pinned_public_key: Vec<u8>,
-        credit_wiped: bool,
-    },
-    MatchedPinnedKey {
-        pinned_public_key: Vec<u8>,
-    },
-    RejectedKeyMismatch {
-        pinned_public_key: Vec<u8>,
-    },
+    BoundFirstKey { pinned_public_key: Vec<u8> },
+    MatchedPinnedKey { pinned_public_key: Vec<u8> },
+    RejectedKeyMismatch { pinned_public_key: Vec<u8> },
 }
 
 impl Ed2kSecureIdentBindOutcome {
@@ -46,16 +84,6 @@ impl Ed2kSecureIdentBindOutcome {
             | Self::MatchedPinnedKey { pinned_public_key }
             | Self::RejectedKeyMismatch { pinned_public_key } => pinned_public_key,
         }
-    }
-
-    fn credit_wiped(&self) -> bool {
-        matches!(
-            self,
-            Self::BoundFirstKey {
-                credit_wiped: true,
-                ..
-            }
-        )
     }
 }
 
@@ -107,8 +135,36 @@ impl Ed2kTransferRuntime {
         file_hash: &Ed2kHash,
         connection_id: u64,
     ) -> (Ed2kUploadSessionHandle, Ed2kUploadSessionStatus) {
-        self.begin_upload_session_with_connection_at(peer, file_hash, connection_id, Instant::now())
-            .await
+        self.begin_upload_session_with_connection_at(
+            peer,
+            file_hash,
+            connection_id,
+            Instant::now(),
+            None,
+        )
+        .await
+    }
+
+    /// Admit an exact upload ask with its transport's authentication evidence.
+    pub(crate) async fn begin_tcp_upload_session(
+        &self,
+        peer: Ed2kUploadPeerIdentity,
+        file_hash: &Ed2kHash,
+        connection_id: Option<u64>,
+        ask: Ed2kUploadTcpAsk,
+    ) -> (Ed2kUploadSessionHandle, Ed2kUploadSessionStatus) {
+        let connection_id = connection_id.unwrap_or_else(|| {
+            self.next_upload_connection_id
+                .fetch_add(1, Ordering::Relaxed)
+        });
+        self.begin_upload_session_with_connection_at(
+            peer,
+            file_hash,
+            connection_id,
+            Instant::now(),
+            Some(ask),
+        )
+        .await
     }
 
     /// Records a peer (re)starting an upload session for a file, returning the
@@ -140,7 +196,7 @@ impl Ed2kTransferRuntime {
         let connection_id = self
             .next_upload_connection_id
             .fetch_add(1, Ordering::Relaxed);
-        self.begin_upload_session_with_connection_at(peer, file_hash, connection_id, now)
+        self.begin_upload_session_with_connection_at(peer, file_hash, connection_id, now, None)
             .await
     }
 
@@ -150,6 +206,7 @@ impl Ed2kTransferRuntime {
         file_hash: &Ed2kHash,
         connection_id: u64,
         now: Instant,
+        tcp_ask: Option<Ed2kUploadTcpAsk>,
     ) -> (Ed2kUploadSessionHandle, Ed2kUploadSessionStatus) {
         let credit_score_permille = self.peer_credit_score_permille(&peer);
         // MFC repeat_file_request parity: surface a peer that keeps (re)starting an
@@ -195,6 +252,7 @@ impl Ed2kTransferRuntime {
                 all_time_upload_ratio_permille,
                 file_size,
                 live_same_ip_connections,
+                tcp_ask,
             );
             queue.bind_session_handle(&mut handle);
             status
@@ -208,6 +266,25 @@ impl Ed2kTransferRuntime {
         &self,
         handle: &mut Ed2kUploadSessionHandle,
         peer: Ed2kUploadPeerIdentity,
+    ) -> Ed2kUploadSessionStatus {
+        self.refresh_upload_session(handle, peer, None).await
+    }
+
+    /// Refresh only the live binding for the exact TCP upload ask on this handle.
+    pub(crate) async fn refresh_tcp_upload_session_peer(
+        &self,
+        handle: &mut Ed2kUploadSessionHandle,
+        peer: Ed2kUploadPeerIdentity,
+        ask: Ed2kUploadTcpAsk,
+    ) -> Ed2kUploadSessionStatus {
+        self.refresh_upload_session(handle, peer, Some(ask)).await
+    }
+
+    async fn refresh_upload_session(
+        &self,
+        handle: &mut Ed2kUploadSessionHandle,
+        peer: Ed2kUploadPeerIdentity,
+        tcp_ask: Option<Ed2kUploadTcpAsk>,
     ) -> Ed2kUploadSessionStatus {
         let Ok(file_hash) = Ed2kHash::from_str(handle.file_hash_hex()) else {
             return Ed2kUploadSessionStatus::Stale;
@@ -229,6 +306,7 @@ impl Ed2kTransferRuntime {
             credit_score_permille,
             all_time_upload_ratio_permille,
             file_size,
+            tcp_ask,
         )
     }
 
@@ -283,10 +361,50 @@ impl Ed2kTransferRuntime {
 
     pub(crate) async fn maintain_upload_queue(&self) {
         let shared_file_hashes = self.servable_shared_file_hashes().await;
-        self.upload_queue
-            .lock()
-            .await
-            .maintain(&shared_file_hashes, Instant::now());
+        let now = Instant::now();
+        let mut queue = self.upload_queue.lock().await;
+        queue.maintain(&shared_file_hashes, now);
+        self.schedule_upload_wait_checkpoint(&mut queue, now);
+    }
+
+    fn schedule_upload_wait_checkpoint(&self, queue: &mut Ed2kUploadQueueState, now: Instant) {
+        let Ok(mut writer) = Arc::clone(&self.upload_wait_checkpoint_writer).try_lock_owned()
+        else {
+            return;
+        };
+        if writer.last_attempt.is_some_and(|previous| {
+            now.saturating_duration_since(previous) < UPLOAD_WAIT_CHECKPOINT_INTERVAL
+        }) {
+            return;
+        }
+        let Some(rows) = queue.upload_wait_observations(now, unix_time_s(), false) else {
+            return;
+        };
+        writer.last_attempt = Some(now);
+        let metadata = self.metadata.clone();
+        // The worker owns the gate through commit even if the listener retires.
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = writer.replace(&metadata, rows) {
+                tracing::warn!(%error, "upload wait checkpoint failed");
+            }
+        });
+    }
+
+    /// Seal and save the profile's final waiting snapshot before network shutdown.
+    pub async fn finish_upload_wait_checkpoint(&self) -> anyhow::Result<()> {
+        let mut writer = Arc::clone(&self.upload_wait_checkpoint_writer)
+            .lock_owned()
+            .await;
+        let rows = self.upload_queue.lock().await.upload_wait_observations(
+            Instant::now(),
+            unix_time_s(),
+            true,
+        );
+        if let Some(rows) = rows {
+            let metadata = self.metadata.clone();
+            tokio::task::spawn_blocking(move || writer.replace(&metadata, rows)).await??;
+        }
+        Ok(())
     }
 
     pub(super) async fn servable_shared_file_hashes(
@@ -737,8 +855,7 @@ impl Ed2kTransferRuntime {
         &self,
         user_hash: [u8; 16],
     ) -> anyhow::Result<Option<Vec<u8>>> {
-        self.metadata
-            .peer_secure_ident_public_key(&hex::encode(user_hash))
+        self.metadata.peer_secure_ident_public_key(user_hash)
     }
 
     /// Pin the first verified secure-ident key and classify later binds without
@@ -749,8 +866,8 @@ impl Ed2kTransferRuntime {
         public_key: &[u8],
     ) -> anyhow::Result<Ed2kSecureIdentBindOutcome> {
         anyhow::ensure!(
-            user_hash != [0; 16],
-            "SecureIdent binding requires a peer user hash"
+            has_usable_peer_user_hash(&user_hash),
+            "SecureIdent binding requires a usable peer user hash"
         );
         if let Some(pinned_public_key) = self.pinned_secure_ident_public_key(user_hash)?
             && pinned_public_key != public_key
@@ -762,31 +879,17 @@ impl Ed2kTransferRuntime {
         // verified bind can wipe unsecured credit without a later background
         // flush resurrecting it.
         self.settle_parked_peer_credit(user_hash)?;
-        let (first_bind, credit_wiped, pinned_public_key) = self
+        let (first_bind, _, pinned_public_key) = self
             .metadata
-            .pin_verified_secure_ident(&hex::encode(user_hash), public_key)?;
+            .pin_verified_secure_ident(user_hash, public_key)?;
         if first_bind {
-            return Ok(Ed2kSecureIdentBindOutcome::BoundFirstKey {
-                pinned_public_key,
-                credit_wiped,
-            });
+            return Ok(Ed2kSecureIdentBindOutcome::BoundFirstKey { pinned_public_key });
         }
         if pinned_public_key == public_key {
             Ok(Ed2kSecureIdentBindOutcome::MatchedPinnedKey { pinned_public_key })
         } else {
             Ok(Ed2kSecureIdentBindOutcome::RejectedKeyMismatch { pinned_public_key })
         }
-    }
-
-    /// Compatibility bridge for callers that only need the first-bind credit
-    /// wipe result.
-    pub(crate) fn record_verified_secure_ident(
-        &self,
-        user_hash: [u8; 16],
-        public_key: &[u8],
-    ) -> anyhow::Result<bool> {
-        self.bind_verified_secure_ident(user_hash, public_key)
-            .map(|outcome| outcome.credit_wiped())
     }
 
     /// The requested file's size, feeding the queue's per-session transfer cap
@@ -858,17 +961,10 @@ impl Ed2kTransferRuntime {
         self.shared_catalog.write().await.sync_accounting(hash);
     }
 
-    /// Enable/disable the credit system live (eMule `thePrefs.GetCreditSystem()`).
-    /// When disabled every peer scores the neutral 1.0 credit ratio.
-    pub fn set_credit_system_enabled(&self, enabled: bool) {
-        self.credit_system_enabled.store(enabled, Ordering::Relaxed);
-    }
-
     fn peer_credit_score_permille(&self, peer: &Ed2kUploadPeerIdentity) -> i128 {
-        // Award queue credit only to verified identities. Stock eMule also
-        // weights peers in IS_NOTAVAILABLE, whose hash claim is unauthenticated.
-        // With the credit system off, every peer gets the neutral 1.0 ratio.
-        if !peer.ident_verified || !self.credit_system_enabled.load(Ordering::Relaxed) {
+        // Only verified identities earn queue credit. Capture their ratio
+        // regardless of policy so the queue can reweight existing waiters live.
+        if !peer.ident_verified {
             return DEFAULT_CREDIT_SCORE_PERMILLE;
         }
         let Some(user_hash) = peer.user_hash else {

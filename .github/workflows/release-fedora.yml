@@ -27,7 +27,30 @@ permissions:
   actions: read
 
 jobs:
+  resolve-actions:
+    name: Resolve pinned Fedora actions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Check each immutable action exists before the native fan-out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          actions=$(awk '$1 == "uses:" {print $2} $1 == "-" && $2 == "uses:" {print $3}' \
+            .github/workflows/release-fedora.yml | tr '@' ' ' | sort -u)
+          test -n "$actions"
+          while read -r action revision; do
+            [[ "$action" =~ ^actions/[a-z-]+$ && "$revision" =~ ^[0-9a-f]{40}$ ]]
+            resolved=$(gh api "repos/$action/git/commits/$revision" --jq .sha)
+            test "$resolved" = "$revision"
+          done <<< "$actions"
+
   installed-rpm:
+    needs: resolve-actions
     if: ${{ !inputs.retained_diagnostic }}
     continue-on-error: ${{ inputs.allow_failure }}
     name: Fedora RPM lifecycle (${{ matrix.machine }})
@@ -70,7 +93,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 28d07c687bb6db2fb44053fa45eda8d90d5a6f32
+          ref: 663911f71cc834a22266b8fbe7bfafd1670e0c22
           path: harness
           persist-credentials: false
       - &fedora-tooling-checkout
@@ -78,7 +101,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
-          ref: 459f0d74dfc02c3735d388b9475a1471495d0a9c
+          ref: ecd61279e217c42a994ee0e144871804f4ce2d12
           path: tooling
           persist-credentials: false
       - name: Download the source-bound GNU payload
@@ -108,6 +131,9 @@ jobs:
             --mount "type=bind,source=$GITHUB_WORKSPACE/tooling,target=/workspace/repos/emulebb-tooling,readonly" \
             --mount "type=bind,source=$OUTPUT_ROOT,target=/output" \
             -w /workspace/repos/emulebb-build "$FEDORA_IMAGE" bash -euo pipefail -c '
+              test -f "$EMULEBB_WORKSPACE_ROOT/repos/emulebb-rust/Cargo.toml"
+              test -d "$EMULEBB_WORKSPACE_OUTPUT_ROOT/inputs"
+              test -w "$EMULEBB_WORKSPACE_OUTPUT_ROOT"
               dnf -qy install --setopt=install_weak_deps=False rpm-build dpkg python3-pip git desktop-file-utils appstream
               python3 -m venv /tmp/qualifier
               rust=/workspace/repos/emulebb-rust
@@ -118,6 +144,7 @@ jobs:
               /tmp/qualifier/bin/python -B -c "from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_fedora_candidate; directory = prepare_fedora_candidate(Path(\"/output\"), Path(\"/output/inputs\"), os.environ[\"RELEASE_VERSION\"], os.environ[\"MACHINE\"]); Path(\"/tmp/fedora-candidate-directory\").write_text(str(directory), encoding=\"utf-8\")"
               directory=$(cat /tmp/fedora-candidate-directory)
               report="$directory/emulebb-rust-v$RELEASE_VERSION-distribution-fedora-$MACHINE-smoke.json"
+              [[ "$(realpath -m -- "$report")" == "$(realpath -- "$EMULEBB_WORKSPACE_OUTPUT_ROOT")/"* ]]
               /tmp/qualifier/bin/python -B "$harness/scripts/smoke-rust-release-package.py" \
                 --release-dir "$directory" --release-version "$RELEASE_VERSION" --rust-repo "$rust" \
                 --target-os linux --platform "$SMOKE_PLATFORM" --linux-install rpm \
@@ -144,6 +171,7 @@ jobs:
           retention-days: 30
 
   retained-diagnostic:
+    needs: resolve-actions
     name: Retained Fedora RPM diagnostic (${{ matrix.machine }})
     if: ${{ inputs.retained_diagnostic }}
     runs-on: ${{ matrix.runner }}

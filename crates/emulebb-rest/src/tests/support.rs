@@ -43,11 +43,19 @@ pub(crate) fn test_search_router() -> Router {
 }
 
 pub(crate) fn test_search_core(files: &[IndexedFile]) -> Arc<EmulebbCore> {
+    test_search_core_with_seed(files, |_| {})
+}
+
+pub(crate) fn test_search_core_with_seed(
+    files: &[IndexedFile],
+    seed: impl FnOnce(&emulebb_metadata::MetadataStore),
+) -> Arc<EmulebbCore> {
     let runtime_dir = unique_test_dir("search-core");
     let index = FileIndex::open(runtime_dir.join("metadata.sqlite")).unwrap();
     if !files.is_empty() {
-        seed_recorded_search(&index.metadata_store(), files);
+        seed_recorded_search(&index.metadata_store(), files, None);
     }
+    seed(&index.metadata_store());
     Arc::new(
         EmulebbCore::new_with_network(
             "test",
@@ -288,7 +296,11 @@ pub(crate) async fn known_library_hash(app: &Router, byte: u8) -> String {
 
 /// Persist recorded server evidence for browsing/download route tests. Live
 /// search creation remains empty and never consults these fixture results.
-fn seed_recorded_search(store: &emulebb_metadata::MetadataStore, files: &[IndexedFile]) {
+pub(crate) fn seed_recorded_search(
+    store: &emulebb_metadata::MetadataStore,
+    files: &[IndexedFile],
+    aich_root: Option<[u8; 20]>,
+) -> i64 {
     use emulebb_metadata::{
         MetadataContentClaim, MetadataContentMetadata, MetadataContentObservationEvent,
         MetadataObservationOrigin, MetadataSearchData, MetadataSearchProjection,
@@ -337,6 +349,7 @@ fn seed_recorded_search(store: &emulebb_metadata::MetadataStore, files: &[Indexe
                         name: Some(file.name.clone()),
                         source_count: Some(sources),
                         file_type: Some(file.content_type.clone()),
+                        aich_root,
                         ..Default::default()
                     },
                     observed_at_s: 1,
@@ -365,8 +378,10 @@ fn seed_recorded_search(store: &emulebb_metadata::MetadataStore, files: &[Indexe
                         media_length_seconds: 0,
                         media_bitrate_kbps: 0,
                         media_codec: String::new(),
-                        rating: 0,
-                        aich_hash: String::new(),
+                        rating: None,
+                        aich_hash: aich_root
+                            .map(|root| data_encoding::BASE32_NOPAD.encode(&root))
+                            .unwrap_or_default(),
                         complete: false,
                         directory: String::new(),
                     }],
@@ -386,4 +401,5 @@ fn seed_recorded_search(store: &emulebb_metadata::MetadataStore, files: &[Indexe
             &[],
         )
         .unwrap();
+    session_id
 }

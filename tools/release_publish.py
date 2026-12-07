@@ -321,6 +321,7 @@ def candidate_context(args: argparse.Namespace, owner):
                   "runAttempt": args.run_attempt, "workflowSha": args.workflow_sha},
         platform_profile=args.platform_profile,
         release_validator_build_sha=args.release_validator_build_ref,
+        oci_builder_sha=args.oci_builder_ref,
         producer_build_root=getattr(args, "producer_build_repo", None),
         **apk,
     ).checked()
@@ -344,7 +345,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     names = {artifact["name"] for artifact in data["artifacts"]}
     local = local_asset_urls is not None
     nightly = not local and data.get("channel") == "nightly"
-    docs = "https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/"
+    docs = "https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/"
     if local:
         if (data.get("origin") != "local-development" or "workflow" not in data or data["workflow"] is not None
                 or data.get("publicationEligible") is not False or set(local_asset_urls) != names | {candidate_name}):
@@ -401,6 +402,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         "fedora-aarch64": (("Fedora aarch64", stem + "linux-aarch64.rpm"),),
         "macos-universal2": (("macOS Universal2 · Intel and Apple Silicon", stem + "macos-universal2.dmg"),),
         "nas": (("Generic NAS · Docker Compose · native amd64 and arm64 smoke", stem + "nas-compose.zip"),),
+        "compose": (("Debian · Docker Compose · native amd64 and arm64 lifecycle", stem + "compose.zip"),),
         "openwrt": (("OpenWrt x86_64 · guest smoke", stem + "linux-x86_64-openwrt.apk"),),
         "openwrt-arm64": (("OpenWrt aarch64 · guest smoke", stem + "linux-aarch64-openwrt.apk"),),
         "scoop": (("Windows · Scoop · x64 and ARM64 clean install and lifecycle smoke", stem + "scoop.json"),),
@@ -469,7 +471,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
                 ))
     if data["images"]:
         lines.extend(("### Container images", "", "| Variant | Platforms | Immutable image |", "|---|---|---|"))
-        for variant, image in sorted(data["images"].items()):
+        for variant, image in sorted(data["images"].items(), key=lambda item: (item[0] != "debian", item[0])):
             digest = image["ociManifestDigest"]
             if local:
                 archive = image["archiveName"]
@@ -477,7 +479,8 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
                 payloads.add(archive)
             else:
                 reference = f"`ghcr.io/{repository.lower()}@{digest}`"
-            lines.append(f"| {variant.capitalize()} | {', '.join(sorted(image['platforms']))} | {reference} |")
+            label = {"debian": "Debian 13 (default)", "ubuntu": "Ubuntu", "alpine": "Alpine"}[variant]
+            lines.append(f"| {label} | {', '.join(sorted(image['platforms']))} | {reference} |")
         lines.append("")
     if nightly:
         build_run = f"https://github.com/{repository}/actions/runs/{workflow['runId']}#artifacts"
@@ -679,7 +682,7 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
 def candidate_outputs(path: Path, data: dict, output: Path | None) -> None:
     """Expose only verified scalar identities to dependent publishing jobs."""
     values = {"candidate_sha256": _sha256(path),
-              "ubuntu_digest": data["images"]["ubuntu"]["ociManifestDigest"],
+              "debian_digest": data["images"]["debian"]["ociManifestDigest"],
               "alpine_digest": data["images"]["alpine"]["ociManifestDigest"]}
     if output is not None:
         with output.open("a", encoding="utf-8", newline="\n") as stream:
@@ -694,25 +697,25 @@ def registry(*arguments: str) -> str:
 
 
 def _image_targets(version: str, digests: dict[str, str]) -> dict[str, str]:
-    if (SEMVER_RE.fullmatch(version) is None or set(digests) != {"ubuntu", "alpine"}
+    if (SEMVER_RE.fullmatch(version) is None or set(digests) != {"debian", "alpine"}
             or any(not isinstance(value, str) or OCI_DIGEST_RE.fullmatch(value) is None
                    for value in digests.values())):
         raise RuntimeError("Image publication requires a valid version and both bound OCI digests")
-    return {version + "-ubuntu": digests["ubuntu"], version + "-alpine": digests["alpine"],
-            version: digests["ubuntu"]}
+    return {version + "-debian": digests["debian"], version + "-alpine": digests["alpine"],
+            version: digests["debian"]}
 
 
 def publish_verified_images(*, repository: str, version: str, digests: dict[str, str],
                             archives: dict[str, Path], client=registry) -> None:
     """Preflight every immutable ref before importing either already-verified archive."""
     targets = _image_targets(version, digests)
-    if set(archives) != {"ubuntu", "alpine"}:
+    if set(archives) != {"debian", "alpine"}:
         raise RuntimeError("Image publication requires both verified archives")
     tags = set(client("tag", "ls", repository).splitlines())
     for tag, expected in targets.items():
         if tag in tags and client("image", "digest", repository + ":" + tag) != expected:
             raise RuntimeError(f"Immutable image tag conflicts with the verified candidate: {tag}")
-    for variant in ("ubuntu", "alpine"):
+    for variant in ("debian", "alpine"):
         tag = version + "-" + variant
         reference = repository + ":" + tag
         if tag not in tags:
@@ -720,9 +723,9 @@ def publish_verified_images(*, repository: str, version: str, digests: dict[str,
         if client("image", "digest", reference) != digests[variant]:
             raise RuntimeError(f"Imported image differs from the verified candidate: {variant}")
     if version not in tags:
-        client("image", "copy", repository + "@" + digests["ubuntu"], repository + ":" + version)
-    if client("image", "digest", repository + ":" + version) != digests["ubuntu"]:
-        raise RuntimeError("Default image tag differs from the verified Ubuntu candidate")
+        client("image", "copy", repository + "@" + digests["debian"], repository + ":" + version)
+    if client("image", "digest", repository + ":" + version) != digests["debian"]:
+        raise RuntimeError("Default image tag differs from the verified Debian candidate")
 
 
 def promote_nightly(*, repository: str, version: str, digests: dict[str, str], client=registry) -> None:
@@ -731,8 +734,8 @@ def promote_nightly(*, repository: str, version: str, digests: dict[str, str], c
     for tag, expected in targets.items():
         if client("image", "digest", repository + ":" + tag) != expected:
             raise RuntimeError(f"Versioned image changed before nightly promotion: {tag}")
-    channels = {"nightly-ubuntu": digests["ubuntu"], "nightly-alpine": digests["alpine"],
-                "nightly": digests["ubuntu"]}
+    channels = {"nightly-debian": digests["debian"], "nightly-alpine": digests["alpine"],
+                "nightly": digests["debian"]}
     for tag, expected in channels.items():
         client("image", "copy", repository + "@" + expected, repository + ":" + tag)
         if client("image", "digest", repository + ":" + tag) != expected:
@@ -866,6 +869,7 @@ def build_parser() -> argparse.ArgumentParser:
             "release-version": "RELEASE_VERSION", "channel": "RELEASE_CHANNEL",
             "source-sha": "EMULEBB_SOURCE_REVISION", "emulebb-build-ref": "EMULEBB_BUILD_REF",
             "release-validator-build-ref": "EMULEBB_RELEASE_VALIDATOR_REF",
+            "oci-builder-ref": "EMULEBB_OCI_BUILD_REF",
             "emulebb-build-tests-ref": "EMULEBB_BUILD_TESTS_REF", "emulebb-tooling-ref": "EMULEBB_TOOLING_REF",
             "emulebb-miniupnp-ref": "MINIUPNP_REF", "emulebb-libpcpnatpmp-ref": "PCPNATPMP_REF",
             "repository": "GITHUB_REPOSITORY", "run-id": "GITHUB_RUN_ID",
@@ -907,7 +911,7 @@ def build_parser() -> argparse.ArgumentParser:
     for flag, environment in {
         "release-version": "RELEASE_VERSION", "source-sha": "EMULEBB_SOURCE_REVISION",
         "repository": "GITHUB_REPOSITORY", "workflow-sha": "GITHUB_WORKFLOW_SHA",
-        "ubuntu-digest": "UBUNTU_DIGEST", "alpine-digest": "ALPINE_DIGEST",
+        "debian-digest": "DEBIAN_DIGEST", "alpine-digest": "ALPINE_DIGEST",
     }.items():
         default = os.environ.get(environment)
         channel.add_argument("--" + flag, default=default, required=not default)
@@ -997,9 +1001,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 require_publication_source(args.repository, args.source_sha)
                 publish_verified_images(
                     repository="ghcr.io/emulebb/emulebb-rust", version=args.release_version,
-                    digests={variant: data["images"][variant]["ociManifestDigest"] for variant in ("ubuntu", "alpine")},
+                    digests={variant: data["images"][variant]["ociManifestDigest"] for variant in ("debian", "alpine")},
                     archives={variant: args.archives_dir.resolve() / data["images"][variant]["archive"]
-                              for variant in ("ubuntu", "alpine")},
+                              for variant in ("debian", "alpine")},
                 )
             candidate_outputs(path, data, args.github_output)
         return 0
@@ -1009,7 +1013,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 or args.workflow_sha != os.environ.get("GITHUB_WORKFLOW_SHA")):
             raise RuntimeError("Nightly promotion requires the actual GitHub workflow")
         checked_checkout(ROOT, args.workflow_sha, label="Nightly control")
-        digests = {"ubuntu": args.ubuntu_digest, "alpine": args.alpine_digest}
+        digests = {"debian": args.debian_digest, "alpine": args.alpine_digest}
         _image_targets(args.release_version, digests)
         require_publication_source(args.repository, args.source_sha)
         promote_nightly(repository="ghcr.io/emulebb/emulebb-rust", version=args.release_version, digests=digests)

@@ -1,6 +1,9 @@
 use super::*;
 use crate::ed2k_tcp::{CT_MOD_VERSION, PeerAdvertisement};
+use crate::kad_firewall::FirewallUdpPacketOutcome;
+use crate::reachability::{NatPortGrant, ReachabilityRuntimeAuthority, ReachabilitySnapshot};
 use emulebb_settings::product::DEFAULT_NICKNAME;
+use time::OffsetDateTime;
 
 /// Serializes tests that read the exact hello tag count or mutate the
 /// process-wide hello buddy snapshot, so a concurrent buddy advertisement does
@@ -464,7 +467,7 @@ fn hello_answer_matches_truthful_plaintext_profile() {
     });
 
     let expected = decode(
-            "e3680000004c73bec566140e7e6083c450c9af026f8395581b524fb60600000002010001190068747470733a2f2f656d756c6562622e6769746875622e696f030100113c000000030100f951b651b6030100fa12021334030100fe3a240000030100fb00200100b07b02ef8810",
+            "e3620000004c73bec566140e7e6083c450c9af026f8395581b524fb60600000002010001130068747470733a2f2f656d756c6562622e6f7267030100113c000000030100f951b651b6030100fa12021334030100fe3a240000030100fb00200100b07b02ef8810",
         )
         .unwrap();
 
@@ -570,6 +573,32 @@ fn legacy_upload_classification_uses_hello_identity_evidence() {
             .stock_software
             .is_stock_class_below_ten()
     );
+}
+
+#[test]
+fn marker_only_hello_hash_is_anonymous_but_preserves_software_markers() {
+    use crate::ed2k_tcp::{CT_NAME, TAGTYPE_STR1};
+
+    let name = [TAGTYPE_STR1 | 0x80, CT_NAME, b'a'];
+    let mut answer = hello_answer_payload_with_raw_tags(1, &name);
+    answer[..16].fill(0);
+    answer[5] = 14;
+    answer[14] = 111;
+
+    let mut request = vec![16];
+    request.extend_from_slice(&answer);
+    for profile in [
+        decode_hello_profile(&request).unwrap(),
+        decode_hello_answer_profile(&answer).unwrap(),
+    ] {
+        assert_eq!(profile.identity.user_hash, [0; 16]);
+        assert!(profile.stock_software.has_emule_hash());
+    }
+
+    answer[0] = 0x42;
+    let real_identity = decode_hello_answer_profile(&answer).unwrap();
+    assert_eq!(real_identity.identity.user_hash.as_slice(), &answer[..16]);
+    assert!(real_identity.stock_software.has_emule_hash());
 }
 
 #[test]
@@ -778,6 +807,98 @@ fn connect_options_disable_crypt_layer_when_obfuscation_is_off() {
     assert_eq!(emule_connect_options(false), 0);
 }
 
+async fn enrich_test_hello_identity(
+    identity: Ed2kHelloIdentity,
+    server_state: &Arc<RwLock<Ed2kServerState>>,
+    firewall: &Arc<Mutex<KadFirewallState>>,
+    kad: KadHelloIdentityState,
+) -> Ed2kHelloIdentity {
+    enrich_hello_identity(identity, server_state, firewall, || {
+        (kad, ReachabilitySnapshot::default())
+    })
+    .await
+}
+
+fn complete_hello_udp_probe(
+    firewall: &mut KadFirewallState,
+    binding: (Option<Ipv4Addr>, u64),
+    verified_port: u16,
+) {
+    let helper = "203.0.113.10".parse().unwrap();
+    let now = OffsetDateTime::now_utc();
+    assert!(firewall.begin_udp_check_for_binding(
+        [helper],
+        [41000, verified_port],
+        now,
+        binding,
+        tokio::time::Instant::now() + Duration::from_secs(30),
+    ));
+    assert!(matches!(
+        firewall.record_firewall_udp_packet(helper, 0, verified_port, now),
+        FirewallUdpPacketOutcome::Open(_)
+    ));
+}
+
+#[tokio::test]
+async fn peer_hello_uses_current_udp_proof_then_gateway_then_bound_port() {
+    let authority = ReachabilityRuntimeAuthority::new();
+    let reachability = authority.reader();
+    let runtime = authority.begin_runtime();
+    let writer = runtime.writer();
+    writer.set_peer_confirmed_udp_port(51000);
+
+    let base = Ed2kHelloIdentity {
+        advertisement: Default::default(),
+        user_hash: [0xAB; 16],
+        client_id: 0,
+        tcp_port: 41001,
+        udp_port: 41000,
+        server_ip: 0,
+        server_port: 0,
+        connect_options: emule_connect_options(true),
+        direct_udp_callback: false,
+    };
+    let server_state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let ip = Ipv4Addr::new(192, 0, 2, 81);
+    let binding = (Some(ip), 1);
+    let mut firewall = KadFirewallState::default();
+    complete_hello_udp_probe(&mut firewall, binding, 53000);
+    let firewall = Arc::new(Mutex::new(firewall));
+
+    for (binding, gateway_port, expected_port, expected_callback) in [
+        (Some(binding), Some(45000), 53000, true),
+        (Some((Some(ip), 2)), Some(45000), 45000, false),
+        (
+            Some((Some(Ipv4Addr::new(192, 0, 2, 82)), 1)),
+            None,
+            41000,
+            false,
+        ),
+        (None, Some(45000), 45000, false),
+    ] {
+        writer.set_nat_mapped_ports(
+            None,
+            gateway_port.and_then(|port| NatPortGrant::new(port, None)),
+        );
+        let snapshot = reachability.snapshot();
+        assert_eq!(snapshot.advertised_udp_port(41000), 51000);
+        let identity = enrich_hello_identity(base.clone(), &server_state, &firewall, || {
+            (
+                KadHelloIdentityState {
+                    running: binding.is_some(),
+                    udp_probe_binding: binding,
+                    ..KadHelloIdentityState::default()
+                },
+                snapshot,
+            )
+        })
+        .await;
+
+        assert_eq!(identity.udp_port, expected_port);
+        assert_eq!(identity.direct_udp_callback, expected_callback);
+    }
+}
+
 #[tokio::test]
 async fn enrich_hello_identity_sets_direct_udp_callback_for_initial_kad_verdict() {
     let server_state = Arc::new(RwLock::new(Ed2kServerState {
@@ -787,11 +908,10 @@ async fn enrich_hello_identity_sets_direct_udp_callback_for_initial_kad_verdict(
         ..Ed2kServerState::default()
     }));
     let mut firewall = KadFirewallState::default();
-    firewall.udp_open = true;
-    firewall.udp_verified = true;
+    complete_hello_udp_probe(&mut firewall, (None, 1), 41000);
     let kad_firewall = Arc::new(Mutex::new(firewall));
 
-    let identity = enrich_hello_identity(
+    let identity = enrich_test_hello_identity(
         Ed2kHelloIdentity {
             advertisement: Default::default(),
             user_hash: [0xAB; 16],
@@ -807,6 +927,7 @@ async fn enrich_hello_identity_sets_direct_udp_callback_for_initial_kad_verdict(
         &kad_firewall,
         KadHelloIdentityState {
             running: true,
+            udp_probe_binding: Some((None, 1)),
             ..KadHelloIdentityState::default()
         },
     )
@@ -827,7 +948,7 @@ async fn enrich_hello_identity_keeps_server_endpoint_zero_until_connected() {
     }));
     let kad_firewall = Arc::new(Mutex::new(KadFirewallState::default()));
 
-    let identity = enrich_hello_identity(
+    let identity = enrich_test_hello_identity(
         Ed2kHelloIdentity {
             advertisement: Default::default(),
             user_hash: [0xEF; 16],
@@ -878,14 +999,35 @@ async fn enrich_hello_identity_advertises_direct_callback_using_kad_reachability
         }));
         let mut firewall = KadFirewallState::default();
         firewall.tcp_firewalled_verdict = Some(tcp_firewalled);
-        firewall.udp_open = udp_open;
-        firewall.udp_verified = udp_verified;
-        let identity = enrich_hello_identity(
+        let binding = (None, 1);
+        if udp_open && udp_verified {
+            complete_hello_udp_probe(&mut firewall, binding, 41000);
+        } else if udp_verified {
+            let helpers = [
+                "203.0.113.11".parse().unwrap(),
+                "203.0.113.12".parse().unwrap(),
+            ];
+            let now = OffsetDateTime::now_utc();
+            assert!(firewall.begin_udp_check_for_binding(
+                helpers,
+                [41000],
+                now,
+                binding,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            ));
+            for helper in helpers {
+                firewall.record_udp_check_request_sent(helper);
+                firewall.record_helper_test_failed(helper, "helper reported closed");
+            }
+            assert!(!firewall.finish_udp_check(now).unwrap().open);
+        }
+        let identity = enrich_test_hello_identity(
             base.clone(),
             &server_state,
             &Arc::new(Mutex::new(firewall)),
             KadHelloIdentityState {
                 running,
+                udp_probe_binding: running.then_some(binding),
                 ..KadHelloIdentityState::default()
             },
         )
@@ -919,14 +1061,14 @@ async fn kad_open_identity_precedes_the_connected_server_assignment() {
         direct_udp_callback: false,
     };
 
-    let unknown_kad_ip = enrich_hello_identity(
+    let unknown_kad_ip = enrich_test_hello_identity(
         base.clone(),
         &server_state,
         &kad_firewall,
         KadHelloIdentityState {
             running: true,
             connected: true,
-            public_ip: None,
+            ..KadHelloIdentityState::default()
         },
     )
     .await;
@@ -938,7 +1080,7 @@ async fn kad_open_identity_precedes_the_connected_server_assignment() {
     assert_eq!(unknown_kad_ip.server_port, server_endpoint.port());
 
     let public_ip = Ipv4Addr::new(198, 51, 100, 7);
-    let known_kad_ip = enrich_hello_identity(
+    let known_kad_ip = enrich_test_hello_identity(
         base,
         &server_state,
         &kad_firewall,
@@ -946,6 +1088,7 @@ async fn kad_open_identity_precedes_the_connected_server_assignment() {
             running: true,
             connected: true,
             public_ip: Some(public_ip),
+            ..KadHelloIdentityState::default()
         },
     )
     .await;
@@ -979,11 +1122,11 @@ async fn kad_firewalled_identity_uses_the_server_then_the_stock_sentinel() {
     let kad_identity = KadHelloIdentityState {
         running: true,
         connected: true,
-        public_ip: None,
+        ..KadHelloIdentityState::default()
     };
 
     let server_backed =
-        enrich_hello_identity(base.clone(), &server_state, &kad_firewall, kad_identity).await;
+        enrich_test_hello_identity(base.clone(), &server_state, &kad_firewall, kad_identity).await;
     assert_eq!(server_backed.client_id, 6);
 
     {
@@ -991,7 +1134,8 @@ async fn kad_firewalled_identity_uses_the_server_then_the_stock_sentinel() {
         state.connected = false;
         state.client_id = None;
     }
-    let kad_only = enrich_hello_identity(base, &server_state, &kad_firewall, kad_identity).await;
+    let kad_only =
+        enrich_test_hello_identity(base, &server_state, &kad_firewall, kad_identity).await;
     assert_eq!(kad_only.client_id, 1);
 }
 

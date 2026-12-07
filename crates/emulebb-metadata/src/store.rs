@@ -31,6 +31,48 @@ pub struct InitialProfileStorage {
     pub shared_dir: PathBuf,
 }
 
+/// An edit to the profile-wide sharing exclusion rules.
+pub enum SharedIgnoreEdit<'a> {
+    Add(&'a str),
+    Remove(&'a str),
+    SetDefault { key: &'a str, enabled: bool },
+}
+
+pub struct SharedIgnoreSnapshot {
+    pub custom: Vec<String>,
+    pub disabled_defaults: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct SharedIgnoreCommitUncertain(rusqlite::Error);
+
+impl std::fmt::Display for SharedIgnoreCommitUncertain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "shared ignore rule commit outcome is uncertain: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for SharedIgnoreCommitUncertain {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+#[derive(Debug)]
+pub struct SharedIgnorePolicyChanged;
+
+impl std::fmt::Display for SharedIgnorePolicyChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shared file ignore rules changed during the operation")
+    }
+}
+
+impl std::error::Error for SharedIgnorePolicyChanged {}
+
 type StorageInitializer = Box<dyn FnOnce() -> Result<InitialProfileStorage>>;
 
 #[derive(Debug, Clone)]
@@ -680,27 +722,12 @@ impl MetadataStore {
     }
 
     pub fn add_shared_file_ignore_pattern(&self, pattern: &str) -> Result<()> {
-        let conn = self.connection()?;
-        let changed = conn.execute(
-            "INSERT OR IGNORE INTO shared_file_ignore_patterns(pattern, created_at_s) VALUES (?1, ?2)",
-            params![pattern, unix_s()],
-        )?;
-        if changed != 0 {
-            self.ignore_rules_revision.fetch_add(1, Ordering::Release);
-        }
-        Ok(())
+        self.write_shared_ignore_rule(SharedIgnoreEdit::Add(pattern))
+            .map(|_| ())
     }
 
     pub fn remove_shared_file_ignore_pattern(&self, pattern: &str) -> Result<bool> {
-        let conn = self.connection()?;
-        let removed = conn.execute(
-            "DELETE FROM shared_file_ignore_patterns WHERE pattern = ?1",
-            params![pattern],
-        )?;
-        if removed != 0 {
-            self.ignore_rules_revision.fetch_add(1, Ordering::Release);
-        }
-        Ok(removed != 0)
+        self.write_shared_ignore_rule(SharedIgnoreEdit::Remove(pattern))
     }
 
     pub fn shared_file_ignore_patterns(&self) -> Result<Vec<String>> {
@@ -713,27 +740,20 @@ impl MetadataStore {
         rule_key: &str,
         enabled: bool,
     ) -> Result<()> {
-        anyhow::ensure!(!rule_key.trim().is_empty(), "rule key must not be empty");
+        self.write_shared_ignore_rule(SharedIgnoreEdit::SetDefault {
+            key: rule_key,
+            enabled,
+        })
+        .map(|_| ())
+    }
+
+    fn write_shared_ignore_rule(&self, edit: SharedIgnoreEdit<'_>) -> Result<bool> {
         let conn = self.connection()?;
-        let changed = if enabled {
-            conn.execute(
-                "DELETE FROM shared_default_ignore_overrides WHERE rule_key = ?1",
-                params![rule_key],
-            )?
-        } else {
-            conn.execute(
-                r#"
-                INSERT INTO shared_default_ignore_overrides(rule_key, enabled, updated_at_s)
-                VALUES (?1, 0, ?2)
-                ON CONFLICT(rule_key) DO UPDATE SET enabled = 0, updated_at_s = excluded.updated_at_s
-                "#,
-                params![rule_key, unix_s()],
-            )?
-        };
-        if changed != 0 {
+        let changed = write_shared_ignore_rule(&conn, edit)?;
+        if changed {
             self.ignore_rules_revision.fetch_add(1, Ordering::Release);
         }
-        Ok(())
+        Ok(changed)
     }
 
     pub fn disabled_shared_default_ignore_rules(&self) -> Result<Vec<String>> {
@@ -746,6 +766,16 @@ impl MetadataStore {
         self.ignore_rules_revision.load(Ordering::Acquire)
     }
 
+    /// Compare while holding the profile connection guard so a rule edit
+    /// cannot interleave with the following admission transaction.
+    pub(crate) fn ensure_shared_ignore_rules_revision(&self, expected: u64) -> Result<()> {
+        ensure!(
+            self.shared_ignore_rules_revision() == expected,
+            SharedIgnorePolicyChanged
+        );
+        Ok(())
+    }
+
     /// Read the rules and the cache revision under the same connection guard.
     pub fn shared_ignore_rules_snapshot(&self) -> Result<(u64, Vec<String>, Vec<String>)> {
         let conn = self.connection()?;
@@ -754,6 +784,47 @@ impl MetadataStore {
             read_ignore_rule_values(&conn, CUSTOM_IGNORE_RULES)?,
             read_ignore_rule_values(&conn, DISABLED_DEFAULT_IGNORE_RULES)?,
         ))
+    }
+
+    /// Read both public rule lists with one connection guard and backing-store budget.
+    pub fn bounded_shared_ignore_rules(
+        &self,
+        budget: usize,
+    ) -> Result<Option<SharedIgnoreSnapshot>> {
+        let mut conn = self.connection()?;
+        let transaction = conn.transaction()?;
+        let rules = read_bounded_ignore_rules(&transaction, budget)?;
+        transaction.commit()?;
+        Ok(rules)
+    }
+
+    /// Apply and read back one edit in one transaction. Edits that grow the set
+    /// roll back if the resulting reply would exceed its budget. Reductions can
+    /// clean up an oversized set over multiple edits.
+    pub fn edit_shared_ignore_rules(
+        &self,
+        edit: SharedIgnoreEdit<'_>,
+        budget: usize,
+    ) -> Result<(bool, Option<SharedIgnoreSnapshot>)> {
+        let growing = matches!(
+            edit,
+            SharedIgnoreEdit::Add(_) | SharedIgnoreEdit::SetDefault { enabled: false, .. }
+        );
+        let mut conn = self.connection()?;
+        let transaction = conn.transaction()?;
+        let changed = write_shared_ignore_rule(&transaction, edit)?;
+        let snapshot = read_bounded_ignore_rules(&transaction, budget)?;
+        if growing && snapshot.is_none() {
+            return Ok((false, None));
+        }
+        let commit = transaction.commit();
+        // Treat an uncertain commit as a possible rule change for every
+        // decision still holding the old compiled policy.
+        if changed {
+            self.ignore_rules_revision.fetch_add(1, Ordering::Release);
+        }
+        commit.map_err(SharedIgnoreCommitUncertain)?;
+        Ok((changed, snapshot))
     }
 
     pub fn table_count(&self, table_name: &str) -> Result<i64> {
@@ -775,12 +846,148 @@ const CUSTOM_IGNORE_RULES: &str =
     "SELECT pattern FROM shared_file_ignore_patterns ORDER BY pattern";
 const DISABLED_DEFAULT_IGNORE_RULES: &str =
     "SELECT rule_key FROM shared_default_ignore_overrides WHERE enabled = 0 ORDER BY rule_key";
+// Budget four 64-bit String slots per entry for spare capacity and projection,
+// even on 32-bit hosts, so identical rule sets have the same public limit.
+const IGNORE_RULE_ENTRY_BYTES: usize = 4 * 24;
+
+fn write_shared_ignore_rule(conn: &Connection, edit: SharedIgnoreEdit<'_>) -> Result<bool> {
+    let changed = match edit {
+        SharedIgnoreEdit::Add(pattern) => conn.execute(
+            "INSERT OR IGNORE INTO shared_file_ignore_patterns(pattern, created_at_s) VALUES (?1, ?2)",
+            params![pattern, unix_s()],
+        )?,
+        SharedIgnoreEdit::Remove(pattern) => conn.execute(
+            "DELETE FROM shared_file_ignore_patterns WHERE pattern = ?1",
+            params![pattern],
+        )?,
+        SharedIgnoreEdit::SetDefault { key, enabled } => {
+            ensure!(!key.trim().is_empty(), "rule key must not be empty");
+            if enabled {
+                conn.execute(
+                    "DELETE FROM shared_default_ignore_overrides WHERE rule_key = ?1",
+                    params![key],
+                )?
+            } else {
+                conn.execute(
+                    "INSERT INTO shared_default_ignore_overrides(rule_key, enabled, updated_at_s) VALUES (?1, 0, ?2) ON CONFLICT(rule_key) DO UPDATE SET enabled = 0, updated_at_s = excluded.updated_at_s WHERE enabled != 0",
+                    params![key, unix_s()],
+                )?
+            }
+        }
+    };
+    Ok(changed != 0)
+}
+
+fn read_bounded_ignore_rules(
+    conn: &Connection,
+    mut budget: usize,
+) -> Result<Option<SharedIgnoreSnapshot>> {
+    let mut custom = Vec::new();
+    let mut disabled_defaults = Vec::new();
+    for (sql, values) in [
+        (CUSTOM_IGNORE_RULES, &mut custom),
+        (DISABLED_DEFAULT_IGNORE_RULES, &mut disabled_defaults),
+    ] {
+        let mut statement = conn.prepare_cached(sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let value = row.get_ref(0)?.as_str()?;
+            let charge = value.len().saturating_add(IGNORE_RULE_ENTRY_BYTES);
+            let Some(remaining) = budget.checked_sub(charge) else {
+                return Ok(None);
+            };
+            budget = remaining;
+            values.push(value.to_owned());
+        }
+    }
+    Ok(Some(SharedIgnoreSnapshot {
+        custom,
+        disabled_defaults,
+    }))
+}
 
 fn read_ignore_rule_values(conn: &Connection, sql: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map([], |row| row.get(0))?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+#[test]
+fn shared_ignore_budget_rolls_back_add_and_allows_oversized_cleanup() {
+    let store = MetadataStore::in_memory().unwrap();
+    let first = "*.private";
+    let second = "*.secret";
+    let budget = first.len() + IGNORE_RULE_ENTRY_BYTES;
+    let (changed, rules) = store
+        .edit_shared_ignore_rules(SharedIgnoreEdit::Add(first), budget)
+        .unwrap();
+    assert!(changed);
+    assert_eq!(rules.unwrap().custom, [first]);
+    let revision = store.shared_ignore_rules_revision();
+    let (changed, rules) = store
+        .edit_shared_ignore_rules(SharedIgnoreEdit::Add(second), budget)
+        .unwrap();
+    assert!(!changed);
+    assert!(rules.is_none());
+    assert_eq!(store.shared_ignore_rules_revision(), revision);
+    let (changed, rules) = store
+        .edit_shared_ignore_rules(
+            SharedIgnoreEdit::SetDefault {
+                key: "noise.desktop-ini",
+                enabled: false,
+            },
+            budget,
+        )
+        .unwrap();
+    assert!(!changed);
+    assert!(rules.is_none());
+    assert!(
+        store
+            .disabled_shared_default_ignore_rules()
+            .unwrap()
+            .is_empty()
+    );
+    store.add_shared_file_ignore_pattern(second).unwrap();
+    store.add_shared_file_ignore_pattern("*.local").unwrap();
+    assert!(store.bounded_shared_ignore_rules(budget).unwrap().is_none());
+    let (changed, rules) = store
+        .edit_shared_ignore_rules(SharedIgnoreEdit::Remove("*.local"), budget)
+        .unwrap();
+    assert!(changed);
+    assert!(rules.is_none());
+    let (changed, rules) = store
+        .edit_shared_ignore_rules(SharedIgnoreEdit::Remove(second), budget)
+        .unwrap();
+    assert!(changed);
+    assert_eq!(rules.unwrap().custom, [first]);
+}
+
+#[cfg(test)]
+#[test]
+fn shared_ignore_commit_uncertainty_retires_the_previous_policy_generation() {
+    let store = MetadataStore::in_memory().unwrap();
+    let revision = store.shared_ignore_rules_revision();
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE synthetic_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE synthetic_child(id INTEGER REFERENCES synthetic_parent(id)
+             DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER synthetic_ignore_commit_failure AFTER INSERT ON shared_file_ignore_patterns
+         BEGIN INSERT INTO synthetic_child VALUES (1); END;",
+        )
+        .unwrap();
+
+    let Err(error) = store.edit_shared_ignore_rules(SharedIgnoreEdit::Add("*.private"), 1024)
+    else {
+        panic!("the deferred foreign key must fail at commit");
+    };
+    assert!(error.is::<SharedIgnoreCommitUncertain>());
+    assert_eq!(store.shared_ignore_rules_revision(), revision + 1);
+    assert!(store.shared_file_ignore_patterns().unwrap().is_empty());
 }
 
 /// Reconcile aggregate root and membership eligibility after origin changes.

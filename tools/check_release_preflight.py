@@ -184,6 +184,7 @@ def main() -> None:
         "openapiSha256": openapi_sha256,
         "apkSchema": apk_schema, "apkBuilderSha": args.apk_builder_sha, "apkHarnessSha": args.apk_harness_sha,
         "androidShellSchema": shell_schema,
+        "apkPeerProfileSeed": "passed",
         "validatorSha": args.validator_sha,
         "preparedImage": args.prepared_image, "preparedImageAttestation": attestation,
     }, sort_keys=True))

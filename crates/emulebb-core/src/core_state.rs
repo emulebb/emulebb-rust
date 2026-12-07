@@ -177,6 +177,7 @@ impl KadAichVoteCache {
 
 use tokio_util::sync::CancellationToken;
 
+use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::NativeFileFingerprint;
 
 use crate::{
@@ -204,7 +205,7 @@ pub(crate) struct CoreState {
     /// public search id. Terminal settlement and deletion remove the handle.
     pub(crate) search_cancels: HashMap<String, CancellationToken>,
     pub(crate) kad_aich_search_votes: KadAichVoteCache,
-    pub(crate) transfers: HashMap<String, Transfer>,
+    pub(crate) transfers: HashMap<Ed2kHash, Transfer>,
     pub(crate) settings: crate::settings::RuntimeSettings,
     pub(crate) categories: BTreeMap<i64, Category>,
     pub(crate) friends: BTreeMap<String, Friend>,
@@ -241,7 +242,8 @@ pub(crate) struct CoreState {
         HashMap<crate::ed2k_sources::Ed2kDirectCallbackKey, Instant>,
     pub(crate) shared_directories: Vec<emulebb_metadata::MetadataSharedDirectoryRoot>,
     pub(crate) monitor_shared_hashes: HashMap<PathBuf, MonitoredSharedFile>,
-    pub(crate) kad_running: bool,
+    /// Operator or startup intent, retained while the bound peer transport recovers.
+    pub(crate) kad_requested: bool,
     /// Last time the periodic `sched:source_count` snapshot was emitted, so the
     /// download-source picture is throttled to roughly the MFC snapshot cadence
     /// instead of firing on every source-acquisition round.

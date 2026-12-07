@@ -48,11 +48,14 @@ async fn download_source_friend_routes_report_closed_persistence() {
     let core =
         Arc::new(EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap());
     let (_, download) = core.create_download(serde_json::from_value(json!({
-        "source":{"type":"ed2k-link","link":"ed2k://|file|Sample.bin|4096|00112233445566778899aabbccddeeff|sources,192.0.2.10:4662:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/"},
+        "source":{"type":"ed2k-link","link":"ed2k://|file|Sample.bin|4096|00112233445566778899aabbccddeeff|/|sources,192.0.2.10:4662:135:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/"},
         "intent":"stopped"
     })).unwrap()).await.unwrap();
     let id = download.id;
     drop(download);
+    let sources = core.download_sources_page(id, 0, 1).await.unwrap().unwrap();
+    let source_id = sources.sources[0].id;
+    drop(sources);
     core.drain_persistence().await.unwrap();
     let app = router(
         core,
@@ -68,9 +71,7 @@ async fn download_source_friend_routes_report_closed_persistence() {
                 Request::builder()
                     .method("POST")
                     .uri(format!(
-                        "/api/v1/downloads/{}/sources/{}/operations/{action}",
-                        id,
-                        "aa".repeat(16)
+                        "/api/v1/downloads/{id}/sources/{source_id}/operations/{action}"
                     ))
                     .header("X-API-Key", "secret")
                     .body(Body::empty())
@@ -453,6 +454,14 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
     let headers = core.search_headers_page(None, 1).await.unwrap();
     let id = headers.value().items[0].id;
     drop(headers);
+    let results = core.search_result_headers_page(id, 0, 1).await.unwrap();
+    let mut rated = results.value().as_ref().unwrap().items[0].clone();
+    drop(results);
+    rated.summary.rating = Some(0);
+    assert_eq!(
+        crate::responses::search_summary_response(id, &rated)["rating"],
+        0
+    );
     let app = router(
         core,
         RestServerSettings {
@@ -476,6 +485,7 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
     assert_eq!(status, StatusCode::OK);
     assert_eq!(first["data"][0]["displayName"], "Alpha.bin");
     assert_eq!(first["data"][0]["sizeBytes"], "9007199254740993");
+    assert_eq!(first["data"][0].get("rating"), Some(&Value::Null));
     let (status, by_size) = request(
         &app,
         "GET",
@@ -500,6 +510,30 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(next["data"][0]["displayName"], "Beta.bin");
+    let last_claim = by_size["data"][2]["id"].as_str().unwrap();
+    let terminal = hex::encode(format!("search-results:{id}:displayName:asc|{last_claim}"));
+    let (status, page) = request(
+        &app,
+        "GET",
+        &format!("{path}?sort=displayName&order=asc&cursor={terminal}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["data"], json!([]));
+    assert_eq!(page["meta"]["hasMore"], false);
+    assert!(page["meta"]["nextCursor"].is_null());
+
+    let absent = hex::encode(format!("search-results:{id}:displayName:asc|{}", i64::MAX));
+    let (status, rejected) = request(
+        &app,
+        "GET",
+        &format!("{path}?sort=displayName&order=asc&cursor={absent}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(rejected["error"]["code"], "CURSOR_EXPIRED");
     assert_eq!(
         request(
             &app,
@@ -547,6 +581,21 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
             .0,
         StatusCode::BAD_REQUEST
     );
+    assert_eq!(
+        request(&app, "DELETE", &format!("/api/v1/searches/{id}"), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, missing) = request(
+        &app,
+        "GET",
+        &format!("{path}?sort=displayName&order=asc&cursor={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(missing["error"]["code"], "NOT_FOUND");
 }
 
 #[tokio::test]
@@ -656,6 +705,101 @@ async fn search_to_download_flow_uses_recorded_network_observation() {
     let body = to_bytes(duplicate.into_body(), usize::MAX).await.unwrap();
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["data"]["id"], admitted_id);
+}
+
+#[tokio::test]
+async fn search_result_download_checks_aich_without_persisting_search_root() {
+    let files: Vec<_> = [0x11, 0x22, 0x33]
+        .into_iter()
+        .map(|byte| IndexedFile {
+            ed2k_hash: format!("{byte:02x}").repeat(16),
+            name: "Search.Result.iso".into(),
+            size_bytes: 84,
+            content_type: "iso".into(),
+            availability_score: 2,
+        })
+        .collect();
+    let search_root = [0x12; 20];
+    let mut fixture = None;
+    let core = test_search_core_with_seed(&[], |store| {
+        let search_id = seed_recorded_search(store, &files, Some(search_root));
+        fixture = Some((search_id, store.clone()));
+    });
+    let (search_id, store) = fixture.unwrap();
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let base = format!("/api/v1/searches/{search_id}/results");
+    let (status, page) = request(&app, "GET", &base, None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let results = page["data"].as_array().unwrap();
+    assert_eq!(results.len(), files.len());
+    let search_root_text = data_encoding::BASE32_NOPAD.encode(&search_root);
+    let download_path = |file: &IndexedFile| {
+        let result = results
+            .iter()
+            .find(|result| result["hash"] == file.ed2k_hash.as_str())
+            .unwrap();
+        assert_eq!(result["sizeBytes"], "84");
+        assert_eq!(result["aichHash"], search_root_text.as_str());
+        format!("{base}/{}/download", result["id"].as_str().unwrap())
+    };
+
+    for (file, operator_root, expected_status) in [
+        (&files[0], [0x34; 20], StatusCode::CONFLICT),
+        (&files[1], search_root, StatusCode::OK),
+    ] {
+        let root = data_encoding::BASE32_NOPAD.encode(&operator_root);
+        let link = format!("ed2k://|file|Operator.iso|84|{}|h={root}|/", file.ed2k_hash);
+        let (status, existing) = request(
+            &app,
+            "POST",
+            "/api/v1/downloads",
+            Some(json!({"source":{"type":"ed2k-link","link":link},"intent":"stopped"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{existing}");
+        let path = download_path(file);
+        let (status, reply) = request(&app, "POST", &path, Some(json!({"intent":"stopped"}))).await;
+        assert_eq!(status, expected_status, "{reply}");
+        if expected_status == StatusCode::CONFLICT {
+            assert_eq!(reply["error"]["code"], "DOWNLOAD_CONFLICT");
+        } else {
+            assert_eq!(reply["data"]["id"], existing["data"]["id"]);
+        }
+        let (status, result) =
+            request(&app, "GET", path.strip_suffix("/download").unwrap(), None).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(
+            result["data"]["local"].get("downloadId"),
+            Some(if expected_status == StatusCode::CONFLICT {
+                &Value::Null
+            } else {
+                &existing["data"]["id"]
+            })
+        );
+    }
+
+    let (status, reply) = request(
+        &app,
+        "POST",
+        &download_path(&files[2]),
+        Some(json!({"intent":"stopped"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let id = reply["data"]["id"].as_str().unwrap().parse().unwrap();
+    let job = store.download_job(id).unwrap().unwrap();
+    let identity = store
+        .download_job_aich_identity(job.token)
+        .unwrap()
+        .unwrap();
+    assert_eq!(identity.root, None);
+    assert_eq!(identity.origin, None);
 }
 
 #[tokio::test]

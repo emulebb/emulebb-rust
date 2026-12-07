@@ -18,7 +18,7 @@ packet-diagnostics = ["emulebb-core/packet-diagnostics"]
 data-encoding.workspace = true
 anyhow.workspace = true
 axum.workspace = true
-chrono.workspace = true
+time.workspace = true
 emulebb-diagnostics = { path = "../emulebb-diagnostics" }
 emulebb-core = { path = "../emulebb-core" }
 emulebb-metadata = { path = "../emulebb-metadata" }

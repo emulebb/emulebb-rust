@@ -10,6 +10,7 @@
 mod recovery;
 
 use anyhow::Context;
+use emulebb_ed2k::ed2k_transfer::{NativeDirectoryScanIdentity, native_directory_scan_identity};
 use emulebb_metadata::NativeFileFingerprint;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,8 +23,9 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
 
-use crate::shared_directories::load_shared_file_ignore_policy;
-use emulebb_metadata::MetadataSharedDirectoryRoot;
+use crate::shared_directories::{WatchRejoin, load_shared_file_ignore_policy};
+use crate::shared_file_api::SharePathIgnored;
+use emulebb_metadata::{MetadataSharedDirectoryRoot, MetadataStore};
 
 /// Coalescing window for a bounded raw-event batch. Verified source ingestion
 /// remains responsible for detecting writes that continue during hashing.
@@ -243,14 +245,19 @@ fn coalesce_actions(actions: Vec<MonitorAction>) -> Vec<MonitorAction> {
     }
     // A backend can emit a paired rename plus a redundant destination Modify.
     // Relocation already compares the final destination identity and rehashes
-    // it when needed, so a Share for either endpoint would only race relocation
-    // and create a duplicate source row. A final Remove for the destination is
-    // retained because rename-then-delete is a distinct settled outcome.
-    for (_, action) in renames.values() {
+    // it when needed, so a destination Share is redundant. Source actions
+    // before the rename are superseded. Later actions may refer to a new
+    // occupant of that path and must still run in order.
+    for (rename_sequence, action) in renames.values() {
         let MonitorAction::Rename { from, to } = action else {
             unreachable!("rename map contains only rename actions");
         };
-        by_path.remove(from);
+        if by_path
+            .get(from)
+            .is_some_and(|(sequence, _)| sequence < rename_sequence)
+        {
+            by_path.remove(from);
+        }
         if by_path
             .get(to)
             .is_some_and(|(_, action)| matches!(action, MonitorAction::Share(_)))
@@ -502,7 +509,8 @@ impl Drop for SharedDirMonitor {
 /// the async side; it is the bridge back into the core's existing share / unshare
 /// paths. Returns `None` when no accessible root opts into watching. Failed
 /// subscriptions retain an owned consumer so their loss notices are persisted.
-pub(crate) fn start_monitor<F, Fut>(
+#[cfg(test)]
+fn start_monitor<F, Fut>(
     roots: &[MetadataSharedDirectoryRoot],
     apply: F,
 ) -> Option<SharedDirMonitor>
@@ -510,9 +518,11 @@ where
     F: Fn(MonitorAction) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    start_monitor_with_registration(roots, apply, |watcher, path| {
-        watcher.watch(path, RecursiveMode::Recursive)
-    })
+    start_monitor_with_registration(roots, apply, register_recursive_watch)
+}
+
+fn register_recursive_watch(watcher: &mut RecommendedWatcher, path: &Path) -> notify::Result<()> {
+    watcher.watch(path, RecursiveMode::Recursive)
 }
 
 fn start_monitor_with_registration<F, Fut>(
@@ -930,11 +940,19 @@ pub(crate) enum RootIoRequest {
         tokio::sync::OwnedMutexGuard<()>,
     ),
     Inspect(Vec<MetadataSharedDirectoryRoot>),
+    Availability {
+        roots: Vec<MetadataSharedDirectoryRoot>,
+        metadata: MetadataStore,
+        epoch: u64,
+        pending: HashSet<PathBuf>,
+    },
     InspectDelivery(
         Vec<MetadataSharedDirectoryRoot>,
         PathBuf,
         NativeFileFingerprint,
     ),
+    DirectoryIdentity(PathBuf),
+    FileFingerprint(PathBuf),
     Canonical(Vec<String>),
 }
 
@@ -943,6 +961,9 @@ pub(crate) enum RootIoResult {
     #[cfg(target_os = "linux")]
     WatchesRefreshed(usize),
     Inspected(Vec<(MetadataSharedDirectoryRoot, bool)>),
+    Availability(RootAvailabilityObservation),
+    DirectoryIdentity(Option<NativeDirectoryScanIdentity>),
+    FileFingerprint(Option<NativeFileFingerprint>),
     Canonical(Vec<PathBuf>),
 }
 
@@ -976,9 +997,10 @@ pub(crate) async fn run_root_io(
                     file_size: fingerprint.size_bytes,
                     source_fingerprint: Some(fingerprint),
                 };
-                if !emulebb_ed2k::ed2k_transfer::category_copy_matches(&candidate) {
-                    return Ok(RootIoResult::Inspected(Vec::new()));
-                }
+                anyhow::ensure!(
+                    emulebb_ed2k::ed2k_transfer::category_copy_matches(&candidate),
+                    "delivered output changed before shared root admission"
+                );
                 RootIoRequest::Inspect(roots)
             }
             request => request,
@@ -1015,6 +1037,47 @@ pub(crate) async fn run_root_io(
                         .collect(),
                 ))
             }
+            RootIoRequest::Availability {
+                roots,
+                metadata,
+                epoch,
+                pending,
+            } => {
+                let mut observation = RootAvailabilityObservation {
+                    epoch,
+                    roots: HashMap::new(),
+                    watched_rejoins: HashMap::new(),
+                };
+                for root in crate::shared_directories::consolidate_shared_directory_roots(roots) {
+                    let native = long_path(&root.path);
+                    let observed = native.is_dir();
+                    if observed
+                        && root.watch_enabled
+                        && (!root.accessible || pending.contains(&root.path))
+                        && let Some(completion) =
+                            metadata.shared_root_scan_completion(&root.path)?
+                        && let Some(directory) = native_directory_scan_identity(&native)
+                    {
+                        observation.watched_rejoins.insert(
+                            root.path.clone(),
+                            WatchRejoin {
+                                completion,
+                                directory,
+                                health_epoch: epoch,
+                            },
+                        );
+                    }
+                    observation.roots.insert(root.path, observed);
+                }
+                Ok(RootIoResult::Availability(observation))
+            }
+            RootIoRequest::DirectoryIdentity(path) => Ok(RootIoResult::DirectoryIdentity(
+                native_directory_scan_identity(&long_path(&path)),
+            )),
+            RootIoRequest::FileFingerprint(path) => Ok(RootIoResult::FileFingerprint(
+                emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime::scanned_source_identity(&path)
+                    .and_then(|(_, _, fingerprint)| fingerprint),
+            )),
             RootIoRequest::Canonical(paths) => Ok(RootIoResult::Canonical(
                 paths
                     .iter()
@@ -1029,16 +1092,53 @@ pub(crate) async fn run_root_io(
     result.map_err(|_| crate::persistence_owner::PersistenceError::Worker)?
 }
 
-async fn root_availability_snapshot(core: &EmulebbCore) -> anyhow::Result<HashMap<PathBuf, bool>> {
+async fn monitored_file_fingerprint(
+    core: &EmulebbCore,
+    path: &Path,
+) -> Option<NativeFileFingerprint> {
+    match run_root_io(core, RootIoRequest::FileFingerprint(path.to_path_buf())).await {
+        Ok(RootIoResult::FileFingerprint(fingerprint)) => fingerprint,
+        Ok(_) => unreachable!(),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "watched file fingerprint probe failed");
+            None
+        }
+    }
+}
+
+pub(crate) struct RootAvailabilityObservation {
+    epoch: u64,
+    roots: HashMap<PathBuf, bool>,
+    watched_rejoins: HashMap<PathBuf, WatchRejoin>,
+}
+
+#[cfg(test)]
+async fn root_availability_snapshot(
+    core: &EmulebbCore,
+) -> anyhow::Result<RootAvailabilityObservation> {
+    root_availability_snapshot_for(core, HashSet::new()).await
+}
+
+async fn root_availability_snapshot_for(
+    core: &EmulebbCore,
+    pending: HashSet<PathBuf>,
+) -> anyhow::Result<RootAvailabilityObservation> {
+    let epoch = core.ed2k_transfers.root_observation_epoch().await;
     let roots = crate::shared_directories::root_descriptors(core).await?;
-    let RootIoResult::Inspected(roots) = run_root_io(core, RootIoRequest::Inspect(roots)).await?
+    let RootIoResult::Availability(observation) = run_root_io(
+        core,
+        RootIoRequest::Availability {
+            roots,
+            metadata: core.metadata_store.clone(),
+            epoch,
+            pending,
+        },
+    )
+    .await?
     else {
         unreachable!()
     };
-    Ok(roots
-        .into_iter()
-        .map(|(root, observed)| (root.path, observed))
-        .collect())
+    Ok(observation)
 }
 
 /// Settle a metadata-owning root update before the profile lease is released.
@@ -1068,13 +1168,45 @@ pub(crate) async fn drain_root_sql(core: &EmulebbCore) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) async fn clear_published_root_sql(core: &EmulebbCore, epoch: u64) {
+    // WHY: The rebuild only covers its observed root epoch. Serialize the
+    // check and clear with admission of a newer root SQL writer.
+    let _slot = core.shared_root_sql.lock().await;
+    if core.ed2k_transfers.root_observation_is_current(epoch) {
+        core.shared_root_unpublished.store(false, Ordering::Release);
+    }
+}
+
 async fn reconcile_root_availability(
     core: &EmulebbCore,
     previous: &mut HashMap<PathBuf, bool>,
     pending_rejoin: &mut HashMap<PathBuf, Option<(i64, i64)>>,
     allow_recovery_scan: bool,
 ) -> anyhow::Result<()> {
-    let current = root_availability_snapshot(core).await?;
+    let observation =
+        root_availability_snapshot_for(core, pending_rejoin.keys().cloned().collect()).await?;
+    apply_root_availability(
+        core,
+        observation,
+        previous,
+        pending_rejoin,
+        allow_recovery_scan,
+    )
+    .await
+}
+
+async fn apply_root_availability(
+    core: &EmulebbCore,
+    observation: RootAvailabilityObservation,
+    previous: &mut HashMap<PathBuf, bool>,
+    pending_rejoin: &mut HashMap<PathBuf, Option<(i64, i64)>>,
+    allow_recovery_scan: bool,
+) -> anyhow::Result<()> {
+    let RootAvailabilityObservation {
+        epoch,
+        roots: current,
+        watched_rejoins,
+    } = observation;
     let changed = current
         .iter()
         .filter(|(path, accessible)| previous.get(*path) != Some(*accessible))
@@ -1085,96 +1217,69 @@ async fn reconcile_root_availability(
         .filter(|(_, accessible)| !**accessible)
         .map(|(path, _)| path.clone())
         .collect::<Vec<_>>();
-    if changed.is_empty() && missing.is_empty() && pending_rejoin.is_empty() {
+    if changed.is_empty()
+        && missing.is_empty()
+        && pending_rejoin.is_empty()
+        && !core.shared_root_unpublished.load(Ordering::Acquire)
+    {
         return Ok(());
     }
-    for (path, accessible) in &changed {
-        if *accessible {
-            pending_rejoin.insert(
-                path.clone(),
-                core.metadata_store.shared_root_scan_completion(path)?,
-            );
-        } else {
-            pending_rejoin.remove(path);
-        }
-    }
-    pending_rejoin.retain(|path, _| current.get(path) == Some(&true));
-    let mut withdrawn = false;
-    for root in &missing {
-        let root = root.clone();
-        let unpublished = Arc::clone(&core.shared_root_unpublished);
-        #[cfg(test)]
-        let gate = core.shared_root_sql_gate.lock().unwrap().take();
-        let root_mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
-        let mut slot = core.shared_root_sql.lock().await;
-        if core.lifecycle_state_name() != "running" {
-            return Err(crate::persistence_owner::PersistenceError::Closing.into());
-        }
-        if let Some(previous) = slot.as_mut() {
-            let result = previous.await;
-            slot.take();
-            match result {
-                Ok(Ok(RootSqlResult::Mutation(changed))) => withdrawn |= changed,
-                Ok(Ok(RootSqlResult::Descriptors(_))) => {}
-                Ok(Err(error)) => {
-                    core.shared_root_fault.store(true, Ordering::Release);
-                    return Err(error);
-                }
-                Err(error) => {
-                    core.shared_root_fault.store(true, Ordering::Release);
-                    return Err(error.into());
-                }
-            }
-        }
-        if core.lifecycle_state_name() != "running" {
-            return Err(crate::persistence_owner::PersistenceError::Closing.into());
-        }
-        let metadata = core.metadata_store.clone();
-        *slot = Some(tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if let Some((entered, release)) = gate {
-                let _ = entered.send(());
-                let _ = release.recv();
-            }
-            let _root_mutation = root_mutation;
-            let changed = metadata.set_shared_root_accessible(&root, false)?;
-            if changed {
-                unpublished.store(true, Ordering::Release);
-            }
-            Ok(RootSqlResult::Mutation(changed))
-        }));
-        let result = slot.as_mut().expect("root update is installed").await;
-        slot.take();
-        match result {
-            Ok(Ok(RootSqlResult::Mutation(changed))) => withdrawn |= changed,
-            Ok(Ok(RootSqlResult::Descriptors(_))) => unreachable!(),
-            Ok(Err(error)) => return Err(error),
-            Err(error) => {
-                core.shared_root_fault.store(true, Ordering::Release);
-                return Err(error.into());
-            }
-        }
-    }
+    let (publication_epoch, withdrawn) = if !core.ed2k_transfers.root_observation_is_current(epoch)
     {
+        (None, false)
+    } else if missing.is_empty() {
+        (Some(epoch), false)
+    } else {
+        withdraw_unavailable_roots(core, epoch, missing).await?
+    };
+    if let Some(publication_epoch) = publication_epoch {
         let mut state = core.state.lock().await;
-        for root in &mut state.shared_directories {
-            if let Some((_, accessible)) = changed.iter().find(|(path, _)| path == &root.path) {
-                root.accessible = *accessible;
-                root.shareable = *accessible;
+        // WHY: A retired root and its replacement can have the same native
+        // path. The cache update must not attach an older probe to the new ID.
+        if core
+            .ed2k_transfers
+            .root_observation_is_current(publication_epoch)
+        {
+            for root in &mut state.shared_directories {
+                if let Some((_, accessible)) = changed.iter().find(|(path, _)| path == &root.path) {
+                    root.accessible = *accessible;
+                    root.shareable = *accessible;
+                }
             }
         }
     }
-    if withdrawn {
+    if withdrawn || core.shared_root_unpublished.load(Ordering::Acquire) {
+        let rebuild_epoch = core.ed2k_transfers.root_observation_epoch().await;
         core.ed2k_transfers
             .refresh_complete_shared_catalog()
             .await?;
         core.queue_ed2k_shared_catalog_publish();
-        core.shared_root_unpublished.store(false, Ordering::Release);
+        clear_published_root_sql(core, rebuild_epoch).await;
     }
-    let recovered = changed.iter().any(|(_, accessible)| *accessible);
+    let Some(publication_epoch) = publication_epoch else {
+        return Ok(());
+    };
+    if !core
+        .ed2k_transfers
+        .root_observation_is_current(publication_epoch)
+    {
+        return Ok(());
+    }
+    let mut next_pending = pending_rejoin.clone();
+    for (path, accessible) in &changed {
+        if *accessible {
+            next_pending.insert(
+                path.clone(),
+                core.metadata_store.shared_root_scan_completion(path)?,
+            );
+        } else {
+            next_pending.remove(path);
+        }
+    }
+    next_pending.retain(|path, _| current.get(path) == Some(&true));
     if !core.shared_reload_running.load(Ordering::Acquire) {
         let mut scanned = Vec::new();
-        for (path, baseline) in pending_rejoin.iter() {
+        for (path, baseline) in &next_pending {
             let completion = core.metadata_store.shared_root_scan_completion(path)?;
             if matches!(completion, Some((_, revision)) if revision > 0) && completion != *baseline
             {
@@ -1182,17 +1287,144 @@ async fn reconcile_root_availability(
             }
         }
         for path in scanned {
-            pending_rejoin.remove(&path);
+            next_pending.remove(&path);
         }
     }
-    if allow_recovery_scan
-        && (recovered
-            || (!pending_rejoin.is_empty() && !core.shared_reload_running.load(Ordering::Acquire)))
+    if !core
+        .ed2k_transfers
+        .root_observation_is_current(publication_epoch)
     {
-        core.reload_shared_directories_detached().await?;
+        return Ok(());
     }
+    if allow_recovery_scan {
+        let targeted = core.shared_root_change.coverage.observe_rejoins(
+            next_pending.iter().filter_map(|(path, baseline)| {
+                let mut cut = *watched_rejoins.get(path)?;
+                if Some(cut.completion) != *baseline {
+                    return None;
+                }
+                // The accepted availability batch can advance the epoch when
+                // other missing roots are withdrawn in the same round.
+                cut.health_epoch = publication_epoch;
+                Some(cut)
+            }),
+            tokio::time::Instant::now(),
+        );
+        let needs_full_scan = |path: &Path| {
+            !watched_rejoins
+                .get(path)
+                .is_some_and(|cut| targeted.contains(&cut.completion.0))
+        };
+        if changed
+            .iter()
+            .any(|(path, accessible)| *accessible && needs_full_scan(path))
+            || (!core.shared_reload_running.load(Ordering::Acquire)
+                && next_pending.keys().any(|path| needs_full_scan(path)))
+        {
+            core.reload_shared_directories_detached().await?;
+        }
+    }
+    *pending_rejoin = next_pending;
     *previous = current;
     Ok(())
+}
+
+async fn withdraw_unavailable_roots(
+    core: &EmulebbCore,
+    epoch: u64,
+    missing: Vec<PathBuf>,
+) -> anyhow::Result<(Option<u64>, bool)> {
+    let mut slot = core.shared_root_sql.lock().await;
+    if core.lifecycle_state_name() != "running" {
+        return Err(crate::persistence_owner::PersistenceError::Closing.into());
+    }
+    let mut previously_withdrawn = false;
+    if let Some(previous) = slot.as_mut() {
+        let result = previous.await;
+        slot.take();
+        match result {
+            Ok(Ok(RootSqlResult::Mutation(changed))) => previously_withdrawn = changed,
+            Ok(Ok(RootSqlResult::Descriptors(_))) => {}
+            Ok(Err(error)) => {
+                core.shared_root_fault.store(true, Ordering::Release);
+                return Err(error);
+            }
+            Err(error) => {
+                core.shared_root_fault.store(true, Ordering::Release);
+                return Err(error.into());
+            }
+        }
+    }
+    if core.lifecycle_state_name() != "running" {
+        return Err(crate::persistence_owner::PersistenceError::Closing.into());
+    }
+    // WHY: A retained no-op may still own clean-fence publication after its
+    // epoch advances. Settle that slot before taking the next observation.
+    let Some(root_mutation) = core
+        .ed2k_transfers
+        .begin_observed_root_mutation(epoch)
+        .await?
+    else {
+        return Ok((None, previously_withdrawn));
+    };
+    if core.lifecycle_state_name() != "running" {
+        let clean_epoch = root_mutation.finish();
+        drop(slot);
+        if let Some(epoch) = clean_epoch {
+            core.ed2k_transfers
+                .finish_scoped_root_publication(epoch)
+                .await;
+        }
+        return Err(crate::persistence_owner::PersistenceError::Closing.into());
+    }
+    let publication_epoch = root_mutation.completion_epoch();
+    let unpublished = Arc::clone(&core.shared_root_unpublished);
+    #[cfg(test)]
+    let gate = core.shared_root_sql_gate.lock().unwrap().take();
+    let metadata = core.metadata_store.clone();
+    let runtime = Arc::clone(&core.ed2k_transfers);
+    let fault = Arc::clone(&core.shared_root_fault);
+    *slot = Some(tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            #[cfg(test)]
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            let changed = metadata.set_shared_roots_accessible(missing, false)?;
+            if changed {
+                unpublished.store(true, Ordering::Release);
+            }
+            Ok((changed, root_mutation.finish()))
+        })
+        .await;
+        let (changed, clean_epoch) = match result {
+            Ok(result) => result?,
+            Err(error) => {
+                fault.store(true, Ordering::Release);
+                return Err(error.into());
+            }
+        };
+        // WHY: No targets changed. Clear an otherwise clean fence even if
+        // the health waiter was cancelled after admitting this SQL batch.
+        if !changed && let Some(clean_epoch) = clean_epoch {
+            runtime.finish_scoped_root_publication(clean_epoch).await;
+        }
+        Ok(RootSqlResult::Mutation(changed))
+    }));
+    let result = slot.as_mut().expect("root update is installed").await;
+    slot.take();
+    match result {
+        Ok(Ok(RootSqlResult::Mutation(changed))) => {
+            Ok((Some(publication_epoch), changed || previously_withdrawn))
+        }
+        Ok(Ok(RootSqlResult::Descriptors(_))) => unreachable!(),
+        Ok(Err(error)) => return Err(error),
+        Err(error) => {
+            core.shared_root_fault.store(true, Ordering::Release);
+            return Err(error.into());
+        }
+    }
 }
 
 async fn run_targeted_rehash_attempts<F, Fut>(
@@ -1248,15 +1480,22 @@ async fn reconcile_invalidated_shared_source(
         Err(error) => return TargetedRehashOutcome::Retry(error),
     }
 
-    let (_, _file_size, source_fingerprint) =
-        emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime::scanned_source_identity_from_metadata(
-            &key, &metadata,
-        );
+    let source_fingerprint = monitored_file_fingerprint(core, &key).await;
     match core
         .share_native_local_file_with_progress(&key, None, None)
         .await
     {
         Ok(share) => {
+            if let Some(fingerprint) = source_fingerprint.as_ref() {
+                match admit_verified_path(core, &key, fingerprint, &share.hash, false).await {
+                    Ok(VerifiedPathAdmission::Ignored) => {
+                        return finish_unavailable_invalidated_source(core, invalidation, &key)
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(error) => return TargetedRehashOutcome::Retry(error),
+                }
+            }
             let replaced = register_monitor_shared_hash(
                 core,
                 key.clone(),
@@ -1264,11 +1503,6 @@ async fn reconcile_invalidated_shared_source(
                 source_fingerprint.clone(),
             )
             .await;
-            if let Some(fingerprint) = source_fingerprint.as_ref()
-                && let Err(error) = admit_monitored_path(core, &key, fingerprint, &share.hash).await
-            {
-                tracing::warn!(path = %key.display(), %error, "failed to admit monitored shared file");
-            }
             let mut stale_hashes = vec![invalidation.file_hash.clone()];
             if let Some(replaced) = replaced
                 && !stale_hashes
@@ -1294,6 +1528,9 @@ async fn reconcile_invalidated_shared_source(
                 "re-hashed invalidated shared source",
             );
             TargetedRehashOutcome::Complete
+        }
+        Err(error) if error.is::<SharePathIgnored>() => {
+            finish_unavailable_invalidated_source(core, invalidation, &key).await
         }
         Err(error) => TargetedRehashOutcome::Retry(error),
     }
@@ -1354,7 +1591,10 @@ pub(crate) async fn admit_monitored_path(
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
 ) -> anyhow::Result<bool> {
-    admit_verified_path(core, path, fingerprint, file_hash, false).await
+    Ok(matches!(
+        admit_verified_path(core, path, fingerprint, file_hash, false).await?,
+        VerifiedPathAdmission::Admitted
+    ))
 }
 
 /// Capture only matching ordinary roots using the existing tracked descriptor
@@ -1395,12 +1635,19 @@ pub(crate) async fn prepare_ingest_roots(
     Err(emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy.into())
 }
 
+pub(crate) enum VerifiedPathAdmission {
+    Admitted,
+    Ignored,
+    OutsideRoots,
+    Ineligible,
+}
+
 pub(crate) async fn admit_delivered_path(
     core: &EmulebbCore,
     path: &Path,
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<VerifiedPathAdmission> {
     admit_verified_path(core, path, fingerprint, file_hash, true).await
 }
 
@@ -1409,16 +1656,41 @@ async fn admit_verified_path(
     path: &Path,
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
-    recover_observed_root: bool,
-) -> anyhow::Result<bool> {
+    is_delivery: bool,
+) -> anyhow::Result<VerifiedPathAdmission> {
+    let metadata = tokio::fs::metadata(long_path(path)).await?;
     for _ in 0..16 {
-        let epoch = if recover_observed_root {
+        let policy = load_shared_file_ignore_policy(core)?;
+        if policy.should_ignore(path, &metadata) {
+            if is_delivery {
+                // Ignoring the file skips sharing, but finalization still
+                // needs the same delivery evidence as admission outside roots.
+                run_root_io(
+                    core,
+                    RootIoRequest::InspectDelivery(
+                        Vec::new(),
+                        path.to_path_buf(),
+                        fingerprint.clone(),
+                    ),
+                )
+                .await?;
+            }
+            return Ok(VerifiedPathAdmission::Ignored);
+        }
+        let ignore_revision = policy.revision();
+        let epoch = if is_delivery {
             Some(core.ed2k_transfers.root_observation_epoch().await)
         } else {
             None
         };
         let roots = crate::shared_directories::root_descriptors(core).await?;
-        let request = if recover_observed_root {
+        // Keep configured ancestry separate from the filesystem observation.
+        // A presently inaccessible matching root still owns its admission.
+        let has_configured_root = epoch.is_some()
+            && roots
+                .iter()
+                .any(|root| root.shareable && path.starts_with(long_path(&root.path)));
+        let request = if is_delivery {
             RootIoRequest::InspectDelivery(roots, path.to_path_buf(), fingerprint.clone())
         } else {
             RootIoRequest::Inspect(roots)
@@ -1429,7 +1701,7 @@ async fn admit_verified_path(
         let mut admitted = false;
         let mut retry = false;
         for (root, observed) in roots {
-            if !root.shareable || !observed || (!root.accessible && !recover_observed_root) {
+            if !root.shareable || !observed || (!root.accessible && !is_delivery) {
                 continue;
             }
             let root_path = &root.path;
@@ -1446,13 +1718,15 @@ async fn admit_verified_path(
                     relative,
                     fingerprint,
                     epoch,
+                    ignore_revision,
                 )
                 .await
             {
                 Ok(value) => admitted |= value,
                 Err(error)
-                    if recover_observed_root
-                        && matches!(
+                    if error.is::<emulebb_metadata::SharedIgnorePolicyChanged>()
+                        || is_delivery
+                            && matches!(
                             error.downcast_ref::<emulebb_ed2k::ed2k_transfer::LocalMutationError>(),
                             Some(emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy)
                         ) =>
@@ -1463,14 +1737,24 @@ async fn admit_verified_path(
                 Err(error) => return Err(error),
             }
         }
-        if retry {
+        if retry
+            || (!admitted
+                && (core.metadata_store.shared_ignore_rules_revision() != ignore_revision
+                    || epoch.is_some_and(|epoch| {
+                        !core.ed2k_transfers.root_observation_is_current(epoch)
+                    })))
+        {
             tokio::task::yield_now().await;
             continue;
         }
         if admitted {
             core.queue_ed2k_shared_catalog_publish();
+            return Ok(VerifiedPathAdmission::Admitted);
         }
-        return Ok(admitted);
+        if epoch.is_some() && !has_configured_root {
+            return Ok(VerifiedPathAdmission::OutsideRoots);
+        }
+        return Ok(VerifiedPathAdmission::Ineligible);
     }
     Err(emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy.into())
 }
@@ -1611,11 +1895,20 @@ pub(crate) fn library_root_watch_state(
     core.shared_root_change.coverage.state(root.id)
 }
 
+fn monitor_running(core: &EmulebbCore) -> bool {
+    core.lifecycle_state_name() == "running" && !core.shared_monitor_stopped.load(Ordering::Acquire)
+}
+
 async fn rebuild_shared_directory_watch(core: &EmulebbCore) {
-    let _gate = core.shared_watcher_gate.lock().await;
-    if core.lifecycle_state_name() != "running"
-        || core.shared_monitor_stopped.load(Ordering::Acquire)
-    {
+    rebuild_shared_directory_watch_with_registration(core, register_recursive_watch).await;
+}
+
+async fn rebuild_shared_directory_watch_with_registration(
+    core: &EmulebbCore,
+    register: impl FnMut(&mut RecommendedWatcher, &Path) -> notify::Result<()> + Send + 'static,
+) {
+    let gate = Arc::clone(&core.shared_watcher_gate).lock_owned().await;
+    if !monitor_running(core) {
         return;
     }
     let roots = match crate::shared_directories::root_descriptors(core).await {
@@ -1642,60 +1935,96 @@ async fn rebuild_shared_directory_watch(core: &EmulebbCore) {
     let root_ids = match watched_root_identities(core).await {
         Ok(roots) => Arc::new(roots),
         Err(error) => {
-            if core.lifecycle_state_name() == "running"
-                && !core.shared_monitor_stopped.load(Ordering::Acquire)
-            {
+            if monitor_running(core) {
                 core.shared_monitor_fault.store(true, Ordering::Release);
             }
             tracing::warn!(%error, "failed to bind watcher root identities");
             return;
         }
     };
-    let mut slot = core.shared_dir_monitor.lock().await;
-    // WHY: root notifications can outlive the command/startup that already
-    // installed the same subscriptions. Replacing a healthy identical watcher
-    // drops unsettled events and creates a gap where a one-time write is lost.
-    if slot
-        .as_ref()
-        .is_some_and(|monitor| monitor.matches(&roots, &root_ids))
+    // A caller can disconnect after the old watcher is stopped. Retain the
+    // lifecycle gate in the replacement task through registration and publication.
+    let owner = core.clone();
+    if let Err(error) = tokio::spawn(async move {
+        let _gate = gate;
+        replace_shared_directory_watch(&owner, roots, root_ids, register).await;
+    })
+    .await
     {
-        return;
+        core.shared_monitor_fault.store(true, Ordering::Release);
+        tracing::warn!(%error, "shared monitor replacement task failed");
     }
-    if let Some(monitor) = slot.as_mut() {
-        if let Err(error) = monitor.stop().await {
-            core.shared_monitor_fault.store(true, Ordering::Release);
-            tracing::warn!(%error, "failed to join shared monitor consumer");
-        }
-        slot.take();
-    }
-    if core.lifecycle_state_name() != "running"
-        || core.shared_monitor_stopped.load(Ordering::Acquire)
-    {
-        return;
-    }
-    let binding_ids = Arc::clone(&root_ids);
-    let applier = core.clone();
-    let monitor = start_monitor(&roots, move |action| {
-        let applier = applier.clone();
-        let root_ids = Arc::clone(&root_ids);
-        async move { apply_monitor_action(&applier, &root_ids, action).await }
-    });
+}
 
-    publish_watch_coverage(core, &roots, &binding_ids, monitor.as_ref());
-    *slot = monitor.map(|mut monitor| {
-        monitor.binding_ids = binding_ids;
-        monitor
-    });
-    if core.lifecycle_state_name() != "running"
-        || core.shared_monitor_stopped.load(Ordering::Acquire)
+async fn replace_shared_directory_watch(
+    core: &EmulebbCore,
+    roots: Vec<MetadataSharedDirectoryRoot>,
+    binding_ids: Arc<Vec<(PathBuf, i64)>>,
+    register: impl FnMut(&mut RecommendedWatcher, &Path) -> notify::Result<()> + Send + 'static,
+) {
     {
-        if let Some(monitor) = slot.as_mut()
-            && let Err(error) = monitor.stop().await
+        let mut slot = core.shared_dir_monitor.lock().await;
+        // Replacing an identical healthy watcher would drop unsettled events.
+        if slot
+            .as_ref()
+            .is_some_and(|monitor| monitor.matches(&roots, &binding_ids))
         {
-            core.shared_monitor_fault.store(true, Ordering::Release);
-            tracing::warn!(%error, "failed to join stopped shared monitor consumer");
+            return;
         }
-        slot.take();
+        if let Some(monitor) = slot.as_mut() {
+            if let Err(error) = monitor.stop().await {
+                core.shared_monitor_fault.store(true, Ordering::Release);
+                tracing::warn!(%error, "failed to join shared monitor consumer");
+            }
+            slot.take();
+        }
+    }
+    if !monitor_running(core) {
+        return;
+    }
+
+    let root_ids = Arc::clone(&binding_ids);
+    let applier = core.clone();
+    let registered = tokio::task::spawn_blocking(move || {
+        let monitor = start_monitor_with_registration(
+            &roots,
+            move |action| {
+                let applier = applier.clone();
+                let root_ids = Arc::clone(&root_ids);
+                async move { apply_monitor_action(&applier, &root_ids, action).await }
+            },
+            register,
+        );
+        (roots, monitor)
+    })
+    .await;
+    let (roots, mut monitor) = match registered {
+        Ok(value) => value,
+        Err(error) => {
+            core.shared_monitor_fault.store(true, Ordering::Release);
+            core.shared_root_change
+                .coverage
+                .replace([], tokio::time::Instant::now());
+            tracing::warn!(%error, "shared monitor registration worker failed");
+            return;
+        }
+    };
+
+    let mut slot = core.shared_dir_monitor.lock().await;
+    if monitor_running(core) {
+        publish_watch_coverage(core, &roots, &binding_ids, monitor.as_ref());
+        *slot = monitor.map(|mut monitor| {
+            monitor.binding_ids = binding_ids;
+            monitor
+        });
+        return;
+    }
+    drop(slot);
+    if let Some(monitor) = monitor.as_mut()
+        && let Err(error) = monitor.stop().await
+    {
+        core.shared_monitor_fault.store(true, Ordering::Release);
+        tracing::warn!(%error, "failed to join stopped shared monitor consumer");
     }
 }
 
@@ -1781,10 +2110,7 @@ async fn auto_relocate_monitored_path(core: &EmulebbCore, from: &Path, to: &Path
             return false;
         }
     }
-    let (_, _file_size, source_fingerprint) =
-        emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime::scanned_source_identity_from_metadata(
-            &new_key, &metadata,
-        );
+    let source_fingerprint = monitored_file_fingerprint(core, &new_key).await;
     let identity_unchanged = previous
         .source_fingerprint
         .as_ref()
@@ -1827,8 +2153,8 @@ async fn auto_relocate_monitored_path(core: &EmulebbCore, from: &Path, to: &Path
             return false;
         }
     }
-    match admit_monitored_path(core, &new_key, fingerprint, &previous.hash).await {
-        Ok(true) => {
+    match admit_verified_path(core, &new_key, fingerprint, &previous.hash, false).await {
+        Ok(VerifiedPathAdmission::Admitted) => {
             if let Err(error) = core
                 .ed2k_transfers
                 .withdraw_monitored_shared_path(&previous.hash, &old_key)
@@ -1856,7 +2182,13 @@ async fn auto_relocate_monitored_path(core: &EmulebbCore, from: &Path, to: &Path
                 tracing::warn!(%error, "failed to refresh catalog after monitored rename");
             }
         }
-        Ok(false) => auto_unshare_monitored_path(core, from).await,
+        Ok(
+            VerifiedPathAdmission::Ignored
+            | VerifiedPathAdmission::OutsideRoots
+            | VerifiedPathAdmission::Ineligible,
+        ) => {
+            auto_unshare_monitored_path(core, from).await;
+        }
         Err(error) => {
             tracing::warn!(from = %from.display(), to = %to.display(), %error, "failed to admit renamed shared path")
         }
@@ -1902,6 +2234,10 @@ async fn stop_monitor_locked(core: &EmulebbCore) -> anyhow::Result<()> {
         core.shared_monitor_fault.store(true, Ordering::Release);
     }
     let _watcher = core.shared_watcher_gate.lock().await;
+    // A replacement can race the stop flag between its final check and publication.
+    core.shared_root_change
+        .coverage
+        .replace([], tokio::time::Instant::now());
     let mut slot = core.shared_dir_monitor.lock().await;
     let monitor = if let Some(monitor) = slot.as_mut() {
         monitor.stop().await
@@ -1927,8 +2263,8 @@ async fn stop_monitor_locked(core: &EmulebbCore) -> anyhow::Result<()> {
 /// Returns true when the existing metadata read discovers a directory event.
 async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
     let key = monitor_shared_key(path);
-    let metadata = match tokio::fs::metadata(&key).await {
-        Ok(metadata) if metadata.is_file() => metadata,
+    match tokio::fs::metadata(&key).await {
+        Ok(metadata) if metadata.is_file() => {}
         Ok(metadata) if metadata.is_dir() => {
             auto_unshare_monitored_path(core, path).await;
             return true;
@@ -1953,11 +2289,8 @@ async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
             );
             return false;
         }
-    };
-    let (_, _file_size, source_fingerprint) =
-        emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime::scanned_source_identity_from_metadata(
-            &key, &metadata,
-        );
+    }
+    let source_fingerprint = monitored_file_fingerprint(core, &key).await;
     let previous = core
         .state
         .lock()
@@ -2018,6 +2351,24 @@ async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
         .await
     {
         Ok(share) => {
+            let admitted = if let Some(fingerprint) = source_fingerprint.as_ref() {
+                match admit_verified_path(core, &key, fingerprint, &share.hash, false).await {
+                    Ok(VerifiedPathAdmission::Admitted) => true,
+                    Ok(VerifiedPathAdmission::OutsideRoots | VerifiedPathAdmission::Ineligible) => {
+                        false
+                    }
+                    Ok(VerifiedPathAdmission::Ignored) => {
+                        auto_unshare_monitored_path(core, path).await;
+                        return false;
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %key.display(), %error, "failed to admit monitored shared file");
+                        return false;
+                    }
+                }
+            } else {
+                false
+            };
             let replaced = register_monitor_shared_hash(
                 core,
                 key.clone(),
@@ -2025,17 +2376,6 @@ async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
                 source_fingerprint.clone(),
             )
             .await;
-            let admitted = if let Some(fingerprint) = source_fingerprint.as_ref() {
-                match admit_monitored_path(core, &key, fingerprint, &share.hash).await {
-                    Ok(admitted) => admitted,
-                    Err(error) => {
-                        tracing::warn!(path = %key.display(), %error, "failed to admit monitored shared file");
-                        false
-                    }
-                }
-            } else {
-                false
-            };
             if admitted {
                 // WHY: Windows can report only a destination Share for a rename.
                 // Retire vanished paths for this hash so the deterministic first
@@ -2076,6 +2416,9 @@ async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
                 }
             }
             tracing::debug!(path = %path.display(), hash = %share.hash, "auto-shared monitored file");
+        }
+        Err(error) if error.is::<SharePathIgnored>() => {
+            auto_unshare_monitored_path(core, path).await
         }
         Err(error) => {
             tracing::warn!(
@@ -2288,7 +2631,7 @@ mod tests {
             );
         }
 
-        let mut availability = root_availability_snapshot(&core).await.unwrap();
+        let mut availability = root_availability_snapshot(&core).await.unwrap().roots;
         assert_eq!(availability.len(), 2);
         assert!(availability.values().all(|accessible| *accessible));
         std::fs::remove_dir(&native).unwrap();
@@ -2347,6 +2690,65 @@ mod tests {
         );
         core.drain_persistence().await.unwrap();
         drop(core);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_watch_registration_keeps_slot_free_and_drains_before_stop() {
+        let base = crate::unique_runtime_dir("retained-watch-registration");
+        let root = base.join("shared");
+        std::fs::create_dir_all(&root).unwrap();
+        let core = EmulebbCore::new_in_memory(
+            "retained-watch-registration",
+            emulebb_index::FileIndex::in_memory().unwrap(),
+        )
+        .unwrap()
+        .with_incoming_dir(base.join("incoming"));
+        core.create_library_root(&root.to_string_lossy(), true)
+            .await
+            .unwrap()
+            .unwrap();
+        core.shared_monitor_stopped.store(false, Ordering::Release);
+
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let rebuild = {
+            let core = core.clone();
+            let mut entered = Some(entered);
+            tokio::spawn(async move {
+                rebuild_shared_directory_watch_with_registration(&core, move |watcher, path| {
+                    if let Some(entered) = entered.take() {
+                        let _ = entered.send(());
+                        let _ = release_rx.recv();
+                    }
+                    register_recursive_watch(watcher, path)
+                })
+                .await;
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(core.shared_dir_monitor.try_lock().unwrap().is_none());
+
+        rebuild.abort();
+        assert!(rebuild.await.unwrap_err().is_cancelled());
+        assert!(core.shared_watcher_gate.try_lock().is_err());
+        let mut stop = Box::pin(core.stop_shared_directory_monitor());
+        assert!(
+            poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert!(core.shared_monitor_stopped.load(Ordering::Acquire));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(core.shared_dir_monitor.try_lock().unwrap().is_none());
+        core.drain_persistence().await.unwrap();
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -2574,7 +2976,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(observed.values().any(|accessible| *accessible));
+        assert!(observed.roots.values().any(|accessible| *accessible));
     }
 
     #[tokio::test]
@@ -2755,6 +3157,38 @@ mod tests {
         drop(core);
         let next = emulebb_metadata::ProfileLeaseGuard::try_lock(open_lock()).unwrap();
         drop(next);
+    }
+
+    #[tokio::test]
+    async fn old_catalog_publication_cannot_clear_a_newer_root_sql_marker() {
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap();
+        let rebuild_epoch = core.ed2k_transfers.root_observation_epoch().await;
+        let slot = core.shared_root_sql.lock().await;
+        let mut clear = Box::pin(clear_published_root_sql(&core, rebuild_epoch));
+        assert!(
+            poll_fn(|cx| Poll::Ready(clear.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+
+        // Model the newer retained writer finishing while the old rebuild's
+        // acknowledgement is waiting for the SQL slot.
+        let mutation = core
+            .ed2k_transfers
+            .begin_category_root_mutation()
+            .await
+            .unwrap();
+        core.shared_root_unpublished.store(true, Ordering::Release);
+        drop(mutation);
+        drop(slot);
+        clear.await;
+        assert!(core.shared_root_unpublished.load(Ordering::Acquire));
+
+        let current = core.ed2k_transfers.root_observation_epoch().await;
+        clear_published_root_sql(&core, current).await;
+        assert!(!core.shared_root_unpublished.load(Ordering::Acquire));
     }
 
     #[tokio::test]
@@ -3268,6 +3702,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn coalesce_actions_keeps_only_source_intents_after_rename() {
+        let moved = rename("/s/a.dat", "/s/b.dat");
+        assert_eq!(
+            coalesce_actions(vec![share("/s/a.dat"), moved.clone()]),
+            vec![moved.clone()],
+        );
+        for later in [share("/s/a.dat"), remove("/s/a.dat")] {
+            assert_eq!(
+                coalesce_actions(vec![share("/s/a.dat"), moved.clone(), later.clone()]),
+                vec![moved.clone(), later],
+            );
+        }
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_rename_burst_reports_possible_loss() {
@@ -3607,6 +4056,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn availability_probe_cannot_withdraw_a_replacement_root() {
+        let base = crate::unique_runtime_dir("root-health-incarnation");
+        let incoming = base.join("incoming");
+        let first_path = base.join("first");
+        let second_path = base.join("second");
+        let first_offline = base.join("first-offline");
+        let second_offline = base.join("second-offline");
+        for dir in [&incoming, &first_path, &second_path] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap()
+                .with_incoming_dir(incoming);
+        let reload = core.shared_reload_gate.lock().await;
+        let original = core
+            .create_library_root(first_path.to_str().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = core
+            .create_library_root(second_path.to_str().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::rename(&first_path, &first_offline).unwrap();
+        let stale = root_availability_snapshot(&core).await.unwrap();
+        assert_eq!(stale.roots.get(&original.path), Some(&false));
+
+        std::fs::rename(&first_offline, &first_path).unwrap();
+        assert!(matches!(
+            core.delete_library_root(original.id).await.unwrap(),
+            emulebb_metadata::MetadataLibraryRootDelete::Deleted(_)
+        ));
+        let replacement = core
+            .create_library_root(first_path.to_str().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(replacement.id, original.id);
+        assert_eq!(replacement.path, original.path);
+        for (dir, payload) in [(&first_path, b"first"), (&second_path, b"other")] {
+            let file = dir.join("sample.bin");
+            std::fs::write(&file, payload).unwrap();
+            auto_share_monitored_path(&core, &file).await;
+        }
+        assert_eq!(core.shares().await.len(), 2);
+        let mut previous = root_availability_snapshot(&core).await.unwrap().roots;
+        let previous_before_stale = previous.clone();
+        let mut pending = HashMap::new();
+        apply_root_availability(&core, stale, &mut previous, &mut pending, false)
+            .await
+            .unwrap();
+        assert_eq!(previous, previous_before_stale);
+        assert!(pending.is_empty());
+        assert_eq!(core.shares().await.len(), 2);
+        assert!(
+            core.metadata_store
+                .library_root(original.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            core.metadata_store
+                .library_root(replacement.id)
+                .unwrap()
+                .unwrap()
+                .accessible
+        );
+        assert!(
+            core.state
+                .lock()
+                .await
+                .shared_directories
+                .iter()
+                .any(|root| root.path == replacement.path && root.accessible)
+        );
+
+        std::fs::rename(&first_path, &first_offline).unwrap();
+        std::fs::rename(&second_path, &second_offline).unwrap();
+        reconcile_root_availability(&core, &mut previous, &mut pending, false)
+            .await
+            .unwrap();
+        for root in [&replacement, &second] {
+            assert_eq!(previous.get(&root.path), Some(&false));
+            assert!(
+                !core
+                    .metadata_store
+                    .library_root(root.id)
+                    .unwrap()
+                    .unwrap()
+                    .accessible
+            );
+        }
+        assert!(core.shares().await.is_empty());
+        reconcile_root_availability(&core, &mut previous, &mut pending, false)
+            .await
+            .unwrap();
+        let clean_epoch = core
+            .ed2k_transfers
+            .begin_category_root_mutation()
+            .await
+            .unwrap()
+            .finish()
+            .expect("an unchanged withdrawal must leave an otherwise clean catalog");
+        core.ed2k_transfers
+            .finish_scoped_root_publication(clean_epoch)
+            .await;
+        drop(reload);
+        core.drain_persistence().await.unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
     async fn unavailable_root_withdraws_and_rejoins_after_reload() {
         let parent = std::env::temp_dir().join(format!(
             "emulebb-monitor-root-health-{}-{}",
@@ -3624,7 +4187,7 @@ mod tests {
         configure_test_shared_root(&core, &root).await;
         auto_share_monitored_path(&core, &source).await;
         let hash = core.shares().await[0].hash.clone();
-        let mut availability = root_availability_snapshot(&core).await.unwrap();
+        let mut availability = root_availability_snapshot(&core).await.unwrap().roots;
         let mut pending_rejoin = HashMap::new();
 
         std::fs::rename(&root, &offline).unwrap();
@@ -3988,6 +4551,49 @@ mod tests {
             Some(hash.as_str()),
         );
         drop(state);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn monitored_rename_keeps_a_new_file_at_the_old_path() {
+        let root = crate::unique_runtime_dir("monitor-rename-reused-path");
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("A.bin");
+        let destination = root.join("B.bin");
+        std::fs::write(&source, b"old payload").unwrap();
+
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap();
+        configure_test_shared_root(&core, &root).await;
+        auto_share_monitored_path(&core, &source).await;
+        let old_hash = core.shares().await[0].hash.clone();
+
+        std::fs::rename(&source, &destination).unwrap();
+        std::fs::write(&source, b"new payload at the original path").unwrap();
+        for action in coalesce_actions(vec![
+            MonitorAction::Rename {
+                from: source.clone(),
+                to: destination.clone(),
+            },
+            MonitorAction::Share(source.clone()),
+        ]) {
+            apply_monitor_action(&core, &[], action).await;
+        }
+
+        let shares = core.shares().await;
+        assert_eq!(shares.len(), 2);
+        let original_path = shares.iter().find(|item| item.name == "A.bin").unwrap();
+        let renamed_path = shares.iter().find(|item| item.name == "B.bin").unwrap();
+        assert_ne!(original_path.hash, old_hash);
+        assert_eq!(renamed_path.hash, old_hash);
+        for path in [&source, &destination] {
+            assert!(
+                core.metadata_store
+                    .local_file_has_root_membership(&monitor_shared_key(path))
+                    .unwrap()
+            );
+        }
         std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -50,7 +50,119 @@ fn watched_root_recovery_refuses_a_newer_loss_before_changing_the_scan_revision(
 }
 
 #[test]
-fn a_scan_cannot_acknowledge_losses_that_arrive_after_its_watermark() {
+fn watched_root_recovery_uses_newer_point_admission_over_stale_candidate() {
+    let directory = tempfile::tempdir().unwrap();
+    let root_path = directory.path();
+    let path = root_path.join("sample.bin");
+    let store = MetadataStore::in_memory().unwrap();
+    let id = store
+        .create_library_root(root_path, true, true)
+        .unwrap()
+        .unwrap()
+        .id;
+    let old = NativeFileFingerprint {
+        identity: crate::NativeFileIdentity::Unix {
+            device_id: 7,
+            inode_number: 11,
+        },
+        size_bytes: 1,
+        modified: crate::NativeFileTimestamp::new(1, 0).unwrap(),
+        changed: None,
+    };
+    let mut content = crate::MetadataVerifiedLocalContent {
+        secondary_identity: None,
+        file_hash: "33".repeat(16),
+        display_name: "sample.bin".into(),
+        file_size: 1,
+        part_size: 1,
+        md4_hashset: Vec::new(),
+        aich_root: None,
+        aich_hashset: Vec::new(),
+        path: path.clone(),
+        fingerprint: old.clone(),
+        upload_priority: "normal".into(),
+        auto_upload_priority: false,
+        comment: String::new(),
+        rating: 0,
+    };
+    store.upsert_verified_local_content(&content).unwrap();
+    assert!(store.mark_library_root_scan_required(id).unwrap());
+    let scan = store
+        .watched_root_recovery_watermark(id, root_path)
+        .unwrap();
+
+    content.fingerprint.modified = crate::NativeFileTimestamp::new(2, 0).unwrap();
+    store.upsert_verified_local_content(&content).unwrap();
+    assert!(
+        store
+            .admit_local_path_to_root(
+                root_path,
+                &path,
+                Path::new("sample.bin"),
+                &content.fingerprint
+            )
+            .unwrap()
+    );
+    let changed = store
+        .recover_watched_root_memberships(
+            root_path,
+            &scan,
+            [(path.clone(), PathBuf::from("sample.bin"), old)],
+        )
+        .unwrap();
+    assert!(changed.is_empty());
+    let settled = store.shared_root_scan_watermark(root_path).unwrap();
+    assert_eq!(settled.admission_revision, scan.admission_revision + 1);
+    assert_eq!(settled.scan_revision, scan.scan_revision + 1);
+    assert_eq!(loss_state(&store, id), (false, 1));
+    assert_eq!(
+        store
+            .local_file_instance(&path)
+            .unwrap()
+            .unwrap()
+            .verified_fingerprint,
+        content.fingerprint
+    );
+    assert!(
+        store
+            .try_verified_share_batch(&[[0x33; 16]])
+            .unwrap()
+            .unwrap()[0]
+            .0
+    );
+}
+
+#[test]
+fn watched_root_recovery_keeps_loss_pending_after_an_ignore_rule_edit() {
+    let store = MetadataStore::in_memory().unwrap();
+    let path = std::env::temp_dir().join("watch-recovery-newer-policy");
+    let id = store
+        .create_library_root(&path, true, true)
+        .unwrap()
+        .unwrap()
+        .id;
+    assert!(store.mark_library_root_scan_required(id).unwrap());
+    let before = store.shared_root_scan_completion(&path).unwrap();
+    let stale = store.watched_root_recovery_watermark(id, &path).unwrap();
+
+    store.add_shared_file_ignore_pattern("*.private").unwrap();
+    let empty: [(PathBuf, PathBuf, NativeFileFingerprint); 0] = [];
+    let error = store
+        .recover_watched_root_memberships(&path, &stale, &empty)
+        .unwrap_err();
+    assert!(error.is::<crate::SharedIgnorePolicyChanged>());
+    assert_eq!(store.shared_root_scan_completion(&path).unwrap(), before);
+    assert_eq!(loss_state(&store, id), (true, 1));
+
+    let current = store.watched_root_recovery_watermark(id, &path).unwrap();
+    store
+        .recover_watched_root_memberships(&path, &current, &empty)
+        .unwrap();
+    assert_eq!(loss_state(&store, id), (false, 1));
+}
+
+#[test]
+fn a_scan_cannot_commit_after_losses_that_arrive_after_its_watermark() {
     let store = MetadataStore::in_memory().unwrap();
     let path = std::env::temp_dir().join("scan-loss-watermark");
     let root = store
@@ -61,10 +173,18 @@ fn a_scan_cannot_acknowledge_losses_that_arrive_after_its_watermark() {
     assert_eq!(loss_state(&store, root.id), (false, 0));
     assert!(store.mark_library_root_scan_required(root.id).unwrap());
     let first_loss = store.shared_root_scan_watermark(&path).unwrap();
-    finish(&store, &path, &initial).unwrap();
+    assert!(
+        finish(&store, &path, &initial)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
     assert_eq!(loss_state(&store, root.id), (true, 1));
     assert!(store.mark_library_root_scan_required(root.id).unwrap());
-    finish(&store, &path, &first_loss).unwrap();
+    assert!(
+        finish(&store, &path, &first_loss)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
     assert_eq!(loss_state(&store, root.id), (true, 2));
     let current = store.shared_root_scan_watermark(&path).unwrap();
     finish(&store, &path, &current).unwrap();
@@ -158,11 +278,24 @@ fn exhausted_loss_revisions_stay_required_without_overflow_or_false_acknowledgem
             params![root.id, i64::MAX - 1],
         )
         .unwrap();
-    store.mark_library_root_scan_required(root.id).unwrap();
     let watermark = store.shared_root_scan_watermark(&path).unwrap();
     store.mark_library_root_scan_required(root.id).unwrap();
-    finish(&store, &path, &watermark).unwrap();
+    store.mark_library_root_scan_required(root.id).unwrap();
+    assert!(
+        finish(&store, &path, &watermark)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
+    let latest = store.shared_root_scan_watermark(&path).unwrap();
+    assert_eq!(
+        finish(&store, &path, &latest).unwrap_err().to_string(),
+        "root loss revision exhausted"
+    );
     assert_eq!(loss_state(&store, root.id), (true, i64::MAX));
+    assert_eq!(
+        store.shared_root_scan_completion(&path).unwrap(),
+        Some((root.id, 0))
+    );
 }
 
 #[test]

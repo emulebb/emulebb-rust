@@ -15,10 +15,35 @@ pub struct DownloadDetail {
 mod tests;
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DownloadDelivery {
     pub state: DownloadDeliveryState,
+    /// Exact native path when its code units can be represented in JSON.
     pub path: Option<String>,
+    /// Display form of the selected path, escaping unrepresentable code units.
+    pub display_path: Option<String>,
     pub ownership: DownloadDeliveryOwnership,
+}
+
+impl DownloadDelivery {
+    fn from_native_path(
+        state: DownloadDeliveryState,
+        ownership: DownloadDeliveryOwnership,
+        path: Option<&std::path::Path>,
+    ) -> Self {
+        let (path, display_path) = path.map_or((None, None), |path| {
+            (
+                path.to_str().map(str::to_owned),
+                Some(emulebb_ed2k::long_path::normal_path_display(path)),
+            )
+        });
+        Self {
+            state,
+            path,
+            display_path,
+            ownership,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -140,14 +165,11 @@ impl EmulebbCore {
                     &verifying,
                     &waiting,
                 ),
-                delivery: DownloadDelivery {
-                    state: delivery_state,
-                    path: detail
-                        .delivered_path
-                        .as_ref()
-                        .map(emulebb_ed2k::long_path::normal_path_display),
+                delivery: DownloadDelivery::from_native_path(
+                    delivery_state,
                     ownership,
-                },
+                    detail.delivered_path.as_deref(),
+                ),
                 failure,
             })
         })?))

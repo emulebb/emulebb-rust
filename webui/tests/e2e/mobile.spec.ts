@@ -29,7 +29,7 @@ for (const width of [320, 390]) {
       if (path === "downloads/1") {
         detailsReads++;
         if (detailsReads === 2) return route.fulfill({ status: 503, json: { error: { message: "Details temporarily unavailable" } } });
-        return route.fulfill({ json: { data: { ...job, payloadVerified: false, delivery: null, failure: null } } });
+        return route.fulfill({ json: { data: { ...job, payloadVerified: false, delivery: { path: null, displayPath: null, state: "pending", ownership: "none" }, failure: null } } });
       }
       if (path === "downloads/stop" || path === "downloads/start") {
         controls.push(path);
@@ -81,6 +81,7 @@ for (const width of [320, 390]) {
     const entries: SearchItem[] = [{ id: "7", query: "Existing search", status: "completed", resultCount: 12 }];
     const results: SearchResult[] = Array.from({ length: 12 }, (_, index) => ({
       id: String(index + 1), hash: index.toString(16).padStart(32, "0"), displayName: `Sample result ${index + 1}`, sizeBytes: "1024", sources: 6,
+      rating: null,
       reportedSourceCounts: { completeSources: 2, partialSources: 4 },
       local: emptySearchLocalEvidence
     }));
@@ -111,7 +112,9 @@ for (const width of [320, 390]) {
       }
       if (path === "searches/7/results/8/download") {
         await new Promise<void>((resolve) => { finishQueue = resolve; });
-        return route.fulfill({ status: 201, json: { data: { ...mockDownloadFixture()[0], hash: results[7].hash } } });
+        const job = { ...mockDownloadFixture()[0], hash: results[7].hash };
+        results[7].local = { ...emptySearchLocalEvidence, downloadId: job.id };
+        return route.fulfill({ status: 201, json: { data: job } });
       }
       return mock(route);
     });
@@ -132,12 +135,12 @@ for (const width of [320, 390]) {
     await expect(card.getByRole("button", { name: "Queuing…" })).toBeDisabled();
     await expect.poll(() => Boolean(finishQueue)).toBe(true);
     finishQueue?.();
-    await expect(card.getByText("Queued", { exact: true })).toBeVisible();
+    await expect(card.getByText("In downloads", { exact: true })).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath("phone-search.png") });
     await nav.getByRole("link", { name: "Downloads" }).click();
     await expect(page).toHaveURL("/mobile");
     await page.goBack();
-    await expect(card.getByText("Queued", { exact: true })).toBeVisible();
+    await expect(card.getByText("In downloads", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Next page" }).click();
     await expect(page.getByRole("button", { name: "First page" })).toBeEnabled();
     await page.getByText("Search options", { exact: true }).click();

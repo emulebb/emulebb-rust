@@ -42,6 +42,12 @@ fn observation_projection_preserves_remote_note_and_claimed_publisher() {
 }
 
 async fn fixture() -> (Arc<EmulebbCore>, Router, String, String) {
+    fixture_with_seed(|_| {}).await
+}
+
+async fn fixture_with_seed(
+    seed: impl FnOnce(&emulebb_metadata::MetadataStore),
+) -> (Arc<EmulebbCore>, Router, String, String) {
     let mut a = IndexedFile {
         ed2k_hash: "00112233445566778899aabbccddeeff".into(),
         name: "Alpha.bin".into(),
@@ -52,7 +58,7 @@ async fn fixture() -> (Arc<EmulebbCore>, Router, String, String) {
     let mut files = vec![a.clone()];
     a.name = "Beta.bin".into();
     files.push(a);
-    let core = test_search_core(&files);
+    let core = test_search_core_with_seed(&files, seed);
     let headers = core.search_headers_page(None, 1).await.unwrap();
     let session = headers.value().items[0].id;
     drop(headers);
@@ -105,7 +111,13 @@ async fn provenance_pages_preserve_raw_values_and_session_local_occurrences() {
 async fn provenance_cursor_identity_query_bounds_and_membership_are_enforced() {
     let (_core, app, session, claim) = fixture().await;
     let path = format!("/api/v1/searches/{session}/results/{claim}/observations");
-    for suffix in ["?limit=0", "?limit=201", "?cursor=invalid", "?surprise=1"] {
+    for suffix in [
+        "?limit=0",
+        "?limit=201",
+        "?cursor=invalid",
+        "?surprise=1",
+        "?scope=unknown",
+    ] {
         assert_eq!(
             request(&app, "GET", &format!("{path}{suffix}"), None)
                 .await
@@ -138,6 +150,93 @@ async fn provenance_cursor_identity_query_bounds_and_membership_are_enforced() {
         )
         .await
         .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn provenance_note_scope_keeps_exact_claims_receipts_and_cursors_distinct() {
+    use emulebb_metadata::*;
+
+    let mut foreign_claim = None;
+    let (_core, app, session, claim) = fixture_with_seed(|store| {
+        let hash = hex::decode("00112233445566778899aabbccddeeff")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let note = |size_bytes, publisher, rating, observed_at_s| MetadataContentObservationEvent {
+            claim: MetadataContentClaim { hash, size_bytes },
+            origin: MetadataObservationOrigin::Kad,
+            reporter_endpoint: Some("192.0.2.8:4672".parse().unwrap()),
+            metadata: MetadataContentMetadata {
+                publisher_id: Some([publisher; 16]),
+                comment: Some("A remote note".into()),
+                rating,
+                ..Default::default()
+            },
+            observed_at_s,
+        };
+        let receipts = store
+            .ingest_content_observations(&[
+                note(Some(42), 0x12, Some(0), 10),
+                note(Some(42), 0x12, Some(0), 11),
+                note(Some(42), 0x34, None, 15),
+                note(None, 0x56, Some(2), 16),
+                note(Some(43), 0x78, Some(5), 17),
+            ])
+            .unwrap();
+        foreign_claim = Some(receipts[4].claim_id);
+    })
+    .await;
+    let path = format!("/api/v1/searches/{session}/results/{claim}/observations");
+
+    let (status, membership) = request(&app, "GET", &format!("{path}?limit=1"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(membership["data"][0]["origin"], "server");
+    assert_eq!(membership["data"][0]["observationCount"], 1);
+    let member_cursor = membership["meta"]["nextCursor"].as_str().unwrap();
+
+    let (status, notes) = request(&app, "GET", &format!("{path}?scope=notes&limit=1"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(notes["data"][0]["origin"], "kad");
+    assert_eq!(notes["data"][0]["publisherId"], "12".repeat(16));
+    assert_eq!(notes["data"][0]["reporterEndpoint"], "192.0.2.8:4672");
+    assert_eq!(notes["data"][0]["rating"], 0);
+    assert_eq!(notes["data"][0]["observationCount"], 2);
+    assert_eq!(notes["data"][0]["firstSeenAt"], 10);
+    assert_eq!(notes["data"][0]["lastSeenAt"], 11);
+    let note_cursor = notes["meta"]["nextCursor"].as_str().unwrap();
+
+    let (status, notes) = request(
+        &app,
+        "GET",
+        &format!("{path}?scope=notes&limit=1&cursor={note_cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(notes["data"][0]["publisherId"], "34".repeat(16));
+    assert_eq!(notes["data"][0]["sizeBytes"], "42");
+    assert_eq!(notes["data"][0]["rating"], Value::Null);
+    assert_eq!(notes["meta"]["hasMore"], false);
+    assert_eq!(notes["meta"]["nextCursor"], Value::Null);
+
+    for wrong_scope in [
+        format!("cursor={note_cursor}"),
+        format!("scope=notes&cursor={member_cursor}"),
+    ] {
+        assert_eq!(
+            request(&app, "GET", &format!("{path}?{wrong_scope}"), None)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let foreign = foreign_claim.unwrap();
+    let foreign_path =
+        format!("/api/v1/searches/{session}/results/{foreign}/observations?scope=notes");
+    assert_eq!(
+        request(&app, "GET", &foreign_path, None).await.0,
         StatusCode::NOT_FOUND
     );
 }

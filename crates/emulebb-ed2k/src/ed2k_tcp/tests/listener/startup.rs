@@ -286,16 +286,13 @@ async fn authenticated_peer_retains_old_credits_without_a_transfer() {
     let mismatched_hash = [0x72; 16];
     let untouched_hash = [0x73; 16];
     for hash in [peer.user_hash, mismatched_hash, untouched_hash] {
-        let hash = hex::encode(hash);
-        assert!(
-            store
-                .pin_verified_secure_ident(&hash, pinned_key)
-                .unwrap()
-                .0
-        );
-        store.add_peer_credit_delta(&hash, 1_000, 2_000).unwrap();
+        assert!(store.pin_verified_secure_ident(hash, pinned_key).unwrap().0);
+        store
+            .add_peer_credit_delta(&hex::encode(hash), 1_000, 2_000)
+            .unwrap();
     }
-    let old = chrono::Utc::now().timestamp() - chrono::Duration::days(200).num_seconds();
+    let old = time::OffsetDateTime::now_utc().unix_timestamp()
+        - time::SignedDuration::days(200).whole_seconds();
     rusqlite::Connection::open(&database)
         .unwrap()
         .execute(
@@ -335,7 +332,7 @@ async fn authenticated_peer_retains_old_credits_without_a_transfer() {
     let wrong_key = Ed2kSecureIdent::generate().unwrap();
     assert_eq!(
         store
-            .pin_verified_secure_ident(&hex::encode(mismatched_hash), wrong_key.public_key_der())
+            .pin_verified_secure_ident(mismatched_hash, wrong_key.public_key_der())
             .unwrap(),
         (false, false, pinned_key.to_vec()),
     );
@@ -345,7 +342,7 @@ async fn authenticated_peer_retains_old_credits_without_a_transfer() {
     let hash = hex::encode(peer.user_hash);
     assert_eq!(
         reopened
-            .peer_secure_ident_public_key(&hash)
+            .peer_secure_ident_public_key(peer.user_hash)
             .unwrap()
             .as_deref(),
         Some(pinned_key),
@@ -377,7 +374,7 @@ async fn accepted_inbound_tcp_connection_records_kad_firewall_ack() {
     let helper_ip = runtime.peer_addr.ip();
     {
         let mut firewall = runtime.kad_firewall.lock().await;
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         firewall.begin_tcp_recheck(now);
         assert!(firewall.try_begin_tcp_firewall_probe(helper_ip, now));
         assert!(firewall.last_helper_ip.is_none());

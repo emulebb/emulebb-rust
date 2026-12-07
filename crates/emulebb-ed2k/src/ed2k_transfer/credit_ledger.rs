@@ -25,7 +25,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use emulebb_kad_proto::Ed2kHash;
-use emulebb_metadata::{MetadataFileUploadDelta, MetadataPeerCreditDelta, MetadataStore};
+use emulebb_metadata::{
+    MetadataFileUploadDelta, MetadataPeerCreditDelta, MetadataStore, has_usable_peer_user_hash,
+};
 use parking_lot::Mutex;
 
 use super::Ed2kTransferRuntime;
@@ -320,7 +322,9 @@ impl Ed2kTransferRuntime {
         uploaded_delta: u64,
         downloaded_delta: u64,
     ) -> anyhow::Result<()> {
-        if identity.user_hash == [0; 16] || (uploaded_delta == 0 && downloaded_delta == 0) {
+        if !has_usable_peer_user_hash(&identity.user_hash)
+            || (uploaded_delta == 0 && downloaded_delta == 0)
+        {
             return Ok(());
         }
         let flush_due = {
@@ -806,10 +810,13 @@ mod tests {
             )
             .unwrap();
 
-        let wiped = runtime
-            .record_verified_secure_ident(user, &[9u8; 80])
+        let outcome = runtime
+            .bind_verified_secure_ident(user, &[9u8; 80])
             .unwrap();
-        assert!(wiped, "pre-bind parked credit must be wiped");
+        assert!(matches!(
+            outcome,
+            crate::ed2k_transfer::upload::Ed2kSecureIdentBindOutcome::BoundFirstKey { .. }
+        ));
         runtime.flush_parked_credit().await;
         let stored = runtime
             .metadata

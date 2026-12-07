@@ -5,12 +5,12 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use chrono::Utc;
 use emulebb_ed2k::{
     MappingLeaseKind, NatBackend, NatStatusSnapshot, TransportProtocol,
     kad_firewall::UdpPeerVerification, reachability::ReachabilitySnapshot,
 };
 use serde::Serialize;
+use time::OffsetDateTime;
 
 use crate::EmulebbCore;
 
@@ -182,7 +182,10 @@ impl EmulebbCore {
         let peer_verification = {
             let firewall = firewall.lock().await;
             if dht.is_running() {
-                firewall.current_udp_peer_verification(dht.udp_probe_binding(), Utc::now())
+                firewall.current_udp_peer_verification(
+                    dht.udp_probe_binding(),
+                    OffsetDateTime::now_utc(),
+                )
             } else {
                 None
             }
@@ -293,7 +296,7 @@ fn endpoint_diagnostics(
         && let Some(proof) = peer_verification
         && reachability.public_ip() == Some(*proof.external_address.ip())
         && advertised_port == proof.external_address.port()
-        && let Ok(observed_at_unix_secs) = u64::try_from(proof.observed_at.timestamp())
+        && let Ok(observed_at_unix_secs) = u64::try_from(proof.observed_at.unix_timestamp())
     {
         inbound = InboundDiagnostics::PeerVerified {
             external_address: SocketAddr::V4(proof.external_address),
@@ -343,13 +346,14 @@ mod tests {
         writer.set_fallback_public_ip(public_ip);
         writer.set_peer_confirmed_udp_port(4987);
         let reachability = authority.reader();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut firewall = KadFirewallState::default();
         assert!(firewall.begin_udp_check_for_binding(
             [helper],
             [4672, 4987],
             now,
-            (Some(public_ip), 3)
+            (Some(public_ip), 3),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         ));
         assert!(matches!(
             firewall.record_firewall_udp_packet(helper, 0, 4987, now),
@@ -391,7 +395,7 @@ mod tests {
         let inbound = serde_json::to_value(endpoint.inbound).unwrap();
         assert_eq!(inbound["status"], "peer_verified");
         assert_eq!(inbound["externalAddress"], "198.51.100.10:4987");
-        assert_eq!(inbound["observedAtUnixSecs"], now.timestamp());
+        assert_eq!(inbound["observedAtUnixSecs"], now.unix_timestamp());
 
         nat.mappings[0].local_addr = local_address;
         writer.clear_peer_confirmed_udp_port();

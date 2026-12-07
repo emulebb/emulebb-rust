@@ -6,8 +6,8 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Utc};
 use emulebb_kad_proto::NodeId;
+use time::OffsetDateTime;
 
 use super::keyword::{KeywordPublishKey, StoredKeywordPublish, ttl_expired};
 
@@ -21,7 +21,7 @@ pub(super) struct KeywordEntries {
     buckets: BTreeMap<BucketKey, StoredKeywordPublish>,
     positions: HashMap<KeywordPublishKey, Position>,
     by_position: BTreeMap<Position, [u8; 16]>,
-    by_age: BTreeSet<(DateTime<Utc>, Position, [u8; 16])>,
+    by_age: BTreeSet<(OffsetDateTime, Position, [u8; 16])>,
     next_position: Position,
 }
 
@@ -96,7 +96,7 @@ impl KeywordEntries {
     pub(super) fn purge_expired(
         &mut self,
         ttl: Duration,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         mut on_remove: impl FnMut(KeywordPublishKey),
     ) {
         while let Some((observed_at, _, _)) = self.by_age.first() {

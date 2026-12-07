@@ -9,11 +9,15 @@ impl EmulebbCore {
     pub async fn browse_download_source(
         &self,
         id: emulebb_metadata::JobId,
-        client_id: &str,
+        source_id: DownloadSourceId,
     ) -> Result<Option<PeerBrowseStart>> {
-        let Some(source) = self.download_source(id, client_id).await? else {
+        let Some(source) = self.download_source(id, source_id).await? else {
             return Ok(None);
         };
+        ensure!(
+            !source.low_id,
+            "server LowID source has no direct address for browsing"
+        );
         let endpoint: std::net::SocketAddrV4 = source.endpoint.parse()?;
         let user_hash = parse_ban_hash(source.user_hash.as_deref());
         ensure!(!source.banned, "transfer source is banned");
@@ -73,6 +77,9 @@ impl EmulebbCore {
             let server_state = runtime
                 .as_ref()
                 .map(|runtime| Arc::clone(&runtime.server_state));
+            let hello_udp_reachability = runtime.as_ref().map(|runtime| {
+                self.peer_hello_udp_reachability(runtime, network.kad_bind_addr.port())
+            });
             let secure_ident = Arc::clone(&network.secure_ident);
             let transfers = Arc::clone(&self.ed2k_transfers);
             let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
@@ -84,6 +91,7 @@ impl EmulebbCore {
                     expected_hash: user_hash,
                     peer_connect_options,
                     hello,
+                    hello_udp_reachability,
                     server_state,
                     secure_ident: &secure_ident,
                     runtime: &transfers,
@@ -102,14 +110,14 @@ impl EmulebbCore {
     pub async fn download_source_browse_page(
         &self,
         id: emulebb_metadata::JobId,
-        client_id: &str,
+        source_id: DownloadSourceId,
         search_id: u64,
         offset: usize,
         limit: usize,
     ) -> Result<Option<PeerBrowsePage>> {
         self.filtered_download_source_browse_page(
             id,
-            client_id,
+            source_id,
             search_id,
             PeerBrowseQuery {
                 offset,
@@ -123,7 +131,7 @@ impl EmulebbCore {
     pub async fn filtered_download_source_browse_page(
         &self,
         id: emulebb_metadata::JobId,
-        client_id: &str,
+        source_id: DownloadSourceId,
         search_id: u64,
         query: PeerBrowseQuery,
     ) -> Result<Option<PeerBrowsePage>> {
@@ -131,9 +139,12 @@ impl EmulebbCore {
             (1..=200).contains(&query.limit),
             "invalid peer browse page limit"
         );
-        let Some(source) = self.download_source(id, client_id).await? else {
+        let Some(source) = self.download_source(id, source_id).await? else {
             return Ok(None);
         };
+        if source.low_id {
+            return Ok(None);
+        }
         let registry = self.ed2k_transfers.peer_browse_registry().clone();
         let endpoint = source.endpoint.parse()?;
         Ok(tokio::task::spawn_blocking(move || {
@@ -150,9 +161,9 @@ impl EmulebbCore {
     pub async fn add_download_source_friend(
         &self,
         id: emulebb_metadata::JobId,
-        client_id: &str,
+        source_id: DownloadSourceId,
     ) -> Result<Option<Friend>> {
-        let Some(source) = self.download_source(id, client_id).await? else {
+        let Some(source) = self.download_source(id, source_id).await? else {
             return Ok(None);
         };
         let Some(user_hash) = source.user_hash.as_deref() else {
@@ -170,9 +181,9 @@ impl EmulebbCore {
     pub async fn remove_download_source_friend(
         &self,
         id: emulebb_metadata::JobId,
-        client_id: &str,
+        source_id: DownloadSourceId,
     ) -> Result<Option<Friend>> {
-        let Some(source) = self.download_source(id, client_id).await? else {
+        let Some(source) = self.download_source(id, source_id).await? else {
             return Ok(None);
         };
         let Some(user_hash) = source.user_hash.as_deref() else {
@@ -184,42 +195,39 @@ impl EmulebbCore {
     pub async fn ban_download_source(
         &self,
         id: emulebb_metadata::JobId,
-        client_id: &str,
+        source_id: DownloadSourceId,
     ) -> Result<Option<bool>> {
-        let Some(source) = self.download_source(id, client_id).await? else {
+        let Some(source) = self.download_source(id, source_id).await? else {
             return Ok(None);
         };
         // Back the manual source ban with the enforced ban store (IP + user
         // hash, 4h TTL) so the source is rejected on the next connect / source
         // add (eMule CUpDownClient::Ban).
-        self.ed2k_transfers.ban_client(
-            parse_ban_ip(&source.ip),
-            parse_ban_hash(source.user_hash.as_deref()),
-        );
+        let (ip, user_hash) = download_source_ban_keys(&source)?;
+        self.ed2k_transfers.ban_client(ip, user_hash);
         Ok(Some(true))
     }
 
     pub async fn unban_download_source(
         &self,
         id: emulebb_metadata::JobId,
-        client_id: &str,
+        source_id: DownloadSourceId,
     ) -> Result<Option<bool>> {
-        let Some(source) = self.download_source(id, client_id).await? else {
+        let Some(source) = self.download_source(id, source_id).await? else {
             return Ok(None);
         };
-        let user_hash = parse_ban_hash(source.user_hash.as_deref());
+        let (ip, user_hash) = download_source_ban_keys(&source)?;
         self.ed2k_transfers
             .ban_store()
-            .unban(parse_ban_ip(&source.ip), user_hash.as_ref());
+            .unban(ip, user_hash.as_ref());
         Ok(Some(false))
     }
 
     pub async fn remove_download_source(
         &self,
         id: emulebb_metadata::JobId,
-        client_id: &str,
+        source_id: DownloadSourceId,
     ) -> Result<Option<()>> {
-        validate_source_client_id(client_id)?;
         let Some(job) = self.ed2k_transfers.download_job(id).await? else {
             return Ok(None);
         };
@@ -228,9 +236,26 @@ impl EmulebbCore {
         }
         let token = job.token;
         drop(job);
-        if !self.ed2k_transfers.remove_source(token, client_id).await? {
+        if !self.ed2k_transfers.remove_source(token, source_id).await? {
             return Ok(None);
         }
         Ok(Some(()))
     }
+}
+
+fn download_source_ban_keys(
+    source: &DownloadSource,
+) -> Result<(Option<Ipv4Addr>, Option<[u8; 16]>)> {
+    // A stored server LowID address encodes the server's client ID.
+    let ip = if source.low_id {
+        None
+    } else {
+        parse_ban_ip(&source.ip)
+    };
+    let hash = parse_ban_hash(source.user_hash.as_deref());
+    ensure!(
+        ip.is_some() || hash.is_some(),
+        "download source has no peer address or user hash to ban"
+    );
+    Ok((ip, hash))
 }

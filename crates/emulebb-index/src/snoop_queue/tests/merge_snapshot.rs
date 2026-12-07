@@ -65,7 +65,11 @@ fn snapshot_merge_round_trips_last_drained_at_and_payload() {
         last_drained_at: Some(ts(130)),
     };
 
-    queue.merge_snapshot(vec![entry.clone()]);
+    let serialized = serde_json::to_value(&entry).unwrap();
+    assert_eq!(serialized["first_seen"], "1970-01-01T00:01:40Z");
+    assert_eq!(serialized["last_seen"], "1970-01-01T00:02:00Z");
+    assert_eq!(serialized["last_drained_at"], "1970-01-01T00:02:10Z");
+    queue.merge_snapshot(vec![serde_json::from_value(serialized).unwrap()]);
     let snapshot = queue.snapshot();
     assert_eq!(snapshot, vec![entry.clone()]);
 

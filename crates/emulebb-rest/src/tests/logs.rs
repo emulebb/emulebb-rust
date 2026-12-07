@@ -117,6 +117,41 @@ async fn snapshot_includes_bounded_recent_logs() {
 }
 
 #[tokio::test]
+async fn snapshot_limits_escape_heavy_logs_to_whole_rows_under_wire_budget() {
+    let _guard = log_buffer::test_log_guard().await;
+    log_buffer::clear_logs();
+    let message = "\u{0001}".repeat(2048);
+    for index in 0..1000 {
+        record_log("info", format!("{index:04}:{message}"), false);
+    }
+    let response = test_router()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshot?limit=1000")
+                .header("X-API-Key", "secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    log_buffer::clear_logs();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let logs = value["data"]["logs"].as_array().unwrap();
+    let encoded_bytes = serde_json::to_vec(logs).unwrap().len();
+    assert!(!logs.is_empty());
+    assert!(logs.len() < 1000);
+    assert!(encoded_bytes <= log_buffer::SNAPSHOT_LOGS_WIRE_BYTES);
+    // Every synthetic row has the same serialized size. The next row cannot fit.
+    let last_row_bytes = serde_json::to_vec(logs.last().unwrap()).unwrap().len();
+    assert!(encoded_bytes + 1 + last_row_bytes > log_buffer::SNAPSHOT_LOGS_WIRE_BYTES);
+    for (index, log) in logs.iter().enumerate() {
+        assert_eq!(log["message"], format!("{:04}:{message}", 999 - index));
+    }
+}
+
+#[tokio::test]
 async fn logs_clear_requires_canonical_confirmation() {
     let _guard = log_buffer::test_log_guard().await;
     let app = test_router();

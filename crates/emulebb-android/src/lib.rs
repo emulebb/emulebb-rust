@@ -428,6 +428,36 @@ const _: jni::NativeMethod = native_method! {
     extern fn request(payload: JString) -> JString,
 };
 
+#[cfg(target_os = "android")]
+fn register_storage_lookup(env: &Env<'_>, bridge: &JObject<'_>) -> anyhow::Result<()> {
+    use jni::{JValue, jni_sig, jni_str};
+
+    let vm = env.get_java_vm()?;
+    let bridge = env.new_global_ref(bridge)?;
+    emulebb_daemon::register_android_volume_lookup(move |path| {
+        let path = path.to_str()?;
+        vm.attach_current_thread_for_scope(|env| -> jni::errors::Result<_> {
+            let path = JString::from_str(env, path)?;
+            let value = env
+                .call_method(
+                    &bridge,
+                    jni_str!("storagePool"),
+                    jni_sig!((JString) -> JString),
+                    &[JValue::Object(&path)],
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let identity = env.cast_local::<JString>(value)?.try_to_string(env)?;
+            Ok(Some(identity))
+        })
+        .ok()
+        .flatten()
+    });
+    Ok(())
+}
+
 fn request<'local>(
     env: &mut Env<'local>,
     _this: JObject<'local>,
@@ -437,8 +467,13 @@ fn request<'local>(
     // The JNI macro catches panics and prevents unwinding into the JVM.
     let response = match serde_json::from_str::<Request>(&input)
         .map_err(|_| anyhow::anyhow!("invalid host request"))
-        .and_then(handle)
-    {
+        .and_then(|request| {
+            #[cfg(target_os = "android")]
+            if matches!(&request, Request::Start { .. }) {
+                register_storage_lookup(env, &_this)?;
+            }
+            handle(request)
+        }) {
         Ok(data) => json!({"ok":true,"data":data}),
         Err(error) => json!({"ok":false,"error":format!("{error:#}")}),
     };

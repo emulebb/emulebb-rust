@@ -7,6 +7,7 @@ pub mod disk_space;
 mod ed2k_client_udp;
 mod ed2k_client_udp_obfuscation;
 mod ed2k_string;
+mod file_link_source;
 mod file_name;
 pub use client_udp_version::{
     CURRENT_CLIENT_UDP_VERSION, configure_local_client_udp_version, local_client_udp_version,
@@ -51,6 +52,9 @@ pub mod tcp_error_flood;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
 
+pub use file_link_source::{
+    Ed2kFileLinkSourceHint, Ed2kFileLinkSourceHost, parse_ed2k_file_link_source_hint,
+};
 pub use file_name::normalize_ed2k_file_name;
 pub use nat::{
     MappedEndpoint, MappedEndpointSnapshot, MappingExposure, MappingLease, MappingLeaseKind,

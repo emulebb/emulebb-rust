@@ -2,6 +2,7 @@
 use crate::EmulebbCore;
 use anyhow::{Result, ensure};
 use emulebb_ed2k::ed2k_transfer::{Ed2kDeliveryOutcome, LocalMutationError};
+use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{JobId, JobToken};
 use std::{
     path::{Path, PathBuf},
@@ -65,11 +66,6 @@ impl EmulebbCore {
             return Ok(false);
         };
         let result: Result<bool> = async {
-            // Reopen only this eligible job's owned storage after restart or a
-            // generation change. Terminal history never reaches this branch.
-            self.ed2k_transfers
-                .prepare_download_job_storage(token)
-                .await?;
             match self
                 .ed2k_transfers
                 .materialize_completed_payload(token, &destination)
@@ -102,11 +98,11 @@ impl EmulebbCore {
                 let fault = emulebb_metadata::DownloadJobStorageFailure::new(
                     "DELIVERY_FAILED",
                     &message,
-                    chrono::Utc::now().timestamp(),
+                    time::OffsetDateTime::now_utc().unix_timestamp(),
                 )?;
                 let outcome = self
                     .ed2k_transfers
-                    .fail_download_job_storage(token, &fault)
+                    .fail_download_job_storage(token, &fault, Some(self.download_change_observer()))
                     .await?;
                 if outcome.applied {
                     self.download_attempts.cancel_execution(token);
@@ -123,7 +119,6 @@ impl EmulebbCore {
             .register_delivered_local_content(token)
             .await?;
         let normalized_path = crate::long_path(&path);
-        let file_metadata = tokio::fs::metadata(&normalized_path).await?;
         let job = self
             .ed2k_transfers
             .download_job(token.job_id)
@@ -131,22 +126,29 @@ impl EmulebbCore {
             .ok_or_else(|| anyhow::anyhow!("delivered job disappeared during admission"))?;
         ensure!(job.token == token, "stale delivered job admission");
         let hash = job.file_hash.clone();
+        let file_hash: Ed2kHash = hash.parse()?;
         drop(job);
-        if !crate::shared_directories::load_shared_file_ignore_policy(self)?
-            .should_ignore(&normalized_path, &file_metadata)
+        let admission = crate::shared_dir_monitor::admit_delivered_path(
+            self,
+            &normalized_path,
+            &fingerprint,
+            &hash,
+        )
+        .await?;
+        // The verified output remains authoritative if its former category
+        // destination ceased to be a sharing root before finalization.
+        ensure!(
+            !matches!(
+                admission,
+                crate::shared_dir_monitor::VerifiedPathAdmission::Ineligible
+            ),
+            "delivered output could not be admitted under a configured sharing root"
+        );
+        if !self
+            .ed2k_transfers
+            .complete_download_job(token, Some(self.download_change_observer()))
+            .await?
         {
-            ensure!(
-                crate::shared_dir_monitor::admit_delivered_path(
-                    self,
-                    &normalized_path,
-                    &fingerprint,
-                    &hash
-                )
-                .await?,
-                "delivered output is not eligible under an Incoming or category root"
-            );
-        }
-        if !self.ed2k_transfers.complete_download_job(token).await? {
             let current = self.ed2k_transfers.download_job(token.job_id).await?;
             ensure!(
                 current.as_ref().is_some_and(|job| job.token == token
@@ -160,10 +162,10 @@ impl EmulebbCore {
         let mut state = self.state.lock().await;
         if state
             .transfers
-            .get(&hash)
+            .get(&file_hash)
             .is_some_and(|selected| selected.job_token() == token)
         {
-            state.transfers.remove(&hash);
+            state.transfers.remove(&file_hash);
         }
         drop(state);
         self.download_attempts.changed.notify_waiters();

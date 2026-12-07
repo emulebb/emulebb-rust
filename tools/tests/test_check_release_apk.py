@@ -1,12 +1,15 @@
 """Check the APK gate's independent producer inputs and rerun boundaries."""
 
 from copy import deepcopy
+import hashlib
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_release_apk import check_apk_identity, expected_workflow
+from check_release_apk import check_apk_identity, check_peer_payload, expected_workflow
 
 
 class ReleaseApkTests(unittest.TestCase):
@@ -68,6 +71,42 @@ class ReleaseApkTests(unittest.TestCase):
         ):
             with self.subTest(context=context, attempt=attempt), self.assertRaises(RuntimeError):
                 expected_workflow(context, "a" * 40, attempt)
+
+    def test_peer_gate_rejects_wrong_source_run_and_bytes_before_guest_boot(self):
+        environment = {
+            "GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW_SHA": self.workflow["workflowSha"],
+            "GITHUB_REPOSITORY": self.workflow["repository"], "GITHUB_RUN_ID": self.workflow["runId"],
+            "GITHUB_RUN_ATTEMPT": "2", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF_TYPE": "branch",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / f"emulebb-rust-v{self.version}-android-x86_64.tar.zst"
+            sbom = root / f"emulebb-rust-v{self.version}-android-x86_64.sbom.spdx.json"
+            manifest = root / (archive.name + ".manifest.json")
+            archive.write_bytes(b"native")
+            sbom.write_bytes(b"sbom")
+            metadata = {
+                "source": self.manifest["source"], "sourceDirty": False, "origin": "github-actions",
+                "workflow": self.workflow, "schema": "emulebb.android.native-package/1", "asset": archive.name,
+                "version": self.version, "channel": "nightly", "abi": "x86_64", "target": "x86_64-linux-android",
+                "distribution": "native-shell", "runtimeExecution": "not-run", "sbom": sbom.name,
+                "sha256": hashlib.sha256(b"native").hexdigest(), "sbomSha256": hashlib.sha256(b"sbom").hexdigest(),
+            }
+            options = dict(materials=self.materials, version=self.version, environment=environment, universal_api28=True)
+            manifest.write_text(json.dumps(metadata), encoding="utf-8")
+            self.assertEqual(check_peer_payload(root, **options), metadata["sha256"])
+            for field, value in (
+                ("source", {**metadata["source"], "emulebbBuild": {"commit": "a" * 40}}),
+                ("workflow", {**self.workflow, "runId": "11"}),
+                ("workflow", {**self.workflow, "runAttempt": "3"}),
+            ):
+                manifest.write_text(json.dumps({**metadata, field: value}), encoding="utf-8")
+                with self.subTest(field=field), self.assertRaises(RuntimeError):
+                    check_peer_payload(root, **options)
+            manifest.write_text(json.dumps(metadata), encoding="utf-8")
+            archive.write_bytes(b"changed")
+            with self.assertRaisesRegex(RuntimeError, "bytes differ"):
+                check_peer_payload(root, **options)
 
     def test_universal_apk_admits_manual_branch_and_scheduled_main(self):
         environment = {

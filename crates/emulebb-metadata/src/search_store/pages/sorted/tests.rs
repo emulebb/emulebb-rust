@@ -23,6 +23,16 @@ fn query(session: i64, sort: Sort, order: Order) -> MetadataSearchResultsQuery {
         limit: 2,
     }
 }
+fn existing_page(
+    store: &crate::MetadataStore,
+    query: &MetadataSearchResultsQuery,
+) -> MetadataSearchPage<MetadataSearchResultHeader> {
+    let result = store.search_results_page(query).unwrap();
+    let MetadataSortedSearchResults::Page(page) = result else {
+        panic!("expected a results page, got {result:?}");
+    };
+    page
+}
 fn compare(
     a: &MetadataSearchResultHeader,
     b: &MetadataSearchResultHeader,
@@ -74,7 +84,13 @@ fn every_sort_and_direction_matches_global_order_across_ties_unknown_zero_and_un
         packet.metadata.source_count = Some(n % 3);
         packet.metadata.complete_source_count = Some(n % 2);
         let mut f = fields();
-        f.rating = (n % 3) as u8;
+        let rating = match index % 4 {
+            0 | 3 => None,
+            1 => Some(0),
+            _ => Some(4),
+        };
+        packet.metadata.rating = rating;
+        f.rating = rating;
         f.file_type = if n.is_multiple_of(2) { "doc" } else { "audio" }.into();
         f.media_artist = format!("Artist {}", n % 3);
         f.media_album = format!("Album {}", n % 2);
@@ -114,7 +130,7 @@ fn every_sort_and_direction_matches_global_order_across_ties_unknown_zero_and_un
             let mut q = query(session, sort, order);
             let mut actual = Vec::new();
             loop {
-                let page = store.search_results_page(&q).unwrap().unwrap();
+                let page = existing_page(&store, &q);
                 assert!(page.items.len() <= q.limit);
                 q.after_claim_id = page.items.last().map(|r| r.claim_id);
                 actual.extend(page.items.into_iter().map(|r| r.claim_id));
@@ -143,7 +159,7 @@ fn every_late_sort_seek_uses_its_index_without_scanning_or_sorting_one_hundred_t
     .unwrap();
     conn.execute("INSERT INTO search_results(session_id,claim_id,size_sort_key,ed2k_hash,name,file_type,media_artist,media_album,media_title,
         media_length_seconds,media_bitrate_kbps,media_codec,rating,complete,directory)
-        SELECT ?1,id,size_sort_key,ed2k_hash,'same','doc','same','same','same',1,1,'same',1,0,'' FROM content_claims",[session]).unwrap();
+        SELECT ?1,id,size_sort_key,ed2k_hash,'same','doc','same','same','same',1,1,'same',NULL,0,'' FROM content_claims",[session]).unwrap();
     // Membership must remain a point seek even with 100k conflicting sizes
     // for one hash, or when that entire hash is absent from another session.
     for (id, hash, expected) in [
@@ -236,20 +252,36 @@ fn size_sort_keys_cannot_contradict_the_claim_and_missing_boundaries_stay_bounde
     assert_eq!(key, vec![0]);
     drop(conn);
     let mut q = query(session, Sort::SizeBytes, Order::Asc);
-    q.after_claim_id = Some(i64::MAX);
-    assert!(
-        store
-            .search_results_page(&q)
-            .unwrap()
-            .unwrap()
-            .items
-            .is_empty()
-    );
-    q.session_id = session + 1;
-    assert!(store.search_results_page(&q).unwrap().is_none());
-    q.session_id = session;
     q.limit = 201;
     assert!(store.search_results_page(&q).is_err());
+}
+
+#[test]
+fn sorted_results_distinguish_missing_anchors_from_empty_pages_and_missing_sessions() {
+    let store = crate::MetadataStore::in_memory().unwrap();
+    let session = store.create_search(&sample_search()).unwrap();
+    let other = store.create_search(&sample_search()).unwrap();
+    let claim = crate::search_store::tests::project(&store, session, Some(1), "Sample.bin");
+    let foreign = crate::search_store::tests::project(&store, other, Some(2), "Other.bin");
+    let mut q = query(session, Sort::SizeBytes, Order::Asc);
+    q.after_claim_id = Some(claim);
+    let terminal = existing_page(&store, &q);
+    assert!(terminal.items.is_empty() && !terminal.has_more);
+    q.after_claim_id = Some(foreign);
+    assert!(matches!(
+        store.search_results_page(&q).unwrap(),
+        MetadataSortedSearchResults::MissingAnchor
+    ));
+    q.after_claim_id = Some(i64::MAX);
+    assert!(matches!(
+        store.search_results_page(&q).unwrap(),
+        MetadataSortedSearchResults::MissingAnchor
+    ));
+    store.delete_search(session).unwrap();
+    assert!(matches!(
+        store.search_results_page(&q).unwrap(),
+        MetadataSortedSearchResults::MissingSession
+    ));
 }
 
 #[test]
@@ -270,7 +302,7 @@ fn long_name_keys_continue_by_identity_without_becoming_cursor_payload() {
     q.limit = 1;
     let mut actual = Vec::new();
     loop {
-        let page = store.search_results_page(&q).unwrap().unwrap();
+        let page = existing_page(&store, &q);
         q.after_claim_id = page.items.last().map(|row| row.claim_id);
         actual.extend(page.items.into_iter().map(|row| row.claim_id));
         if !page.has_more {

@@ -25,9 +25,10 @@ use super::{
     Ed2kPeerSecureIdentState, Ed2kSecureIdent, Ed2kTransport, Ed2kTransportMode, EmuleTcpPacket,
     FIREWALL_HELPER_POST_REQUEST_KEEPALIVE_SECS, FirewallCheckUdpRequest, OP_EDONKEYPROT,
     OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_FWCHECKUDPREQ, OP_HELLO, OP_HELLOANSWER,
-    OP_KAD_FWTCPCHECK_ACK, OP_PUBLICKEY, OP_SECIDENTSTATE, OP_SIGNATURE, begin_secure_ident_probe,
-    decode_public_key_payload, decode_secident_state, encode_emule_info_answer,
-    encode_hello_request, encode_packet, reply_with_firewall_udp, try_send_secure_ident_signature,
+    OP_KAD_FWTCPCHECK_ACK, OP_PUBLICKEY, OP_SECIDENTSTATE, OP_SIGNATURE, PeerHelloReachability,
+    begin_secure_ident_probe, decode_public_key_payload, decode_secident_state,
+    encode_emule_info_answer, encode_hello_request, encode_packet, reply_with_firewall_udp,
+    try_send_secure_ident_signature,
 };
 
 /// Immutable session metadata shared by one outgoing TCP helper exchange.
@@ -35,9 +36,19 @@ use super::{
 struct FirewallHelperContext<'a> {
     helper_addr: SocketAddr,
     hello_identity: &'a Ed2kHelloIdentity,
-    kad_udp_port: u16,
+    hello_reachability: Option<PeerHelloReachability<'a>>,
     secure_ident: &'a Ed2kSecureIdent,
     dht: Option<&'a DhtNode>,
+}
+
+impl FirewallHelperContext<'_> {
+    async fn current_hello_identity(self) -> Ed2kHelloIdentity {
+        let identity = self.hello_identity.clone();
+        match self.hello_reachability {
+            Some(reachability) => reachability.enrich(identity).await,
+            None => identity,
+        }
+    }
 }
 
 async fn drive_firewall_helper_hello_exchange(
@@ -47,7 +58,22 @@ async fn drive_firewall_helper_hello_exchange(
     timeout: Duration,
 ) -> Result<Option<bool>> {
     let mut kad_capable = None;
-    let hello_packet = encode_hello_request(context.hello_identity);
+    let hello_identity = context.current_hello_identity().await;
+    dump_ed2k_tcp_helper_meta(
+        context.helper_addr,
+        Some(transport.mode),
+        "connect_ok",
+        || {
+            format!(
+                "client_id={} server_ip={} server_port={} direct_udp_callback={}",
+                hello_identity.client_id,
+                Ipv4Addr::from(hello_identity.server_ip.to_le_bytes()),
+                hello_identity.server_port,
+                hello_identity.direct_udp_callback
+            )
+        },
+    );
+    let hello_packet = encode_hello_request(&hello_identity);
     tokio::time::timeout(
         timeout,
         transport.write_all_diagnostic(
@@ -132,7 +158,7 @@ async fn handle_firewall_helper_packet(
             peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
             *kad_capable =
                 Some(hello_profile.kad_version >= 6 && hello_profile.identity.kad_port != 0);
-            let reply = encode_hello_answer(context.hello_identity);
+            let reply = encode_hello_answer(&context.current_hello_identity().await);
             transport
                 .write_all_diagnostic(
                     "udp_firewall_check",
@@ -191,7 +217,11 @@ async fn handle_firewall_helper_packet(
             if packet.opcode == OP_EMULEINFOANSWER {
                 return Ok(true);
             }
-            let reply = encode_emule_info_answer(context.kad_udp_port);
+            let mut udp_port = context.hello_identity.udp_port;
+            if let Some(reachability) = context.hello_reachability {
+                udp_port = reachability.udp_port(udp_port).await;
+            }
+            let reply = encode_emule_info_answer(udp_port);
             transport
                 .write_all_diagnostic(
                     "udp_firewall_check",
@@ -290,7 +320,7 @@ async fn handle_firewall_helper_packet(
                         )
                     },
                 );
-                reply_with_firewall_udp(dht, context.helper_addr.ip(), request).await?;
+                reply_with_firewall_udp(dht, context.helper_addr.ip(), request, false).await;
                 return Ok(true);
             }
             return Ok(false);
@@ -308,7 +338,8 @@ pub enum UdpFirewallHelperOutcome {
     PeerDisconnected,
 }
 
-pub struct UdpFirewallCheckOptions {
+pub struct UdpFirewallCheckOptions<'a> {
+    pub hello_reachability: Option<PeerHelloReachability<'a>>,
     pub dht: Option<DhtNode>,
     pub binding: crate::networking::EgressBinding,
     pub helper_addr: SocketAddr,
@@ -321,9 +352,10 @@ pub struct UdpFirewallCheckOptions {
 
 /// Send one `OP_FWCHECKUDPREQ` to a helper peer over eD2k TCP.
 pub async fn request_udp_firewall_check(
-    options: UdpFirewallCheckOptions,
+    options: UdpFirewallCheckOptions<'_>,
 ) -> Result<UdpFirewallHelperOutcome> {
     let UdpFirewallCheckOptions {
+        hello_reachability,
         dht,
         binding,
         helper_addr,
@@ -350,19 +382,10 @@ pub async fn request_udp_firewall_check(
             return Err(error);
         }
     };
-    dump_ed2k_tcp_helper_meta(helper_addr, Some(transport.mode), "connect_ok", || {
-        format!(
-            "client_id={} server_ip={} server_port={} direct_udp_callback={}",
-            hello_identity.client_id,
-            Ipv4Addr::from(hello_identity.server_ip.to_le_bytes()),
-            hello_identity.server_port,
-            hello_identity.direct_udp_callback
-        )
-    });
     let helper_context = FirewallHelperContext {
         helper_addr,
         hello_identity: &hello_identity,
-        kad_udp_port: hello_identity.udp_port,
+        hello_reachability,
         secure_ident: &secure_ident,
         dht: dht.as_ref(),
     };
@@ -591,6 +614,7 @@ pub async fn send_kad_firewall_tcp_ack(
     peer_user_hash: [u8; 16],
     peer_connect_options: u8,
     timeout: Duration,
+    hello_reachability: Option<PeerHelloReachability<'_>>,
 ) -> Result<Ed2kPeerConnectMode> {
     let mut transport = Ed2kTransport::connect_outgoing(
         "kad_tcp_firewall_ack",
@@ -607,6 +631,10 @@ pub async fn send_kad_firewall_tcp_ack(
         Ed2kTransportMode::Obfuscated => Ed2kPeerConnectMode::Obfuscated,
     };
 
+    let hello_identity = match hello_reachability {
+        Some(reachability) => reachability.enrich(hello_identity).await,
+        None => hello_identity,
+    };
     let hello_packet = encode_hello_request(&hello_identity);
     tokio::time::timeout(
         timeout,
@@ -745,7 +773,7 @@ mod tests {
                 connect_options: 0,
                 direct_udp_callback: false,
             },
-            kad_udp_port: 0,
+            hello_reachability: None,
             secure_ident: &identity,
             dht: None,
         };

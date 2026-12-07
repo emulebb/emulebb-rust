@@ -110,7 +110,7 @@ pub struct MetadataSearchResultSummary {
     pub media_length_seconds: u32,
     pub media_bitrate_kbps: u32,
     pub media_codec: String,
-    pub rating: u8,
+    pub rating: Option<u8>,
     pub aich_hash: String,
     pub complete: bool,
     pub directory: String,
@@ -129,7 +129,7 @@ pub struct MetadataSearchResultFields {
     pub media_length_seconds: u32,
     pub media_bitrate_kbps: u32,
     pub media_codec: String,
-    pub rating: u8,
+    pub rating: Option<u8>,
     pub aich_hash: String,
     pub complete: bool,
     pub directory: String,
@@ -190,7 +190,16 @@ pub struct MetadataSearchProjection {
     pub name_votes: Vec<MetadataSearchNameVote>,
 }
 
-/// Session-local occurrence accounting alongside immutable corpus references.
+/// Select session membership or retained corpus notes for one exact result claim.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataSearchObservationScope {
+    #[default]
+    Membership,
+    Notes,
+}
+
+/// An immutable observation with occurrence accounting for the selected scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataSearchResultObservation {
     pub observation: crate::MetadataContentObservation,
@@ -242,12 +251,20 @@ pub struct MetadataSearchPage<T> {
     pub has_more: bool,
 }
 
+#[derive(Debug)]
+pub enum MetadataSortedSearchResults {
+    Page(MetadataSearchPage<MetadataSearchResultHeader>),
+    MissingSession,
+    MissingAnchor,
+}
+
 /// Bounded initial peer/name evidence for one selected claim, not full provenance.
 #[derive(Debug)]
 pub struct MetadataSearchDownloadSeed {
     pub claim_id: i64,
     pub file_hash: String,
     pub size_bytes: Option<u64>,
+    pub aich_root: Option<[u8; 20]>,
     pub name: String,
     pub source_client_id: Option<u32>,
     pub source_client_port: Option<u16>,

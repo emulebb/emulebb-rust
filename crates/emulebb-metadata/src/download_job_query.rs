@@ -1,9 +1,136 @@
 //! Native newest-ID browsing and the fixed download dashboard summary.
 use anyhow::{Result, ensure};
-use rusqlite::params;
+use rusqlite::{params, params_from_iter};
+use std::collections::BTreeMap;
 
 use crate::download_job_store::{JOB_COLUMNS, JOB_PAGE_BYTES, job_row_bytes, row_job};
-use crate::{DownloadJobRecord, JobId, MetadataStore};
+use crate::transfer_store::transfer_counts_from_connection;
+use crate::{DownloadJobRecord, JobId, MetadataStore, MetadataTransferCounts};
+
+pub const DOWNLOAD_CHANGE_BATCH_LIMIT: usize = 1_024;
+pub const DOWNLOAD_CONTENT_PAGE_LIMIT: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadContentHead {
+    pub hash: [u8; 16],
+    pub latest_job: Option<JobId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurrentDownloadContent {
+    pub hash: [u8; 16],
+    pub job_id: JobId,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DownloadContentPage {
+    pub entries: Vec<CurrentDownloadContent>,
+    pub next_after: Option<JobId>,
+}
+
+impl MetadataStore {
+    /// Stop a paged bootstrap at the highest current head when it began.
+    pub fn download_content_upper_job(&self) -> Result<Option<JobId>> {
+        Ok(self.connection()?.query_row(
+            "SELECT max(latest_download_job_id) FROM known_files",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn download_content_page(
+        &self,
+        after: Option<JobId>,
+        upper: Option<JobId>,
+        limit: usize,
+    ) -> Result<DownloadContentPage> {
+        ensure!(
+            (1..=DOWNLOAD_CONTENT_PAGE_LIMIT).contains(&limit),
+            "invalid download content page size"
+        );
+        let connection = self.connection()?;
+        let mut query = connection.prepare_cached(
+            "SELECT ed2k_hash, latest_download_job_id FROM known_files
+             WHERE latest_download_job_id > ?1 AND latest_download_job_id <= ?2
+             ORDER BY latest_download_job_id LIMIT ?3",
+        )?;
+        let mut rows = query.query(params![
+            after.map_or(0, JobId::get),
+            upper.map_or(0, JobId::get),
+            i64::try_from(limit + 1)?
+        ])?;
+        let mut entries = Vec::<CurrentDownloadContent>::with_capacity(limit);
+        while let Some(row) = rows.next()? {
+            if entries.len() == limit {
+                let next_after = entries.last().map(|entry| entry.job_id);
+                return Ok(DownloadContentPage {
+                    entries,
+                    next_after,
+                });
+            }
+            entries.push(CurrentDownloadContent {
+                hash: row.get_ref(0)?.as_blob()?.try_into()?,
+                job_id: row.get(1)?,
+            });
+        }
+        Ok(DownloadContentPage {
+            entries,
+            next_after: None,
+        })
+    }
+
+    /// Resolve changed jobs through durable outcomes when cleanup removed the
+    /// execution row. A missing head is an explicit content removal. If any
+    /// job has no identity evidence, the caller must rebuild its projection.
+    pub fn download_content_heads(
+        &self,
+        jobs: &[JobId],
+    ) -> Result<Option<Vec<DownloadContentHead>>> {
+        ensure!(
+            jobs.len() <= DOWNLOAD_CHANGE_BATCH_LIMIT,
+            "too many changed download jobs"
+        );
+        if jobs.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut ids = jobs.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut connection = self.connection()?;
+        let snapshot = connection.transaction()?;
+        let mut heads = BTreeMap::new();
+        for ids in ids.chunks(256) {
+            let values = vec!["(?)"; ids.len()].join(",");
+            let sql = format!(
+                "WITH requested(job_id) AS (VALUES {values}),
+                 resolved AS (
+                     SELECT coalesce(content.ed2k_hash, outcome.ed2k_hash) AS hash
+                     FROM requested
+                     LEFT JOIN download_jobs job ON job.id=requested.job_id
+                     LEFT JOIN known_files content ON content.id=job.known_file_id
+                     LEFT JOIN download_job_outcomes outcome ON outcome.job_id=requested.job_id
+                 )
+                 SELECT resolved.hash, head.latest_download_job_id
+                 FROM resolved LEFT JOIN known_files head ON head.ed2k_hash=resolved.hash"
+            );
+            let mut query = snapshot.prepare(&sql)?;
+            let mut rows = query.query(params_from_iter(ids))?;
+            while let Some(row) = rows.next()? {
+                let Some(hash) = row.get_ref(0)?.as_blob_or_null()? else {
+                    return Ok(None);
+                };
+                heads.insert(<[u8; 16]>::try_from(hash)?, row.get(1)?);
+            }
+        }
+        snapshot.commit()?;
+        Ok(Some(
+            heads
+                .into_iter()
+                .map(|(hash, latest_job)| DownloadContentHead { hash, latest_job })
+                .collect(),
+        ))
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DownloadJobView {
@@ -85,39 +212,58 @@ fn page_sql(query: &DownloadJobQuery) -> String {
     )
 }
 
+fn waiting_download_count_from_connection(
+    conn: &rusqlite::Connection,
+    selected: &[JobId],
+) -> Result<u64> {
+    ensure!(
+        selected.windows(2).all(|pair| pair[0] < pair[1]),
+        "selected download IDs must be sorted and unique"
+    );
+    let mut waiting: u64 = conn.query_row(
+        "SELECT awaiting_execution FROM download_job_counts WHERE id=1",
+        [],
+        |row| crate::sql_value::unsigned(row, 0),
+    )?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1
+             AND removed_at_s IS NULL AND finalized_at_s IS NULL
+             AND delete_requested_at_s IS NULL AND intent='started'
+             AND storage_failure_code IS NULL AND expected_size_bytes IS NOT NULL
+             AND NOT(payload_complete AND NOT final_rehash_pending))",
+    )?;
+    // WHY: eligibility can change while an execution drains. Subtract only
+    // owners that still belong to the counter, rather than the cohort size.
+    for id in selected {
+        if stmt.query_row([id], |row| row.get::<_, bool>(0))? {
+            waiting = waiting
+                .checked_sub(1)
+                .ok_or_else(|| anyhow::anyhow!("incoherent waiting download count"))?;
+        }
+    }
+    Ok(waiting)
+}
+
 impl MetadataStore {
     /// Count queued work without scanning retained jobs. Exclusions are the
     /// sorted, unique runtime attempt/verification cohort, including draining owners.
     /// One SQLite read transaction keeps the summary and exact lookups coherent.
     pub fn waiting_download_count(&self, selected: &[JobId]) -> Result<u64> {
-        ensure!(
-            selected.windows(2).all(|pair| pair[0] < pair[1]),
-            "selected download IDs must be sorted and unique"
-        );
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
-        let mut waiting: u64 = tx.query_row(
-            "SELECT awaiting_execution FROM download_job_counts WHERE id=1",
-            [],
-            |row| crate::sql_value::unsigned(row, 0),
-        )?;
-        let mut stmt = tx.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1
-             AND removed_at_s IS NULL AND finalized_at_s IS NULL
-             AND delete_requested_at_s IS NULL AND intent='started'
-             AND storage_failure_code IS NULL AND expected_size_bytes IS NOT NULL
-             AND NOT(payload_complete AND NOT final_rehash_pending))",
-        )?;
-        // WHY: eligibility can change while an execution drains. Subtract only
-        // owners that still belong to the counter, rather than the cohort size.
-        for id in selected {
-            if stmt.query_row([id], |row| row.get::<_, bool>(0))? {
-                waiting = waiting
-                    .checked_sub(1)
-                    .ok_or_else(|| anyhow::anyhow!("incoherent waiting download count"))?;
-            }
-        }
-        Ok(waiting)
+        waiting_download_count_from_connection(&tx, selected)
+    }
+
+    /// Read the queue and historical counts from the same SQLite snapshot.
+    pub fn transfer_status_counts(
+        &self,
+        selected: &[JobId],
+    ) -> Result<(u64, MetadataTransferCounts)> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        let waiting = waiting_download_count_from_connection(&tx, selected)?;
+        let counts = transfer_counts_from_connection(&tx)?;
+        Ok((waiting, counts))
     }
 
     /// One coherent, byte-bounded read. Subsequent requests are live pages:

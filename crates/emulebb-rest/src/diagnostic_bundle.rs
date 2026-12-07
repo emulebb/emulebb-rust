@@ -7,8 +7,8 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use chrono::Utc;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 
 use crate::{
     RestState,
@@ -117,7 +117,7 @@ pub(crate) async fn capture(state: &RestState, max_bytes: usize) -> Result<Box<[
 
     let payload = json!({
         "schema": DIAGNOSTIC_BUNDLE_SCHEMA,
-        "capturedAt": Utc::now().timestamp(),
+        "capturedAt": OffsetDateTime::now_utc().unix_timestamp(),
         "app": app_info_response(state.core.app_info()),
         "status": status,
         "settings": settings,
@@ -322,9 +322,13 @@ async fn search_snapshots(state: &RestState, max_bytes: usize) -> Result<Value> 
                 limit: MAX_SEARCH_RESULTS_PER_SNAPSHOT,
             })
             .await?;
-        let Some(page) = results.value() else {
+        let page = match results.value() {
+            emulebb_metadata::MetadataSortedSearchResults::Page(page) => page,
             // A session may be deleted between the two bounded reads.
-            continue;
+            emulebb_metadata::MetadataSortedSearchResults::MissingSession => continue,
+            emulebb_metadata::MetadataSortedSearchResults::MissingAnchor => {
+                anyhow::bail!("a first search results page required a cursor anchor");
+            }
         };
         snapshot["results"] = json!({
             "total": header.result_count,

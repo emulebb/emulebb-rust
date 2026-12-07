@@ -56,7 +56,7 @@ impl MetadataStore {
         let mut field_bytes = 0usize;
         for fields in &projection.fields {
             ensure!(
-                fields.rating <= 5 && fields.quality.rating <= 5,
+                fields.rating.is_none_or(|rating| rating <= 5) && fields.quality.rating <= 5,
                 "invalid presentation rating"
             );
             ensure!(

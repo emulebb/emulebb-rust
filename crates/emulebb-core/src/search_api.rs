@@ -1,13 +1,23 @@
 use super::*;
 use emulebb_metadata::{
-    MetadataSearchHeader, MetadataSearchPage, MetadataSearchResultHeader,
-    MetadataSearchResultObservation,
+    MetadataSearchHeader, MetadataSearchObservationScope, MetadataSearchPage,
+    MetadataSearchResultHeader, MetadataSearchResultObservation, MetadataSortedSearchResults,
 };
 
 impl EmulebbCore {
     pub async fn create_search(&self, mut request: SearchCreate) -> Result<Search> {
         request.canonicalize();
         request.validate()?;
+        // WHY: a syntactically nonempty query can encode to no keyword, even
+        // with structured filters. Reject it before reserving a durable search.
+        let expression = emulebb_ed2k::ed2k_server::encode_kad_search_expression(
+            &request.query,
+            &search_criteria_from_request(&request),
+        )?;
+        ensure!(
+            !expression.is_empty(),
+            "query must contain a search keyword"
+        );
         let owner = self
             .persistence_owner
             .owner(&self.metadata_store, &self.state)?;
@@ -22,7 +32,7 @@ impl EmulebbCore {
             Option<Arc<crate::persistence_owner::PublicationGate>>,
         >,
     ) -> Result<Search> {
-        let now = Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let mut state = self.state.lock().await;
         match request.method.as_str() {
             "server" | "global" => {
@@ -55,10 +65,6 @@ impl EmulebbCore {
             self.ed2k_network.is_some(),
             state.settings.values().network.ed2k_enabled,
             state.settings.values().network.kad_enabled,
-        )?;
-        let _ = emulebb_ed2k::ed2k_server::encode_kad_search_expression(
-            &request.query,
-            &search_criteria_from_request(&request),
         )?;
         let prepared_queue_entry = {
             let queue = self.search_queue.lock();
@@ -180,13 +186,14 @@ impl EmulebbCore {
         claim: i64,
         after: i64,
         limit: usize,
+        scope: MetadataSearchObservationScope,
     ) -> Result<crate::LibraryReply<Option<MetadataSearchPage<MetadataSearchResultObservation>>>>
     {
         let owner = self
             .persistence_owner
             .owner(&self.metadata_store, &self.state)?;
         Ok(owner
-            .search_result_observations_page(session, claim, after, limit)
+            .search_result_observations_page(session, claim, after, limit, scope)
             .await?)
     }
 
@@ -194,7 +201,7 @@ impl EmulebbCore {
     pub async fn search_results_page(
         &self,
         query: emulebb_metadata::MetadataSearchResultsQuery,
-    ) -> Result<crate::LibraryReply<Option<MetadataSearchPage<MetadataSearchResultHeader>>>> {
+    ) -> Result<crate::LibraryReply<MetadataSortedSearchResults>> {
         let owner = self
             .persistence_owner
             .owner(&self.metadata_store, &self.state)?;

@@ -33,6 +33,292 @@ async fn request(
 }
 
 #[tokio::test]
+async fn storage_view_reports_a_typed_error_when_its_inventory_exceeds_the_budget() {
+    let root = unique_test_dir("storage-inventory-limit");
+    let index = FileIndex::in_memory().unwrap();
+    let path = "x".repeat(emulebb_metadata::MetadataStore::STORAGE_INVENTORY_BYTES / 4);
+    index
+        .metadata_store()
+        .create_category("Media", Some(&path), None, "", &root.join("incoming"))
+        .unwrap();
+    let core = Arc::new(EmulebbCore::new("test", index, root).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let (status, _, body) = request(&app, "GET", "/api/v1/storage", None).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(body["error"]["code"], "PERSISTENCE_TOO_LARGE");
+}
+
+#[tokio::test]
+async fn storage_view_retains_response_bytes_until_the_last_transport_slice_is_dropped() {
+    use emulebb_ed2k::ed2k_transfer::TransferPersistenceLimits;
+    use emulebb_metadata::MetadataStore;
+    use http_body_util::BodyExt;
+
+    let root = unique_test_dir("storage-response-admission");
+    let core = Arc::new(EmulebbCore::new("test", FileIndex::in_memory().unwrap(), root).unwrap());
+    let app = router(
+        Arc::clone(&core),
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/storage")
+                .header("X-API-Key", "secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let frame = response.into_body().frame().await.unwrap().unwrap();
+    let bytes = frame.into_data().unwrap();
+    let transport_slice = bytes.slice(..1);
+    drop(bytes);
+
+    // The isolated Core uses Native's default budget. Leave room for the
+    // retained inventory itself, with all remaining bytes under test pressure.
+    let pressure = TransferPersistenceLimits::default().transient_bytes()
+        - MetadataStore::STORAGE_INVENTORY_BYTES;
+    let input = core.storage_paths().await.unwrap().retained;
+    let error = input.try_project(pressure, |_| Ok(())).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<emulebb_core::LocalMutationError>(),
+        Some(emulebb_core::LocalMutationError::Busy)
+    ));
+    drop(transport_slice);
+
+    let input = core.storage_paths().await.unwrap().retained;
+    let held = input.try_project(pressure, |_| Ok(())).unwrap();
+    let (status, _, value) = request(&app, "GET", "/api/v1/storage", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["error"]["code"], "PERSISTENCE_BUSY");
+    drop(held);
+    assert_eq!(
+        request(&app, "GET", "/api/v1/storage", None).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn storage_view_reports_each_configured_root_with_all_its_roles() {
+    let fixture = unique_test_dir("storage-capacity");
+    let profile = fixture.join("profile");
+    let temp = fixture.join("temp");
+    let incoming = fixture.join("incoming");
+    let shared = fixture.join("library");
+    let web = fixture.join("web");
+    let old_category_temp = fixture.join("old-category-temp");
+    let old_category_incoming = fixture.join("old-category-incoming");
+    for directory in [
+        &profile,
+        &temp,
+        &incoming,
+        &shared,
+        &web,
+        &old_category_temp,
+        &old_category_incoming,
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    let index = FileIndex::in_memory().unwrap();
+    let metadata = index.metadata_store();
+    let core = Arc::new(
+        EmulebbCore::new_with_network("test", index, &temp, None)
+            .unwrap()
+            .with_profile_dir(profile.clone())
+            .with_incoming_dir(incoming.clone()),
+    );
+    let app = router(
+        Arc::clone(&core),
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: Some(web.clone()),
+        },
+    );
+    let (status, _, _) = request(
+        &app,
+        "POST",
+        "/api/v1/library/roots",
+        Some(json!({"path": shared})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = request(
+        &app,
+        "POST",
+        "/api/v1/categories",
+        Some(json!({
+            "name": "TV", "tempDir": old_category_temp, "destinationDir": old_category_incoming,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let category = core.category_by_name("TV").await.unwrap().unwrap();
+    let admitted = metadata
+        .admit_download_job(&emulebb_metadata::DownloadJobRequest {
+            file_hash: "31".repeat(16),
+            display_name: "Sample.bin".into(),
+            expected_size_bytes: Some(8),
+            category_id: Some(category.id),
+            intent: emulebb_metadata::DownloadIntent::Started,
+            piece_size: 9_728_000,
+        })
+        .unwrap();
+    let allocated = metadata
+        .start_download_job(admitted.job.token, &old_category_temp)
+        .unwrap()
+        .unwrap();
+    let mut manifest = metadata
+        .download_job_manifest(allocated.token.job_id)
+        .unwrap()
+        .unwrap();
+    manifest.completed = true;
+    manifest.md4_hashset_acquired = true;
+    manifest.verified_ranges = vec![emulebb_metadata::MetadataTransferRange { start: 0, end: 8 }];
+    metadata.upsert_transfer_manifest(&manifest).unwrap();
+    let attempt_id = uuid::Uuid::new_v4();
+    let attempt = metadata
+        .begin_transfer_delivery_attempt(
+            allocated.token,
+            attempt_id,
+            &old_category_incoming.join("Sample.bin"),
+            &old_category_incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp")),
+        )
+        .unwrap();
+    assert!(metadata.stop_download_job(allocated.token).unwrap());
+    assert_eq!(
+        request(
+            &app,
+            "PATCH",
+            "/api/v1/categories/TV",
+            Some(json!({"tempDir": temp, "destinationDir": shared}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/storage")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        request(&app, "GET", "/api/v1/storage?path=unexpected", None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let (status, _, value) = request(&app, "GET", "/api/v1/storage", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let locations = value["data"]["locations"].as_array().unwrap();
+    for (path, kinds) in [
+        (&profile, &["profile"][..]),
+        (&temp, &["temp", "categoryTemp"]),
+        (&old_category_temp, &["temp"]),
+        (&old_category_incoming, &["incoming"]),
+        (&incoming, &["incoming"]),
+        (&shared, &["shared", "categoryIncoming"]),
+        (&web, &["webUi"]),
+    ] {
+        let path = emulebb_core::normal_path_display(path);
+        let matches: Vec<_> = locations
+            .iter()
+            .filter(|row| row["displayPath"] == path)
+            .collect();
+        assert_eq!(matches.len(), 1, "{path}");
+        let entry = matches[0];
+        let exact = std::path::Path::new(entry["path"].as_str().unwrap());
+        assert!(exact.is_absolute());
+        assert_eq!(emulebb_core::normal_path_display(exact), path);
+        let total = entry["totalBytes"].as_u64().unwrap();
+        assert!(total > 0);
+        assert!(entry["availableBytes"].as_u64().unwrap() <= total);
+        for kind in kinds {
+            let role = entry["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|role| role["kind"] == *kind)
+                .unwrap();
+            if kind.starts_with("category") {
+                assert_eq!(role["name"], "TV");
+            }
+        }
+    }
+    let old_path = emulebb_core::normal_path_display(&old_category_temp);
+    let retained = locations
+        .iter()
+        .find(|row| row["displayPath"] == old_path)
+        .unwrap();
+    assert_eq!(retained["roles"], json!([{"kind": "temp"}]));
+    let old_destination = emulebb_core::normal_path_display(&old_category_incoming);
+    let retained = locations
+        .iter()
+        .find(|row| row["displayPath"] == old_destination)
+        .unwrap();
+    assert_eq!(retained["roles"], json!([{"kind": "incoming"}]));
+
+    assert!(
+        metadata
+            .remove_download_job(allocated.token.job_id)
+            .unwrap()
+    );
+    assert!(
+        metadata
+            .finalize_transfer_retirement(allocated.token.job_id)
+            .unwrap()
+    );
+    let (status, _, value) = request(&app, "GET", "/api/v1/storage", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let locations = value["data"]["locations"].as_array().unwrap();
+    assert!(!locations.iter().any(|row| row["displayPath"] == old_path));
+    assert!(
+        locations
+            .iter()
+            .any(|row| row["displayPath"] == old_destination)
+    );
+
+    let cleanup = metadata
+        .removed_download_cleanup_snapshot(allocated.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        metadata
+            .settle_recovered_delivery_attempt(cleanup.token, &attempt)
+            .unwrap()
+    );
+    let (status, _, value) = request(&app, "GET", "/api/v1/storage", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !value["data"]["locations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["displayPath"] == old_destination)
+    );
+}
+
+#[tokio::test]
 async fn root_resources_preserve_identity_ownership_and_independent_watch_policy() {
     let temp = unique_test_dir("library-root-resources");
     let incoming = temp.join("incoming");

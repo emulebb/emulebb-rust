@@ -1,62 +1,111 @@
 //! Aggregate protected-volume policy for the bounded selected cohort.
-use crate::{EmulebbCore, physical_disk::volume_key};
+use crate::{
+    EmulebbCore, LocalMutationError, download_attempts::DownloadAttemptGuard,
+    physical_disk::volume_key,
+};
 use anyhow::Result;
 use emulebb_ed2k::{disk_space, ed2k_transfer::StorageSpaceReservation};
-use emulebb_metadata::{DownloadIntent, DownloadJobStorageFailure, JobToken};
-use std::{collections::HashMap, path::PathBuf};
+use emulebb_kad_proto::Ed2kHash;
+use emulebb_metadata::{DownloadIntent, JobToken};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+const MIB: u64 = 1024 * 1024;
+const MIN_AUTOMATIC_FLOOR: u64 = 64 * MIB;
+const MAX_AUTOMATIC_FLOOR: u64 = 1024 * MIB;
+const STORAGE_ADMISSION_DEADLINE: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadStorageCapacity {
+    Ready,
+    Waiting,
+    Ineligible,
+}
 
 #[derive(Debug)]
 struct ProtectedVolume {
-    probe_path: PathBuf,
+    space: Option<disk_space::VolumeSpace>,
     reserved_bytes: u64,
     free_floor_bytes: u64,
+    automatic_floor: bool,
     required: bool,
 }
 fn reserve_on_volume_key(
     volumes: &mut HashMap<String, ProtectedVolume>,
     key: String,
-    path: PathBuf,
+    space: Option<disk_space::VolumeSpace>,
     bytes: u64,
     floor: u64,
 ) {
     let volume = volumes.entry(key).or_insert(ProtectedVolume {
-        probe_path: path,
+        space,
         reserved_bytes: 0,
         free_floor_bytes: 0,
+        automatic_floor: false,
         required: false,
     });
+    volume.space = volume
+        .space
+        .zip(space)
+        .map(|(previous, current)| disk_space::VolumeSpace {
+            available_bytes: previous.available_bytes.min(current.available_bytes),
+            total_bytes: previous.total_bytes.min(current.total_bytes),
+        });
     volume.reserved_bytes = volume.reserved_bytes.saturating_add(bytes);
     volume.free_floor_bytes = volume.free_floor_bytes.max(floor);
+    volume.automatic_floor |= floor == 0;
 }
-fn volume_is_insufficient(available: Option<u64>, reserved: u64, floor: u64) -> bool {
-    available.is_none_or(|available| available < reserved.saturating_add(floor))
+
+fn volume_meets_reservation(available: u64, reserved: u64, floor: u64) -> bool {
+    available
+        .checked_sub(reserved)
+        .is_some_and(|unreserved| unreserved >= floor)
+}
+
+fn volume_floor_bytes(total_bytes: u64, fixed_floor: u64, automatic: bool) -> u64 {
+    if automatic {
+        // WHY: total capacity keeps the reserve stable as downloads consume free space.
+        fixed_floor.max((total_bytes / 100).clamp(MIN_AUTOMATIC_FLOOR, MAX_AUTOMATIC_FLOOR))
+    } else {
+        fixed_floor
+    }
 }
 /// Runs only inside the native filesystem owner. Volume identification may
 /// touch unavailable mounts, so it cannot execute on an async Core worker.
 fn sufficient_storage(input: &[StorageSpaceReservation]) -> bool {
     let mut volumes = HashMap::new();
+    let mut probes = HashMap::new();
     for item in input {
-        let key = volume_key(&item.path);
-        reserve_on_volume_key(
-            &mut volumes,
-            key.clone(),
-            item.path.clone(),
-            item.bytes,
-            item.floor,
-        );
+        let probe = probes.entry(&item.path).or_insert_with(|| {
+            let anchor = disk_space::volume_probe_directory(&item.path)?;
+            Some((volume_key(&anchor), disk_space::volume_space(&anchor)))
+        });
+        let Some((key, space)) = probe else {
+            if item.required {
+                return false;
+            }
+            continue;
+        };
+        reserve_on_volume_key(&mut volumes, key.clone(), *space, item.bytes, item.floor);
         if item.required {
-            volumes.get_mut(&key).expect("inserted volume").required = true;
+            volumes.get_mut(key).expect("inserted volume").required = true;
         }
     }
     volumes
         .values()
         .filter(|volume| volume.required)
         .all(|volume| {
-            !volume_is_insufficient(
-                disk_space::available_space(&volume.probe_path),
-                volume.reserved_bytes,
-                volume.free_floor_bytes,
-            )
+            volume.space.is_some_and(|space| {
+                volume_meets_reservation(
+                    space.available_bytes,
+                    volume.reserved_bytes,
+                    volume_floor_bytes(
+                        space.total_bytes,
+                        volume.free_floor_bytes,
+                        volume.automatic_floor,
+                    ),
+                )
+            })
         })
 }
 impl EmulebbCore {
@@ -66,16 +115,77 @@ impl EmulebbCore {
         self
     }
 
-    /// Reserve only selected jobs, including their delivery copies. A storage
-    /// failure is durable and can be cleared only by an explicit start.
-    pub(crate) async fn check_download_storage_space(&self, token: JobToken) -> Result<bool> {
+    pub(crate) async fn defer_download_for_storage(
+        &self,
+        token: JobToken,
+        hash: Ed2kHash,
+        record_wait: impl FnOnce() -> bool + Send,
+    ) {
+        if let Err(error) = self
+            .ed2k_transfers
+            .with_current_started_download(token, hash, || {
+                if record_wait() {
+                    self.download_events.changed(token.job_id);
+                }
+            })
+            .await
+        {
+            tracing::debug!(job_id = %token.job_id, %error, "storage wait observation was deferred");
+        }
+    }
+
+    pub(crate) async fn finish_download_for_storage(
+        &self,
+        guard: DownloadAttemptGuard,
+        retired_to: Option<JobToken>,
+    ) {
+        let token = retired_to.unwrap_or_else(|| guard.token());
+        self.defer_download_for_storage(token, guard.hash(), move || {
+            let changed = guard.defer_for_storage(retired_to);
+            // The observer must see the storage wait without the old active slot.
+            drop(guard);
+            changed
+        })
+        .await;
+    }
+
+    /// Preflight the candidate against already admitted storage reservations.
+    /// Temporary lack of capacity never changes the durable download intent.
+    pub(crate) async fn check_download_storage_space(
+        &self,
+        guard: &DownloadAttemptGuard,
+        shutdown: &CancellationToken,
+    ) -> Result<DownloadStorageCapacity> {
+        let cancel = guard.cancellation();
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => Ok(DownloadStorageCapacity::Ineligible),
+            () = cancel.cancelled() => Ok(DownloadStorageCapacity::Ineligible),
+            result = tokio::time::timeout(
+                STORAGE_ADMISSION_DEADLINE,
+                self.probe_download_storage(guard),
+            ) => match result {
+                Err(_) => Ok(DownloadStorageCapacity::Waiting),
+                Ok(Err(error)) if matches!(
+                    error.downcast_ref::<LocalMutationError>(),
+                    Some(LocalMutationError::Busy)
+                ) => Ok(DownloadStorageCapacity::Waiting),
+                Ok(result) => result,
+            },
+        }
+    }
+
+    async fn probe_download_storage(
+        &self,
+        guard: &DownloadAttemptGuard,
+    ) -> Result<DownloadStorageCapacity> {
+        let _admission = self.download_attempts.storage_admission.lock().await;
+        if guard.cancellation().is_cancelled() {
+            return Ok(DownloadStorageCapacity::Ineligible);
+        }
+        let token = guard.token();
         let settings = self.effective_settings().await?.storage;
-        let mut tokens: Vec<_> = self
-            .download_attempts
-            .snapshot()
-            .into_iter()
-            .map(|(token, _)| token)
-            .collect();
+        let mut tokens = self.download_attempts.storage_reservations();
         if !tokens.contains(&token) {
             tokens.push(token);
         }
@@ -133,39 +243,236 @@ impl EmulebbCore {
             });
         }
         if !current {
-            return Ok(false);
+            return Ok(DownloadStorageCapacity::Ineligible);
         }
-        if self
+        // If the caller times out, the native probe still owns its blocking
+        // capacity until it returns. Only this live receipt can reserve space.
+        let sufficient = self
             .ed2k_transfers
             .inspect_storage_space(&input, sufficient_storage)
-            .await?
-        {
-            return Ok(true);
-        }
-        let failure = DownloadJobStorageFailure::new(
-            "STORAGE_SPACE_UNAVAILABLE",
-            "protected storage is unavailable or cannot satisfy the free-space reservation",
-            chrono::Utc::now().timestamp(),
-        )?;
-        let outcome = self
-            .ed2k_transfers
-            .fail_download_job_storage(token, &failure)
             .await?;
-        if outcome.applied {
-            self.download_attempts.cancel_execution(token);
+        if guard.cancellation().is_cancelled() {
+            return Ok(DownloadStorageCapacity::Ineligible);
         }
-        Ok(false)
+        if !sufficient {
+            return Ok(DownloadStorageCapacity::Waiting);
+        }
+        let reserved = self
+            .ed2k_transfers
+            .with_current_started_download(token, guard.hash(), || {
+                let was_waiting = guard.reserve_storage()?;
+                if was_waiting {
+                    self.download_events.changed(token.job_id);
+                }
+                Some(())
+            })
+            .await?
+            .flatten()
+            .is_some();
+        Ok(if reserved {
+            DownloadStorageCapacity::Ready
+        } else {
+            DownloadStorageCapacity::Ineligible
+        })
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn storage_wait_rejects_a_successor_retired_by_operator_control() {
+        use crate::{
+            DownloadChange, DownloadChanges, DownloadCreate, DownloadCreateSource, DownloadEvent,
+        };
+
+        let core = EmulebbCore::new_in_memory(
+            "storage-observation-controls",
+            emulebb_index::FileIndex::in_memory().unwrap(),
+        )
+        .unwrap();
+        for value in [0x91, 0x92, 0x93] {
+            let (_, download) = core
+                .create_download(DownloadCreate {
+                    source: DownloadCreateSource::Ed2kLink {
+                        link: format!("ed2k://|file|Sample.bin|16|{}|/", hex::encode([value; 16])),
+                    },
+                    category: None,
+                    intent: DownloadIntent::Started,
+                    redownload: false,
+                })
+                .await
+                .unwrap();
+            let id = download.id;
+            drop(download);
+            let (guard, _) = core.select_download_execution(id).await.unwrap().unwrap();
+            guard.cancellation().cancel();
+            let successor = core
+                .ed2k_transfers
+                .release_download_job_execution(guard.token())
+                .await
+                .unwrap()
+                .unwrap();
+            let DownloadChanges::Reset { through } = core.download_changes(None) else {
+                panic!("expected polling baseline");
+            };
+            match value {
+                0x92 => assert_eq!(
+                    core.stop_download(id).await.unwrap(),
+                    DownloadChange::Changed
+                ),
+                0x93 => assert_eq!(
+                    core.remove_download(id, false).await.unwrap(),
+                    DownloadChange::Changed
+                ),
+                _ => {}
+            }
+            core.finish_download_for_storage(guard, Some(successor))
+                .await;
+            let waiting = core
+                .download_attempts
+                .resource_waiting_jobs()
+                .contains(&successor);
+            assert!(
+                core.download_attempts
+                    .snapshot()
+                    .iter()
+                    .all(|(token, _)| token.job_id != id)
+            );
+            let DownloadChanges::Delta { events, .. } = core.download_changes(Some(&through))
+            else {
+                panic!("expected the sole storage or operator event");
+            };
+            assert_eq!(waiting, value == 0x91);
+            assert_eq!(events.len(), 1);
+            match events[0].as_ref() {
+                DownloadEvent::Changed { download_id, .. } if value != 0x93 => {
+                    assert_eq!(*download_id, id)
+                }
+                DownloadEvent::Removed { download_id, .. } if value == 0x93 => {
+                    assert_eq!(*download_id, id)
+                }
+                event => panic!("unexpected event {event:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_native_storage_probe_defers_the_job_without_reserving_space() {
+        use crate::{DownloadCreate, DownloadCreateSource};
+        use emulebb_kad_proto::Ed2kHash;
+
+        let core = EmulebbCore::new_in_memory(
+            "storage-admission-busy",
+            emulebb_index::FileIndex::in_memory().unwrap(),
+        )
+        .unwrap();
+        let hash = Ed2kHash::from_bytes([0x74; 16]);
+        let (_, created) = core
+            .create_download(DownloadCreate {
+                source: DownloadCreateSource::Content {
+                    hash: hash.to_string(),
+                    name: "sample.bin".into(),
+                    size_bytes: Some(4096),
+                },
+                category: None,
+                intent: DownloadIntent::Started,
+                redownload: false,
+            })
+            .await
+            .unwrap();
+        let id = created.id;
+        drop(created);
+        let runtime = &core.ed2k_transfers;
+        let job = runtime.download_job(id).await.unwrap().unwrap();
+        let guard = core.download_attempts.try_enter(job.token, hash).unwrap();
+        // Leave enough capacity for an exact job read, but not a filesystem probe.
+        let limit = runtime.download_resource_snapshot().transient_limit;
+        let held = job
+            .try_project(limit - 2 * MIB as usize, |_| Ok(()))
+            .unwrap();
+        assert!(runtime.download_job(id).await.unwrap().is_some());
+
+        let shutdown = CancellationToken::new();
+        assert_eq!(
+            core.check_download_storage_space(&guard, &shutdown)
+                .await
+                .unwrap(),
+            DownloadStorageCapacity::Waiting
+        );
+        assert!(core.download_attempts.storage_reservations().is_empty());
+        let job = runtime.download_job(id).await.unwrap().unwrap();
+        assert_eq!(job.intent, DownloadIntent::Started);
+        assert!(job.storage_failure.is_none());
+        drop(held);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_storage_admission_defers_the_exact_job() {
+        let core = EmulebbCore::new_in_memory(
+            "storage-deadline",
+            emulebb_index::FileIndex::in_memory().unwrap(),
+        )
+        .unwrap();
+        let guard = core
+            .download_attempts
+            .try_enter(
+                emulebb_metadata::JobToken {
+                    job_id: emulebb_metadata::JobId::new(1).unwrap(),
+                    generation: 1,
+                },
+                emulebb_kad_proto::Ed2kHash::from_bytes([1; 16]),
+            )
+            .unwrap();
+        let _held = core.download_attempts.storage_admission.lock().await;
+        let shutdown = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            core.check_download_storage_space(&guard, &shutdown)
+                .await
+                .unwrap(),
+            DownloadStorageCapacity::Waiting
+        );
+        assert_eq!(started.elapsed(), STORAGE_ADMISSION_DEADLINE);
+        assert!(core.download_attempts.storage_reservations().is_empty());
+
+        shutdown.cancel();
+        assert_eq!(
+            core.check_download_storage_space(&guard, &shutdown)
+                .await
+                .unwrap(),
+            DownloadStorageCapacity::Ineligible
+        );
+        assert_eq!(started.elapsed(), STORAGE_ADMISSION_DEADLINE);
+    }
+
     #[test]
-    fn aggregate_reservation_honors_floor_and_unknown_space_fails_closed() {
-        assert!(volume_is_insufficient(None, u64::MAX, u64::MAX));
-        assert!(!volume_is_insufficient(Some(150), 100, 50));
-        assert!(volume_is_insufficient(Some(149), 100, 50));
-        assert!(volume_is_insufficient(Some(u64::MAX - 1), u64::MAX, 1));
+    fn aggregate_reservation_honors_floor_and_overflow_fails_closed() {
+        assert!(volume_meets_reservation(150, 100, 50));
+        assert!(!volume_meets_reservation(149, 100, 50));
+        assert!(!volume_meets_reservation(u64::MAX - 1, u64::MAX, 1));
+        assert!(!volume_meets_reservation(u64::MAX, u64::MAX, 1));
+    }
+
+    #[test]
+    fn automatic_floors_scale_with_capacity_and_honor_fixed_overrides() {
+        assert_eq!(volume_floor_bytes(512 * MIB, 0, true), 64 * MIB);
+        assert_eq!(
+            volume_floor_bytes(8 * 1024 * MIB, 0, true),
+            8 * 1024 * MIB / 100
+        );
+        assert_eq!(volume_floor_bytes(1024 * 1024 * MIB, 0, true), 1024 * MIB);
+        assert_eq!(
+            volume_floor_bytes(8 * 1024 * MIB, 200 * MIB, true),
+            200 * MIB
+        );
+        assert_eq!(
+            volume_floor_bytes(8 * 1024 * MIB, 32 * MIB, false),
+            32 * MIB
+        );
+        let floor = volume_floor_bytes(8 * 1024 * MIB, 0, true);
+        assert!(volume_meets_reservation(512 * MIB, 300 * MIB, floor));
+        assert!(!volume_meets_reservation(350 * MIB, 300 * MIB, floor));
     }
 
     #[test]
@@ -174,21 +481,30 @@ mod tests {
         reserve_on_volume_key(
             &mut volumes,
             "shared".to_string(),
-            PathBuf::from("profile"),
+            Some(disk_space::VolumeSpace {
+                available_bytes: 500,
+                total_bytes: 1000,
+            }),
             0,
-            10,
+            0,
         );
         reserve_on_volume_key(
             &mut volumes,
             "shared".to_string(),
-            PathBuf::from("transfers"),
+            Some(disk_space::VolumeSpace {
+                available_bytes: 400,
+                total_bytes: 900,
+            }),
             100,
             50,
         );
         reserve_on_volume_key(
             &mut volumes,
             "incoming".to_string(),
-            PathBuf::from("incoming"),
+            Some(disk_space::VolumeSpace {
+                available_bytes: 300,
+                total_bytes: 500,
+            }),
             200,
             40,
         );
@@ -196,8 +512,12 @@ mod tests {
         assert_eq!(volumes.len(), 2);
         assert_eq!(volumes["shared"].reserved_bytes, 100);
         assert_eq!(volumes["shared"].free_floor_bytes, 50);
+        assert!(volumes["shared"].automatic_floor);
+        assert_eq!(volumes["shared"].space.unwrap().available_bytes, 400);
+        assert_eq!(volumes["shared"].space.unwrap().total_bytes, 900);
         assert_eq!(volumes["incoming"].reserved_bytes, 200);
         assert_eq!(volumes["incoming"].free_floor_bytes, 40);
+        assert!(!volumes["incoming"].automatic_floor);
     }
 
     #[test]

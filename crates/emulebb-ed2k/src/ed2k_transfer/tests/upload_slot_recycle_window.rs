@@ -24,6 +24,7 @@ const FILE_HASH: &str = "00112233445566778899aabbccddeeff";
 fn recycle_window_config() -> Ed2kUploadQueueConfig {
     Ed2kUploadQueueConfig {
         base_slots: 1,
+        credit_system_enabled: true,
         elastic_percent: 100,
         upload_limit_bytes_per_sec: 100 * 1024,
         elastic_underfill_bytes_per_sec: 50 * 1024,
@@ -144,6 +145,7 @@ fn burst_then_stall_slot_is_slow_recycled_within_the_ten_second_window() {
     // path (not the 0-byte no-request path) can recycle this productive slot.
     let config = Ed2kUploadQueueConfig {
         base_slots: 1,
+        credit_system_enabled: true,
         elastic_percent: 0,
         upload_limit_bytes_per_sec: 0,
         elastic_underfill_bytes_per_sec: 0,

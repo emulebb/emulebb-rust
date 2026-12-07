@@ -33,7 +33,7 @@ async fn captured_request_acknowledgment_cannot_consume_a_new_preparation_for_th
         })
         .unwrap()
         .unwrap();
-    let captured = claim.current().unwrap().unwrap();
+    let (captured, _) = claim.current().unwrap().unwrap();
     let second = runtime
         .prepare_callback_download(download, Duration::from_secs(3))
         .unwrap();
@@ -57,7 +57,7 @@ async fn captured_request_acknowledgment_cannot_consume_a_new_preparation_for_th
             .current()
             .unwrap()
             .as_ref()
-            .map(|download| download.preparation_id),
+            .map(|(download, _)| download.preparation_id),
         Some(second.download().preparation_id)
     );
     drop(claim);

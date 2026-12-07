@@ -1,5 +1,52 @@
 use super::*;
 
+#[test]
+fn storage_inventory_tracks_committed_category_paths_and_sharing_origins() {
+    use crate::MetadataSharedDirectoryRoot;
+
+    let mut store = MetadataStore::in_memory().unwrap();
+    let incoming = std::path::Path::new("incoming");
+    let media = std::path::Path::new("media");
+    let shared = std::path::Path::new("shared");
+    store
+        .replace_shared_directory_roots(&[MetadataSharedDirectoryRoot {
+            path: shared.into(),
+            monitor_owned: false,
+            shareable: true,
+            accessible: false,
+            watch_enabled: true,
+        }])
+        .unwrap();
+    let category = store
+        .create_category("Media", Some("category-temp"), Some("media"), "", incoming)
+        .unwrap();
+
+    let active = store.storage_inventory().unwrap();
+    assert_eq!(active.categories.len(), 1);
+    assert_eq!(active.categories[0].name, "Media");
+    assert_eq!(
+        active.categories[0].temp.as_deref(),
+        Some(std::path::Path::new("category-temp"))
+    );
+    assert_eq!(active.categories[0].incoming.as_deref(), Some(media));
+    for path in [incoming, media, shared] {
+        assert!(active.shared.iter().any(|root| root == path));
+    }
+
+    assert!(
+        store
+            .delete_category(category.id, incoming)
+            .unwrap()
+            .deleted
+    );
+    let removed = store.storage_inventory().unwrap();
+    assert!(removed.categories.is_empty());
+    assert!(!removed.shared.iter().any(|root| root == media));
+    for path in [incoming, shared] {
+        assert!(removed.shared.iter().any(|root| root == path));
+    }
+}
+
 fn request(hash: u8, size: Option<u64>) -> DownloadJobRequest {
     DownloadJobRequest {
         file_hash: hex::encode([hash; 16]),
@@ -20,7 +67,14 @@ fn explicit_cancellation_survives_job_retirement_and_allows_readding() {
     let first = store.admit_download_job(&wanted).unwrap().job.token.job_id;
     assert!(store.remove_download_job(first).unwrap());
     assert!(!store.remove_download_job(first).unwrap());
-    assert!(store.request_transfer_deletion(first).unwrap());
+    assert_eq!(
+        store.request_transfer_deletion(first).unwrap(),
+        crate::TransferDeletionRequestOutcome::AlreadyRemoved
+    );
+    assert_eq!(
+        store.request_transfer_deletion(first).unwrap(),
+        crate::TransferDeletionRequestOutcome::AlreadyRemoved
+    );
     let cleanup = store
         .removed_download_cleanup_snapshot(first)
         .unwrap()
@@ -585,7 +639,12 @@ fn latest_head_and_admission_roll_back_together() {
 fn removed_pending_cleanup_does_not_block_new_job_or_change_its_head() {
     let store = MetadataStore::in_memory().unwrap();
     let first = store.admit_download_job(&request(5, Some(16))).unwrap().job;
-    assert!(store.request_transfer_deletion(first.token.job_id).unwrap());
+    assert!(
+        store
+            .request_transfer_deletion(first.token.job_id)
+            .unwrap()
+            .accepted()
+    );
     let second = store.admit_download_job(&request(5, Some(16))).unwrap();
     assert!(second.created);
     assert!(second.job.token.job_id > first.token.job_id);
@@ -604,6 +663,20 @@ fn removed_pending_cleanup_does_not_block_new_job_or_change_its_head() {
             .finalize_transfer_deletion(first.token.job_id)
             .unwrap()
     );
+    assert!(store.download_job(first.token.job_id).unwrap().is_none());
+    assert_eq!(
+        store
+            .download_content_heads(&[
+                first.token.job_id,
+                second.job.token.job_id,
+                first.token.job_id
+            ])
+            .unwrap(),
+        Some(vec![crate::DownloadContentHead {
+            hash: [5; 16],
+            latest_job: Some(second.job.token.job_id),
+        }]),
+    );
     assert_eq!(
         store
             .latest_download_job(&first.file_hash)
@@ -612,6 +685,13 @@ fn removed_pending_cleanup_does_not_block_new_job_or_change_its_head() {
         second.job
     );
     assert!(store.remove_download_job(second.job.token.job_id).unwrap());
+    assert_eq!(
+        store.download_content_heads(&[first.token.job_id]).unwrap(),
+        Some(vec![crate::DownloadContentHead {
+            hash: [5; 16],
+            latest_job: None
+        }]),
+    );
     assert!(
         store
             .latest_download_job(&first.file_hash)
@@ -620,6 +700,24 @@ fn removed_pending_cleanup_does_not_block_new_job_or_change_its_head() {
     );
     let third = store.admit_download_job(&request(5, Some(16))).unwrap().job;
     assert!(third.token.job_id > second.job.token.job_id);
+}
+
+#[test]
+fn content_heads_distinguish_unknown_jobs_from_removed_content() {
+    let store = MetadataStore::in_memory().unwrap();
+    let missing = JobId::new(1).unwrap();
+    assert_eq!(store.download_content_upper_job().unwrap(), None);
+    let empty = store.download_content_page(None, None, 1).unwrap();
+    assert!(empty.entries.is_empty());
+    assert_eq!(empty.next_after, None);
+    assert!(store.download_content_page(None, None, 0).is_err());
+    assert_eq!(store.download_content_heads(&[]).unwrap(), Some(Vec::new()));
+    assert_eq!(store.download_content_heads(&[missing]).unwrap(), None);
+    assert!(
+        store
+            .download_content_heads(&vec![missing; crate::DOWNLOAD_CHANGE_BATCH_LIMIT + 1])
+            .is_err()
+    );
 }
 
 #[test]
@@ -681,6 +779,104 @@ fn fixed_temp_and_generation_survive_stop_and_restart() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn retained_temp_paths_deduplicate_jobs_and_exclude_retired_storage() {
+    let store = MetadataStore::in_memory().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let stopped_root = root.path().join("stopped");
+    let faulted_root = root.path().join("faulted");
+    let completed_root = root.path().join("completed");
+    let allocate = |hash, path: &std::path::Path| {
+        let job = store
+            .admit_download_job(&request(hash, Some(8)))
+            .unwrap()
+            .job;
+        store
+            .start_download_job(job.token, path)
+            .unwrap()
+            .unwrap()
+            .token
+    };
+    let stopped = allocate(8, &stopped_root);
+    assert!(store.stop_download_job(stopped).unwrap());
+    let removed = allocate(9, &stopped_root);
+    assert!(store.remove_download_job(removed.job_id).unwrap());
+    let faulted = allocate(10, &faulted_root);
+    assert!(
+        store
+            .fail_download_job_storage(faulted, &storage_failure())
+            .unwrap()
+            .applied
+    );
+    let completed = allocate(11, &completed_root);
+    {
+        let mut conn = store.connection().unwrap();
+        let tx = conn.transaction().unwrap();
+        let output = upsert_local_path(&tx, &root.path().join("output.bin")).unwrap();
+        tx.execute(
+            "UPDATE download_jobs SET payload_complete=1,
+            delivery_state='delivered',delivery_ownership='unowned',
+            delivered_path_id=?2,finalized_at_s=1 WHERE id=?1",
+            params![completed.job_id, output],
+        )
+        .unwrap();
+        crate::transfer_store::reserve_internal_retirement(&tx, completed.job_id).unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(
+        store.storage_inventory().unwrap().temp,
+        [
+            stopped_root.clone(),
+            faulted_root.clone(),
+            completed_root.clone()
+        ]
+    );
+    assert!(
+        store
+            .finalize_transfer_retirement(completed.job_id)
+            .unwrap()
+    );
+    let completed_job = store.download_job(completed.job_id).unwrap().unwrap();
+    assert!(completed_job.internal_storage_retired);
+    assert_eq!(completed_job.selected_temp, Some(completed_root));
+    assert!(store.finalize_transfer_retirement(removed.job_id).unwrap());
+    assert_eq!(
+        store.storage_inventory().unwrap().temp,
+        [stopped_root.clone(), faulted_root.clone()]
+    );
+    assert!(store.remove_download_job(stopped.job_id).unwrap());
+    assert_eq!(
+        store.storage_inventory().unwrap().temp,
+        [stopped_root, faulted_root.clone()]
+    );
+    assert!(store.finalize_transfer_retirement(stopped.job_id).unwrap());
+    assert_eq!(store.storage_inventory().unwrap().temp, [faulted_root]);
+
+    let conn = store.connection().unwrap();
+    for (seek, index) in [
+        (RETAINED_TEMP_PATH_NEXT, "download_jobs_live_temp_path_idx"),
+        (
+            RETAINED_DESTINATION_NEXT,
+            "download_delivery_attempts_destination_path_id_idx",
+        ),
+    ] {
+        let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {seek}")).unwrap();
+        let details = explain
+            .query_map([0, MAX_JOB_PATH_BYTES as i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            details
+                .iter()
+                .any(|step| step.contains("SEARCH") && step.contains(index)),
+            "{details:?}"
+        );
+    }
 }
 
 #[test]
@@ -760,7 +956,12 @@ fn physical_storage_is_fixed_and_distinct_between_fresh_profiles() {
             )
             .is_err()
     );
-    assert!(first.request_transfer_deletion(a.token.job_id).unwrap());
+    assert!(
+        first
+            .request_transfer_deletion(a.token.job_id)
+            .unwrap()
+            .accepted()
+    );
     assert_eq!(
         first
             .download_job_retirement(a.token.job_id)
@@ -788,7 +989,12 @@ fn allocation_intent_without_established_identity_never_authorizes_cleanup() {
     std::fs::create_dir(&storage.path).unwrap();
     let foreign = storage.path.join("unknown.bin");
     std::fs::write(&foreign, b"preserve unknown allocation residue").unwrap();
-    assert!(store.request_transfer_deletion(job.token.job_id).unwrap());
+    assert!(
+        store
+            .request_transfer_deletion(job.token.job_id)
+            .unwrap()
+            .accepted()
+    );
     let intent = store
         .download_job_retirement(job.token.job_id)
         .unwrap()

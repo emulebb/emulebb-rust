@@ -19,20 +19,21 @@ use crate::{
 use super::super::browse::{BrowseIdentity, PeerOrBrowse, read_peer_or_browse};
 use super::super::codec::SourceExchangeAnswerError;
 use super::super::established_peer::{
-    handle_established_kad_callback, record_established_kad_firewall_ack,
+    handle_established_kad_callback, record_established_kad_firewall_ack, reply_with_firewall_udp,
     tolerates_unknown_established_opcode,
 };
 use super::super::{
     DecodedEmuleInfoProfile, Ed2kEstablishedPeerContext, Ed2kFileIdentifier, Ed2kHelloIdentity,
-    Ed2kPeerDispatcher, Ed2kPeerUploadContext, Ed2kSecureIdent, OP_ACCEPTUPLOADREQ, OP_AICHANSWER,
-    OP_AICHFILEHASHANS, OP_AICHREQUEST, OP_ANSWERSOURCES, OP_ANSWERSOURCES2, OP_ASKSHAREDDENIEDANS,
-    OP_ASKSHAREDDIRS, OP_ASKSHAREDDIRSANS, OP_ASKSHAREDFILES, OP_ASKSHAREDFILESANSWER,
-    OP_ASKSHAREDFILESDIR, OP_ASKSHAREDFILESDIRANS, OP_BUDDYPING, OP_BUDDYPONG, OP_CALLBACK,
-    OP_CANCELTRANSFER, OP_CHANGE_CLIENT_ID, OP_CHANGE_SLOT, OP_CHATCAPTCHAREQ, OP_CHATCAPTCHARES,
-    OP_COMPRESSEDPART, OP_COMPRESSEDPART_I64, OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER,
-    OP_EMULEPROT, OP_END_OF_DOWNLOAD, OP_FILEDESC, OP_FILEREQANSNOFIL, OP_FILESTATUS,
-    OP_HASHSETANSWER, OP_HASHSETANSWER2, OP_HELLO, OP_HELLOANSWER, OP_KAD_FWTCPCHECK_ACK,
-    OP_MESSAGE, OP_MULTIPACKETANSWER, OP_MULTIPACKETANSWER_EXT2, OP_OUTOFPARTREQS, OP_PORTTEST,
+    Ed2kPeerDispatcher, Ed2kPeerUploadContext, Ed2kSecureIdent, FirewallCheckUdpRequest,
+    OP_ACCEPTUPLOADREQ, OP_AICHANSWER, OP_AICHFILEHASHANS, OP_AICHREQUEST, OP_ANSWERSOURCES,
+    OP_ANSWERSOURCES2, OP_ASKSHAREDDENIEDANS, OP_ASKSHAREDDIRS, OP_ASKSHAREDDIRSANS,
+    OP_ASKSHAREDFILES, OP_ASKSHAREDFILESANSWER, OP_ASKSHAREDFILESDIR, OP_ASKSHAREDFILESDIRANS,
+    OP_BUDDYPING, OP_BUDDYPONG, OP_CALLBACK, OP_CANCELTRANSFER, OP_CHANGE_CLIENT_ID,
+    OP_CHANGE_SLOT, OP_CHATCAPTCHAREQ, OP_CHATCAPTCHARES, OP_COMPRESSEDPART, OP_COMPRESSEDPART_I64,
+    OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_END_OF_DOWNLOAD,
+    OP_FILEDESC, OP_FILEREQANSNOFIL, OP_FILESTATUS, OP_FWCHECKUDPREQ, OP_HASHSETANSWER,
+    OP_HASHSETANSWER2, OP_HELLO, OP_HELLOANSWER, OP_KAD_FWTCPCHECK_ACK, OP_MESSAGE,
+    OP_MULTIPACKETANSWER, OP_MULTIPACKETANSWER_EXT2, OP_OUTOFPARTREQS, OP_PORTTEST,
     OP_PREVIEWANSWER, OP_PUBLICIP_ANSWER, OP_PUBLICIP_REQ, OP_PUBLICKEY, OP_QUEUERANK,
     OP_QUEUERANKING, OP_REASKCALLBACKTCP, OP_REQFILENAMEANSWER, OP_REQUESTPREVIEW,
     OP_SECIDENTSTATE, OP_SENDINGPART, OP_SENDINGPART_I64, OP_SETREQFILEID, OP_SIGNATURE,
@@ -240,6 +241,8 @@ pub(in crate::ed2k_tcp) struct DownloadSessionOptions<'a> {
     pub(in crate::ed2k_tcp) job_token: emulebb_metadata::JobToken,
     pub(in crate::ed2k_tcp) dispatcher: &'a mut Ed2kPeerDispatcher,
     pub(in crate::ed2k_tcp) peer_addr: SocketAddr,
+    pub(in crate::ed2k_tcp) connection_route: crate::ed2k_transfer::DownloadConnectionRoute,
+    pub(in crate::ed2k_tcp) route_source: Option<crate::ed2k_transfer::DownloadRouteSource>,
     pub(in crate::ed2k_tcp) hello_identity: Ed2kHelloIdentity,
     pub(in crate::ed2k_tcp) secure_ident: &'a Ed2kSecureIdent,
     pub(in crate::ed2k_tcp) transfer_runtime: &'a Ed2kTransferRuntime,
@@ -287,6 +290,8 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
         job_token,
         dispatcher: transport,
         peer_addr,
+        connection_route,
+        route_source,
         hello_identity,
         secure_ident,
         transfer_runtime,
@@ -361,6 +366,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
 
     let session_result = async {
         let mut first_read_poll = None;
+        let mut active_route = None;
         loop {
             if manifest.completed || manifest.final_rehash_pending {
                 return Ok(Ed2kPeerDownloadOutcome::Completed);
@@ -372,6 +378,16 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     redundant_peer = redundant_peer.is_cancelled(),
                     "download peer cancelled before request scheduling");
                 return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
+            }
+            if session_state.hello_complete
+                && active_route.is_none()
+                && let Some(source) = route_source
+            {
+                active_route = Some(transfer_runtime.register_download_connection_route(
+                    job_token,
+                    source,
+                    connection_route,
+                ));
             }
 
             if prepared_metadata.is_empty() {
@@ -680,7 +696,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     .handle_packet(
                         transfer_runtime,
                         upload_context,
-                        session_state.peer_secure_ident.peer_ident_verified,
+                        &session_state.peer_secure_ident,
                         transport,
                         peer_addr,
                         &packet,
@@ -733,8 +749,9 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         );
                         session_state.peer_client_software = software.clone();
                     }
+                    let wire_identity = transport.current_hello_identity(&hello_identity).await;
                     for reply in build_hello_responses_with_share_policy(
-                        &packet.payload, &hello_identity, !transfer_runtime.advertises_shared_files(),
+                        &packet.payload, &wire_identity, !transfer_runtime.advertises_shared_files(),
                     )? {
                         transport
                             .write_all_diagnostic(
@@ -957,12 +974,13 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             .await;
                     }
                     if packet.opcode == OP_EMULEINFO {
+                        let udp_port = transport.current_hello_udp_port(hello_identity.udp_port).await;
                         transport
                             .write_all_diagnostic(
                                 "native_download",
                                 peer_addr,
                                 "emule_info_answer",
-                                &encode_emule_info_answer(hello_identity.udp_port),
+                                &encode_emule_info_answer(udp_port),
                             )
                             .await
                             .with_context(|| {
@@ -1000,6 +1018,15 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         transfer_runtime,
                         &packet.payload,
                     ).await;
+                    if let Some(upload_facet) = upload_facet.as_deref_mut() {
+                        upload_facet
+                            .complete_pending_tcp_ask(
+                                transfer_runtime,
+                                upload_context,
+                                &session_state.peer_secure_ident,
+                            )
+                            .await;
+                    }
                 }
                 (OP_EMULEPROT, OP_PUBLICIP_REQ) => {
                     if let std::net::IpAddr::V4(peer_ip) = peer_addr.ip() {
@@ -1072,6 +1099,13 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         false
                     };
                     notify::handle_kad_firewall_tcp_ack(transport, peer_addr, accepted);
+                }
+                (OP_EMULEPROT, OP_FWCHECKUDPREQ) => {
+                    if let Some(context) = established_context {
+                        let request = FirewallCheckUdpRequest::decode(&packet.payload)?;
+                        // This peer owns the established download connection for the job.
+                        reply_with_firewall_udp(&context.dht, peer_addr.ip(), request, true).await;
+                    }
                 }
                 (OP_EMULEPROT, OP_BUDDYPING) | (OP_EMULEPROT, OP_BUDDYPONG) => {
                     notify::handle_buddy_ping_pong(transport, peer_addr, packet.opcode);
@@ -1951,6 +1985,7 @@ async fn remember_source_exchange_sources(
                     buddy_endpoint: None,
                     source_udp_port: None,
                 },
+                Some(emulebb_metadata::DownloadDiscoverySource::SourceExchange),
             )
             .await?;
     }

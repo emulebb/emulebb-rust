@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use emulebb_metadata::has_usable_peer_user_hash;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -709,6 +710,10 @@ fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<Decoded
         &cursor[6..],
         emule_version_tag,
     );
+    // Keep the raw bytes for software detection above.
+    if !has_usable_peer_user_hash(&identity.user_hash) {
+        identity.user_hash = [0; 16];
+    }
     Ok(DecodedHelloProfile {
         identity,
         kad_version,

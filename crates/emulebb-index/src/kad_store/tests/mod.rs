@@ -5,12 +5,12 @@ use super::{
     restrictive_search::{DEFAULT_RESTRICTIVE_SEARCH_LIMITS, RestrictiveSearchLimits},
     source_entry_id,
 };
-use chrono::{DateTime, TimeZone, Utc};
 use emulebb_kad_proto::{
     Ed2kHash, NodeId, PublishEntry, SearchKeyReq, SearchNotesReq, SearchSourceReq, Tag, TagName,
     TagValue, tag_name,
 };
 use std::{net::Ipv4Addr, time::Duration};
+use time::OffsetDateTime;
 
 use crate::{
     KadKeywordPublishSnapshot, KadNotePublishSnapshot, KadPublishCacheSnapshot,
@@ -35,8 +35,8 @@ fn config() -> KadLocalStoreConfig {
     }
 }
 
-fn ts(seconds: i64) -> DateTime<Utc> {
-    Utc.timestamp_opt(seconds, 0).single().unwrap()
+fn ts(seconds: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(seconds).unwrap()
 }
 
 fn publisher_ip() -> Ipv4Addr {

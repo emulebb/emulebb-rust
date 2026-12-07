@@ -107,21 +107,23 @@ impl Default for Ed2kDownloadCoordinatorConfig {
 
 impl Ed2kDownloadCoordinatorConfig {
     /// Soft per-file source cap (master `GetMaxSourcePerFileSoft`):
-    /// `min(maxSources * 9 / 10, MAX_SOURCES_FILE_SOFT)`. 0 means unlimited.
+    /// `min(maxSources * 9 / 10, MAX_SOURCES_FILE_SOFT)`, with a minimum of
+    /// one for enabled limits. 0 means unlimited.
     pub fn max_source_per_file_soft(&self) -> usize {
         if self.max_sources_per_file == 0 {
             return 0;
         }
-        ((self.max_sources_per_file * 9) / 10).min(MAX_SOURCES_FILE_SOFT)
+        (self.max_sources_per_file.saturating_mul(9) / 10).clamp(1, MAX_SOURCES_FILE_SOFT)
     }
 
     /// UDP per-file source cap (master `GetMaxSourcePerFileUDP`):
-    /// `min(maxSources * 3 / 4, MAX_SOURCES_FILE_UDP)`. 0 means unlimited.
+    /// `min(maxSources * 3 / 4, MAX_SOURCES_FILE_UDP)`, with a minimum of
+    /// one for enabled limits. 0 means unlimited.
     pub fn max_source_per_file_udp(&self) -> usize {
         if self.max_sources_per_file == 0 {
             return 0;
         }
-        ((self.max_sources_per_file * 3) / 4).min(MAX_SOURCES_FILE_UDP)
+        (self.max_sources_per_file.saturating_mul(3) / 4).clamp(1, MAX_SOURCES_FILE_UDP)
     }
 
     /// No-Needed-Parts retention purge threshold (master `CPartFile::Process`
@@ -130,7 +132,9 @@ impl Ed2kDownloadCoordinatorConfig {
     /// already holds `GetMaxSources() * 4 / 5` sources. 0 means never purge
     /// (the per-file cap is disabled).
     pub fn nnp_purge_threshold(&self) -> usize {
-        self.max_sources_per_file * 4 / 5
+        let limit = self.max_sources_per_file;
+        // Split before multiplication so the exact ratio fits on 32-bit too.
+        (limit / 5 * 4 + limit % 5 * 4 / 5).max(usize::from(limit != 0))
     }
 }
 
@@ -392,6 +396,29 @@ mod tests {
         };
         assert_eq!(config.max_source_per_file_soft(), MAX_SOURCES_FILE_SOFT);
         assert_eq!(config.max_source_per_file_udp(), MAX_SOURCES_FILE_UDP);
+    }
+
+    #[test]
+    fn per_file_caps_handle_the_full_supported_range() {
+        let config = Ed2kDownloadCoordinatorConfig {
+            max_sources_per_file: 1,
+            ..Ed2kDownloadCoordinatorConfig::default()
+        };
+        let coordinator = Ed2kDownloadCoordinator::new(config);
+        assert!(coordinator.can_engage_source(0));
+        assert!(coordinator.can_reask_via_udp(0));
+        assert!(!coordinator.can_engage_source(1));
+        assert!(!coordinator.can_reask_via_udp(1));
+        assert!(!coordinator.should_purge_nnp_source(0));
+        assert!(coordinator.should_purge_nnp_source(1));
+
+        let config = Ed2kDownloadCoordinatorConfig {
+            max_sources_per_file: i32::MAX as usize,
+            ..config
+        };
+        assert_eq!(config.max_source_per_file_soft(), MAX_SOURCES_FILE_SOFT);
+        assert_eq!(config.max_source_per_file_udp(), MAX_SOURCES_FILE_UDP);
+        assert_eq!(config.nnp_purge_threshold(), 1_717_986_917);
     }
 
     #[test]

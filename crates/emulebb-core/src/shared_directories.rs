@@ -10,7 +10,7 @@ use emulebb_ed2k::long_path::{long_path, normal_path_display};
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{
     MetadataRootScanWatermark, MetadataSharedDirectoryRoot, MetadataStore, NativeFileFingerprint,
-    NativePath,
+    NativePath, RootScanSuperseded, SharedIgnorePolicyChanged,
 };
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use walkdir::WalkDir;
 
 mod watch_recovery;
 use watch_recovery::WatchRecovery;
-pub(crate) use watch_recovery::queue_watch_recovery;
+pub(crate) use watch_recovery::{WatchRejoin, queue_watch_recovery};
 
 mod root_paths;
 pub(crate) use root_paths::SharedRootPaths;
@@ -624,27 +624,37 @@ const DEFAULT_SHARED_FILE_IGNORE_RULES: &[SharedFileIgnoreRuleDefinition] = &[
 
 #[derive(Debug, Clone)]
 pub(crate) struct SharedFileIgnorePolicy {
+    revision: u64,
     custom_patterns: GlobSet,
     disabled_default_rules: HashSet<String>,
 }
 
 impl Default for SharedFileIgnorePolicy {
     fn default() -> Self {
-        Self::new(Vec::new(), Vec::new()).expect("empty ignore policy is valid")
+        Self::new(0, Vec::new(), Vec::new()).expect("empty ignore policy is valid")
     }
 }
 
 impl SharedFileIgnorePolicy {
-    pub(crate) fn new(patterns: Vec<String>, disabled_default_rules: Vec<String>) -> Result<Self> {
+    fn new(
+        revision: u64,
+        patterns: Vec<String>,
+        disabled_default_rules: Vec<String>,
+    ) -> Result<Self> {
         let mut builder = GlobSetBuilder::new();
         for pattern in patterns {
             validate_shared_file_ignore_pattern(&pattern)?;
             builder.add(GlobBuilder::new(&pattern).case_insensitive(true).build()?);
         }
         Ok(Self {
+            revision,
             custom_patterns: builder.build()?,
             disabled_default_rules: disabled_default_rules.into_iter().collect(),
         })
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub(crate) fn should_ignore(&self, path: &Path, metadata: &Metadata) -> bool {
@@ -810,10 +820,7 @@ fn collect_shared_directory_files_with_policy(
     policy: &SharedFileIgnorePolicy,
     strict: bool,
 ) -> Result<usize> {
-    // Resolve the physical disk once per configured root. On a 100k-file
-    // library this avoids 100k volume opens + disk-extent IOCTLs, while every
-    // scanned file still carries the key needed by the per-disk scheduler.
-    let disk_key = physical_disk_key(root);
+    let mut disk_key = scanned_disk_keys(root);
     // Operator-facing shared-directory boundary: walk the root through the
     // long-path helper so a shared tree deeper than the legacy MAX_PATH (260)
     // limit is still enumerated. The verbatim root flows into every entry path
@@ -869,20 +876,13 @@ fn collect_shared_directory_files_with_policy(
                 skipped_intake_count.set(skipped_intake_count.get() + 1);
                 continue;
             }
-            let path = entry.into_path();
-            let (key, file_size, source_fingerprint) =
-                Ed2kTransferRuntime::scanned_source_identity_from_metadata(&path, &metadata);
+            let file =
+                ScannedSharedFile::from_scan(entry.into_path(), &metadata, disk_key(&metadata));
             anyhow::ensure!(
-                !strict || source_fingerprint.is_some(),
+                !strict || file.source_fingerprint.is_some(),
                 "failed to identify watched-root candidate"
             );
-            output.push(ScannedSharedFile {
-                path,
-                key,
-                disk_key: disk_key.clone(),
-                file_size,
-                source_fingerprint,
-            });
+            output.push(file);
         }
     }
     Ok(skipped_intake_count.get())
@@ -896,7 +896,7 @@ fn collect_initial_publish_candidates(
     output: &mut Vec<ScannedSharedFile>,
     policy: &SharedFileIgnorePolicy,
 ) -> Result<usize> {
-    let disk_key = physical_disk_key(root);
+    let mut disk_key = scanned_disk_keys(root);
     let root = long_path(root);
     let root = root.as_path();
     let skipped_intake_count = Cell::new(0usize);
@@ -947,16 +947,11 @@ fn collect_initial_publish_candidates(
             skipped_intake_count.set(skipped_intake_count.get() + 1);
             continue;
         }
-        let path = entry.into_path();
-        let (key, file_size, source_fingerprint) =
-            Ed2kTransferRuntime::scanned_source_identity_from_metadata(&path, &metadata);
-        output.push(ScannedSharedFile {
-            path,
-            key,
-            disk_key: disk_key.clone(),
-            file_size,
-            source_fingerprint,
-        });
+        output.push(ScannedSharedFile::from_scan(
+            entry.into_path(),
+            &metadata,
+            disk_key(&metadata),
+        ));
         if output.len().saturating_sub(starting_candidates) >= INITIAL_PUBLISH_CANDIDATE_LIMIT {
             break;
         }
@@ -992,7 +987,7 @@ fn select_initial_publish_cohort(mut candidates: Vec<ScannedSharedFile>) -> Vec<
     selected
 }
 
-async fn scan_initial_publish_cohort(core: &EmulebbCore) -> Result<Vec<ScannedSharedFile>> {
+async fn scan_initial_publish_cohort(core: &EmulebbCore) -> Result<(u64, Vec<ScannedSharedFile>)> {
     sync_implicit_shared_directory_roots(core).await?;
     let roots = root_descriptors(core).await?;
     let crate::shared_dir_monitor::RootIoResult::Inspected(roots) =
@@ -1005,7 +1000,7 @@ async fn scan_initial_publish_cohort(core: &EmulebbCore) -> Result<Vec<ScannedSh
         unreachable!()
     };
     let policy = load_shared_file_ignore_policy(core)?;
-    tokio::task::spawn_blocking(move || -> Result<Vec<ScannedSharedFile>> {
+    tokio::task::spawn_blocking(move || -> Result<_> {
         let mut candidates = Vec::new();
         for (root, _) in roots.into_iter().filter(|(_, observed)| *observed) {
             collect_initial_publish_candidates(&root.path, &mut candidates, &policy).with_context(
@@ -1017,7 +1012,7 @@ async fn scan_initial_publish_cohort(core: &EmulebbCore) -> Result<Vec<ScannedSh
                 },
             )?;
         }
-        Ok(select_initial_publish_cohort(candidates))
+        Ok((policy.revision(), select_initial_publish_cohort(candidates)))
     })
     .await?
 }
@@ -1041,8 +1036,12 @@ pub(crate) async fn scan_shared_directory_roots(
         for root in roots {
             let root_path = root.path;
             let watermark = metadata.shared_root_scan_watermark(&root_path)?;
+            anyhow::ensure!(
+                watermark.ignore_rules_revision() == policy.revision(),
+                SharedIgnorePolicyChanged
+            );
             if !std::fs::metadata(long_path(&root_path)).is_ok_and(|metadata| metadata.is_dir()) {
-                inaccessible_roots.push(root_path);
+                inaccessible_roots.push((root_path, watermark));
                 continue;
             }
             let mut collected = Vec::new();
@@ -1077,15 +1076,18 @@ pub(crate) async fn scan_shared_directory_roots(
                 }
                 Err(error) => {
                     tracing::warn!(root = %root_path.display(), %error, "shared root scan failed");
-                    inaccessible_roots.push(root_path);
+                    inaccessible_roots.push((root_path, watermark));
                 }
             }
         }
         // A watched child can coexist with an unwatched covering root. Keep
         // both membership snapshots, but plan each normalized path only once.
+        // Keep the final path ordering on this worker as well.
         files.sort_unstable_by(|left, right| left.key.cmp(&right.key));
         files.dedup_by(|left, right| left.key == right.key);
+        files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         Ok(SharedScanResult {
+            ignore_rules_revision: policy.revision(),
             files,
             root_files,
             inaccessible_roots,
@@ -1096,10 +1098,133 @@ pub(crate) async fn scan_shared_directory_roots(
 }
 
 pub(crate) struct SharedScanResult {
+    ignore_rules_revision: u64,
     files: Vec<ScannedSharedFile>,
     root_files: Vec<ScannedRootSnapshot>,
-    inaccessible_roots: Vec<PathBuf>,
+    inaccessible_roots: Vec<(PathBuf, MetadataRootScanWatermark)>,
     skipped_intake_count: usize,
+}
+
+async fn withdraw_failed_scan_roots(
+    core: &EmulebbCore,
+    roots: Vec<(PathBuf, MetadataRootScanWatermark)>,
+) -> Result<bool> {
+    use crate::shared_dir_monitor::RootSqlResult;
+    if roots.is_empty() {
+        return Ok(false);
+    }
+
+    let mut previously_withdrawn = false;
+    let (mut slot, mutation) = loop {
+        let epoch = core.ed2k_transfers.root_observation_epoch().await;
+        let mut slot = core.shared_root_sql.lock().await;
+        if let Some(task) = slot.as_mut() {
+            let result = task.await;
+            slot.take();
+            match result {
+                Ok(Ok(RootSqlResult::Mutation(changed))) => previously_withdrawn |= changed,
+                Ok(Ok(RootSqlResult::Descriptors(_))) => {}
+                Ok(Err(error)) => {
+                    core.shared_root_fault.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                Err(error) => {
+                    core.shared_root_fault.store(true, Ordering::Release);
+                    return Err(error.into());
+                }
+            }
+        }
+        if core.lifecycle_state_name() != "running" {
+            return Err(crate::persistence_owner::PersistenceError::Closing.into());
+        }
+        // WHY: settle the previous worker's clean fence first. Conditional
+        // begin does not wait for an odd epoch while the SQL slot is held.
+        if let Some(mutation) = core
+            .ed2k_transfers
+            .begin_observed_root_mutation(epoch)
+            .await?
+        {
+            break (slot, mutation);
+        }
+    };
+    if core.lifecycle_state_name() != "running" {
+        let clean_epoch = mutation.finish();
+        drop(slot);
+        if let Some(epoch) = clean_epoch {
+            core.ed2k_transfers
+                .finish_scoped_root_publication(epoch)
+                .await;
+        }
+        return Err(crate::persistence_owner::PersistenceError::Closing.into());
+    }
+    let metadata = core.metadata_store.clone();
+    let runtime = Arc::clone(&core.ed2k_transfers);
+    let unpublished = Arc::clone(&core.shared_root_unpublished);
+    let fault = Arc::clone(&core.shared_root_fault);
+    *slot = Some(tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            let result = metadata.withdraw_failed_root_scans(roots);
+            if matches!(result, Ok(true)) {
+                unpublished.store(true, Ordering::Release);
+            }
+            (result, mutation.finish())
+        })
+        .await;
+        let (result, clean_epoch) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                fault.store(true, Ordering::Release);
+                return Err(error.into());
+            }
+        };
+        let changed = match result {
+            Ok(changed) => changed,
+            // WHY: a superseded scan rolled back the entire batch and is
+            // normal even if its waiter is gone. The reload checks its own
+            // generation again before continuing.
+            Err(error) if error.is::<SharedIgnorePolicyChanged>() => false,
+            Err(error) => return Err(error),
+        };
+        if !changed && let Some(epoch) = clean_epoch {
+            runtime.finish_scoped_root_publication(epoch).await;
+        }
+        Ok(RootSqlResult::Mutation(changed))
+    }));
+    let settled = slot.as_mut().expect("failed scan batch is installed").await;
+    slot.take();
+    match settled {
+        Ok(Ok(RootSqlResult::Mutation(changed))) => Ok(changed || previously_withdrawn),
+        Ok(Ok(RootSqlResult::Descriptors(_))) => unreachable!(),
+        Ok(Err(error)) => Err(error),
+        Err(error) => {
+            core.shared_root_fault.store(true, Ordering::Release);
+            Err(error.into())
+        }
+    }
+}
+
+async fn publish_reload_catalog(
+    core: &EmulebbCore,
+    withdrawn: bool,
+    keep_running: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<bool> {
+    if !keep_running() {
+        return Ok(false);
+    }
+    let pending_epoch = if withdrawn || core.shared_root_unpublished.load(Ordering::Acquire) {
+        Some(core.ed2k_transfers.root_observation_epoch().await)
+    } else {
+        None
+    };
+    let published = core
+        .ed2k_transfers
+        .refresh_complete_shared_catalog_while(keep_running)
+        .await?
+        .is_some();
+    if published && let Some(epoch) = pending_epoch {
+        crate::shared_dir_monitor::clear_published_root_sql(core, epoch).await;
+    }
+    Ok(published)
 }
 
 async fn persist_scanned_roots(
@@ -1115,7 +1240,7 @@ async fn persist_scanned_roots(
         let normalized_root = long_path(&root);
         let metadata = core.metadata_store.clone();
         let root_mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let _root_mutation = root_mutation;
             let members = files.into_iter().filter_map(|file| {
                 let fingerprint = file.source_fingerprint?;
@@ -1124,7 +1249,13 @@ async fn persist_scanned_roots(
             });
             metadata.replace_root_memberships(&root, &watermark, members)
         })
-        .await??;
+        .await?;
+        // The loss owner schedules recovery when the root is ready again.
+        // Finish the other roots and publish their committed catalog normally.
+        match result {
+            Err(error) if error.is::<RootScanSuperseded>() => continue,
+            result => result?,
+        }
     }
     Ok(())
 }
@@ -1146,9 +1277,23 @@ struct ScannedRootSnapshot {
 pub(crate) struct ScannedSharedFile {
     path: PathBuf,
     key: PathBuf,
-    disk_key: String,
+    disk_key: Arc<str>,
     file_size: u64,
     source_fingerprint: Option<NativeFileFingerprint>,
+}
+
+impl ScannedSharedFile {
+    fn from_scan(path: PathBuf, metadata: &std::fs::Metadata, disk_key: Arc<str>) -> Self {
+        let (key, file_size, source_fingerprint) =
+            Ed2kTransferRuntime::scanned_source_identity_from_metadata(&path, metadata);
+        Self {
+            path,
+            key,
+            disk_key,
+            file_size,
+            source_fingerprint,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,9 +1311,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime;
 use emulebb_metadata::MetadataSharedSourceFailure;
-use tokio::task::JoinSet;
 
-use crate::physical_disk::physical_disk_key;
+use crate::physical_disk::scanned_disk_keys;
 use crate::{EmulebbCore, LocalShare};
 
 #[cfg(test)]
@@ -1197,30 +1341,12 @@ async fn scan_shared_files(core: &EmulebbCore) -> Result<SharedScanResult> {
     crate::shared_dir_monitor::refresh_shared_watch_for_scan(core).await?;
     let roots = effective_shared_directory_roots(core).await?;
     let policy = load_shared_file_ignore_policy(core)?;
-    // The recursive directory walk is synchronous and may be large, so the helper
-    // runs it off the async executor via spawn_blocking to avoid stalling a tokio
-    // worker thread.
-    let mut result =
-        scan_shared_directory_roots(roots, policy, core.metadata_store.clone()).await?;
-    result
-        .files
-        .sort_by(|left, right| left.path.cmp(&right.path));
-    result.files.dedup_by(|left, right| left.path == right.path);
-    for file in &result.files {
-        let native_path = NativePath::from(file.path.as_path());
-        if native_path.requires_escaped_display() {
-            tracing::warn!(
-                path = %native_path.display_path(),
-                "shared file path requires escaped Unicode display representation",
-            );
-        }
-    }
-    Ok(result)
+    scan_shared_directory_roots(roots, policy, core.metadata_store.clone()).await
 }
 
 #[derive(Default)]
 pub(crate) struct SharedFileIgnoreCache {
-    policy: std::sync::Mutex<Option<(u64, Arc<SharedFileIgnorePolicy>)>>,
+    policy: std::sync::Mutex<Option<Arc<SharedFileIgnorePolicy>>>,
 }
 
 pub(crate) fn load_shared_file_ignore_policy(
@@ -1231,17 +1357,25 @@ pub(crate) fn load_shared_file_ignore_policy(
         .policy
         .lock()
         .map_err(|_| anyhow::anyhow!("shared ignore cache lock poisoned"))?;
-    if let Some((revision, policy)) = &*cache
-        && *revision == core.metadata_store.shared_ignore_rules_revision()
+    if let Some(policy) = &*cache
+        && policy.revision() == core.metadata_store.shared_ignore_rules_revision()
     {
         return Ok(Arc::clone(policy));
     }
     // WHY: a scan can keep an immutable snapshot, while every ingest admission
     // observes rule edits before opening a new file.
     let (revision, patterns, disabled) = core.metadata_store.shared_ignore_rules_snapshot()?;
-    let policy = Arc::new(SharedFileIgnorePolicy::new(patterns, disabled)?);
-    *cache = Some((revision, Arc::clone(&policy)));
+    let policy = Arc::new(SharedFileIgnorePolicy::new(revision, patterns, disabled)?);
+    *cache = Some(Arc::clone(&policy));
     Ok(policy)
+}
+
+fn check_scan_ignore_policy(core: &EmulebbCore, revision: u64) -> Result<()> {
+    anyhow::ensure!(
+        core.metadata_store.shared_ignore_rules_revision() == revision,
+        SharedIgnorePolicyChanged
+    );
+    Ok(())
 }
 
 /// Outcome of partitioning a freshly scanned shared-file list against the
@@ -1253,8 +1387,8 @@ struct ReloadHashTarget {
     id: String,
     /// Stable order inside the latest reload plan.
     order: usize,
-    /// Physical disk key used by the per-disk hashing workers.
-    disk_key: String,
+    /// Backing storage key used to group hashing progress.
+    disk_key: Arc<str>,
     /// The scanned file to (re)hash via `share_local_file`.
     path: PathBuf,
     /// Why this path needs hashing in the latest incremental plan.
@@ -1402,7 +1536,7 @@ fn target_name(path: &Path) -> String {
 fn reload_hash_target(
     path: PathBuf,
     key: PathBuf,
-    disk_key: String,
+    disk_key: Arc<str>,
     file_size: u64,
     source_fingerprint: Option<NativeFileFingerprint>,
     reason: &str,
@@ -1468,10 +1602,6 @@ async fn plan_incremental_reload_for(
             .collect::<HashMap<_, _>>();
         let mut stats = ReloadPlanStats {
             scanned_count: files.len(),
-            escaped_display_path_count: files
-                .iter()
-                .filter(|file| NativePath::from(file.path.as_path()).requires_escaped_display())
-                .count(),
             ..ReloadPlanStats::default()
         };
         let mut to_hash = Vec::new();
@@ -1486,6 +1616,17 @@ async fn plan_incremental_reload_for(
                 file_size: size,
                 source_fingerprint: fingerprint,
             } = file;
+            let native_path = NativePath::from(path);
+            if native_path.requires_escaped_display() {
+                stats.escaped_display_path_count += 1;
+                if matches!(scope, ReloadScope::Full) {
+                    tracing::warn!(
+                        path = %native_path.display_path(),
+                        "shared file path requires escaped Unicode display representation",
+                    );
+                }
+            }
+            let path = native_path.into_path_buf();
             let cached = metadata.local_reload_entry(&key)?;
             if let Some(entry) = &cached {
                 scanned_source_ids.insert(entry.path_id);
@@ -1637,7 +1778,7 @@ fn refresh_reload_rates(progress: &mut SharedDirectoryReloadProgress, now: Insta
 fn target_to_queued_file(target: &ReloadHashTarget) -> SharedDirectoryHashQueuedFile {
     SharedDirectoryHashQueuedFile {
         id: target.id.clone(),
-        disk_key: target.disk_key.clone(),
+        disk_key: target.disk_key.to_string(),
         path: display_path(&target.path),
         name: target_name(&target.path),
         size_bytes: target.file_size,
@@ -1658,11 +1799,11 @@ fn record_hash_queue(core: &EmulebbCore, targets: &[ReloadHashTarget]) {
     let mut disks = targets
         .iter()
         .fold(
-            HashMap::<String, SharedDirectoryHashDiskProgress>::new(),
+            HashMap::<&str, SharedDirectoryHashDiskProgress>::new(),
             |mut disks, target| {
-                let entry = disks.entry(target.disk_key.clone()).or_insert_with(|| {
+                let entry = disks.entry(target.disk_key.as_ref()).or_insert_with(|| {
                     SharedDirectoryHashDiskProgress {
-                        disk_key: target.disk_key.clone(),
+                        disk_key: target.disk_key.to_string(),
                         planned_count: 0,
                         active_count: 0,
                         completed_count: 0,
@@ -1706,6 +1847,7 @@ fn record_hash_queue(core: &EmulebbCore, targets: &[ReloadHashTarget]) {
             .take(UPCOMING_HASH_LIMIT)
             .map(target_to_queued_file)
             .collect();
+        diagnostics.disk_count = disks.len();
         diagnostics.disks = disks;
     });
 }
@@ -1718,7 +1860,7 @@ fn record_hash_target_started(core: &EmulebbCore, target: &ReloadHashTarget) {
         diagnostics.upcoming.retain(|queued| queued.id != target.id);
         diagnostics.active.push(SharedDirectoryHashActiveFile {
             id: target.id.clone(),
-            disk_key: target.disk_key.clone(),
+            disk_key: target.disk_key.to_string(),
             path: display_path(&target.path),
             name: target_name(&target.path),
             size_bytes: target.file_size,
@@ -1737,7 +1879,7 @@ fn record_hash_target_started(core: &EmulebbCore, target: &ReloadHashTarget) {
         if let Some(disk) = diagnostics
             .disks
             .iter_mut()
-            .find(|disk| disk.disk_key == target.disk_key)
+            .find(|disk| disk.disk_key == target.disk_key.as_ref())
         {
             disk.active_count += 1;
             disk.queued_count = disk.queued_count.saturating_sub(1);
@@ -1829,7 +1971,7 @@ fn record_hash_target_finished(
         if let Some(disk) = diagnostics
             .disks
             .iter_mut()
-            .find(|disk| disk.disk_key == target.disk_key)
+            .find(|disk| disk.disk_key == target.disk_key.as_ref())
         {
             disk.active_count = disk.active_count.saturating_sub(1);
             if hash.is_some() {
@@ -1865,7 +2007,7 @@ fn record_hash_target_finished(
             0,
             SharedDirectoryHashRecentFile {
                 id: target.id.clone(),
-                disk_key: target.disk_key.clone(),
+                disk_key: target.disk_key.to_string(),
                 path: display_path(&target.path),
                 name: target_name(&target.path),
                 size_bytes: target.file_size,
@@ -1906,6 +2048,8 @@ pub(crate) async fn reload_shared_directories(core: &EmulebbCore) -> Result<Vec<
         diagnostics.phase = "scanning".to_string();
     });
     let scan = scan_shared_files(core).await?;
+    let revision = scan.ignore_rules_revision;
+    check_scan_ignore_policy(core, revision)?;
     record_reload_progress(core, |diagnostics| {
         diagnostics.phase = "planning".to_string();
         diagnostics.scanned_count = scan.files.len();
@@ -1913,16 +2057,8 @@ pub(crate) async fn reload_shared_directories(core: &EmulebbCore) -> Result<Vec<
     });
     // Incremental skip: only (re)hash files whose native fingerprint is not
     // safely reusable; unchanged files keep their persisted shares.
-    for root in &scan.inaccessible_roots {
-        let metadata = core.metadata_store.clone();
-        let root = root.clone();
-        let root_mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
-        tokio::task::spawn_blocking(move || {
-            let _root_mutation = root_mutation;
-            metadata.set_shared_root_accessible(&root, false)
-        })
-        .await??;
-    }
+    let withdrawn = withdraw_failed_scan_roots(core, scan.inaccessible_roots).await?;
+    check_scan_ignore_policy(core, revision)?;
     let root_files = scan.root_files;
     let mut plan = plan_incremental_reload(core, scan.files).await?;
     plan.stats.skipped_intake_count = scan.skipped_intake_count;
@@ -1947,6 +2083,7 @@ pub(crate) async fn reload_shared_directories(core: &EmulebbCore) -> Result<Vec<
         .await;
     }
     for target in plan.to_hash {
+        check_scan_ignore_policy(core, revision)?;
         let source_path = target.path.clone();
         let share = core
             .share_native_local_file_with_progress(&target.path, None, None)
@@ -1961,12 +2098,14 @@ pub(crate) async fn reload_shared_directories(core: &EmulebbCore) -> Result<Vec<
             .await;
         core.shared_hashing_count.fetch_sub(1, Ordering::Relaxed);
     }
+    check_scan_ignore_policy(core, revision)?;
     persist_scanned_roots(core, root_files).await?;
     // A synchronous caller receives the catalog only after its memberships and
     // complete offer projection agree, including removal of vanished copies.
-    core.ed2k_transfers
-        .refresh_complete_shared_catalog()
-        .await?;
+    anyhow::ensure!(
+        publish_reload_catalog(core, withdrawn, || true).await?,
+        "foreground catalog rebuild did not complete"
+    );
     // WHY: a verified path can be reusable before it has active membership.
     // Resolve the result after admission so those files cannot disappear from
     // a successful synchronous reload, and propagate catalog read failures.
@@ -2280,7 +2419,8 @@ async fn bootstrap_initial_publish_catalog(
     record_reload_progress(core, |diagnostics| {
         diagnostics.phase = "scanning".to_string();
     });
-    let cohort = scan_initial_publish_cohort(core).await?;
+    let (revision, cohort) = scan_initial_publish_cohort(core).await?;
+    check_scan_ignore_policy(core, revision)?;
     if cohort.is_empty() {
         return Ok(None);
     }
@@ -2298,31 +2438,32 @@ async fn bootstrap_initial_publish_catalog(
         *diagnostics = plan.stats.clone().into_diagnostics("hashing", true, false);
     });
 
-    for reused_share in &plan.reused_shares {
-        register_monitor_shared_hash(
-            core,
-            reused_share.source_path.clone(),
-            &reused_share.file_hash,
-            reused_share.source_fingerprint.clone(),
-        )
-        .await;
-    }
-    let _ = hash_reload_targets(core, plan.to_hash).await;
+    let _ = hash_reload_targets(core, plan.to_hash, revision).await?;
     for file in cohort {
         if core.lifecycle_state_name() != "running" {
             break;
         }
+        check_scan_ignore_policy(core, revision)?;
         if let Some(fingerprint) = file.source_fingerprint.as_ref() {
             let Some(instance) = core.metadata_store.local_file_instance(&file.path)? else {
                 continue;
             };
-            crate::shared_dir_monitor::admit_monitored_path(
+            if crate::shared_dir_monitor::admit_monitored_path(
                 core,
                 &file.path,
                 fingerprint,
                 &instance.file_hash,
             )
-            .await?;
+            .await?
+            {
+                register_monitor_shared_hash(
+                    core,
+                    file.path,
+                    &instance.file_hash,
+                    file.source_fingerprint,
+                )
+                .await;
+            }
         }
     }
     core.queue_ed2k_shared_catalog_publish();
@@ -2417,67 +2558,37 @@ fn merge_initial_publish_progress(
     refresh_reload_rates(diagnostics, Instant::now());
 }
 
-async fn hash_reload_targets(core: &EmulebbCore, mut to_hash: Vec<ReloadHashTarget>) -> bool {
+async fn hash_reload_targets(
+    core: &EmulebbCore,
+    mut to_hash: Vec<ReloadHashTarget>,
+    revision: u64,
+) -> Result<bool> {
+    check_scan_ignore_policy(core, revision)?;
     core.shared_hashing_count
         .store(to_hash.len() as i64, Ordering::Relaxed);
     let _guard = HashingCountGuard(core.shared_hashing_count.clone());
-    // Group the to-hash set by physical disk and run exactly one sequential
-    // worker per disk. Distinct disks still hash concurrently, while serializing
-    // reads from one spindle avoids seek thrashing on mechanical libraries.
-    let mut by_disk: HashMap<String, Vec<ReloadHashTarget>> = HashMap::new();
     for (order, target) in to_hash.iter_mut().enumerate() {
         target.order = order;
         target.id = format!("hash-{order:06}");
     }
     record_hash_queue(core, &to_hash);
-    for target in to_hash {
-        by_disk
-            .entry(target.disk_key.clone())
-            .or_default()
-            .push(target);
-    }
-    let disk_count = by_disk.len();
-    record_reload_progress(core, |diagnostics| {
-        diagnostics.disk_count = disk_count;
-    });
     tracing::info!(
-        disks = disk_count,
-        workers_per_disk = 1,
-        "background shared-directory reload hashing across physical disks"
+        files = to_hash.len(),
+        "background shared-directory reload hashing started"
     );
-    let mut workers = JoinSet::new();
-    let mut worker_count = 0usize;
-    for (disk, targets) in by_disk {
-        worker_count += 1;
-        let core = core.clone();
-        workers.spawn(async move {
-            let files = targets.len();
-            let mut complete = true;
-            for target in targets {
-                if core.lifecycle_state_name() != "running" {
-                    complete = false;
-                    break;
-                }
-                complete &= hash_one_reload_target(&core, target).await;
-                tokio::task::yield_now().await;
-            }
-            tracing::debug!(
-                disk = %disk,
-                files,
-                "shared-directory hashing worker finished"
-            );
-            complete
-        });
-    }
-    tracing::info!(
-        workers = worker_count,
-        "background shared-directory reload hash workers started"
-    );
+    // The retained ingest owner admits one preparation across all paths.
+    // Keep the rest of this pass queued here until the current target settles.
     let mut complete = true;
-    while let Some(result) = workers.join_next().await {
-        complete &= result.unwrap_or(false);
+    for target in to_hash {
+        if core.lifecycle_state_name() != "running" {
+            return Ok(false);
+        }
+        check_scan_ignore_policy(core, revision)?;
+        complete &= hash_one_reload_target(core, target, revision).await;
+        tokio::task::yield_now().await;
     }
-    complete
+    check_scan_ignore_policy(core, revision)?;
+    Ok(complete)
 }
 
 async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
@@ -2493,14 +2604,19 @@ async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
         };
     });
     let result = run_shared_directories_reload_pass(&core).await;
-    if result.is_err() {
+    if let Err(error) = &result {
+        let superseded = error.is::<SharedIgnorePolicyChanged>();
         // WHY: keep the terminal result under the execution gate so a newer
         // pass cannot start and have its progress overwritten by this failure.
         record_reload_progress(&core, |progress| {
-            progress.phase = "failed".to_string();
-            progress.error_code = Some("SCAN_FAILED".to_string());
+            progress.phase = if superseded { "idle" } else { "failed" }.to_string();
+            progress.error_code = (!superseded).then(|| "SCAN_FAILED".to_string());
             finish_reload_progress(progress);
         });
+        if superseded {
+            // The ignore edit owns a retained follow-up reload admission.
+            return Ok(());
+        }
     }
     result
 }
@@ -2532,18 +2648,12 @@ async fn run_shared_directories_reload_pass(core: &EmulebbCore) -> Result<()> {
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }
+    let revision = scan.ignore_rules_revision;
+    check_scan_ignore_policy(core, revision)?;
     let scanned = scan.files.len();
     let skipped_intake_count = scan.skipped_intake_count;
-    for root in &scan.inaccessible_roots {
-        let metadata = core.metadata_store.clone();
-        let root = root.clone();
-        let root_mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
-        tokio::task::spawn_blocking(move || {
-            let _root_mutation = root_mutation;
-            metadata.set_shared_root_accessible(&root, false)
-        })
-        .await??;
-    }
+    let withdrawn = withdraw_failed_scan_roots(core, scan.inaccessible_roots).await?;
+    check_scan_ignore_policy(core, revision)?;
     let root_files = scan.root_files;
     record_reload_progress(core, |diagnostics| {
         diagnostics.phase = "planning".to_string();
@@ -2584,7 +2694,7 @@ async fn run_shared_directories_reload_pass(core: &EmulebbCore) -> Result<()> {
         .await;
     }
 
-    let _ = hash_reload_targets(core, plan.to_hash).await;
+    let _ = hash_reload_targets(core, plan.to_hash, revision).await?;
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }
@@ -2603,13 +2713,10 @@ async fn run_shared_directories_reload_pass(core: &EmulebbCore) -> Result<()> {
         diagnostics.updated_at = Some(current_time_s());
     });
     tracing::info!("shared-directory reload rebuilding complete catalog");
-    if core
-        .ed2k_transfers
-        .refresh_complete_shared_catalog_while(move || {
-            background_core.lifecycle_state_name() == "running"
-        })
-        .await?
-        .is_none()
+    if !publish_reload_catalog(core, withdrawn, move || {
+        background_core.lifecycle_state_name() == "running"
+    })
+    .await?
     {
         return Ok(());
     }
@@ -2652,10 +2759,13 @@ async fn run_shared_directories_reload_pass(core: &EmulebbCore) -> Result<()> {
     Ok(())
 }
 
-/// Hash and share one reloaded file, then prune a now-stale duplicate manifest
-/// and decrement the live `hashingCount`. A file that fails to hash is logged and
-/// skipped so one bad file never aborts indexing of the rest of the library.
-async fn hash_one_reload_target(core: &EmulebbCore, target: ReloadHashTarget) -> bool {
+/// Verify one candidate and update the live hash progress. A rule exclusion
+/// can resolve on a later pass, so it must not enter the source-failure cache.
+async fn hash_one_reload_target(
+    core: &EmulebbCore,
+    target: ReloadHashTarget,
+    revision: u64,
+) -> bool {
     record_hash_target_started(core, &target);
     let progress_state = Arc::clone(&core.shared_directory_reload_progress);
     let progress_running = Arc::clone(&core.shared_reload_running);
@@ -2688,15 +2798,23 @@ async fn hash_one_reload_target(core: &EmulebbCore, target: ReloadHashTarget) ->
             record_hash_target_finished(core, &target, Some(&share.hash), None);
             true
         }
+        Err(error)
+            if error.is::<SharedIgnorePolicyChanged>()
+                || check_scan_ignore_policy(core, revision).is_err() =>
+        {
+            false
+        }
         Err(error) => {
             let error_message = error.to_string();
-            record_reload_target_failure(core, &target, "ingest failed").await;
             record_hash_target_finished(core, &target, None, Some(&error_message));
-            tracing::warn!(
-                path = %target.path.display(),
-                error = %error,
-                "failed to hash/share file during background shared-directory reload (skipping)",
-            );
+            if !error.is::<crate::shared_file_api::SharePathIgnored>() {
+                record_reload_target_failure(core, &target, "ingest failed").await;
+                tracing::warn!(
+                    path = %target.path.display(),
+                    error = %error,
+                    "failed to hash/share file during background shared-directory reload (skipping)",
+                );
+            }
             false
         }
     };

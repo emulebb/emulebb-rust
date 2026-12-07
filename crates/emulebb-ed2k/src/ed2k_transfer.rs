@@ -38,8 +38,7 @@ mod aich_request;
 pub use aich_cache::validate_aich_recovery_set;
 pub(crate) use aich_request::AichRecoveryPermit;
 pub use emulebb_metadata::Ed2kAichRootOrigin;
-pub(crate) use hashset::expected_md4_hash_count;
-pub use hashset::{validate_aich_part_hashes, validate_md4_hashset};
+pub use hashset::{expected_md4_hash_count, validate_aich_part_hashes, validate_md4_hashset};
 mod aich_tree;
 mod aich_trust;
 mod block_bitmap;
@@ -53,9 +52,9 @@ pub use category_cache::{
     CategoryCacheFence, CategoryCacheMutation, DownloadPatchFence, PreparedCategoryCacheMutation,
     PreparedDownloadPatch,
 };
-mod completed_verification;
 mod completion_rehash;
-pub use completed_verification::CompletedOutputVerification;
+mod delivered_verification;
+pub use delivered_verification::DeliveredOutputVerification;
 mod corruption_blackbox;
 mod credit_ledger;
 pub(crate) use credit_ledger::PeerCreditIdentity;
@@ -81,12 +80,31 @@ mod ich_salvage;
 mod inbound_admission;
 mod ingest;
 mod local_mutation;
+/// Called by the native owner after a durable change, before releasing its
+/// job or content guard.
+/// The callback must not reenter the transfer owner.
+pub type DownloadJobChangeObserver = Arc<dyn Fn(emulebb_metadata::JobId) + Send + Sync>;
+
+struct DownloadProgressObserver(DownloadJobChangeObserver);
+
+impl std::fmt::Debug for DownloadProgressObserver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DownloadProgressObserver")
+            .finish_non_exhaustive()
+    }
+}
+
 pub use local_mutation::StorageSpaceReservation;
 pub use local_mutation::capacity::{TransferPersistenceLimits, UploadReadPermit};
-pub use local_mutation::{LocalMutationError, read_result::RetainedRead};
+pub use local_mutation::{
+    LocalMutationError,
+    read_result::{RetainedRead, encode_bounded_json},
+};
 mod manifest;
 mod media_metadata;
 mod metadata;
+pub use metadata::DownloadExecutionProjection;
 mod model;
 mod outbound_admission;
 mod payload_reconcile;
@@ -128,10 +146,12 @@ pub(crate) use completion_rehash::mark_final_rehash_pending;
 pub use deliver::Ed2kDeliveryOutcome;
 use download_activity::{Ed2kDownloadActivity, Ed2kSourceActivity};
 pub use download_activity::{Ed2kLiveSource, Ed2kLiveSourceStats, Ed2kObservedSourceCounts};
+mod download_route;
 use download_coordinator::{
     DEFAULT_CONNECTION_WINDOW, DEFAULT_REASK_PACING_INTERVAL, Ed2kDownloadCoordinator,
 };
 pub use download_coordinator::{Ed2kDownloadCoordinatorConfig, MAX_SOURCES_FILE_UDP};
+pub use download_route::{DownloadConnectionRoute, DownloadRouteSource};
 use download_throttle::Ed2kDownloadThrottle;
 pub use download_throttle::Ed2kDownloadThrottleReservation;
 pub use duplicate::{
@@ -146,8 +166,8 @@ use hashset::{
 };
 pub use inbound_admission::Ed2kInboundConnectionGuard;
 pub use ingest::{
-    LocalIngestOptions, LocalIngestProgressEvent, LocalIngestProgressObserver,
-    LocalIngestProgressStage, NativeDirectoryScanIdentity, native_directory_scan_identity,
+    LocalIngestProgressEvent, LocalIngestProgressObserver, LocalIngestProgressStage,
+    NativeDirectoryScanIdentity, native_directory_scan_identity,
 };
 use manifest::Ed2kManifestCheckpointState;
 pub(crate) use manifest::expected_piece_length;
@@ -171,6 +191,7 @@ pub use reask_reciprocity::{
     DiagnosticClientUdpQueuePressureReceipt,
 };
 use source_exchange::SourceExchangeState;
+pub(crate) use upload::Ed2kUploadTcpAsk;
 use upload_queue::Ed2kUploadQueueState;
 pub(crate) use upload_queue::is_low_id_client_id;
 pub(crate) use upload_queue::{
@@ -373,6 +394,7 @@ pub struct Ed2kTransferRuntime {
     manifest_cache: Arc<Mutex<resident_table::ResidentCache>>,
     manifest_checkpoint_state:
         Arc<Mutex<resident_table::ResidentTable<JobToken, Ed2kManifestCheckpointState>>>,
+    download_progress_observer: Option<DownloadProgressObserver>,
     /// Process-local download block reservations. Durable manifests describe
     /// bytes which reached the piece store; they never own network work. This
     /// registry therefore disappears on restart and its lease guards release
@@ -408,6 +430,7 @@ pub struct Ed2kTransferRuntime {
     /// to surface sourcesTransferring/partsAvailable and live transfer-source
     /// detail. In-memory only (live session state, never persisted).
     download_sources: Arc<StdMutex<HashMap<JobToken, HashMap<String, Ed2kSourceActivity>>>>,
+    download_routes: download_route::DownloadRoutes,
     /// Cross-connection download-source anti-abuse counters (queue-rank flood
     /// bad requests plus OP_OUTOFPARTREQS cooldown/quarantine state). MFC keeps
     /// these on its long-lived client object; Rust keeps the equivalent bounded
@@ -429,6 +452,7 @@ pub struct Ed2kTransferRuntime {
     /// ledger (secure-ident wipe, absolute totals seed) — see `credit_ledger`.
     credit_flush_gate: Arc<parking_lot::Mutex<()>>,
     upload_queue: Arc<Mutex<Ed2kUploadQueueState>>,
+    upload_wait_checkpoint_writer: Arc<Mutex<upload::UploadWaitCheckpointWriter>>,
     #[cfg(feature = "packet-diagnostics")]
     client_udp_queue_pressure:
         Arc<StdMutex<reask_reciprocity::DiagnosticClientUdpQueuePressureState>>,
@@ -476,7 +500,6 @@ pub struct Ed2kTransferRuntime {
     /// credit ratio (`DEFAULT_CREDIT_SCORE_PERMILLE`) so stored bytes never alter
     /// the queue order. Set from the upload-queue policy at startup and on every
     /// settings update; an atomic so the lock-free credit-score path reads it.
-    credit_system_enabled: AtomicBool,
     /// Whether MD4-only ICH salvage of corrupted parts is enabled (eMule
     /// `thePrefs.IsICHEnabled()`; ini default true, Preferences.cpp:3187).
     /// When false a corrupted part is fully re-downloaded, never re-hashed
@@ -936,6 +959,7 @@ impl Ed2kTransferRuntime {
         // (RUST-PAR-020 U-GAP3, mirroring `client->Ban(...)`, UploadQueue.cpp:1640).
         let ban_store = Arc::new(crate::ban_store::BanStore::new());
         let mut upload_queue_state = Ed2kUploadQueueState::new(upload_queue_config);
+        upload_queue_state.hydrate_upload_wait_observations(&metadata, upload::unix_time_s())?;
         let peer_browse = crate::ed2k_tcp::PeerBrowseRegistry::with_store(
             metadata.clone(),
             Arc::clone(&ban_store),
@@ -971,6 +995,7 @@ impl Ed2kTransferRuntime {
             lifecycle_locks: Arc::new(StdMutex::new(HashMap::new())),
             manifest_cache,
             manifest_checkpoint_state: checkpoint_state,
+            download_progress_observer: None,
             download_block_leases: block_lease::DownloadBlockLeaseRegistry::default(),
             aich_requests: aich_request::AichRequestRegistry::default(),
             aich_salvage_workers: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -984,6 +1009,7 @@ impl Ed2kTransferRuntime {
             aich_persist_barrier: Arc::new(StdMutex::new(None)),
             download_activity: Arc::new(StdMutex::new(HashMap::new())),
             download_sources: Arc::new(StdMutex::new(HashMap::new())),
+            download_routes: download_route::DownloadRoutes::default(),
             download_abuse: Arc::new(parking_lot::Mutex::new(
                 download_abuse::DownloadAbuseTracker::default(),
             )),
@@ -991,6 +1017,9 @@ impl Ed2kTransferRuntime {
             parked_credit,
             credit_flush_gate: Arc::new(parking_lot::Mutex::new(())),
             upload_queue: Arc::new(Mutex::new(upload_queue_state)),
+            upload_wait_checkpoint_writer: Arc::new(Mutex::new(
+                upload::UploadWaitCheckpointWriter::default(),
+            )),
             #[cfg(feature = "packet-diagnostics")]
             client_udp_queue_pressure: Arc::new(StdMutex::new(
                 reask_reciprocity::DiagnosticClientUdpQueuePressureState::default(),
@@ -1009,7 +1038,6 @@ impl Ed2kTransferRuntime {
             shared_publish_demand_revision: Arc::new(AtomicU64::new(0)),
             shared_publish_demand_notify: Arc::new(Notify::new()),
             shared_source_invalidations: Ed2kSharedSourceInvalidationSignal::default(),
-            credit_system_enabled: AtomicBool::new(true),
             shared_files_visibility: AtomicU8::new(SharedFilesVisibility::Everyone as u8),
             peer_browse,
             known_server_ports: parking_lot::RwLock::default(),
@@ -1175,6 +1203,18 @@ impl Ed2kTransferRuntime {
         reservation
     }
 
+    /// Exercise real download pacing at a fixed instant in profile qualification.
+    #[cfg(feature = "persistence-qualification")]
+    pub async fn qualification_download_pacing_delay(
+        &self,
+        byte_count: u64,
+        now: Instant,
+    ) -> Duration {
+        self.reserve_download_payload_budget_at(byte_count, now)
+            .await
+            .delay
+    }
+
     /// Replace the active global download rate limit (0 = unlimited). Threaded
     /// from the daemon/REST settings like the upload limit.
     pub async fn apply_download_limit(&self, limit_bytes_per_sec: u64) {
@@ -1207,6 +1247,14 @@ impl Ed2kTransferRuntime {
         self.download_coordinator
             .lock()
             .can_engage_source(current_source_count)
+    }
+
+    /// The active Server UDP and Kad source-supplementation cap for each file.
+    pub fn source_supplement_cap(&self) -> usize {
+        self.download_coordinator
+            .lock()
+            .config()
+            .max_source_per_file_udp()
     }
 
     /// Whether a file holding `current_source_count` sources may issue a UDP
@@ -1291,6 +1339,7 @@ pub(super) fn upload_queue_config_from_policy(
     let soft_queue_size = u32::try_from(policy.waiting_capacity).unwrap_or(u32::MAX);
     Ed2kUploadQueueConfig {
         base_slots: policy.base_slots.max(1),
+        credit_system_enabled: policy.credit_system_enabled,
         elastic_percent: policy.elastic_percent.min(100),
         upload_limit_bytes_per_sec: policy.upload_limit_bytes_per_sec,
         elastic_underfill_bytes_per_sec: policy.elastic_underfill_bytes_per_sec,
@@ -1313,6 +1362,7 @@ pub(super) fn upload_queue_policy_from_config(
 ) -> Ed2kUploadQueueRuntimeConfig {
     Ed2kUploadQueueRuntimeConfig {
         base_slots: config.base_slots,
+        credit_system_enabled: config.credit_system_enabled,
         elastic_percent: config.elastic_percent,
         upload_limit_bytes_per_sec: config.upload_limit_bytes_per_sec,
         elastic_underfill_bytes_per_sec: config.elastic_underfill_bytes_per_sec,

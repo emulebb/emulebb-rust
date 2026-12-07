@@ -35,6 +35,14 @@ async fn detail_matches_summary_and_exposes_bounded_storage_failure_without_reco
     let value = serde_json::to_value(&*detail).unwrap();
     assert_eq!(value["delivery"]["ownership"], "none");
     assert_eq!(value["delivery"]["state"], "pending");
+    assert_eq!(
+        value["delivery"].get("path"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(
+        value["delivery"].get("displayPath"),
+        Some(&serde_json::Value::Null)
+    );
     assert_eq!(value["payloadVerified"], false);
     assert!(value["failure"].is_null());
     assert!(value.get("parts").is_none() && value.get("sources").is_none());
@@ -63,6 +71,32 @@ async fn detail_matches_summary_and_exposes_bounded_storage_failure_without_reco
         .unwrap();
     assert_eq!(current.storage_failure.as_ref(), Some(&failure));
     assert!(current.storage.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn delivery_path_preserves_windows_namespace_and_escapes_for_display() {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path};
+
+    let project = |path: &Path| {
+        serde_json::to_value(DownloadDelivery::from_native_path(
+            DownloadDeliveryState::Delivered,
+            DownloadDeliveryOwnership::Owned,
+            Some(path),
+        ))
+        .unwrap()
+    };
+    let verbatim = r"\\?\C:\incoming.\café.bin";
+    let value = project(Path::new(verbatim));
+    assert_eq!(value["path"], verbatim);
+    assert_eq!(value["displayPath"], r"C:\incoming.\café.bin");
+
+    let mut wide: Vec<u16> = r"\\?\C:\incoming\".encode_utf16().collect();
+    wide.push(0xd800);
+    let path = OsString::from_wide(&wide);
+    let value = project(Path::new(&path));
+    assert_eq!(value.get("path"), Some(&serde_json::Value::Null));
+    assert_eq!(value["displayPath"], r"C:\\incoming\\\u{D800}");
 }
 
 #[tokio::test]

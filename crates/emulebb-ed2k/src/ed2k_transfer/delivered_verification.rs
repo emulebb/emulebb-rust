@@ -8,21 +8,20 @@ use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::JobToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompletedOutputVerification {
+pub enum DeliveredOutputVerification {
     Verified,
     Missing,
     Damaged,
 }
 
 impl Ed2kTransferRuntime {
-    /// Hash only this completed job's recorded output. Never hydrate its retired
-    /// pieces, seek another copy, refresh destructive ownership, or reopen it.
-    /// The caller owns execution through the awaited hash, independently of any
-    /// requesting connection. Lifecycle serialization fences removal/replacement.
-    pub async fn verify_completed_output(
+    /// Hash the job's recorded output as soon as delivery is durable.
+    /// Keep the per-job lifecycle guard through the read and never open internal
+    /// pieces, seek another copy, or refresh destructive ownership.
+    pub async fn verify_delivered_output(
         &self,
         token: JobToken,
-    ) -> Result<Option<CompletedOutputVerification>> {
+    ) -> Result<Option<DeliveredOutputVerification>> {
         let _lifecycle = self.lock_lifecycle(token.job_id).await;
         let Some(detail) = self.download_detail(token.job_id).await? else {
             return Ok(None);
@@ -32,30 +31,30 @@ impl Ed2kTransferRuntime {
         }
         ensure!(
             detail.job.token == token,
-            "stale completed verification generation"
+            "stale delivered output verification generation"
         );
         ensure!(
-            detail.job.finalized_at_s.is_some(),
-            "job has not completed delivery"
+            detail.job.delivery_state == emulebb_metadata::MetadataTransferDeliveryState::Delivered,
+            "job has no durable delivery"
         );
         let path = detail
             .delivered_path
             .as_deref()
-            .context("completed job has no recorded output")?;
+            .context("delivered job has no recorded output")?;
         let size = detail
             .job
             .expected_size_bytes
-            .context("completed job has no recorded size")?;
+            .context("delivered job has no recorded size")?;
         let hash = detail.job.file_hash.parse::<Ed2kHash>()?;
         // Explicit verify always reads bytes; a matching cached fingerprint is
         // sufficient for routine delivery checks, never for this action.
         let outcome = match classify_delivered_output(path, None, size, hash.0).await? {
-            DeliveredOutputIdentity::Matching(Some(_)) => CompletedOutputVerification::Verified,
+            DeliveredOutputIdentity::Matching(Some(_)) => DeliveredOutputVerification::Verified,
             DeliveredOutputIdentity::Matching(None) => {
-                anyhow::bail!("completed output lacks stable native verification evidence");
+                anyhow::bail!("delivered output lacks stable native verification evidence");
             }
-            DeliveredOutputIdentity::Missing => CompletedOutputVerification::Missing,
-            DeliveredOutputIdentity::Foreign => CompletedOutputVerification::Damaged,
+            DeliveredOutputIdentity::Missing => DeliveredOutputVerification::Missing,
+            DeliveredOutputIdentity::Foreign => DeliveredOutputVerification::Damaged,
         };
         Ok(Some(outcome))
     }

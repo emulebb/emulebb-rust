@@ -4,7 +4,9 @@ use crate::{MetadataSearchProjection, MetadataStore};
 
 #[test]
 fn reported_source_counts_keep_pairs_from_the_same_session_and_observation() {
-    let store = MetadataStore::in_memory().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("search.sqlite");
+    let store = MetadataStore::open(&path).unwrap();
     let session = store.create_search(&sample_search()).unwrap();
     let other = store.create_search(&sample_search()).unwrap();
     let ingest = |session, name: &str, words: (Option<u32>, Option<u32>), at| {
@@ -42,7 +44,7 @@ fn reported_source_counts_keep_pairs_from_the_same_session_and_observation() {
     ingest(session, "sample.bin", (Some(0), Some(0)), 104);
     assert_eq!(read(session), Some((0, 0)));
     ingest(session, "sample.bin", (Some(4), Some(1)), 105);
-    let page = store
+    let crate::MetadataSortedSearchResults::Page(page) = store
         .search_results_page(&crate::MetadataSearchResultsQuery {
             session_id: session,
             after_claim_id: None,
@@ -51,12 +53,46 @@ fn reported_source_counts_keep_pairs_from_the_same_session_and_observation() {
             limit: 10,
         })
         .unwrap()
-        .unwrap();
+    else {
+        panic!("expected a results page");
+    };
     let pair = page.items[0].reported_source_counts.unwrap();
     assert_eq!((pair.complete_sources, pair.partial_sources), (1, 3));
     assert_eq!(read(session), Some((1, 3)));
     ingest(session, "sample.bin", (Some(0), Some(0)), 106);
     assert_eq!(read(session), Some((0, 0)));
+    for offset in 0..40 {
+        ingest(
+            session,
+            &format!("partial-{offset}.bin"),
+            (Some(10), None),
+            107 + offset,
+        );
+    }
+    assert_eq!(read(session), Some((0, 0)));
+    ingest(session, "sample.bin", (Some(9), Some(4)), 103);
+    assert_eq!(read(session), Some((0, 0)));
+    ingest(session, "sample.bin", (Some(4), Some(1)), 150);
+    assert_eq!(read(session), Some((1, 3)));
+    ingest(other, "sample.bin", (Some(9), Some(4)), 151);
+    assert_eq!(read(session), Some((1, 3)));
+    assert_eq!(read(other), Some((4, 5)));
+
+    assert!(store.delete_search(session).unwrap());
+    assert_eq!(
+        store.table_count("search_result_source_evidence").unwrap(),
+        1
+    );
+    assert_eq!(read(other), Some((4, 5)));
+    drop(store);
+    let reopened = MetadataStore::open(path).unwrap();
+    let pair = reopened
+        .search_result_header(other, claim)
+        .unwrap()
+        .unwrap()
+        .reported_source_counts
+        .unwrap();
+    assert_eq!((pair.complete_sources, pair.partial_sources), (4, 5));
 }
 
 #[test]
@@ -506,6 +542,15 @@ fn late_pages_seek_indexes_with_one_hundred_thousand_sessions_results_and_varian
             "{sql}"
         );
     }
+    let mut note_seek = conn.prepare(&note_observation_sql()).unwrap();
+    assert!(!note_seek.exists([1, 0, 6]).unwrap());
+    assert_eq!(
+        note_seek.get_status(rusqlite::StatementStatus::FullscanStep),
+        0
+    );
+    assert_eq!(note_seek.get_status(rusqlite::StatementStatus::Sort), 0);
+    assert!(note_seek.get_status(rusqlite::StatementStatus::VmStep) < 1000);
+
     let mut delete = conn
         .prepare("DELETE FROM search_sessions WHERE id=1")
         .unwrap();

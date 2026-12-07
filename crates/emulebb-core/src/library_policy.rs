@@ -1,15 +1,27 @@
 //! Shared bounded library selections and retained public replies.
-use crate::persistence_owner::ByteLease;
+use crate::persistence_owner::{ByteLease, PersistenceError};
 use anyhow::{Result, ensure};
+use bytes::Bytes;
+use emulebb_ed2k::ed2k_transfer::{LocalMutationError, encode_bounded_json};
 use serde::{Serialize, Serializer};
 
 pub(crate) const RESULT_BYTES: usize = 64 * 1024;
 
+/// Decode the canonical lowercase MD4 identifier used by the native API.
+pub fn parse_canonical_md4(input: &str) -> Option<[u8; 16]> {
+    let mut bytes = [0; 16];
+    if input.len() != bytes.len() * 2 {
+        return None;
+    }
+    data_encoding::HEXLOWER
+        .decode_mut(input.as_bytes(), &mut bytes)
+        .ok()?;
+    Some(bytes)
+}
+
 pub(crate) fn validate_hash(hash: &str) -> Result<()> {
     ensure!(
-        hash.len() == 32
-            && !hash.bytes().any(|b| b.is_ascii_uppercase())
-            && hex::decode_to_slice(hash, &mut [0u8; 16]).is_ok(),
+        parse_canonical_md4(hash).is_some(),
         "hash must be 32 lowercase hexadecimal characters"
     );
     Ok(())
@@ -45,6 +57,57 @@ impl<T> LibraryReply<T> {
             value: project(self.value),
             lease: self.lease,
         }
+    }
+
+    /// Retain separately admitted wire bytes until the last body clone drops.
+    pub fn serialize_json_ref(&self, document: &impl Serialize) -> Result<Bytes, PersistenceError> {
+        let (value, lease) = encode_bounded_json(document, self.lease.output_limit(), |bytes| {
+            self.lease.reserve_output(bytes).map_err(Into::into)
+        })
+        .map_err(|error| {
+            if let Some(error) = error.downcast_ref::<PersistenceError>() {
+                return error.clone();
+            }
+            if matches!(
+                error.downcast_ref::<LocalMutationError>(),
+                Some(LocalMutationError::TooLarge)
+            ) {
+                return PersistenceError::TooLarge;
+            }
+            tracing::warn!(%error, "failed to encode a retained JSON response");
+            PersistenceError::Storage("could not encode the response".into())
+        })?;
+        Ok(Bytes::from_owner(LibraryReply { value, lease }))
+    }
+
+    /// Encode within wire capacity reserved alongside the value at admission.
+    pub(crate) fn into_reserved_json<U: Serialize>(
+        self,
+        wire_limit: usize,
+        project: impl FnOnce(T) -> U,
+    ) -> Result<Bytes, PersistenceError> {
+        let Self { value, mut lease } = self;
+        let document = project(value);
+        let (value, ()) =
+            encode_bounded_json(&document, wire_limit, |_| Ok(())).map_err(|error| {
+                if matches!(
+                    error.downcast_ref::<LocalMutationError>(),
+                    Some(LocalMutationError::TooLarge)
+                ) {
+                    return PersistenceError::TooLarge;
+                }
+                tracing::warn!(%error, "could not encode the reserved mutation reply");
+                PersistenceError::Worker
+            })?;
+        drop(document);
+        lease.shrink_to(value.len())?;
+        Ok(Bytes::from_owner(LibraryReply { value, lease }))
+    }
+}
+
+impl AsRef<[u8]> for LibraryReply<Box<[u8]>> {
+    fn as_ref(&self) -> &[u8] {
+        &self.value
     }
 }
 

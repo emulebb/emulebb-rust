@@ -379,7 +379,12 @@ async fn qualify(winner: Role, geometry: Geometry) {
                 .store_piece_data(token, 0, &payload[..served])
                 .await
                 .unwrap();
-            assert!(seed.ed2k_transfers.stop_download_job(token).await.unwrap());
+            assert!(
+                seed.ed2k_transfers
+                    .stop_download_job(token, None)
+                    .await
+                    .unwrap()
+            );
         } else {
             seed.create_library_root(&library.to_string_lossy(), false)
                 .await
@@ -428,6 +433,7 @@ async fn qualify(winner: Role, geometry: Geometry) {
     let report = tokio::time::timeout(
         Duration::from_secs(60),
         download_peer(Ed2kPeerDownloadOptions {
+            hello_udp_reachability: None,
             job_token: token,
             bind_ip: Ipv4Addr::LOCALHOST,
             egress_route: emulebb_ed2k::networking::EgressRoute::default(),
@@ -521,6 +527,7 @@ async fn qualify(winner: Role, geometry: Geometry) {
          file_size,
          timeout| async move {
             download_peer(Ed2kPeerDownloadOptions {
+                hello_udp_reachability: None,
                 job_token,
                 bind_ip,
                 egress_route: emulebb_ed2k::networking::EgressRoute::default(),

@@ -17,7 +17,7 @@ impl MetadataStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = checkpoint_download_progress_in(&tx, token, pieces)?;
         if changed {
-            tx.commit()?;
+            crate::download_job_store::commit_job_write(tx)?;
         }
         Ok(changed)
     }

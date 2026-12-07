@@ -79,6 +79,16 @@ class TestWebUiExecutionModes(unittest.TestCase):
         stage.assert_called_once_with("webui-typecheck")
         self.assertEqual(commands, [["pinned-npm", "ci", "--ignore-scripts"], ["pinned-npm", "run", "typecheck"]])
 
+    def test_unit_only_runs_locked_type_and_unit_checks_without_browsers(self):
+        pinned, stage, commands = self.exercise(["--unit-only"])
+        pinned.assert_called_once()
+        stage.assert_called_once_with("webui-unit")
+        self.assertEqual(commands, [
+            ["pinned-npm", "ci", "--ignore-scripts"],
+            ["pinned-npm", "run", "typecheck"],
+            ["pinned-npm", "run", "test:unit"],
+        ])
+
     def test_failed_install_or_typecheck_cannot_execute_later_work(self):
         for failing in (0, 1):
             with self.subTest(failing=failing):

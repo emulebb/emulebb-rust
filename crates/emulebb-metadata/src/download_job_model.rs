@@ -45,6 +45,70 @@ impl rusqlite::types::FromSql for JobId {
     }
 }
 
+/// Durable identity of one remembered route under a download job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DownloadSourceId(i64);
+
+impl DownloadSourceId {
+    pub fn new(value: i64) -> Result<Self> {
+        ensure!(value > 0, "download source ID must be positive");
+        Ok(Self(value))
+    }
+
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl fmt::Display for DownloadSourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl FromStr for DownloadSourceId {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        ensure!(
+            !value.is_empty()
+                && !value.starts_with('0')
+                && value.bytes().all(|byte| byte.is_ascii_digit()),
+            "download source ID must be a canonical positive decimal string"
+        );
+        Self::new(value.parse()?)
+    }
+}
+
+impl serde::Serialize for DownloadSourceId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DownloadSourceId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <String as serde::Deserialize>::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl rusqlite::ToSql for DownloadSourceId {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(self.0.into())
+    }
+}
+
+impl rusqlite::types::FromSql for DownloadSourceId {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        let id = value.as_i64()?;
+        if id <= 0 {
+            return Err(rusqlite::types::FromSqlError::OutOfRange(id));
+        }
+        Ok(Self(id))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct JobToken {
     pub job_id: JobId,

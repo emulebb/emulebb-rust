@@ -1,29 +1,37 @@
-//! Map a file path to a stable key identifying the **physical disk** its volume
-//! lives on, so the background shared-directory reload can hash one file at a
-//! time per spindle while distinct disks hash in parallel (concurrent reads on a
-//! single HDD seek-thrash and run slower than serial).
+//! Group shared-directory progress by backing storage.
 //!
 //! On Windows the path is first resolved to its real volume mount point (drive
 //! letter or mounted folder), then the key is the disk number reported by
-//! `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`. Thus two mount points backed by one
-//! physical drive share a worker and a volume striped across disks fans out by
-//! its first extent. Raw FFI mirrors `emulebb-kad-net/src/socket_opts.rs`. Any
-//! Windows resolution failures fall back to a volume-root key. Unix uses the
-//! filesystem device ID as a portable scheduling proxy; separate partitions or
-//! virtual volumes can share underlying hardware. Other platforms use a path-root
-//! proxy. The key is resolved once per configured root, not once per file.
+//! `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`. Two mount points backed by one
+//! physical drive share a group. Spanned volumes report a sorted set of disks.
+//! Windows resolution failures fall back to a volume key. Unix uses the
+//! observed filesystem device ID as a portable scheduling proxy; separate
+//! partitions or virtual volumes can share underlying hardware.
 
 use std::path::Path;
+use std::sync::Arc;
 
-/// Stable key for the filesystem volume containing `path` (or its nearest
-/// existing ancestor). Unlike [`physical_disk_key`], distinct volumes on one
-/// physical disk remain distinct because their free-space pools differ.
-pub(crate) fn volume_key(path: &Path) -> String {
-    let anchor = nearest_existing_ancestor(path).unwrap_or(path);
+/// Stable key for the filesystem volume containing an existing probe directory.
+/// Distinct volumes on one physical disk remain distinct because their
+/// free-space pools differ.
+pub(crate) fn volume_key(anchor: &Path) -> String {
+    #[cfg(target_os = "android")]
+    if let Some(identity) = emulebb_ed2k::disk_space::android_volume_identity(anchor) {
+        return format!("android-storage:{identity}");
+    }
+    native_volume_key(anchor)
+}
+
+fn native_volume_key(anchor: &Path) -> String {
     #[cfg(windows)]
     {
         windows_volume_mount_path(anchor)
-            .map(|mount| format!("vol:{}", mount.to_string_lossy().to_ascii_lowercase()))
+            .map(|mount| {
+                // Local drive letters and mounted folders can expose the same pool.
+                let name = windows_volume_device_path(&mount)
+                    .unwrap_or_else(|| mount.to_string_lossy().into_owned());
+                format!("vol:{}", name.to_ascii_lowercase())
+            })
             .or_else(|| drive_letter(anchor).map(|letter| format!("vol:{letter}:")))
             .unwrap_or_else(|| format!("vol:{}", anchor.to_string_lossy().to_ascii_lowercase()))
     }
@@ -31,7 +39,7 @@ pub(crate) fn volume_key(path: &Path) -> String {
     {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(anchor)
-            .map(|metadata| format!("dev:{}", metadata.dev()))
+            .map(|metadata| unix_device_key(metadata.dev()))
             .unwrap_or_else(|_| format!("vol:{}", anchor.display()))
     }
     #[cfg(not(any(windows, unix)))]
@@ -40,47 +48,56 @@ pub(crate) fn volume_key(path: &Path) -> String {
     }
 }
 
-fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
-    let mut candidate = Some(path);
-    while let Some(current) = candidate {
-        if current.exists() {
-            return Some(current);
-        }
-        candidate = current.parent();
-    }
-    None
+#[cfg(any(unix, test))]
+pub(crate) fn unix_device_key(device_id: u64) -> String {
+    format!("dev:{device_id}")
 }
 
-/// A stable, hashable key naming the physical disk a path primarily reads from.
-/// Equal keys hash serially; distinct keys may hash in parallel. Unix identifies
-/// filesystems rather than their underlying physical hardware. Never panics.
-pub(crate) fn physical_disk_key(path: &Path) -> String {
+/// Attribute scanned files using the walk's existing metadata on Unix.
+/// Resolve a root key once on other platforms.
+pub(crate) fn scanned_disk_keys(root: &Path) -> impl FnMut(&std::fs::Metadata) -> Arc<str> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = root;
+        // WHY: a recursive walk can cross a real mount without following symlinks.
+        let mut keys = std::collections::HashMap::<u64, Arc<str>>::new();
+        move |metadata: &std::fs::Metadata| {
+            let device = metadata.dev();
+            Arc::clone(
+                keys.entry(device)
+                    .or_insert_with(|| unix_device_key(device).into()),
+            )
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows marks native folder mounts as symlink-like reparse points.
+        // The walk skips these descendants and can follow an explicit root.
+        let key: Arc<str> = physical_disk_key(root).into();
+        move |_: &std::fs::Metadata| Arc::clone(&key)
+    }
+}
+
+#[cfg(not(unix))]
+fn physical_disk_key(path: &Path) -> String {
     #[cfg(windows)]
     {
         if let Some(mount_path) = windows_volume_mount_path(path) {
-            let fallback = format!("vol:{}", mount_path.to_string_lossy().to_ascii_lowercase());
             if let Some(volume_device) = windows_volume_device_path(&mount_path) {
-                return windows_disk_number(&volume_device)
-                    .map(|disk| format!("disk:{disk}"))
-                    .unwrap_or(fallback);
+                return windows_disk_extent_key(&volume_device)
+                    .unwrap_or_else(|| format!("vol:{}", volume_device.to_ascii_lowercase()));
             }
-            return fallback;
+            return format!("vol:{}", mount_path.to_string_lossy().to_ascii_lowercase());
         }
 
         // Retain a useful fallback for a path that does not exist yet or a
         // volume whose mount point cannot be queried.
         match drive_letter(path) {
-            Some(letter) => windows_disk_number(&format!(r"\\.\{letter}:"))
-                .map(|disk| format!("disk:{disk}"))
+            Some(letter) => windows_disk_extent_key(&format!(r"\\.\{letter}:"))
                 .unwrap_or_else(|| format!("vol:{letter}:")),
             None => "vol:other".to_string(),
         }
-    }
-    #[cfg(unix)]
-    {
-        // WHY: every absolute Unix path starts at `/`. Its first component
-        // cannot distinguish mounted filesystems for independent hash workers.
-        volume_key(path)
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -176,38 +193,53 @@ fn drive_letter(path: &Path) -> Option<char> {
     }
 }
 
-/// Query the physical disk number backing a volume device. Opens a path such as
-/// `\\?\Volume{GUID}` or `\\.\F:` and issues
-/// `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`,
-/// returning the first extent's disk number. `None` on any failure (callers fall
-/// back to a per-letter key). No access is requested, so this does not require
-/// elevation for a fixed local volume.
 #[cfg(windows)]
-fn windows_disk_number(device_path: &str) -> Option<u32> {
+#[repr(C)]
+#[derive(Default)]
+struct VolumeDiskExtents {
+    count: u32,
+    extents: [windows_sys::Win32::System::Ioctl::DISK_EXTENT; 8],
+}
+
+#[cfg(windows)]
+impl VolumeDiskExtents {
+    fn disk_key(&self, returned: u32) -> Option<String> {
+        let extents = self.extents.get(..self.count as usize)?;
+        let bytes = std::mem::offset_of!(Self, extents) + std::mem::size_of_val(extents);
+        if (returned as usize) < bytes {
+            return None;
+        }
+        let mut disks: Vec<_> = extents.iter().map(|extent| extent.DiskNumber).collect();
+        disks.sort_unstable();
+        disks.dedup();
+        match disks.as_slice() {
+            [] => None,
+            [disk] => Some(format!("disk:{disk}")),
+            _ => Some(format!(
+                "disks:{}",
+                disks
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )),
+        }
+    }
+}
+
+/// Query the backing disks of a volume without opening it for data access.
+/// Incomplete or oversized replies use the caller's volume fallback.
+#[cfg(windows)]
+fn windows_disk_extent_key(device_path: &str) -> Option<String> {
     use std::ffi::c_void;
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+        OPEN_EXISTING,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::DISK_EXTENT;
-
-    // windows-sys 0.59 doesn't export this control code, so compute it the same
-    // way winioctl.h's CTL_CODE macro does:
-    //   IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS =
-    //     CTL_CODE(IOCTL_VOLUME_BASE='V'(0x56), 0, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0)
-    //   = (0x56 << 16) | (0 << 14) | (0 << 2) | 0 = 0x0056_0000
-    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
-
-    // Room for a volume striped across several disks; we only read the first.
-    const MAX_EXTENTS: usize = 8;
-    #[repr(C)]
-    struct VolumeDiskExtentsBuf {
-        number_of_disk_extents: u32,
-        extents: [DISK_EXTENT; MAX_EXTENTS],
-    }
 
     let device: Vec<u16> = device_path
         .encode_utf16()
@@ -217,7 +249,7 @@ fn windows_disk_number(device_path: &str) -> Option<u32> {
     // SAFETY: standard Win32 FFI. `device` is NUL-terminated and outlives the
     // call; null security attributes / template handle are valid; the handle is
     // always closed before returning; the IOCTL writes into a correctly sized,
-    // C-layout buffer and we only read `extents[0]` after a success return.
+    // C-layout buffer. We validate the filled length and extent count after success.
     unsafe {
         let handle = CreateFileW(
             device.as_ptr(),
@@ -231,10 +263,7 @@ fn windows_disk_number(device_path: &str) -> Option<u32> {
         if handle == INVALID_HANDLE_VALUE {
             return None;
         }
-        let mut buf = VolumeDiskExtentsBuf {
-            number_of_disk_extents: 0,
-            extents: std::mem::zeroed(),
-        };
+        let mut buf = VolumeDiskExtents::default();
         let mut returned: u32 = 0;
         let ok = DeviceIoControl(
             handle,
@@ -242,13 +271,13 @@ fn windows_disk_number(device_path: &str) -> Option<u32> {
             ptr::null(),
             0,
             (&raw mut buf).cast::<c_void>(),
-            size_of::<VolumeDiskExtentsBuf>() as u32,
+            size_of::<VolumeDiskExtents>() as u32,
             &raw mut returned,
             ptr::null_mut(),
         );
         CloseHandle(handle);
-        if ok != 0 && buf.number_of_disk_extents >= 1 {
-            Some(buf.extents[0].DiskNumber)
+        if ok != 0 {
+            buf.disk_key(returned)
         } else {
             None
         }
@@ -261,28 +290,47 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn scanned_files_on_one_device_reuse_the_key_backing() {
+        let root = std::env::temp_dir();
+        let metadata = root.metadata().unwrap();
+        let mut disk_key = scanned_disk_keys(&root);
+        let first = disk_key(&metadata);
+        let second = disk_key(&metadata);
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
     fn key_is_stable_and_non_empty() {
         let p = PathBuf::from("C:\\Windows\\notepad.exe");
         let a = physical_disk_key(&p);
         let b = physical_disk_key(&p);
         assert_eq!(a, b, "same path must yield the same disk key");
         assert!(!a.is_empty());
-        // On Windows it resolves to either a physical disk or a per-letter key.
         #[cfg(windows)]
-        assert!(a.starts_with("disk:") || a.starts_with("vol:"), "got {a}");
+        assert!(
+            a.starts_with("disk:") || a.starts_with("disks:") || a.starts_with("vol:"),
+            "got {a}"
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn unix_grouping_uses_filesystem_identity_for_existing_and_future_paths() {
+    fn unix_scan_grouping_uses_the_observed_metadata_without_reopening_the_path() {
         use std::os::unix::fs::MetadataExt;
         let root = std::env::temp_dir();
-        let expected = format!("dev:{}", std::fs::metadata(&root).unwrap().dev());
-        assert_eq!(physical_disk_key(&root), expected);
+        let metadata = std::fs::metadata(&root).unwrap();
         let future = root
             .join(format!("emulebb-uncreated-{}", uuid::Uuid::new_v4()))
             .join("nested");
-        assert_eq!(physical_disk_key(&future), expected);
+        assert_eq!(
+            scanned_disk_keys(&future)(&metadata).as_ref(),
+            format!("dev:{}", metadata.dev())
+        );
+        assert_eq!(
+            scanned_disk_keys(&root)(&metadata).as_ref(),
+            native_volume_key(&root)
+        );
     }
 
     #[cfg(windows)]
@@ -301,12 +349,24 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn distinct_letters_on_one_disk_can_share_a_key() {
-        // C: is a fixed disk on the build host; its key must be a disk:N form
-        // when the IOCTL succeeds (the whole point of physical-disk grouping).
-        let key = physical_disk_key(&PathBuf::from("C:\\Windows"));
-        // Either we resolved the physical disk, or we degraded gracefully.
-        assert!(key == "disk:0" || key.starts_with("disk:") || key == "vol:C:");
+    fn windows_extent_key_lists_distinct_devices_and_rejects_partial_results() {
+        let mut reply = VolumeDiskExtents {
+            count: 4,
+            ..Default::default()
+        };
+        for (extent, disk) in reply.extents.iter_mut().zip([7, 2, 7, 3]) {
+            extent.DiskNumber = disk;
+        }
+        let complete = (std::mem::offset_of!(VolumeDiskExtents, extents)
+            + std::mem::size_of_val(&reply.extents[..4])) as u32;
+        assert_eq!(reply.disk_key(complete).as_deref(), Some("disks:2,3,7"));
+        assert_eq!(reply.disk_key(complete - 1), None);
+
+        let first = reply.extents[0];
+        reply.extents[..4].fill(first);
+        assert_eq!(reply.disk_key(complete).as_deref(), Some("disk:7"));
+        reply.count = reply.extents.len() as u32 + 1;
+        assert_eq!(reply.disk_key(complete), None);
     }
 
     #[cfg(windows)]

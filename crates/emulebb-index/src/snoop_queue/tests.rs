@@ -1,5 +1,5 @@
 use crate::SnoopEntry;
-use chrono::{TimeZone, Utc};
+use time::OffsetDateTime;
 
 use super::SnoopQueue;
 use crate::SnoopQueueConfig;
@@ -20,8 +20,8 @@ pub(super) fn queue() -> SnoopQueue {
     })
 }
 
-pub(super) fn ts(seconds: i64) -> chrono::DateTime<Utc> {
-    Utc.timestamp_opt(seconds, 0).single().unwrap()
+pub(super) fn ts(seconds: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(seconds).unwrap()
 }
 
 pub(super) fn keyword_entry(

@@ -7,7 +7,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, ServerInfo, VpnGuardConfig};
+use emulebb_core::{
+    AutomaticStartupRouteInterrupted, Ed2kNetworkConfig, EmulebbCore, NetworkStatus, ServerInfo,
+    VpnGuardConfig,
+};
+#[cfg(target_os = "android")]
+pub use emulebb_ed2k::disk_space::register_android_volume_lookup;
 use emulebb_ed2k::{
     NatConfig, config::Ed2kRuntimeConfig, detect_interfaces, ed2k_tcp::Ed2kSecureIdent,
     ipfilter::IpFilter,
@@ -57,6 +62,7 @@ pub use emulebb_core::{
 };
 
 const REGULAR_DIAGNOSTIC_SUMMARY_INTERVAL: Duration = Duration::from_secs(10);
+const P2P_ROUTE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const AUTO_CONNECT_POPULARITY_WAIT: Duration = Duration::from_secs(60);
 const AUTO_CONNECT_POPULARITY_POLL: Duration = Duration::from_millis(500);
 const AUTO_CONNECT_TARGET_VERIFY: Duration = Duration::from_secs(12);
@@ -598,7 +604,17 @@ async fn graceful_teardown(core: &Arc<EmulebbCore>) -> Result<()> {
     let admission = core.stop_persistence_admission();
     let monitor = core.stop_shared_directory_monitor().await;
     let result = teardown_sequence(
-        async { core.finish_kad_persistence().await },
+        async {
+            let upload = core
+                .finish_upload_wait_checkpoint()
+                .await
+                .context("failed to persist final upload wait observations");
+            let kad = core
+                .finish_kad_persistence()
+                .await
+                .context("failed to persist final Kad state");
+            upload.and(kad)
+        },
         async { core.disconnect_ed2k_after_persistence().await.map(|_| ()) },
         SHUTDOWN_TEARDOWN_TIMEOUT,
     )
@@ -611,7 +627,7 @@ async fn teardown_sequence(
     cleanup: impl std::future::Future<Output = Result<()>>,
     deadline: Duration,
 ) -> Result<()> {
-    let snapshot = snapshot.await.context("failed to persist final Kad state");
+    let snapshot = snapshot.await;
     let cleanup = match tokio::time::timeout(deadline, cleanup).await {
         Ok(result) => result,
         Err(_) => {
@@ -858,25 +874,11 @@ async fn run_inner(
         let connect_core = Arc::clone(&core);
         let mut connect_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
-                () = connect_core.wait_for_p2p_stop(initial_generation) => return,
-                () = connect_core.wait_for_vpn_guard_startup() => {}
-            }
             // Bootstrap waits for REST readiness and an admitted P2P route.
-            tokio::select! {
-                biased;
-                _ = connect_shutdown.wait_for(|stopping| *stopping) => return,
-                () = connect_core.wait_for_p2p_stop(initial_generation) => return,
-                () = async {
-                    if let Err(error) = discovery_bootstrap::seed_empty_discovery(&connect_core).await {
-                        warn!(%error, "server discovery initialization unavailable");
-                    }
-                    if let Err(error) = discovery_bootstrap::seed_pending_kad(&connect_core).await {
-                        warn!(%error, "Kad discovery initialization unavailable; retrying next launch");
-                    }
-                } => {}
+            if !discovery_bootstrap::initialize_discovery(
+                &connect_core, initial_generation, &mut connect_shutdown,
+            ).await {
+                return;
             }
             let settings = match connect_core.effective_settings().await {
                 Ok(settings) => settings,
@@ -886,18 +888,40 @@ async fn run_inner(
                 }
             };
             if !settings.network.auto_connect { return; }
-            match connect_core.auto_connect_ed2k(initial_generation).await {
+            let first = connect_core.auto_connect_ed2k(initial_generation).await;
+            let interrupted = first.as_ref().err().is_some_and(|error| {
+                error.is::<AutomaticStartupRouteInterrupted>()
+            });
+            let result = if interrupted {
+                info!("automatic ED2K/Kad startup waiting for route readmission");
+                let Some(result) = retry_automatic_after_route_loss(
+                    &connect_core,
+                    initial_generation,
+                    &mut connect_shutdown,
+                    || connect_core.retry_auto_connect_ed2k(initial_generation),
+                ).await else {
+                    return;
+                };
+                result
+            } else {
+                first
+            };
+            match result {
                 Ok(status) => {
                     info!(
                         connected = status.connected,
                         firewalled = status.firewalled.unwrap_or(false),
                         "automatic ED2K/Kad startup complete"
                     );
-                    tokio::select! {
-                        biased;
-                        _ = connect_shutdown.wait_for(|stopping| *stopping) => {}
-                        () = connect_core.wait_for_p2p_stop(initial_generation) => {}
-                        () = connect_to_most_popular_server(&connect_core) => {}
+                    // A manual runtime may have attached while the route was
+                    // absent. Only the original success owns popularity selection.
+                    if !interrupted {
+                        tokio::select! {
+                            biased;
+                            _ = connect_shutdown.wait_for(|stopping| *stopping) => {}
+                            () = connect_core.wait_for_p2p_stop(initial_generation) => {}
+                            () = connect_to_most_popular_server(&connect_core) => {}
+                        }
                     }
                 }
                 Err(error) => tracing::warn!(
@@ -929,6 +953,48 @@ async fn run_inner(
     let final_result = finalize_daemon(&core).await;
     let callback_result = shutdown_error.lock().unwrap().take().map_or(Ok(()), Err);
     run_result.and(callback_result).and(final_result)
+}
+
+async fn retry_automatic_after_route_loss<Fut>(
+    core: &EmulebbCore,
+    stop_generation: u64,
+    shutdown: &mut watch::Receiver<bool>,
+    mut connect: impl FnMut() -> Fut,
+) -> Option<Result<NetworkStatus>>
+where
+    Fut: std::future::Future<Output = Result<NetworkStatus>>,
+{
+    while wait_for_automatic_p2p_route(core, stop_generation, shutdown, P2P_ROUTE_RETRY_DELAY).await
+    {
+        // Await Core's NAT retirement barrier if this attach is revoked.
+        match connect().await {
+            Err(error) if error.is::<AutomaticStartupRouteInterrupted>() => {
+                tracing::debug!("automatic P2P attachment lost its route again");
+            }
+            result => return Some(result),
+        }
+    }
+    None
+}
+
+async fn wait_for_automatic_p2p_route(
+    core: &EmulebbCore,
+    stop_generation: u64,
+    shutdown: &mut watch::Receiver<bool>,
+    delay: Duration,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopping| *stopping) => false,
+        () = core.wait_for_p2p_stop(stop_generation) => false,
+        () = async {
+            if !delay.is_zero() {
+                // A socket can see a stale adapter before the monitor refreshes its inventory.
+                tokio::time::sleep(delay).await;
+            }
+            core.wait_for_vpn_guard_startup().await;
+        } => true,
+    }
 }
 
 async fn connect_to_most_popular_server(core: &EmulebbCore) {

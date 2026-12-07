@@ -166,7 +166,7 @@ pub(super) fn leaf_schema<T: SettingType>(rule: Rule) -> Value {
             let (min, max) = rule.list_bounds().expect("list rule has bounds");
             let items = match rule {
                 Rule::DnsServers => {
-                    json!({"type":"string","description":"Unicast IPv4 socket address with a nonzero port."})
+                    json!({"type":"string","description":"Non-loopback unicast IPv4 socket address with a nonzero port."})
                 }
                 Rule::NatBackends => {
                     json!({"type":"string","enum":NatBackend::ALL})

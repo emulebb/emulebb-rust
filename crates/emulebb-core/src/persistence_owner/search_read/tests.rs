@@ -83,7 +83,13 @@ async fn search_pages_and_selected_reads_retain_their_individual_byte_charges() 
     assert_eq!(usage(&owner), (0, 512 * 1024));
     drop(result);
     let observations = owner
-        .search_result_observations_page(session, claim, 0, 1)
+        .search_result_observations_page(
+            session,
+            claim,
+            0,
+            1,
+            MetadataSearchObservationScope::Membership,
+        )
         .await
         .unwrap();
     assert_eq!(observations.value().as_ref().unwrap().items.len(), 1);
@@ -135,6 +141,49 @@ async fn search_page_admission_bounds_and_retained_replies_share_the_existing_bu
 }
 
 #[tokio::test]
+async fn search_json_admits_exact_output_and_charges_every_body_clone() {
+    let (_store, _state, owner, publication, _events) = search_fixture().await;
+    let session = publication.search_id.parse().unwrap();
+    let reply = owner.search_header(session).await.unwrap();
+    let input_bytes = usage(&owner).1;
+    let text = "\0".repeat(1024);
+    let wire_bytes = text.len() * 6 + 2;
+
+    let pressure = reply
+        .lease
+        .reserve_output(reply.lease.output_limit() - wire_bytes + 1)
+        .unwrap();
+    let pressured_bytes = usage(&owner).1;
+    assert!(matches!(
+        reply.serialize_json_ref(&text),
+        Err(PersistenceError::Busy)
+    ));
+    assert_eq!(usage(&owner), (0, pressured_bytes));
+    drop(pressure);
+
+    let too_large = "\0".repeat(reply.lease.output_limit() / 6 + 1);
+    assert!(matches!(
+        reply.serialize_json_ref(&too_large),
+        Err(PersistenceError::TooLarge)
+    ));
+    assert_eq!(usage(&owner), (0, input_bytes));
+
+    let body = reply.serialize_json_ref(&text).unwrap();
+    assert_eq!(body.len(), wire_bytes);
+    assert_eq!(&body[..7], br#""\u0000"#);
+    assert_eq!(usage(&owner), (0, input_bytes + wire_bytes));
+    let clone = body.clone();
+    let slice = clone.slice(0..7);
+    drop(reply);
+    drop(body);
+    drop(clone);
+    assert_eq!(usage(&owner), (0, wire_bytes));
+    drop(slice);
+    assert_eq!(usage(&owner), (0, 0));
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_read_failure_does_not_fault_or_replay_the_persistence_owner() {
     let uri = format!(
         "file:search-read-failure-{}?mode=memory&cache=shared",
@@ -182,7 +231,10 @@ async fn sorted_pages_release_anchor_preparation_and_retain_only_the_page_charge
         limit: 1,
     };
     let page = owner.search_results_page(query).await.unwrap();
-    assert_eq!(page.value().as_ref().unwrap().items.len(), 1);
+    let MetadataSortedSearchResults::Page(data) = page.value() else {
+        panic!("expected a results page");
+    };
+    assert_eq!(data.items.len(), 1);
     assert_eq!(usage(&owner), (0, 1024 * 1024));
     drop(page);
     assert_eq!(usage(&owner), (0, 0));

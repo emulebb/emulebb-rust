@@ -8,23 +8,23 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::Utc;
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{
-    JobToken, MetadataDownloadPeerDelta, MetadataDownloadSourceRoute, MetadataLocalShareEntry,
-    MetadataSharedFilePage, MetadataSharedFileQuery, MetadataVerifiedLocalContent,
-    NativeFileFingerprint,
+    DownloadDiscoverySource, JobToken, MetadataDownloadPeerDelta, MetadataDownloadSourceRoute,
+    MetadataLocalShareEntry, MetadataSharedFilePage, MetadataSharedFileQuery,
+    MetadataVerifiedLocalContent, NativeFileFingerprint,
 };
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::ed2k_server::Ed2kFoundSource;
 use crate::{long_path::long_path, normalize_ed2k_file_name};
 
 use super::hashset::{decode_aich_hash_hex, validate_aich_hashset};
-use super::store::ServingView;
+use super::store::{ScopedLockGuard, ServingView};
 use super::{
     Ed2kAichHashset, Ed2kAichRootOrigin, Ed2kSharedEntry, Ed2kSourceHint, Ed2kTransferJob,
-    Ed2kTransferRuntime,
+    Ed2kTransferRuntime, ResidentManifest, RetainedRead,
 };
 
 const FILE_REQUEST_ELIGIBILITY_BACKOFF: [Duration; 3] = [
@@ -32,6 +32,16 @@ const FILE_REQUEST_ELIGIBILITY_BACKOFF: [Duration; 3] = [
     Duration::from_millis(30),
     Duration::from_millis(90),
 ];
+
+/// Keeps the selected execution current through the caller's cache update and
+/// notification. Stop and Remove serialize on the same content lock.
+pub struct DownloadExecutionProjection {
+    pub job: RetainedRead<emulebb_metadata::DownloadJobRecord>,
+    pub manifest: ResidentManifest,
+    _category: tokio::sync::OwnedRwLockReadGuard<()>,
+    _content: ScopedLockGuard<String>,
+    _io: ScopedLockGuard<emulebb_metadata::JobId>,
+}
 
 impl Ed2kTransferRuntime {
     /// Run a path-free peer browse fold on the blocking SQLite worker. The
@@ -228,7 +238,7 @@ impl Ed2kTransferRuntime {
             reporter_endpoint: reporter_endpoint.map(str::to_owned),
             raw_name: raw_name.to_owned(),
             normalized_name,
-            observed_at_s: Utc::now().timestamp(),
+            observed_at_s: OffsetDateTime::now_utc().unix_timestamp(),
         };
         self.apply_peer_delta(
             token,
@@ -455,6 +465,7 @@ impl Ed2kTransferRuntime {
         &self,
         token: JobToken,
         source: &Ed2kFoundSource,
+        discovery_source: Option<DownloadDiscoverySource>,
     ) -> Result<()> {
         if source.tcp_port == 0 {
             return Ok(());
@@ -490,18 +501,15 @@ impl Ed2kTransferRuntime {
             file_comment: String::new(),
             file_rating: 0,
         };
-        if let Some(route) = route {
-            self.apply_peer_delta(
-                token,
-                MetadataDownloadPeerDelta::RoutedSource {
-                    source: source_to_metadata(source),
-                    route,
-                },
-            )
-            .await?;
-        } else {
-            self.remember_source(token, source).await?;
-        }
+        self.apply_peer_delta(
+            token,
+            MetadataDownloadPeerDelta::DiscoveredSource {
+                source: source_to_metadata(source),
+                route,
+                discovery_source,
+            },
+        )
+        .await?;
         Ok(())
     }
 
@@ -516,8 +524,8 @@ impl Ed2kTransferRuntime {
         available_parts: Vec<bool>,
         observed_at: std::time::Instant,
     ) -> Result<()> {
-        let age = chrono::TimeDelta::from_std(observed_at.elapsed())?;
-        let observed_at_s = (chrono::Utc::now() - age).timestamp().max(0);
+        let age = time::SignedDuration::try_from(observed_at.elapsed())?;
+        let observed_at_s = (OffsetDateTime::now_utc() - age).unix_timestamp().max(0);
         self.apply_peer_delta(
             token,
             emulebb_metadata::MetadataDownloadPeerDelta::Availability {
@@ -551,19 +559,14 @@ impl Ed2kTransferRuntime {
         Ok(())
     }
 
-    pub async fn remove_source(&self, token: JobToken, client_id: &str) -> Result<bool> {
-        let (endpoint, user_hash) = if let Ok(hash) = client_id.parse::<Ed2kHash>() {
-            (None, Some(hash.0))
-        } else {
-            let address = client_id.parse::<std::net::SocketAddrV4>()?;
-            (Some((*address.ip(), address.port())), None)
-        };
+    pub async fn remove_source(
+        &self,
+        token: JobToken,
+        id: emulebb_metadata::DownloadSourceId,
+    ) -> Result<bool> {
         self.apply_peer_delta(
             token,
-            emulebb_metadata::MetadataDownloadPeerDelta::RemoveSource {
-                endpoint,
-                user_hash,
-            },
+            emulebb_metadata::MetadataDownloadPeerDelta::RemoveSourceById(id),
         )
         .await
     }
@@ -981,6 +984,61 @@ impl Ed2kTransferRuntime {
             return Ok(None);
         }
         self.load_aich_manifest_unlocked(token).await.map(Some)
+    }
+
+    pub async fn download_execution_projection(
+        &self,
+        token: JobToken,
+        hash: Ed2kHash,
+    ) -> Result<Option<DownloadExecutionProjection>> {
+        let io = self.lock_manifest(token).await;
+        let hash = hash.to_string();
+        let content = self.lock_content(&hash).await;
+        let category = self.lock_category_publication().await;
+        let Some(job) = self.current_started_download(token, &hash).await? else {
+            return Ok(None);
+        };
+        let Some(manifest) = self.load_manifest_optional_unlocked(token).await? else {
+            return Ok(None);
+        };
+        Ok(Some(DownloadExecutionProjection {
+            job,
+            manifest,
+            _category: category,
+            _content: content,
+            _io: io,
+        }))
+    }
+
+    /// Publish a short runtime-only change while the exact durable generation
+    /// is still started. Do slow work before entering this content lock.
+    pub async fn with_current_started_download<R>(
+        &self,
+        token: JobToken,
+        hash: Ed2kHash,
+        publish: impl FnOnce() -> R + Send,
+    ) -> Result<Option<R>> {
+        let hash = hash.to_string();
+        let _content = self.lock_content(&hash).await;
+        Ok(self
+            .current_started_download(token, &hash)
+            .await?
+            .map(|_| publish()))
+    }
+
+    async fn current_started_download(
+        &self,
+        token: JobToken,
+        hash: &str,
+    ) -> Result<Option<RetainedRead<emulebb_metadata::DownloadJobRecord>>> {
+        Ok(self.download_job(token.job_id).await?.filter(|job| {
+            job.token == token
+                && job.file_hash == hash
+                && job.intent == emulebb_metadata::DownloadIntent::Started
+                && job.removed_at_s.is_none()
+                && job.finalized_at_s.is_none()
+                && job.storage_failure.is_none()
+        }))
     }
 
     /// A content-only incoming protocol request resolves the sole current job

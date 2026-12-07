@@ -87,6 +87,7 @@ pub(crate) enum CategoryCommand {
     Delete {
         id: i64,
         sharing: CategorySharingContext,
+        download_events: Arc<crate::download_events::DownloadEvents>,
     },
     PatchRootWatch {
         id: i64,
@@ -129,7 +130,10 @@ pub(super) enum CategoryWrite {
             emulebb_metadata::DownloadPatchError,
         >,
     ),
-    Category(Option<MetadataCategory>),
+    Category {
+        category: Option<MetadataCategory>,
+        affected_downloads: bool,
+    },
     RootPage(Vec<(i64, [u8; 16])>),
     Copy(Option<emulebb_metadata::MetadataSharedCopyCandidate>),
     Marked(bool),
@@ -194,12 +198,16 @@ pub(super) fn execute(
                 &value.comment,
                 &incoming,
             )
-            .map(|v| CategoryWrite::Category(Some(v))),
+            .map(|category| CategoryWrite::Category {
+                category: Some(category),
+                affected_downloads: false,
+            }),
         CategoryDbCommand::Update(value, incoming) => {
             let value = metadata(&value);
-            Ok(CategoryWrite::Category(
-                store.update_category(&value, &incoming)?.then_some(value),
-            ))
+            Ok(CategoryWrite::Category {
+                category: store.update_category(&value, &incoming)?.then_some(value),
+                affected_downloads: false,
+            })
         }
         CategoryDbCommand::Delete(value, incoming, publication) => {
             let publication = publication.prepare().map_err(|error| {
@@ -213,13 +221,16 @@ pub(super) fn execute(
                     _ => PersistenceError::Worker,
                 }
             })?;
-            let changed = store.delete_category(value.id, &incoming)?;
-            if changed {
+            let deletion = store.delete_category(value.id, &incoming)?;
+            if deletion.deleted {
                 publication
                     .publish()
                     .map_err(|_| PersistenceError::CommittedPublicationFailed)?;
             }
-            Ok(CategoryWrite::Category(changed.then(|| metadata(&value))))
+            Ok(CategoryWrite::Category {
+                category: deletion.deleted.then(|| metadata(&value)),
+                affected_downloads: deletion.affected_downloads,
+            })
         }
         CategoryDbCommand::RootPage { root, after } => match root {
             RootMembershipScope::Path(path) => store.category_root_hash_page(&path, after, 128),
@@ -583,8 +594,14 @@ pub(super) async fn process(
         }
         CategoryCommand::PatchDownload(_) | CategoryCommand::CreateDownload(_) => None,
     };
+    let download_events = match &command {
+        CategoryCommand::Delete {
+            download_events, ..
+        } => Some(Arc::clone(download_events)),
+        _ => None,
+    };
     let mut publication = match &command {
-        CategoryCommand::Delete { id, sharing } => {
+        CategoryCommand::Delete { id, sharing, .. } => {
             Some(sharing.runtime.prepare_category_removal(*id).await)
         }
         _ => None,
@@ -729,13 +746,16 @@ pub(super) async fn process(
         response,
     })
     .map_err(|_| PersistenceError::Worker)?;
-    let DbResponse::Category(CategoryWrite::Category(value)) = receive
+    let DbResponse::Category(CategoryWrite::Category {
+        category,
+        affected_downloads,
+    }) = receive
         .await
         .map_err(|_| PersistenceError::CommitUnknown)??
     else {
         return Err(PersistenceError::Worker);
     };
-    let Some(value) = value else {
+    let Some(value) = category else {
         return Ok(Response::Category(Ok(None)));
     };
     let category = profile_state::category_from_metadata(value);
@@ -759,6 +779,9 @@ pub(super) async fn process(
     drop(state);
     let clean_epoch = root_mutation.and_then(|mutation| mutation.finish());
     drop(_category_fence);
+    if affected_downloads && let Some(events) = download_events {
+        events.bulk_changed();
+    }
     if let Some(sharing) = sharing
         && root_changed
     {

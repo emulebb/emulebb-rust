@@ -32,9 +32,13 @@ fn candidate(sources: u32) -> MetadataSearchResultFields {
 fn fields_select_independent_winners_without_losing_absent_values() {
     let store = MetadataStore::in_memory().unwrap();
     let id = store.create_search(&sample_search()).unwrap();
+    assert_eq!(cast(&store, id, vec![candidate(3)]).rating, None);
+    let mut zero = candidate(3);
+    zero.rating = Some(0);
+    assert_eq!(cast(&store, id, vec![zero]).rating, Some(0));
     let mut artist = candidate(3);
     artist.media_artist = "Sample Artist".into();
-    artist.rating = 4;
+    artist.rating = Some(4);
     let mut codec = candidate(8);
     codec.media_codec = "flac".into();
     codec.complete = true;
@@ -48,7 +52,7 @@ fn fields_select_independent_winners_without_losing_absent_values() {
         (result.media_length_seconds, result.media_bitrate_kbps),
         (120, 320)
     );
-    assert_eq!(result.rating, 4);
+    assert_eq!(result.rating, Some(4));
     assert!(result.complete);
     assert_eq!(cast(&store, id, vec![candidate(100)]), result);
 }

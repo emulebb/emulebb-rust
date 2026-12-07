@@ -54,6 +54,7 @@ pub(super) enum PathMutation<'a> {
         relative: &'a std::path::Path,
         fingerprint: &'a emulebb_metadata::NativeFileFingerprint,
         observed_root: Option<u64>,
+        ignore_revision: u64,
     },
 }
 
@@ -68,6 +69,7 @@ enum OwnedPathMutation {
         relative: std::path::PathBuf,
         fingerprint: emulebb_metadata::NativeFileFingerprint,
         observed_root: Option<u64>,
+        ignore_revision: u64,
     },
 }
 
@@ -122,6 +124,7 @@ pub(super) struct LocalMutationRegistry {
     pub(super) residents: Arc<super::resident::ResidentControl>,
     state: Mutex<State>,
     join_gate: tokio::sync::Mutex<()>,
+    status_read_waiter: tokio::sync::Mutex<()>,
     preparation: Arc<std::sync::atomic::AtomicBool>,
     cleanup: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -144,6 +147,7 @@ impl LocalMutationRegistry {
             ))),
             state: Mutex::new(state),
             join_gate: Default::default(),
+            status_read_waiter: Default::default(),
             preparation: Default::default(),
             cleanup: Default::default(),
         }
@@ -427,6 +431,42 @@ impl LocalMutationRegistry {
         }
     }
 
+    pub(super) fn check_commit_state(&self) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
+        Self::reap(&mut state);
+        ensure!(!state.faulted, LocalMutationError::Unknown);
+        Ok(())
+    }
+
+    pub(super) fn record_publication_failure(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.publication_failed = true;
+        }
+    }
+
+    pub(super) fn record_uncertain_commit(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.faulted = true;
+        }
+    }
+
+    /// Track manifest publication in the same admission and drain as other
+    /// mutations. Its existing resident reservation owns its manifest backing.
+    pub(super) fn submit_manifest_publication<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<oneshot::Receiver<Result<T>>> {
+        let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
+        Self::reap(&mut state);
+        let lease = Self::reserve_task(&mut state, 0, false, false, false)?;
+        let (sender, receipt) = oneshot::channel();
+        Self::spawn_unit_reply(&mut state, lease, sender, move |_| {
+            // The worker records commit faults before releasing its content fence.
+            (work(), 0)
+        });
+        Ok(receipt)
+    }
+
     /// Admit a typed path mutation before cloning its owner-held payload.
     pub(super) fn submit_path_mutation(
         &self,
@@ -501,12 +541,14 @@ impl LocalMutationRegistry {
                 relative,
                 fingerprint,
                 observed_root,
+                ignore_revision,
             } => OwnedPathMutation::Admit {
                 root: root.to_path_buf(),
                 path: path.to_path_buf(),
                 relative: relative.to_path_buf(),
                 fingerprint: fingerprint.clone(),
                 observed_root,
+                ignore_revision,
             },
         };
         let (response, receive) = oneshot::channel();
@@ -538,6 +580,7 @@ impl LocalMutationRegistry {
                         relative,
                         fingerprint,
                         observed_root,
+                        ignore_revision,
                     } => {
                         let admission = metadata.admit_shared_path_with_projection(
                             &root,
@@ -546,6 +589,7 @@ impl LocalMutationRegistry {
                             &fingerprint,
                             &hash,
                             observed_root.map(|expected| (root_epoch.as_ref(), expected)),
+                            ignore_revision,
                         );
                         let admission = match admission {
                             Err(error) if error.is::<emulebb_metadata::ObservedRootChanged>() => {
@@ -597,7 +641,12 @@ impl LocalMutationRegistry {
                             tracing::error!(%error, "local mutation committed but publication failed");
                             Err(LocalMutationError::Committed.into())
                         }
-                        Err(error) if error.is::<LocalMutationError>() => Err(error),
+                        Err(error)
+                            if error.is::<LocalMutationError>()
+                                || error.is::<emulebb_metadata::SharedIgnorePolicyChanged>() =>
+                        {
+                            Err(error)
+                        }
                         Err(error) => {
                             tracing::warn!(%error, "local mutation failed before commit");
                             Err(LocalMutationError::Storage.into())

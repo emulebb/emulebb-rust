@@ -5,16 +5,16 @@ use std::{
 };
 
 use emulebb_ed2k::config::Ed2kRuntimeConfig;
-use emulebb_ed2k::ed2k_server::Ed2kFoundSource;
+use emulebb_ed2k::ed2k_server::{Ed2kFoundSource, Ed2kFoundSourceKey};
 use emulebb_kad_dht::SourceResult;
 use emulebb_kad_proto::Ed2kHash;
 
 use super::{
-    ED2K_DIRECT_CALLBACK_COOLDOWN, ED2K_SERVER_CALLBACK_COOLDOWN,
+    ED2K_DIRECT_CALLBACK_COOLDOWN, ED2K_SERVER_CALLBACK_COOLDOWN, admit_kad_download_source,
     cancel_ed2k_direct_callback_request, cancel_ed2k_server_callback_request,
     claim_ed2k_direct_callback_request, claim_ed2k_server_callback_request,
     commit_ed2k_direct_callback_request, commit_ed2k_server_callback_request,
-    configured_server_attempts, ed2k_server_callback_permitted,
+    configured_server_attempts, direct_download_candidate_sources, ed2k_server_callback_permitted,
     global_udp_source_batch_server_attempts, kad_source_result_to_ed2k_found_source,
     merge_download_sources,
 };
@@ -67,11 +67,234 @@ fn kad_source_type_6_maps_to_direct_callback_only_and_gates_on_crypt_bit() {
 }
 
 #[test]
-fn kad_source_type_2_is_dropped() {
-    // Oracle: "Don't use this type... Some clients will process it wrong."
-    let mut result = kad_source(4672);
-    result.source_type = 2;
-    assert!(kad_source_result_to_ed2k_found_source(result).is_none());
+fn kad_source_route_types_exclude_missing_and_reserved_values() {
+    for source_type in [0, 2, 7, u8::MAX] {
+        let mut result = kad_source(4672);
+        result.source_type = source_type;
+        assert!(
+            kad_source_result_to_ed2k_found_source(result).is_none(),
+            "type {source_type}"
+        );
+    }
+
+    for source_type in [1, 4] {
+        let mut result = kad_source(4672);
+        result.source_type = source_type;
+        let source = kad_source_result_to_ed2k_found_source(result).unwrap();
+        assert!(source.is_direct_dialable(), "type {source_type}");
+    }
+
+    for source_type in [3, 5] {
+        let mut result = kad_source(4672);
+        result.source_type = source_type;
+        result.buddy_id = Some([0x33; 16]);
+        result.buddy_ip = Some(Ipv4Addr::new(198, 51, 100, 45));
+        result.buddy_port = 4673;
+        let source = kad_source_result_to_ed2k_found_source(result).unwrap();
+        assert!(!source.is_direct_dialable(), "type {source_type}");
+        assert!(source.has_kad_buddy_reask_target(), "type {source_type}");
+    }
+}
+
+#[test]
+fn active_kad_source_selection_admits_usable_same_endpoint_observation_in_both_orders() {
+    let usable = kad_source(4672);
+    let mut independent = usable.clone();
+    independent.ip = Ipv4Addr::new(198, 51, 100, 45);
+    let mut unsupported = usable.clone();
+    unsupported.source_type = 2;
+    let mut crypt_required_without_identity = usable.clone();
+    crypt_required_without_identity.obfuscation_options = Some(0x07);
+    crypt_required_without_identity.source_id = Ed2kHash::from_bytes([0; 16]);
+
+    for unusable in [&unsupported, &crypt_required_without_identity] {
+        for observations in [
+            [unusable, &usable, &independent],
+            [&usable, unusable, &independent],
+        ] {
+            let mut sources = Vec::new();
+            for result in observations {
+                admit_kad_download_source(&mut sources, result.clone());
+            }
+            let candidates = direct_download_candidate_sources(&sources, &Default::default());
+            assert_eq!(candidates, sources);
+            assert_eq!(candidates.len(), 2);
+            assert_eq!(candidates[0].ip, usable.ip);
+            assert_eq!(candidates[0].user_hash, Some(usable.source_id.0));
+            assert_eq!(
+                candidates[0].obfuscation_options,
+                usable.obfuscation_options
+            );
+            assert_eq!(candidates[1].ip, independent.ip);
+        }
+    }
+
+    let mut sources = Vec::new();
+    admit_kad_download_source(&mut sources, unsupported);
+    admit_kad_download_source(&mut sources, crypt_required_without_identity);
+    assert!(sources.is_empty());
+}
+
+#[test]
+fn active_kad_source_selection_preserves_buddy_and_direct_udp_callback_routes() {
+    let buddy_reask = anonymous_kad_buddy_source(4672);
+    let mut findsource = buddy_reask.clone();
+    findsource.source_id = Ed2kHash::from_bytes([0x53; 16]);
+    findsource.buddy_ip = None;
+    findsource.buddy_port = 0;
+    let mut direct_callback = kad_source(4672);
+    direct_callback.source_type = 6;
+    direct_callback.obfuscation_options = Some(0x0b);
+    let mut anonymous_callback = direct_callback.clone();
+    anonymous_callback.source_id = Ed2kHash::from_bytes([0; 16]);
+
+    let mut sources = Vec::new();
+    for source in [anonymous_callback, buddy_reask, findsource, direct_callback] {
+        admit_kad_download_source(&mut sources, source);
+    }
+    assert_eq!(sources.len(), 3);
+    assert!(sources[0].has_kad_buddy_reask_target());
+    assert!(crate::kad_callback_initiator::kad_callback_key(&sources[1]).is_some());
+    assert!(sources[1].buddy_endpoint.is_none());
+    assert!(sources[2].is_direct_callback_source());
+}
+
+#[test]
+fn kad_source_entry_hash_is_optional_for_every_supported_route_type() {
+    let mut marker_only = [0; 16];
+    marker_only[5] = 14;
+    marker_only[14] = 111;
+    let real_hash = [0x32; 16];
+    let buddy_ip = Ipv4Addr::new(198, 51, 100, 45);
+    let buddy_id = [0x33; 16];
+
+    for source_type in [1, 3, 4, 5, 6] {
+        for (entry_hash, expected_hash) in [
+            (real_hash, Some(real_hash)),
+            ([0; 16], None),
+            (marker_only, None),
+        ] {
+            let mut result = kad_source(4672);
+            result.source_type = source_type;
+            result.source_id = Ed2kHash::from_bytes(entry_hash);
+            let buddy_relay = matches!(source_type, 3 | 5);
+            let direct_callback = source_type == 6;
+            let direct_tcp = matches!(source_type, 1 | 4);
+            result.obfuscation_options = Some(if direct_callback { 0x0b } else { 0x07 });
+            if buddy_relay {
+                result.buddy_id = Some(buddy_id);
+                result.buddy_ip = Some(buddy_ip);
+                result.buddy_port = 4673;
+            }
+
+            let source = kad_source_result_to_ed2k_found_source(result.clone()).expect("mapped");
+            assert_eq!(source.user_hash, expected_hash, "type {source_type}");
+            assert_eq!(source.file_hash, result.file_hash);
+            assert_eq!(source.ip, result.ip);
+            assert_eq!(source.tcp_port, result.tcp_port);
+            assert_eq!(source.source_udp_port, Some(4672));
+            assert_eq!(source.obfuscation_options, result.obfuscation_options);
+            assert_eq!(source.source_server, None);
+            assert_eq!(source.low_id, !direct_tcp);
+            assert_eq!(
+                source.is_direct_dialable(),
+                direct_tcp && expected_hash.is_some()
+            );
+            if direct_tcp {
+                // Without required crypt, the same endpoint can be dialed anonymously.
+                let mut result = result.clone();
+                result.obfuscation_options = Some(0x03);
+                let source = kad_source_result_to_ed2k_found_source(result).expect("mapped");
+                assert!(source.is_direct_dialable());
+            }
+            assert_eq!(source.has_kad_buddy_reask_target(), buddy_relay);
+            assert_eq!(source.buddy_id, buddy_relay.then_some(buddy_id));
+            assert_eq!(
+                source.buddy_endpoint,
+                buddy_relay.then_some((buddy_ip, 4673))
+            );
+            // The route remains discoverable. The sender requires source.user_hash.
+            assert_eq!(source.is_direct_callback_source(), direct_callback);
+            if !direct_tcp {
+                let expected_key = match expected_hash {
+                    Some(user_hash) => Ed2kFoundSourceKey::HashedLowId { user_hash },
+                    None if buddy_relay => Ed2kFoundSourceKey::AnonymousKadBuddy {
+                        reply_endpoint: (result.ip, 4672),
+                    },
+                    None => Ed2kFoundSourceKey::UnscopedLowId {
+                        client_id: u32::from(result.ip),
+                        tcp_port: result.tcp_port,
+                    },
+                };
+                assert_eq!(source.identity_key(), expected_key);
+            }
+        }
+    }
+}
+
+fn anonymous_kad_buddy_source(udp_port: u16) -> SourceResult {
+    let mut result = kad_source(udp_port);
+    result.source_id = Ed2kHash::from_bytes([0; 16]);
+    result.source_type = 3;
+    result.buddy_id = Some([0x33; 16]);
+    result.buddy_ip = Some(Ipv4Addr::new(198, 51, 100, 45));
+    result.buddy_port = 4673;
+    result
+}
+
+#[test]
+fn anonymous_kad_buddy_and_direct_callback_offers_stay_separate_in_both_orders() {
+    let buddy = kad_source_result_to_ed2k_found_source(anonymous_kad_buddy_source(4682)).unwrap();
+    let mut direct = kad_source(4672);
+    direct.source_id = Ed2kHash::from_bytes([0; 16]);
+    direct.source_type = 6;
+    direct.obfuscation_options = Some(0x0b);
+    let direct = kad_source_result_to_ed2k_found_source(direct).unwrap();
+
+    for (first, second) in [(&direct, &buddy), (&buddy, &direct)] {
+        let mut sources = vec![first.clone()];
+        merge_download_sources(&mut sources, vec![second.clone()]);
+        assert_eq!(sources, [first.clone(), second.clone()]);
+    }
+}
+
+#[test]
+fn anonymous_kad_buddy_offers_share_only_the_same_reply_endpoint() {
+    let first = kad_source_result_to_ed2k_found_source(anonymous_kad_buddy_source(4672)).unwrap();
+    let mut alias = anonymous_kad_buddy_source(4672);
+    alias.source_type = 5;
+    alias.tcp_port = 4692;
+    alias.obfuscation_options = None;
+    alias.buddy_id = Some([0x44; 16]);
+    alias.buddy_ip = Some(Ipv4Addr::new(198, 51, 100, 46));
+    alias.buddy_port = 4674;
+    let same_port = kad_source_result_to_ed2k_found_source(alias.clone()).unwrap();
+    alias.udp_port = 4682;
+    alias.tcp_port = first.tcp_port;
+    let different_port = kad_source_result_to_ed2k_found_source(alias).unwrap();
+
+    for (first, alias) in [(&first, &same_port), (&same_port, &first)] {
+        let mut sources = vec![first.clone()];
+        merge_download_sources(&mut sources, vec![alias.clone(), different_port.clone()]);
+        assert_eq!(sources, [first.clone(), different_port.clone()]);
+    }
+}
+
+#[test]
+fn incomplete_anonymous_kad_buddy_offers_do_not_form_a_new_route() {
+    let mut id_only = anonymous_kad_buddy_source(4672);
+    id_only.buddy_ip = None;
+    let mut endpoint_only = anonymous_kad_buddy_source(4682);
+    endpoint_only.buddy_id = None;
+    let id_only = kad_source_result_to_ed2k_found_source(id_only).unwrap();
+    let endpoint_only = kad_source_result_to_ed2k_found_source(endpoint_only).unwrap();
+
+    for (first, second) in [(&id_only, &endpoint_only), (&endpoint_only, &id_only)] {
+        let mut sources = vec![first.clone()];
+        merge_download_sources(&mut sources, vec![second.clone()]);
+        assert_eq!(sources, [first.clone()]);
+        assert!(!sources[0].has_kad_buddy_reask_target());
+    }
 }
 
 #[test]

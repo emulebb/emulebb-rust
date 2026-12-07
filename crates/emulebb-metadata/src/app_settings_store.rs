@@ -1,13 +1,27 @@
 //! Typed custom overrides and checked saved-revision CAS.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use emulebb_settings::product::{SavedSettings, SettingsEdit, SettingsRevision};
 use rusqlite::{Connection, TransactionBehavior, params};
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataAppSettings {
     pub revision: SettingsRevision,
     pub saved: SavedSettings,
+}
+
+/// A validated edit and its exact persisted bytes, bound to its source store.
+pub struct PreparedAppSettings {
+    store: crate::MetadataStore,
+    expected: SettingsRevision,
+    snapshot: MetadataAppSettings,
+    document: String,
+}
+
+impl PreparedAppSettings {
+    pub fn snapshot(&self) -> &MetadataAppSettings {
+        &self.snapshot
+    }
 }
 
 #[derive(Debug)]
@@ -78,41 +92,69 @@ impl crate::MetadataStore {
         expected: SettingsRevision,
         edit: &SettingsEdit,
     ) -> Result<MetadataAppSettings> {
-        self.write_app_settings(Some(expected), edit)
+        let prepared = self.prepare_app_settings(expected, edit)?;
+        self.commit_app_settings(&prepared)?;
+        Ok(prepared.snapshot)
+    }
+
+    /// Capture the candidate before runtime application and reply preflight.
+    pub fn prepare_app_settings(
+        &self,
+        expected: SettingsRevision,
+        edit: &SettingsEdit,
+    ) -> Result<PreparedAppSettings> {
+        self.prepare_app_settings_edit(Some(expected), edit)
     }
 
     /// Offline callers must already own the stopped profile's exclusive lease.
     /// The caller supplies no CAS token; concurrent external changes still fail
     /// explicitly rather than triggering a hidden read/modify/write retry.
     pub fn edit_app_settings(&self, edit: &SettingsEdit) -> Result<MetadataAppSettings> {
-        self.write_app_settings(None, edit)
+        let prepared = self.prepare_app_settings_edit(None, edit)?;
+        self.commit_app_settings(&prepared)?;
+        Ok(prepared.snapshot)
     }
 
-    fn write_app_settings(
+    fn prepare_app_settings_edit(
         &self,
         expected: Option<SettingsRevision>,
         edit: &SettingsEdit,
-    ) -> Result<MetadataAppSettings> {
-        let mut conn = self.connection()?;
+    ) -> Result<PreparedAppSettings> {
         // The overrides must be typed, but the current resolved
         // values need not already validate: an explicit edit can restore them.
-        let current = read_document(&conn)?;
+        let current = read_document(&*self.connection()?)?;
         if expected.is_some_and(|expected| expected != current.revision) {
             return Err(MetadataSettingsWriteError::Conflict {
                 actual: current.revision,
             }
             .into());
         }
-        // WHY: validation and exact serialization finish before acquiring the
-        // write transaction. A second connection can advance meanwhile, so the
-        // UPDATE must still CAS the captured revision inside that transaction.
         let saved = current.saved.edited(edit)?;
         let document = String::from_utf8(saved.to_overrides_json_bytes()?)?;
         let revision = current.revision.checked_next()?;
+        Ok(PreparedAppSettings {
+            store: self.clone(),
+            expected: current.revision,
+            snapshot: MetadataAppSettings { revision, saved },
+            document,
+        })
+    }
+
+    /// Commit the preflighted bytes only while their source revision still matches.
+    pub fn commit_app_settings(&self, prepared: &PreparedAppSettings) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&self.conn, &prepared.store.conn),
+            "prepared settings belong to a different metadata store"
+        );
+        let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE app_settings SET revision=?2,overrides_json=?3 WHERE id=1 AND revision=?1",
-            params![current.revision.get(), revision.get(), document],
+            params![
+                prepared.expected.get(),
+                prepared.snapshot.revision.get(),
+                prepared.document
+            ],
         )?;
         if changed == 0 {
             let actual = SettingsRevision::from_i64(tx.query_row(
@@ -126,7 +168,7 @@ impl crate::MetadataStore {
         // place. The runtime owner will handle this typed uncertainty explicitly.
         tx.commit()
             .map_err(MetadataSettingsWriteError::CommitUncertain)?;
-        Ok(MetadataAppSettings { revision, saved })
+        Ok(())
     }
 }
 

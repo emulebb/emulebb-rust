@@ -198,6 +198,83 @@ async fn tag_bulk_actions_report_ordered_hash_outcomes_without_affecting_jobs() 
 }
 
 #[tokio::test]
+async fn tag_commit_faults_report_uncertainty_and_keep_other_batch_outcomes() {
+    let root = unique_test_dir("tag-commit-faults");
+    let database = root.join("catalog.sqlite");
+    let core =
+        Arc::new(EmulebbCore::new("test", FileIndex::open(&database).unwrap(), &root).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let first = known_library_hash(&app, 1).await;
+    let second = known_library_hash(&app, 2).await;
+    let third = known_library_hash(&app, 3).await;
+    let (status, _) = request(
+        &app,
+        "POST",
+        "/api/v1/library/tags",
+        Some(json!({"name":"Rotate"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sql = rusqlite::Connection::open(database).unwrap();
+    sql.execute_batch(
+        "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse_second_assignment AFTER INSERT ON known_file_tags
+         WHEN new.known_file_id=(SELECT id FROM known_files ORDER BY id LIMIT 1 OFFSET 1)
+         BEGIN INSERT INTO fixture_child VALUES(1); END;",
+    )
+    .unwrap();
+
+    let (status, result) = request(
+        &app,
+        "POST",
+        "/api/v1/library/files/tags/add",
+        Some(json!({"tag":"Rotate","hashes":[first,second,third]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(result["data"][0]["hash"], first);
+    assert_eq!(result["data"][0]["status"], "accepted");
+    assert_eq!(result["data"][1]["hash"], second);
+    assert_eq!(result["data"][1]["httpStatus"], 503);
+    assert_eq!(
+        result["data"][1]["error"]["code"],
+        "PERSISTENCE_UNAVAILABLE"
+    );
+    assert_eq!(result["data"][1]["error"]["details"], json!({}));
+    assert_eq!(result["data"][2]["hash"], third);
+    assert_eq!(result["data"][2]["httpStatus"], 503);
+    assert_eq!(result["data"][2]["error"]["code"], "PERSISTENCE_CLOSING");
+    let (status, result) = request(
+        &app,
+        "GET",
+        &format!("/api/v1/library/files/{first}/tags"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(result["error"]["code"], "PERSISTENCE_UNAVAILABLE");
+
+    for (hash, expected) in [(&first, 1), (&second, 0), (&third, 0)] {
+        let count: i64 = sql
+            .query_row(
+                "SELECT count(*) FROM known_file_tags a JOIN known_files k
+             ON k.id=a.known_file_id WHERE lower(hex(k.ed2k_hash))=?1",
+                [hash],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, expected);
+    }
+}
+
+#[tokio::test]
 async fn malformed_tag_batches_are_rejected_before_any_assignment() {
     let app = test_router();
     let hash = known_library_hash(&app, 1).await;

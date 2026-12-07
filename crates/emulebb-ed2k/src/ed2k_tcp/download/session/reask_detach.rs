@@ -94,16 +94,21 @@ fn try_detach_queued_source_for_reask(
         false,
         false,
     );
+    // A HighID is the actual peer IPv4 in wire byte order. An address
+    // ending in .0 then falls below the numeric LowID cutoff.
+    let observed_wire_id = u32::from_le_bytes(v4.ip().octets());
+    let matches_observed_high_id =
+        observed_wire_id != 0 && session_state.peer_identity.client_id() == Some(observed_wire_id);
+    let low_id = session_state.peer_identity.is_low_id() && !matches_observed_high_id;
     tracing::debug!(
-        "reask detach check for {peer_addr}: peer_udp_port={} peer_udp_version={} low_id={} eligible={eligible}",
+        "reask detach check for {peer_addr}: peer_udp_port={} peer_udp_version={} low_id={low_id} eligible={eligible}",
         session_state.peer_udp_port,
         session_state.peer_udp_version,
-        session_state.peer_identity.is_low_id(),
     );
     if !eligible {
         return false;
     }
-    if session_state.peer_identity.is_low_id() {
+    if low_id {
         // WHY: A TCP hello can advertise a LowID peer's buddy endpoint but not
         // its buddy id. MFC only emits LowID UDP reasks when the buddy id is
         // known from Kad source discovery, so TCP-discovered LowID queue sources
@@ -133,7 +138,7 @@ fn try_detach_queued_source_for_reask(
         initial_reask_delay: queued_initial_reask_delay(),
         user_hash: session_state.peer_user_hash,
         should_crypt,
-        low_id: session_state.peer_identity.is_low_id(),
+        low_id,
         buddy_endpoint: session_state.peer_buddy_endpoint,
         buddy_id: None,
     });
@@ -210,11 +215,39 @@ mod tests {
     }
 
     #[test]
+    fn high_id_ending_in_zero_detaches_for_udp_reask_when_it_matches_the_tcp_peer() {
+        let file_hash = Ed2kHash::from_bytes([0x5b; 16]);
+        let (_store, token) = crate::ed2k_transfer::test_support::admit_protocol_job(file_hash);
+        let peer_ip = Ipv4Addr::new(192, 0, 2, 0);
+        let peer_addr = SocketAddr::from((peer_ip, 4662));
+        let mut state = session_state(true);
+        state.peer_identity.client_id = Some(0x0002_00c0);
+        assert!(state.peer_identity.is_low_id());
+        let (handle, mut rx) = reask_command_channel();
+
+        assert!(try_detach_queued_source_for_reask(
+            &Some(handle),
+            peer_addr,
+            token,
+            file_hash,
+            &state,
+            0,
+        ));
+
+        let ReaskCommand::Register(args) = rx.try_recv().unwrap() else {
+            panic!("expected a direct UDP reask registration");
+        };
+        assert_eq!(args.endpoint, (peer_ip, 4672));
+        assert_eq!(args.tcp_port, 4662);
+        assert!(!args.low_id);
+    }
+
+    #[test]
     fn low_id_tcp_queued_source_without_buddy_id_stays_on_tcp_path() {
         let file_hash = Ed2kHash::from_bytes([0x6b; 16]);
         let (_job_store, job_token) =
             crate::ed2k_transfer::test_support::admit_protocol_job(file_hash);
-        let peer_addr = SocketAddr::new(Ipv4Addr::new(192, 0, 2, 20).into(), 4662);
+        let peer_addr = SocketAddr::new(Ipv4Addr::new(192, 0, 2, 0).into(), 4662);
         let state = session_state(true);
         let (handle, mut rx) = reask_command_channel();
 
