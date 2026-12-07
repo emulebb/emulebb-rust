@@ -596,6 +596,14 @@ pub(super) fn decode_emule_info_profile(payload: &[u8]) -> Result<DecodedEmuleIn
     Ok(profile)
 }
 
+/// Software marker bytes alone do not identify an eD2K peer (aMule IsBadUserHash).
+pub(super) fn has_usable_peer_user_hash(user_hash: &[u8; 16]) -> bool {
+    user_hash
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| !matches!(index, 5 | 14) && *byte != 0)
+}
+
 fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<DecodedHelloProfile> {
     if type_payload.len() < 16 + 4 + 2 + 4 {
         anyhow::bail!("short eD2k hello identity payload");
@@ -709,14 +717,8 @@ fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<Decoded
         &cursor[6..],
         emule_version_tag,
     );
-    // aMule's IsBadUserHash treats a hash with only software-marker bytes
-    // as anonymous. Keep the raw bytes for software detection above.
-    if identity
-        .user_hash
-        .iter()
-        .enumerate()
-        .all(|(index, byte)| matches!(index, 5 | 14) || *byte == 0)
-    {
+    // Keep the raw bytes for software detection above.
+    if !has_usable_peer_user_hash(&identity.user_hash) {
         identity.user_hash = [0; 16];
     }
     Ok(DecodedHelloProfile {

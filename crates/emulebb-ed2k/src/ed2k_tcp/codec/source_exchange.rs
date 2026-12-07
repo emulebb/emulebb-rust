@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
 
+use super::super::hello::has_usable_peer_user_hash;
 use super::super::{
     ED2K_SOURCE_EXCHANGE2_VERSION, OP_ANSWERSOURCES, OP_ANSWERSOURCES2, OP_EMULEPROT,
     OP_REQUESTSOURCES, OP_REQUESTSOURCES2,
@@ -299,7 +300,7 @@ fn decode_source_exchange_entries(
         let server_ip = u32::from_le_bytes(entry[6..10].try_into().unwrap());
         let server_port = u16::from_le_bytes(entry[10..12].try_into().unwrap());
         let user_hash = if version >= 2 {
-            Some(entry[12..28].try_into().unwrap())
+            Some(entry[12..28].try_into().unwrap()).filter(has_usable_peer_user_hash)
         } else {
             None
         };
