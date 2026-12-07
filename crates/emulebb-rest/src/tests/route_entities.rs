@@ -708,6 +708,101 @@ async fn search_to_download_flow_uses_recorded_network_observation() {
 }
 
 #[tokio::test]
+async fn search_result_download_checks_aich_without_persisting_search_root() {
+    let files: Vec<_> = [0x11, 0x22, 0x33]
+        .into_iter()
+        .map(|byte| IndexedFile {
+            ed2k_hash: format!("{byte:02x}").repeat(16),
+            name: "Search.Result.iso".into(),
+            size_bytes: 84,
+            content_type: "iso".into(),
+            availability_score: 2,
+        })
+        .collect();
+    let search_root = [0x12; 20];
+    let mut fixture = None;
+    let core = test_search_core_with_seed(&[], |store| {
+        let search_id = seed_recorded_search(store, &files, Some(search_root));
+        fixture = Some((search_id, store.clone()));
+    });
+    let (search_id, store) = fixture.unwrap();
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let base = format!("/api/v1/searches/{search_id}/results");
+    let (status, page) = request(&app, "GET", &base, None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let results = page["data"].as_array().unwrap();
+    assert_eq!(results.len(), files.len());
+    let search_root_text = data_encoding::BASE32_NOPAD.encode(&search_root);
+    let download_path = |file: &IndexedFile| {
+        let result = results
+            .iter()
+            .find(|result| result["hash"] == file.ed2k_hash.as_str())
+            .unwrap();
+        assert_eq!(result["sizeBytes"], "84");
+        assert_eq!(result["aichHash"], search_root_text.as_str());
+        format!("{base}/{}/download", result["id"].as_str().unwrap())
+    };
+
+    for (file, operator_root, expected_status) in [
+        (&files[0], [0x34; 20], StatusCode::CONFLICT),
+        (&files[1], search_root, StatusCode::OK),
+    ] {
+        let root = data_encoding::BASE32_NOPAD.encode(&operator_root);
+        let link = format!("ed2k://|file|Operator.iso|84|{}|h={root}|/", file.ed2k_hash);
+        let (status, existing) = request(
+            &app,
+            "POST",
+            "/api/v1/downloads",
+            Some(json!({"source":{"type":"ed2k-link","link":link},"intent":"stopped"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{existing}");
+        let path = download_path(file);
+        let (status, reply) = request(&app, "POST", &path, Some(json!({"intent":"stopped"}))).await;
+        assert_eq!(status, expected_status, "{reply}");
+        if expected_status == StatusCode::CONFLICT {
+            assert_eq!(reply["error"]["code"], "DOWNLOAD_CONFLICT");
+        } else {
+            assert_eq!(reply["data"]["id"], existing["data"]["id"]);
+        }
+        let (status, result) =
+            request(&app, "GET", path.strip_suffix("/download").unwrap(), None).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(
+            result["data"]["local"].get("downloadId"),
+            Some(if expected_status == StatusCode::CONFLICT {
+                &Value::Null
+            } else {
+                &existing["data"]["id"]
+            })
+        );
+    }
+
+    let (status, reply) = request(
+        &app,
+        "POST",
+        &download_path(&files[2]),
+        Some(json!({"intent":"stopped"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let id = reply["data"]["id"].as_str().unwrap().parse().unwrap();
+    let job = store.download_job(id).unwrap().unwrap();
+    let identity = store
+        .download_job_aich_identity(job.token)
+        .unwrap()
+        .unwrap();
+    assert_eq!(identity.root, None);
+    assert_eq!(identity.origin, None);
+}
+
+#[tokio::test]
 async fn search_result_download_accepts_stopped_intent() {
     let core = test_search_core(&[IndexedFile {
         ed2k_hash: "00112233445566778899aabbccddeeff".to_string(),

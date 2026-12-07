@@ -1,6 +1,6 @@
 use super::*;
 use emulebb_metadata::{
-    DownloadAdmissionEvidence, DownloadIntent, DownloadJobRequest,
+    DownloadAdmissionEvidence, DownloadAichClaim, DownloadIntent, DownloadJobRequest,
     MetadataLocalContentChoiceRequired,
 };
 
@@ -84,7 +84,7 @@ async fn present_requires_choice_and_active_redownload_is_unchanged() {
                 &request(&hash),
                 true,
                 &DownloadAdmissionEvidence {
-                    aich_root: Some("11".repeat(20)),
+                    aich_claim: Some(DownloadAichClaim::OperatorLink([0x11; 20])),
                     ..Default::default()
                 },
                 None,

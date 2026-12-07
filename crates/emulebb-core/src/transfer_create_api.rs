@@ -1,7 +1,7 @@
 use super::*;
 use emulebb_ed2k::{Ed2kFileLinkSourceHost, ed2k_transfer::RetainedRead};
 use emulebb_metadata::{
-    DownloadAdmissionEvidence, DownloadDiscoverySource, DownloadJobRequest,
+    DownloadAdmissionEvidence, DownloadAichClaim, DownloadDiscoverySource, DownloadJobRequest,
     MAX_DOWNLOAD_HOSTNAME_HINTS, MetadataDownloadHostnameHint, MetadataDownloadInitialPeers,
     MetadataTransferFileNameObservation, MetadataTransferSource,
 };
@@ -55,7 +55,7 @@ impl EmulebbCore {
                     name: parsed.name,
                     size: parsed.size_bytes,
                     evidence: DownloadAdmissionEvidence {
-                        aich_root: parsed.aich_root.map(hex::encode),
+                        aich_claim: parsed.aich_root.map(DownloadAichClaim::OperatorLink),
                         md4_part_hashes: parsed.md4_part_hashes,
                         hostname_hints,
                         initial_peers: MetadataDownloadInitialPeers {
@@ -145,14 +145,15 @@ impl EmulebbCore {
                 }
             })
             .collect();
-        // Live Kad trust votes remain session-local search provenance. The
-        // selected execution must consume them; cached search metadata is not trust.
+        // Compare the displayed root at admission. Only live evidence consumed
+        // by the execution can establish a root for a search-origin download.
         self.admit_download(
             DownloadAdmissionInput {
                 hash: seed.file_hash,
                 name: emulebb_ed2k::normalize_ed2k_file_name(&seed.name),
                 size: seed.size_bytes,
                 evidence: DownloadAdmissionEvidence {
+                    aich_claim: seed.aich_root.map(DownloadAichClaim::SearchResult),
                     initial_peers: MetadataDownloadInitialPeers {
                         discovery_source: Some(DownloadDiscoverySource::SearchResult),
                         sources,

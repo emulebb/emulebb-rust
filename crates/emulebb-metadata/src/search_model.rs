@@ -264,6 +264,7 @@ pub struct MetadataSearchDownloadSeed {
     pub claim_id: i64,
     pub file_hash: String,
     pub size_bytes: Option<u64>,
+    pub aich_root: Option<[u8; 20]>,
     pub name: String,
     pub source_client_id: Option<u32>,
     pub source_client_port: Option<u16>,

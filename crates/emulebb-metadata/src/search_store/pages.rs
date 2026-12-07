@@ -128,7 +128,7 @@ impl super::super::MetadataStore {
         );
         let selected = {
             let conn = self.connection()?;
-            let mut statement = conn.prepare("SELECT r.claim_id,c.ed2k_hash,c.size_bytes,r.name,r.source_client_id,r.source_client_port
+            let mut statement = conn.prepare("SELECT r.claim_id,c.ed2k_hash,c.size_bytes,r.name,r.source_client_id,r.source_client_port,r.aich_root
                 FROM search_results r JOIN content_claims c ON c.id=r.claim_id WHERE r.session_id=?1 AND r.claim_id=?2")?;
             let mut rows = statement.query(params![session_id, claim_id])?;
             rows.next()?
@@ -141,6 +141,7 @@ impl super::super::MetadataStore {
                         name: row.get(3)?,
                         source_client_id: row.get(4)?,
                         source_client_port: row.get(5)?,
+                        aich_root: row.get(6)?,
                         observations: Vec::new(),
                     })
                 })

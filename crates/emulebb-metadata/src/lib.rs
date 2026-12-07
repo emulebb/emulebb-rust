@@ -17,9 +17,10 @@ pub use content_observation_model::{
 };
 mod download_availability;
 pub use download_availability::{
-    AvailabilitySource, DownloadAdmissionEvidence, DownloadAvailabilityAdmission,
-    LocalContentAvailability, MetadataAvailabilityCandidate, MetadataAvailabilityChanged,
-    MetadataAvailabilityCut, MetadataAvailabilityStep, MetadataLocalContentChoiceRequired,
+    AvailabilitySource, DownloadAdmissionEvidence, DownloadAichClaim,
+    DownloadAvailabilityAdmission, LocalContentAvailability, MetadataAvailabilityCandidate,
+    MetadataAvailabilityChanged, MetadataAvailabilityCut, MetadataAvailabilityStep,
+    MetadataLocalContentChoiceRequired,
 };
 mod delivery_exclusion_store;
 mod discovery_store;

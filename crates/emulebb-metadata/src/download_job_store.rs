@@ -271,11 +271,14 @@ impl MetadataStore {
             gate.evidence.payload_bytes()?;
         }
         let hash = decode_fixed_hex(&request.file_hash, 16, "ED2K hash")?;
-        let aich = gate
-            .as_ref()
-            .and_then(|g| g.evidence.aich_root.as_deref())
-            .map(|root| decode_fixed_hex(root, 20, "AICH root"))
-            .transpose()?;
+        use crate::DownloadAichClaim::{OperatorLink, SearchResult};
+
+        let aich = gate.as_ref().and_then(|g| g.evidence.aich_claim);
+        let (claimed_root, operator_root) = match aich.as_ref() {
+            Some(OperatorLink(root)) => (Some(root.as_slice()), Some(root.as_slice())),
+            Some(SearchResult(root)) => (Some(root.as_slice()), None),
+            None => (None, None),
+        };
         ensure!(
             !request.display_name.trim().is_empty()
                 && request.display_name.len() <= MAX_JOB_TEXT_BYTES,
@@ -330,7 +333,7 @@ impl MetadataStore {
                 |row| row.get::<_, JobId>(0),
             )
             .optional()?;
-        crate::content_identity::check_accepted_claims(&tx, &hash, expected, aich.as_deref())?;
+        crate::content_identity::check_accepted_claims(&tx, &hash, expected, claimed_root)?;
         if let Some(id) = existing {
             let job = read_job(&tx, id)?.expect("selected job");
             let stored_aich: Option<Vec<u8>> = tx.query_row(
@@ -341,7 +344,7 @@ impl MetadataStore {
             ensure!(
                 stored_aich
                     .as_deref()
-                    .zip(aich.as_deref())
+                    .zip(claimed_root)
                     .is_none_or(|(a, b)| a == b),
                 MetadataContentConflict("download attempt has conflicting AICH root")
             );
@@ -394,7 +397,7 @@ impl MetadataStore {
         tx.execute("INSERT INTO download_jobs(known_file_id,expected_size_bytes,display_name,part_size_bytes,part_count,
             intent,category_id,delivery_state,created_at_s,updated_at_s,aich_root,aich_root_origin,md4_hashset_acquired)
             VALUES(?1,?2,?3,?4,0,?5,?6,'pending',?7,?7,?8,CASE WHEN ?8 IS NOT NULL THEN 'operator_link' END,?9)",
-            params![known,expected,request.display_name,i64::try_from(request.piece_size)?,request.intent.as_str(),request.category_id,unix_s(),aich,!md4_hashes.is_empty()])?;
+            params![known,expected,request.display_name,i64::try_from(request.piece_size)?,request.intent.as_str(),request.category_id,unix_s(),operator_root,!md4_hashes.is_empty()])?;
         let id = JobId::new(tx.last_insert_rowid())?;
         if !md4_hashes.is_empty() {
             let size = request
