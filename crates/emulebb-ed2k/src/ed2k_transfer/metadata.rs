@@ -549,19 +549,14 @@ impl Ed2kTransferRuntime {
         Ok(())
     }
 
-    pub async fn remove_source(&self, token: JobToken, client_id: &str) -> Result<bool> {
-        let (endpoint, user_hash) = if let Ok(hash) = client_id.parse::<Ed2kHash>() {
-            (None, Some(hash.0))
-        } else {
-            let address = client_id.parse::<std::net::SocketAddrV4>()?;
-            (Some((*address.ip(), address.port())), None)
-        };
+    pub async fn remove_source(
+        &self,
+        token: JobToken,
+        id: emulebb_metadata::DownloadSourceId,
+    ) -> Result<bool> {
         self.apply_peer_delta(
             token,
-            emulebb_metadata::MetadataDownloadPeerDelta::RemoveSource {
-                endpoint,
-                user_hash,
-            },
+            emulebb_metadata::MetadataDownloadPeerDelta::RemoveSourceById(id),
         )
         .await
     }

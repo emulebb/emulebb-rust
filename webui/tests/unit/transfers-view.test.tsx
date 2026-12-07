@@ -63,8 +63,8 @@ describe("DownloadsView", () => {
     const client = new RestClient();
     const download = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped" };
     const sources = [
-      { clientId: "direct", userName: "Direct source", downloadState: "remembered", port: 4662, lowId: false, viewSharedFiles: false },
-      { clientId: "lowid", userName: "LowID source", downloadState: "remembered", port: 4662, lowId: true, viewSharedFiles: false },
+      { id: "7", userName: "Direct source", downloadState: "remembered", port: 4662, lowId: false, viewSharedFiles: false },
+      { id: "8", userName: "LowID source", downloadState: "remembered", port: 4662, lowId: true, viewSharedFiles: false },
     ];
     vi.spyOn(client, "getPage").mockImplementation(async (path) => ({
       data: path.startsWith("downloads?") ? [download] : sources,
@@ -86,7 +86,7 @@ describe("DownloadsView", () => {
     expect(within(lowId).getByRole("button", { name: "Shared-file browsing unavailable" })).toBeDisabled();
     fireEvent.click(within(direct).getByRole("button", { name: "Browse shared files" }));
     expect(await screen.findByText("Canary.bin")).toBeVisible();
-    expect(post).toHaveBeenCalledWith("downloads/1/sources/direct/operations/browse");
+    expect(post).toHaveBeenCalledWith("downloads/1/sources/7/operations/browse");
   });
 
   it.each([

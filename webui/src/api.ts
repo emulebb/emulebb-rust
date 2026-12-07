@@ -201,7 +201,7 @@ export type DownloadConnectionRoute = "idle" | "unknown" | "directTcp" | "server
 export type DownloadSource = {
   discoverySource: DownloadDiscoverySource | null;
   connectionRoute: DownloadConnectionRoute;
-  clientId?: string;
+  id: string;
   userName?: string;
   userHash?: string | null;
   downloadState?: string;

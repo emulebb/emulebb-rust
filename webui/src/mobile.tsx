@@ -207,8 +207,8 @@ export function MobileDownloads(props: DownloadsViewProps) {
         <DownloadEvidence<DownloadSource> key={selectedId} path={`downloads/${selectedId}/sources`}
           label="Sources" client={props.client} refreshGeneration={props.refreshGeneration}
           render={(sources) => sources.length === 0 ? <p>No sources for this download.</p>
-            : <ul class="phone-list">{sources.map((source) => <li key={`${source.clientId}:${source.address}:${source.port}`}>
-              <strong>{source.userName ?? source.clientId}</strong>
+            : <ul class="phone-list">{sources.map((source) => <li key={source.id}>
+              <strong>{source.userName || source.address || source.id}</strong>
               <div>Discovered via {downloadDiscoveryLabel(source)}</div>
               <div>Connection route {downloadConnectionLabel(source)}</div>
             </li>)}</ul>} />

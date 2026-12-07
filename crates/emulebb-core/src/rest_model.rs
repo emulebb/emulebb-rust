@@ -1154,7 +1154,7 @@ pub struct IpFilterStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadSource {
-    pub client_id: String,
+    pub id: emulebb_metadata::DownloadSourceId,
     pub discovery_source: Option<emulebb_metadata::DownloadDiscoverySource>,
     pub connection_route: emulebb_ed2k::ed2k_transfer::DownloadConnectionRoute,
     // Internal source identifiers and connection options are omitted from the

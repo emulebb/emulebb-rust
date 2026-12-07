@@ -151,9 +151,36 @@ async fn resource_path_parameters_use_canonical_identity_validation() {
 }
 
 #[tokio::test]
+async fn download_source_ids_require_canonical_positive_i64_strings() {
+    for value in [
+        "0",
+        "01",
+        "9223372036854775808",
+        "192.0.2.5:4662",
+        "aabbccddeeff00112233445566778899",
+    ] {
+        let path = format!("/api/v1/downloads/1/sources/{value}");
+        for (method, path) in [
+            ("GET", path.clone()),
+            ("POST", format!("{path}/operations/remove")),
+        ] {
+            let (status, response) = path_error_value(method, &path).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                response["error"]["message"],
+                "sourceId must be a positive decimal i64 string"
+            );
+        }
+    }
+    let (status, _) =
+        path_error_value("GET", "/api/v1/downloads/1/sources/9223372036854775807").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn download_source_browse_page_validates_ids_and_paging() {
     let app = test_router();
-    let route = "/api/v1/downloads/1/sources/11111111111111111111111111111111/operations/browse";
+    let route = "/api/v1/downloads/1/sources/1/operations/browse";
     let (status, body) = request(&app, "GET", &format!("{route}/01"), None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(

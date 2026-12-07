@@ -57,15 +57,15 @@ pub use download_execution_store::{
 };
 pub use download_job_model::{
     DownloadIntent, DownloadJobAdmission, DownloadJobRecord, DownloadJobRequest,
-    DownloadJobStorage, DownloadJobStorageFailure, DownloadJobStorageFailureOutcome, JobId,
-    JobToken,
+    DownloadJobStorage, DownloadJobStorageFailure, DownloadJobStorageFailureOutcome,
+    DownloadSourceId, JobId, JobToken,
 };
 pub use download_peer_store::{
     DownloadDiscoverySource, MetadataDownloadAvailabilityQuery, MetadataDownloadCommentEntry,
     MetadataDownloadCommentPage, MetadataDownloadInitialPeers, MetadataDownloadNameEntry,
     MetadataDownloadPeerChange, MetadataDownloadPeerDelta, MetadataDownloadScarcityQuery,
     MetadataDownloadSourceAvailability, MetadataDownloadSourceEndpoint,
-    MetadataDownloadSourceEntry, MetadataDownloadSourceRoute, MetadataDownloadSourceSelector,
+    MetadataDownloadSourceEntry, MetadataDownloadSourceRoute,
 };
 mod identity_model;
 mod identity_store;

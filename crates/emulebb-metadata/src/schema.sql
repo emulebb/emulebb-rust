@@ -901,7 +901,7 @@ CREATE TABLE upload_wait_observations (
 CREATE INDEX upload_wait_observations_by_file ON upload_wait_observations(known_file_id);
 
 CREATE TABLE download_job_sources (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0),
     job_id INTEGER NOT NULL REFERENCES download_jobs(id) ON DELETE CASCADE,
     ip TEXT NOT NULL,
     tcp_port INTEGER NOT NULL CHECK(tcp_port BETWEEN 1 AND 65535),

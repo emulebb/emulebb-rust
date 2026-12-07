@@ -53,6 +53,9 @@ async fn download_source_friend_routes_report_closed_persistence() {
     })).unwrap()).await.unwrap();
     let id = download.id;
     drop(download);
+    let sources = core.download_sources_page(id, 0, 1).await.unwrap().unwrap();
+    let source_id = sources.sources[0].id;
+    drop(sources);
     core.drain_persistence().await.unwrap();
     let app = router(
         core,
@@ -68,9 +71,7 @@ async fn download_source_friend_routes_report_closed_persistence() {
                 Request::builder()
                     .method("POST")
                     .uri(format!(
-                        "/api/v1/downloads/{}/sources/{}/operations/{action}",
-                        id,
-                        "aa".repeat(16)
+                        "/api/v1/downloads/{id}/sources/{source_id}/operations/{action}"
                     ))
                     .header("X-API-Key", "secret")
                     .body(Body::empty())

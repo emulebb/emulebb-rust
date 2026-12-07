@@ -185,7 +185,13 @@ pub(crate) fn download_source_from_record(
         None => (None, false),
     };
     let endpoint = format!("{}:{}", source.ip, source.tcp_port);
-    let client_id = source.user_hash.clone().unwrap_or_else(|| endpoint.clone());
+    // A server callback uses its server and LowID. Its stored IPv4 can be
+    // derived from the ID alone, so it cannot identify a direct endpoint.
+    let (address, port, user_name) = if low_id {
+        (String::new(), 0, String::new())
+    } else {
+        (source.ip.clone(), source.tcp_port, endpoint.clone())
+    };
     let client_software = entry
         .reported_file_names
         .iter()
@@ -203,19 +209,19 @@ pub(crate) fn download_source_from_record(
         })
         .collect();
     DownloadSource {
-        client_id,
+        id: entry.id,
         discovery_source: entry.discovery_source,
         connection_route: Default::default(),
         hash: hash.to_owned(),
-        endpoint: endpoint.clone(),
+        endpoint,
         connect_options: source.connect_options,
-        ip: source.ip.clone(),
+        ip: source.ip,
         tcp_port: source.tcp_port,
-        port: source.tcp_port,
+        port,
         file_comment: source.file_comment,
         file_rating: source.file_rating,
         user_hash: source.user_hash,
-        user_name: endpoint,
+        user_name,
         client_software,
         reported_file_names,
         reported_file_names_has_more: entry.reported_file_names_has_more,
@@ -223,7 +229,7 @@ pub(crate) fn download_source_from_record(
         download_rate_bytes_per_second: 0,
         available_parts: 0,
         part_count,
-        address: source.ip,
+        address,
         server_ip: server.map_or_else(String::new, |server| server.ip().to_string()),
         server_port: server.map_or(0, |server| server.port()),
         low_id,
@@ -243,7 +249,7 @@ pub(crate) fn apply_download_source_stats(
     source: &mut DownloadSource,
     live_text_bytes: &mut usize,
 ) -> Result<()> {
-    if source.banned {
+    if source.banned || source.low_id {
         return Ok(());
     }
     runtime.with_live_download_source_stats(token, &source.endpoint, |live| {
@@ -274,34 +280,12 @@ pub(crate) fn apply_download_source_stats(
     })
 }
 
-pub(crate) fn validate_source_client_id(client_id: &str) -> Result<()> {
-    if client_id.len() == 32
-        && client_id
-            .chars()
-            .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase())
-    {
-        return Ok(());
-    }
-    let Some((address, port)) = client_id.rsplit_once(':') else {
-        anyhow::bail!("clientId must be a 32-character lowercase hex string or address:port");
-    };
-    ensure!(
-        !address.trim().is_empty(),
-        "clientId must be a 32-character lowercase hex string or address:port"
-    );
-    let port = port.parse::<u16>().map_err(|_| {
-        anyhow::anyhow!("clientId must be a 32-character lowercase hex string or address:port")
-    })?;
-    ensure!(
-        port != 0,
-        "clientId must be a 32-character lowercase hex string or address:port"
-    );
-    Ok(())
-}
-
 pub(crate) fn source_friend_name(source: &DownloadSource) -> String {
     if source.user_name.trim().is_empty() {
-        source.client_id.clone()
+        source
+            .user_hash
+            .clone()
+            .unwrap_or_else(|| source.id.to_string())
     } else {
         source.user_name.clone()
     }

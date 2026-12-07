@@ -504,20 +504,20 @@ export function DownloadsView(props: DownloadsViewProps) {
       <div class="workflow-sections">
         <DownloadEvidence<DownloadSource> path={`downloads/${selectedId}/sources`} label="Sources" client={props.client} refreshGeneration={props.refreshGeneration} render={(sources) => <TableScroll label="Download sources"><table class="table table-vcenter card-table"><thead><tr><th>Source</th><th>Discovered via</th><th>Connection route</th><th>State</th><th>Rate</th><th>Reported names</th><th>Actions</th></tr></thead><tbody>
           {sources.map((source) => {
-            const peer = source.clientId ?? "";
+            const peer = source.id;
             const path = `downloads/${selectedId}/sources/${encodeSegment(peer)}/operations`;
             const reachableRememberedSource = source.downloadState === "remembered" && !source.lowId && Boolean(source.port);
-            const canBrowse = Boolean(peer && (source.viewSharedFiles || source.sharedFilesRequestPending || reachableRememberedSource));
+            const canBrowse = !source.lowId && Boolean(peer && (source.viewSharedFiles || source.sharedFilesRequestPending || reachableRememberedSource));
             const browseTitle = !canBrowse ? "Shared-file browsing unavailable" : source.sharedFilesRequestPending ? "View browse progress" : "Browse shared files";
             return <tr key={peer}>
-            <td>{source.userName ?? peer}</td><td>{downloadDiscoveryLabel(source)}</td><td>{downloadConnectionLabel(source)}</td><td><StatusPill value={source.downloadState ?? "unknown"} /></td><td>{formatRate(source.downloadRateBytesPerSecond)}</td>
+            <td>{source.userName || source.address || peer}</td><td>{downloadDiscoveryLabel(source)}</td><td>{downloadConnectionLabel(source)}</td><td><StatusPill value={source.downloadState ?? "unknown"} /></td><td>{formatRate(source.downloadRateBytesPerSecond)}</td>
             <td>{(source.reportedFileNames ?? []).map((name) => name.normalizedName).join(", ")}{source.reportedFileNamesHasMore ? " …" : ""}</td>
             <td><div class="row-actions"><Action title={browseTitle} icon={<Search size={15} />} disabled={!canBrowse} onClick={() => setBrowse((previous) => ({
-              path: `${path}/browse`, peer: source.userName || peer, request: (previous?.request ?? 0) + 1,
+              path: `${path}/browse`, peer: source.userName || source.address || peer, request: (previous?.request ?? 0) + 1,
             }))} />
-              <Action title="Add friend" icon={<UserPlus size={15} />} onClick={() => void props.run(() => props.client.post(`${path}/add-friend`), "Friend added")} />
+              <Action title="Add friend" icon={<UserPlus size={15} />} disabled={!source.userHash} onClick={() => void props.run(() => props.client.post(`${path}/add-friend`), "Friend added")} />
               <Action title="Remove source" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.post(`${path}/remove`), "Source removed")} />
-              <Action title="Ban" icon={<Ban size={15} />} onClick={() => void props.run(() => props.client.post(`${path}/ban`), "Source banned")} /></div></td>
+              <Action title="Ban" icon={<Ban size={15} />} disabled={source.lowId && !source.userHash} onClick={() => void props.run(() => props.client.post(`${path}/ban`), "Source banned")} /></div></td>
           </tr>; })}{sources.length === 0 && <EmptyRow colSpan={7} text="No sources for this download." />}
         </tbody></table></TableScroll>}>
           {browse && <SourceBrowsePanel key={`${browse.path}:${browse.request}`} path={browse.path} peer={browse.peer} client={props.client} close={() => setBrowse(null)} />}
@@ -2668,7 +2668,7 @@ function networkEndpointRows(
     });
   }
   for (const source of sources) {
-    rows.push(peerEndpointRow("Transfer Source", `source:${source.transferHash ?? ""}:${source.clientId ?? source.address ?? ""}`, source, bindPolicy, source.transferName ?? source.requestedFileName ?? ""));
+    rows.push(peerEndpointRow("Transfer Source", `source:${source.transferHash ?? ""}:${source.id}`, source, bindPolicy, source.transferName ?? source.requestedFileName ?? ""));
   }
   for (const upload of uploads) {
     rows.push(peerEndpointRow("Upload", `upload:${upload.id}`, upload, bindPolicy, upload.requestedFileName ?? ""));
@@ -2685,7 +2685,7 @@ function peerEndpointRow(kind: string, key: string, peer: DownloadSource | Uploa
   return {
     key,
     kind,
-    endpoint: port ? `${address}:${port}` : address || stringField(peer, "clientId"),
+    endpoint: address && port ? `${address}:${port}` : address,
     ip: address,
     host: "",
     dnsStatus: "not-exposed",

@@ -226,7 +226,7 @@ export function installMockApi(requests: RecordedApiRequest[]) {
     if (request.method() === "GET" && (path === "downloads" || /^downloads\/1\/(sources|parts|comments)$/.test(path))) {
       const data = path === "downloads"
         ? url.searchParams.get("view") === "completed" ? [] : mockDownloadFixture()
-        : path.endsWith("sources") ? [{ clientId: "192.0.2.40:4662", userName: "Sample Peer", downloadState: "downloading", downloadRateBytesPerSecond: 2048, reportedFileNames: [], reportedFileNamesHasMore: false }] : [];
+        : path.endsWith("sources") ? [{ id: "1", userName: "Sample Peer", downloadState: "downloading", downloadRateBytesPerSecond: 2048, reportedFileNames: [], reportedFileNamesHasMore: false }] : [];
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data, meta: { apiVersion: "2.0.0", nextCursor: null, hasMore: false } }) });
       return;
     }

@@ -50,7 +50,7 @@ pub(in crate::ed2k_transfer) enum JobRead {
     Comments(emulebb_metadata::JobToken, i64, usize),
     Source(
         emulebb_metadata::JobToken,
-        emulebb_metadata::MetadataDownloadSourceSelector,
+        emulebb_metadata::DownloadSourceId,
     ),
     Endpoints(emulebb_metadata::JobToken, i64, usize, bool),
     Names(emulebb_metadata::JobToken, i64, usize),
@@ -1039,11 +1039,10 @@ impl transfer::Ed2kTransferRuntime {
     pub async fn download_source(
         &self,
         token: emulebb_metadata::JobToken,
-        selector: emulebb_metadata::MetadataDownloadSourceSelector,
+        id: emulebb_metadata::DownloadSourceId,
     ) -> Result<RetainedRead<Option<emulebb_metadata::MetadataDownloadSourceEntry>>> {
-        let JobReadResult::Source(source) = self
-            .read_job_metadata(JobRead::Source(token, selector))
-            .await?
+        let JobReadResult::Source(source) =
+            self.read_job_metadata(JobRead::Source(token, id)).await?
         else {
             unreachable!()
         };

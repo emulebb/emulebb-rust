@@ -390,20 +390,20 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
                 )
             })?;
         }
-        ("GET", ["downloads", id, "sources", client_id])
+        ("GET", ["downloads", id, "sources", source_id])
         | (
             "GET",
             [
                 "downloads",
                 id,
                 "sources",
-                client_id,
+                source_id,
                 "operations",
                 "browse",
                 _,
             ],
         )
-        | ("POST", ["downloads", id, "sources", client_id, "operations", _]) => {
+        | ("POST", ["downloads", id, "sources", source_id, "operations", _]) => {
             let id = decode_path_parameter(id, "id")?;
             id.parse::<emulebb_core::JobId>().map_err(|_| {
                 Box::new(
@@ -415,8 +415,7 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
                     .into_response(),
                 )
             })?;
-            let client_id = decode_path_parameter(client_id, "clientId")?;
-            validate_client_id_path_token(&client_id)?;
+            validate_positive_decimal_id(source_id, "sourceId")?;
         }
         ("GET", ["uploads", client_id])
         | ("POST", ["uploads", client_id, "operations", _])
@@ -502,33 +501,6 @@ fn is_lowercase_md4_hex(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-fn validate_client_id_path_token(value: &str) -> Result<(), Box<Response>> {
-    if is_lowercase_md4_hex(value) || is_endpoint_path_token(value) {
-        return Ok(());
-    }
-    Err(Box::new(
-        api_error(
-            StatusCode::BAD_REQUEST,
-            ErrorCode::InvalidArgument,
-            "clientId must be a 32-character lowercase hex string or address:port",
-        )
-        .into_response(),
-    ))
-}
-
-fn is_endpoint_path_token(value: &str) -> bool {
-    let Some((address, port)) = value.rsplit_once(':') else {
-        return false;
-    };
-    if address.is_empty() || port.is_empty() {
-        return false;
-    }
-    let Ok(port) = port.parse::<u64>() else {
-        return false;
-    };
-    (1..=u16::MAX as u64).contains(&port)
 }
 
 fn route_query_fields(
@@ -645,7 +617,7 @@ fn route_query_fields(
         ("GET", "/api/v1/peers/{peerId}/operations/browse/{searchId}") => Some(BROWSE_PAGE),
         ("GET", "/api/v1/peers/{peerId}/browse-snapshot") => Some(BROWSE_PAGE),
         #[rustfmt::skip]
-        ("GET", "/api/v1/downloads/{id}/sources/{clientId}/operations/browse/{searchId}") => Some(BROWSE_PAGE),
+        ("GET", "/api/v1/downloads/{id}/sources/{sourceId}/operations/browse/{searchId}") => Some(BROWSE_PAGE),
         ("POST", "/api/v1/library/files/sharing") => Some(NONE),
         ("GET", "/api/v1/library/tags") => Some(LIBRARY_TAGS),
         ("GET", "/api/v1/library/roots") => Some(LIBRARY_TAGS),

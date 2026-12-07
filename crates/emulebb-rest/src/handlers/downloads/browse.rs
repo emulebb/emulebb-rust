@@ -177,13 +177,17 @@ pub(crate) async fn download_parts(
 }
 pub(crate) async fn download_source(
     State(state): State<RestState>,
-    Path((id, client)): Path<(String, String)>,
+    Path((id, source)): Path<(String, String)>,
 ) -> Response {
     let id = match job_id(&id) {
         Ok(id) => id,
         Err(error) => return *error,
     };
-    match state.core.download_source(id, &client).await {
+    let source_id = match source_id(&source) {
+        Ok(id) => id,
+        Err(error) => return *error,
+    };
+    match state.core.download_source(id, source_id).await {
         Ok(Some(value)) => item(StatusCode::OK, &*value),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,

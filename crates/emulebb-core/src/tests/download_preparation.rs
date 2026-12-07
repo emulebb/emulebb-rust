@@ -84,8 +84,16 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
         .await
         .unwrap();
     let id = admitted.id;
+    let sources = requester
+        .download_sources_page(id, 0, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sources.sources.len(), 1);
+    let source_id = sources.sources[0].id;
+    drop(sources);
     let source = requester
-        .download_source(id, &endpoint)
+        .download_source(id, source_id)
         .await
         .unwrap()
         .unwrap();
@@ -103,14 +111,14 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
     // its metadata work cannot contend with the fixture's download creation.
     requester.connect_ed2k().await.unwrap();
     let start = requester
-        .browse_download_source(id, &endpoint)
+        .browse_download_source(id, source_id)
         .await
         .unwrap()
         .unwrap();
     let page = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let page = requester
-                .download_source_browse_page(id, &endpoint, start.search_id, 0, 10)
+                .download_source_browse_page(id, source_id, start.search_id, 0, 10)
                 .await
                 .unwrap()
                 .unwrap();

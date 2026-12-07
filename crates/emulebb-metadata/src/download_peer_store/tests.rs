@@ -461,10 +461,7 @@ fn source_windows_are_latest_first_identity_scoped_and_explicit_about_omissions(
     assert_eq!(page[1].reported_file_names[0].raw_name, "Peer.bin");
     assert!(!page[1].reported_file_names_has_more);
     let exact = store
-        .download_job_source(
-            current.token,
-            MetadataDownloadSourceSelector::Endpoint("192.0.2.1".parse().unwrap(), 4662),
-        )
+        .download_job_source(current.token, page[0].id)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -476,19 +473,13 @@ fn source_windows_are_latest_first_identity_scoped_and_explicit_about_omissions(
         page[0].reported_file_names_has_more
     );
     let exact = store
-        .download_job_source(
-            current.token,
-            MetadataDownloadSourceSelector::UserHash([0x77; 16]),
-        )
+        .download_job_source(current.token, page[1].id)
         .unwrap()
         .unwrap();
     assert_eq!(exact.reported_file_names[0].raw_name, "Peer.bin");
     assert!(
         store
-            .download_job_source(
-                current.token,
-                MetadataDownloadSourceSelector::UserHash([0x78; 16])
-            )
+            .download_job_source(current.token, DownloadSourceId::new(i64::MAX).unwrap())
             .unwrap()
             .is_none()
     );
@@ -587,7 +578,7 @@ fn nested_source_windows_share_the_page_budget_without_hiding_later_sources() {
         if page.is_empty() {
             break;
         }
-        assert!(page[0].id > after);
+        assert!(page[0].id.get() > after);
         for entry in &page {
             assert!(entry.reported_file_names.len() < 16);
             assert!(entry.reported_file_names_has_more);
@@ -617,7 +608,7 @@ fn nested_source_windows_share_the_page_budget_without_hiding_later_sources() {
         }
         assert!(bytes <= PAGE_BYTES, "{bytes}");
         count += page.len();
-        after = page.last().unwrap().id;
+        after = page.last().unwrap().id.get();
     }
     assert_eq!(count, 3);
 }
@@ -651,7 +642,7 @@ fn peer_pages_bound_actual_text_and_keep_stable_cursor_and_endpoint_counts() {
         .unwrap();
     assert!(!first.is_empty() && first.len() < 20);
     let second = store
-        .download_job_sources_after(current.token, first.last().unwrap().id, 256)
+        .download_job_sources_after(current.token, first.last().unwrap().id.get(), 256)
         .unwrap();
     assert_eq!(first.len() + second.len(), 20);
     assert!(second[0].id > first.last().unwrap().id);

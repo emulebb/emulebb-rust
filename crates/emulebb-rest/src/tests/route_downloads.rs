@@ -542,3 +542,179 @@ async fn malformed_actions_and_ids_are_rejected_before_effects() {
         StatusCode::METHOD_NOT_ALLOWED
     );
 }
+
+#[tokio::test]
+async fn download_source_ids_round_trip_routes_and_never_reuse_retired_rows() {
+    use emulebb_metadata::{
+        DownloadDiscoverySource, MetadataDownloadPeerDelta, MetadataDownloadSourceRoute,
+        MetadataTransferFileNameObservation, MetadataTransferSource,
+    };
+
+    let index = FileIndex::in_memory().unwrap();
+    let metadata = index.metadata_store().clone();
+    let core = Arc::new(EmulebbCore::new_in_memory("test", index).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let download = create(&app, 0x92, Some(16), "started").await;
+    let job_id = download["id"].as_str().unwrap().parse().unwrap();
+    let token = metadata.download_job(job_id).unwrap().unwrap().token;
+    let shared_hash = "11".repeat(16);
+    let client_id = u32::from_le_bytes([192, 0, 2, 0]);
+    let callback = |server: &str| {
+        Some(MetadataDownloadSourceRoute::ServerLowId {
+            client_id,
+            server: server.parse().unwrap(),
+        })
+    };
+    let insert = |route, hash: Option<String>| {
+        let source = MetadataTransferSource {
+            ip: "192.0.2.0".into(),
+            tcp_port: 4662,
+            user_hash: hash,
+            connect_options: None,
+            file_comment: String::new(),
+            file_rating: 0,
+        };
+        assert!(
+            metadata
+                .apply_download_peer_delta(
+                    token,
+                    &MetadataDownloadPeerDelta::DiscoveredSource {
+                        source,
+                        route,
+                        discovery_source: Some(DownloadDiscoverySource::ServerTcp),
+                    },
+                )
+                .unwrap()
+                .changed
+        );
+    };
+    insert(None, Some(shared_hash.clone()));
+    insert(callback("198.51.100.20:4661"), None);
+    insert(callback("198.51.100.21:4661"), Some(shared_hash.clone()));
+    for (address, user_hash, name) in [
+        ("192.0.2.0", None, "endpoint-only.bin"),
+        ("203.0.113.9", Some(shared_hash.clone()), "hash-scoped.bin"),
+    ] {
+        assert!(
+            metadata
+                .apply_download_peer_delta(
+                    token,
+                    &MetadataDownloadPeerDelta::ObserveName {
+                        observation: MetadataTransferFileNameObservation {
+                            source_ip: Some(address.into()),
+                            source_tcp_port: Some(4662),
+                            user_hash,
+                            client_software: String::new(),
+                            origin: "peer".into(),
+                            reporter_endpoint: None,
+                            raw_name: name.into(),
+                            normalized_name: name.into(),
+                            observed_at_s: 1,
+                        },
+                        source: None,
+                    },
+                )
+                .unwrap()
+                .changed
+        );
+    }
+
+    let collection = format!("/api/v1/downloads/{job_id}/sources");
+    let (status, page) = request(&app, "GET", &collection, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = page["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let [direct, hashless, shared] = rows.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(direct["lowId"], false);
+    assert_eq!(hashless["userHash"], Value::Null);
+    assert_eq!(shared["userHash"], direct["userHash"]);
+    assert_eq!(direct["address"], "192.0.2.0");
+    assert_eq!(direct["port"], 4662);
+    assert_eq!(hashless["reportedFileNames"], json!([]));
+    assert_eq!(hashless["reportedFileNamesHasMore"], false);
+    assert_eq!(shared["reportedFileNames"][0]["rawName"], "hash-scoped.bin");
+    assert_eq!(shared["reportedFileNames"], direct["reportedFileNames"]);
+    for source in [hashless, shared] {
+        assert_eq!(source["address"], "");
+        assert_eq!(source["port"], 0);
+        assert_eq!(source["userName"], "");
+        assert_eq!(source["viewSharedFiles"], false);
+        assert_eq!(source["sharedFilesRequestPending"], false);
+    }
+    let route_path = |source: &Value| format!("{collection}/{}", source["id"].as_str().unwrap());
+    for source in rows {
+        let (status, detail) = request(&app, "GET", &route_path(source), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&detail["data"], source);
+        assert!(source.get("clientId").is_none());
+    }
+    let direct_path = route_path(direct);
+    let hashless_path = route_path(hashless);
+    let (status, error) = request(
+        &app,
+        "POST",
+        &format!("{hashless_path}/operations/ban"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "INVALID_ARGUMENT");
+    let (status, error) = request(
+        &app,
+        "POST",
+        &format!("{hashless_path}/operations/browse"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no direct address")
+    );
+    let (status, outcome) =
+        request(&app, "POST", &format!("{direct_path}/operations/ban"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(outcome["data"]["banned"], true);
+
+    let stale_path = route_path(shared);
+    let remove = format!("{stale_path}/operations/remove");
+    let stale_id: emulebb_core::DownloadSourceId = shared["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(request(&app, "POST", &remove, None).await.0, StatusCode::OK);
+    assert_eq!(
+        request(&app, "GET", &direct_path, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&app, "GET", &hashless_path, None).await.0,
+        StatusCode::OK
+    );
+
+    insert(callback("198.51.100.21:4661"), Some(shared_hash));
+    let (_, page) = request(&app, "GET", &collection, None).await;
+    let replacement = &page["data"][2];
+    let replacement_id: emulebb_core::DownloadSourceId =
+        replacement["id"].as_str().unwrap().parse().unwrap();
+    assert!(replacement_id > stale_id);
+    assert_eq!(
+        request(&app, "GET", &stale_path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "POST", &remove, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "GET", &route_path(replacement), None).await.0,
+        StatusCode::OK
+    );
+}

@@ -13,37 +13,41 @@ enum Action {
 }
 async fn apply(
     State(state): State<RestState>,
-    Path((id, client)): Path<(String, String)>,
+    Path((id, source)): Path<(String, String)>,
     action: Action,
 ) -> Response {
     let id = match job_id(&id) {
         Ok(id) => id,
         Err(error) => return *error,
     };
+    let source_id = match source_id(&source) {
+        Ok(id) => id,
+        Err(error) => return *error,
+    };
     let result = match action {
         Action::AddFriend => state
             .core
-            .add_download_source_friend(id, &client)
+            .add_download_source_friend(id, source_id)
             .await
             .map(|value| value.map(|friend| json!(friend))),
         Action::RemoveFriend => state
             .core
-            .remove_download_source_friend(id, &client)
+            .remove_download_source_friend(id, source_id)
             .await
             .map(|value| value.map(|_| json!({"ok":true}))),
         Action::Remove => state
             .core
-            .remove_download_source(id, &client)
+            .remove_download_source(id, source_id)
             .await
             .map(|value| value.map(|_| json!({"ok":true}))),
         Action::Ban => state
             .core
-            .ban_download_source(id, &client)
+            .ban_download_source(id, source_id)
             .await
             .map(|value| value.map(|banned| json!({"ok":true,"banned":banned}))),
         Action::Unban => state
             .core
-            .unban_download_source(id, &client)
+            .unban_download_source(id, source_id)
             .await
             .map(|value| value.map(|banned| json!({"ok":true,"banned":banned}))),
     };
@@ -60,13 +64,17 @@ async fn apply(
 }
 pub(crate) async fn download_source_browse(
     State(state): State<RestState>,
-    Path((id, client)): Path<(String, String)>,
+    Path((id, source)): Path<(String, String)>,
 ) -> Response {
     let id = match job_id(&id) {
         Ok(id) => id,
         Err(error) => return *error,
     };
-    match state.core.browse_download_source(id, &client).await {
+    let source_id = match source_id(&source) {
+        Ok(id) => id,
+        Err(error) => return *error,
+    };
+    match state.core.browse_download_source(id, source_id).await {
         Ok(Some(start)) => api_ok(json!({
             "ok": true,
             "alreadyPending": start.already_pending,
@@ -80,10 +88,14 @@ pub(crate) async fn download_source_browse(
 
 pub(crate) async fn download_source_browse_page(
     State(state): State<RestState>,
-    Path((id, client, search_id)): Path<(String, String, String)>,
+    Path((id, source, search_id)): Path<(String, String, String)>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     let id = match job_id(&id) {
+        Ok(id) => id,
+        Err(error) => return *error,
+    };
+    let source_id = match source_id(&source) {
         Ok(id) => id,
         Err(error) => return *error,
     };
@@ -104,7 +116,7 @@ pub(crate) async fn download_source_browse_page(
     };
     match state
         .core
-        .filtered_download_source_browse_page(id, &client, search_id, query)
+        .filtered_download_source_browse_page(id, source_id, search_id, query)
         .await
     {
         Ok(Some(page)) => browse_page_response(page),

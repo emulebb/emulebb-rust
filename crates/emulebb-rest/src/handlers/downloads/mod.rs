@@ -16,7 +16,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use emulebb_core::{DownloadCreate, DownloadPatchError, DownloadSummary, DownloadUpdate, JobId};
+use emulebb_core::{
+    DownloadCreate, DownloadPatchError, DownloadSourceId, DownloadSummary, DownloadUpdate, JobId,
+};
 use serde::{Deserialize, Serialize};
 
 fn missing() -> Response {
@@ -31,6 +33,12 @@ fn job_id(value: &str) -> Result<JobId, Box<Response>> {
     value
         .parse()
         .map_err(|_| Box::new(invalid("id must be a positive decimal i64 string")))
+}
+
+fn source_id(value: &str) -> Result<DownloadSourceId, Box<Response>> {
+    value
+        .parse()
+        .map_err(|_| Box::new(invalid("sourceId must be a positive decimal i64 string")))
 }
 
 #[derive(Default, Deserialize)]

@@ -91,6 +91,7 @@ use emulebb_kad_proto::{
 use emulebb_kad_proto::{
     SearchKeyReq, SearchNotesReq, SearchRes, SearchResultEntry, SearchSourceReq,
 };
+pub use emulebb_metadata::DownloadSourceId;
 use emulebb_metadata::{
     MetadataKadOutboundKeyword, MetadataKadOutboundPublish, MetadataKadOutboundPublishKey,
     MetadataLocalShareEntry, MetadataStore, MetadataTransferPublishEntry,
@@ -375,8 +376,7 @@ pub use rest_model::{
 use views::{
     ServerLiveDetails, apply_download_source_stats, download_source_from_record,
     format_ed2k_file_link, kad_status_from_running, preserve_transfer_public_metadata,
-    server_info_from_parts, source_friend_name, transfer_from_manifest, validate_source_client_id,
-    validate_url_import,
+    server_info_from_parts, source_friend_name, transfer_from_manifest, validate_url_import,
 };
 
 const LOCAL_KEYWORD_SEARCH_RESPONSE_LIMIT: usize = 300;

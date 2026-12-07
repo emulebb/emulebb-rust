@@ -47,9 +47,13 @@ impl LocalMutationRegistry {
             let _guard = guard;
             let mut committed = false;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let job = metadata
-                    .download_job(token.job_id)?
-                    .ok_or_else(|| anyhow!("missing peer callback job"))?;
+                let job = metadata.download_job(token.job_id)?;
+                if matches!(&delta, MetadataDownloadPeerDelta::RemoveSourceById(_))
+                    && job.as_ref().is_none_or(|job| job.token != token)
+                {
+                    return Ok(false);
+                }
+                let job = job.ok_or_else(|| anyhow!("missing peer callback job"))?;
                 ensure!(job.token == token, "stale peer callback generation");
                 let hash = job.file_hash.parse::<emulebb_kad_proto::Ed2kHash>()?;
                 let _content =

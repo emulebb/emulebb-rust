@@ -299,8 +299,12 @@ impl EmulebbCore {
                 DownloadRouteSource::Endpoint(std::net::SocketAddr::new(ip, row.source.tcp_port))
             }),
         };
+        let ip = match row.route {
+            Some(emulebb_metadata::MetadataDownloadSourceRoute::ServerLowId { .. }) => None,
+            _ => crate::parse_ban_ip(&row.source.ip),
+        };
         let banned = self.ed2k_transfers.ban_store().is_banned(
-            crate::parse_ban_ip(&row.source.ip),
+            ip,
             crate::parse_ban_hash(row.source.user_hash.as_deref()).as_ref(),
         );
         let mut source = crate::download_source_from_record(hash, row, banned, parts);
@@ -308,6 +312,7 @@ impl EmulebbCore {
             source.connection_route = self.ed2k_transfers.download_connection_route(token, key);
         }
         if !source.banned
+            && !source.low_id
             && let Ok(endpoint) = source.endpoint.parse()
         {
             let registry = self.ed2k_transfers.peer_browse_registry();
@@ -344,7 +349,7 @@ impl EmulebbCore {
             .ed2k_transfers
             .download_sources_after(token, after, limit)
             .await?;
-        let last = page.last().map(|row| row.id);
+        let last = page.last().map(|row| row.id.get());
         let has_more = if let Some(last) = last {
             !self
                 .ed2k_transfers
@@ -379,27 +384,15 @@ impl EmulebbCore {
     pub async fn download_source(
         &self,
         id: JobId,
-        client_id: &str,
+        source_id: crate::DownloadSourceId,
     ) -> Result<Option<RetainedRead<crate::DownloadSource>>> {
-        crate::validate_source_client_id(client_id)?;
         let Some((token, hash, parts)) = self.source_projection_job(id).await? else {
             return Ok(None);
         };
-        let selector = if client_id.len() == 32 && !client_id.contains(':') {
-            let hash = hex::decode(client_id)?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid source hash"))?;
-            emulebb_metadata::MetadataDownloadSourceSelector::UserHash(hash)
-        } else {
-            let (ip, port) = client_id
-                .rsplit_once(':')
-                .context("invalid source endpoint")?;
-            let Ok(ip) = ip.parse::<std::net::Ipv4Addr>() else {
-                return Ok(None);
-            };
-            emulebb_metadata::MetadataDownloadSourceSelector::Endpoint(ip, port.parse()?)
-        };
-        let source = self.ed2k_transfers.download_source(token, selector).await?;
+        let source = self
+            .ed2k_transfers
+            .download_source(token, source_id)
+            .await?;
         if source.is_none() {
             return Ok(None);
         }

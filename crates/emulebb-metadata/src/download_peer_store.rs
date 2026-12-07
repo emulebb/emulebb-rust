@@ -1,7 +1,10 @@
 //! Small peer/name deltas and byte-bounded diagnostic pages, independent of geometry.
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use crate::{JobToken, MetadataStore, MetadataTransferFileNameObservation, MetadataTransferSource};
+use crate::{
+    DownloadSourceId, JobToken, MetadataStore, MetadataTransferFileNameObservation,
+    MetadataTransferSource,
+};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -39,6 +42,7 @@ pub enum MetadataDownloadPeerDelta {
         endpoint: Option<(std::net::Ipv4Addr, u16)>,
         user_hash: Option<[u8; 16]>,
     },
+    RemoveSourceById(DownloadSourceId),
     Rename(String),
 }
 #[derive(Debug)]
@@ -48,7 +52,7 @@ pub struct MetadataDownloadPeerChange {
 }
 #[derive(Debug)]
 pub struct MetadataDownloadSourceEntry {
-    pub id: i64,
+    pub id: DownloadSourceId,
     pub source: MetadataTransferSource,
     pub route: Option<MetadataDownloadSourceRoute>,
     pub discovery_source: Option<DownloadDiscoverySource>,
@@ -78,12 +82,6 @@ const COMMENTS_SQL: &str = "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.file_comme
     JOIN download_jobs j ON j.id=s.job_id
     WHERE s.job_id=?1 AND s.id>?2 AND j.execution_generation=?3 AND j.removed_at_s IS NULL
     AND (s.file_comment<>'' OR s.file_rating>0) ORDER BY s.id LIMIT ?4";
-#[derive(Debug, Clone, Copy)]
-pub enum MetadataDownloadSourceSelector {
-    UserHash([u8; 16]),
-    Endpoint(std::net::Ipv4Addr, u16),
-}
-
 /// Server provenance for a direct peer or the callback identity of a LowID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataDownloadSourceRoute {
@@ -219,10 +217,16 @@ fn source_name_window(
     conn: &Connection,
     token: JobToken,
     source: &MetadataTransferSource,
+    route: Option<MetadataDownloadSourceRoute>,
     bytes: &mut usize,
     name_bytes: &mut usize,
 ) -> Result<(Vec<MetadataTransferFileNameObservation>, bool)> {
     let hash = decode_source_user_hash(source.user_hash.as_deref())?;
+    // The stored address of a server LowID is a client ID in that server's
+    // namespace. Only a user hash can match name evidence for this route.
+    if hash.is_none() && matches!(route, Some(MetadataDownloadSourceRoute::ServerLowId { .. })) {
+        return Ok((Vec::new(), false));
+    }
     let mut stmt = conn.prepare_cached(if hash.is_some() {
         SOURCE_HASH_NAMES_SQL
     } else {
@@ -392,7 +396,7 @@ impl MetadataDownloadPeerDelta {
                 observation_bytes(value)?
                     + source.as_ref().map(source_bytes).transpose()?.unwrap_or(0)
             }
-            Self::RemoveSource { .. } => 128,
+            Self::RemoveSource { .. } | Self::RemoveSourceById(_) => 128,
             Self::Rename(name) => {
                 ensure!(
                     !name.is_empty() && name.len() <= 65_536,
@@ -546,6 +550,12 @@ impl MetadataStore {
                         endpoint.as_ref().map(|v| v.1),
                         user_hash.as_ref().map(|v| v.as_slice())
                     ],
+                )? != 0
+            }
+            MetadataDownloadPeerDelta::RemoveSourceById(id) => {
+                tx.execute(
+                    "DELETE FROM download_job_sources WHERE job_id=?1 AND id=?2",
+                    params![token.job_id, id],
                 )? != 0
             }
             MetadataDownloadPeerDelta::Rename(value) => {
@@ -706,10 +716,10 @@ impl MetadataStore {
     pub fn download_job_source(
         &self,
         token: JobToken,
-        selector: MetadataDownloadSourceSelector,
+        id: DownloadSourceId,
     ) -> Result<Option<MetadataDownloadSourceEntry>> {
         Ok(self
-            .download_source_rows(token, 0, 1, Some(selector))?
+            .download_source_rows(token, 0, 1, Some(id))?
             .into_iter()
             .next())
     }
@@ -719,37 +729,22 @@ impl MetadataStore {
         token: JobToken,
         after: i64,
         limit: usize,
-        selector: Option<MetadataDownloadSourceSelector>,
+        id: Option<DownloadSourceId>,
     ) -> Result<Vec<MetadataDownloadSourceEntry>> {
         ensure!(
             after >= 0 && (1..=256).contains(&limit),
             "invalid source page"
         );
         let conn = self.connection()?;
-        let (index, predicate, key, port) = match selector {
-            None => (
-                "download_job_sources_page_idx",
-                "AND ?5 IS NULL AND ?6 IS NULL",
-                rusqlite::types::Value::Null,
-                rusqlite::types::Value::Null,
-            ),
-            Some(MetadataDownloadSourceSelector::UserHash(hash)) => (
-                "download_job_sources_user_idx",
-                "AND s.user_hash=?5 AND ?6 IS NULL",
-                rusqlite::types::Value::Blob(hash.to_vec()),
-                rusqlite::types::Value::Null,
-            ),
-            Some(MetadataDownloadSourceSelector::Endpoint(ip, port)) => (
-                "download_job_sources_identity_idx",
-                "AND s.ip=?5 AND s.tcp_port=?6 AND s.low_client_id IS NULL",
-                rusqlite::types::Value::Text(ip.to_string()),
-                rusqlite::types::Value::Integer(port.into()),
-            ),
+        let predicate = if id.is_some() {
+            "AND s.id=?5"
+        } else {
+            "AND ?5 IS NULL"
         };
         let sql = format!(
             "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.connect_options,s.file_comment,s.file_rating,
                     s.low_client_id,s.server_ip,s.server_port,s.discovery_source
-            FROM download_job_sources s INDEXED BY {index} JOIN download_jobs j ON j.id=s.job_id
+            FROM download_job_sources s INDEXED BY download_job_sources_page_idx JOIN download_jobs j ON j.id=s.job_id
             WHERE s.job_id=?1 AND s.id>?2 AND j.execution_generation=?3 AND j.removed_at_s IS NULL
             {predicate} ORDER BY s.id LIMIT ?4"
         );
@@ -759,8 +754,7 @@ impl MetadataStore {
             after,
             i64::try_from(token.generation)?,
             i64::try_from(limit)?,
-            key,
-            port
+            id
         ])?;
         let mut result = Vec::with_capacity(limit);
         let mut bytes = result.capacity() * std::mem::size_of::<MetadataDownloadSourceEntry>();
@@ -788,12 +782,13 @@ impl MetadataStore {
             };
             // The outer source cursor keeps this connection's read snapshot
             // alive while the two indexed identity windows are queried.
+            let route = download_source_route(row, 7)?;
             let (reported_file_names, reported_file_names_has_more) =
-                source_name_window(&conn, token, &source, &mut bytes, &mut name_bytes)?;
+                source_name_window(&conn, token, &source, route, &mut bytes, &mut name_bytes)?;
             result.push(MetadataDownloadSourceEntry {
                 id: row.get(0)?,
                 source,
-                route: download_source_route(row, 7)?,
+                route,
                 discovery_source: row
                     .get::<_, Option<u8>>(10)?
                     .map(DownloadDiscoverySource::try_from)
