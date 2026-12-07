@@ -4,6 +4,7 @@ use std::str::FromStr;
 use binrw::{BinRead, BinWrite};
 
 use crate::error::ProtoError;
+use crate::hash::parse_hex_128;
 
 /// A 128-bit Kademlia node identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, BinRead, BinWrite)]
@@ -113,17 +114,7 @@ impl FromStr for NodeId {
     type Err = ProtoError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.len() != 32 {
-            return Err(ProtoError::InvalidNodeId);
-        }
-        let mut bytes = [0u8; 16];
-        for chunk_idx in 0..4 {
-            let start = chunk_idx * 8;
-            let chunk = u32::from_str_radix(&s[start..start + 8], 16)
-                .map_err(|_| ProtoError::InvalidNodeId)?;
-            bytes[chunk_idx * 4..chunk_idx * 4 + 4].copy_from_slice(&chunk.to_be_bytes());
-        }
-        Ok(NodeId::from_be_bytes(bytes))
+        parse_hex_128(s).map(Self::from_be_bytes)
     }
 }
 
@@ -241,6 +232,36 @@ mod tests {
                 0x0e, 0x0d,
             ]
         );
+    }
+
+    #[test]
+    fn hash_and_node_id_text_require_exactly_32_ascii_hex_digits() {
+        use crate::hash::Ed2kHash;
+
+        let lowercase = "0123456789abcdef0123456789abcdef";
+        let uppercase = lowercase.to_ascii_uppercase();
+        assert_eq!(uppercase.parse::<NodeId>().unwrap().to_string(), lowercase);
+        assert_eq!(
+            uppercase.parse::<Ed2kHash>().unwrap().to_string(),
+            lowercase
+        );
+
+        for input in [
+            String::new(),
+            "0".repeat(31),
+            "0".repeat(33),
+            format!("+{}", "0".repeat(31)),
+            format!("0{}{}", 'é', "0".repeat(29)),
+        ] {
+            assert!(matches!(
+                input.parse::<NodeId>(),
+                Err(ProtoError::InvalidNodeId)
+            ));
+            assert!(matches!(
+                input.parse::<Ed2kHash>(),
+                Err(ProtoError::InvalidNodeId)
+            ));
+        }
     }
 
     #[test]

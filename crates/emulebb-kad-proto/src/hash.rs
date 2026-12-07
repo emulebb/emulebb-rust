@@ -62,16 +62,22 @@ impl FromStr for Ed2kHash {
     type Err = ProtoError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.len() != 32 {
-            return Err(ProtoError::InvalidNodeId);
-        }
-        let mut bytes = [0u8; 16];
-        for i in 0..16 {
-            bytes[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
-                .map_err(|_| ProtoError::InvalidNodeId)?;
-        }
-        Ok(Ed2kHash(bytes))
+        parse_hex_128(s).map(Self)
     }
+}
+
+pub(crate) fn parse_hex_128(input: &str) -> Result<[u8; 16], ProtoError> {
+    let mut bytes = [0; 16];
+    // WHY: ASCII hex excludes signs and makes every two-byte slice a UTF-8 boundary.
+    if input.len() != bytes.len() * 2 || !input.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ProtoError::InvalidNodeId);
+    }
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let start = index * 2;
+        *byte = u8::from_str_radix(&input[start..start + 2], 16)
+            .map_err(|_| ProtoError::InvalidNodeId)?;
+    }
+    Ok(bytes)
 }
 
 impl PartialOrd for Ed2kHash {
