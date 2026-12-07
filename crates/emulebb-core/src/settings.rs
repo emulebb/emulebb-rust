@@ -105,30 +105,51 @@ impl EmulebbCore {
         self.persistence_owner.check_coherent_state()?;
         Ok(state.settings.values().clone())
     }
-    pub(crate) async fn apply_live_settings(&self, values: &SettingsValues) {
-        self.ed2k_transfers
-            .apply_upload_queue_policy(&crate::core_settings::ed2k_upload_queue_policy(
-                self.ed2k_network
-                    .as_ref()
-                    .map(|network| &network.ed2k.upload_queue),
-                values,
-            ))
-            .await;
-        self.ed2k_transfers
-            .apply_download_limit(values.transfers.download_limit_bytes_per_second)
-            .await;
-        self.ed2k_transfers.apply_download_coordinator_config(
-            crate::core_settings::ed2k_download_coordinator_config(values),
-        );
-        self.ed2k_transfers
-            .set_shared_files_visibility(values.transfers.upload.shared_files_visibility);
-        self.ed2k_transfers.peer_browse_registry().set_auto_browse(
-            values.network.peer_browsing.auto_browse_enabled,
-            values.network.peer_browsing.auto_browse_interval_days,
-        );
-        self.download_attempts
-            .apply_concurrency_limit(values.transfers.max_concurrent_downloads);
-        if self.apply_hostname_lookup_settings(&values.network.hostname_lookup) {
+    pub(crate) async fn apply_live_settings(
+        &self,
+        previous: &SettingsValues,
+        values: &SettingsValues,
+    ) {
+        let upload_base = self
+            .ed2k_network
+            .as_ref()
+            .map(|network| &network.ed2k.upload_queue);
+        let upload_policy = crate::core_settings::ed2k_upload_queue_policy(upload_base, values);
+        if upload_policy != crate::core_settings::ed2k_upload_queue_policy(upload_base, previous) {
+            self.ed2k_transfers
+                .apply_upload_queue_policy(&upload_policy)
+                .await;
+        }
+        if values.transfers.download_limit_bytes_per_second
+            != previous.transfers.download_limit_bytes_per_second
+        {
+            self.ed2k_transfers
+                .apply_download_limit(values.transfers.download_limit_bytes_per_second)
+                .await;
+        }
+        let coordinator = crate::core_settings::ed2k_download_coordinator_config(values);
+        if coordinator != crate::core_settings::ed2k_download_coordinator_config(previous) {
+            self.ed2k_transfers
+                .apply_download_coordinator_config(coordinator);
+        }
+        let visibility = values.transfers.upload.shared_files_visibility;
+        if visibility != previous.transfers.upload.shared_files_visibility {
+            self.ed2k_transfers.set_shared_files_visibility(visibility);
+        }
+        let browsing = &values.network.peer_browsing;
+        if browsing != &previous.network.peer_browsing {
+            self.ed2k_transfers.peer_browse_registry().set_auto_browse(
+                browsing.auto_browse_enabled,
+                browsing.auto_browse_interval_days,
+            );
+        }
+        let concurrency = values.transfers.max_concurrent_downloads;
+        if concurrency != previous.transfers.max_concurrent_downloads {
+            self.download_attempts.apply_concurrency_limit(concurrency);
+        }
+        if values.network.hostname_lookup != previous.network.hostname_lookup
+            && self.apply_hostname_lookup_settings(&values.network.hostname_lookup)
+        {
             self.refresh_ed2k_server_connect_plan().await;
         }
     }

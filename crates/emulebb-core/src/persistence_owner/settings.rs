@@ -248,7 +248,8 @@ pub(super) async fn process(
                 gate.release.notified().await;
             }
             if plan.candidate() != admitted.values() {
-                core.apply_live_settings(plan.candidate()).await;
+                core.apply_live_settings(admitted.values(), plan.candidate())
+                    .await;
             }
             state
                 .lock()

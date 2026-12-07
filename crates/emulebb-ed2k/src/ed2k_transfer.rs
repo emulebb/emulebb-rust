@@ -1189,6 +1189,18 @@ impl Ed2kTransferRuntime {
         reservation
     }
 
+    /// Exercise real download pacing at a fixed instant in profile qualification.
+    #[cfg(feature = "persistence-qualification")]
+    pub async fn qualification_download_pacing_delay(
+        &self,
+        byte_count: u64,
+        now: Instant,
+    ) -> Duration {
+        self.reserve_download_payload_budget_at(byte_count, now)
+            .await
+            .delay
+    }
+
     /// Replace the active global download rate limit (0 = unlimited). Threaded
     /// from the daemon/REST settings like the upload limit.
     pub async fn apply_download_limit(&self, limit_bytes_per_sec: u64) {

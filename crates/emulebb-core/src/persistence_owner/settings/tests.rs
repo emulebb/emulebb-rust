@@ -193,6 +193,78 @@ async fn caller_disconnect_after_commit_cannot_abandon_runtime_publication() {
     wait_for_slots(&owner, 0).await;
 }
 
+#[cfg(feature = "persistence-qualification")]
+#[tokio::test]
+async fn unrelated_settings_patch_preserves_booked_download_pacing() {
+    let core = core();
+    let runtime = &core.ed2k_transfers;
+    let initial_rate = runtime.download_limit_bytes_per_sec().await;
+    assert!(initial_rate > 0);
+    assert_ne!(runtime.source_supplement_cap(), 15);
+    let now = std::time::Instant::now();
+    assert_eq!(
+        runtime
+            .qualification_download_pacing_delay(initial_rate, now)
+            .await,
+        Duration::ZERO
+    );
+
+    let unrelated = core
+        .update_settings(&patch("1", json!({"transfers":{"maxSourcesPerFile":20}})))
+        .await
+        .unwrap();
+    assert_eq!(
+        unrelated
+            .value()
+            .data()
+            .effective()
+            .transfers
+            .max_sources_per_file,
+        20
+    );
+    assert_eq!(runtime.source_supplement_cap(), 15);
+    assert_eq!(runtime.download_limit_bytes_per_sec().await, initial_rate);
+    assert_eq!(
+        runtime
+            .qualification_download_pacing_delay(initial_rate, now)
+            .await,
+        Duration::from_secs(1)
+    );
+    drop(unrelated);
+
+    let new_rate = 1024;
+    assert_ne!(initial_rate, new_rate);
+    let changed = core
+        .update_settings(&patch(
+            "2",
+            json!({"transfers":{"downloadLimitBytesPerSecond":new_rate}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        changed
+            .value()
+            .data()
+            .effective()
+            .transfers
+            .download_limit_bytes_per_second,
+        new_rate
+    );
+    assert_eq!(runtime.download_limit_bytes_per_sec().await, new_rate);
+    assert_eq!(
+        runtime
+            .qualification_download_pacing_delay(new_rate * 2, now)
+            .await,
+        Duration::ZERO
+    );
+    assert_eq!(
+        runtime
+            .qualification_download_pacing_delay(new_rate, now)
+            .await,
+        Duration::from_secs(2)
+    );
+}
+
 #[tokio::test]
 async fn live_source_limit_updates_the_active_supplementation_cap() {
     use crate::ed2k_sources::{
