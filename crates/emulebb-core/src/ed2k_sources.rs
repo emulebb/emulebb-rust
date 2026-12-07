@@ -18,6 +18,7 @@ use std::{
 use emulebb_ed2k::{
     config::Ed2kRuntimeConfig,
     ed2k_server::{Ed2kFoundSource, Ed2kFoundSourceKey, Ed2kSearchFile},
+    ed2k_tcp::has_usable_peer_user_hash,
     ed2k_transfer::Ed2kResumeManifest,
 };
 use emulebb_kad_dht::{DhtNode, RpcWorkClass, SearchResult as KadSearchResult, SourceResult};
@@ -553,7 +554,7 @@ pub(crate) fn kad_source_result_to_ed2k_found_source(
         low_id: firewalled_buddy || direct_callback_only,
         obfuscated: result.obfuscation_options.is_some(),
         obfuscation_options: result.obfuscation_options,
-        user_hash: Some(result.source_id.0),
+        user_hash: has_usable_peer_user_hash(&result.source_id.0).then_some(result.source_id.0),
         source_server: None,
         buddy_id,
         buddy_endpoint,

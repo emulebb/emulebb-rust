@@ -130,6 +130,7 @@ pub use firewall_helper::send_kad_firewall_tcp_ack;
 pub use firewall_helper::{
     UdpFirewallCheckOptions, UdpFirewallHelperOutcome, request_udp_firewall_check,
 };
+pub use hello::has_usable_peer_user_hash;
 pub(in crate::ed2k_tcp) use hello::{
     DecodedEmuleInfoProfile, build_hello_responses_with_share_policy, decode_emule_info_profile,
     decode_hello_answer_profile, decode_hello_profile, encode_emule_info_answer,

@@ -5,7 +5,7 @@ use std::{
 };
 
 use emulebb_ed2k::config::Ed2kRuntimeConfig;
-use emulebb_ed2k::ed2k_server::Ed2kFoundSource;
+use emulebb_ed2k::ed2k_server::{Ed2kFoundSource, Ed2kFoundSourceKey};
 use emulebb_kad_dht::SourceResult;
 use emulebb_kad_proto::Ed2kHash;
 
@@ -93,6 +93,76 @@ fn kad_source_route_types_exclude_missing_and_reserved_values() {
         let source = kad_source_result_to_ed2k_found_source(result).unwrap();
         assert!(!source.is_direct_dialable(), "type {source_type}");
         assert!(source.has_kad_buddy_reask_target(), "type {source_type}");
+    }
+}
+
+#[test]
+fn kad_source_entry_hash_is_optional_for_every_supported_route_type() {
+    let mut marker_only = [0; 16];
+    marker_only[5] = 14;
+    marker_only[14] = 111;
+    let real_hash = [0x32; 16];
+    let buddy_ip = Ipv4Addr::new(198, 51, 100, 45);
+    let buddy_id = [0x33; 16];
+
+    for source_type in [1, 3, 4, 5, 6] {
+        for (entry_hash, expected_hash) in [
+            (real_hash, Some(real_hash)),
+            ([0; 16], None),
+            (marker_only, None),
+        ] {
+            let mut result = kad_source(4672);
+            result.source_type = source_type;
+            result.source_id = Ed2kHash::from_bytes(entry_hash);
+            let buddy_relay = matches!(source_type, 3 | 5);
+            let direct_callback = source_type == 6;
+            let direct_tcp = matches!(source_type, 1 | 4);
+            result.obfuscation_options = Some(if direct_callback { 0x0b } else { 0x07 });
+            if buddy_relay {
+                result.buddy_id = Some(buddy_id);
+                result.buddy_ip = Some(buddy_ip);
+                result.buddy_port = 4673;
+            }
+
+            let source = kad_source_result_to_ed2k_found_source(result.clone()).expect("mapped");
+            assert_eq!(source.user_hash, expected_hash, "type {source_type}");
+            assert_eq!(source.file_hash, result.file_hash);
+            assert_eq!(source.ip, result.ip);
+            assert_eq!(source.tcp_port, result.tcp_port);
+            assert_eq!(source.source_udp_port, Some(4672));
+            assert_eq!(source.obfuscation_options, result.obfuscation_options);
+            assert_eq!(source.source_server, None);
+            assert_eq!(source.low_id, !direct_tcp);
+            assert_eq!(
+                source.is_direct_dialable(),
+                direct_tcp && expected_hash.is_some()
+            );
+            if direct_tcp {
+                // Without required crypt, the same endpoint can be dialed anonymously.
+                let mut result = result.clone();
+                result.obfuscation_options = Some(0x03);
+                let source = kad_source_result_to_ed2k_found_source(result).expect("mapped");
+                assert!(source.is_direct_dialable());
+            }
+            assert_eq!(source.has_kad_buddy_reask_target(), buddy_relay);
+            assert_eq!(source.buddy_id, buddy_relay.then_some(buddy_id));
+            assert_eq!(
+                source.buddy_endpoint,
+                buddy_relay.then_some((buddy_ip, 4673))
+            );
+            // The route remains discoverable. The sender requires source.user_hash.
+            assert_eq!(source.is_direct_callback_source(), direct_callback);
+            if !direct_tcp {
+                let expected_key = expected_hash.map_or(
+                    Ed2kFoundSourceKey::UnscopedLowId {
+                        client_id: u32::from(result.ip),
+                        tcp_port: result.tcp_port,
+                    },
+                    |user_hash| Ed2kFoundSourceKey::HashedLowId { user_hash },
+                );
+                assert_eq!(source.identity_key(), expected_key);
+            }
+        }
     }
 }
 

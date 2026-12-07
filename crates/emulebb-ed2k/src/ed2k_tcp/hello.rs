@@ -597,7 +597,8 @@ pub(super) fn decode_emule_info_profile(payload: &[u8]) -> Result<DecodedEmuleIn
 }
 
 /// Software marker bytes alone do not identify an eD2K peer (aMule IsBadUserHash).
-pub(super) fn has_usable_peer_user_hash(user_hash: &[u8; 16]) -> bool {
+#[must_use]
+pub fn has_usable_peer_user_hash(user_hash: &[u8; 16]) -> bool {
     user_hash
         .iter()
         .enumerate()
