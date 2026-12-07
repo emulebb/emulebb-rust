@@ -244,11 +244,12 @@ pub(crate) fn row_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadJobRe
     })
 }
 
+const JOB_ROW_SOURCE: &str = "FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
+    LEFT JOIN local_paths p ON p.id=j.selected_temp_path_id
+    LEFT JOIN local_paths storage ON storage.id=j.storage_path_id";
+
 pub(crate) fn read_job(conn: &Connection, id: JobId) -> Result<Option<DownloadJobRecord>> {
-    let sql = format!(
-        "SELECT {JOB_COLUMNS} FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
-        LEFT JOIN local_paths p ON p.id=j.selected_temp_path_id LEFT JOIN local_paths storage ON storage.id=j.storage_path_id WHERE j.id=?1"
-    );
+    let sql = format!("SELECT {JOB_COLUMNS} {JOB_ROW_SOURCE} WHERE j.id=?1");
     Ok(conn.query_row(&sql, [id], row_job).optional()?)
 }
 
@@ -556,17 +557,12 @@ impl MetadataStore {
     pub fn latest_download_job(&self, hash: &str) -> Result<Option<DownloadJobRecord>> {
         let raw = decode_fixed_hex(hash, 16, "ED2K hash")?;
         let conn = self.connection()?;
-        let id = conn
-            .query_row(
-                "SELECT latest_download_job_id FROM known_files WHERE ed2k_hash=?1",
-                [raw],
-                |row| row.get::<_, Option<JobId>>(0),
-            )
-            .optional()?
-            .flatten();
-        id.map(|id| read_job(&conn, id))
-            .transpose()
-            .map(Option::flatten)
+        // Read the current head and its row from the same SQLite statement.
+        let sql = format!(
+            "SELECT {JOB_COLUMNS} {JOB_ROW_SOURCE}
+            WHERE k.ed2k_hash=?1 AND j.id=k.latest_download_job_id"
+        );
+        Ok(conn.query_row(&sql, [raw], row_job).optional()?)
     }
 
     /// Logical removal clears only its own head and reserves internal-storage
