@@ -81,6 +81,70 @@ async fn refused_whole_piece_store_never_advertises_uncommitted_ranges() {
 }
 
 #[tokio::test]
+async fn manifest_worker_panic_preserves_the_known_commit_boundary() {
+    use super::LocalMutationError;
+    use std::sync::atomic::Ordering;
+
+    for after_commit in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("fixture.sqlite");
+        let metadata = emulebb_metadata::MetadataStore::open(&database).unwrap();
+        let runtime =
+            Ed2kTransferRuntime::load_or_create_with_metadata(root.path(), metadata).unwrap();
+        let job = partial_job(&runtime, &[3; 8]).await;
+        let token = job.token;
+        let guard = runtime.lock_manifest(token).await;
+        let mut proposed = runtime
+            .load_manifest_unlocked(token)
+            .await
+            .unwrap()
+            .edit()
+            .unwrap();
+        proposed.pieces[0].ich_corrupted = true;
+        let result: anyhow::Result<()> = runtime
+            .store_manifest_with_after_commit(
+                &proposed,
+                guard,
+                move |_| {
+                    assert!(after_commit, "test panic inside transaction");
+                    Ok(())
+                },
+                None,
+                |_| panic!("test panic after commit"),
+            )
+            .await;
+        let error = result.unwrap_err();
+        let classified = error.downcast_ref::<LocalMutationError>();
+        assert!(runtime.share_publication_failed.load(Ordering::Acquire));
+        if after_commit {
+            assert!(matches!(classified, Some(LocalMutationError::Committed)));
+            assert!(
+                runtime
+                    .manifest_cache
+                    .lock()
+                    .await
+                    .get(&token.job_id)
+                    .is_none()
+            );
+            assert!(runtime.manifest(token).await.unwrap().pieces[0].ich_corrupted);
+        } else {
+            assert!(matches!(classified, Some(LocalMutationError::Unknown)));
+            assert!(runtime.local_mutations.check_commit_state().is_err());
+            let persisted = emulebb_metadata::MetadataStore::open(&database).unwrap();
+            assert!(
+                !persisted
+                    .download_job_manifest(token.job_id)
+                    .unwrap()
+                    .unwrap()
+                    .pieces[0]
+                    .ich_corrupted
+            );
+        }
+        assert!(runtime.drain_local_mutations().await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn stale_progress_publication_keeps_current_operator_presentation() {
     let root = crate::paths::unique_test_dir("store-catalog-current-presentation");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
@@ -113,12 +177,19 @@ async fn stale_progress_publication_keeps_current_operator_presentation() {
 }
 
 #[tokio::test]
-async fn cancelled_corruption_verdict_still_wakes_an_aich_source_after_commit() {
+async fn shutdown_drains_the_corruption_verdict_after_its_caller_cancels() {
     use super::super::{AichSourceEvidence, PieceWriteOutcome};
     use std::{sync::Arc, time::Duration};
 
     let root = crate::paths::unique_test_dir("store-cancelled-recovery-demand");
-    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let (notify, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let runtime = Arc::new(
+        Ed2kTransferRuntime::load_or_create(&root)
+            .unwrap()
+            .with_download_progress_observer(Arc::new(move |id| {
+                let _ = notify.send(id);
+            })),
+    );
     let job = partial_job(&runtime, &[3; 8]).await;
     let token = job.token;
     let master = [2; 20];
@@ -169,12 +240,65 @@ async fn cancelled_corruption_verdict_still_wakes_an_aich_source_after_commit() 
         }
     });
     reached.await.unwrap();
+    assert!(matches!(
+        observed.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
     writer.abort();
     assert!(writer.await.unwrap_err().is_cancelled());
     assert!(source.claim().is_none());
+    let pending = runtime.local_mutations.signal_next_pending_drain();
+    let draining = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.drain_local_mutations().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!draining.is_finished());
     resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), draining)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), source.wait(None))
         .await
         .unwrap();
     assert_eq!(source.claim().unwrap().part, 0);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), observed.recv())
+            .await
+            .unwrap(),
+        Some(token.job_id)
+    );
+    assert!(matches!(
+        observed.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+
+    let guard = runtime.lock_manifest(token).await;
+    let mut rejected = runtime
+        .load_manifest_unlocked(token)
+        .await
+        .unwrap()
+        .edit()
+        .unwrap();
+    assert!(rejected.pieces[0].ich_corrupted);
+    rejected.pieces[0].ich_corrupted = false;
+    let error = runtime
+        .store_manifest_unlocked(&rejected, guard)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<super::LocalMutationError>(),
+        Some(super::LocalMutationError::Closing)
+    ));
+    let stored = runtime
+        .metadata
+        .download_job_manifest(token.job_id)
+        .unwrap()
+        .unwrap();
+    assert!(stored.pieces[0].ich_corrupted);
 }

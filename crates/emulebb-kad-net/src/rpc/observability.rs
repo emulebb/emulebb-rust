@@ -1,8 +1,8 @@
 use super::config::{RpcClassBudgetConfig, RpcWorkClass};
 use super::packet_info::opcode_name;
 use crate::tracker::{PacketTrackerAction, PacketTrackerBucket};
-use chrono::{DateTime, Utc};
 use std::collections::HashMap;
+use time::OffsetDateTime;
 
 /// Aggregate tracker counters for one oracle request bucket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +46,7 @@ pub struct RpcWorkClassSnapshot {
     /// Aggregate wait introduced by class/global budget acquisition.
     pub total_wait_millis: u64,
     /// Timestamp of the most recent successful send for this class.
-    pub last_sent_at: Option<DateTime<Utc>>,
+    pub last_sent_at: Option<OffsetDateTime>,
 }
 
 /// Machine-readable snapshot of Kad RPC tracker behavior.
@@ -84,7 +84,7 @@ pub(super) struct RpcWorkClassCounters {
     sent_packets: u64,
     delayed_packets: u64,
     total_wait_millis: u64,
-    last_sent_at: Option<DateTime<Utc>>,
+    last_sent_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Default)]
@@ -151,7 +151,7 @@ impl RpcObservabilityState {
         if wait_millis > 0 {
             counters.delayed_packets += 1;
         }
-        counters.last_sent_at = Some(Utc::now());
+        counters.last_sent_at = Some(OffsetDateTime::now_utc());
     }
 
     pub(super) fn snapshot(

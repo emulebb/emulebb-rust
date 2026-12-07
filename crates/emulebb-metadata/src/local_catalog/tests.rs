@@ -81,7 +81,7 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
             [&fingerprint],
         )
         .unwrap();
-        tx.execute_batch("INSERT INTO shared_file_memberships SELECT 1,id+1,id,'sample',0,0,NULL FROM known_files;
+        tx.execute_batch("INSERT INTO shared_file_memberships(root_id,path_id,known_file_id,relative_path,first_seen_at_s,last_seen_at_s,removed_at_s) SELECT 1,id+1,id,'sample',0,0,NULL FROM known_files;
             INSERT INTO temp.session_verified_local_paths SELECT path_id,verified_fingerprint FROM local_file_instances;
             ANALYZE;").unwrap();
         for exact in [false, true] {

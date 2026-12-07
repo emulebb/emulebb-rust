@@ -436,7 +436,12 @@ mod tests {
                 rating: 0,
             })
             .unwrap();
-        assert!(store.request_transfer_retirement(first_token).unwrap());
+        assert!(
+            store
+                .request_transfer_retirement(first_token)
+                .unwrap()
+                .accepted()
+        );
         assert!(
             store
                 .finalize_transfer_retirement(first_token.job_id)

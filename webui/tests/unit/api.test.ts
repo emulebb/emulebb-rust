@@ -8,11 +8,12 @@ describe("RestClient", () => {
     const snapshot = settingsFixture();
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse(snapshot));
     const client = new RestClient({ fetch: fetchMock as unknown as typeof fetch });
-    await expect(client.getSettings()).resolves.toEqual(snapshot);
+    const signal = new AbortController().signal;
+    await expect(client.getSettings(signal)).resolves.toEqual(snapshot);
     const patch = { expectedRevision: snapshot.meta.settingsRevision, set: { network: { nickname: "Sample Client" } }, reset: ["storage.tempDirectory"] };
-    await expect(client.patchSettings(patch)).resolves.toEqual(snapshot);
-    expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/settings");
-    expect(fetchMock.mock.calls[1]).toEqual(["/api/v1/settings", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) }]);
+    await expect(client.patchSettings(patch, signal)).resolves.toEqual(snapshot);
+    expect(fetchMock.mock.calls[0]).toEqual(["/api/v1/settings", { method: "GET", headers: {}, signal }]);
+    expect(fetchMock.mock.calls[1]).toEqual(["/api/v1/settings", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch), signal }]);
   });
 
   it.each([0, "0", "01", "1e6", "9223372036854775808"])("refuses an invalid saved revision %s", async (revision) => {
@@ -246,6 +247,17 @@ describe("RestClient", () => {
     expect(receive).toHaveBeenCalledExactlyOnceWith(
       { id: 7, epoch: "epoch", type: "download.changed", downloadId: "é" }, "epoch:7"
     );
+  });
+
+  it("accepts a bulk download reset in the current event epoch", async () => {
+    const event = { id: 9, epoch: "epoch", type: "sync.reset", reason: "bulk-change" };
+    const bytes = new TextEncoder().encode(`event: sync.reset\nid: epoch:9\ndata: ${JSON.stringify(event)}\n\n`);
+    const { body } = downloadEventBody([bytes], true);
+    const receive = vi.fn();
+
+    await eventClient(body).streamDownloadEvents(receive);
+
+    expect(receive).toHaveBeenCalledExactlyOnceWith(event, "epoch:9");
   });
 
   it.each([

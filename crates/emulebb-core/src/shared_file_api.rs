@@ -1,6 +1,18 @@
 use super::*;
+use crate::persistence_owner::ignore_rules::IgnoreRuleRequest;
 use crate::shared_file_publication::TrackedPublishPhase;
 use emulebb_ed2k::ed2k_server::{Ed2kOfferFilePublishPhase, Ed2kOfferFilesPublication};
+
+#[derive(Debug)]
+pub(crate) struct SharePathIgnored;
+
+impl std::fmt::Display for SharePathIgnored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("local share path is excluded from sharing")
+    }
+}
+
+impl std::error::Error for SharePathIgnored {}
 
 struct SharedFilePublicationContext {
     ed2k_connected: bool,
@@ -52,7 +64,14 @@ impl EmulebbCore {
         );
         let share = self
             .share_native_local_file_with_intent(path, request.name, progress, &roots)
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.is::<emulebb_metadata::SharedIgnorePolicyChanged>() {
+                    emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy.into()
+                } else {
+                    error
+                }
+            })?;
         self.share(&share.hash)
             .await
             .context("admitted local share is absent from the active library")
@@ -85,10 +104,12 @@ impl EmulebbCore {
             .await
             .with_context(|| format!("failed to inspect {}", source_path.display()))?;
         ensure!(metadata.is_file(), "local share path is not a file");
+        let policy = load_shared_file_ignore_policy(self)?;
         ensure!(
-            !load_shared_file_ignore_policy(self)?.should_ignore(source_path, &metadata),
-            "local share path is excluded from sharing"
+            !policy.should_ignore(source_path, &metadata),
+            SharePathIgnored
         );
+        let ignore_revision = policy.revision();
         let display_name = match requested_name {
             Some(name) => name,
             None => emulebb_metadata::NativePath::from(source_path)
@@ -101,12 +122,13 @@ impl EmulebbCore {
                 source_path,
                 &display_name,
                 progress,
-                emulebb_ed2k::ed2k_transfer::LocalIngestOptions {
+                Some(emulebb_metadata::MetadataLocalShareIntent {
                     roots,
                     index_type: Some(
                         ed2k_file_type_search_term(&display_name).unwrap_or("unknown"),
                     ),
-                },
+                    ignore_revision,
+                }),
             )
             .await?;
         self.queue_ed2k_shared_catalog_publish();
@@ -356,56 +378,53 @@ impl EmulebbCore {
         reload_progress_snapshot(self)
     }
 
-    pub fn shared_file_ignores(&self) -> Result<SharedFileIgnores> {
-        let custom = self
-            .metadata_store
-            .shared_file_ignore_patterns()?
-            .into_iter()
-            .map(|pattern| SharedFileIgnorePattern { pattern })
-            .collect();
-        let disabled = self
-            .metadata_store
-            .disabled_shared_default_ignore_rules()?
-            .into_iter()
-            .collect::<HashSet<_>>();
-        Ok(SharedFileIgnores {
-            custom,
-            defaults: shared_file_ignore_rules(&disabled),
-        })
+    pub async fn shared_file_ignores(&self) -> Result<LibraryReply<SharedFileIgnores>> {
+        self.apply_shared_ignore_rule(IgnoreRuleRequest::List).await
     }
 
-    pub async fn add_shared_file_ignore_pattern(&self, pattern: &str) -> Result<SharedFileIgnores> {
+    pub async fn add_shared_file_ignore_pattern(
+        &self,
+        pattern: &str,
+    ) -> Result<LibraryReply<SharedFileIgnores>> {
         crate::shared_directories::validate_shared_file_ignore_pattern(pattern)?;
-        self.metadata_store
-            .add_shared_file_ignore_pattern(pattern)?;
-        self.reload_shared_directories_detached().await?;
-        self.shared_file_ignores()
+        self.apply_shared_ignore_rule(IgnoreRuleRequest::Add(pattern.into()))
+            .await
     }
 
     pub async fn remove_shared_file_ignore_pattern(
         &self,
         pattern: &str,
-    ) -> Result<SharedFileIgnores> {
+    ) -> Result<LibraryReply<SharedFileIgnores>> {
         crate::shared_directories::validate_shared_file_ignore_pattern(pattern)?;
-        self.metadata_store
-            .remove_shared_file_ignore_pattern(pattern)?;
-        self.reload_shared_directories_detached().await?;
-        self.shared_file_ignores()
+        self.apply_shared_ignore_rule(IgnoreRuleRequest::Remove(pattern.into()))
+            .await
     }
 
     pub async fn set_shared_file_ignore_rule_enabled(
         &self,
         rule_key: &str,
         enabled: bool,
-    ) -> Result<SharedFileIgnores> {
+    ) -> Result<LibraryReply<SharedFileIgnores>> {
         ensure!(
             is_shared_file_ignore_rule(rule_key),
             "unknown shared-file ignore rule"
         );
-        self.metadata_store
-            .set_shared_default_ignore_rule_enabled(rule_key, enabled)?;
-        self.reload_shared_directories_detached().await?;
-        self.shared_file_ignores()
+        self.apply_shared_ignore_rule(IgnoreRuleRequest::SetDefault {
+            key: rule_key.into(),
+            enabled,
+        })
+        .await
+    }
+
+    async fn apply_shared_ignore_rule(
+        &self,
+        request: IgnoreRuleRequest,
+    ) -> Result<LibraryReply<SharedFileIgnores>> {
+        Ok(self
+            .persistence_owner
+            .owner(&self.metadata_store, &self.state)?
+            .ignore_rules(self, request)
+            .await?)
     }
 
     /// Create one canonical root without replacing the configured collection.

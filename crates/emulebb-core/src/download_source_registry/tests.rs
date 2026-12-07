@@ -8,10 +8,14 @@ use super::{
     CANDIDATE_LIVENESS_TTL, DownloadSourceCandidate, DownloadSourceRegistry, NNP_REASK_HOLD,
 };
 
+const FILE_A: Ed2kHash = Ed2kHash([0xaa; 16]);
+const FILE_B: Ed2kHash = Ed2kHash([0xbb; 16]);
+const FILE_C: Ed2kHash = Ed2kHash([0xcc; 16]);
+
 #[test]
 fn no_socket_probe_settlement_preserves_newer_lease_and_real_attempt_cooldown() {
     let source = source_with_hash([0x24; 16]);
-    let file = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let file = FILE_A;
     let now = Instant::now();
     let cooldown = Duration::from_secs(1200);
     let mut registry = DownloadSourceRegistry::default();
@@ -51,7 +55,7 @@ fn no_socket_probe_settlement_preserves_newer_lease_and_real_attempt_cooldown() 
 #[test]
 fn no_socket_probe_settlement_does_not_clear_no_needed_parts_hold() {
     let source = source_with_hash([0x25; 16]);
-    let file = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let file = FILE_A;
     let now = Instant::now();
     let mut registry = DownloadSourceRegistry::default();
     registry.add_candidate(now, candidate(file, source.clone()));
@@ -74,14 +78,8 @@ fn registry_derives_a4af_candidates_from_peer_fanout() {
     let mut registry = DownloadSourceRegistry::default();
     let now = Instant::now();
 
-    registry.add_candidate(
-        now,
-        candidate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", source.clone()),
-    );
-    registry.add_candidate(
-        now,
-        candidate("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", source.clone()),
-    );
+    registry.add_candidate(now, candidate(FILE_A, source.clone()));
+    registry.add_candidate(now, candidate(FILE_B, source.clone()));
 
     assert_eq!(registry.candidate_count_for_peer(&source), 2);
     assert_eq!(registry.a4af_candidate_count(), 1);
@@ -92,44 +90,23 @@ fn registry_leases_requested_registered_file_and_excludes_concurrent_peer_use() 
     let source = source_with_hash([0x22; 16]);
     let mut registry = DownloadSourceRegistry::default();
     let now = Instant::now();
-    registry.add_candidate(
-        now,
-        candidate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", source.clone()),
-    );
-    registry.add_candidate(
-        now,
-        candidate("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", source.clone()),
-    );
+    registry.add_candidate(now, candidate(FILE_A, source.clone()));
+    registry.add_candidate(now, candidate(FILE_B, source.clone()));
 
     let leased = registry
-        .lease_best_for_file(
-            now,
-            Duration::ZERO,
-            &source,
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        )
+        .lease_best_for_file(now, Duration::ZERO, &source, FILE_B)
         .unwrap();
 
-    assert_eq!(leased.file_hash, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    assert_eq!(leased.file_hash, FILE_B);
     assert!(
         registry
-            .lease_best_for_file(
-                now,
-                Duration::ZERO,
-                &source,
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-            )
+            .lease_best_for_file(now, Duration::ZERO, &source, FILE_B)
             .is_none()
     );
     registry.release_peer(&source);
     assert!(
         registry
-            .lease_best_for_file(
-                now,
-                Duration::ZERO,
-                &source,
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-            )
+            .lease_best_for_file(now, Duration::ZERO, &source, FILE_B)
             .is_some()
     );
 }
@@ -138,7 +115,7 @@ fn registry_leases_requested_registered_file_and_excludes_concurrent_peer_use() 
 fn registry_refreshing_same_source_does_not_bypass_retry_cooldown() {
     let source = source_with_hash([0x23; 16]);
     let mut registry = DownloadSourceRegistry::default();
-    let file = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let file = FILE_A;
     let now = Instant::now();
     let retry_cooldown = Duration::from_secs(20 * 60);
     registry.add_candidate(now, candidate(file, source.clone()));
@@ -172,34 +149,18 @@ fn registry_can_lease_each_registered_file_after_exclusive_owner_releases() {
     let source = source_with_hash([0x33; 16]);
     let mut registry = DownloadSourceRegistry::default();
     let now = Instant::now();
-    registry.add_candidate(
-        now,
-        candidate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", source.clone()),
-    );
-    registry.add_candidate(
-        now,
-        candidate("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", source.clone()),
-    );
+    registry.add_candidate(now, candidate(FILE_A, source.clone()));
+    registry.add_candidate(now, candidate(FILE_B, source.clone()));
 
     assert!(
         registry
-            .lease_best_for_file(
-                now,
-                Duration::ZERO,
-                &source,
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            )
+            .lease_best_for_file(now, Duration::ZERO, &source, FILE_A)
             .is_some()
     );
     registry.release_peer(&source);
     assert!(
         registry
-            .lease_best_for_file(
-                now,
-                Duration::ZERO,
-                &source,
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-            )
+            .lease_best_for_file(now, Duration::ZERO, &source, FILE_B)
             .is_some()
     );
 }
@@ -210,25 +171,16 @@ fn registry_borrows_all_other_files_and_skips_current() {
     let mut registry = DownloadSourceRegistry::default();
     let now = Instant::now();
     // Source membership does not choose which other job should execute.
-    registry.add_candidate(
-        now,
-        candidate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", source.clone()),
-    );
-    registry.add_candidate(
-        now,
-        candidate("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", source.clone()),
-    );
-    registry.add_candidate(
-        now,
-        candidate("cccccccccccccccccccccccccccccccc", source.clone()),
-    );
+    registry.add_candidate(now, candidate(FILE_A, source.clone()));
+    registry.add_candidate(now, candidate(FILE_B, source.clone()));
+    registry.add_candidate(now, candidate(FILE_C, source.clone()));
 
     let targets = registry
-        .swap_targets_for_peer(&source, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .swap_targets_for_peer(&source, FILE_A)
         .collect::<Vec<_>>();
     assert_eq!(targets.len(), 2);
-    assert_eq!(targets[0].file_hash, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-    assert_eq!(targets[1].file_hash, "cccccccccccccccccccccccccccccccc");
+    assert_eq!(targets[0].file_hash, FILE_B);
+    assert_eq!(targets[1].file_hash, FILE_C);
 }
 
 #[test]
@@ -236,14 +188,11 @@ fn registry_swap_target_is_none_when_peer_serves_only_the_current_file() {
     let source = source_with_hash([0x66; 16]);
     let mut registry = DownloadSourceRegistry::default();
     let now = Instant::now();
-    registry.add_candidate(
-        now,
-        candidate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", source.clone()),
-    );
+    registry.add_candidate(now, candidate(FILE_A, source.clone()));
 
     assert!(
         registry
-            .swap_targets_for_peer(&source, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .swap_targets_for_peer(&source, FILE_A)
             .next()
             .is_none()
     );
@@ -257,7 +206,7 @@ fn stale_candidates_age_out_of_the_per_file_count_and_are_pruned() {
     // count must reflect only currently-live candidates, and prune must keep
     // the map bounded.
     let mut registry = DownloadSourceRegistry::default();
-    let file = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let file = FILE_A;
     let t0 = Instant::now();
 
     // A dead source registered long ago.
@@ -298,8 +247,8 @@ fn release_file_clears_candidates_and_only_that_files_leases() {
     // candidate (an A4AF peer shared with a live transfer is not yanked out).
     let mut registry = DownloadSourceRegistry::default();
     let now = Instant::now();
-    let target = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let target = FILE_A;
+    let other = FILE_B;
 
     // Peer 1 serves only the target file and is leased on it.
     let peer_target = source_with_endpoint(0x01, 41200);
@@ -348,7 +297,7 @@ fn released_endpoint_stays_cooldown_deferred_until_retry_window_expires() {
     let source = source_with_endpoint(0x04, 41203);
     let mut registry = DownloadSourceRegistry::default();
     let now = Instant::now();
-    let file = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let file = FILE_A;
     let cooldown = Duration::from_secs(20 * 60);
     registry.add_candidate(now, candidate(file, source.clone()));
 
@@ -386,8 +335,8 @@ fn endpoint_cooldown_is_per_file_so_a_multi_file_peer_serves_files_back_to_back(
     let source = source_with_endpoint(0x05, 41204);
     let mut registry = DownloadSourceRegistry::default();
     let now = Instant::now();
-    let file_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let file_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let file_a = FILE_A;
+    let file_b = FILE_B;
     let cooldown = Duration::from_secs(20 * 60);
     registry.add_candidate(now, candidate(file_a, source.clone()));
 
@@ -426,7 +375,7 @@ fn nnp_hold_defers_the_lease_for_the_doubled_reask_interval() {
     let source = source_with_endpoint(0x10, 41300);
     let mut registry = DownloadSourceRegistry::default();
     let now = Instant::now();
-    let file = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let file = FILE_A;
     let cooldown = Duration::from_secs(20 * 60);
     registry.add_candidate(now, candidate(file, source.clone()));
 
@@ -470,7 +419,7 @@ fn peer_acquiring_needed_parts_clears_the_nnp_flag_and_resumes_normal_cadence() 
     let source = source_with_endpoint(0x11, 41301);
     let mut registry = DownloadSourceRegistry::default();
     let now = Instant::now();
-    let file = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let file = FILE_A;
     let cooldown = Duration::from_secs(20 * 60);
     registry.add_candidate(now, candidate(file, source.clone()));
     registry.mark_no_needed_parts(now, &source, file);
@@ -510,7 +459,7 @@ fn nnp_hold_refreshes_liveness_and_is_cleaned_up_with_its_candidate() {
     let source = source_with_endpoint(0x12, 41302);
     let mut registry = DownloadSourceRegistry::default();
     let t0 = Instant::now();
-    let file = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let file = FILE_A;
     registry.add_candidate(t0, candidate(file, source.clone()));
 
     // Marking NNP at t0+50min refreshes liveness: at t0+70min (past the TTL
@@ -537,8 +486,8 @@ fn nnp_purge_throttle_grants_once_per_40_second_window_per_file() {
     // one NNP source is purged per 40-second window per file.
     let mut registry = DownloadSourceRegistry::default();
     let now = Instant::now();
-    let file_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let file_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let file_a = FILE_A;
+    let file_b = FILE_B;
     assert!(registry.try_nnp_purge(now, file_a));
     assert!(!registry.try_nnp_purge(now + Duration::from_secs(39), file_a));
     // The window is per file: another file purges independently.
@@ -554,9 +503,9 @@ fn source_with_endpoint(last_octet: u8, tcp_port: u16) -> Ed2kFoundSource {
     source
 }
 
-fn candidate(file_hash: &str, source: Ed2kFoundSource) -> DownloadSourceCandidate {
+fn candidate(file_hash: Ed2kHash, source: Ed2kFoundSource) -> DownloadSourceCandidate {
     DownloadSourceCandidate {
-        file_hash: file_hash.to_string(),
+        file_hash,
         source,
         // Overwritten by add_candidate; placeholder only.
         last_seen: Instant::now(),

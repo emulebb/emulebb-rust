@@ -21,12 +21,14 @@ use crate::reachability::ExternalReachability;
 
 use super::{
     Ed2kServerConnectPlan, Ed2kServerListEvent, Ed2kServerListEventSender, Ed2kServerState,
-    Ed2kServerUdpDescriptionEvidence, Ed2kServerUdpStatusEvidence, OP_GLOBSERVSTATRES,
-    OP_SERVER_DESC_RES, OP_SERVER_LIST_RES, ResolvedServerEntry, configured_server_entries,
-    decode_server_list, ed2k_server_list_event_channel, resolve_server_entry,
+    Ed2kServerUdpDescriptionEvidence, Ed2kServerUdpEvidence, Ed2kServerUdpStatusEvidence,
+    OP_GLOBSERVSTATRES, OP_SERVER_DESC_RES, OP_SERVER_LIST_RES, ResolvedServerEntry,
+    configured_server_entries, decode_server_list, ed2k_server_list_event_channel,
+    resolve_server_entry,
     server_description::decode_server_description_response,
     server_status::{
-        ServerUdpPollSchedule, UDP_SERV_STAT_REASK_TIME, decode_server_status_response,
+        ServerStatusResponse, ServerUdpPollSchedule, UDP_SERV_STAT_REASK_TIME,
+        decode_server_status_response,
     },
     udp_runtime::{
         bind_server_udp_socket, read_server_udp_packet_with_key,
@@ -330,19 +332,26 @@ async fn poll_one_server_with_timeouts(
         server.entry.udp_key = 0;
     }
     let crypt_discovery = public_ip.is_some() && server.udp_obfuscation_enabled;
-    let (status_challenge, status_packet, status_started) = if crypt_discovery {
+    let (status, status_evidence, status_started) = if crypt_discovery {
         let challenge = send_server_udp_crypt_status_request(socket, server).await?;
-        let started = tokio::time::Instant::now();
-        match receive_opcode(
+        let started = Instant::now();
+        match receive_response(
             socket,
             server,
             OP_GLOBSERVSTATRES,
             Some(challenge),
             crypt_timeout,
+            |payload| {
+                Ok(decode_server_status_response(
+                    payload,
+                    challenge,
+                    server.entry.port,
+                ))
+            },
         )
         .await
         {
-            Ok(packet) => (challenge, packet, started),
+            Ok((status, evidence)) => (status, evidence, started),
             Err(error) => {
                 anyhow::ensure!(
                     current_public_ip() == public_ip,
@@ -354,30 +363,16 @@ async fn poll_one_server_with_timeouts(
                 );
                 let mut plaintext_server = server.clone();
                 plaintext_server.entry.udp_key = 0;
-                let challenge = send_server_udp_status_request(socket, &plaintext_server).await?;
-                let started = tokio::time::Instant::now();
-                let packet =
-                    receive_opcode(socket, server, OP_GLOBSERVSTATRES, None, response_timeout)
-                        .await?;
-                (challenge, packet, started)
+                poll_ordinary_status(socket, &plaintext_server, server, response_timeout).await?
             }
         }
     } else {
-        let challenge = send_server_udp_status_request(socket, server).await?;
-        let started = tokio::time::Instant::now();
-        let packet =
-            receive_opcode(socket, server, OP_GLOBSERVSTATRES, None, response_timeout).await?;
-        (challenge, packet, started)
+        poll_ordinary_status(socket, server, server, response_timeout).await?
     };
     anyhow::ensure!(
         current_public_ip() == public_ip,
         "server status address changed"
     );
-    let Some(status) =
-        decode_server_status_response(&status_packet.payload, status_challenge, server.entry.port)
-    else {
-        anyhow::bail!("status challenge mismatch");
-    };
     let ping_ms = u32::try_from(status_started.elapsed().as_millis()).unwrap_or(u32::MAX);
     let udp_key_ip = (status.udp_key != 0)
         .then(|| public_ip.map(|ip| u32::from_le_bytes(ip.octets())))
@@ -395,7 +390,7 @@ async fn poll_one_server_with_timeouts(
     let _ = events.send(Ed2kServerListEvent::StatusUpdated {
         endpoint: server.entry.base_endpoint_text(),
         udp_evidence: Some(Ed2kServerUdpStatusEvidence::new(
-            status_packet.evidence,
+            status_evidence,
             status.challenge,
         )),
         users: status.users,
@@ -415,12 +410,19 @@ async fn poll_one_server_with_timeouts(
     if add_servers_from_server {
         let list_result = async {
             send_server_udp_list_request(socket, server).await?;
-            receive_opcode(socket, server, OP_SERVER_LIST_RES, None, response_timeout).await
+            receive_response(
+                socket,
+                server,
+                OP_SERVER_LIST_RES,
+                None,
+                response_timeout,
+                |payload| Ok(Some(decode_server_list(payload))),
+            )
+            .await
         }
         .await;
         match list_result {
-            Ok(packet) => {
-                let discovered = decode_server_list(&packet.payload);
+            Ok((discovered, _)) => {
                 if !discovered.is_empty() {
                     let _ = events.send(Ed2kServerListEvent::DiscoveredServers(discovered));
                 }
@@ -437,17 +439,19 @@ async fn poll_one_server_with_timeouts(
         "server description address changed"
     );
     let description_challenge = send_server_udp_description_request(socket, server).await?;
-    let description_packet =
-        receive_opcode(socket, server, OP_SERVER_DESC_RES, None, response_timeout).await?;
-    let Some(metadata) =
-        decode_server_description_response(&description_packet.payload, description_challenge)?
-    else {
-        anyhow::bail!("description challenge mismatch");
-    };
+    let (metadata, description_evidence) = receive_response(
+        socket,
+        server,
+        OP_SERVER_DESC_RES,
+        None,
+        response_timeout,
+        |payload| decode_server_description_response(payload, description_challenge),
+    )
+    .await?;
     let _ = events.send(Ed2kServerListEvent::MetadataUpdated {
         endpoint: server.entry.base_endpoint_text(),
         udp_evidence: Some(Ed2kServerUdpDescriptionEvidence::new(
-            description_packet.evidence,
+            description_evidence,
             metadata.challenge,
             metadata.response_format,
         )),
@@ -460,21 +464,51 @@ async fn poll_one_server_with_timeouts(
     Ok(())
 }
 
-async fn receive_opcode(
+async fn poll_ordinary_status(
+    socket: &UdpSocket,
+    send_server: &ResolvedServerEntry,
+    receive_server: &ResolvedServerEntry,
+    timeout: Duration,
+) -> anyhow::Result<(ServerStatusResponse, Ed2kServerUdpEvidence, Instant)> {
+    let challenge = send_server_udp_status_request(socket, send_server).await?;
+    let started = Instant::now();
+    let (status, evidence) = receive_response(
+        socket,
+        receive_server,
+        OP_GLOBSERVSTATRES,
+        None,
+        timeout,
+        |payload| {
+            Ok(decode_server_status_response(
+                payload,
+                challenge,
+                receive_server.entry.port,
+            ))
+        },
+    )
+    .await?;
+    Ok((status, evidence, started))
+}
+
+async fn receive_response<T>(
     socket: &UdpSocket,
     server: &ResolvedServerEntry,
     expected_opcode: u8,
     decryption_key: Option<u32>,
     timeout: Duration,
-) -> anyhow::Result<super::ServerUdpPacket> {
+    decode: impl Fn(&[u8]) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<(T, Ed2kServerUdpEvidence)> {
+    // WHY: a late reply can have the right opcode and server address. Keep
+    // waiting for the current challenge within the original response window.
     tokio::time::timeout(timeout, async {
         loop {
             if let Some(packet) =
                 read_server_udp_packet_with_key(socket, server, decryption_key).await?
                 && packet.opcode == expected_opcode
                 && packet.evidence.peer().ip() == std::net::IpAddr::V4(server.ip)
+                && let Some(response) = decode(&packet.payload)?
             {
-                return Ok(packet);
+                return Ok((response, packet.evidence));
             }
         }
     })
@@ -499,8 +533,10 @@ mod tests {
         ed2k_server::{
             Ed2kServerConnectMode, Ed2kServerConnectPlan, Ed2kServerDescriptionResponseFormat,
             Ed2kServerUdpTransport, OP_EDONKEYPROT, OP_GLOBSERVSTATREQ, OP_SERVER_DESC_REQ,
-            server_entry::ConfiguredServerEntry, server_events::ed2k_server_list_event_channel,
+            ST_SERVERNAME, server_entry::ConfiguredServerEntry,
+            server_events::ed2k_server_list_event_channel, tag_codec::push_string_tag,
         },
+        ed2k_string::Ed2kStringEncoding,
     };
 
     async fn bind_plain_and_crypt_ports() -> (u16, UdpSocket, UdpSocket) {
@@ -533,6 +569,160 @@ mod tests {
             ..Ed2kRuntimeConfig::default()
         };
         Ed2kServerConnectPlan::new(config, Ed2kServerConnectMode::Automatic)
+    }
+
+    fn plain_server(base_port: u16) -> ResolvedServerEntry {
+        ResolvedServerEntry {
+            udp_obfuscation_enabled: false,
+            entry: ConfiguredServerEntry::from_endpoint_text(&format!("127.0.0.1:{base_port}"))
+                .unwrap(),
+            ip: Ipv4Addr::LOCALHOST,
+        }
+    }
+
+    fn status_reply(challenge: u32, users: u32) -> Vec<u8> {
+        let mut payload = challenge.to_le_bytes().to_vec();
+        payload.extend_from_slice(&users.to_le_bytes());
+        payload.extend_from_slice(&456u32.to_le_bytes());
+        framed(OP_GLOBSERVSTATRES, &payload)
+    }
+
+    fn tagged_description_reply(challenge: u32, name: &str) -> Vec<u8> {
+        let mut payload = challenge.to_le_bytes().to_vec();
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        push_string_tag(&mut payload, ST_SERVERNAME, name, Ed2kStringEncoding::Utf8);
+        framed(OP_SERVER_DESC_RES, &payload)
+    }
+
+    #[tokio::test]
+    async fn detached_poll_ignores_stale_status_and_tagged_description_replies() {
+        let (base_port, plain, _crypt) = bind_plain_and_crypt_ports().await;
+        let mut server = plain_server(base_port);
+        let responder = tokio::spawn(async move {
+            let mut buffer = [0u8; 256];
+            let (len, client) = plain.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(len, 6);
+            assert_eq!(buffer[..2], [OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
+            let status_challenge = u32::from_le_bytes(buffer[2..6].try_into().unwrap());
+            plain
+                .send_to(&status_reply(status_challenge ^ 1, 999), client)
+                .await
+                .unwrap();
+            plain
+                .send_to(&status_reply(status_challenge, 123), client)
+                .await
+                .unwrap();
+
+            let (len, client) = plain.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(len, 6);
+            assert_eq!(buffer[..2], [OP_EDONKEYPROT, OP_SERVER_DESC_REQ]);
+            let description_challenge = u32::from_le_bytes(buffer[2..6].try_into().unwrap());
+            plain
+                .send_to(
+                    &tagged_description_reply(description_challenge ^ (1 << 16), "Old Server"),
+                    client,
+                )
+                .await
+                .unwrap();
+            plain
+                .send_to(
+                    &tagged_description_reply(description_challenge, "Server café"),
+                    client,
+                )
+                .await
+                .unwrap();
+            (status_challenge, description_challenge)
+        });
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (events, mut inbox) = ed2k_server_list_event_channel();
+
+        poll_one_server_with_timeouts(
+            &client,
+            &mut server,
+            || None,
+            false,
+            &events,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let (status_challenge, description_challenge) = responder.await.unwrap();
+
+        assert!(matches!(
+            inbox.try_recv().unwrap(),
+            Ed2kServerListEvent::StatusUpdated {
+                users: 123,
+                udp_evidence: Some(evidence),
+                ..
+            } if evidence.challenge() == status_challenge
+        ));
+        assert!(matches!(
+            inbox.try_recv().unwrap(),
+            Ed2kServerListEvent::MetadataUpdated {
+                name: Some(name),
+                udp_evidence: Some(evidence),
+                ..
+            } if name == "Server café"
+                && evidence.challenge() == description_challenge
+                && evidence.response_format() == Ed2kServerDescriptionResponseFormat::Tagged
+        ));
+        assert!(inbox.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn detached_poll_times_out_at_the_original_status_deadline() {
+        let (base_port, plain, _crypt) = bind_plain_and_crypt_ports().await;
+        let mut server = plain_server(base_port);
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (events, mut inbox) = ed2k_server_list_event_channel();
+        let poll = poll_one_server_with_timeouts(
+            &client,
+            &mut server,
+            || None,
+            false,
+            &events,
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+        );
+        tokio::pin!(poll);
+        let mut buffer = [0u8; 256];
+        let peer = tokio::select! {
+            result = &mut poll => panic!("status wait ended before a reply: {result:?}"),
+            request = plain.recv_from(&mut buffer) => {
+                let (len, peer) = request.unwrap();
+                assert_eq!(len, 6);
+                assert_eq!(buffer[..2], [OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
+                peer
+            }
+        };
+        let challenge = u32::from_le_bytes(buffer[2..6].try_into().unwrap());
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        // WHY: the OS reports socket readiness on real time. Resume the clock
+        // until the stale reply is ready to read.
+        tokio::time::resume();
+        plain
+            .send_to(&status_reply(challenge ^ 1, 999), peer)
+            .await
+            .unwrap();
+        client.readable().await.unwrap();
+        tokio::time::pause();
+        tokio::select! {
+            biased;
+            result = &mut poll => panic!("stale reply ended the status wait: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+
+        let error = tokio::select! {
+            result = &mut poll => result.unwrap_err(),
+            () = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("stale reply extended the status deadline")
+            }
+        };
+        assert_eq!(error.to_string(), "response timed out");
+        assert!(inbox.try_recv().is_err());
     }
 
     #[tokio::test]

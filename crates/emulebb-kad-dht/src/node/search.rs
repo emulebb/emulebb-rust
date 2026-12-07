@@ -19,7 +19,8 @@ use emulebb_kad_proto::{
     },
 };
 use emulebb_kad_routing::Contact;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -230,17 +231,29 @@ impl DhtNode {
     /// up to `SEARCHFINDBUDDY_TOTAL` answers, all inside the oracle search
     /// lifetime minus its stop grace. `FINDBUDDY_RES` replies are consumed by
     /// the caller's unsolicited-packet dispatch, not collected here.
-    pub async fn find_buddy_search(&self, request: FindBuddyReq, work_class: RpcWorkClass) {
+    pub async fn find_buddy_search(
+        &self,
+        request: FindBuddyReq,
+        work_class: RpcWorkClass,
+        refused_buddy_ips: HashSet<Ipv4Addr>,
+    ) {
         let target = request.buddy_id;
         // Oracle CSearchManager::StartSearch drops a duplicate same-target
         // search (AlreadySearchingFor); the permit also caps concurrency.
         let Ok(_permit) = self.try_acquire_search_permit(target) else {
             return;
         };
-        let initial = self.closest_traversal_seed(&target).await;
+        // A cooled IP can still answer routing queries. Include enough seed
+        // contacts to leave room for replacement buddies beyond the closest K.
+        let initial = self
+            .closest_search_contacts(target, K.saturating_add(refused_buddy_ips.len()))
+            .await;
         let config = TraversalConfig {
             target,
-            search_kind: TraversalKind::FindBuddy { request },
+            search_kind: TraversalKind::FindBuddy {
+                request,
+                refused_buddy_ips,
+            },
             timeout: FIND_BUDDY_LOOKUP_TIMEOUT,
             response_grace: Duration::ZERO,
             query_timeout: Duration::from_secs(10),

@@ -49,16 +49,8 @@ pub(super) fn extract_open_media_metadata(
     display_name: &str,
     file_size: u64,
 ) -> Ed2kMediaMetadata {
-    let extension = display_name
-        .rsplit_once('.')
-        .map(|(_, extension)| extension.to_ascii_lowercase())
-        .unwrap_or_default();
-    let uses_media_parser = extension_uses_media_parser(&extension);
-    let sniff_bytes = if uses_media_parser {
-        MEDIA_MAGIC_SNIFF_BYTES
-    } else {
-        MAGIC_SNIFF_BYTES
-    };
+    let extension = media_extension(display_name);
+    let sniff_bytes = media_sniff_bytes(&extension);
     let prefix_capacity = file_size.min(MAX_PREFIX_BYTES) as usize;
     let mut prefix = Vec::with_capacity(prefix_capacity.min(sniff_bytes));
     if file
@@ -69,22 +61,8 @@ pub(super) fn extract_open_media_metadata(
     {
         return Ed2kMediaMetadata::default();
     }
-    if uses_media_parser {
-        if !extension_matches_media_magic(&extension, &prefix) {
-            // WHY: Real libraries contain mislabeled/corrupt files. Passing those
-            // into Symphonia makes it scan another 1 MiB and log an error after
-            // the mandatory whole-file ED2K/AICH pass. A 4 KiB signature gate
-            // preserves supported formats while bounding the false-extension
-            // path before the large prefix and demuxer probes.
-            return Ed2kMediaMetadata::default();
-        }
-    } else if !has_legacy_media_magic(&prefix) {
-        // WHY: The common large-library case includes documents, archives, and
-        // arbitrary binary files. Reading up to 2 MiB from every one after
-        // the mandatory ED2K/AICH hash pass doubled physical I/O for those
-        // files without producing media fields. A tiny magic sniff preserves
-        // extensionless ID3/RIFF detection while making non-media a bounded
-        // metadata operation.
+    if !matches_media_magic(&extension, &prefix) {
+        // Keep mislabeled files away from the larger prefix and demuxer probes.
         return Ed2kMediaMetadata::default();
     }
     // WHY: allocate the full prefix only after magic justifies a parser.
@@ -125,6 +103,36 @@ pub(super) fn extract_open_media_metadata(
         media.codec = codec.to_string();
     }
     media
+}
+
+/// Decide if the mandatory ingest block warrants optional media probing.
+pub(super) fn media_probe_candidate(display_name: &str, first_block: &[u8]) -> bool {
+    let extension = media_extension(display_name);
+    let prefix = &first_block[..first_block.len().min(media_sniff_bytes(&extension))];
+    matches_media_magic(&extension, prefix)
+}
+
+fn media_extension(display_name: &str) -> String {
+    display_name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn media_sniff_bytes(extension: &str) -> usize {
+    if extension_uses_media_parser(extension) {
+        MEDIA_MAGIC_SNIFF_BYTES
+    } else {
+        MAGIC_SNIFF_BYTES
+    }
+}
+
+fn matches_media_magic(extension: &str, prefix: &[u8]) -> bool {
+    if extension_uses_media_parser(extension) {
+        extension_matches_media_magic(extension, prefix)
+    } else {
+        has_legacy_media_magic(prefix)
+    }
 }
 
 fn extension_uses_media_parser(extension: &str) -> bool {
@@ -826,6 +834,19 @@ mod tests {
             extract_media_metadata(extensionless_mp3.path(), "opaque.bin").artist,
             "Example Artist",
         );
+    }
+
+    #[test]
+    fn ingest_probe_uses_only_the_original_media_sniff_window() {
+        let mut block = [0x5a; MEDIA_MAGIC_SNIFF_BYTES + 1];
+        block[MEDIA_MAGIC_SNIFF_BYTES - 3..].copy_from_slice(b"ftyp");
+        assert!(!media_probe_candidate("sample.MP4", &block));
+        block[MEDIA_MAGIC_SNIFF_BYTES - 4..MEDIA_MAGIC_SNIFF_BYTES].copy_from_slice(b"ftyp");
+        assert!(media_probe_candidate("sample.MP4", &block));
+        assert!(!media_probe_candidate("sample.bin", &block));
+        assert!(media_probe_candidate("extensionless", b"ID3"));
+        assert!(media_probe_candidate("extensionless", b"RIFF"));
+        assert!(!media_probe_candidate("extensionless", b"RI"));
     }
 
     #[test]

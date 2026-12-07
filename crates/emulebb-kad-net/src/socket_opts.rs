@@ -5,7 +5,8 @@
 //! - **`IP_UNICAST_IF` egress pinning** to the VPN/tunnel interface
 //!   (eMule `ApplyConfiguredIpv4UnicastInterface` / `BindInterfaceSocketSeams`),
 //!   so split-tunnel routing cannot leak P2P traffic onto the LAN — applied via
-//!   socket2's `bind_device_by_index_v4` (portable; Windows uses `IP_UNICAST_IF`).
+//!   socket2's `bind_device_by_index_v4` on supported Unix targets and
+//!   `IP_UNICAST_IF` on Windows.
 //! - **Enlarged UDP receive buffer** (eMule `kBroadbandUdpReceiveBufferBytes`)
 //!   so bursts of UDP packets are not dropped.
 
@@ -62,7 +63,7 @@ pub fn pin_egress_to_interface(sock: SockRef<'_>, if_index: Option<u32>) -> io::
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "freebsd")))]
 pub fn pin_egress_to_interface(sock: SockRef<'_>, if_index: Option<u32>) -> io::Result<()> {
     let applied = match if_index.and_then(NonZeroU32::new) {
         None => None,
@@ -80,6 +81,18 @@ pub fn pin_egress_to_interface(sock: SockRef<'_>, if_index: Option<u32>) -> io::
         }
     };
     egress_audit::record(&sock, applied);
+    Ok(())
+}
+
+#[cfg(target_os = "freebsd")]
+pub fn pin_egress_to_interface(sock: SockRef<'_>, if_index: Option<u32>) -> io::Result<()> {
+    if if_index.and_then(NonZeroU32::new).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "IPv4 socket egress pinning is unavailable on FreeBSD",
+        ));
+    }
+    egress_audit::record(&sock, None);
     Ok(())
 }
 
@@ -129,5 +142,14 @@ mod tests {
         let sock = UdpSocket::bind((test_bind_ip(), 0)).expect("bind udp");
         pin_egress_to_interface(SockRef::from(&sock), None).expect("none is noop");
         pin_egress_to_interface(SockRef::from(&sock), Some(0)).expect("zero is noop");
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn freebsd_rejects_a_requested_interface_pin() {
+        let socket = UdpSocket::bind((test_bind_ip(), 0)).expect("bind udp");
+        let error = pin_egress_to_interface(SockRef::from(&socket), Some(1))
+            .expect_err("FreeBSD must reject a requested interface pin");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 }

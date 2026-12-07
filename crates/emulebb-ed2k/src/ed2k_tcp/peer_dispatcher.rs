@@ -5,7 +5,10 @@ use std::{
 
 use anyhow::Result;
 
-use super::{Ed2kTransport, Ed2kTransportMode, EmuleTcpPacket};
+use super::{
+    Ed2kHelloIdentity, Ed2kTransport, Ed2kTransportMode, EmuleTcpPacket, PeerHelloUdpReachability,
+    current_peer_hello_identity, current_peer_hello_udp_port,
+};
 
 /// Which side created the physical peer TCP connection.
 ///
@@ -31,6 +34,7 @@ pub(in crate::ed2k_tcp) struct Ed2kPeerDispatcher {
     transport: Ed2kTransport,
     peer_addr: SocketAddr,
     origin: Ed2kPeerConnectionOrigin,
+    hello_udp_reachability: Option<PeerHelloUdpReachability>,
 }
 
 impl Ed2kPeerDispatcher {
@@ -44,7 +48,27 @@ impl Ed2kPeerDispatcher {
             transport,
             peer_addr,
             origin,
+            hello_udp_reachability: None,
         }
+    }
+
+    pub(super) fn with_hello_udp_reachability(
+        mut self,
+        reachability: Option<PeerHelloUdpReachability>,
+    ) -> Self {
+        self.hello_udp_reachability = reachability;
+        self
+    }
+
+    pub(super) async fn current_hello_identity(
+        &mut self,
+        identity: &Ed2kHelloIdentity,
+    ) -> Ed2kHelloIdentity {
+        current_peer_hello_identity(self.hello_udp_reachability.as_ref(), identity).await
+    }
+
+    pub(super) async fn current_hello_udp_port(&mut self, fallback_port: u16) -> u16 {
+        current_peer_hello_udp_port(self.hello_udp_reachability.as_ref(), fallback_port).await
     }
 
     /// A command can interrupt only the cancellation-safe initial buffer fill.

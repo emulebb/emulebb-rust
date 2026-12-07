@@ -101,6 +101,18 @@ impl super::MetadataStore {
         }
         let first_delivery = persisted_delivery.is_none()
             && manifest.delivery_state == MetadataTransferDeliveryState::Delivered;
+        let attempt_paths = if first_delivery {
+            // The delivered-state trigger clears this attempt during the update.
+            tx.query_row(
+                "SELECT staging_path_id,destination_path_id
+                 FROM download_delivery_attempts WHERE job_id=?1",
+                [manifest.token.job_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
         let mut reconciled = manifest.clone();
         if let Some((_, ownership, fingerprint)) = persisted_delivery {
             // WHY: a same-generation checkpoint can predate the dedicated
@@ -237,6 +249,14 @@ impl super::MetadataStore {
             )?;
         }
         if first_delivery {
+            if let Some((staging_path_id, destination_path_id)) = attempt_paths {
+                reclaim_unowned_journal_path(&tx, manifest.token.job_id, Some(staging_path_id))?;
+                reclaim_unowned_journal_path(
+                    &tx,
+                    manifest.token.job_id,
+                    Some(destination_path_id),
+                )?;
+            }
             // WHY: delivery is durable before retirement can run. Record the
             // outcome here so a concurrent removal cannot classify it as cancelled.
             tx.execute(
@@ -246,7 +266,7 @@ impl super::MetadataStore {
             )?;
         }
         let prepared = prepare(reconciled)?;
-        tx.commit()?;
+        crate::download_job_store::commit_job_write(tx)?;
         Ok(prepared)
     }
 
@@ -748,13 +768,14 @@ impl super::MetadataStore {
     }
 
     pub fn clear_shared_source_failure(&self, source_path: &Path) -> Result<bool> {
+        let native = NativePath::from(source_path);
         let conn = self.connection()?;
-        let Some(path_id) = local_path_id(&conn, source_path)? else {
-            return Ok(false);
-        };
+        // Resolve the native path in the deleting statement. Another handle
+        // may reclaim an unowned path row and reuse its integer ID.
         let deleted = conn.execute(
-            "DELETE FROM shared_file_scan_failures WHERE path_id = ?1",
-            params![path_id],
+            "DELETE FROM shared_file_scan_failures WHERE path_id = (
+                SELECT id FROM local_paths WHERE platform=?1 AND native_path=?2)",
+            params![NativePath::platform(), native.storage_bytes()],
         )?;
         Ok(deleted != 0)
     }
@@ -822,10 +843,10 @@ impl super::MetadataStore {
             target_path != staging_path,
             "delivery target and staging paths must differ"
         );
-        ensure!(
-            target_path.parent().is_some() && target_path.parent() == staging_path.parent(),
-            "delivery target and staging paths must share one parent directory"
-        );
+        let destination_path = target_path
+            .parent()
+            .filter(|parent| Some(*parent) == staging_path.parent())
+            .context("delivery target and staging paths must share one parent directory")?;
         ensure!(
             staging_path.file_name().is_some_and(|name| {
                 name == std::ffi::OsStr::new(&format!(".emulebb-delivery-{attempt_id}.tmp"))
@@ -868,6 +889,7 @@ impl super::MetadataStore {
         }
         let target_path_id = upsert_local_path(&tx, target_path)?;
         let staging_path_id = upsert_local_path(&tx, staging_path)?;
+        let destination_path_id = upsert_local_path(&tx, destination_path)?;
         ensure!(
             target_path_id != staging_path_id,
             "delivery target and staging paths must have distinct native identities"
@@ -877,15 +899,16 @@ impl super::MetadataStore {
             r#"
             INSERT INTO download_delivery_attempts(
                 job_id, attempt_id, phase, target_path_id, staging_path_id,
-                created_at_s, updated_at_s
+                destination_path_id, created_at_s, updated_at_s
             )
-            VALUES (?1, ?2, 'prepared', ?3, ?4, ?5, ?5)
+            VALUES (?1, ?2, 'prepared', ?3, ?4, ?5, ?6, ?6)
             "#,
             params![
                 job_id,
                 attempt_id.hyphenated().to_string(),
                 target_path_id,
                 staging_path_id,
+                destination_path_id,
                 now,
             ],
         )?;
@@ -1056,19 +1079,26 @@ impl super::MetadataStore {
     pub fn publish_reserved_delivery_attempt(
         &self,
         token: JobToken,
-        attempt_id: Uuid,
+        reservation: &crate::MetadataDeliveryOutputReservation,
         fingerprint: &NativeFileFingerprint,
     ) -> Result<Option<MetadataTransferDeliveryAttempt>> {
         let job_id = token.job_id;
+        if reservation.originating_job_id != job_id
+            || reservation.output_identity != Some(fingerprint.identity)
+        {
+            return Ok(None);
+        }
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = attempt_id.to_string();
-        let reserved: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM download_delivery_exclusions WHERE reservation_id = ?1 AND originating_job_id=?2)",
-            params![id,job_id],
-            |row| row.get(0),
-        )?;
-        if !reserved {
+        let id = reservation.reservation_id.to_string();
+        if crate::delivery_exclusion_store::reservation_by_id(
+            &tx,
+            job_id,
+            reservation.reservation_id,
+        )?
+        .as_ref()
+            != Some(reservation)
+        {
             return Ok(None);
         }
         let changed = tx.execute(
@@ -1113,12 +1143,21 @@ impl super::MetadataStore {
         if !current || delivery_attempt_by_job(&tx, token.job_id)?.as_ref() != Some(expected) {
             return Ok(false);
         }
-        let changed = tx.execute(
-            "DELETE FROM download_delivery_attempts WHERE job_id=?1 AND attempt_id=?2",
-            params![token.job_id, expected.attempt_id.to_string()],
-        )?;
+        let cleared = tx
+            .query_row(
+                "DELETE FROM download_delivery_attempts WHERE job_id=?1 AND attempt_id=?2
+                 RETURNING staging_path_id,destination_path_id",
+                params![token.job_id, expected.attempt_id.to_string()],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let Some((staging_path_id, destination_path_id)) = cleared else {
+            return Ok(false);
+        };
+        reclaim_unowned_journal_path(&tx, token.job_id, Some(staging_path_id))?;
+        reclaim_unowned_journal_path(&tx, token.job_id, Some(destination_path_id))?;
         tx.commit()?;
-        Ok(changed != 0)
+        Ok(true)
     }
 
     pub fn begin_transfer_deletion_tombstone(
@@ -1303,8 +1342,11 @@ impl super::MetadataStore {
         id: JobId,
         tombstone_id: Uuid,
     ) -> Result<bool> {
-        let changed = self.connection()?.execute(
-            r#"
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cleared = tx
+            .query_row(
+                r#"
             DELETE FROM download_delivery_tombstones
             WHERE job_id = (
                 SELECT download_jobs.id
@@ -1315,10 +1357,18 @@ impl super::MetadataStore {
             )
               AND tombstone_id = ?2
               AND phase = 'prepared'
+            RETURNING NULLIF(tombstone_path_id,original_path_id)
             "#,
-            params![id, tombstone_id.hyphenated().to_string()],
-        )?;
-        Ok(changed != 0)
+                params![id, tombstone_id.hyphenated().to_string()],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+        let Some(tombstone_path_id) = cleared else {
+            return Ok(false);
+        };
+        reclaim_unowned_journal_path(&tx, id, tombstone_path_id)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Settle an exact snapshot after reclaiming its owned object or deciding
@@ -1343,24 +1393,48 @@ impl super::MetadataStore {
         {
             return Ok(false);
         }
-        let changed = tx.execute(
-            "DELETE FROM download_delivery_tombstones WHERE job_id=?1 AND tombstone_id=?2",
-            params![token.job_id, expected.tombstone_id.to_string()],
-        )?;
+        let cleared = tx
+            .query_row(
+                "DELETE FROM download_delivery_tombstones WHERE job_id=?1 AND tombstone_id=?2
+                 RETURNING NULLIF(tombstone_path_id,original_path_id)",
+                params![token.job_id, expected.tombstone_id.to_string()],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+        let Some(tombstone_path_id) = cleared else {
+            return Ok(false);
+        };
+        reclaim_unowned_journal_path(&tx, token.job_id, tombstone_path_id)?;
         tx.commit()?;
-        Ok(changed != 0)
+        Ok(true)
     }
 
     /// Additional delivered-output deletion intent. Internal pieces always use
     /// the shared retirement journal, independent of this destructive choice.
-    pub fn request_transfer_deletion(&self, id: JobId) -> Result<bool> {
+    /// Report first visibility loss separately from a repeated or upgraded authorization.
+    pub fn request_transfer_deletion(
+        &self,
+        id: JobId,
+    ) -> Result<crate::TransferDeletionRequestOutcome> {
+        use crate::TransferDeletionRequestOutcome;
+
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        request_job_removal(&tx, id, true)?;
-        let requested = tx.query_row("SELECT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1 AND delete_requested_at_s IS NOT NULL)",
-            [id], |row| row.get::<_,bool>(0))?;
-        tx.commit()?;
-        Ok(requested)
+        let previous: Option<(bool, bool)> = tx.query_row(
+            "SELECT removed_at_s IS NULL, delete_requested_at_s IS NOT NULL FROM download_jobs WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let changed = request_job_removal(&tx, id, true)?;
+        let outcome = match previous {
+            Some((true, _)) if changed => TransferDeletionRequestOutcome::NewlyRemoved,
+            Some((_, requested)) if changed || requested => {
+                TransferDeletionRequestOutcome::AlreadyRemoved
+            }
+            _ => TransferDeletionRequestOutcome::Ineligible,
+        };
+        crate::download_job_store::commit_job_write(tx)?;
+        Ok(outcome)
     }
 
     pub fn transfer_deletion_requested(&self, id: JobId) -> Result<bool> {
@@ -1427,14 +1501,18 @@ impl super::MetadataStore {
 
     /// Record terminal completion and durably own only its internal piece
     /// directory. The delivered output and verified local content are retained.
-    pub fn request_transfer_retirement(&self, token: JobToken) -> Result<bool> {
+    pub fn request_transfer_retirement(
+        &self,
+        token: JobToken,
+    ) -> Result<crate::TransferRetirementRequestOutcome> {
+        use crate::TransferRetirementRequestOutcome;
         let id = token.job_id;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let job_id = tx
+        let completion = tx
             .query_row(
                 r#"
-                SELECT download_jobs.id
+                SELECT download_jobs.id, download_jobs.finalized_at_s IS NULL
                 FROM download_jobs
                 JOIN known_files ON known_files.id = download_jobs.known_file_id
                 JOIN verified_local_content ON verified_local_content.known_file_id = known_files.id
@@ -1446,11 +1524,11 @@ impl super::MetadataStore {
                   AND download_jobs.delete_requested_at_s IS NULL
                 "#,
                 params![id,i64::try_from(token.generation)?],
-                |row| row.get::<_, i64>(0),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
             )
             .optional()?;
-        let Some(job_id) = job_id else {
-            return Ok(false);
+        let Some((job_id, newly_finalized)) = completion else {
+            return Ok(TransferRetirementRequestOutcome::Ineligible);
         };
         tx.execute(
             "UPDATE download_jobs SET finalized_at_s=coalesce(finalized_at_s,?2), updated_at_s=?2 WHERE id=?1",
@@ -1458,7 +1536,11 @@ impl super::MetadataStore {
         )?;
         reserve_internal_retirement(&tx, token.job_id)?;
         tx.commit()?;
-        Ok(true)
+        Ok(if newly_finalized {
+            TransferRetirementRequestOutcome::Finalized
+        } else {
+            TransferRetirementRequestOutcome::AlreadyFinalized
+        })
     }
 
     pub fn pending_transfer_retirement_jobs_after(
@@ -1498,15 +1580,22 @@ impl super::MetadataStore {
     pub fn finalize_transfer_retirement(&self, id: JobId) -> Result<bool> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let pending: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM download_retirements r JOIN download_jobs j ON j.id=r.job_id
-            WHERE r.job_id=?1 AND (j.finalized_at_s IS NOT NULL OR j.removed_at_s IS NOT NULL))",[id],|row| row.get(0))?;
-        if !pending {
+        let target_path_id = tx
+            .query_row(
+                "SELECT r.target_path_id FROM download_retirements r JOIN download_jobs j ON j.id=r.job_id
+                 WHERE r.job_id=?1 AND (j.finalized_at_s IS NOT NULL OR j.removed_at_s IS NOT NULL)",
+                [id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+        let Some(target_path_id) = target_path_id else {
             return Ok(false);
-        }
+        };
         // Output journals retain the compact owner row independently. They do
         // not require large internal piece/source/hash children after safe cleanup.
         retire_job_children(&tx, id)?;
         tx.execute("DELETE FROM download_retirements WHERE job_id=?1", [id])?;
+        reclaim_unowned_journal_path(&tx, id, target_path_id)?;
         tx.execute(
             "UPDATE download_jobs SET internal_storage_retired=1,updated_at_s=?2 WHERE id=?1",
             params![id, crate::store::unix_s()],
@@ -1850,10 +1939,38 @@ fn delivery_attempt_from_row(
     })
 }
 
+// WHY: settled UUID paths can be reclaimed only when the journal no longer
+// owns them. Live job paths, verification markers and other FK owners survive.
+fn reclaim_unowned_journal_path(
+    tx: &rusqlite::Transaction<'_>,
+    job_id: JobId,
+    path_id: Option<i64>,
+) -> Result<()> {
+    let Some(path_id) = path_id else {
+        return Ok(());
+    };
+    match tx.execute(
+        "DELETE FROM local_paths WHERE id=?1
+         AND NOT EXISTS(SELECT 1 FROM temp.session_verified_local_paths WHERE path_id=?1)
+         AND NOT EXISTS(SELECT 1 FROM download_jobs WHERE id=?2
+             AND (storage_path_id=?1 OR selected_temp_path_id=?1 OR delivered_path_id=?1))",
+        params![path_id, job_id],
+    ) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn retire_job_children(tx: &rusqlite::Transaction<'_>, id: JobId) -> Result<()> {
     for table in [
         "download_job_pieces",
         "download_job_sources",
+        "download_job_hostname_hints",
         "download_job_md4_part_hashes",
         "download_job_aich_part_hashes",
         "download_job_verified_ranges",
@@ -2385,7 +2502,9 @@ pub(crate) const TRANSFER_COUNTS_SQL: &str = "SELECT
     completed-delete_requested_completed
     FROM download_job_counts WHERE id=1";
 
-fn transfer_counts_from_connection(conn: &rusqlite::Connection) -> Result<MetadataTransferCounts> {
+pub(super) fn transfer_counts_from_connection(
+    conn: &rusqlite::Connection,
+) -> Result<MetadataTransferCounts> {
     conn.query_row(TRANSFER_COUNTS_SQL, [], |row| {
         Ok(MetadataTransferCounts {
             total: crate::sql_value::unsigned::<usize>(row, 0)?,
@@ -2539,21 +2658,6 @@ fn optional_local_path_id(
     path.filter(|path| !path.as_os_str().is_empty())
         .map(|path| upsert_local_path(tx, path))
         .transpose()
-}
-
-fn local_path_id(conn: &rusqlite::Connection, path: &Path) -> Result<Option<i64>> {
-    let native_path = NativePath::from(path);
-    conn.query_row(
-        r#"
-        SELECT id
-        FROM local_paths
-        WHERE platform = ?1 AND native_path = ?2
-        "#,
-        params![NativePath::platform(), native_path.storage_bytes()],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(Into::into)
 }
 
 fn delivery_state_to_sql(state: MetadataTransferDeliveryState) -> &'static str {

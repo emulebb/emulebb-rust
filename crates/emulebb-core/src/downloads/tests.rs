@@ -296,7 +296,7 @@ async fn job_controls_preserve_allocation_and_require_explicit_storage_failure_r
     .unwrap();
     let failed = core
         .ed2k_transfers
-        .fail_download_job_storage(token, &failure)
+        .fail_download_job_storage(token, &failure, None)
         .await
         .unwrap();
     assert!(failed.applied);

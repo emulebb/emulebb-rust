@@ -29,10 +29,10 @@ pub(super) const UDP_SERV_STAT_REASK_TIME: Duration = Duration::from_secs(4 * 36
 /// as a hard floor below which we never re-ping a server.
 pub(super) const UDP_SERV_STAT_MIN_REASK_TIME: Duration = Duration::from_secs(20 * 60);
 
-/// One runtime-wide clock per resolved server base endpoint. Both UDP status
-/// drivers claim a probe here before sending, including across TCP reconnects.
+/// Daemon-local probe history per resolved server base endpoint, shared by
+/// both UDP status drivers across TCP reconnects and P2P runtime replacement.
 #[derive(Default)]
-pub(super) struct ServerUdpPollSchedule(Mutex<HashMap<SocketAddr, ServerUdpPoll>>);
+pub struct ServerUdpPollSchedule(Mutex<HashMap<SocketAddr, ServerUdpPoll>>);
 
 struct ServerUdpPoll {
     attempted_at: TokioInstant,

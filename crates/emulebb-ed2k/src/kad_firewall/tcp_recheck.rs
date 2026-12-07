@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use time::{OffsetDateTime, SignedDuration};
 
 use super::{KadFirewallState, TcpFirewallCheckRound};
 
@@ -34,7 +34,7 @@ impl KadFirewallState {
     /// Start a fresh TCP firewall recheck round (oracle `SetFirewalled` +
     /// `SetRecheckIP`): snapshot the previous verdict, reset the open-ack count,
     /// and open a new 4-helper budget round. Idempotent while a round is active.
-    pub fn begin_tcp_recheck(&mut self, started_at: DateTime<Utc>) {
+    pub fn begin_tcp_recheck(&mut self, started_at: OffsetDateTime) {
         if self.active_tcp_round.is_some() {
             return;
         }
@@ -59,7 +59,7 @@ impl KadFirewallState {
     /// Remember an IP we just sent a `KADEMLIA2_FIREWALLED2_REQ` to, so its
     /// later TCP connect-back ack / `FIREWALLED_RES` is accepted (oracle
     /// `AddKadFirewallRequest`). Also prunes entries older than the 180s TTL.
-    pub fn add_tcp_firewall_check_ip(&mut self, ip: IpAddr, now: DateTime<Utc>) {
+    pub fn add_tcp_firewall_check_ip(&mut self, ip: IpAddr, now: OffsetDateTime) {
         self.prune_tcp_firewall_check_ips(now);
         self.tcp_firewall_check_ips.insert(ip, now);
     }
@@ -67,26 +67,25 @@ impl KadFirewallState {
     /// Whether `ip` was probed for a firewall check within the TTL window
     /// (oracle `IsKadFirewallCheckIP`).
     #[must_use]
-    pub fn is_tcp_firewall_check_ip(&self, ip: IpAddr, now: DateTime<Utc>) -> bool {
+    pub fn is_tcp_firewall_check_ip(&self, ip: IpAddr, now: OffsetDateTime) -> bool {
         self.tcp_firewall_check_ips
             .get(&ip)
             .is_some_and(|probed_at| {
-                now.signed_duration_since(*probed_at)
-                    < ChronoDuration::seconds(TCP_FIREWALL_CHECK_IP_TTL_SECS)
+                (now - *probed_at) < SignedDuration::seconds(TCP_FIREWALL_CHECK_IP_TTL_SECS)
             })
     }
 
-    fn prune_tcp_firewall_check_ips(&mut self, now: DateTime<Utc>) {
-        let ttl = ChronoDuration::seconds(TCP_FIREWALL_CHECK_IP_TTL_SECS);
+    fn prune_tcp_firewall_check_ips(&mut self, now: OffsetDateTime) {
+        let ttl = SignedDuration::seconds(TCP_FIREWALL_CHECK_IP_TTL_SECS);
         self.tcp_firewall_check_ips
-            .retain(|_, probed_at| now.signed_duration_since(*probed_at) < ttl);
+            .retain(|_, probed_at| now - *probed_at < ttl);
     }
 
     /// Record an inbound `OP_KAD_FWTCPCHECK_ACK` from a helper that completed a
     /// TCP connect-back to our listener (oracle ListenSocket.cpp ->
     /// `IncFirewalled`). Only counts when the source IP was actually probed.
     /// Returns `true` when the ack was accepted.
-    pub fn record_tcp_open_ack(&mut self, ip: IpAddr, now: DateTime<Utc>) -> bool {
+    pub fn record_tcp_open_ack(&mut self, ip: IpAddr, now: OffsetDateTime) -> bool {
         if !self.is_tcp_firewall_check_ip(ip, now) {
             return false;
         }
@@ -141,7 +140,7 @@ impl KadFirewallState {
     /// Finalize the verdict for a recheck round that ended without reaching the
     /// open threshold: the node is TCP-firewalled. No-op if the threshold was
     /// already reached or no round is in flight.
-    pub fn finish_tcp_recheck(&mut self, completed_at: DateTime<Utc>) {
+    pub fn finish_tcp_recheck(&mut self, completed_at: OffsetDateTime) {
         if !self.tcp_recheck_in_progress() {
             return;
         }

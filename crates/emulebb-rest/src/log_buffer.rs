@@ -5,15 +5,17 @@
 //! single global logger.
 
 use std::collections::VecDeque;
+use std::io;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LOG_CAPACITY: usize = 2000;
 const MAX_LOG_MESSAGE_BYTES: usize = 4096;
+pub(crate) const SNAPSHOT_LOGS_WIRE_BYTES: usize = 1024 * 1024;
 const TRUNCATION_MARKER: &str = "... [truncated]";
 
 /// One captured log line in the eMuleBB `LogEntry` shape.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct LogRecord {
     /// Unix timestamp in seconds (matches the master `CTime::GetTime`).
     pub timestamp: i64,
@@ -58,6 +60,39 @@ pub fn record_log(level: impl Into<String>, message: impl Into<String>, debug: b
 pub fn recent_logs(limit: usize) -> Vec<LogRecord> {
     let buf = buffer().lock().unwrap_or_else(|poison| poison.into_inner());
     buf.iter().rev().take(limit).cloned().collect()
+}
+
+/// The snapshot owns only the newest whole records that fit its JSON array.
+pub(crate) fn snapshot_logs(limit: usize) -> Vec<LogRecord> {
+    let buf = buffer().lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut logs = Vec::with_capacity(limit.min(buf.len()));
+    let mut encoded_bytes = 2; // The empty array's brackets.
+    for record in buf.iter().rev().take(limit) {
+        let mut length = SnapshotLogWireLength(encoded_bytes + usize::from(!logs.is_empty()));
+        if serde_json::to_writer(&mut length, record).is_err() {
+            break;
+        }
+        encoded_bytes = length.0;
+        logs.push(record.clone());
+    }
+    logs
+}
+
+struct SnapshotLogWireLength(usize);
+
+impl io::Write for SnapshotLogWireLength {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .filter(|&length| length <= SNAPSHOT_LOGS_WIRE_BYTES)
+            .ok_or_else(|| io::Error::other("snapshot log wire budget exhausted"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn truncate_message(mut message: String) -> String {

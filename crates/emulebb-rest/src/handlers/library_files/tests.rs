@@ -50,6 +50,18 @@ async fn copyless_library_pages_details_and_explicit_edits_share_one_hash() {
     );
     let decoded = String::from_utf8(hex::decode(cursor).unwrap()).unwrap();
     let (scope, _) = decoded.rsplit_once('|').unwrap();
+    let (status, malformed) = request(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/library/files?view=allKnown&cursor={}",
+            encode_cursor(scope, &"FF".repeat(16))
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(malformed["error"]["code"], "INVALID_ARGUMENT");
     assert_eq!(
         request(
             &app,

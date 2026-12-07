@@ -30,7 +30,7 @@ fuzzing = []
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
+time.workspace = true
 emulebb-miniupnpc = { path = "../emulebb-miniupnpc" }
 emulebb-pcpnatpmp = { path = "../emulebb-pcpnatpmp" }
 emulebb-diagnostics = { path = "../emulebb-diagnostics" }
@@ -69,15 +69,14 @@ uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 ipconfig.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 rustix.workspace = true
 
 [dev-dependencies]
+time = { workspace = true, features = ["macros"] }
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

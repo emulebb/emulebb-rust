@@ -3,9 +3,9 @@
 use std::{fs, path::Path};
 
 use anyhow::{Result, ensure};
-use chrono::{DateTime, Utc};
 use emulebb_diagnostics::log_tail::read_jsonl_tail;
 use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const MAX_SCAN: usize = 256;
 const MAX_SEGMENTS: usize = 2;
@@ -99,7 +99,7 @@ pub fn capture(profile: &Path) -> Result<Value> {
         records.drain(..records.len() - MAX_RECORDS);
     }
     Ok(json!({
-        "schema": "emulebb.support-diagnostics/1", "capturedAt": Utc::now(),
+        "schema": "emulebb.support-diagnostics/1", "capturedAt": OffsetDateTime::now_utc().format(&Rfc3339)?,
         "build": {"version": crate::BUILD_VERSION, "channel": crate::BUILD_CHANNEL, "sourceRevision": crate::BUILD_SOURCE_REVISION},
         "included": "Bounded timestamp, severity, component, safe event category and OS error summaries only",
         "excluded": ["credentials", "configuration", "paths", "peer identifiers", "content identifiers", "free-form messages"],
@@ -110,7 +110,10 @@ pub fn capture(profile: &Path) -> Result<Value> {
 }
 
 fn project_record(record: &Value) -> Option<Value> {
-    let timestamp = DateTime::parse_from_rfc3339(record.get("timestamp")?.as_str()?).ok()?;
+    let timestamp = OffsetDateTime::parse(record.get("timestamp")?.as_str()?, &Rfc3339)
+        .ok()?
+        .format(&Rfc3339)
+        .ok()?;
     let level = match record.get("level")?.as_str()? {
         "ERROR" => "ERROR",
         "WARN" => "WARN",
@@ -175,7 +178,7 @@ fn project_record(record: &Value) -> Option<Value> {
         .and_then(|code| code.parse::<i32>().ok())
         .filter(|code| (1..=65535).contains(code));
     let mut summary = json!({
-        "timestamp": timestamp.to_rfc3339(), "level": level, "component": component,
+        "timestamp": timestamp, "level": level, "component": component,
         "eventCode": event, "errorPresent": fields.get("error").is_some(),
         "osError": os_error.map(|code| json!({
             "code": code, "kind": format!("{:?}", std::io::Error::from_raw_os_error(code).kind())
@@ -206,7 +209,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("logs")).unwrap();
         let secret = "0123456789abcdef0123456789abcdef";
-        let record = json!({"timestamp":"2026-11-13T12:00:00Z", "level":"ERROR", "target":"emulebb_daemon::private_module",
+        let record = json!({"timestamp":"2026-11-13T12:00:00.123456789+02:30", "level":"ERROR", "target":"emulebb_daemon::private_module",
             "fields":{"message":format!("{secret} /private/profile Sample.bin 192.0.2.1"), "error":"/private/profile: denied (os error 13)", "api_key":secret},
             "span":{"file":"Sample.bin", "peer":"192.0.2.1"}});
         fs::write(
@@ -231,6 +234,10 @@ mod tests {
             assert!(!encoded.contains(private));
         }
         assert_eq!(report["recentLogs"][0]["level"], "ERROR");
+        assert_eq!(report["recentLogs"][0]["timestamp"], record["timestamp"]);
+        let captured_at =
+            OffsetDateTime::parse(report["capturedAt"].as_str().unwrap(), &Rfc3339).unwrap();
+        assert!(captured_at.offset().is_utc());
         assert_eq!(report["recentLogs"][0]["osError"]["code"], 13);
         assert_eq!(report["snapshot"]["truncated"], true);
     }

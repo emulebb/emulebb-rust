@@ -36,22 +36,13 @@ pub(crate) fn monitor_config(
         nat_bind_ip,
         watch_after_admission,
     };
-    monitor.retain_native_selection(&EgressBinding::new(
-        network.bind_ip,
-        network.egress_route.clone(),
-    ));
+    monitor
+        .selection
+        .retain_native_selection(&EgressBinding::new(
+            network.bind_ip,
+            network.egress_route.clone(),
+        ));
     Some(monitor)
-}
-
-impl VpnGuardRuntimeMonitor {
-    fn retain_native_selection(&mut self, binding: &EgressBinding) {
-        if let EgressRoute::AdmittedInterface(id) = &binding.route {
-            self.selection = P2pBindSelection::AdmittedInterface {
-                key: id.key().to_owned(),
-                address: binding.address,
-            };
-        }
-    }
 }
 
 pub(crate) async fn run(
@@ -106,7 +97,7 @@ async fn check_binding(
         });
         match result {
             Ok((binding, confirmed)) => {
-                monitor.retain_native_selection(&binding);
+                monitor.selection.retain_native_selection(&binding);
                 core.publish_p2p_binding(Some(binding), monitor.nat_bind_ip.as_deref(), confirmed);
                 if !monitor.watch_after_admission {
                     return;

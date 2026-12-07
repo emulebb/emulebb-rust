@@ -70,6 +70,7 @@ mod tests {
             &mut payload.as_slice(),
             payload.len() as u64,
             None,
+            None,
         )
         .unwrap();
         let master = hashes.aich_hashset.master_hash;
@@ -194,6 +195,7 @@ mod tests {
             let hashed = build_md4_and_aich_hashsets_from_reader_with_progress(
                 &mut data.as_slice(),
                 size as u64,
+                None,
                 None,
             )
             .unwrap();

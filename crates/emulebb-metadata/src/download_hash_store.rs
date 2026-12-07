@@ -1,5 +1,5 @@
 //! Exact-generation hashset activation without whole-job checkpoint replay.
-use crate::{JobToken, MetadataStore};
+use crate::{JobId, JobToken, MetadataStore};
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
@@ -16,6 +16,31 @@ pub(crate) fn expected_aich_hashes(size: u64, part_size: u64) -> u64 {
     } else {
         size.div_ceil(part_size)
     }
+}
+
+/// Populate an empty job hashset within its caller's transaction.
+pub(crate) fn insert_download_md4_hashes(
+    tx: &rusqlite::Transaction<'_>,
+    job_id: JobId,
+    size: u64,
+    part_size: u64,
+    hashes: &[[u8; 16]],
+) -> Result<()> {
+    ensure!(
+        size > 0 && size <= crate::ED2K_MAX_FILE_SIZE && part_size > 0,
+        "unsupported MD4 geometry"
+    );
+    ensure!(
+        u64::try_from(hashes.len())? == expected_md4_hashes(size, part_size),
+        "MD4 count differs from admitted geometry"
+    );
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO download_job_md4_part_hashes(job_id,part_index,md4_hash) VALUES(?1,?2,?3)",
+    )?;
+    for (index, hash) in hashes.iter().enumerate() {
+        insert.execute(params![job_id, i64::try_from(index)?, hash.as_slice()])?;
+    }
+    Ok(())
 }
 
 impl MetadataStore {
@@ -52,28 +77,11 @@ impl MetadataStore {
         let Some((size, part_size)) = geometry else {
             return Ok(false);
         };
-        ensure!(
-            size > 0 && size <= crate::ED2K_MAX_FILE_SIZE && part_size > 0,
-            "unsupported MD4 geometry"
-        );
-        ensure!(
-            u64::try_from(hashes.len())? == expected_md4_hashes(size, part_size),
-            "MD4 count differs from admitted geometry"
-        );
         tx.execute(
             "DELETE FROM download_job_md4_part_hashes WHERE job_id=?1",
             [token.job_id],
         )?;
-        {
-            let mut insert=tx.prepare_cached("INSERT INTO download_job_md4_part_hashes(job_id,part_index,md4_hash) VALUES(?1,?2,?3)")?;
-            for (index, hash) in hashes.iter().enumerate() {
-                insert.execute(params![
-                    token.job_id,
-                    i64::try_from(index)?,
-                    hash.as_slice()
-                ])?;
-            }
-        }
+        insert_download_md4_hashes(&tx, token.job_id, size, part_size, hashes)?;
         tx.execute(
             "UPDATE download_jobs SET md4_hashset_acquired=1,updated_at_s=?2 WHERE id=?1",
             params![token.job_id, crate::store::unix_s()],

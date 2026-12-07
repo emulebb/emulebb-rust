@@ -1,11 +1,11 @@
 use super::*;
+use emulebb_kad_proto::{TagName, tag_name};
 
-#[tokio::test]
-async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_all() {
-    let root = unique_runtime_dir("kad-keyword-batch-settlement");
+async fn publish_loop_fixture(scratch_name: &str) -> KadPublishLoopRuntime {
+    let root = unique_runtime_dir(scratch_name);
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let runtime = KadPublishLoopRuntime {
+    KadPublishLoopRuntime {
         reachability: core.ed2k_reachability.clone(),
         dht: DhtNode::new(DhtConfig {
             bind_addr: Some(bind),
@@ -27,7 +27,120 @@ async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_
         ),
         kad_notes_dirty: Arc::clone(&core.kad_notes_dirty),
         file_publication: core.kad_file_publication.clone(),
-    };
+    }
+}
+
+#[tokio::test]
+async fn source_publish_gate_requires_current_udp_binding() {
+    let mut runtime = publish_loop_fixture("kad-source-publish-binding").await;
+    let authority = ReachabilityRuntimeAuthority::new();
+    let reachability = authority.begin_runtime();
+    runtime.reachability = authority.reader();
+    runtime.dht.set_running(true);
+    runtime.server_state.write().await.client_id = Some(1);
+    let a = Ipv4Addr::new(192, 0, 2, 1);
+    let b = Ipv4Addr::new(192, 0, 2, 2);
+    let helper = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
+    let port = runtime.dht.bind_addr().unwrap().port();
+
+    reachability.writer().set_fallback_public_ip(a);
+    runtime.dht.set_public_ip_for_udp_keys(Some(a)).await;
+    {
+        let mut firewall = runtime.kad_firewall.lock().await;
+        let now = OffsetDateTime::now_utc();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let binding = runtime.dht.udp_probe_binding();
+        assert!(firewall.begin_udp_check_for_binding([helper], [port], now, binding, deadline));
+        assert!(matches!(
+            firewall.record_firewall_udp_packet(helper, 0, port, now),
+            FirewallUdpPacketOutcome::Open(_)
+        ));
+        // Starting another check on the same binding keeps the completed result.
+        assert!(firewall.begin_udp_check_for_binding([helper], [port], now, binding, deadline));
+    }
+    assert!(kad_publish_gate_input(&runtime).await.0.udp_open);
+    assert!(kad_publish_gate_input(&runtime).await.1.is_some());
+
+    reachability.writer().set_fallback_public_ip(b);
+    let (gate, direct_route) = kad_publish_gate_input(&runtime).await;
+    assert!(gate.tcp_firewalled);
+    assert!(!gate.udp_open);
+    assert!(direct_route.is_none());
+    runtime.dht.set_public_ip_for_udp_keys(Some(b)).await;
+    let (gate, direct_route) = kad_publish_gate_input(&runtime).await;
+    assert!(!gate.udp_open);
+    assert!(direct_route.is_none());
+    let firewall = runtime.kad_firewall.lock().await;
+    assert!(firewall.udp_open && firewall.udp_verified);
+}
+
+#[tokio::test]
+async fn kad_hello_does_not_advertise_closed_udp_for_a_previous_binding() {
+    let mut runtime = publish_loop_fixture("kad-hello-category-binding").await;
+    let authority = ReachabilityRuntimeAuthority::new();
+    let reachability = authority.begin_runtime();
+    runtime.reachability = authority.reader();
+    runtime.dht.set_running(true);
+    let ip = Ipv4Addr::new(192, 0, 2, 1);
+    let helpers = [Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(192, 0, 2, 3)].map(IpAddr::V4);
+    reachability.writer().set_fallback_public_ip(ip);
+    runtime.dht.set_public_ip_for_udp_keys(Some(ip)).await;
+    {
+        let now = OffsetDateTime::now_utc();
+        let port = runtime.dht.bind_addr().unwrap().port();
+        let mut firewall = runtime.kad_firewall.lock().await;
+        assert!(firewall.begin_udp_check_for_binding(
+            helpers,
+            [port],
+            now,
+            runtime.dht.udp_probe_binding(),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ));
+        for helper in helpers {
+            firewall.record_udp_check_request_sent(helper);
+            firewall.record_helper_test_failed(helper, "closed UDP test path");
+        }
+        assert!(!firewall.finish_udp_check(now).unwrap().open);
+    }
+
+    for expected_closed in [true, false] {
+        if !expected_closed {
+            runtime.dht.set_running(false);
+            runtime.dht.set_running(true);
+        }
+        let request = kad_hello::build_kad_hello_request(
+            &runtime.dht,
+            &runtime.ed2k_listener,
+            &runtime.server_state,
+            &runtime.kad_firewall,
+            &runtime.reachability,
+            KAD_VERSION,
+        )
+        .await
+        .unwrap();
+        let response = kad_hello::build_kad_hello_response(
+            &runtime.dht,
+            &runtime.ed2k_listener,
+            &runtime.server_state,
+            &runtime.kad_firewall,
+            &runtime.reachability,
+            false,
+            KAD_VERSION,
+        )
+        .await
+        .unwrap();
+        for tags in [request.tags, response.tags] {
+            let udp_closed = tags.iter().any(|tag| {
+                matches!((&tag.name, &tag.value), (TagName::Short(tag_name::KADMISCOPTIONS), TagValue::U8(flags)) if *flags & 1 != 0)
+            });
+            assert_eq!(udp_closed, expected_closed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_all() {
+    let runtime = publish_loop_fixture("kad-keyword-batch-settlement").await;
     let files = [[0x21; 16], [0x42; 16]].map(|hash| Ed2kHash::from_bytes(hash).to_string());
     let keyword = "sample";
     runtime
@@ -49,6 +162,7 @@ async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_
                 kind: KadSharedPublishKind::Keyword,
                 file_hashes: outcome_files,
                 keyword: Some((keyword.to_string(), target)),
+                source: None,
                 started_at: Instant::now(),
                 result: Ok(PublishAttemptStats {
                     attempted_contacts: 3,
@@ -325,23 +439,20 @@ fn kad_outbound_publish_schedule_advances_when_store_search_starts() {
         started_at,
         published_at_ms,
     );
-    mark_kad_file_publish_started(
+    mark_kad_source_publish_started(
         &store,
         &mut schedule,
         &source_hash,
-        MetadataKadOutboundPublishKey::Source,
         started_at,
         published_at_ms,
         None,
     );
-    mark_kad_file_publish_started(
+    mark_kad_notes_publish_started(
         &store,
         &mut schedule,
         &notes_hash,
-        MetadataKadOutboundPublishKey::Notes,
         started_at,
         published_at_ms,
-        None,
     );
 
     for file_hash in &keyword_hashes {
@@ -380,7 +491,7 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
     let store = MetadataStore::open(&path).unwrap();
     let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
     let started_at = Instant::now();
-    let published_at_ms = Utc::now().timestamp_millis();
+    let published_at_ms = unix_time_millis();
     let keyword = "ubuntu";
     let sibling = "linux";
     let busy_keyword_hash = Ed2kHash::from_bytes([0x11; 16]).to_string();
@@ -405,21 +516,23 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
         started_at,
         published_at_ms,
     );
-    for (hash, kind) in [
-        (&busy_source_hash, MetadataKadOutboundPublishKey::Source),
-        (&timeout_source_hash, MetadataKadOutboundPublishKey::Source),
-        (&busy_notes_hash, MetadataKadOutboundPublishKey::Notes),
-    ] {
-        mark_kad_file_publish_started(
+    for hash in [&busy_source_hash, &timeout_source_hash] {
+        mark_kad_source_publish_started(
             &store,
             &mut schedule,
             hash,
-            kind,
             started_at,
             published_at_ms,
             None,
         );
     }
+    mark_kad_notes_publish_started(
+        &store,
+        &mut schedule,
+        &busy_notes_hash,
+        started_at,
+        published_at_ms,
+    );
     assert!(!schedule.keyword_due(&busy_keyword_hash, keyword, started_at));
     assert!(!schedule.keyword_due(&busy_keyword_hash, sibling, started_at));
     assert!(!schedule.source_due(&busy_source_hash, started_at, None));
@@ -476,6 +589,139 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
     assert!(restored.source_due(&busy_source_hash, now, None));
     assert!(!restored.source_due(&timeout_source_hash, now, None));
     assert!(restored.notes_due(&busy_notes_hash, now));
+}
+
+#[tokio::test]
+async fn retired_buddy_source_results_cannot_settle_replacement_advertisements() {
+    use crate::shared_file_publication::TrackedPublishPhase;
+
+    let runtime = publish_loop_fixture("kad-buddy-source-settlement").await;
+    let [old_ack, old_busy, cancelled, live] =
+        [0x11, 0x22, 0x33, 0x44].map(|byte| Ed2kHash::from_bytes([byte; 16]).to_string());
+    let old_endpoint = "198.51.100.10:4672".parse().unwrap();
+    let new_endpoint = "198.51.100.10:4680".parse().unwrap();
+    let at = Instant::now();
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let mut start = |file: &str, endpoint, wall_ms| {
+        runtime.file_publication.source_started(file);
+        mark_kad_source_publish_started(
+            &runtime.metadata_store,
+            &mut schedule,
+            file,
+            at,
+            wall_ms,
+            Some(endpoint),
+        )
+    };
+    let old_ack_attempt = start(&old_ack, old_endpoint, 50_000);
+    let old_busy_attempt = start(&old_busy, old_endpoint, 50_000);
+    let cancelled_attempt = start(&cancelled, old_endpoint, 51_000);
+    let live_attempt = start(&live, new_endpoint, 71_000);
+
+    let current_ack_attempt = start(&old_ack, new_endpoint, 70_000);
+    let current_busy_attempt = start(&old_busy, new_endpoint, 70_000);
+    let mut tasks = JoinSet::new();
+    let mut active = KadSharedPublishActiveCounts::default();
+    for (file, attempt, retired, busy) in [
+        (&old_ack, old_ack_attempt, true, false),
+        (&old_busy, old_busy_attempt, true, true),
+        (&cancelled, cancelled_attempt, true, false),
+        (&live, live_attempt, false, false),
+    ] {
+        let relay = CancellationToken::new();
+        if retired {
+            // The task can have obtained an ACK before learning the route was retired.
+            relay.cancel();
+        }
+        let file = file.clone();
+        active.started(KadSharedPublishKind::Source);
+        tasks.spawn(async move {
+            KadSharedPublishOutcome {
+                kind: KadSharedPublishKind::Source,
+                file_hashes: vec![file],
+                keyword: None,
+                source: Some(KadSourcePublishCompletion {
+                    attempt,
+                    relay: Some(relay),
+                }),
+                started_at: at,
+                result: if busy {
+                    Err(KadSharedPublishError::Busy)
+                } else {
+                    Ok(PublishAttemptStats {
+                        acked_contacts: 1,
+                        ..Default::default()
+                    })
+                },
+            }
+        });
+    }
+
+    let mut published = 0;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !tasks.is_empty() {
+            drain_completed_kad_publish_tasks(
+                &runtime,
+                &mut schedule,
+                &mut tasks,
+                &mut PublishAttemptStats::default(),
+                &mut PublishAttemptStats::default(),
+                &mut PublishAttemptStats::default(),
+                &mut 0,
+                &mut published,
+                &mut 0,
+                &mut active,
+            )
+            .await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let persisted = runtime
+        .metadata_store
+        .load_kad_outbound_publish_schedule()
+        .unwrap();
+    for (file, attempt) in [
+        (&old_ack, current_ack_attempt),
+        (&old_busy, current_busy_attempt),
+    ] {
+        assert!(schedule.owns_source_attempt(file, attempt));
+        let publication = runtime.file_publication.snapshot(file).source.unwrap();
+        assert_eq!(publication.phase, TrackedPublishPhase::Publishing);
+        assert_eq!(publication.last_success_at_s, None);
+        assert!(
+            persisted
+                .publishes
+                .iter()
+                .any(|row| &row.file_hash == file && row.published_at_s == 70)
+        );
+    }
+    assert!(schedule.source_due(&cancelled, at, Some(old_endpoint)));
+    assert!(
+        persisted
+            .publishes
+            .iter()
+            .all(|row| row.file_hash != cancelled)
+    );
+    assert!(
+        runtime
+            .file_publication
+            .snapshot(&cancelled)
+            .source
+            .is_none()
+    );
+    assert_eq!(
+        runtime
+            .file_publication
+            .snapshot(&live)
+            .source
+            .unwrap()
+            .phase,
+        TrackedPublishPhase::Published
+    );
+    assert_eq!(published, 1);
+    assert_eq!(active.count(KadSharedPublishKind::Source), 0);
 }
 
 #[test]

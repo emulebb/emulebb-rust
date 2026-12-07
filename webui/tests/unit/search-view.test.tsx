@@ -1,29 +1,39 @@
 import type { ComponentProps } from "preact";
+import { useRef } from "preact/hooks";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
 import { describe, expect, it, vi } from "vitest";
 
 import { RestClient, RestError, type SearchItem, type CursorPage, type SearchResult } from "../../src/api";
+import { useSearchDownloads } from "../../src/searchDownloads";
 import { SearchView } from "../../src/views";
 import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
-function TestSearchView(props: Omit<ComponentProps<typeof SearchView>, "downloadStatus" | "queueDownload">) {
-  return <SearchView {...props} downloadStatus={new Map()}
-    queueDownload={async (_hash, create) => { await create(new AbortController().signal); }} />;
+function TestSearchView(props: Omit<ComponentProps<typeof SearchView>, "pendingDownloads" | "queueDownload">) {
+  const session = useRef(new AbortController());
+  const downloads = useSearchDownloads();
+  const signal = session.current.signal;
+  return <SearchView {...props} pendingDownloads={downloads.pending}
+    queueDownload={(key, create) => downloads.queue(key, signal, create)} />;
 }
 
 describe("SearchView", () => {
-  it("queues a stable selection across reordering and reports each outcome", async () => {
+  it("submits distinct same-hash claims across reordering and retries an uncertain response", async () => {
     const client = new RestClient();
     let finishFirst!: (reply: { data: unknown; status: number }) => void;
     const first = new Promise<{ data: unknown; status: number }>((resolve) => { finishFirst = resolve; });
     const submit = vi.spyOn(client, "postWithStatus").mockReturnValueOnce(first)
-      .mockResolvedValueOnce({ data: { id: "80" }, status: 200 })
-      .mockRejectedValueOnce(new RestError("Missing result", 404));
-    const search: SearchItem = { id: "7", query: "sample", status: "completed", resultCount: 4 };
+      .mockRejectedValueOnce(new RestError("Conflicting content size", 409, "DOWNLOAD_CONFLICT"))
+      .mockResolvedValueOnce({ data: { id: "81" }, status: 200 })
+      .mockRejectedValueOnce(new RestError("Missing result", 404))
+      .mockRejectedValueOnce(new RestError("Locally recorded", 409, "LOCAL_CONTENT_CHOICE_REQUIRED"))
+      .mockRejectedValueOnce(new TypeError("Response lost"))
+      .mockResolvedValueOnce({ data: { id: "82" }, status: 200 });
+    const names = ["First", "Conflicting", "Existing", "Stale", "Local", "Uncertain", "Unselected"];
+    const search: SearchItem = { id: "7", query: "sample", status: "completed", resultCount: names.length };
     const resultPage: CursorPage<SearchResult> = {
-      data: ["First", "Second", "Third", "Unselected"].map((name, index) => ({
-        id: String(index + 11), hash: String(index + 1).repeat(32), displayName: name,
-        sizeBytes: "1", reportedSourceCounts: null, local: emptySearchLocalEvidence
+      data: names.map((name, index) => ({
+        id: String(index + 11), hash: (index < 3 ? "1" : String(index)).repeat(32), displayName: name,
+        sizeBytes: name === "Conflicting" ? "2" : "1", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence
       })),
       meta: { apiVersion: "v1", nextCursor: null, hasMore: false }
     };
@@ -36,32 +46,44 @@ describe("SearchView", () => {
       onSearchCreated: () => {}, onSearchDeleted: () => {}, onSearchesCleared: () => {}
     };
     const { rerender } = render(<TestSearchView {...props} />);
-    for (const name of ["First", "Second", "Third"]) {
+    for (const name of names.slice(0, -1)) {
       fireEvent.click(screen.getByRole("checkbox", { name: `Select ${name}` }));
     }
     fireEvent.click(screen.getByRole("checkbox", { name: "Queue paused" }));
-    fireEvent.click(screen.getByRole("button", { name: "Download selected (3)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Download selected (6)" }));
     await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
     rerender(<TestSearchView {...props} resultPage={{ ...resultPage, data: [...resultPage.data].reverse() }} />);
     finishFirst({ data: { id: "81" }, status: 201 });
-    await screen.findByText("1 of 3 queued");
+    await screen.findByText("1 of 6 queued");
     expect(submit.mock.calls.map(([path]) => path)).toEqual([
-      "searches/7/results/11/download", "searches/7/results/12/download", "searches/7/results/13/download"
+      "searches/7/results/11/download", "searches/7/results/12/download", "searches/7/results/13/download",
+      "searches/7/results/14/download", "searches/7/results/15/download", "searches/7/results/16/download"
     ]);
-    expect(submit.mock.calls.map(([, body]) => body)).toEqual(Array(3).fill({
+    expect(submit.mock.calls.map(([, body]) => body)).toEqual(Array(6).fill({
       intent: "stopped", category: null, redownload: false
     }));
     expect(screen.getByText("First · Queued")).toBeInTheDocument();
-    expect(screen.getByText("Second · Already in downloads")).toBeInTheDocument();
-    expect(screen.getByText("Third · Result no longer available")).toBeInTheDocument();
+    expect(screen.getByText("Conflicting · Conflicting content size")).toBeInTheDocument();
+    expect(screen.getByText("Existing · Already in downloads")).toBeInTheDocument();
+    expect(screen.getByText("Stale · Result no longer available")).toBeInTheDocument();
+    expect(screen.getByText("Local · Already recorded locally")).toBeInTheDocument();
+    expect(screen.getByText("Uncertain · Response lost")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Select Uncertain" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select Conflicting" })).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Download selected (1)" }));
+    await screen.findByText("Uncertain · Already in downloads");
+    expect(submit).toHaveBeenNthCalledWith(7, "searches/7/results/16/download", {
+      intent: "stopped", category: null, redownload: false
+    }, expect.any(AbortSignal));
   });
 
   it("confirms and retries an overrideable download conflict", async () => {
     const hash = "00112233445566778899aabbccddeeff";
     const client = new RestClient();
-    const post = vi.spyOn(client, "post")
+    const post = vi.spyOn(client, "postWithStatus")
       .mockRejectedValueOnce(new RestError("Choose whether to download again", 409, "LOCAL_CONTENT_CHOICE_REQUIRED", { availability: "unavailable" }))
-      .mockResolvedValueOnce({});
+      .mockResolvedValueOnce({ data: { id: "80" }, status: 201 });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     const search: SearchItem = {
       id: "7",
@@ -71,6 +93,7 @@ describe("SearchView", () => {
 
     };
     const resultPage: CursorPage<SearchResult> = { data: [{ id: "11", hash, displayName: "Sample.bin", sizeBytes: "1",
+      rating: null,
       reportedSourceCounts: null,
       local: { ...emptySearchLocalEvidence, inLibrary: true, lastCancellation: { downloadId: "3", cancelledAt: 100 } } }],
       meta: { apiVersion: "v1", nextCursor: "next", hasMore: true } };
@@ -119,7 +142,49 @@ describe("SearchView", () => {
     confirm.mockRestore();
   });
 
-  it("uses result cursors while distinguishing unknown size from zero", () => {
+  it("takes row availability from refreshed local evidence after a download is removed elsewhere", async () => {
+    const client = new RestClient();
+    const submit = vi.spyOn(client, "postWithStatus")
+      .mockResolvedValueOnce({ data: { id: "81" }, status: 201 })
+      .mockResolvedValueOnce({ data: { id: "82" }, status: 201 });
+    const run = vi.fn(async (operation: () => Promise<unknown>) => { await operation(); });
+    const search: SearchItem = { id: "7", query: "sample", status: "completed", resultCount: 1 };
+    const result: SearchResult = {
+      id: "11", hash: "01".repeat(16), displayName: "Sample.bin", sizeBytes: "1",
+      rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence
+    };
+    const resultPage = (local: SearchResult["local"]): CursorPage<SearchResult> => ({
+      data: [{ ...result, local }], meta: { apiVersion: "v1", nextCursor: null, hasMore: false }
+    });
+    const props: ComponentProps<typeof TestSearchView> = {
+      searches: [search], selectedSearch: search, selectedSearchId: search.id,
+      resultPage: resultPage(result.local), resultCursor: null, sessionCursor: null, sessionNextCursor: null,
+      selectSearchSessionsPage: () => {}, categories: [], client, run, selectSearch: () => {},
+      searchSort: "sources", searchOrder: "desc", selectSearchSort: () => {}, selectSearchPage: () => {},
+      onSearchCreated: () => {}, onSearchDeleted: () => {}, onSearchesCleared: () => {}
+    };
+    const { rerender } = render(<TestSearchView {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: /^Download$/ }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    expect(run).toHaveBeenCalledWith(expect.any(Function), "Download request accepted");
+
+    rerender(<TestSearchView {...props}
+      resultPage={resultPage({ ...result.local, inLibrary: true, downloadId: "81" })} />);
+    expect(screen.getByText("In downloads")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^Download$/ })).not.toBeInTheDocument();
+
+    rerender(<TestSearchView {...props} resultPage={resultPage({
+      ...result.local, inLibrary: true, lastCancellation: { downloadId: "81", cancelledAt: 100 }
+    })} />);
+    expect(screen.getByText("Previously cancelled")).toBeVisible();
+    expect(screen.queryByText("In downloads")).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: /^Download$/ }));
+    expect(submit.mock.calls.map(([path]) => path)).toEqual([
+      "searches/7/results/11/download", "searches/7/results/11/download"
+    ]);
+  });
+
+  it("uses result cursors while distinguishing unreported sizes and ratings from zero", () => {
     const selectSearchPage = vi.fn();
     const search: SearchItem = {
       id: "7",
@@ -129,8 +194,10 @@ describe("SearchView", () => {
 
     };
     const resultPage: CursorPage<SearchResult> = { data: [
-        { id: "11", hash: "00112233445566778899aabbccddeeff", displayName: "Result 101.bin", sizeBytes: null, reportedSourceCounts: null, local: emptySearchLocalEvidence },
-        { id: "12", hash: "ffeeddccbbaa99887766554433221100", displayName: "Result 102.bin", sizeBytes: "0", reportedSourceCounts: null, local: emptySearchLocalEvidence }
+        { id: "11", hash: "00112233445566778899aabbccddeeff", displayName: "Result 101.bin", sizeBytes: null,
+          rating: null, fileType: "doc", reportedSourceCounts: { completeSources: 1, partialSources: 1 }, local: emptySearchLocalEvidence },
+        { id: "12", hash: "ffeeddccbbaa99887766554433221100", displayName: "Result 102.bin", sizeBytes: "0",
+          rating: 0, fileType: "doc", reportedSourceCounts: { completeSources: 1, partialSources: 1 }, local: emptySearchLocalEvidence }
       ], meta: { apiVersion: "v1", nextCursor: "next", hasMore: true } };
 
     render(
@@ -164,11 +231,30 @@ describe("SearchView", () => {
 
     expect(screen.getByText("Unknown")).toBeInTheDocument();
     expect(screen.getByText("0 B")).toBeInTheDocument();
+    expect(within(screen.getByRole("row", { name: /Result 101\.bin/ })).getByText("—")).toBeVisible();
+    expect(within(screen.getByRole("row", { name: /Result 102\.bin/ })).getByText("0/5")).toBeVisible();
     fireEvent.click(within(screen.getByRole("group", { name: "Search result pages" })).getByRole("button", { name: "First page" }));
     fireEvent.click(within(screen.getByRole("group", { name: "Search result pages" })).getByRole("button", { name: "Next page" }));
 
     expect(selectSearchPage).toHaveBeenNthCalledWith(1, null);
     expect(selectSearchPage).toHaveBeenNthCalledWith(2, "next");
+  });
+
+  it("offers the first page after the current result cursor is rejected", () => {
+    const selectSearchPage = vi.fn();
+    const search: SearchItem = { id: "7", query: "sample", status: "completed", resultCount: 2 };
+    render(<TestSearchView searches={[search]} selectedSearch={search} selectedSearchId={search.id}
+      resultPage={null} resultCursor="expired" readError="Search results cursor expired."
+      sessionCursor={null} sessionNextCursor={null} selectSearchSessionsPage={() => {}}
+      categories={[]} client={new RestClient()} run={async () => {}} selectSearch={() => {}}
+      searchSort="sources" searchOrder="desc" selectSearchSort={() => {}} selectSearchPage={selectSearchPage}
+      onSearchCreated={() => {}} onSearchDeleted={() => {}} onSearchesCleared={() => {}} />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Search results cursor expired.");
+    const pages = within(screen.getByRole("group", { name: "Search result pages" }));
+    expect(pages.getByRole("button", { name: "Next page" })).toBeDisabled();
+    fireEvent.click(pages.getByRole("button", { name: "First page" }));
+    expect(selectSearchPage).toHaveBeenCalledWith(null);
   });
 
   it("presents search provenance and manages result ordering and sessions", async () => {
@@ -298,7 +384,7 @@ describe("SearchView collection control", () => {
     const post = vi.spyOn(client, "post").mockResolvedValue(undefined);
     const onDeleted = vi.fn();
     const search: SearchItem = { id:"9007199254740993",query:"sample",status:"running",resultCount:1 };
-    const page: CursorPage<SearchResult> = {data:[{id:"11",hash:"11".repeat(16),displayName:"Sample.bin",sizeBytes:"4096",reportedSourceCounts:null,local:emptySearchLocalEvidence}],meta:{apiVersion:"v1",nextCursor:null,hasMore:false}};
+    const page: CursorPage<SearchResult> = {data:[{id:"11",hash:"11".repeat(16),displayName:"Sample.bin",sizeBytes:"4096",rating:null,reportedSourceCounts:null,local:emptySearchLocalEvidence}],meta:{apiVersion:"v1",nextCursor:null,hasMore:false}};
     const props = {
       searches:[search],selectedSearch:search,selectedSearchId:search.id,
       resultPage:page,resultCursor:null,sessionCursor:null,sessionNextCursor:null,

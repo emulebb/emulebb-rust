@@ -139,24 +139,47 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
         .reachability_writer
         .set_fallback_public_ip(public_ip);
     let internal_udp = dht_addr.port();
-    for (port, age, expected_tag) in [
-        (external_udp, chrono::Duration::hours(3), Some(internal_udp)),
-        (internal_udp, chrono::Duration::zero(), Some(internal_udp)),
-        (external_udp, chrono::Duration::zero(), None),
+    let old_binding = runtime.dht.udp_probe_binding();
+    let replacement_ip = Ipv4Addr::new(198, 51, 100, 28);
+    for (port, age, live_ip, expected_tag) in [
+        (
+            external_udp,
+            time::SignedDuration::hours(3),
+            public_ip,
+            Some(internal_udp),
+        ),
+        (
+            internal_udp,
+            time::SignedDuration::ZERO,
+            public_ip,
+            Some(internal_udp),
+        ),
+        (external_udp, time::SignedDuration::ZERO, public_ip, None),
+        // The latest live address can precede the DHT binding update.
+        (
+            external_udp,
+            time::SignedDuration::ZERO,
+            replacement_ip,
+            Some(internal_udp),
+        ),
     ] {
-        let checked_at = Utc::now() - age;
+        let checked_at = time::OffsetDateTime::now_utc() - age;
         let mut firewall = KadFirewallState::default();
         assert!(firewall.begin_udp_check_for_binding(
             [helper],
             [internal_udp, external_udp],
             checked_at,
-            runtime.dht.udp_probe_binding(),
+            old_binding,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         ));
         assert!(matches!(
             firewall.record_firewall_udp_packet(helper, 0, port, checked_at),
             FirewallUdpPacketOutcome::Open(_)
         ));
         *runtime.kad_firewall.lock().await = firewall;
+        runtime.reachability_writer.set_fallback_public_ip(live_ip);
+        assert_eq!(runtime.reachability.get(), Some(live_ip));
+        assert_eq!(runtime.dht.udp_probe_binding(), old_binding);
         let mut hello = kad_hello::build_kad_hello_request(
             &runtime.dht,
             &runtime.ed2k_listener,
@@ -198,6 +221,9 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
         assert_eq!(hello.tcp_port, mapped_addr.port());
         assert_udp_tag(&hello.tags);
     }
+    runtime
+        .reachability_writer
+        .set_fallback_public_ip(public_ip);
 
     let legacy = KadPacket::HelloReq(emulebb_kad_proto::HelloReq {
         node_id: NodeId::from_bytes([0x76; 16]),
@@ -303,7 +329,7 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
     let dht_task = dht.start();
     let legacy_task = legacy.start();
     let mut firewall = KadFirewallState::default();
-    let now = Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     firewall.begin_tcp_recheck(now);
     assert!(firewall.try_begin_tcp_firewall_probe(helper.ip(), now));
     let reachability = core.ed2k_reachability_authority.begin_runtime();
@@ -397,7 +423,7 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
     assert_eq!(firewall.tcp_firewalled(), None);
     assert!(reported_at.is_some());
     assert_eq!(firewall.last_tcp_check_completed_at, reported_at);
-    assert!(firewall.record_tcp_open_ack(helper.ip(), Utc::now()));
+    assert!(firewall.record_tcp_open_ack(helper.ip(), time::OffsetDateTime::now_utc()));
     dht_task.abort();
     legacy_task.abort();
 }
@@ -638,7 +664,7 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
             );
             let mut stale = {
                 let mut store = local_store.lock().await;
-                let mut snapshot = store.publish_snapshot(Utc::now());
+                let mut snapshot = store.publish_snapshot(time::OffsetDateTime::now_utc());
                 store.reconcile_publish_cache();
                 snapshot.source_publishes.remove(0)
             };
@@ -914,6 +940,118 @@ fn kad_req_masks_type_to_low_five_bits_and_rejects_zero() {
     assert_eq!(kad_req_masked_count(0x02), Some(2));
     assert_eq!(kad_req_masked_count(0xE2), Some(2)); // high bits masked off
     assert_eq!(kad_req_masked_count(0x1F), Some(0x1F));
+}
+
+#[tokio::test]
+async fn kad_routing_reply_withholds_grade_three_until_validated_hello() {
+    use emulebb_kad_proto::{Req, constants::KADEMLIA_FIND_NODE};
+
+    let root = unique_runtime_dir("kad-routing-reply");
+    let config = KadLocalStoreConfig::default();
+    let network = test_network_config_with_store(&root, config, SnoopQueueConfig::default());
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let own_id = NodeId::from_bytes([0x10; 16]);
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some(bind_addr),
+        node_id: own_id,
+        obfuscation_enabled: false,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    let dht_addr = dht.bind_addr().unwrap();
+    let mut inbound = dht.subscribe_packets();
+    let dht_task = dht.start();
+    let reachability = core.ed2k_reachability_authority.begin_runtime();
+    let runtime = KadLocalStoreRuntime {
+        dht,
+        local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
+        publish_cache_checkpoint: Arc::default(),
+        snoop_queue: None,
+        ed2k_listener: Arc::new(TcpListener::bind(bind_addr).await.unwrap()),
+        server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
+        kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
+        reachability: core.ed2k_reachability.clone(),
+        reachability_writer: reachability.writer(),
+        kad_buddy: Arc::new(Mutex::new(KadBuddyState::new())),
+        buddy_registry: BuddySocketRegistry::new(),
+        buddy_link_cancel: Arc::new(std::sync::Mutex::new(None)),
+        buddy_manager_wake: Arc::new(tokio::sync::Notify::new()),
+        transfer_runtime: Arc::clone(&core.ed2k_transfers),
+        callback_sessions: ed2k_callback_session_channel().0,
+        reask_handle: Arc::clone(&core.ed2k_reask_handle),
+        network,
+    };
+    let contact = ContactEntry {
+        node_id: NodeId::from_bytes([0x20; 16]),
+        ip: u32::from_be_bytes([192, 0, 2, 20]),
+        udp_port: 4672,
+        tcp_port: 4662,
+        version: KAD_VERSION,
+    };
+    let contact_addr = SocketAddr::from((Ipv4Addr::from(contact.ip), contact.udp_port));
+    let refresh_contact = async || {
+        runtime
+            .dht
+            .add_contact_from_hello(
+                KadReplyTarget::plaintext(contact_addr),
+                contact.node_id,
+                contact.tcp_port,
+                contact.version,
+                &[],
+                true,
+            )
+            .await
+    };
+    let peer = UdpSocket::bind(bind_addr).await.unwrap();
+    let request = KadPacket::Req(Req {
+        count: KADEMLIA_FIND_NODE,
+        target: contact.node_id,
+        recipient_id: own_id,
+    })
+    .encode()
+    .unwrap();
+    let mut request_contacts = async || {
+        peer.send_to(&request, dht_addr).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+            .await
+            .expect("expected a Kad routing request")
+            .unwrap();
+        handle_kad_local_store_packet(&runtime, received, &mut JoinSet::new())
+            .await
+            .unwrap();
+        let KadPacket::Res(response) = receive_kad_response(&peer, dht_addr).await else {
+            panic!("expected a Kad routing reply");
+        };
+        assert_eq!(response.target, contact.node_id);
+        response.contacts
+    };
+
+    let inserted = refresh_contact().await;
+    assert!(matches!(inserted.mutation, HelloRoutingMutation::Inserted));
+    assert!(inserted.contact_verified);
+    assert_eq!(runtime.dht.routing_contacts().await[0].probe_type, 2);
+    assert_eq!(
+        request_contacts().await.as_slice(),
+        std::slice::from_ref(&contact)
+    );
+
+    assert_eq!(
+        runtime
+            .dht
+            .routing_advance_checking_type(&contact.node_id)
+            .await,
+        Some(3)
+    );
+    assert!(runtime.dht.routing_contacts().await[0].verified);
+    assert!(request_contacts().await.is_empty());
+
+    let updated = refresh_contact().await;
+    assert!(matches!(updated.mutation, HelloRoutingMutation::Updated));
+    assert!(updated.contact_verified);
+    assert_eq!(request_contacts().await, [contact]);
+    dht_task.abort();
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 use super::super as transfer;
 use super::*;
-use emulebb_metadata::{MetadataPartialShare, MetadataTransferRange};
+use emulebb_metadata::{MetadataLocalShareIntent, MetadataPartialShare, MetadataTransferRange};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const PREPARED_ALLOWANCE: usize = 64 * 1024 * 1024;
@@ -22,7 +22,7 @@ impl Drop for PreparationLease {
 fn preparation_charge(
     path: &std::path::Path,
     name: &str,
-    options: &transfer::LocalIngestOptions<'_>,
+    sharing: Option<MetadataLocalShareIntent<'_>>,
 ) -> Result<usize> {
     ensure!(name.len() <= 65_536, LocalMutationError::TooLarge);
     let mut charge = HASH_REPRESENTATION + PUBLICATION_WORKSPACE + COPY_PATHS_AND_CONTROL;
@@ -35,7 +35,7 @@ fn preparation_charge(
     charge = charge
         .checked_add(input)
         .ok_or(LocalMutationError::TooLarge)?;
-    for root in options.roots {
+    for root in sharing.into_iter().flat_map(|sharing| sharing.roots) {
         let root_bytes = withdrawal_path_charge(&root.root)?
             .checked_add(withdrawal_path_charge(&root.relative)?)
             .and_then(|n| n.checked_mul(4))
@@ -47,7 +47,7 @@ fn preparation_charge(
             .checked_add(root_bytes)
             .ok_or(LocalMutationError::TooLarge)?;
     }
-    if let Some(content_type) = options.index_type {
+    if let Some(content_type) = sharing.and_then(|sharing| sharing.index_type) {
         charge = charge
             .checked_add(
                 content_type
@@ -115,9 +115,9 @@ impl LocalMutationRegistry {
         path: &std::path::Path,
         name: &str,
         observer: Option<&transfer::LocalIngestProgressObserver>,
-        options: &transfer::LocalIngestOptions<'_>,
+        sharing: Option<MetadataLocalShareIntent<'_>>,
     ) -> Result<oneshot::Receiver<Result<transfer::Ed2kLocalIngestSummary>>> {
-        let _charge = preparation_charge(path, name, options)?;
+        let _charge = preparation_charge(path, name, sharing)?;
         let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
         Self::reap(&mut state);
         if state.sealed {
@@ -136,8 +136,13 @@ impl LocalMutationRegistry {
         // counter: a long hash must leave withdrawals/admissions runnable.
         let path = path.to_path_buf();
         let name = name.to_owned();
-        let roots = options.roots.to_vec();
-        let index_type = options.index_type.map(str::to_owned);
+        let sharing = sharing.map(|sharing| {
+            (
+                sharing.roots.to_vec(),
+                sharing.index_type.map(str::to_owned),
+                sharing.ignore_revision,
+            )
+        });
         let observer = observer.cloned();
         let metadata = runtime.metadata.clone();
         let job_locks = Arc::clone(&runtime.manifest_locks);
@@ -158,6 +163,13 @@ impl LocalMutationRegistry {
             let preparation = lease;
             let mut committed = false;
             let operation = || {
+                let sharing = sharing.as_ref().map(|(roots, index_type, ignore_revision)| {
+                    MetadataLocalShareIntent {
+                        roots,
+                        index_type: index_type.as_deref(),
+                        ignore_revision: *ignore_revision,
+                    }
+                });
                 let path = crate::long_path::long_path(&path);
                 let expected = metadata.local_file_instance(&path)?;
                 let prepared = transfer::ingest::prepare_local_ingest(&path, &name, observer)?;
@@ -211,7 +223,7 @@ impl LocalMutationRegistry {
                             == Some(&prepared.content.fingerprint),
                         "local ingest source changed before binding"
                     );
-                    for root in &roots {
+                    for root in sharing.into_iter().flat_map(|sharing| sharing.roots) {
                         ensure!(
                             crate::long_path::long_path(&root.root).is_dir(),
                             "required ingest root is no longer accessible"
@@ -234,8 +246,7 @@ impl LocalMutationRegistry {
                         },
                         expected.as_ref(),
                         &jobs,
-                        &roots,
-                        index_type.as_deref(),
+                        sharing,
                         (&epoch, cut),
                     ) {
                         Err(error)
@@ -311,6 +322,7 @@ impl LocalMutationRegistry {
                     prepared.summary,
                     prepared.content.path,
                     prepared.content.fingerprint,
+                    prepared.media_probe_candidate,
                 ))
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation));
@@ -339,10 +351,13 @@ impl LocalMutationRegistry {
                 failed.store(true, Ordering::Release);
             }
             match result {
-                Ok((summary, path, fingerprint)) => {
-                    let file_hash = summary.file_hash.clone();
-                    let name = summary.display_name.clone();
+                Ok((summary, path, fingerprint, media_probe_candidate)) => {
+                    let media_identity = media_probe_candidate
+                        .then(|| (summary.file_hash.clone(), summary.display_name.clone()));
                     let _ = response.send(Ok(summary));
+                    let Some((file_hash, name)) = media_identity else {
+                        return status;
+                    };
                     // WHY: the receipt can be consumed immediately, while the
                     // same retained slot and preparation lease keep physical
                     // work serialized and visible to cancellation and drain.
@@ -456,23 +471,19 @@ mod tests {
                 relative: "sample.bin".into(),
             })
             .collect::<Vec<_>>();
-        let options = transfer::LocalIngestOptions {
+        let sharing = Some(MetadataLocalShareIntent {
             roots: &roots,
-            ..Default::default()
-        };
+            index_type: None,
+            ignore_revision: 0,
+        });
         assert!(matches!(
-            preparation_charge(std::path::Path::new("sample.bin"), "sample.bin", &options)
+            preparation_charge(std::path::Path::new("sample.bin"), "sample.bin", sharing)
                 .unwrap_err()
                 .downcast_ref::<LocalMutationError>(),
             Some(LocalMutationError::TooLarge)
         ));
         assert!(
-            preparation_charge(
-                std::path::Path::new("sample.bin"),
-                "sample.bin",
-                &transfer::LocalIngestOptions::default()
-            )
-            .unwrap()
+            preparation_charge(std::path::Path::new("sample.bin"), "sample.bin", None).unwrap()
                 < PREPARED_ALLOWANCE
         );
     }

@@ -5,9 +5,9 @@ use std::sync::{
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::Utc;
 use emulebb_index::{KadLocalStore, KadPublishReconcileBounds, KadPublishReconcileCursor};
 use emulebb_metadata::MetadataKadPublishFamily;
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
 use crate::persistence_owner::{KadPublishCacheWork, PersistenceOwner};
@@ -184,7 +184,7 @@ impl KadPublishCacheCheckpoint {
             if seal {
                 let mut store = local_store.lock().await;
                 checkpoint.sealed.store(true, Ordering::Release);
-                store.expire_publish_cache_at(Utc::now());
+                store.expire_publish_cache_at(OffsetDateTime::now_utc());
             }
             let mut written = 0;
             while seal || written < MAX_BATCHES_PER_CHECKPOINT {
@@ -194,7 +194,7 @@ impl KadPublishCacheCheckpoint {
                     let mut store = local_store.lock().await;
                     if store.take_publish_cache_reconciliation_request() {
                         // Use the same cutoff for the scan and the resumed journal.
-                        let bounds = store.publish_reconciliation_bounds(Utc::now());
+                        let bounds = store.publish_reconciliation_bounds(OffsetDateTime::now_utc());
                         *reconciliation = Some(Reconciliation::Begin { bounds });
                     }
                 }

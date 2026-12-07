@@ -6,11 +6,15 @@ use rusqlite::{
     types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
 
-use crate::{MetadataStore, text::normalize_search_text};
+use crate::{
+    MetadataStore,
+    text::{normalize_bounded_search_text, normalize_search_text},
+};
 
 const KNOWN_PEER_LIMIT: i64 = 10_000;
 const KNOWN_PEER_AGE_S: i64 = 30 * 86_400;
 const SNAPSHOT_BYTES: i64 = 256 * 1024 * 1024;
+const SNAPSHOT_MAX_FILES: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerBrowseStatus {
@@ -81,6 +85,70 @@ pub struct SavedPeerFile {
     pub size_bytes: u64,
 }
 
+pub struct PeerBrowseSnapshotRow<'a> {
+    pub directory: Option<&'a str>,
+    pub file_hash: [u8; 16],
+    pub display_name: &'a str,
+    pub size_bytes: u64,
+}
+
+struct PreparedPeerBrowseRow<'a> {
+    directory: Option<&'a str>,
+    file_hash: [u8; 16],
+    display_name: &'a str,
+    size_bytes: i64,
+    search_text: Box<str>,
+}
+
+/// Rows borrow the immutable browse results through the database write.
+pub struct PeerBrowseSnapshot<'a> {
+    rows: Vec<PreparedPeerBrowseRow<'a>>,
+    charge: i64,
+}
+
+impl<'a> PeerBrowseSnapshot<'a> {
+    pub fn prepare(rows: impl IntoIterator<Item = PeerBrowseSnapshotRow<'a>>) -> Option<Self> {
+        Self::prepare_with_budget(rows, SNAPSHOT_BYTES as usize)
+    }
+
+    fn prepare_with_budget(
+        rows: impl IntoIterator<Item = PeerBrowseSnapshotRow<'a>>,
+        budget: usize,
+    ) -> Option<Self> {
+        let mut prepared = Vec::new();
+        let mut remaining = budget;
+        for row in rows {
+            if prepared.len() == SNAPSHOT_MAX_FILES {
+                return None;
+            }
+            let size_bytes = i64::try_from(row.size_bytes).ok()?;
+            let directory = row.directory.unwrap_or_default();
+            remaining = remaining.checked_sub(64)?;
+            remaining = remaining.checked_sub(row.display_name.len())?;
+            remaining = remaining.checked_sub(directory.len())?;
+            let search_text = normalize_bounded_search_text(
+                row.display_name
+                    .chars()
+                    .chain(std::iter::once(' '))
+                    .chain(directory.chars()),
+                remaining,
+            )?;
+            remaining -= search_text.len();
+            prepared.push(PreparedPeerBrowseRow {
+                directory: row.directory,
+                file_hash: row.file_hash,
+                display_name: row.display_name,
+                size_bytes,
+                search_text: search_text.into_boxed_str(),
+            });
+        }
+        Some(Self {
+            rows: prepared,
+            charge: i64::try_from(budget - remaining).ok()?,
+        })
+    }
+}
+
 pub struct SavedPeerBrowse {
     pub saved_at_s: i64,
     pub total: usize,
@@ -118,6 +186,10 @@ impl MetadataStore {
         direct_route: bool,
         now: i64,
     ) -> Result<i64> {
+        ensure!(
+            crate::has_usable_peer_user_hash(&hash),
+            "known peers require a usable user hash"
+        );
         let mut connection = self.connection()?;
         let tx = connection.transaction()?;
         let id = tx.query_row(
@@ -231,15 +303,19 @@ impl MetadataStore {
         attempt: PeerBrowseAttempt,
         status: PeerBrowseStatus,
         now: i64,
-        files: Option<Vec<SavedPeerFile>>,
+        snapshot: Option<PeerBrowseSnapshot<'_>>,
     ) -> Result<()> {
+        ensure!(
+            snapshot.is_none() || status == PeerBrowseStatus::Complete,
+            "invalid browse snapshot"
+        );
         let mut connection = self.connection()?;
         let tx = connection.transaction()?;
         tx.execute(
             "UPDATE known_peers SET browse_status=?3 WHERE id=?1 AND browse_generation=?2",
             params![attempt.peer_id, attempt.generation, status.as_str()],
         )?;
-        if let Some(files) = files {
+        if let Some(snapshot) = snapshot {
             // A newer attempt may already be running. Preserve this success
             // unless the peer was removed or a newer success was saved.
             let retain = tx.query_row(
@@ -255,33 +331,6 @@ impl MetadataStore {
                 tx.commit()?;
                 return Ok(());
             }
-            ensure!(
-                status == PeerBrowseStatus::Complete && files.len() <= 100_000,
-                "invalid browse snapshot"
-            );
-            let files: Vec<_> = files
-                .into_iter()
-                .map(|file| {
-                    let text = normalize_search_text(&format!(
-                        "{} {}",
-                        file.display_name,
-                        file.directory.as_deref().unwrap_or("")
-                    ));
-                    (file, text)
-                })
-                .collect();
-            let charge = files
-                .iter()
-                .map(|(file, text)| {
-                    (64 + file.display_name.len()
-                        + file.directory.as_ref().map_or(0, String::len)
-                        + text.len()) as i64
-                })
-                .sum::<i64>();
-            ensure!(
-                charge <= SNAPSHOT_BYTES,
-                "browse snapshot exceeds cache budget"
-            );
             tx.execute(
                 "DELETE FROM peer_browse_snapshots WHERE peer_id=?1",
                 [attempt.peer_id],
@@ -290,7 +339,7 @@ impl MetadataStore {
                 "INSERT INTO peer_browse_snapshots
                     (peer_id, attempt_generation, saved_at_s, logical_bytes)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![attempt.peer_id, attempt.generation, now, charge],
+                params![attempt.peer_id, attempt.generation, now, snapshot.charge],
             )?;
             {
                 let mut insert = tx.prepare(
@@ -298,15 +347,15 @@ impl MetadataStore {
                      (peer_id, ordinal, directory, file_hash, display_name, size_bytes, search_text)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )?;
-                for (ordinal, (file, text)) in files.into_iter().enumerate() {
+                for (ordinal, file) in snapshot.rows.into_iter().enumerate() {
                     insert.execute(params![
                         attempt.peer_id,
                         i64::try_from(ordinal)?,
                         file.directory,
                         file.file_hash,
                         file.display_name,
-                        i64::try_from(file.size_bytes)?,
-                        text
+                        file.size_bytes,
+                        file.search_text.as_ref()
                     ])?;
                 }
             }
@@ -456,6 +505,81 @@ mod tests {
     }
 
     #[test]
+    fn over_budget_browse_snapshot_keeps_previous_saved_list_and_settles_complete() {
+        let store = MetadataStore::in_memory().unwrap();
+        let hash = [1; 16];
+        let endpoint = "192.0.2.1:4662".parse().unwrap();
+        let now = 1_000_000;
+        let peer = store
+            .observe_browse_peer(hash, endpoint, true, now)
+            .unwrap();
+        let start = |at| {
+            store
+                .begin_peer_browse(hash, endpoint, at, None)
+                .unwrap()
+                .unwrap()
+        };
+        let row = |display_name, directory| PeerBrowseSnapshotRow {
+            directory,
+            file_hash: [2; 16],
+            display_name,
+            size_bytes: 10,
+        };
+        store
+            .finish_peer_browse(
+                start(now),
+                PeerBrowseStatus::Complete,
+                now + 1,
+                PeerBrowseSnapshot::prepare([row("previous.bin", None)]),
+            )
+            .unwrap();
+
+        let display_name = "  Ｃafé,  🗃  ";
+        let directory = "㍻ - ŁÓDŹ";
+        let normalized = normalize_search_text(&format!("{display_name} {directory}"));
+        assert_eq!(normalized, "café 平成 łódź");
+        let budget = 64 + display_name.len() + directory.len() + normalized.len();
+        let exact =
+            PeerBrowseSnapshot::prepare_with_budget([row(display_name, Some(directory))], budget)
+                .unwrap();
+        assert_eq!(exact.rows[0].search_text.as_ref(), normalized.as_str());
+        assert_eq!(exact.charge, budget as i64);
+        assert!(
+            PeerBrowseSnapshot::prepare_with_budget(
+                [row(display_name, Some(directory))],
+                budget - 1,
+            )
+            .is_none()
+        );
+        let mut pulled = 0;
+        let candidates = std::iter::repeat_with(|| {
+            pulled += 1;
+            row(display_name, Some(directory))
+        });
+        let rejected = PeerBrowseSnapshot::prepare_with_budget(candidates, budget);
+        assert!(rejected.is_none());
+        assert_eq!(pulled, 2);
+        store
+            .finish_peer_browse(
+                start(now + 2),
+                PeerBrowseStatus::Complete,
+                now + 3,
+                rejected,
+            )
+            .unwrap();
+        let current = store.known_peer(peer, now + 3).unwrap().unwrap();
+        assert_eq!(current.browse_status, Some(PeerBrowseStatus::Complete));
+        assert_eq!(current.last_browse_at_s, Some(now + 2));
+        assert_eq!(current.saved_at_s, Some(now + 1));
+        let saved = store
+            .saved_peer_browse(peer, "", None, 0, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.total, 1);
+        assert_eq!(saved.files[0].display_name, "previous.bin");
+    }
+
+    #[test]
     fn browse_attempt_and_snapshot_generations_progress_independently() {
         let directory = tempfile::tempdir().unwrap();
         let store = MetadataStore::open(directory.path().join("metadata.db")).unwrap();
@@ -473,18 +597,20 @@ mod tests {
         };
         let first = begin(now);
         let second = begin(now + 1);
-        let file = |name: &str| SavedPeerFile {
-            directory: None,
-            file_hash: [2; 16],
-            display_name: name.into(),
-            size_bytes: 10,
+        let snapshot = |name: &'static str| {
+            PeerBrowseSnapshot::prepare([PeerBrowseSnapshotRow {
+                directory: None,
+                file_hash: [2; 16],
+                display_name: name,
+                size_bytes: 10,
+            }])
         };
         store
             .finish_peer_browse(
                 first,
                 PeerBrowseStatus::Complete,
                 now + 2,
-                Some(vec![file("first.bin")]),
+                snapshot("first.bin"),
             )
             .unwrap();
         let pending = store.known_peer(peer, now + 2).unwrap().unwrap();
@@ -508,7 +634,7 @@ mod tests {
                 fourth,
                 PeerBrowseStatus::Complete,
                 now + 6,
-                Some(vec![file("latest.bin")]),
+                snapshot("latest.bin"),
             )
             .unwrap();
         store
@@ -516,7 +642,7 @@ mod tests {
                 third,
                 PeerBrowseStatus::Complete,
                 now + 7,
-                Some(vec![file("stale.bin")]),
+                snapshot("stale.bin"),
             )
             .unwrap();
         assert_eq!(saved().files[0].display_name, "latest.bin");
@@ -538,14 +664,19 @@ mod tests {
             .begin_peer_browse(hash, endpoint, now, Some(interval))
             .unwrap()
             .unwrap();
-        let file = SavedPeerFile {
-            directory: Some("Library".into()),
+        let file = PeerBrowseSnapshotRow {
+            directory: Some("Library"),
             file_hash: [2; 16],
-            display_name: "Sample Title.bin".into(),
+            display_name: "Sample Title.bin",
             size_bytes: 10,
         };
         store
-            .finish_peer_browse(attempt, PeerBrowseStatus::Complete, now, Some(vec![file]))
+            .finish_peer_browse(
+                attempt,
+                PeerBrowseStatus::Complete,
+                now,
+                PeerBrowseSnapshot::prepare([file]),
+            )
             .unwrap();
         drop(store);
 

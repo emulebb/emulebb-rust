@@ -129,6 +129,10 @@ fn dashboard_counters_track_intent_delete_admission_removal_and_rollback() {
         assert_eq!(store.waiting_download_count(&[]).unwrap(), active);
         let expected = crate::MetadataTransferCounts { total, completed };
         assert_eq!(store.transfer_counts().unwrap(), expected);
+        assert_eq!(
+            store.transfer_status_counts(&[]).unwrap(),
+            (active, expected)
+        );
         // Independent row-scan oracle for the existing public membership rules.
         let conn = store.connection().unwrap();
         let actual = conn
@@ -250,7 +254,12 @@ fn complete(store: &MetadataStore, job: &DownloadJobRecord) {
         .start_download_job(current.token, &std::env::temp_dir())
         .unwrap()
         .unwrap();
-    assert!(store.request_transfer_retirement(current.token).unwrap());
+    assert!(
+        store
+            .request_transfer_retirement(current.token)
+            .unwrap()
+            .accepted()
+    );
 }
 
 #[test]
@@ -495,7 +504,12 @@ fn summary_rolls_back_admission_completion_removal_and_deletion_failures() {
         .unwrap()
         .execute_batch("DROP TRIGGER reject_completion;")
         .unwrap();
-    assert!(store.request_transfer_retirement(a.token).unwrap());
+    assert!(
+        store
+            .request_transfer_retirement(a.token)
+            .unwrap()
+            .accepted()
+    );
     counts(&store, 0, 1);
     store.connection().unwrap().execute_batch("CREATE TEMP TRIGGER reject_removal AFTER UPDATE OF removed_at_s ON download_jobs WHEN new.removed_at_s IS NOT NULL BEGIN SELECT RAISE(ABORT,'injected removal rejection'); END;").unwrap();
     assert!(store.remove_download_job(a.token.job_id).is_err());

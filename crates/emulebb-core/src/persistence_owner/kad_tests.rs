@@ -97,6 +97,7 @@ async fn final_kad_waits_for_cancelled_category_sql_and_reserved_probe_bytes() {
             owner
                 .category(category::CategoryCommand::Delete {
                     id: category.id,
+                    download_events: Arc::default(),
                     sharing: category::CategorySharingContext {
                         runtime,
                         incoming: Arc::new(incoming),

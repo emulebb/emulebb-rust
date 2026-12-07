@@ -26,8 +26,10 @@ export function LibraryLocations(props: { client: RestClient; hash: string; refr
     {error && <p class="field-error">{error}</p>}
     <TableScroll label="Library locations"><table class="table table-vcenter card-table">
       <thead><tr><th>Path</th><th>Presence</th></tr></thead>
-      <tbody>{page?.data.map((location) => <tr key={location.path}>
-        <td class="path-cell">{location.path}</td><td>{location.present ? "Present" : "Unavailable"}</td>
+      <tbody>{page?.data.map((location, index) => <tr key={index}>
+        <td class="path-cell">
+          {location.path === null ? <>{location.displayPath} <span class="hint">(display only)</span></> : location.path}
+        </td><td>{location.present ? "Present" : "Unavailable"}</td>
       </tr>)}{!loading && !page?.data.length && !error && <EmptyRow colSpan={2} text="No cached copies." />}</tbody>
     </table></TableScroll>
     <CursorControls cursor={cursor} nextCursor={page?.meta.nextCursor ?? null} loading={loading}

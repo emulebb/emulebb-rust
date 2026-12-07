@@ -235,7 +235,8 @@ fn fixture() -> (MetadataStore, Vec<i64>) {
         tx.execute("INSERT INTO local_file_instances(path_id,known_file_id,size_bytes,native_identity,verified_fingerprint,verified_at_s)
             VALUES(?1,1,32,x'01',x'02',0)", [id]).unwrap();
         tx.execute(
-            "INSERT INTO shared_file_memberships VALUES(1,?1,1,'Sample.bin',0,0,NULL)",
+            "INSERT INTO shared_file_memberships(root_id,path_id,known_file_id,relative_path,first_seen_at_s,last_seen_at_s,removed_at_s)
+             VALUES(1,?1,1,'Sample.bin',0,0,NULL)",
             [id],
         )
         .unwrap();

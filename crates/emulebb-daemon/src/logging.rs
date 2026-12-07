@@ -19,7 +19,7 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, Layer, fmt};
 
 const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::INFO;
-const LOG_DIRECTORY_NAME: &str = "logs";
+use emulebb_diagnostics::PROFILE_LOG_DIRECTORY_NAME as LOG_DIRECTORY_NAME;
 const LOG_FILE_PREFIX: &str = "emulebb-rust";
 const LOG_FILE_SUFFIX: &str = "jsonl";
 const RETAINED_LOG_FILES: usize = 8;

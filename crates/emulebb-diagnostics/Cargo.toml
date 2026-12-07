@@ -14,10 +14,10 @@ workspace = true
 enabled = []
 
 [dependencies]
-chrono.workspace = true
 fs4.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+time = { workspace = true, features = ["formatting", "macros"] }
 tracing.workspace = true
 uuid.workspace = true
 

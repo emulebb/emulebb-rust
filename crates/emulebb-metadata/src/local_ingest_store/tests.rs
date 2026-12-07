@@ -1,5 +1,16 @@
 use super::*;
 
+fn share_intent<'a>(
+    db: &MetadataStore,
+    roots: &'a [MetadataIngestRoot],
+) -> MetadataLocalShareIntent<'a> {
+    MetadataLocalShareIntent {
+        roots,
+        index_type: Some("unknown"),
+        ignore_revision: db.shared_ignore_rules_revision(),
+    }
+}
+
 fn capture_jobs(
     db: &MetadataStore,
     content: &MetadataVerifiedLocalContent,
@@ -85,8 +96,7 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             },
             None,
             &capture_jobs(&db, &a, None),
-            &roots,
-            Some("unknown"),
+            Some(share_intent(&db, &roots)),
             (&epoch, 0),
         )
         .unwrap();
@@ -124,9 +134,8 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             },
             Some(&old),
             &capture_jobs(&db, &b, Some(&old)),
-            &roots,
-            Some("unknown"),
-            (&epoch, 0)
+            Some(share_intent(&db, &roots)),
+            (&epoch, 0),
         )
         .is_err()
     );
@@ -155,9 +164,8 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             },
             Some(&old),
             &capture_jobs(&db, &b, Some(&old)),
-            &roots,
-            Some("unknown"),
-            (&epoch, 0)
+            Some(share_intent(&db, &roots)),
+            (&epoch, 0),
         )
         .unwrap_err()
         .is::<ObservedRootChanged>()
@@ -171,8 +179,7 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             },
             Some(&old),
             &capture_jobs(&db, &b, Some(&old)),
-            &roots,
-            Some("unknown"),
+            Some(share_intent(&db, &roots)),
             (&epoch, 2),
         )
         .unwrap();
@@ -203,9 +210,8 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             },
             Some(&old),
             &capture_jobs(&db, &c, Some(&old)),
-            &roots,
-            Some("unknown"),
-            (&epoch, 2)
+            Some(share_intent(&db, &roots)),
+            (&epoch, 2),
         )
         .unwrap_err()
         .is::<MetadataIngestPathChanged>()
@@ -227,9 +233,8 @@ fn recovery_transaction_abort_repeats_conditional_binding_root_index_and_project
             },
             None,
             &capture_jobs(&db, &c, None),
-            &roots,
-            Some("unknown"),
-            (&epoch, 2)
+            Some(share_intent(&db, &roots)),
+            (&epoch, 2),
         )
         .unwrap_err()
         .is::<MetadataIngestPathChanged>()
@@ -256,7 +261,6 @@ fn savepoint_recovery_failure_preserves_owned_binding_without_recovery_rows() {
             },
             None,
             &capture_jobs(&db, &content, None),
-            &[],
             None,
             (&epoch, 0),
         )
@@ -327,11 +331,13 @@ fn fallback_rechecks_binding_changed_after_actual_recovery_transaction_abort() {
             },
             Some(&worker_expected),
             &capture_jobs(&worker_db, &worker_stale, Some(&worker_expected)),
-            &[MetadataIngestRoot {
-                root: worker_root,
-                relative: "sample.bin".into(),
-            }],
-            Some("unknown"),
+            Some(share_intent(
+                &worker_db,
+                &[MetadataIngestRoot {
+                    root: worker_root,
+                    relative: "sample.bin".into(),
+                }],
+            )),
             (&AtomicU64::new(0), 0),
         )
     });
@@ -432,10 +438,11 @@ fn ingest_projection_and_copy_readers_skip_paired_exclusion_before_selecting_sib
     // originating job is gone. Leave membership/session rows in place.
     let output = root.join("output.bin");
     db.connection().unwrap().execute(
-        "INSERT INTO download_delivery_exclusions(platform,native_path,reservation_id,originating_job_id,output_identity)
-         VALUES(?1,?2,?3,1,?4)",
+        "INSERT INTO download_delivery_exclusions(platform,native_path,reservation_id,originating_job_id,output_identity,parent_identity)
+         VALUES(?1,?2,?3,1,?4,?5)",
         params![NativePath::platform(), NativePath::from(output.as_path()).storage_bytes(),
-            uuid::Uuid::new_v4().to_string(), low.storage_bytes()],
+            uuid::Uuid::new_v4().to_string(), low.storage_bytes(),
+            crate::delivery_exclusion_store::FIXTURE_DELIVERY_PARENT_IDENTITY.storage_bytes()],
     ).unwrap();
     assert!(
         db.local_ingest_projections(&[blocked.file_hash.clone()])
@@ -505,7 +512,6 @@ fn ingest_projection_and_copy_readers_skip_paired_exclusion_before_selecting_sib
             },
             Some(&expected),
             &capture_jobs(&db, &sibling, Some(&expected)),
-            &[],
             None,
             (&epoch, 0),
         )
@@ -559,9 +565,8 @@ fn ingest_job_snapshot_fences_absence_and_generation_after_real_fallback_abort()
             },
             None,
             &absent,
-            &[],
-            Some("unknown"),
-            (&epoch, 0)
+            Some(share_intent(&db, &[])),
+            (&epoch, 0),
         )
         .unwrap_err()
         .is::<MetadataIngestJobChanged>()
@@ -588,8 +593,7 @@ fn ingest_job_snapshot_fences_absence_and_generation_after_real_fallback_abort()
             },
             None,
             &captured,
-            &[],
-            Some("unknown"),
+            Some(share_intent(&worker_db, &[])),
             (&AtomicU64::new(0), 0),
         )
     });

@@ -116,6 +116,7 @@ internal object ShellFiles {
     fun start(context: Context) {
         val payload = payloadRoot(context)
         val exchange = exchangeRoot(context)
+        NativeBridge.prepareStorageLookup(context)
         NativeBridge.call("start", "profile_dir" to profile(context).absolutePath,
             "transfer_root" to File(payload, "transfers").absolutePath,
             "incoming_dir" to File(exchange, "Incoming").absolutePath,

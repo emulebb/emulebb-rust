@@ -4,17 +4,21 @@ use super::*;
 fn server_ident_parser_extracts_name_and_description() {
     let mut payload = vec![0u8; 22];
     payload.extend_from_slice(&2u32.to_le_bytes());
-    payload.push(TAG_SHORT_NAME_MASK | (super::TAGTYPE_STR1 + 3));
+    payload.push(TAG_SHORT_NAME_MASK | (super::TAGTYPE_STR1 + 4));
     payload.push(ST_SERVERNAME);
-    payload.extend_from_slice(b"test");
+    payload.extend_from_slice("Café".as_bytes());
     payload.push(TAG_SHORT_NAME_MASK | (super::TAGTYPE_STR1 + 3));
     payload.push(ST_DESCRIPTION);
-    payload.extend_from_slice(b"desc");
+    let legacy_description = b"caf\xE9";
+    payload.extend_from_slice(legacy_description);
 
     let (name, description) = decode_server_ident(&payload).unwrap();
 
-    assert_eq!(name.as_deref(), Some("test"));
-    assert_eq!(description.as_deref(), Some("desc"));
+    assert_eq!(name.as_deref(), Some("Café"));
+    assert_eq!(
+        description,
+        Some(crate::ed2k_string::Ed2kStringEncoding::Legacy.decode(legacy_description))
+    );
 }
 
 #[test]

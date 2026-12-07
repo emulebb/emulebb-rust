@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex, mpsc},
+    sync::{Arc, Mutex as StdMutex, Weak, mpsc},
     time::Instant,
 };
 use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
@@ -25,6 +25,7 @@ pub(crate) use download_create::DownloadCreateCommand;
 mod download_patch;
 mod kad;
 pub(crate) use kad::KadPublishCacheWork;
+pub(crate) mod ignore_rules;
 mod library_metadata;
 mod library_roots;
 mod library_sharing;
@@ -63,6 +64,7 @@ pub enum PersistenceError {
     Worker,
     CommittedAfterWorkerFailure,
     CommittedPublicationFailed,
+    CommittedReplyTooLarge,
     CommitUnknown,
 }
 
@@ -80,9 +82,10 @@ impl std::fmt::Display for PersistenceError {
             Self::CommittedPublicationFailed => {
                 f.write_str("persistence committed but derived publication did not complete")
             }
-            Self::CommitUnknown => {
-                f.write_str("persistence outcome is unknown after a worker failure")
+            Self::CommittedReplyTooLarge => {
+                f.write_str("persistence committed but the response exceeds the payload limit")
             }
+            Self::CommitUnknown => f.write_str("persistence commit outcome is unknown"),
         }
     }
 }
@@ -131,6 +134,7 @@ enum Command {
     SearchTransition(search_transition::Transition),
     SearchRead(search_read::Query),
     LibraryTags(crate::LibraryTagRequest),
+    IgnoreRules(ignore_rules::IgnoreRuleCommand),
     LibrarySharing(library_sharing::SharingCommand),
     LibraryMetadata(library_metadata::MetadataCommand),
     Downloads(download::DownloadCommand),
@@ -149,7 +153,8 @@ enum Command {
 }
 
 enum Response {
-    Settings(Box<settings::Outcome>),
+    SettingsRead(Box<crate::LibraryReply<crate::SettingsSnapshot>>),
+    SettingsWrite(Box<settings::WriteOutcome>),
     Servers(Result<servers::ServerOutcome, emulebb_metadata::ServerEndpointConflict>),
     RootRead(crate::LibraryReply<crate::library_roots::Value>),
     RootLoss,
@@ -163,7 +168,8 @@ enum Response {
     LibraryTags(
         Result<crate::LibraryReply<crate::LibraryTagValue>, emulebb_metadata::LibraryTagError>,
     ),
-    LibrarySharing(crate::LibraryReply<Vec<crate::LibrarySharingOutcome>>),
+    IgnoreRules(Option<crate::LibraryReply<crate::SharedFileIgnores>>),
+    LibrarySharing(crate::LibrarySharingReply),
     LibraryMetadata(bool),
     Downloads(crate::DownloadControlBatch),
     DownloadPatched(Result<crate::DownloadChange, emulebb_metadata::DownloadPatchError>),
@@ -184,6 +190,46 @@ enum Response {
     KadImported(Result<usize, String>),
 }
 
+impl Response {
+    /// Bulk receipts retain earlier outcomes even if one item faults the owner.
+    fn has_uncertain_commit(&self) -> bool {
+        match self {
+            Self::LibraryTags(Ok(reply)) => {
+                matches!(reply.value(), crate::LibraryTagValue::Assignments(items) if items.iter().any(|item| {
+                    matches!(&item.change, crate::LibraryTagChange::Failed(PersistenceError::CommitUnknown))
+                }))
+            }
+            Self::LibrarySharing(reply) => reply
+                .value()
+                .iter()
+                .any(|item| matches!(&item.outcome, Err(PersistenceError::CommitUnknown))),
+            Self::Downloads(batch) => batch
+                .results()
+                .iter()
+                .any(|item| item.outcome == Err(crate::DownloadControlError::CommitUnknown)),
+            _ => false,
+        }
+    }
+}
+
+async fn fault_profile_admission(
+    state: &Mutex<CoreState>,
+    admission: &Weak<StdMutex<Admission>>,
+    quota: &StdMutex<Quota>,
+) -> Result<(), PersistenceError> {
+    // Serialize the fault with readers of the cache.
+    if let Some(shared) = admission.upgrade() {
+        let _state = state.lock().await;
+        let mut admission = shared.lock().map_err(|_| PersistenceError::Worker)?;
+        quota.lock().map_err(|_| PersistenceError::Worker)?.faulted = true;
+        admission.cancel_ingress.cancel();
+        admission.sender.take();
+    } else {
+        quota.lock().map_err(|_| PersistenceError::Worker)?.faulted = true;
+    }
+    Ok(())
+}
+
 /// Keeps a returned snapshot charged independently of a request slot.
 pub(crate) struct LeasedKadSnapshot {
     snapshot: KadRoutingSnapshot,
@@ -193,6 +239,24 @@ pub(crate) struct LeasedKadSnapshot {
 impl LeasedKadSnapshot {
     pub(crate) fn snapshot(&self) -> &KadRoutingSnapshot {
         &self.snapshot
+    }
+}
+
+struct CommandReceipt {
+    response: oneshot::Receiver<Result<Response, PersistenceError>>,
+    release_complete: oneshot::Receiver<()>,
+    transfers_attach_permit: bool,
+}
+
+impl CommandReceipt {
+    async fn finish(self) -> Result<Response, PersistenceError> {
+        let result = self.response.await.map_err(|_| PersistenceError::Worker)?;
+        if !self.transfers_attach_permit {
+            self.release_complete
+                .await
+                .map_err(|_| PersistenceError::Worker)?;
+        }
+        result
     }
 }
 
@@ -246,6 +310,40 @@ pub(crate) struct ByteLease {
     bytes: usize,
 }
 
+impl ByteLease {
+    pub(crate) fn output_limit(&self) -> usize {
+        MAX_BYTES - self.bytes
+    }
+
+    pub(crate) fn reserve_output(&self, bytes: usize) -> Result<Self, PersistenceError> {
+        if bytes > self.output_limit() {
+            return Err(PersistenceError::TooLarge);
+        }
+        let mut quota = self.quota.lock().map_err(|_| PersistenceError::Worker)?;
+        quota.bytes = quota
+            .bytes
+            .checked_add(bytes)
+            .filter(|&total| total <= MAX_BYTES)
+            .ok_or(PersistenceError::Busy)?;
+        Ok(Self {
+            quota: Arc::clone(&self.quota),
+            bytes,
+        })
+    }
+
+    pub(crate) fn shrink_to(&mut self, bytes: usize) -> Result<(), PersistenceError> {
+        let released = self
+            .bytes
+            .checked_sub(bytes)
+            .ok_or(PersistenceError::Worker)?;
+        let mut quota = self.quota.lock().map_err(|_| PersistenceError::Worker)?;
+        quota.bytes -= released;
+        self.bytes = bytes;
+        quota.available.notify_waiters();
+        Ok(())
+    }
+}
+
 struct KadInput {
     bytes: Vec<u8>,
     _ingress: ByteLease,
@@ -266,20 +364,7 @@ impl DiscoveryImportReservation {
 
     /// The transport frame is gone once body collection returns.
     pub(crate) fn finish_preparation(&mut self) -> Result<(), PersistenceError> {
-        let extra = self
-            .lease
-            .bytes
-            .checked_sub(self.payload_bytes)
-            .ok_or(PersistenceError::Worker)?;
-        let mut quota = self
-            .lease
-            .quota
-            .lock()
-            .map_err(|_| PersistenceError::Worker)?;
-        quota.bytes -= extra;
-        self.lease.bytes -= extra;
-        quota.available.notify_waiters();
-        Ok(())
+        self.lease.shrink_to(self.payload_bytes)
     }
 }
 
@@ -366,6 +451,7 @@ enum DbCommand {
         projection: Option<emulebb_metadata::MetadataSearchProjection>,
     },
     LibraryTags(crate::LibraryTagRequest),
+    IgnoreRules(ignore_rules::IgnoreRuleRequest),
     KadLoad,
     KadIdentity,
     KadReplace {
@@ -407,6 +493,7 @@ enum DbResponse {
     Friend(Friend, bool),
     Category(category::CategoryWrite),
     LibraryTags(library_tags::Outcome),
+    IgnoreRules(bool, Option<emulebb_metadata::SharedIgnoreSnapshot>),
     KadLoaded(KadRoutingSnapshot),
     KadIdentity(KadNodeId),
     KadReplaced(Option<i64>),
@@ -646,7 +733,7 @@ impl PersistenceOwner {
                         continue;
                     }
                     if let DbCommand::SearchStop(id) = &request.command {
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.stop_search(*id, chrono::Utc::now().timestamp())));
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.stop_search(*id, time::OffsetDateTime::now_utc().unix_timestamp())));
                         let result = match outcome {
                             Ok(Ok(found)) => Ok(DbResponse::SearchMutated(found)),
                             Ok(Err(error)) => {
@@ -696,6 +783,21 @@ impl PersistenceOwner {
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| library_tags::execute(&store, command)));
                         let result = match outcome {
                             Ok(value) => value.map(DbResponse::LibraryTags),
+                            Err(_) if writing => Err(PersistenceError::CommitUnknown),
+                            Err(_) => Err(PersistenceError::Worker),
+                        };
+                        let _ = response.send(result);
+                        continue;
+                    }
+                    if matches!(&request.command, DbCommand::IgnoreRules(_)) {
+                        let DbRequest { command, response } = request;
+                        let DbCommand::IgnoreRules(command) = command else { unreachable!() };
+                        let writing = command.writes();
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            ignore_rules::execute(&store, command)
+                        }));
+                        let result = match outcome {
+                            Ok(value) => value.map(|(changed, rules)| DbResponse::IgnoreRules(changed, rules)),
                             Err(_) if writing => Err(PersistenceError::CommitUnknown),
                             Err(_) => Err(PersistenceError::Worker),
                         };
@@ -855,7 +957,7 @@ impl PersistenceOwner {
                             | DbCommand::SearchCreate(_)
                             | DbCommand::SearchRemove(_)
                             | DbCommand::SearchStop(_)
-                            | DbCommand::ContentObservations { .. } | DbCommand::LibraryTags(_)
+                            | DbCommand::ContentObservations { .. } | DbCommand::LibraryTags(_) | DbCommand::IgnoreRules(_)
                             | DbCommand::Servers(_)
                             | DbCommand::Category(_)
                             | DbCommand::KadLoad
@@ -896,7 +998,7 @@ impl PersistenceOwner {
                                 DbCommand::Add(friend, fingerprint) => {
                                     let matches = store.friend_matches(
                                         &friend.user_hash, &friend.name, friend.address.as_deref(),
-                                        friend.port, friend.last_seen.map(|time| time.timestamp()),
+                                        friend.port, friend.last_seen.map(|time| time.unix_timestamp()),
                                     )?;
                                     if let (true, Some(fingerprint)) = (matches, fingerprint) {
                                         let mut user_hash = [0; 16];
@@ -914,7 +1016,7 @@ impl PersistenceOwner {
                             | DbCommand::SearchCreate(_)
                             | DbCommand::SearchRemove(_)
                             | DbCommand::SearchStop(_)
-                            | DbCommand::ContentObservations { .. } | DbCommand::LibraryTags(_)
+                            | DbCommand::ContentObservations { .. } | DbCommand::LibraryTags(_) | DbCommand::IgnoreRules(_)
                             | DbCommand::Servers(_)
                             | DbCommand::Category(_)
                                 | DbCommand::KadLoad
@@ -948,7 +1050,7 @@ impl PersistenceOwner {
                             | DbCommand::SearchCreate(_)
                             | DbCommand::SearchRemove(_)
                             | DbCommand::SearchStop(_)
-                            | DbCommand::ContentObservations { .. } | DbCommand::LibraryTags(_)
+                            | DbCommand::ContentObservations { .. } | DbCommand::LibraryTags(_) | DbCommand::IgnoreRules(_)
                             | DbCommand::Servers(_)
                             | DbCommand::Category(_)
                             | DbCommand::KadLoad
@@ -998,10 +1100,9 @@ impl PersistenceOwner {
                 } else if let Some(active) = active_category.as_mut() {
                     tokio::select! {
                         Some(outcome) = download_work.join_next(), if !download_work.is_empty() => {
-                            if download::finish(outcome).is_err() {
-                                failures = true;
-                                quota.lock().map_err(|_| PersistenceError::Worker)?.faulted = true;
-                            }
+                            failures |= download::finish(
+                                outcome, &state, &coordinator_admission, &quota,
+                            ).await?;
                             continue;
                         }
                         outcome = &mut active.completion => {
@@ -1036,10 +1137,9 @@ impl PersistenceOwner {
                 } else {
                     tokio::select! {
                         Some(outcome) = download_work.join_next(), if !download_work.is_empty() => {
-                            if download::finish(outcome).is_err() {
-                                failures = true;
-                                quota.lock().map_err(|_| PersistenceError::Worker)?.faulted = true;
-                            }
+                            failures |= download::finish(
+                                outcome, &state, &coordinator_admission, &quota,
+                            ).await?;
                             continue;
                         }
                         next = receiver.recv(), if !receiver_closed => {
@@ -1087,34 +1187,29 @@ impl PersistenceOwner {
                     )
                     .await
                 };
-                if (matches!(&result, Err(PersistenceError::CommitUnknown))
+                let uncertain_commit = match &result {
+                    Err(PersistenceError::CommitUnknown) => true,
+                    Ok(response) => response.has_uncertain_commit(),
+                    _ => false,
+                };
+                if (uncertain_commit
                     || (category_command
                         && matches!(&result, Err(PersistenceError::CommittedAfterWorkerFailure))))
                     && !faulted
                 {
-                    // Serialize the fault with readers of the cache. No reader can
-                    // report this domain as coherent after the uncertain outcome.
-                    if let Some(shared) = coordinator_admission.upgrade() {
-                        let _state = state.lock().await;
-                        let mut admission = shared.lock().map_err(|_| PersistenceError::Worker)?;
-                        quota.lock().map_err(|_| PersistenceError::Worker)?.faulted = true;
-                        admission.cancel_ingress.cancel();
-                        admission.sender.take();
-                    } else {
-                        quota.lock().map_err(|_| PersistenceError::Worker)?.faulted = true;
-                    }
+                    fault_profile_admission(&state, &coordinator_admission, &quota).await?;
                 }
                 // WHY: a completed request failure was already returned and
                 // does not mean the worker failed to drain. Preserve worker
                 // and uncertain-commit faults.
                 publication_failures |=
                     matches!(&result, Err(PersistenceError::CommittedPublicationFailed));
-                failures |= matches!(
-                    &result,
-                    Err(PersistenceError::Worker
-                        | PersistenceError::CommitUnknown
-                        | PersistenceError::CommittedAfterWorkerFailure)
-                );
+                failures |= uncertain_commit
+                    || matches!(
+                        &result,
+                        Err(PersistenceError::Worker
+                            | PersistenceError::CommittedAfterWorkerFailure)
+                    );
                 if let Some(continuation) = category_continuation {
                     active_category = Some(ActiveCategory {
                         request,
@@ -1237,6 +1332,7 @@ impl PersistenceOwner {
             | Command::SearchSessions(_)
             | Command::ContentObservations(_)
             | Command::LibraryTags(_)
+            | Command::IgnoreRules(_)
             | Command::LibrarySharing(_)
             | Command::Servers(_)
             | Command::LibraryMetadata(_)
@@ -1275,6 +1371,17 @@ impl PersistenceOwner {
         drain_owned: bool,
         make_command: impl FnOnce() -> Result<Command, PersistenceError>,
     ) -> Result<Response, PersistenceError> {
+        self.try_submit_reserved(charge, drain_owned, make_command)?
+            .finish()
+            .await
+    }
+
+    fn try_submit_reserved(
+        &self,
+        charge: usize,
+        drain_owned: bool,
+        make_command: impl FnOnce() -> Result<Command, PersistenceError>,
+    ) -> Result<CommandReceipt, PersistenceError> {
         let (response, receive) = oneshot::channel();
         let (released, release_complete) = oneshot::channel();
         let is_attach;
@@ -1335,13 +1442,11 @@ impl PersistenceOwner {
                 });
             }
         }
-        let result = receive.await.map_err(|_| PersistenceError::Worker)?;
-        if !is_attach {
-            release_complete
-                .await
-                .map_err(|_| PersistenceError::Worker)?;
-        }
-        result
+        Ok(CommandReceipt {
+            response: receive,
+            release_complete,
+            transfers_attach_permit: is_attach,
+        })
     }
     pub(crate) async fn close_and_drain(&self) -> Result<(), PersistenceError> {
         {
@@ -1473,6 +1578,15 @@ async fn process(
         )
         .await;
     }
+    if matches!(&request.command, Command::IgnoreRules(_)) {
+        return ignore_rules::process(
+            db,
+            request,
+            #[cfg(test)]
+            publication_gate,
+        )
+        .await;
+    }
     if matches!(&request.command, Command::Category(_)) {
         return category::process(
             state,
@@ -1536,7 +1650,8 @@ async fn process(
             | DbResponse::Friend(..)
             | DbResponse::Servers(..)
             | DbResponse::Category(..)
-            | DbResponse::LibraryTags(..) => Err(PersistenceError::Worker),
+            | DbResponse::LibraryTags(..)
+            | DbResponse::IgnoreRules(..) => Err(PersistenceError::Worker),
         };
     }
     let prepared = {
@@ -1582,6 +1697,7 @@ async fn process(
             | Command::SearchSessions(_)
             | Command::ContentObservations(_)
             | Command::LibraryTags(_)
+            | Command::IgnoreRules(_)
             | Command::LibrarySharing(_)
             | Command::Servers(_)
             | Command::LibraryMetadata(_)

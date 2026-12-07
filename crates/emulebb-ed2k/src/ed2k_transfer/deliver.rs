@@ -35,6 +35,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     str::FromStr,
+    time::Instant,
 };
 
 use anyhow::{Context, Result};
@@ -54,8 +55,9 @@ use super::delivery_leaf::{DeliveryLeaf, staging_leaf};
 #[cfg(test)]
 use super::fs_durability::move_path_no_replace;
 use super::fs_durability::{
-    AtomicMoveUnsupported, NoReplaceMoveOutcome, move_path_no_replace_retained,
-    sync_delivery_parent, sync_delivery_parent_retained, sync_parent_directory,
+    AtomicMoveUnsupported, DirectDeliveryParent, NoReplaceMoveOutcome,
+    move_path_no_replace_retained, reopen_direct_delivery_parent, sync_delivery_parent,
+    sync_delivery_parent_retained, sync_parent_directory,
 };
 use super::{ED2K_PART_SIZE, Ed2kTransferRuntime, store::ScopedLockGuard};
 
@@ -211,6 +213,10 @@ impl Ed2kTransferRuntime {
             }
         }
 
+        // Only a new copy needs internal storage. The same lifecycle guard
+        // orders journal recovery, recorded-output verification and copying.
+        self.prepare_new_delivery_storage(token, &lifecycle_guard)
+            .await?;
         let source = self.payload_path(token.job_id)?;
         let installed = self
             .deliver_payload_file(
@@ -354,8 +360,12 @@ fn classify_delivered_output_blocking(
     {
         return Ok(DeliveredOutputIdentity::Matching(Some(current)));
     }
+    let expected = DeliveryPayloadIdentity {
+        size: expected_size,
+        hash: expected_hash,
+    };
     Ok(
-        match verify_delivery_handle(&mut file, path, expected_size, expected_hash)? {
+        match verify_delivery_handle(&mut file, path, expected, "existing-artifact")? {
             Some(fingerprint) => DeliveredOutputIdentity::Matching(Some(fingerprint)),
             None => DeliveredOutputIdentity::Foreign,
         },
@@ -449,12 +459,11 @@ impl Ed2kTransferRuntime {
                 })
                 .await?;
 
-            let installation = match self
+            match self
                 .install_delivery_payload(&staging_path, &target_path, guard)
-                .await
+                .await?
             {
-                Ok(outcome) => outcome,
-                Err(error) if error.downcast_ref::<AtomicMoveUnsupported>().is_some() => {
+                InstallOutcome::DirectCopyRequired => {
                     let direct = self
                         .publish_direct_copy(token, &attempt, verified_staging, expected, guard)
                         .await?;
@@ -464,9 +473,6 @@ impl Ed2kTransferRuntime {
                     self.clear_delivery_attempt(token, &attempt).await?;
                     continue;
                 }
-                Err(error) => return Err(error),
-            };
-            match installation {
                 InstallOutcome::Installed => {
                     #[cfg(test)]
                     run_after_publish_move_hook(&target_path);
@@ -524,107 +530,125 @@ impl Ed2kTransferRuntime {
         let staging_path = &attempt.staging_path;
         let target_path = &attempt.target_path;
 
-        // WHY: The reservation must survive cancellation and crashes before a
-        // partial final-looking file can ever be considered for sharing.
-        if !self
-            .metadata
-            .reserve_delivery_output(token, target_path, attempt_id)?
-        {
+        // The pinned parent backs the durable reservation before any
+        // partial final-looking file can exist.
+        let requested_target = long_path(target_path);
+        let registered_target = attempt.target_path.clone();
+        let metadata = self.metadata.clone();
+        let reservation = self
+            .run_delivery_io(guard, move || {
+                let parent = DirectDeliveryParent::for_target(&registered_target)?;
+                let canonical_target = parent.canonical_target(&registered_target)?;
+                parent.validate_binding(&registered_target)?;
+                if !metadata.reserve_delivery_output(
+                    token,
+                    &registered_target,
+                    attempt_id,
+                    &canonical_target,
+                    parent.identity(),
+                )? {
+                    return Ok(None);
+                }
+                let reservation = metadata
+                    .delivery_output_reservation(token.job_id, attempt_id)?
+                    .context("delivery output reservation disappeared before creation")?;
+                Ok(Some((parent, reservation)))
+            })
+            .await?;
+        let Some((parent, mut reservation)) = reservation else {
             drop(verified.file);
             self.remove_delivery_staging(staging_path, &verified.fingerprint, guard)
                 .await?;
             return Ok(None);
-        }
-        let reservation = self
-            .metadata
-            .delivery_output_reservation(token.job_id, attempt_id)?
-            .context("delivery output reservation disappeared before creation")?;
+        };
         self.refresh_complete_shared_catalog().await?;
         let target = long_path(&reservation.path);
-        let requested_target = long_path(target_path);
-        let retained_reservation = reservation.clone();
         let retained_attempt = attempt.clone();
         let metadata = self.metadata.clone();
         let staging = long_path(staging_path);
-        let staging_fingerprint = verified.fingerprint;
-        let retained_staging_fingerprint = staging_fingerprint.clone();
-        let outcome = self
-            .run_delivery_io(guard, move || {
-                let mut output = match std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)
-                {
-                    Ok(file) => file,
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                #[cfg(test)]
-                run_after_direct_create_hook(&target)?;
-                tracing::debug!("copying delivery payload to a reserved output");
-                let mut input = verified.file;
-                let copy = (|| -> Result<()> {
-                    input.seek(SeekFrom::Start(0))?;
-                    copy_delivery_bytes(&mut input, &mut output, &target)?;
-                    output.sync_all()?;
-                    sync_delivery_parent_retained(&target)
-                })();
-                if let Err(error) = copy {
-                    let cleanup = (|| -> Result<()> {
-                        if remove_live_incomplete_delivery(&target, &output)? {
-                            drop(output);
-                            sync_delivery_parent_retained(&target)?;
-                            anyhow::ensure!(
-                                metadata.release_delivery_output(
-                                    token,
-                                    &retained_reservation,
-                                    &retained_attempt
-                                )?,
-                                "direct delivery reservation changed during failed-copy cleanup"
-                            );
-                        }
-                        Ok(())
-                    })();
-                    if let Err(cleanup_error) = cleanup {
-                        tracing::warn!(%cleanup_error, "reserved delivery cleanup remains pending");
-                    }
-                    return Err(error);
+        self.run_delivery_io(guard, move || {
+            parent.validate_binding(&requested_target)?;
+            let mut output = match parent.create_output(&target) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    parent.validate_binding(&requested_target)?;
+                    anyhow::ensure!(
+                        metadata.release_delivery_output(token, &reservation, &retained_attempt)?,
+                        "delivery reservation changed before collision release"
+                    );
+                    drop(verified.file);
+                    remove_file_if_fingerprint_matches_retained(&staging, &verified.fingerprint)?;
+                    return Ok(None);
                 }
-                let fingerprint =
-                    verify_delivery_handle(&mut output, &target, expected.size, expected.hash)?
-                        .context("reserved delivery failed verification")?;
-                anyhow::ensure!(
-                    delivery_path_fingerprint(&requested_target)? == fingerprint,
-                    "delivery destination alias changed during publication"
-                );
-                // Retain the exclusion until the verified publication receipt commits,
-                // including when the caller has stopped waiting for this unit.
-                let published = metadata
-                    .publish_reserved_delivery_attempt(token, attempt_id, &fingerprint)?
-                    .context(
-                        "direct delivery reservation disappeared before publication committed",
-                    )?;
-                drop(input);
-                remove_file_if_fingerprint_matches_retained(
-                    &staging,
-                    &retained_staging_fingerprint,
-                )?;
-                Ok(Some(published))
-            })
-            .await?;
-        if outcome.is_none() {
+                Err(error) => return Err(error.into()),
+            };
+            let (fingerprint, identity) = Self::opened_source_identity(&output)?;
             anyhow::ensure!(
-                self.metadata
-                    .release_delivery_output(token, &reservation, attempt)?,
-                "delivery reservation changed before collision release"
+                metadata.bind_delivery_output_identity(
+                    token,
+                    &reservation,
+                    &retained_attempt,
+                    &fingerprint,
+                    identity,
+                )?,
+                "direct delivery reservation changed before binding the output"
             );
-            self.remove_delivery_staging(staging_path, &staging_fingerprint, guard)
-                .await?;
-        }
-        Ok(outcome)
+            reservation.output_identity = Some(identity.primary());
+            reservation.secondary_identity = identity.secondary();
+            parent.validate_binding(&requested_target)?;
+            #[cfg(test)]
+            run_after_direct_create_hook(&target)?;
+            tracing::debug!("copying delivery payload to a reserved output");
+            let mut input = verified.file;
+            let copy = (|| -> Result<()> {
+                input.seek(SeekFrom::Start(0))?;
+                copy_delivery_bytes(&mut input, &mut output, &target, "staging-to-direct-target")?;
+                output.sync_all()?;
+                parent.sync(&requested_target)
+            })();
+            if let Err(error) = copy {
+                let cleanup = (|| -> Result<()> {
+                    parent.validate_binding(&requested_target)?;
+                    if remove_live_incomplete_delivery(&target, &output)? {
+                        drop(output);
+                        anyhow::ensure!(
+                            parent.confirm_absent(&requested_target)?,
+                            "direct delivery output remains present after failed-copy cleanup"
+                        );
+                        anyhow::ensure!(
+                            metadata.release_delivery_output(
+                                token,
+                                &reservation,
+                                &retained_attempt
+                            )?,
+                            "direct delivery reservation changed during failed-copy cleanup"
+                        );
+                    }
+                    Ok(())
+                })();
+                if let Err(cleanup_error) = cleanup {
+                    tracing::warn!(%cleanup_error, "reserved delivery cleanup remains pending");
+                }
+                return Err(error);
+            }
+            let fingerprint =
+                verify_delivery_handle(&mut output, &target, expected, "direct-target")?
+                    .context("reserved delivery failed verification")?;
+            anyhow::ensure!(
+                delivery_path_fingerprint(&requested_target)? == fingerprint,
+                "delivery destination alias changed during publication"
+            );
+            parent.validate_binding(&requested_target)?;
+            // Retain the exclusion until the verified publication receipt commits,
+            // including when the caller has stopped waiting for this unit.
+            let published = metadata
+                .publish_reserved_delivery_attempt(token, &reservation, &fingerprint)?
+                .context("direct delivery reservation disappeared before publication committed")?;
+            drop(input);
+            remove_file_if_fingerprint_matches_retained(&staging, &verified.fingerprint)?;
+            Ok(Some(published))
+        })
+        .await
     }
 
     async fn run_delivery_io<T: Send + 'static>(
@@ -668,7 +692,7 @@ impl Ed2kTransferRuntime {
         let path = long_path(path);
         tracing::debug!("verifying published delivery");
         self.run_delivery_io(guard, move || {
-            verify_delivery_handle(&mut file, &path, expected.size, expected.hash)?.with_context(
+            verify_delivery_handle(&mut file, &path, expected, "published-target")?.with_context(
                 || format!("published delivery failed verification: {}", path.display()),
             )
         })
@@ -695,13 +719,24 @@ impl Ed2kTransferRuntime {
         target: &Path,
         guard: &ScopedLockGuard<JobId>,
     ) -> Result<InstallOutcome> {
+        // UFS can update the renamed inode's ctime when soft updates retire
+        // the staging name, after verification has captured the fingerprint.
+        // Publish to an exclusively created inode so that staging cleanup
+        // cannot invalidate the final file's verified identity.
+        if cfg!(target_os = "freebsd") {
+            return Ok(InstallOutcome::DirectCopyRequired);
+        }
         let staging = long_path(staging);
         let target = long_path(target);
         tracing::info!("publishing delivery payload");
         self.run_delivery_io(guard, move || {
-            match move_path_no_replace_retained(&staging, &target)? {
-                NoReplaceMoveOutcome::Moved => Ok(InstallOutcome::Installed),
-                NoReplaceMoveOutcome::AlreadyExists => Ok(InstallOutcome::AlreadyExists),
+            match move_path_no_replace_retained(&staging, &target) {
+                Ok(NoReplaceMoveOutcome::Moved) => Ok(InstallOutcome::Installed),
+                Ok(NoReplaceMoveOutcome::AlreadyExists) => Ok(InstallOutcome::AlreadyExists),
+                Err(error) if error.downcast_ref::<AtomicMoveUnsupported>().is_some() => {
+                    Ok(InstallOutcome::DirectCopyRequired)
+                }
+                Err(error) => Err(error),
             }
         })
         .await
@@ -780,33 +815,28 @@ impl Ed2kTransferRuntime {
             .metadata
             .delivery_output_reservation(token.job_id, attempt.attempt_id)?
         {
-            // The lifecycle guard also fences retained exclusive-create work.
-            // A definitely missing target can release the exact reservation.
-            // Existing partial files and unavailable storage remain excluded.
-            let path = long_path(&reservation.path);
-            let missing = self
-                .run_delivery_io(guard, move || match path.symlink_metadata() {
-                    Ok(_) => Ok(false),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        sync_delivery_parent_retained(&path)?;
-                        Ok(true)
-                    }
-                    Err(error) => Err(error.into()),
-                })
-                .await?;
-            anyhow::ensure!(
-                missing,
-                "direct delivery reservation remains pending for job {:?}",
-                token.job_id
-            );
-            anyhow::ensure!(
-                self.metadata.release_recovered_delivery_output(
-                    token,
-                    &reservation,
-                    Some(&attempt)
-                )?,
-                "delivery reservation changed during recovery"
-            );
+            // A missing name only proves absence inside the reserved parent.
+            let metadata = self.metadata.clone();
+            let retained_attempt = attempt.clone();
+            self.run_delivery_io(guard, move || {
+                let target = &retained_attempt.target_path;
+                let parent = reopen_direct_delivery_parent(&reservation, target)?;
+                anyhow::ensure!(
+                    parent.confirm_absent(target)?,
+                    "direct delivery reservation remains pending for job {:?}",
+                    token.job_id
+                );
+                anyhow::ensure!(
+                    metadata.release_recovered_delivery_output(
+                        token,
+                        &reservation,
+                        Some(&retained_attempt)
+                    )?,
+                    "delivery reservation changed during recovery"
+                );
+                Ok(())
+            })
+            .await?;
         }
         let manifest = {
             let _manifest_guard = self.lock_manifest(token).await;
@@ -910,23 +940,13 @@ impl Ed2kTransferRuntime {
                     "delivery staging identity changed for attempt {}",
                     attempt.attempt_id
                 );
-                let installation = match self
+                match self
                     .install_delivery_payload(&attempt.staging_path, &attempt.target_path, guard)
-                    .await
+                    .await?
                 {
-                    Ok(outcome) => outcome,
-                    Err(error) if error.downcast_ref::<AtomicMoveUnsupported>().is_some() => {
+                    InstallOutcome::DirectCopyRequired => {
                         if let Some(published) = self
-                            .publish_direct_copy(
-                                token,
-                                &attempt,
-                                verified_staging,
-                                DeliveryPayloadIdentity {
-                                    size: manifest.file_size,
-                                    hash: expected_hash,
-                                },
-                                guard,
-                            )
+                            .publish_direct_copy(token, &attempt, verified_staging, expected, guard)
                             .await?
                         {
                             return self
@@ -942,11 +962,8 @@ impl Ed2kTransferRuntime {
                                 .await;
                         }
                         self.clear_delivery_attempt(token, &attempt).await?;
-                        return Ok(());
+                        Ok(())
                     }
-                    Err(error) => return Err(error),
-                };
-                match installation {
                     InstallOutcome::Installed => {
                         #[cfg(test)]
                         run_after_publish_move_hook(&attempt.target_path);
@@ -1206,12 +1223,12 @@ async fn deliver_payload_file(
         stage_delivery_payload(source, &staging_path, expected_size).await?;
         let _ = verify_delivery_fingerprint(&staging_path, expected_size, expected_hash).await?;
         match install_staged_payload(&staging_path, &target_path).await? {
-            InstallOutcome::Installed => {
+            NoReplaceMoveOutcome::Moved => {
                 let _ =
                     verify_delivery_fingerprint(&target_path, expected_size, expected_hash).await?;
                 return Ok(target_path);
             }
-            InstallOutcome::AlreadyExists => remove_if_exists(&staging_path).await?,
+            NoReplaceMoveOutcome::AlreadyExists => remove_if_exists(&staging_path).await?,
         }
     }
     anyhow::bail!(
@@ -1277,8 +1294,8 @@ fn open_verified_staging_file(
     let path = long_path(path);
     let mut file = open_staging_file_without_follow(&path)
         .with_context(|| format!("failed to open delivery staging file {}", path.display()))?;
-    let fingerprint = verify_delivery_handle(&mut file, &path, expected.size, expected.hash)?
-        .with_context(|| {
+    let fingerprint =
+        verify_delivery_handle(&mut file, &path, expected, "staging")?.with_context(|| {
             format!(
                 "delivery staging file failed verification: {}",
                 path.display()
@@ -1326,16 +1343,40 @@ fn delivery_path_fingerprint(path: &Path) -> Result<NativeFileFingerprint> {
 fn verify_delivery_handle(
     file: &mut File,
     path: &Path,
-    expected_size: u64,
-    expected_hash: [u8; 16],
+    expected: DeliveryPayloadIdentity,
+    phase: &'static str,
 ) -> Result<Option<NativeFileFingerprint>> {
-    verify_delivery_handle_with(
+    let started = Instant::now();
+    let mut reads = DeliveryVerificationReads::default();
+    let result = verify_delivery_handle_with(
         file,
         path,
-        expected_size,
-        expected_hash,
+        expected.size,
+        expected.hash,
+        &mut reads,
         compute_ed2k_hash_from_handle,
-    )
+    );
+    let outcome = match &result {
+        Ok(Some(_)) => "verified",
+        Ok(None) => "mismatch",
+        Err(_) => "failed",
+    };
+    tracing::debug!(
+        phase,
+        outcome,
+        priming_read_bytes = reads.priming_bytes,
+        completed_md4_passes = reads.md4_passes,
+        completed_md4_bytes = expected.size.saturating_mul(u64::from(reads.md4_passes)),
+        elapsed_us = started.elapsed().as_micros(),
+        "delivery verification I/O finished"
+    );
+    result
+}
+
+#[derive(Default)]
+struct DeliveryVerificationReads {
+    priming_bytes: u8,
+    md4_passes: u8,
 }
 
 fn verify_delivery_handle_with(
@@ -1343,6 +1384,7 @@ fn verify_delivery_handle_with(
     path: &Path,
     expected_size: u64,
     expected_hash: [u8; 16],
+    reads: &mut DeliveryVerificationReads,
     mut hash_pass: impl FnMut(&mut File, u64) -> Result<[u8; 16]>,
 ) -> Result<Option<NativeFileFingerprint>> {
     let opened = delivery_handle_fingerprint(file, path)?;
@@ -1354,6 +1396,7 @@ fn verify_delivery_handle_with(
     if expected_size != 0 {
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut [0])?;
+        reads.priming_bytes += 1;
     }
     let mut before = delivery_handle_fingerprint(file, path)?;
     for attempt in 0..2 {
@@ -1363,6 +1406,7 @@ fn verify_delivery_handle_with(
             path.display()
         );
         let hash = hash_pass(file, expected_size)?;
+        reads.md4_passes += 1;
         let after = delivery_handle_fingerprint(file, path)?;
         let named = delivery_path_fingerprint(path)?;
         anyhow::ensure!(
@@ -1394,7 +1438,7 @@ fn after_publish_move_hooks() -> &'static Mutex<HashMap<PathBuf, AfterPublishMov
     HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, not(target_os = "freebsd")))]
 pub(super) fn set_after_publish_move_hook(target_path: &Path, hook: AfterPublishMoveHook) {
     after_publish_move_hooks()
         .lock()
@@ -1428,18 +1472,7 @@ fn open_staging_file_without_follow(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-#[cfg(unix)]
-fn open_staging_file_without_follow(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    // A racing nonregular file must not block the verifier at open.
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(windows))]
 fn open_staging_file_without_follow(path: &Path) -> std::io::Result<File> {
     super::ingest::open_regular_file_without_follow(path)
 }
@@ -1448,6 +1481,7 @@ fn open_staging_file_without_follow(path: &Path) -> std::io::Result<File> {
 enum InstallOutcome {
     Installed,
     AlreadyExists,
+    DirectCopyRequired,
 }
 
 fn stage_delivery_payload_blocking(source: &Path, staging_path: &Path, size: u64) -> Result<()> {
@@ -1459,7 +1493,7 @@ fn stage_delivery_payload_blocking(source: &Path, staging_path: &Path, size: u64
     let copied = (|| -> Result<()> {
         match File::open(source) {
             Ok(mut input) => {
-                copy_delivery_bytes(&mut input, &mut output, &staging_path)?;
+                copy_delivery_bytes(&mut input, &mut output, &staging_path, "source-to-staging")?;
             }
             Err(error) if size == 0 && error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -1475,7 +1509,12 @@ fn stage_delivery_payload_blocking(source: &Path, staging_path: &Path, size: u64
     copied
 }
 
-fn copy_delivery_bytes(input: &mut File, output: &mut File, destination: &Path) -> Result<()> {
+fn copy_delivery_bytes(
+    input: &mut File,
+    output: &mut File,
+    destination: &Path,
+    phase: &'static str,
+) -> Result<()> {
     #[cfg(test)]
     if delivery_storage_full_paths()
         .lock()
@@ -1486,8 +1525,29 @@ fn copy_delivery_bytes(input: &mut File, output: &mut File, destination: &Path) 
         output.write_all(&[0x5a])?;
         return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
     }
-    std::io::copy(input, output)
-        .with_context(|| format!("failed to copy delivery bytes to {}", destination.display()))?;
+    let started = Instant::now();
+    let bytes_copied = match std::io::copy(input, output) {
+        Ok(bytes_copied) => bytes_copied,
+        Err(error) => {
+            tracing::debug!(
+                phase,
+                outcome = "failed",
+                error_kind = ?error.kind(),
+                elapsed_us = started.elapsed().as_micros(),
+                "delivery copy I/O finished"
+            );
+            return Err(error).with_context(|| {
+                format!("failed to copy delivery bytes to {}", destination.display())
+            });
+        }
+    };
+    tracing::debug!(
+        phase,
+        outcome = "copied",
+        logical_read_bytes = bytes_copied,
+        elapsed_us = started.elapsed().as_micros(),
+        "delivery copy I/O finished"
+    );
     Ok(())
 }
 
@@ -1529,8 +1589,11 @@ async fn stage_delivery_payload(source: &Path, staging_path: &Path, size: u64) -
 /// Publish a staged file without replacing a pre-existing destination. The
 /// platform move is atomic within the shared parent directory and preserves the
 /// staged object's native identity at the final path.
-async fn install_staged_payload(staging_path: &Path, target_path: &Path) -> Result<InstallOutcome> {
-    match move_path_no_replace(staging_path, target_path)
+async fn install_staged_payload(
+    staging_path: &Path,
+    target_path: &Path,
+) -> Result<NoReplaceMoveOutcome> {
+    move_path_no_replace(staging_path, target_path)
         .await
         .with_context(|| {
             format!(
@@ -1538,10 +1601,7 @@ async fn install_staged_payload(staging_path: &Path, target_path: &Path) -> Resu
                 staging_path.display(),
                 target_path.display()
             )
-        })? {
-        NoReplaceMoveOutcome::Moved => Ok(InstallOutcome::Installed),
-        NoReplaceMoveOutcome::AlreadyExists => Ok(InstallOutcome::AlreadyExists),
-    }
+        })
 }
 
 #[cfg(test)]
@@ -1758,7 +1818,12 @@ mod tests {
 
     #[test]
     fn delivery_rehashes_once_after_timestamp_drift() {
-        for (second_drift, change_bytes) in [(false, false), (true, false), (false, true)] {
+        for (first_drift, second_drift, change_bytes) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
             use std::io::Write;
             use std::time::{Duration, UNIX_EPOCH};
 
@@ -1772,8 +1837,14 @@ mod tests {
                 .unwrap();
             let expected = compute_ed2k_hash_from_handle(&mut file, 5).unwrap();
             let mut passes = 0;
-            let result =
-                verify_delivery_handle_with(&mut file, &path, 5, expected, |file, size| {
+            let mut reads = DeliveryVerificationReads::default();
+            let result = verify_delivery_handle_with(
+                &mut file,
+                &path,
+                5,
+                expected,
+                &mut reads,
+                |file, size| {
                     let digest = compute_ed2k_hash_from_handle(file, size)?;
                     passes += 1;
                     if change_bytes && passes == 1 {
@@ -1781,14 +1852,18 @@ mod tests {
                         file.write_all(b"wrong")?;
                         file.sync_all()?;
                     }
-                    if passes == 1 || second_drift {
+                    if (passes == 1 && first_drift) || (passes == 2 && second_drift) {
                         file.set_times(std::fs::FileTimes::new().set_modified(
                             UNIX_EPOCH + Duration::from_secs(1_700_000_000 + passes),
                         ))?;
                     }
                     Ok(digest)
-                });
-            assert_eq!(passes, 2);
+                },
+            );
+            let expected_passes = if first_drift { 2 } else { 1 };
+            assert_eq!(passes, expected_passes);
+            assert_eq!(reads.priming_bytes, 1);
+            assert_eq!(u64::from(reads.md4_passes), expected_passes);
             if second_drift {
                 assert!(
                     result

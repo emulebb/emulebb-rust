@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use emulebb_metadata::{
-    MetadataVerifiedLocalContent, NativeFileFingerprint, NativeFileIdentity, NativeFileTimestamp,
+    MetadataLocalShareIntent, MetadataVerifiedLocalContent, NativeFileFingerprint,
+    NativeFileIdentity, NativeFileTimestamp,
 };
 
 use super::hashset::build_md4_and_aich_hashsets_from_reader_with_progress;
@@ -48,17 +49,11 @@ pub(super) fn encode_hashset<const N: usize>(hashes: &[[u8; N]]) -> Vec<String> 
     encoded
 }
 
-/// Internal publication intent supplied by Core before owned ingestion begins.
-#[derive(Default)]
-pub struct LocalIngestOptions<'a> {
-    pub roots: &'a [emulebb_metadata::MetadataIngestRoot],
-    pub index_type: Option<&'a str>,
-}
-
 pub(super) struct PreparedLocalIngest {
     pub content: MetadataVerifiedLocalContent,
     pub recovery: emulebb_metadata::MetadataAichRecoverySet,
     pub summary: Ed2kLocalIngestSummary,
+    pub media_probe_candidate: bool,
 }
 
 impl Ed2kTransferRuntime {
@@ -68,13 +63,8 @@ impl Ed2kTransferRuntime {
         source_path: &Path,
         display_name: &str,
     ) -> Result<Ed2kLocalIngestSummary> {
-        self.ingest_local_file_owned(
-            source_path,
-            display_name,
-            None,
-            LocalIngestOptions::default(),
-        )
-        .await
+        self.ingest_local_file_owned(source_path, display_name, None, None)
+            .await
     }
 
     pub async fn ingest_local_file_with_progress(
@@ -83,13 +73,8 @@ impl Ed2kTransferRuntime {
         display_name: &str,
         observer: LocalIngestProgressObserver,
     ) -> Result<Ed2kLocalIngestSummary> {
-        self.ingest_local_file_owned(
-            source_path,
-            display_name,
-            Some(observer),
-            LocalIngestOptions::default(),
-        )
-        .await
+        self.ingest_local_file_owned(source_path, display_name, Some(observer), None)
+            .await
     }
 
     /// One retained blocking unit owns preparation, SQL, and publication after
@@ -100,7 +85,7 @@ impl Ed2kTransferRuntime {
         source_path: &Path,
         display_name: &str,
         observer: Option<LocalIngestProgressObserver>,
-        options: LocalIngestOptions<'_>,
+        sharing: Option<MetadataLocalShareIntent<'_>>,
     ) -> Result<Ed2kLocalIngestSummary> {
         let display_name = display_name.trim();
         anyhow::ensure!(
@@ -114,7 +99,7 @@ impl Ed2kTransferRuntime {
                 source_path,
                 display_name,
                 observer.as_ref(),
-                &options,
+                sharing,
             ) {
                 Ok(receive) => {
                     return receive
@@ -191,10 +176,16 @@ pub(super) fn prepare_local_ingest(
             });
         }
     };
+    let mut media_probe_candidate = false;
+    let mut observe_first_block = |first_block: &[u8]| {
+        media_probe_candidate =
+            super::media_metadata::media_probe_candidate(display_name, first_block);
+    };
     let hashsets = build_md4_and_aich_hashsets_from_reader_with_progress(
         &mut file,
         hash_len,
         Some(&mut progress),
+        Some(&mut observe_first_block),
     )?;
     if let Some(observer) = observer.as_ref() {
         observer(LocalIngestProgressEvent {
@@ -265,6 +256,7 @@ pub(super) fn prepare_local_ingest(
     Ok(PreparedLocalIngest {
         content,
         recovery,
+        media_probe_candidate,
         summary: Ed2kLocalIngestSummary {
             file_hash,
             display_name: display_name.to_owned(),
@@ -352,7 +344,7 @@ pub fn native_directory_scan_identity(path: &Path) -> Option<NativeDirectoryScan
     Some(NativeDirectoryScanIdentity {
         identity: native_file_identity_from_handle(&directory, &metadata)?,
         #[cfg(target_os = "linux")]
-        mount_id: linux_directory_mount_id(&directory)?,
+        mount_id: native_directory_mount_id(&directory)?,
     })
 }
 
@@ -362,30 +354,13 @@ fn open_native_directory(path: &Path) -> Option<(File, std::fs::Metadata)> {
     metadata.is_dir().then_some((directory, metadata))
 }
 
-#[cfg(target_os = "linux")]
-fn linux_directory_mount_id(directory: &File) -> Option<u64> {
-    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+/// Read the mount ID of the existing directory handle when the kernel supplies it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn native_directory_mount_id(directory: &File) -> Option<u64> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
 
-    let mut observation = MaybeUninit::<libc::statx>::zeroed();
-    // SAFETY: the directory descriptor and output buffer stay live. An empty
-    // path with AT_EMPTY_PATH selects the existing directory handle.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_statx,
-            directory.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH,
-            libc::STATX_MNT_ID,
-            observation.as_mut_ptr(),
-        )
-    };
-    if result != 0 {
-        return None;
-    }
-    // SAFETY: the storage started initialized to zero, and a successful
-    // statx call populated the advertised fields.
-    let observed = unsafe { observation.assume_init() };
-    (observed.stx_mask & libc::STATX_MNT_ID != 0).then_some(observed.stx_mnt_id)
+    let stat = statx(directory, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
+    (stat.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(stat.stx_mnt_id)
 }
 
 #[cfg(unix)]
@@ -439,9 +414,10 @@ pub(crate) fn open_stable_read_file_without_follow(path: &Path) -> std::io::Resu
 pub(crate) fn open_regular_file_without_follow(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
+    // A FIFO can replace the path before the opened file type is checked.
     OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
 }
 
@@ -695,6 +671,23 @@ mod native_file_fingerprint_tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fingerprint_skips_a_fifo_without_waiting_for_a_writer() {
+        use rustix::fs::{CWD, Mode, OFlags, fcntl_getfl, mkfifoat};
+
+        let directory = tempdir().unwrap();
+        let source = directory.path().join("source.bin");
+        fs::write(&source, b"regular file").unwrap();
+        let regular = open_regular_file_without_follow(&source).unwrap();
+        assert!(fcntl_getfl(&regular).unwrap().contains(OFlags::NONBLOCK));
+        drop(regular);
+
+        fs::remove_file(&source).unwrap();
+        mkfifoat(CWD, &source, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(native_file_fingerprint(&source).is_none());
+    }
 
     #[cfg(windows)]
     #[test]

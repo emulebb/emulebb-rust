@@ -237,7 +237,7 @@ pub(super) async fn advance_download_startup(step: DownloadStartupStep<'_>) -> R
         && (request_md4 || request_aich)
         && session_state.startup_file_response_received
     {
-        if manifest.file_size <= ED2K_PART_SIZE {
+        if manifest.file_size < ED2K_PART_SIZE {
             *manifest = transfer_runtime
                 .store_md4_hashset(manifest.token, Vec::new())
                 .await?;

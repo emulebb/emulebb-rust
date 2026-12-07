@@ -31,7 +31,7 @@ fn known(store: &MetadataStore, byte: u8) -> String {
 }
 
 #[tokio::test]
-async fn sharing_results_preserve_order_and_charge_through_projection() {
+async fn sharing_results_preserve_order_and_wire_charge_under_pressure() {
     let (core, owner) = setup();
     let first = known(&core.metadata_store, 1);
     let last = known(&core.metadata_store, 2);
@@ -66,14 +66,26 @@ async fn sharing_results_preserve_order_and_charge_through_projection() {
             &LibraryFileChange::Changed
         ]
     );
-    assert_eq!(usage(&owner), (0, RESULT_BYTES));
-    let reply = reply.map(|rows| rows.into_iter().map(|row| row.hash).collect::<Vec<_>>());
+    assert_eq!(usage(&owner), (0, REPLY_BYTES));
+    let pressure = reply
+        .0
+        .lease
+        .reserve_output(reply.0.lease.output_limit())
+        .unwrap();
+    assert_eq!(usage(&owner), (0, MAX_BYTES));
+    let body = reply
+        .into_json(|rows| rows.into_iter().map(|row| row.hash).collect::<Vec<_>>())
+        .unwrap();
     assert_eq!(
-        serde_json::to_value(&reply).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
         serde_json::json!(hashes)
     );
-    assert_eq!(usage(&owner).1, RESULT_BYTES);
-    drop(reply);
+    let body_size = body.len();
+    let retained_frame = body.slice(0..1);
+    drop(body);
+    drop(pressure);
+    assert_eq!(usage(&owner), (0, body_size));
+    drop(retained_frame);
     assert_eq!(usage(&owner), (0, 0));
     assert_eq!(
         core.metadata_store

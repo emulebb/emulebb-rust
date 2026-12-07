@@ -12,7 +12,7 @@ use tokio::{
 use tracing::{debug, info};
 
 use emulebb_kad_dht::DhtNode;
-use emulebb_kad_proto::{Ed2kHash, FirewallUdp, KadPacket, NodeId};
+use emulebb_kad_proto::{Ed2kHash, NodeId};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -55,19 +55,19 @@ use super::super::obfuscation::should_obfuscate_client_udp;
 use super::super::{
     ED2K_CONNECTION_IDLE_TIMEOUT, EMULE_CRYPT_SUPPORTS, Ed2kHelloIdentity,
     Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher, Ed2kSecureIdent, Ed2kTransport,
-    FirewallCheckUdpRequest, KadHelloIdentityState, OP_AICHANSWER, OP_AICHFILEHASHREQ,
-    OP_AICHREQUEST, OP_ASKSHAREDDENIEDANS, OP_ASKSHAREDDIRS, OP_ASKSHAREDDIRSANS,
-    OP_ASKSHAREDFILES, OP_ASKSHAREDFILESANSWER, OP_ASKSHAREDFILESDIR, OP_ASKSHAREDFILESDIRANS,
-    OP_BUDDYPING, OP_BUDDYPONG, OP_CALLBACK, OP_CANCELTRANSFER, OP_CHANGE_CLIENT_ID,
-    OP_CHANGE_SLOT, OP_CHATCAPTCHAREQ, OP_CHATCAPTCHARES, OP_EDONKEYPROT, OP_EMULEINFO,
-    OP_EMULEINFOANSWER, OP_EMULEPROT, OP_END_OF_DOWNLOAD, OP_FILEDESC, OP_FWCHECKUDPREQ,
-    OP_HASHSETREQUEST, OP_HASHSETREQUEST2, OP_HELLO, OP_HELLOANSWER, OP_KAD_FWTCPCHECK_ACK,
-    OP_MESSAGE, OP_MULTIPACKET, OP_MULTIPACKET_EXT, OP_MULTIPACKET_EXT2, OP_OUTOFPARTREQS,
-    OP_PEERCACHE_ACK, OP_PEERCACHE_ANSWER, OP_PEERCACHE_QUERY, OP_PORTTEST, OP_PREVIEWANSWER,
-    OP_PUBLICIP_ANSWER, OP_PUBLICIP_REQ, OP_PUBLICKEY, OP_QUEUERANK, OP_QUEUERANKING,
-    OP_REASKCALLBACKTCP, OP_REQUESTFILENAME, OP_REQUESTPARTS, OP_REQUESTPARTS_I64,
-    OP_REQUESTPREVIEW, OP_REQUESTSOURCES, OP_REQUESTSOURCES2, OP_SECIDENTSTATE, OP_SETREQFILEID,
-    OP_SIGNATURE, OP_STARTUPLOADREQ, enrich_hello_identity,
+    FirewallCheckUdpRequest, OP_AICHANSWER, OP_AICHFILEHASHREQ, OP_AICHREQUEST,
+    OP_ASKSHAREDDENIEDANS, OP_ASKSHAREDDIRS, OP_ASKSHAREDDIRSANS, OP_ASKSHAREDFILES,
+    OP_ASKSHAREDFILESANSWER, OP_ASKSHAREDFILESDIR, OP_ASKSHAREDFILESDIRANS, OP_BUDDYPING,
+    OP_BUDDYPONG, OP_CALLBACK, OP_CANCELTRANSFER, OP_CHANGE_CLIENT_ID, OP_CHANGE_SLOT,
+    OP_CHATCAPTCHAREQ, OP_CHATCAPTCHARES, OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER,
+    OP_EMULEPROT, OP_END_OF_DOWNLOAD, OP_FILEDESC, OP_FWCHECKUDPREQ, OP_HASHSETREQUEST,
+    OP_HASHSETREQUEST2, OP_HELLO, OP_HELLOANSWER, OP_KAD_FWTCPCHECK_ACK, OP_MESSAGE,
+    OP_MULTIPACKET, OP_MULTIPACKET_EXT, OP_MULTIPACKET_EXT2, OP_OUTOFPARTREQS, OP_PEERCACHE_ACK,
+    OP_PEERCACHE_ANSWER, OP_PEERCACHE_QUERY, OP_PORTTEST, OP_PREVIEWANSWER, OP_PUBLICIP_ANSWER,
+    OP_PUBLICIP_REQ, OP_PUBLICKEY, OP_QUEUERANK, OP_QUEUERANKING, OP_REASKCALLBACKTCP,
+    OP_REQUESTFILENAME, OP_REQUESTPARTS, OP_REQUESTPARTS_I64, OP_REQUESTPREVIEW, OP_REQUESTSOURCES,
+    OP_REQUESTSOURCES2, OP_SECIDENTSTATE, OP_SETREQFILEID, OP_SIGNATURE, OP_STARTUPLOADREQ,
+    PeerHelloReachability, PeerHelloUdpReachability,
 };
 
 mod notify;
@@ -182,32 +182,22 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         .bind_addr()
         .context("failed to resolve Kad bind address for eD2k hello response")?
         .port();
-    let ports = reachability
-        .snapshot()
-        .advertised_ports(hello_identity.tcp_port, kad_udp_port);
-    let response_identity = Ed2kHelloIdentity {
-        // Advertise the externally-reachable ports (UPnP-mapped when known), read
-        // dynamically here so a mapping learned after startup is reflected: peers
-        // locate us for UDP source-reask by (ip, udp_port) and reach us for
-        // incoming connections on the advertised tcp_port.
-        udp_port: ports.udp,
-        tcp_port: ports.tcp,
-        ..hello_identity
+    let hello_reachability = PeerHelloReachability {
+        dht,
+        reachability,
+        server_state,
+        kad_firewall,
     };
-    let response_identity = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Ok(()),
-        identity = enrich_hello_identity(
-            response_identity,
-            server_state,
-            kad_firewall,
-            KadHelloIdentityState {
-                running: dht.is_running(),
-                connected: dht.has_had_contact(),
-                public_ip: dht.public_ip_for_udp_keys(),
-            },
-        ) => identity,
+    let current_hello_identity = || {
+        hello_reachability.enrich(Ed2kHelloIdentity {
+            tcp_port: reachability
+                .snapshot()
+                .advertised_tcp_port(hello_identity.tcp_port),
+            udp_port: kad_udp_port,
+            ..hello_identity.clone()
+        })
     };
+    let mut response_identity = hello_identity.clone();
     let established_context = Ed2kEstablishedPeerContext {
         dht: dht.clone(),
         kad_firewall: Arc::clone(kad_firewall),
@@ -296,7 +286,13 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             )
         }
     };
-    let mut transport = Ed2kPeerDispatcher::new(transport, peer_addr, connection_origin);
+    let mut transport = Ed2kPeerDispatcher::new(transport, peer_addr, connection_origin)
+        .with_hello_udp_reachability(Some(PeerHelloUdpReachability::new(
+            dht.clone(),
+            reachability.clone(),
+            Arc::clone(kad_firewall),
+            kad_udp_port,
+        )));
     let _peer_connection_guard = transfer_runtime.register_peer_connection(peer_addr.ip());
     if let Err(error) = transport.stream.set_nodelay(true) {
         if let Some(grant) = pending_promoted_grant.take() {
@@ -363,16 +359,19 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     // dispatcher. Promoted uploads keep their grant pending until a valid live
     // HELLO identity is bound; only then may OP_ACCEPTUPLOADREQ be sent.
     if session_phase.sends_outbound_hello() {
-        let hello_packet = encode_hello_request_with_share_policy(
-            &response_identity,
-            !transfer_runtime.advertises_shared_files(),
-        );
         let hello = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
-            result = transport.write_all_diagnostic(
-                "listener", peer_addr, "hello_request", &hello_packet,
-            ) => Some(result),
+            result = async {
+                response_identity = current_hello_identity().await;
+                let hello_packet = encode_hello_request_with_share_policy(
+                    &response_identity,
+                    !transfer_runtime.advertises_shared_files(),
+                );
+                transport.write_all_diagnostic(
+                    "listener", peer_addr, "hello_request", &hello_packet,
+                ).await
+            } => Some(result),
         };
         if !matches!(hello, Some(Ok(()))) {
             drop(transport);
@@ -614,6 +613,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         });
                     }
                 }
+                response_identity = current_hello_identity().await;
                 for reply in build_hello_responses_with_share_policy(
                     &packet.payload, &response_identity, !transfer_runtime.advertises_shared_files(),
                 )? {
@@ -712,13 +712,14 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     }
                 };
                 if let Some(mut callback_session) = callback_session {
+                    let connection_route = callback_session.connection_route();
                     let mut connection_state = DownloadConnectionState::from_inbound_hello(
                         &hello_profile,
                         &peer_secure_ident,
                         peer_secure_ident.challenge_for.is_some(),
                     );
                     let mut file_index = 0_usize;
-                    while let Some(download) = callback_session.current().map_err(|error| {
+                    while let Some((download, callback_source)) = callback_session.current().map_err(|error| {
                         anyhow::anyhow!(
                             "failed to read callback session work for {peer_addr}: {error:?}"
                         )
@@ -742,7 +743,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         let attempt = async {
                         let preparation = probe_accepted_file(AcceptedFileProbeOptions {
                             dispatcher: &mut transport, peer_addr, hello_identity: response_identity.clone(),
-                            secure_ident: secure_ident.as_ref(), runtime: transfer_runtime,
+                            secure_ident: secure_ident.as_ref(), runtime: transfer_runtime, dht,
                             job_token: download.job_token, file_hash: download.file_hash,
                             file_size: download.file_size, profile: hello_profile.clone(),
                             connection_state: connection_state.clone(), timeout: probe_timeout,
@@ -780,6 +781,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             drive_download_session(DownloadSessionOptions {
                             dispatcher: &mut transport,
                             peer_addr,
+                            connection_route,
+                            route_source: callback_source,
                             hello_identity: response_identity.clone(),
                             secure_ident: secure_ident.as_ref(),
                             transfer_runtime,
@@ -973,6 +976,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             (OP_EDONKEYPROT, OP_STARTUPLOADREQ) => {
                 let requested =
                     decode_exact_file_hash_payload(&packet.payload, "OP_STARTUPLOADREQ")?;
+                upload_queue.clear_pending_tcp_ask();
                 requested_file_hash = Some(requested);
                 if transfer_runtime.local_servable_entry(&requested).await?.is_some() {
                     let mut peer_identity = peer_upload_identity.clone();
@@ -985,7 +989,12 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     // `None` where the oracle is silent (rejected admission /
                     // waiting rank toward a plain-eDonkey peer).
                     if let Some(reply) = upload_queue
-                        .start_upload_reply(transfer_runtime, peer_identity, &requested)
+                        .start_upload_reply(
+                            transfer_runtime,
+                            peer_identity,
+                            &requested,
+                            peer_secure_ident.verified_browse_key(),
+                        )
                         .await
                     {
                         transport
@@ -1209,7 +1218,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     .refresh_peer_state(transfer_runtime, &peer_upload_identity)
                     .await;
                 if packet.opcode == OP_EMULEINFO {
-                    let reply = encode_emule_info_answer(reachability.advertised_udp_port(kad_udp_port));
+                    let udp_port = transport.current_hello_udp_port(kad_udp_port).await;
+                    let reply = encode_emule_info_answer(udp_port);
                     transport
                         .write_all_diagnostic("listener", peer_addr, "emule_info_answer", &reply)
                         .await
@@ -1248,9 +1258,18 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     transfer_runtime,
                     &packet.payload,
                 ).await;
-                let _ = upload_queue
-                    .refresh_peer_state(transfer_runtime, &peer_upload_identity)
-                    .await;
+                if !upload_queue
+                    .complete_pending_tcp_ask(
+                        transfer_runtime,
+                        peer_upload_identity.clone(),
+                        peer_secure_ident.verified_browse_key(),
+                    )
+                    .await
+                {
+                    let _ = upload_queue
+                        .refresh_peer_state(transfer_runtime, &peer_upload_identity)
+                        .await;
+                }
             }
             (OP_EMULEPROT, OP_PUBLICIP_REQ) => {
                 debug!(
@@ -1339,7 +1358,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         request.sender_udp_key
                     ),
                 );
-                reply_with_firewall_udp(dht, peer_addr.ip(), request).await?;
+                super::super::reply_with_firewall_udp(
+                    dht, peer_addr.ip(), request, upload_queue.is_attached(),
+                ).await;
             }
             (OP_EMULEPROT, OP_KAD_FWTCPCHECK_ACK) => {
                 // A helper we asked (via KADEMLIA2_FIREWALLED2_REQ) connected back
@@ -1845,57 +1866,6 @@ pub(in crate::ed2k_tcp) fn apply_peer_hello_profile(
         should_obfuscate_client_udp(local_connect_options, profile.connect_options);
     state.upload_identity.banned = false;
     true
-}
-
-pub(crate) async fn reply_with_firewall_udp(
-    dht: &DhtNode,
-    peer_ip: IpAddr,
-    request: FirewallCheckUdpRequest,
-) -> Result<()> {
-    if request.internal_udp_port == 0 {
-        return Ok(());
-    }
-
-    let ports = if request.external_udp_port != 0
-        && request.external_udp_port != request.internal_udp_port
-    {
-        vec![request.internal_udp_port, request.external_udp_port]
-    } else {
-        vec![request.internal_udp_port]
-    };
-
-    let error_code = match peer_ip {
-        IpAddr::V4(ip) => {
-            if dht
-                .routing_contacts()
-                .await
-                .iter()
-                .any(|contact| contact.ip == ip)
-            {
-                1u8
-            } else {
-                0u8
-            }
-        }
-        IpAddr::V6(_) => 1,
-    };
-
-    for port in ports.into_iter().filter(|port| *port != 0) {
-        let target = SocketAddr::new(peer_ip, port);
-        if request.sender_udp_key != 0 {
-            dht.register_peer_key(target, request.sender_udp_key);
-        }
-        dht.send_packet(
-            target,
-            &KadPacket::FirewallUdp(FirewallUdp {
-                error_code,
-                udp_port: port,
-            }),
-        )
-        .await
-        .with_context(|| format!("failed to send KADEMLIA2_FIREWALLUDP to {target}"))?;
-    }
-    Ok(())
 }
 
 /// Build the firewalled-LowID callback admission context (master

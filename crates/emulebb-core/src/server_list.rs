@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use anyhow::Result;
 use emulebb_ed2k::config::{Ed2kRuntimeConfig, Ed2kServerEntry};
 use emulebb_ed2k::ed2k_server::Ed2kServerConnectPlan;
 use emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime;
@@ -84,7 +83,7 @@ impl EmulebbCore {
     pub(crate) async fn effective_ed2k_config(
         &self,
         base: &Ed2kRuntimeConfig,
-    ) -> Result<Ed2kRuntimeConfig> {
+    ) -> Ed2kRuntimeConfig {
         let admitted = self.admitted_ed2k_network();
         effective_config(
             base,
@@ -96,8 +95,8 @@ impl EmulebbCore {
         .await
     }
 
-    pub(crate) async fn refresh_ed2k_server_connect_plan(&self) -> Result<()> {
-        ServerPlanPublisher::new(self).refresh().await
+    pub(crate) async fn refresh_ed2k_server_connect_plan(&self) {
+        ServerPlanPublisher::new(self).refresh().await;
     }
 }
 
@@ -130,9 +129,9 @@ impl ServerPlanPublisher {
         self.mutation_gate.clone().lock_owned().await
     }
 
-    pub(crate) async fn refresh(&self) -> Result<()> {
+    pub(crate) async fn refresh(&self) {
         let Some(network) = self.network.as_ref() else {
-            return Ok(());
+            return;
         };
         let mut config = effective_config(
             &network.ed2k,
@@ -141,10 +140,10 @@ impl ServerPlanPublisher {
             &self.reachability,
             Some(&self.transfers),
         )
-        .await?;
+        .await;
         let runtime_guard = self.runtime.lock().await;
         let Some(runtime) = runtime_guard.as_ref() else {
-            return Ok(());
+            return;
         };
         let mode = {
             let active = runtime.server_connect_plan.borrow();
@@ -164,7 +163,6 @@ impl ServerPlanPublisher {
         if !unchanged {
             runtime.server_connect_plan.send_replace(next);
         }
-        Ok(())
     }
 }
 
@@ -174,7 +172,7 @@ async fn effective_config(
     state: &std::sync::Arc<tokio::sync::Mutex<crate::core_state::CoreState>>,
     reachability: &crate::ExternalReachability,
     peer_routes: Option<&Ed2kTransferRuntime>,
-) -> Result<Ed2kRuntimeConfig> {
+) -> Ed2kRuntimeConfig {
     let mut config = base.clone();
     // Route intent belongs to the active runtime, not persisted server settings.
     config.egress_route = network.map_or(
@@ -249,7 +247,7 @@ async fn effective_config(
             entry.udp_key = 0;
         }
     }
-    Ok(config)
+    config
 }
 
 pub(super) fn publish_known_server_endpoints(

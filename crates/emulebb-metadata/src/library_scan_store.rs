@@ -1,4 +1,4 @@
-//! Durable watcher-loss state and scan admission, independent of filesystem I/O.
+//! Durable root-loss state and scan admission, independent of filesystem I/O.
 
 use std::path::Path;
 
@@ -7,13 +7,31 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::{MetadataStore, NativePath};
 
-/// Evidence captured before walking a root. Only that root incarnation and
-/// losses observed before this watermark can be acknowledged by the scan.
+/// Evidence captured before walking a root. The scan must use the same ignore
+/// policy and cannot publish membership after a newer watcher loss or withdrawal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataRootScanWatermark {
     pub(crate) root_id: i64,
     pub(crate) watch_loss_revision: i64,
     pub(crate) scan_revision: i64,
+    pub(crate) admission_revision: i64,
+    pub(crate) ignore_rules_revision: u64,
+}
+
+/// The scan's filesystem evidence predates a newer root-loss observation.
+#[derive(Debug)]
+pub struct RootScanSuperseded;
+impl std::fmt::Display for RootScanSuperseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("root loss changed during scan")
+    }
+}
+impl std::error::Error for RootScanSuperseded {}
+
+impl MetadataRootScanWatermark {
+    pub fn ignore_rules_revision(&self) -> u64 {
+        self.ignore_rules_revision
+    }
 }
 
 #[cfg(test)]
@@ -36,11 +54,13 @@ impl MetadataStore {
             .map_err(Into::into)
     }
 
-    /// Capture the active root's identity and loss revision before scanning it.
+    /// Capture the root identity, loss, scan and admission revisions before walking it.
     pub fn shared_root_scan_watermark(&self, root: &Path) -> Result<MetadataRootScanWatermark> {
         let native = NativePath::from(root);
-        Ok(self.connection()?.query_row(
-            "SELECT r.id,r.watch_loss_revision,r.scan_revision FROM shared_directory_roots r
+        let conn = self.connection()?;
+        let ignore_rules_revision = self.shared_ignore_rules_revision();
+        Ok(conn.query_row(
+            "SELECT r.id,r.watch_loss_revision,r.scan_revision,r.admission_revision FROM shared_directory_roots r
              JOIN local_paths p ON p.id=r.path_id
              WHERE p.platform=?1 AND p.native_path=?2 AND r.enabled=1 AND r.deleted_at_s IS NULL",
             params![NativePath::platform(), native.storage_bytes()],
@@ -49,6 +69,8 @@ impl MetadataStore {
                     root_id: row.get(0)?,
                     watch_loss_revision: row.get(1)?,
                     scan_revision: row.get(2)?,
+                    admission_revision: row.get(3)?,
+                    ignore_rules_revision,
                 })
             },
         )?)
@@ -61,7 +83,12 @@ impl MetadataStore {
         root: &Path,
     ) -> Result<MetadataRootScanWatermark> {
         let conn = self.connection()?;
-        watched_root_recovery_watermark_on_connection(&conn, id, root)
+        watched_root_recovery_watermark_on_connection(
+            &conn,
+            id,
+            root,
+            self.shared_ignore_rules_revision(),
+        )
     }
 
     /// Record one coalesced loss episode for an active immutable root ID.
@@ -81,10 +108,11 @@ pub(crate) fn watched_root_recovery_watermark_on_connection(
     conn: &rusqlite::Connection,
     id: i64,
     root: &Path,
+    ignore_rules_revision: u64,
 ) -> Result<MetadataRootScanWatermark> {
     let native = NativePath::from(root);
     conn.query_row(
-        "SELECT r.watch_loss_revision,r.scan_revision FROM shared_directory_roots r
+        "SELECT r.watch_loss_revision,r.scan_revision,r.admission_revision FROM shared_directory_roots r
          JOIN local_paths p ON p.id=r.path_id
          WHERE r.id=?1 AND p.platform=?2 AND p.native_path=?3
            AND r.enabled=1 AND r.deleted_at_s IS NULL AND r.watch_enabled=1
@@ -95,6 +123,8 @@ pub(crate) fn watched_root_recovery_watermark_on_connection(
                 root_id: id,
                 watch_loss_revision: row.get(0)?,
                 scan_revision: row.get(1)?,
+                admission_revision: row.get(2)?,
+                ignore_rules_revision,
             })
         },
     )

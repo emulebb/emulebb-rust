@@ -11,7 +11,11 @@ pub const LIBRARY_LOCATION_PAGE_BYTES: usize = emulebb_metadata::LIBRARY_READ_MA
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryLocation {
-    pub path: String,
+    /// Exact native path when its code units can be represented in JSON.
+    pub path: Option<String>,
+    /// Escaped rendering for an otherwise unrepresentable path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_path: Option<String>,
     /// Cached verification under an accessible configured root. Sharing policy
     /// remains independent, and this observation never grants payload access.
     pub present: bool,
@@ -32,6 +36,7 @@ impl EmulebbCore {
         after: i64,
         limit: usize,
     ) -> Result<Option<RetainedRead<LibraryLocationPage>>> {
+        crate::library_policy::validate_hash(hash)?;
         self.persistence_owner.check_coherent_state()?;
         let page = self
             .ed2k_transfers
@@ -53,8 +58,11 @@ impl EmulebbCore {
                         && location.root_configured
                         && location.root_accessible
                         && !location.identity_excluded;
+                    let path = emulebb_metadata::NativePath::from(location.path);
+                    let exact_path = path.as_path().to_str().map(str::to_owned);
                     LibraryLocation {
-                        path: emulebb_metadata::NativePath::from(location.path).display_path(),
+                        display_path: exact_path.is_none().then(|| path.display_path()),
+                        path: exact_path,
                         present,
                     }
                 })

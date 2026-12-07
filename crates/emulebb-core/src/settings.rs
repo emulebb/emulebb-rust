@@ -1,10 +1,14 @@
 //! Canonical saved/effective settings captured under the profile owner.
-use crate::{EmulebbCore, LibraryReply};
+use crate::{EmulebbCore, LibraryReply, PersistenceError, persistence_owner::ByteLease};
+use bytes::Bytes;
 use emulebb_metadata::MetadataAppSettings;
 use emulebb_settings::product::{
-    SettingsApplicationStatus, SettingsError, SettingsPatch, SettingsReadData, SettingsRevision,
-    SettingsValues,
+    MAX_SNAPSHOT_BYTES, SettingsApplicationStatus, SettingsError, SettingsPatch, SettingsReadData,
+    SettingsRevision, SettingsValues,
 };
+
+// The capped snapshot plus the native API envelope and decimal revision.
+pub(crate) const SETTINGS_WRITE_WIRE_BYTES: usize = MAX_SNAPSHOT_BYTES + 256;
 
 /// One coherent read. The transport places the revision in native response meta.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +35,31 @@ impl SettingsSnapshot {
     }
     pub fn into_data(self) -> SettingsReadData {
         self.data
+    }
+}
+
+/// A committed settings snapshot with reply bytes admitted before the write.
+pub struct SettingsWriteReply {
+    pub(crate) value: SettingsSnapshot,
+    pub(crate) lease: ByteLease,
+}
+
+impl SettingsWriteReply {
+    pub fn value(&self) -> &SettingsSnapshot {
+        &self.value
+    }
+
+    pub fn into_json<T: serde::Serialize>(
+        self,
+        project: impl FnOnce(SettingsSnapshot) -> T,
+    ) -> Result<Bytes, PersistenceError> {
+        let Self { value, lease } = self;
+        LibraryReply { value, lease }
+            .into_reserved_json(SETTINGS_WRITE_WIRE_BYTES, project)
+            .map_err(|error| match error {
+                PersistenceError::TooLarge => PersistenceError::CommittedReplyTooLarge,
+                _ => PersistenceError::CommittedAfterWorkerFailure,
+            })
     }
 }
 
@@ -92,7 +121,7 @@ impl EmulebbCore {
     pub async fn update_settings(
         &self,
         patch: &SettingsPatch,
-    ) -> anyhow::Result<LibraryReply<SettingsSnapshot>> {
+    ) -> anyhow::Result<SettingsWriteReply> {
         let owner = self
             .persistence_owner
             .owner(&self.metadata_store, &self.state)?;
@@ -105,35 +134,52 @@ impl EmulebbCore {
         self.persistence_owner.check_coherent_state()?;
         Ok(state.settings.values().clone())
     }
-    pub(crate) async fn apply_live_settings(&self, values: &SettingsValues) {
-        self.ed2k_transfers
-            .apply_upload_queue_policy(&crate::core_settings::ed2k_upload_queue_policy(
-                self.ed2k_network
-                    .as_ref()
-                    .map(|network| &network.ed2k.upload_queue),
-                values,
-            ))
-            .await;
-        self.ed2k_transfers
-            .apply_download_limit(values.transfers.download_limit_bytes_per_second)
-            .await;
-        self.ed2k_transfers.apply_download_coordinator_config(
-            crate::core_settings::ed2k_download_coordinator_config(values),
-        );
-        self.ed2k_transfers
-            .set_credit_system_enabled(values.transfers.upload.credit_system_enabled);
-        self.ed2k_transfers
-            .set_shared_files_visibility(values.transfers.upload.shared_files_visibility);
-        self.ed2k_transfers.peer_browse_registry().set_auto_browse(
-            values.network.peer_browsing.auto_browse_enabled,
-            values.network.peer_browsing.auto_browse_interval_days,
-        );
-        self.download_attempts
-            .apply_concurrency_limit(values.transfers.max_concurrent_downloads);
-        if self.apply_forward_dns_settings(&values.network.hostname_lookup.dns_servers)
-            && let Err(error) = self.refresh_ed2k_server_connect_plan().await
+    pub(crate) async fn apply_live_settings(
+        &self,
+        previous: &SettingsValues,
+        values: &SettingsValues,
+    ) {
+        let upload_base = self
+            .ed2k_network
+            .as_ref()
+            .map(|network| &network.ed2k.upload_queue);
+        let upload_policy = crate::core_settings::ed2k_upload_queue_policy(upload_base, values);
+        if upload_policy != crate::core_settings::ed2k_upload_queue_policy(upload_base, previous) {
+            self.ed2k_transfers
+                .apply_upload_queue_policy(&upload_policy)
+                .await;
+        }
+        if values.transfers.download_limit_bytes_per_second
+            != previous.transfers.download_limit_bytes_per_second
         {
-            tracing::warn!(%error, "could not refresh the eD2K server plan after DNS update");
+            self.ed2k_transfers
+                .apply_download_limit(values.transfers.download_limit_bytes_per_second)
+                .await;
+        }
+        let coordinator = crate::core_settings::ed2k_download_coordinator_config(values);
+        if coordinator != crate::core_settings::ed2k_download_coordinator_config(previous) {
+            self.ed2k_transfers
+                .apply_download_coordinator_config(coordinator);
+        }
+        let visibility = values.transfers.upload.shared_files_visibility;
+        if visibility != previous.transfers.upload.shared_files_visibility {
+            self.ed2k_transfers.set_shared_files_visibility(visibility);
+        }
+        let browsing = &values.network.peer_browsing;
+        if browsing != &previous.network.peer_browsing {
+            self.ed2k_transfers.peer_browse_registry().set_auto_browse(
+                browsing.auto_browse_enabled,
+                browsing.auto_browse_interval_days,
+            );
+        }
+        let concurrency = values.transfers.max_concurrent_downloads;
+        if concurrency != previous.transfers.max_concurrent_downloads {
+            self.download_attempts.apply_concurrency_limit(concurrency);
+        }
+        if values.network.hostname_lookup != previous.network.hostname_lookup
+            && self.apply_hostname_lookup_settings(&values.network.hostname_lookup)
+        {
+            self.refresh_ed2k_server_connect_plan().await;
         }
     }
 }

@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::{Category, CoreState, Friend, ServerInfo};
 use anyhow::Result;
-use chrono::{DateTime, Utc};
 use emulebb_metadata::{MetadataCategory, MetadataFriend, MetadataServer, MetadataStore};
+use time::OffsetDateTime;
 
 pub(crate) fn load_core_state(
     metadata: &MetadataStore,
@@ -35,7 +35,7 @@ pub(crate) fn load_core_state(
         servers.insert(endpoint, server_from_metadata(server));
     }
 
-    metadata.interrupt_collecting_searches(chrono::Utc::now().timestamp())?;
+    metadata.interrupt_collecting_searches(OffsetDateTime::now_utc().unix_timestamp())?;
 
     Ok(CoreState {
         searches: HashMap::new(),
@@ -64,7 +64,7 @@ pub(crate) fn load_core_state(
         ed2k_direct_callback_last_sent: HashMap::new(),
         shared_directories,
         monitor_shared_hashes: HashMap::new(),
-        kad_running: false,
+        kad_requested: false,
         last_source_count_emit_at: None,
     })
 }
@@ -82,9 +82,9 @@ pub(crate) fn persist_friend(
             last_port: friend.port,
             first_seen_s: friend
                 .last_seen
-                .map(|last_seen| last_seen.timestamp())
+                .map(|last_seen| last_seen.unix_timestamp())
                 .unwrap_or_default(),
-            last_seen_s: friend.last_seen.map(|last_seen| last_seen.timestamp()),
+            last_seen_s: friend.last_seen.map(|last_seen| last_seen.unix_timestamp()),
         },
         browse_key_sha256,
     )
@@ -140,7 +140,7 @@ fn friend_from_metadata(friend: MetadataFriend) -> Friend {
         name: friend.name,
         last_seen: friend
             .last_seen_s
-            .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0)),
+            .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok()),
         address: friend.last_address,
         port: friend.last_port,
     }
@@ -199,8 +199,8 @@ mod tests {
         let store = MetadataStore::in_memory().unwrap();
         for time in [
             None,
-            DateTime::<Utc>::from_timestamp(0, 0),
-            DateTime::<Utc>::from_timestamp(1_800_000_000, 987_000_000),
+            Some(OffsetDateTime::UNIX_EPOCH),
+            Some(OffsetDateTime::from_unix_timestamp_nanos(1_800_000_000_987_000_000).unwrap()),
         ] {
             let friend = Friend {
                 user_hash: "00112233445566778899aabbccddeeff".into(),
@@ -217,13 +217,16 @@ mod tests {
                         &friend.name,
                         None,
                         0,
-                        time.map(|value| value.timestamp())
+                        time.map(|value| value.unix_timestamp())
                     )
                     .unwrap()
             );
             let restored = friend_from_metadata(store.load_friends().unwrap().remove(0));
-            let expected = time.map(|value| value.timestamp());
-            assert_eq!(restored.last_seen.map(|value| value.timestamp()), expected);
+            let expected = time.map(|value| value.unix_timestamp());
+            assert_eq!(
+                restored.last_seen.map(|value| value.unix_timestamp()),
+                expected
+            );
             let json = serde_json::to_value(&restored).unwrap();
             assert_eq!(json["lastSeen"], serde_json::to_value(expected).unwrap());
             let decoded: Friend = serde_json::from_value(json).unwrap();

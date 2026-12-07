@@ -1,5 +1,5 @@
 //! Bounded tag resources; public identities are names, never SQL row IDs.
-use crate::{EmulebbCore, LibraryReply};
+use crate::{EmulebbCore, LibraryReply, PersistenceError};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
@@ -91,12 +91,12 @@ pub struct LibraryTagPage {
     pub has_more: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum LibraryTagChange {
     Changed,
     Unchanged,
     NotFound,
-    StorageFailed,
+    Failed(PersistenceError),
 }
 
 #[derive(Debug)]

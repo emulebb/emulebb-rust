@@ -1,13 +1,15 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { RefreshCw, Save } from "lucide-preact";
 import { RestClient, RestError, type IpFilterStatus, type NatStatus, type NetworkReadiness, type NetworkStatus, type VpnGuardStatus } from "./api";
-import type { RunFunction } from "./views";
+import { OperationCancelledError, type RunFunction } from "./views";
 import { errorMessage } from "./format";
 import { Metric } from "./components";
 import {
   parseSetting, savedSetting, settingAt, settingLabel, settingsDraft, settingsPatch, settingText,
   type SettingDraft, type SettingField, type SettingsDraft, type SettingsSnapshot, type SettingsSurface, type SettingsValue
 } from "./settingsModel";
+
+export type SettingsStatusCard = "network" | "nat" | "vpnGuard" | "ipFilter";
 
 export function SettingsView(props: {
   settings: SettingsSnapshot | null;
@@ -16,14 +18,23 @@ export function SettingsView(props: {
   natStatus: NatStatus | null;
   ipFilterStatus: IpFilterStatus | null;
   vpnGuardStatus: VpnGuardStatus | null;
+  editorReadError: string;
+  statusReadErrors: Partial<Record<SettingsStatusCard, string>>;
+  refreshNat: () => void;
+  probeVpnGuard: () => void;
+  reloadIpFilter: () => void;
   focusedSection: string | null;
   client: RestClient;
+  sessionSignal: AbortSignal;
   run: RunFunction;
   onSettingsSaved: (settings: SettingsSnapshot) => void;
   openSection: (name: string) => void;
 }) {
-  const fields = props.surface?.fields;
-  const baseline = useMemo(() => props.settings && fields ? settingsDraft(props.settings, fields) : {}, [props.settings, fields]);
+  const surface = props.surface;
+  const fields = surface?.fields;
+  const snapshot = props.settings;
+  const editorLoaded = Boolean(snapshot && fields);
+  const baseline = useMemo(() => snapshot && fields ? settingsDraft(snapshot, fields) : {}, [snapshot, fields]);
   const [draft, setDraft] = useState<SettingsDraft>(baseline);
   const [busy, setBusy] = useState(false);
   const admission = useRef(false);
@@ -39,31 +50,35 @@ export function SettingsView(props: {
       .find((item) => item.dataset.settingsSection === props.focusedSection);
     element?.scrollIntoView({ block: "start", behavior: "smooth" });
     element?.focus({ preventScroll: true });
-  }, [props.focusedSection]);
+  }, [props.focusedSection, editorLoaded]);
 
-  if (!props.settings || !props.surface || !fields) return <section class="panel card"><p class="empty">Settings are not loaded.</p></section>;
-  const snapshot = props.settings;
   const mappings = props.natStatus?.mappings?.length;
   const diagnostics = props.networkStatus?.diagnostics;
-  const ready = fields.every((field) => draft[field.key]);
+  const ready = fields?.every((field) => draft[field.key]);
   const dirty = ready && JSON.stringify(draft) !== JSON.stringify(baseline);
   const errors = new Map<string, string>();
-  if (ready) for (const field of fields) {
+  if (ready && fields) for (const field of fields) {
     try { parseSetting(field, draft[field.key]); }
     catch (caught) { errors.set(field.key, errorMessage(caught)); }
   }
-  const groups = [...new Set(fields.map((field) => field.key.split(".")[0]))];
+  const groups = [...new Set(fields?.map((field) => field.key.split(".")[0]))];
   const update = (key: string, item: SettingDraft) => {
     setDraft((current) => ({ ...current, [key]: item }));
     setIssues((current) => { const next = { ...current }; delete next[key]; return next; });
   };
   const save = async () => {
-    if (admission.current || !ready || !dirty || errors.size || needsReload) return;
+    const signal = props.sessionSignal;
+    if (signal.aborted) throw new OperationCancelledError();
+    if (!snapshot || !fields || admission.current || !ready || !dirty || errors.size || needsReload) return;
     const patch = settingsPatch(snapshot, fields, draft);
     if (!patch) return;
     admission.current = true; setBusy(true); setSaveError(""); setIssues({});
-    try { props.onSettingsSaved(await props.client.patchSettings(patch)); }
-    catch (caught) {
+    try {
+      const next = await props.client.patchSettings(patch, signal);
+      // WHY: A completed server write or response can outlive browser cancellation.
+      if (!signal.aborted) props.onSettingsSaved(next);
+    } catch (caught) {
+      if (signal.aborted) return;
       const reload = !(caught instanceof RestError) || caught.status === 409 || caught.status >= 500;
       setNeedsReload(reload);
       setSaveError(reload ? `${errorMessage(caught)} Your edits are kept. Read the current settings before another save.` : errorMessage(caught));
@@ -76,10 +91,13 @@ export function SettingsView(props: {
     } finally { admission.current = false; setBusy(false); }
   };
   const reload = async () => {
-    if (admission.current) return;
+    const signal = props.sessionSignal;
+    if (signal.aborted) throw new OperationCancelledError();
+    if (!fields || admission.current) return;
     admission.current = true; setBusy(true);
     try {
-      const next = await props.client.getSettings();
+      const next = await props.client.getSettings(signal);
+      if (signal.aborted) return;
       setDraft(settingsDraft(next, fields)); setNeedsReload(false); setSaveError(""); setIssues({});
       props.onSettingsSaved(next);
     }
@@ -87,35 +105,40 @@ export function SettingsView(props: {
   };
 
   return <section class="panel card">
-    <div class="section-title"><h2>Settings</h2><div class="settings-actions">
+    <div class="section-title"><h2>Settings</h2>{snapshot && surface && <div class="settings-actions">
       <button class="btn" type="button" disabled={busy} onClick={() => void props.run(reload, "Settings reloaded")}><RefreshCw size={15} />{dirty || needsReload ? "Discard and reload" : "Reload"}</button>
       <button class="btn" type="button" disabled={busy || !dirty} onClick={() => { setDraft(baseline); setIssues({}); }}>Revert</button>
       <button class="btn" type="button" disabled={busy || !dirty || errors.size > 0 || needsReload}
         onClick={() => void props.run(save, "Settings saved")}><Save size={15} />Save</button>
-    </div></div>
+    </div>}</div>
+    {props.editorReadError && <p role="alert" class="field-error">{props.editorReadError}</p>}
+    {(!snapshot || !surface) && <p class="empty">Settings are not loaded.</p>}
     {saveError && <p role="alert" class="field-error">{saveError}</p>}
-    {snapshot.data.application.pendingRestart.length > 0 && <div role="status" class="settings-application">
+    {snapshot && snapshot.data.application.pendingRestart.length > 0 && <div role="status" class="settings-application">
       <strong>Saved changes require a daemon restart.</strong>
       <ul>{snapshot.data.application.pendingRestart.map((key) => <li key={key}>{settingLabel(key)}</li>)}</ul>
     </div>}
-    {snapshot.data.application.failed.length > 0 && <div role="alert" class="field-error">
+    {snapshot && snapshot.data.application.failed.length > 0 && <div role="alert" class="field-error">
       <strong>Some saved settings could not be applied.</strong>
       <ul>{snapshot.data.application.failed.map((item) => <li key={item.key}>{settingLabel(item.key)}: {item.message}</li>)}</ul>
       <p>Apply an explicit settings update or restart the daemon to try again.</p>
     </div>}
-    {ready && groups.map((group) => <div class="settings-control-section" key={group} data-settings-section={group} tabIndex={-1}>
-      <h3>{group[0].toUpperCase() + group.slice(1)}</h3><div class="settings-grid">
-        {fields.filter((field) => field.key.startsWith(group + ".")).map((field) => <SettingEditor key={field.key} field={field}
+    {ready && snapshot && surface && groups.map((group) => <div class="settings-control-section" key={group} data-settings-section={group} tabIndex={-1}>
+      <h3>{group[0].toUpperCase() + group.slice(1)}</h3>
+      {group === "storage" && <p>Enter 0 to size the free-space reserve automatically for each volume, or enter a positive number of bytes for a fixed reserve.</p>}
+      <div class="settings-grid">
+        {surface.fields.filter((field) => field.key.startsWith(group + ".")).map((field) => <SettingEditor key={field.key} field={field}
           draft={draft[field.key]} busy={busy} error={errors.get(field.key) ?? issues[field.key]}
           running={settingAt(snapshot.data.effective, field.key) as SettingsValue}
           saved={savedSetting(snapshot.data.saved, field.key).value}
-          schema={fieldSchema(props.surface!, field.key)} onChange={(item) => update(field.key, item)} />)}
+          schema={fieldSchema(surface, field.key)} onChange={(item) => update(field.key, item)} />)}
       </div>
     </div>)}
     <div class="settings-control-section" data-settings-section="network" tabIndex={-1}><h3>Network status</h3>
+      {props.statusReadErrors.network && <p role="alert" class="field-error">{props.statusReadErrors.network}</p>}
       <div class="view-grid compact-grid">
         <Metric label="P2P readiness" value={diagnostics ? networkReadinessLabel[diagnostics.readiness] : "Unknown"} />
-        <Metric label="Interface" value={props.networkStatus?.binding?.activeInterfaceName || "Default"} />
+        <Metric label="Interface" value={props.networkStatus ? props.networkStatus.binding?.activeInterfaceName || "Default" : "Unknown"} />
         <Metric label="eD2K server ID" value={diagnostics?.ed2kServerVerdict === "high_id" ? "High ID" : diagnostics?.ed2kServerVerdict === "low_id" ? "Low ID" : "Unknown"} />
         {diagnostics?.egress.ed2kServer && <Metric label="eD2K server-observed IPv4" value={diagnostics.egress.ed2kServer.publicIp} />}
         {diagnostics?.egress.stun && <Metric label="STUN outbound IPv4" value={diagnostics.egress.stun.publicIp} />}
@@ -129,6 +152,7 @@ export function SettingsView(props: {
       </div>)}
     </div>
     <div class="settings-control-section" data-settings-section="nat" tabIndex={-1}><h3>NAT status</h3>
+      {props.statusReadErrors.nat && <p role="alert" class="field-error">{props.statusReadErrors.nat}</p>}
       <div class="view-grid compact-grid">
         <Metric label="NAT" value={props.natStatus?.enabled === undefined ? "Unknown" : props.natStatus.enabled ? "Enabled" : "Off"} />
         <Metric label="Gateway" value={props.natStatus?.gatewayDiscovered === undefined ? "Unknown"
@@ -136,27 +160,29 @@ export function SettingsView(props: {
         <Metric label="Granted mappings" value={mappings?.toString() ?? "Unknown"} />
         <Metric label="Upstream NAT" value={upstreamNatStatus(props.natStatus)} />
       </div>
-        <button class="btn" type="button" onClick={() => void props.run(() => props.client.post("nat/operations/refresh"), "NAT refresh completed")}>Refresh NAT</button>
+      <button class="btn" type="button" onClick={props.refreshNat}>Refresh NAT</button>
     </div>
     <div class="settings-control-section" data-settings-section="vpnGuard" tabIndex={-1}><h3>VPN Guard</h3>
-      <div class="view-grid compact-grid"><Metric label="Guard" value={props.vpnGuardStatus?.enabled ? "Enabled" : "Off"} />
-        <Metric label="Egress" value={!props.vpnGuardStatus?.enabled ? "Off" : props.vpnGuardStatus.egressVerified ? (props.vpnGuardStatus.publicIp ? `Verified ${props.vpnGuardStatus.publicIp}` : "Verified") : props.vpnGuardStatus.egressBlockReason || "Not verified"} /></div>
-        <button class="btn" type="button" onClick={() => void props.run(() => props.client.post("vpn-guard/operations/probe"), "VPN Guard probe completed")}>Probe VPN Guard</button>
+      {props.statusReadErrors.vpnGuard && <p role="alert" class="field-error">{props.statusReadErrors.vpnGuard}</p>}
+      <div class="view-grid compact-grid"><Metric label="Guard" value={props.vpnGuardStatus?.enabled === undefined ? "Unknown" : props.vpnGuardStatus.enabled ? "Enabled" : "Off"} />
+        <Metric label="Egress" value={props.vpnGuardStatus?.enabled === undefined ? "Unknown" : !props.vpnGuardStatus.enabled ? "Off" : props.vpnGuardStatus.egressVerified ? (props.vpnGuardStatus.publicIp ? `Verified ${props.vpnGuardStatus.publicIp}` : "Verified") : props.vpnGuardStatus.egressBlockReason || "Not verified"} /></div>
+      <button class="btn" type="button" onClick={props.probeVpnGuard}>Probe VPN Guard</button>
     </div>
     <div class="settings-control-section" data-settings-section="ipFilter" tabIndex={-1}><h3>IP Filter</h3>
-      <div class="view-grid compact-grid"><Metric label="Configured" value={props.ipFilterStatus?.configured ? "Yes" : "No"} />
-        <Metric label="Reloadable" value={props.ipFilterStatus?.reloadable ? "Yes" : "No"} />
-        <Metric label="Ranges" value={String(props.ipFilterStatus?.rangeCount ?? 0)} />
-        <Metric label="Level" value={String(props.ipFilterStatus?.level ?? "n/a")} /></div>
-        <button class="btn" type="button" onClick={() => void props.run(() => props.client.post("ip-filter/operations/reload"), "IP filter reloaded")}>Reload IP filter</button>
+      {props.statusReadErrors.ipFilter && <p role="alert" class="field-error">{props.statusReadErrors.ipFilter}</p>}
+      <div class="view-grid compact-grid"><Metric label="Configured" value={props.ipFilterStatus?.configured === undefined ? "Unknown" : props.ipFilterStatus.configured ? "Yes" : "No"} />
+        <Metric label="Reloadable" value={props.ipFilterStatus?.reloadable === undefined ? "Unknown" : props.ipFilterStatus.reloadable ? "Yes" : "No"} />
+        <Metric label="Ranges" value={String(props.ipFilterStatus?.rangeCount ?? "Unknown")} />
+        <Metric label="Level" value={String(props.ipFilterStatus?.level ?? "Unknown")} /></div>
+      <button class="btn" type="button" onClick={props.reloadIpFilter}>Reload IP filter</button>
     </div>
-    <div class="settings-control-section"><h3>Bootstrap REST</h3><div class="settings-resource-list">
-      {props.surface.bootstrap.map((item) => <div class="settings-resource-row" key={item.path}><div><strong>{item.path}</strong><span>{item.description}</span><code>{item.route}</code></div><span class="setting-badge">Restart</span></div>)}
-    </div></div>
-    <div class="settings-section-resources"><h3>Sections</h3><div class="settings-resource-list">
-      {props.surface.resources.map((item) => <div class="settings-resource-row" key={item.name}><div><strong>{item.uiSection}</strong><span>{item.description}</span></div>
+    {surface && <div class="settings-control-section"><h3>Bootstrap REST</h3><div class="settings-resource-list">
+      {surface.bootstrap.map((item) => <div class="settings-resource-row" key={item.path}><div><strong>{item.path}</strong><span>{item.description}</span><code>{item.route}</code></div><span class="setting-badge">Restart</span></div>)}
+    </div></div>}
+    {surface && <div class="settings-section-resources"><h3>Sections</h3><div class="settings-resource-list">
+      {surface.resources.map((item) => <div class="settings-resource-row" key={item.name}><div><strong>{item.uiSection}</strong><span>{item.description}</span></div>
         <button class="btn" type="button" aria-label={`Open ${item.uiSection}`} onClick={() => props.openSection(item.name)}>Open</button></div>)}
-    </div></div>
+    </div></div>}
   </section>;
 }
 
@@ -197,11 +223,16 @@ function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: 
   saved: SettingsValue; schema: Record<string, unknown>; onChange: (draft: SettingDraft) => void }) {
   const { field, draft } = props;
   const label = settingLabel(field.key);
+  const volumeReserve = ["storage.minFreeProfileBytes", "storage.minFreeTempBytes", "storage.minFreeIncomingBytes"].includes(field.key);
   const disabled = props.busy || draft.mode === "default" || draft.unset;
   const list = ["dnsServers", "natBackends", "ipv4Cidrs"].includes(field.rule.kind);
   const values = Array.isArray(props.schema.enum) ? props.schema.enum.filter((item): item is string => typeof item === "string") : [];
-  const valueLabel = (value: SettingsValue) => field.rule.kind === "wireIdentity" && value === "emulebbRust" ? "eMuleBB Rust"
-    : field.rule.kind === "wireIdentity" && value === "stockEmule072a" ? "Stock eMule 0.72a" : displayValue(value);
+  const valueLabel = (value: SettingsValue) => {
+    if (volumeReserve && value === 0) return "Automatic";
+    if (field.rule.kind === "wireIdentity" && value === "emulebbRust") return "eMuleBB Rust";
+    if (field.rule.kind === "wireIdentity" && value === "stockEmule072a") return "Stock eMule 0.72a";
+    return displayValue(value);
+  };
   const change = (text: string) => props.onChange({ ...draft, text });
   return <fieldset class="setting-editor" disabled={props.busy}>
     <legend>{label} {field.application === "restart" && <span class="setting-badge">Restart</span>}</legend>
@@ -220,7 +251,7 @@ function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: 
         onChange={(event) => change(event.currentTarget.value)}>{values.map((value) => <option value={value} key={value}>{valueLabel(value)}</option>)}</select></label>
       : <label><span>{label}</span><input class="form-control" aria-label={label} aria-invalid={props.error ? "true" : "false"}
         inputMode={field.rule.kind === "integer" ? "numeric" : "text"} disabled={disabled} value={draft.text} onInput={(event) => change(event.currentTarget.value)} /></label>}
-    <small>Default: {valueLabel(field.defaultValue)}{field.unit !== "none" && ` · ${field.unit}`}</small>
+    <small>Default: {valueLabel(field.defaultValue)}{field.unit !== "none" && !volumeReserve && ` · ${field.unit}`}</small>
     {JSON.stringify(props.running) !== JSON.stringify(props.saved) && <small>Running: {valueLabel(props.running)}</small>}
     {props.error && <span class="field-error" role="alert">{props.error}</span>}
   </fieldset>;

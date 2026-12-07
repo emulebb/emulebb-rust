@@ -70,6 +70,7 @@ fn active_fixture(software: Option<&str>) -> (Ed2kUploadQueueState, Instant) {
     for session in queue.sessions.values_mut() {
         session.public_id = uuid::Uuid::from_u128(u128::from(session.connection_id));
         if session.connection_id % 4 == 0 {
+            session.start_granted_stint(now + Duration::from_secs(3));
             session.phase = Ed2kUploadSessionPhase::Uploading;
             session.upload_started_at = Some(now + Duration::from_secs(3));
         }

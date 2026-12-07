@@ -24,8 +24,8 @@ const LOCAL_EVIDENCE_SQL: &str = concat!(
         coalesce(k.sharing_enabled,0),
         (SELECT id FROM download_jobs WHERE known_file_id=k.id
             AND removed_at_s IS NULL AND finalized_at_s IS NULL
-            AND delivery_state='pending'
-            AND (?2 IS NULL OR expected_size_bytes IS NULL OR expected_size_bytes=?2)),
+            AND (?2 IS NULL OR expected_size_bytes IS NULL OR expected_size_bytes=?2)
+            AND (?3 IS NULL OR aich_root IS NULL OR aich_root=?3)),
         (SELECT outcome_at_s FROM download_job_outcomes
          WHERE ed2k_hash=input.hash AND outcome='completed'
          ORDER BY job_id DESC LIMIT 1),
@@ -67,19 +67,20 @@ pub(super) fn attach(conn: &Connection, results: &mut [MetadataSearchResultHeade
             }
             return Err(error);
         }
-        let (mut evidence, sharing_enabled) = local.query_row(params![&hash, size], |row| {
-            Ok((
-                MetadataSearchLocalEvidence {
-                    in_library: row.get(0)?,
-                    on_disk: row.get(1)?,
-                    shared: false,
-                    download_id: row.get(3)?,
-                    last_completed_at_s: row.get(4)?,
-                    last_cancellation: row.get::<_, Option<JobId>>(5)?.zip(row.get(6)?),
-                },
-                row.get::<_, bool>(2)?,
-            ))
-        })?;
+        let (mut evidence, sharing_enabled) =
+            local.query_row(params![&hash, size, aich], |row| {
+                Ok((
+                    MetadataSearchLocalEvidence {
+                        in_library: row.get(0)?,
+                        on_disk: row.get(1)?,
+                        shared: false,
+                        download_id: row.get(3)?,
+                        last_completed_at_s: row.get(4)?,
+                        last_cancellation: row.get::<_, Option<JobId>>(5)?.zip(row.get(6)?),
+                    },
+                    row.get::<_, bool>(2)?,
+                ))
+            })?;
         if evidence.on_disk && sharing_enabled {
             evidence.shared = verified_share.query_row([&hash], |row| row.get(0))?;
         }
@@ -109,7 +110,7 @@ mod tests {
         let hash = b"0000000000099999";
         let mut query = conn.prepare(LOCAL_EVIDENCE_SQL).unwrap();
         let (completed, cancelled): (i64, i64) = query
-            .query_row(params![hash.as_slice(), 32], |row| {
+            .query_row(params![hash.as_slice(), 32, None::<&[u8]>], |row| {
                 Ok((row.get(4)?, row.get(5)?))
             })
             .unwrap();

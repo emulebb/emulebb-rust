@@ -411,13 +411,30 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
         std::fs::read(&completed.path).expect("read completed Kad transfer payload"),
         payload
     );
-    let completed_page = download_core
-        .download_page(emulebb_metadata::DownloadJobQuery {
-            view: emulebb_metadata::DownloadJobView::Completed,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let completed_page = tokio::time::timeout(SEARCH_TIMEOUT, async {
+        loop {
+            match download_core
+                .download_page(emulebb_metadata::DownloadJobQuery {
+                    view: emulebb_metadata::DownloadJobView::Completed,
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(page) => break page,
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<emulebb_ed2k::ed2k_transfer::LocalMutationError>(),
+                        Some(emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy)
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("read completed Kad download page: {error:#}"),
+            }
+        }
+    })
+    .await
+    .expect("completed page capacity becomes available");
     assert!(
         completed_page
             .downloads

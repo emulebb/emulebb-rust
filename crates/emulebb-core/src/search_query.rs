@@ -1,9 +1,9 @@
 //! Search-result construction and request-side filtering for the `/api/v1/searches` surface.
 
-use chrono::Utc;
 use emulebb_ed2k::ed2k_server::{Ed2kSearchFile, SearchCriteria};
 use emulebb_kad_dht::SearchResult as KadSearchResult;
 use std::net::SocketAddr;
+use time::OffsetDateTime;
 
 use crate::{
     SearchCreate, SearchResult, SearchResultMedia, SearchResultObservation,
@@ -175,11 +175,11 @@ pub(crate) fn search_result_from_ed2k(
             bitrate_kbps: file.media_bitrate_kbps.unwrap_or_default(),
             codec: file.media_codec.unwrap_or_default(),
         },
-        rating: file.rating.unwrap_or_default(),
+        rating: file.rating,
         aich_hash: file.aich_hash.unwrap_or_default(),
         complete: false,
         directory: file.directory.unwrap_or_default(),
-        observed_at: Utc::now(),
+        observed_at: OffsetDateTime::now_utc(),
     };
     SearchResult::from_observation(
         search_id.to_string(),
@@ -217,7 +217,7 @@ pub(crate) fn search_result_from_kad(
         bitrate_kbps: result.media_bitrate_kbps.unwrap_or_default(),
         codec: result.media_codec.unwrap_or_default(),
     };
-    let observed_at = Utc::now();
+    let observed_at = OffsetDateTime::now_utc();
     let reporter_endpoint = result
         .reporter_endpoint
         .map(|endpoint| endpoint.to_string());
@@ -235,7 +235,7 @@ pub(crate) fn search_result_from_kad(
         source_client_port: None,
         file_type: file_type.clone(),
         media: media.clone(),
-        rating: 0,
+        rating: None,
         aich_hash: aich_hash.clone(),
         complete: false,
         directory: String::new(),
@@ -274,11 +274,11 @@ mod tests {
                 source_client_port: None,
                 file_type: String::new(),
                 media: SearchResultMedia::default(),
-                rating: 0,
+                rating: None,
                 aich_hash: String::new(),
                 complete: false,
                 directory: String::new(),
-                observed_at: Utc::now(),
+                observed_at: OffsetDateTime::now_utc(),
             },
         )
     }
@@ -462,7 +462,7 @@ mod tests {
             bitrate_kbps: 192,
             codec: "AV1".to_string(),
         };
-        network.observations[0].rating = 3;
+        network.observations[0].rating = Some(3);
         network.observations[0].aich_hash = "A".repeat(32);
         let expected_media = network.observations[0].media.clone();
 
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(first.complete_sources, 4);
         assert_eq!(first.file_type, "Pro");
         assert_eq!(first.media, expected_media);
-        assert_eq!(first.rating, 3);
+        assert_eq!(first.rating, Some(3));
         assert_eq!(first.aich_hash, "A".repeat(32));
     }
 
@@ -666,6 +666,7 @@ mod tests {
         assert_eq!(result.size_bytes, Some(1234));
         assert_eq!(result.sources, 9);
         assert_eq!(result.complete_sources, 0);
+        assert_eq!(result.rating, None);
         assert_eq!(result.file_type, "Audio");
         assert_eq!(result.media.artist, "Example Artist");
         assert_eq!(result.media.album, "Example Album");
@@ -747,7 +748,7 @@ mod tests {
         assert_eq!(result.media.length_seconds, 245);
         assert_eq!(result.media.bitrate_kbps, 320);
         assert_eq!(result.media.codec, "AAC");
-        assert_eq!(result.rating, 4);
+        assert_eq!(result.rating, Some(4));
         assert_eq!(result.aich_hash, "A".repeat(32));
         assert_eq!(result.directory, "Synthetic Folder");
         assert_eq!(result.observations[0].origin, "global");

@@ -11,7 +11,7 @@ use md4::{Digest, Md4};
 use uuid::Uuid;
 
 use super::super::deliver::pause_after_direct_create;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "freebsd")))]
 use super::super::deliver::set_after_publish_move_hook;
 use super::super::deliver::set_before_fingerprint_remove_hook;
 use super::super::delivery_tombstone::set_before_move_hook;
@@ -79,8 +79,59 @@ struct DeletionTombstoneFixture {
 }
 
 #[tokio::test]
+async fn finalization_notifies_once_before_the_caller_receives_its_receipt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = unique_test_dir("ed2k-finalization-notification");
+    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let job = ingest_completed_bytes(&runtime, "Notify.bin", b"Verified finished file").await;
+    let token = job.token;
+    runtime
+        .materialize_completed_payload(token, &root.join("incoming"))
+        .await
+        .unwrap();
+    runtime
+        .register_delivered_local_content(token)
+        .await
+        .unwrap();
+
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&notifications);
+    let callback = Arc::new(move |id| {
+        assert_eq!(id, token.job_id);
+        observed.fetch_add(1, Ordering::SeqCst);
+    });
+    let (reached, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    runtime
+        .local_mutations
+        .install_publication_gate(reached, resume);
+    let caller = {
+        let runtime = Arc::clone(&runtime);
+        let callback = callback.clone();
+        tokio::spawn(async move { runtime.complete_download_job(token, Some(callback)).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notifications.load(Ordering::SeqCst), 1);
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+
+    assert!(
+        runtime
+            .complete_download_job(token, Some(callback))
+            .await
+            .unwrap()
+    );
+    assert_eq!(notifications.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retirement() {
-    use super::super::CompletedOutputVerification;
+    use super::super::DeliveredOutputVerification;
     let root = unique_test_dir("ed2k-explicit-completed-verify");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let job = ingest_completed(&runtime, &root, "Verify.bin").await;
@@ -93,7 +144,12 @@ async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retir
         .register_delivered_local_content(job.token)
         .await
         .unwrap();
-    assert!(runtime.complete_download_job(job.token).await.unwrap());
+    assert!(
+        runtime
+            .complete_download_job(job.token, None)
+            .await
+            .unwrap()
+    );
     assert!(
         runtime
             .retire_download_storage(job.token.job_id)
@@ -115,8 +171,8 @@ async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retir
     let original = fs::read(&output).unwrap();
     let modified = fs::metadata(&output).unwrap().modified().unwrap();
     assert_eq!(
-        runtime.verify_completed_output(job.token).await.unwrap(),
-        Some(CompletedOutputVerification::Verified)
+        runtime.verify_delivered_output(job.token).await.unwrap(),
+        Some(DeliveredOutputVerification::Verified)
     );
     fs::write(&output, vec![b'x'; original.len()]).unwrap();
     fs::File::options()
@@ -126,13 +182,13 @@ async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retir
         .set_times(fs::FileTimes::new().set_modified(modified))
         .unwrap();
     assert_eq!(
-        runtime.verify_completed_output(job.token).await.unwrap(),
-        Some(CompletedOutputVerification::Damaged)
+        runtime.verify_delivered_output(job.token).await.unwrap(),
+        Some(DeliveredOutputVerification::Damaged)
     );
     fs::remove_file(&output).unwrap();
     assert_eq!(
-        runtime.verify_completed_output(job.token).await.unwrap(),
-        Some(CompletedOutputVerification::Missing)
+        runtime.verify_delivered_output(job.token).await.unwrap(),
+        Some(DeliveredOutputVerification::Missing)
     );
     assert_eq!(fs::read(&unrelated).unwrap(), original);
     assert!(!output.exists());
@@ -164,8 +220,8 @@ async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retir
     drop(runtime);
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     assert_eq!(
-        runtime.verify_completed_output(job.token).await.unwrap(),
-        Some(CompletedOutputVerification::Missing)
+        runtime.verify_delivered_output(job.token).await.unwrap(),
+        Some(DeliveredOutputVerification::Missing)
     );
     assert_eq!(
         runtime
@@ -178,7 +234,7 @@ async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retir
 }
 
 #[tokio::test]
-async fn completed_verify_refuses_unfinished_and_stale_jobs_without_hydration() {
+async fn delivered_verify_refuses_pending_and_stale_jobs_without_hydration() {
     let root = unique_test_dir("ed2k-completed-verify-authority");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let job = runtime
@@ -193,12 +249,12 @@ async fn completed_verify_refuses_unfinished_and_stale_jobs_without_hydration() 
         })
         .unwrap()
         .job;
-    assert!(runtime.verify_completed_output(job.token).await.is_err());
+    assert!(runtime.verify_delivered_output(job.token).await.is_err());
     let stale = emulebb_metadata::JobToken {
         generation: job.token.generation + 1,
         ..job.token
     };
-    assert!(runtime.verify_completed_output(stale).await.is_err());
+    assert!(runtime.verify_delivered_output(stale).await.is_err());
     assert!(runtime.manifest_cache.lock().await.is_empty());
     assert!(
         runtime
@@ -235,6 +291,7 @@ fn persist_deletion_intent(
             .metadata
             .request_transfer_deletion(job.token.job_id)
             .unwrap()
+            .accepted()
     );
     authority
 }
@@ -292,14 +349,16 @@ fn assert_complete_deletion_recovery(
 }
 
 #[tokio::test]
-async fn unsupported_atomic_move_uses_verified_exclusive_copy() {
+async fn exclusive_copy_publishes_a_verified_shareable_output() {
     let root = unique_test_dir("ed2k-direct-delivery");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let hash = ingest_completed(&runtime, &root, "Sample.bin").await;
     let payload = fs::read(runtime.payload_path(hash.token.job_id).unwrap()).unwrap();
     let incoming = root.join("incoming");
     let target = incoming.join("Sample.bin");
-    force_unsupported_move(&target);
+    if !cfg!(target_os = "freebsd") {
+        force_unsupported_move(&target);
+    }
     assert_eq!(
         runtime
             .materialize_completed_payload(hash.token, &incoming)
@@ -308,6 +367,13 @@ async fn unsupported_atomic_move_uses_verified_exclusive_copy() {
         Ed2kDeliveryOutcome::Delivered(target.clone())
     );
     assert_eq!(fs::read(&target).unwrap(), payload);
+    let (registered, _) = runtime
+        .register_delivered_local_content(hash.token)
+        .await
+        .unwrap();
+    assert_eq!(registered, fs::canonicalize(&target).unwrap());
+    let manifest = runtime.manifest(hash.token).await.unwrap();
+    assert_eq!(manifest.delivery_ownership, Ed2kDeliveryOwnership::Owned);
     assert!(runtime.payload_path(hash.token.job_id).unwrap().exists());
     assert!(
         !runtime
@@ -317,6 +383,7 @@ async fn unsupported_atomic_move_uses_verified_exclusive_copy() {
     );
 }
 
+#[cfg(not(target_os = "freebsd"))]
 #[tokio::test]
 async fn recovery_after_directory_sync_failure_keeps_the_original_name() {
     let root = unique_test_dir("ed2k-publish-parent-sync-failure");
@@ -345,8 +412,29 @@ async fn recovery_after_directory_sync_failure_keeps_the_original_name() {
     assert!(!incoming.join("Sample_01.bin").exists());
 }
 
+fn reserve_fixture_direct_output(
+    runtime: &Ed2kTransferRuntime,
+    token: emulebb_metadata::JobToken,
+    target: &Path,
+    attempt: Uuid,
+) {
+    let parent = super::super::fs_durability::DirectDeliveryParent::for_target(target).unwrap();
+    assert!(
+        runtime
+            .metadata
+            .reserve_delivery_output(
+                token,
+                target,
+                attempt,
+                &parent.canonical_target(target).unwrap(),
+                parent.identity()
+            )
+            .unwrap()
+    );
+}
+
 #[tokio::test]
-async fn recovery_releases_an_unused_direct_copy_reservation() {
+async fn direct_recovery_rejects_replaced_parent_then_resumes_on_restore() {
     let root = unique_test_dir("ed2k-direct-before-create");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let job = ingest_completed(&runtime, &root, "Sample.bin").await;
@@ -370,12 +458,40 @@ async fn recovery_releases_an_unused_direct_copy_reservation() {
         )
         .unwrap()
         .unwrap();
+    reserve_fixture_direct_output(&runtime, job.token, &target, attempt);
+    fs::write(&target, b"partial").unwrap();
+    let original = root.join("original-incoming");
+    fs::rename(&incoming, &original).unwrap();
+    fs::create_dir(&incoming).unwrap();
+
+    let error = runtime
+        .materialize_completed_payload(job.token, &incoming)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("reserved direct delivery parent changed"));
     assert!(
         runtime
             .metadata
-            .reserve_delivery_output(job.token, &target, attempt)
+            .has_delivery_reservation(job.token.job_id, attempt)
             .unwrap()
     );
+    assert!(
+        runtime
+            .metadata
+            .download_job_delivery_attempt(job.token.job_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(!target.exists());
+    assert_eq!(fs::read(original.join("Sample.bin")).unwrap(), b"partial");
+    assert_eq!(
+        fs::read(runtime.payload_path(job.token.job_id).unwrap()).unwrap(),
+        payload
+    );
+
+    fs::remove_dir(&incoming).unwrap();
+    fs::rename(&original, &incoming).unwrap();
+    fs::remove_file(&target).unwrap();
     assert_eq!(
         runtime
             .materialize_completed_payload(job.token, &incoming)
@@ -461,12 +577,7 @@ async fn interrupted_direct_copy_preserves_and_excludes_partial() {
         .mark_transfer_delivery_attempt_staged(hash.token, attempt, &fingerprint)
         .unwrap()
         .expect("delivery journal transition must match captured job");
-    assert!(
-        runtime
-            .metadata
-            .reserve_delivery_output(hash.token, &target, attempt)
-            .unwrap()
-    );
+    reserve_fixture_direct_output(&runtime, hash.token, &target, attempt);
     fs::write(&target, b"partial").unwrap();
     let second = incoming.join("Sample_01.bin");
     let error = runtime
@@ -507,23 +618,27 @@ async fn interrupted_direct_copy_preserves_and_excludes_partial() {
     // Removing a job while the destination is unavailable must keep the
     // sharing barrier. Restoring the directory must not expose its partial.
     runtime
-        .remove_download_job(hash.token.job_id, false)
+        .remove_download_job(hash.token.job_id, false, None)
         .await
         .unwrap();
     let moved_incoming = root.join("moved-incoming");
     fs::rename(&incoming, &moved_incoming).unwrap();
+    fs::create_dir(&incoming).unwrap();
     let (_, cleanup) = runtime
         .recover_removed_download_jobs_page(None, 4)
         .await
         .unwrap();
     assert_eq!(cleanup.recovered, 0);
     assert_eq!(cleanup.failures.len(), 1);
+    assert!(cleanup.failures[0].contains("reserved direct delivery parent changed"));
     assert!(
         runtime
             .metadata
             .has_delivery_reservation(hash.token.job_id, attempt)
             .unwrap()
     );
+    assert!(!target.exists());
+    fs::remove_dir(&incoming).unwrap();
     fs::rename(&moved_incoming, &incoming).unwrap();
     assert!(
         runtime
@@ -532,6 +647,19 @@ async fn interrupted_direct_copy_preserves_and_excludes_partial() {
             .unwrap()
     );
     assert_eq!(fs::read(&target).unwrap(), b"partial");
+    fs::remove_file(&target).unwrap();
+    let (_, cleanup) = runtime
+        .recover_removed_download_jobs_page(None, 4)
+        .await
+        .unwrap();
+    assert_eq!(cleanup.recovered, 1);
+    assert!(cleanup.failures.is_empty());
+    assert!(
+        !runtime
+            .metadata
+            .has_delivery_reservation(hash.token.job_id, attempt)
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -590,12 +718,33 @@ async fn cancelled_direct_copy_keeps_partial_excluded_and_retry_pending() {
         .download_job_delivery_attempt(hash.token.job_id)
         .unwrap()
         .unwrap();
-    assert_eq!(fs::read(attempt.staging_path).unwrap(), payload);
+    assert_eq!(fs::read(&attempt.staging_path).unwrap(), payload);
     assert!(
         runtime
             .metadata
             .delivery_output_is_excluded(&target)
             .unwrap()
+    );
+    let displaced = root.join("displaced-incoming");
+    fs::rename(&incoming, &displaced).unwrap();
+    fs::create_dir(&incoming).unwrap();
+    let alias = displaced.join("Sample.bin");
+    fs::write(&alias, b"incomplete delivery").unwrap();
+    assert!(
+        !runtime
+            .metadata
+            .delivery_output_is_excluded(&alias)
+            .unwrap()
+    );
+    let prepared = super::super::ingest::prepare_local_ingest(&alias, "Sample.bin", None).unwrap();
+    let error = runtime
+        .metadata
+        .upsert_verified_local_content(&prepared.content)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("local file is an incomplete delivery output")
     );
 }
 
@@ -799,7 +948,7 @@ async fn staged_attempt_does_not_adopt_byte_identical_foreign_target() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "freebsd")))]
 #[tokio::test]
 async fn publication_rehash_rejects_equal_length_mutation_after_move() {
     let root = unique_test_dir("ed2k-deliver-post-move-mutation");
@@ -974,7 +1123,7 @@ async fn destructive_delete_preserves_prepared_staging_occupant() {
 
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -1033,7 +1182,7 @@ async fn destructive_delete_hides_transfer_when_attempt_cleanup_retries() {
 
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -1284,7 +1433,12 @@ async fn pending_completed_download_cannot_retire_before_local_content_registrat
     let root = unique_test_dir("ed2k-deliver-pending-row-removal");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let job = ingest_completed(&runtime, &root, "Pending.Row.mkv").await;
-    assert!(!runtime.complete_download_job(job.token).await.unwrap());
+    assert!(
+        !runtime
+            .complete_download_job(job.token, None)
+            .await
+            .unwrap()
+    );
     assert!(
         runtime
             .metadata
@@ -1310,7 +1464,12 @@ async fn pending_completed_download_cannot_retire_before_local_content_registrat
         .await
         .unwrap();
     let transfer_dir = runtime.transfer_dir_path(job.token.job_id).unwrap();
-    assert!(runtime.complete_download_job(job.token).await.unwrap());
+    assert!(
+        runtime
+            .complete_download_job(job.token, None)
+            .await
+            .unwrap()
+    );
     let intent = runtime
         .metadata
         .download_job_retirement(job.token.job_id)
@@ -1350,7 +1509,12 @@ async fn retired_download_recovery_reclaims_only_owned_piece_storage() {
         .await
         .unwrap();
     let transfer_dir = runtime.transfer_dir_path(job.token.job_id).unwrap();
-    assert!(runtime.complete_download_job(job.token).await.unwrap());
+    assert!(
+        runtime
+            .complete_download_job(job.token, None)
+            .await
+            .unwrap()
+    );
     let snapshot = runtime
         .metadata
         .download_job_retirement(job.token.job_id)
@@ -1404,7 +1568,12 @@ async fn saturated_delivery_defers_retirement_and_the_next_sweep_recovers_it_onc
         .await
         .unwrap();
     let transfer_dir = runtime.transfer_dir_path(job.token.job_id).unwrap();
-    assert!(runtime.complete_download_job(job.token).await.unwrap());
+    assert!(
+        runtime
+            .complete_download_job(job.token, None)
+            .await
+            .unwrap()
+    );
     let before = fs::read(&delivered).unwrap();
     let journal = runtime
         .metadata
@@ -1509,7 +1678,12 @@ async fn retired_download_recovery_preserves_replaced_piece_directory() {
         .await
         .unwrap();
     let transfer_dir = runtime.transfer_dir_path(job.token.job_id).unwrap();
-    assert!(runtime.complete_download_job(job.token).await.unwrap());
+    assert!(
+        runtime
+            .complete_download_job(job.token, None)
+            .await
+            .unwrap()
+    );
     let snapshot = runtime
         .metadata
         .download_job_retirement(job.token.job_id)
@@ -1580,7 +1754,7 @@ async fn stop_preserves_selected_storage_and_resumable_progress() {
         runtime.checkpoint_dirty_download_progress().await.unwrap(),
         1
     );
-    assert!(runtime.stop_download_job(job.token).await.unwrap());
+    assert!(runtime.stop_download_job(job.token, None).await.unwrap());
     assert!(storage.join(super::super::PAYLOAD_FILE_NAME).exists());
     let stopped = runtime
         .metadata
@@ -1619,7 +1793,7 @@ async fn remove_without_data_retires_internal_storage_but_preserves_output() {
     let storage = runtime.transfer_dir_path(job.token.job_id).unwrap();
     assert!(
         runtime
-            .remove_download_job(job.token.job_id, false)
+            .remove_download_job(job.token.job_id, false, None)
             .await
             .unwrap()
     );
@@ -1661,7 +1835,7 @@ async fn destructive_delete_accepts_intent_before_lifecycle_cleanup() {
     assert!(
         tokio::time::timeout(
             Duration::from_secs(10),
-            runtime.remove_download_job(job.token.job_id, true)
+            runtime.remove_download_job(job.token.job_id, true, None)
         )
         .await
         .unwrap()
@@ -1715,7 +1889,7 @@ async fn destructive_delete_preserves_foreign_delivered_path_occupant() {
 
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -1777,7 +1951,7 @@ async fn destructive_delete_preserves_unowned_recovered_output() {
 
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -2101,7 +2275,7 @@ async fn destructive_delete_retries_windows_sharing_violation() {
 
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -2329,7 +2503,7 @@ async fn destructive_delete_keeps_intent_when_cleanup_must_retry() {
 
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -2444,7 +2618,7 @@ async fn pending_deletion_recovery_continues_after_an_earlier_failure() {
     fs::write(&blocked_dir, b"cleanup blocker").unwrap();
     assert!(
         runtime
-            .remove_download_job(blocked_hash.token.job_id, true)
+            .remove_download_job(blocked_hash.token.job_id, true, None)
             .await
             .unwrap()
     );
@@ -2852,7 +3026,7 @@ async fn materialize_completed_payload_under_long_incoming_path() {
     assert_eq!(fs::read(long_path(&delivered)).unwrap(), expected);
     assert!(
         runtime
-            .remove_download_job(hash.token.job_id, true)
+            .remove_download_job(hash.token.job_id, true, None)
             .await
             .unwrap()
     );

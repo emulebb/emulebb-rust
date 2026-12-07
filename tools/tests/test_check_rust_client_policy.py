@@ -454,20 +454,17 @@ class TestLiveRestOpenApiCi(unittest.TestCase):
     def test_current_workflow_keeps_live_openapi_gate(self) -> None:
         self.assertEqual(CHECKER.check_live_rest_openapi_ci(), [])
 
-    def test_accepts_tested_artifact_and_pinned_support_repositories(self) -> None:
-        workflow = f"""
-rest-openapi:
-  needs: build-linux
-  EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{{{ runner.temp }}}}/emulebb-rust-out
-  repository: emulebb/emulebb-build-tests
-  ref: {'a' * 40}
-  repository: emulebb/emulebb-tooling
-  ref: {'b' * 40}
-  name: ${{{{ needs.build-linux.outputs.daemon_artifact_name }}}}
-  run: python repos/emulebb-rust/tools/rust_quality_gate.py rest-openapi
-  name: rust-rest-openapi-${{{{ github.sha }}}}
-"""
-        self.assertEqual(CHECKER.check_live_rest_openapi_ci(workflow), [])
+    def test_rejects_an_immutable_ref_different_from_the_toolchain(self) -> None:
+        current = (CHECKER.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = re.sub(r"(?m)^(  EMULEBB_TOOLING_REF: )\w+$", lambda match: match[1] + "a" * 40, current)
+        errors = CHECKER.check_live_rest_openapi_ci(workflow)
+        self.assertTrue(any("EMULEBB_TOOLING_REF must match" in error for error in errors))
+
+    def test_rejects_a_separate_live_checkout_pin(self) -> None:
+        current = (CHECKER.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = current.replace("ref: ${{ env.EMULEBB_TOOLING_REF }}", "ref: " + "a" * 40)
+        errors = CHECKER.check_live_rest_openapi_ci(workflow)
+        self.assertTrue(any("must use the shared EMULEBB_TOOLING_REF" in error for error in errors))
 
     def test_rejects_missing_gate_and_mutable_support_refs(self) -> None:
         workflow = """
@@ -480,7 +477,7 @@ ref: main
 
         self.assertGreaterEqual(len(errors), 8)
         self.assertTrue(any("live REST/OpenAPI job" in error for error in errors))
-        self.assertTrue(any("must pin emulebb/emulebb-build-tests" in error for error in errors))
+        self.assertTrue(any("must use the shared EMULEBB_BUILD_TESTS_REF" in error for error in errors))
 
 
 class TestReleaseCiGate(unittest.TestCase):
@@ -754,7 +751,7 @@ class TestReleaseImageSecurity(unittest.TestCase):
     def test_rejects_a_floating_shared_image_security_owner(self) -> None:
         workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         workflow, count = re.subn(
-            r"(?m)^  EMULEBB_BUILD_REF: [0-9a-f]{40}$", "  EMULEBB_BUILD_REF: main", workflow
+            r"(?m)^  EMULEBB_OCI_BUILD_REF: [0-9a-f]{40}$", "  EMULEBB_OCI_BUILD_REF: main", workflow
         )
         self.assertEqual(count, 1)
         errors = CHECKER.check_release_image_security(workflow)
@@ -941,7 +938,8 @@ validate-emulebb-rust-image-ci
 path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v0.1.0-beta.2
 assemble-emulebb-rust-release-ci
 needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]
-needs: [prepare, assemble-candidate, optional-distributions, optional-fedora, optional-nas, optional-scoop]
+needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop]
+needs.gluetun-controlled.result == 'success'
 python -B emulebb-rust/tools/release_publish.py extend-candidate
 assemble-candidate:
 ref: ${{ github.workflow_sha }}

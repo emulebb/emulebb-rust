@@ -41,7 +41,12 @@ async fn large_category_cut_retains_readers_and_writers_through_cancelled_observ
         let plan = request.prepare().unwrap();
         prepared.send(worker_control.used_bytes() - before).unwrap();
         commit_now.recv().unwrap();
-        assert!(metadata.delete_category(category.id, &root).unwrap());
+        assert!(
+            metadata
+                .delete_category(category.id, &root)
+                .unwrap()
+                .deleted
+        );
         committed.send(()).unwrap();
         publish_now.recv().unwrap();
         plan.publish().unwrap();

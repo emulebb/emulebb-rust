@@ -204,9 +204,10 @@ pub(crate) fn persist_projection(
     );
     tx.execute("INSERT INTO search_results(session_id,claim_id,size_sort_key,ed2k_hash,name,source_client_id,source_client_port,
         file_type,media_artist,media_album,media_title,media_length_seconds,media_bitrate_kbps,media_codec,
-        rating,aich_root,complete,directory) SELECT ?1,id,size_sort_key,ed2k_hash,'',NULL,NULL,'Unknown','','','',0,0,'',0,NULL,0,'' FROM content_claims WHERE id=?2
+        rating,aich_root,complete,directory) SELECT ?1,id,size_sort_key,ed2k_hash,'',NULL,NULL,'Unknown','','','',0,0,'',NULL,NULL,0,'' FROM content_claims WHERE id=?2
         ON CONFLICT(session_id,claim_id) DO NOTHING",params![projection.session_id,claim_id])?;
     fields::apply(tx, projection.session_id, claim_id, &projection.fields)?;
+    let mut latest_source_report = None;
     for (receipt, event) in receipts.iter().zip(events) {
         tx.execute(
             "INSERT INTO search_result_observations(session_id,claim_id,observation_id,
@@ -221,6 +222,34 @@ pub(crate) fn persist_projection(
                 claim_id,
                 receipt.observation_id,
                 event.observed_at_s
+            ],
+        )?;
+        if let (Some(total), Some(complete)) = (
+            event.metadata.source_count,
+            event.metadata.complete_source_count,
+        ) && complete <= total
+        {
+            latest_source_report =
+                latest_source_report.max(Some((event.observed_at_s, receipt.observation_id)));
+        }
+    }
+    if let Some((observed_at_s, observation_id)) = latest_source_report {
+        // WHY: stable observation IDs reflect first insertion, so repeated
+        // reports must compete by their session-local time instead.
+        tx.execute(
+            "INSERT INTO search_result_source_evidence(session_id,claim_id,observation_id)
+             VALUES(?1,?2,?3)
+             ON CONFLICT(session_id,claim_id) DO UPDATE SET observation_id=excluded.observation_id
+             WHERE (?4,excluded.observation_id) > (
+                 SELECT m.last_seen_at_s,m.observation_id FROM search_result_observations m
+                 WHERE m.session_id=?1 AND m.claim_id=?2
+                   AND m.observation_id=search_result_source_evidence.observation_id
+             )",
+            params![
+                projection.session_id,
+                claim_id,
+                observation_id,
+                observed_at_s
             ],
         )?;
     }

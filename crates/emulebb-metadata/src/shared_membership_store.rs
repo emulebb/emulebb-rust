@@ -8,7 +8,10 @@ use std::{
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};
 
-use crate::{MetadataStore, NativeFileFingerprint, NativePath, store::unix_s};
+use crate::{
+    MetadataRootScanWatermark, MetadataStore, NativeFileFingerprint, NativePath,
+    RootScanSuperseded, store::unix_s,
+};
 
 const LIBRARY_ROOT_SELECT: &str = "SELECT r.id,p.platform,p.native_path,r.watch_enabled,
     EXISTS(SELECT 1 FROM shared_directory_root_origins o WHERE o.root_id=r.id AND o.origin='implicit'),
@@ -69,6 +72,33 @@ fn active_library_root_paths(conn: &rusqlite::Connection) -> Result<Vec<PathBuf>
     )?;
     let paths = roots.query_map([], |row| crate::native_path::path_from_row(row, 0, 1))?;
     Ok(paths.collect::<rusqlite::Result<_>>()?)
+}
+
+fn set_root_accessibility(
+    tx: &rusqlite::Transaction<'_>,
+    root_id: i64,
+    accessible: bool,
+    removed_at: i64,
+) -> Result<bool> {
+    // WHY: a walk can retain matching fingerprints even after the root goes
+    // offline. Fence those snapshots at the same commit that hides memberships.
+    let changed = tx.execute(
+        "UPDATE shared_directory_roots SET accessible=?2,
+            watch_loss_revision=CASE WHEN ?2=0 AND watch_loss_revision<9223372036854775807
+                THEN watch_loss_revision+1 ELSE watch_loss_revision END
+         WHERE id=?1 AND accessible!=?2",
+        params![root_id, i64::from(accessible)],
+    )?;
+    let removed = if accessible {
+        0
+    } else {
+        tx.execute(
+            "UPDATE shared_file_memberships SET removed_at_s=?2
+             WHERE root_id=?1 AND removed_at_s IS NULL",
+            params![root_id, removed_at],
+        )?
+    };
+    Ok(changed != 0 || removed != 0)
 }
 
 #[derive(Debug)]
@@ -360,26 +390,33 @@ impl MetadataStore {
             return Ok(false);
         }
         let now = unix_s();
+        let admission_revision: i64 = tx.query_row(
+            "UPDATE shared_directory_roots
+             SET admission_revision=admission_revision+1,
+                 accessible=CASE WHEN ?2 THEN 1 ELSE accessible END
+             WHERE id=?1 RETURNING admission_revision",
+            params![root_id, observed_root],
+            |row| row.get(0),
+        )?;
         if observed_root {
-            tx.execute(
-                "UPDATE shared_directory_roots SET accessible=1 WHERE id=?1",
-                [root_id],
-            )?;
             tx.execute("UPDATE shared_directory_root_origins SET accessible=1 WHERE root_id=?1 AND shareable=1", [root_id])?;
         }
         tx.execute(
             "INSERT INTO shared_file_memberships(
-                root_id, path_id, known_file_id, relative_path, first_seen_at_s, last_seen_at_s, removed_at_s
-             ) VALUES (?1, ?2, (SELECT known_file_id FROM local_file_instances WHERE path_id=?2), ?3, ?4, ?4, NULL)
+                root_id, path_id, known_file_id, relative_path, first_seen_at_s, last_seen_at_s,
+                removed_at_s, point_admission_revision
+             ) VALUES (?1, ?2, (SELECT known_file_id FROM local_file_instances WHERE path_id=?2), ?3, ?4, ?4, NULL, ?5)
              ON CONFLICT(root_id, path_id) DO UPDATE SET
                 relative_path = excluded.relative_path,
                 last_seen_at_s = excluded.last_seen_at_s,
-                removed_at_s = NULL",
+                removed_at_s = NULL,
+                point_admission_revision = excluded.point_admission_revision",
             params![
                 root_id,
                 path_id,
                 NativePath::from(relative).display_path(),
-                now
+                now,
+                admission_revision,
             ],
         )?;
         // WHY: replacing unchanged evidence fires the projection's INSERT
@@ -396,6 +433,10 @@ impl MetadataStore {
 
     /// Atomically admit a particular verified copy and prepare its bounded
     /// catalog projection before committing the membership change.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "flat verified path commit boundary"
+    )]
     pub fn admit_shared_path_with_projection(
         &self,
         root: &Path,
@@ -404,6 +445,7 @@ impl MetadataStore {
         current: &NativeFileFingerprint,
         file_hash: &str,
         observed_root: Option<(&std::sync::atomic::AtomicU64, u64)>,
+        ignore_revision: u64,
     ) -> Result<
         Option<(
             crate::MetadataTransferCatalogEntry,
@@ -411,6 +453,7 @@ impl MetadataStore {
         )>,
     > {
         let mut conn = self.connection()?;
+        self.ensure_shared_ignore_rules_revision(ignore_revision)?;
         let tx = conn.transaction()?;
         if !Self::admit_local_path_on_connection(
             &tx,
@@ -563,8 +606,8 @@ impl MetadataStore {
     /// scanned local paths with their live fingerprints; a failed or incomplete
     /// scan must never call this. Only safely matched cache entries are admitted.
     /// Input is consumed within the transaction, without collecting a snapshot.
-    /// The watermark must precede the walk. Newer watcher loss keeps the scan
-    /// required flag set even when this membership transaction succeeds.
+    /// The watermark must precede the walk. A newer watcher loss or root
+    /// withdrawal makes the entire snapshot stale.
     pub fn replace_root_memberships<M>(
         &self,
         root: &Path,
@@ -617,25 +660,40 @@ impl MetadataStore {
             "root admission"
         );
         let tx = conn.transaction()?;
-        let root_id: i64 = tx.query_row(
-            "SELECT shared_directory_roots.id
+        // Ignore edits advance this revision while holding the same connection
+        // guard. A stale walk must neither admit paths nor retire memberships.
+        self.ensure_shared_ignore_rules_revision(watermark.ignore_rules_revision)?;
+        let (root_id, loss_revision): (i64, i64) = tx.query_row(
+            "SELECT shared_directory_roots.id, shared_directory_roots.watch_loss_revision
              FROM shared_directory_roots
              JOIN local_paths ON local_paths.id = shared_directory_roots.path_id
              WHERE local_paths.platform = ?1 AND local_paths.native_path = ?2
                AND shared_directory_roots.enabled = 1
                AND shared_directory_roots.deleted_at_s IS NULL",
             params![NativePath::platform(), native_root.storage_bytes()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         ensure!(
             root_id == watermark.root_id,
             "root was replaced during scan"
         );
+        ensure!(
+            loss_revision == watermark.watch_loss_revision,
+            RootScanSuperseded
+        );
+        ensure!(loss_revision < i64::MAX, "root loss revision exhausted");
         let catalog_revision = if watched_recovery {
             let current = crate::library_scan_store::watched_root_recovery_watermark_on_connection(
-                &tx, root_id, root,
+                &tx,
+                root_id,
+                root,
+                watermark.ignore_rules_revision,
             )?;
-            ensure!(current == *watermark, "watch recovery changed during scan");
+            // A point admission does not complete a scan or acknowledge watcher loss.
+            ensure!(
+                current.scan_revision == watermark.scan_revision,
+                "watch recovery changed during scan"
+            );
             Some(tx.query_row(
                 "SELECT revision FROM library_catalog_revision WHERE id=1",
                 [],
@@ -670,20 +728,27 @@ impl MetadataStore {
             let native_path = NativePath::from(path.as_path());
             // WHY: one atomic scan repeats these point operations for every
             // path. Reuse compiled statements while holding the metadata lock.
-            let (path_id, known_file_id, fingerprint_bytes, secondary) = match tx.prepare_cached(
+            let (path_id, known_file_id, fingerprint_bytes, secondary, point_admission_revision) = match tx.prepare_cached(
                 "SELECT local_file_instances.path_id, local_file_instances.known_file_id,
-                        local_file_instances.verified_fingerprint, local_file_instances.secondary_identity
+                        local_file_instances.verified_fingerprint, local_file_instances.secondary_identity,
+                        COALESCE(m.point_admission_revision,0)
                  FROM local_file_instances
                  JOIN local_paths ON local_paths.id = local_file_instances.path_id
+                 LEFT JOIN shared_file_memberships m ON m.path_id=local_file_instances.path_id AND m.root_id=?3
                  WHERE local_paths.platform = ?1 AND local_paths.native_path = ?2")?.query_row(
-                params![NativePath::platform(), native_path.storage_bytes()],
+                params![NativePath::platform(), native_path.storage_bytes(), root_id],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?,
-                    row.get::<_, Vec<u8>>(2)?, crate::native_file::optional_identity_from_row(row, 3)?)),
+                    row.get::<_, Vec<u8>>(2)?, crate::native_file::optional_identity_from_row(row, 3)?, row.get::<_, i64>(4)?)),
             ) {
                 Ok(cached) => cached,
                 Err(rusqlite::Error::QueryReturnedNoRows) if !watched_recovery => continue,
                 Err(error) => return Err(error.into()),
             };
+            // WHY: a newer point admission has better evidence for this path.
+            // Do not restamp the candidate or undo a subsequent withdrawal.
+            if point_admission_revision > watermark.admission_revision {
+                continue;
+            }
             let matched = NativeFileFingerprint::from_storage_bytes(&fingerprint_bytes)
                 .is_some_and(|stored| stored.safely_matches(current_fingerprint));
             if !matched {
@@ -741,28 +806,21 @@ impl MetadataStore {
         tx.execute(
             "UPDATE shared_file_memberships SET removed_at_s = ?2
             WHERE root_id = ?1 AND removed_at_s IS NULL
+              AND point_admission_revision <= ?3
               AND path_id NOT IN (SELECT path_id FROM temp.scanned_membership_paths)",
-            params![root_id, now],
+            params![root_id, now, watermark.admission_revision],
         )?;
         tracing::debug!(
             phase = "membershipsBound",
             elapsed_ms = started.elapsed().as_millis(),
             "root admission"
         );
-        // WHY: clear only losses covered by this walk, atomically with its
-        // memberships. At counter exhaustion keep the flag sticky, so a later
-        // loss can never compare equal to an earlier captured watermark.
+        // The same transaction checked the loss cut before writing any members.
         tx.execute(
-            "UPDATE shared_directory_roots SET accessible = 1, last_scanned_at_s = ?2, scan_revision=scan_revision+1,
-             scan_required=CASE WHEN id=?3 AND watch_loss_revision=?4
-                AND watch_loss_revision<9223372036854775807 THEN 0 ELSE scan_required END
-             WHERE id = ?1",
-            params![
-                root_id,
-                now,
-                watermark.root_id,
-                watermark.watch_loss_revision
-            ],
+            "UPDATE shared_directory_roots SET accessible=1, last_scanned_at_s=?2,
+                scan_revision=scan_revision+1, scan_required=0
+             WHERE id=?1",
+            params![root_id, now],
         )?;
         let changed_hashes = match catalog_revision {
             Some(before) => {
@@ -806,35 +864,75 @@ impl MetadataStore {
 
     /// Withdraw a root immediately without losing cached path/hash identities.
     pub fn set_shared_root_accessible(&self, root: &Path, accessible: bool) -> Result<bool> {
-        let native = NativePath::from(root);
+        self.set_shared_roots_accessible([root], accessible)
+    }
+
+    /// Apply one availability observation atomically to its active root paths.
+    pub fn set_shared_roots_accessible(
+        &self,
+        roots: impl IntoIterator<Item = impl AsRef<Path>>,
+        accessible: bool,
+    ) -> Result<bool> {
         let mut conn = self.connection()?;
-        let tx = conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE shared_directory_roots SET accessible = ?3
-             WHERE path_id = (SELECT id FROM local_paths WHERE platform = ?1 AND native_path = ?2)
-               AND enabled = 1 AND deleted_at_s IS NULL AND accessible != ?3",
-            params![
-                NativePath::platform(),
-                native.storage_bytes(),
-                i64::from(accessible)
-            ],
-        )?;
-        let removed = if accessible {
-            0
-        } else {
-            tx.execute(
-                "UPDATE shared_file_memberships SET removed_at_s = ?3
-                 WHERE root_id = (
-                     SELECT shared_directory_roots.id FROM shared_directory_roots
-                     JOIN local_paths ON local_paths.id = shared_directory_roots.path_id
-                     WHERE local_paths.platform = ?1 AND local_paths.native_path = ?2
-                       AND shared_directory_roots.enabled = 1 AND shared_directory_roots.deleted_at_s IS NULL
-                 ) AND removed_at_s IS NULL",
-                params![NativePath::platform(), native.storage_bytes(), unix_s()],
-            )?
-        };
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut any_changed = false;
+        let removed_at = unix_s();
+        for root in roots {
+            let native_path = NativePath::from(root.as_ref()).storage_bytes();
+            let root_id = tx
+                .query_row(
+                    "SELECT r.id FROM shared_directory_roots r
+                     JOIN local_paths p ON p.id=r.path_id
+                     WHERE p.platform=?1 AND p.native_path=?2 AND r.enabled=1 AND r.deleted_at_s IS NULL",
+                    params![NativePath::platform(), native_path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(root_id) = root_id {
+                any_changed |= set_root_accessibility(&tx, root_id, accessible, removed_at)?;
+            }
+        }
         tx.commit()?;
-        Ok(changed != 0 || removed != 0)
+        Ok(any_changed)
+    }
+
+    /// Withdraw unsuccessful scans only while both root revisions remain current.
+    pub fn withdraw_failed_root_scans(
+        &self,
+        roots: impl IntoIterator<Item = (PathBuf, MetadataRootScanWatermark)>,
+    ) -> Result<bool> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut any_changed = false;
+        let removed_at = unix_s();
+        for (root, watermark) in roots {
+            self.ensure_shared_ignore_rules_revision(watermark.ignore_rules_revision)?;
+            let native_path = NativePath::from(root.as_path()).storage_bytes();
+            let still_current = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM shared_directory_roots r
+                     JOIN local_paths p ON p.id=r.path_id
+                     WHERE r.id=?1 AND r.scan_revision=?2 AND r.admission_revision=?3
+                       AND p.platform=?4 AND p.native_path=?5
+                       AND r.enabled=1 AND r.deleted_at_s IS NULL
+                 )",
+                params![
+                    watermark.root_id,
+                    watermark.scan_revision,
+                    watermark.admission_revision,
+                    NativePath::platform(),
+                    native_path
+                ],
+                |row| row.get(0),
+            )?;
+            // A replacement root, successful scan or verified path admission
+            // can supersede an earlier failed walk.
+            if still_current {
+                any_changed |= set_root_accessibility(&tx, watermark.root_id, false, removed_at)?;
+            }
+        }
+        tx.commit()?;
+        Ok(any_changed)
     }
 
     /// Count distinct complete files eligible by persisted root membership.

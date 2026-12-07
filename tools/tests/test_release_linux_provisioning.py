@@ -158,26 +158,37 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
             self.assertIn("${{ matrix.os == 'windows' && matrix.arch == 'x64' && '--render-webui' || '' }}", smoke["run"])
             self.assertNotIn("continue-on-error", smoke)
 
-    def test_image_evidence_assembly_uses_the_producer_checkout(self):
+    def test_image_build_validation_and_evidence_use_the_pinned_oci_builder(self):
         steps = self.workflow["jobs"]["assemble-candidate"]["steps"]
         assemble = next(step for step in steps if "assemble-emulebb-rust-image-evidence-ci" in step.get("run", ""))
         producer = next(step for step in steps if step.get("with", {}).get("path") == assemble["working-directory"])
         validator = next(step for step in steps if step.get("with", {}).get("path") == "emulebb-build")
         self.assertLess(steps.index(producer), steps.index(assemble))
         self.assertEqual(producer["with"]["repository"], "emulebb/emulebb-build")
-        self.assertEqual(producer["with"]["ref"], "${{ env.EMULEBB_BUILD_REF }}")
+        self.assertEqual(producer["with"]["ref"], "${{ env.EMULEBB_OCI_BUILD_REF }}")
         self.assertEqual(validator["with"]["ref"], "${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}")
+        self.assertRegex(self.workflow["env"]["EMULEBB_OCI_BUILD_REF"], r"^[0-9a-f]{40}$")
+        for job, command in (("image-candidate", "package-emulebb-rust-image-ci"),
+                             ("image-native-validation", "validate-emulebb-rust-image-ci")):
+            with self.subTest(job=job):
+                steps = self.workflow["jobs"][job]["steps"]
+                step = next(item for item in steps if command in item.get("run", ""))
+                owner = next(item for item in steps if item.get("with", {}).get("path") == step["working-directory"])
+                self.assertEqual(owner["with"]["ref"], producer["with"]["ref"])
+                self.assertLess(steps.index(owner), steps.index(step))
+                if job == "image-candidate":
+                    self.assertIn('--package-builder-sha "$EMULEBB_BUILD_REF"', step["run"])
 
     def test_candidate_readers_verify_tool_data_from_the_pinned_producer(self):
         for name in ("assemble-candidate", "publish-image", "publish-native"):
             steps = self.workflow["jobs"][name]["steps"]
-            producer = next(step for step in steps if step.get("with", {}).get("path") == "emulebb-image-build")
+            producer = next(step for step in steps if step.get("with", {}).get("path") == "emulebb-native-build")
             self.assertEqual(producer["with"]["ref"], "${{ env.EMULEBB_BUILD_REF }}")
             readers = [step for step in steps if "--build-repo " in step.get("run", "")]
             self.assertTrue(readers)
             for reader in readers:
                 self.assertLess(steps.index(producer), steps.index(reader))
-                self.assertIn("--producer-build-repo emulebb-image-build", reader["run"])
+                self.assertIn("--producer-build-repo emulebb-native-build", reader["run"])
 
     def test_musl_and_image_consumers_select_mirrors_without_changing_runtime_base(self):
         for job, command in (("musl-package", "package-emulebb-rust-linux-ci"),

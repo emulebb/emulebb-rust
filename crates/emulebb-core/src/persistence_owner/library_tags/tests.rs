@@ -170,15 +170,19 @@ async fn tag_batch_preserves_order_and_continues_after_a_failed_sql_item() {
             .collect::<Vec<_>>(),
         hashes.iter().map(String::as_str).collect::<Vec<_>>()
     );
-    assert_eq!(
-        items.iter().map(|item| item.change).collect::<Vec<_>>(),
+    assert!(matches!(
+        items
+            .iter()
+            .map(|item| &item.change)
+            .collect::<Vec<_>>()
+            .as_slice(),
         [
             LibraryTagChange::Changed,
-            LibraryTagChange::StorageFailed,
+            LibraryTagChange::Failed(PersistenceError::Storage(_)),
             LibraryTagChange::NotFound,
             LibraryTagChange::Changed,
         ]
-    );
+    ));
     assert_eq!(
         store
             .library_file_tags_page(&hashes[0], None, 1)

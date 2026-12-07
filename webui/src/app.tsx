@@ -1,6 +1,7 @@
 import { LibraryView } from "./libraryFiles";
 import type { ComponentChildren } from "preact";
 import { AppIdentity } from "./AppIdentity";
+import { useSearchDownloads } from "./searchDownloads";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { type Appearance } from "./appearance";
 import {
@@ -37,6 +38,7 @@ import {
   NetworkStatus,
   Page,
   RestClient,
+  RestError,
   RuntimeDiagnostics,
   SearchItem,
   SearchResult,
@@ -80,7 +82,7 @@ import {
 import { UpdateWarning } from "./components";
 import "@tabler/core/dist/css/tabler.min.css";
 import "./styles.css";
-import { SettingsView } from "./settings";
+import { SettingsView, type SettingsStatusCard } from "./settings";
 import { useRefreshRead } from "./useRefreshRead";
 
 const API_KEY_STORAGE = "emulebb.webui.apiKey";
@@ -106,6 +108,7 @@ const settingsSectionTabs: Record<string, Tab> = {
   servers: "servers",
   kad: "kad",
   diagnostics: "diagnostics",
+  storage: "diagnostics",
   logs: "logs",
   network: "network",
   nat: "settings",
@@ -219,8 +222,11 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [natStatus, setNatStatus] = useState<NatStatus | null>(null);
   const [ipFilterStatus, setIpFilterStatus] = useState<IpFilterStatus | null>(null);
   const [vpnGuardStatus, setVpnGuardStatus] = useState<VpnGuardStatus | null>(null);
+  const [settingsStatusErrors, setSettingsStatusErrors] = useState<Partial<Record<SettingsStatusCard, string>>>({});
+  const settingsStatusRevision = useRef({ network: 0, nat: 0, vpnGuard: 0, ipFilter: 0 });
   const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
   const [settingsSurface, setSettingsSurface] = useState<SettingsSurface | null>(null);
+  const [settingsReadError, setSettingsReadError] = useState("");
   const [settingsSectionTarget, setSettingsSectionTarget] = useState<string | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
   const [friends, setFriends] = useState<Friend[]>([]);
@@ -231,7 +237,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [searches, setSearches] = useState<SearchItem[]>([]);
   const [selectedSearch, setSelectedSearch] = useState<SearchItem | null>(null);
   const [searchPage, setSearchPage] = useState<{ searchId: string; cursor: string | null }>({ searchId: "", cursor: null });
-  const [searchResults, setSearchResults] = useState<{ key: string; page: CursorPage<SearchResult> } | null>(null);
+  const [searchResults, setSearchResults] = useState<{ searchId: string; key: string; page: CursorPage<SearchResult> } | null>(null);
   const [searchError, setSearchError] = useState<{ key: string; message: string } | null>(null);
   const [searchSessionsError, setSearchSessionsError] = useState("");
   const [searchSessionCursor, setSearchSessionCursor] = useState<string | null>(null);
@@ -253,37 +259,8 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [refreshGeneration, setRefreshGeneration] = useState(0);
   const [eventStreamStatus, setEventStreamStatus] = useState<EventStreamStatus>(pollingEventStreamStatus);
   const session = useRef(new AbortController());
-  const downloadRequests = useRef(new Map<string, string | symbol>());
-  const [downloadStatus, setDownloadStatus] = useState<ReadonlyMap<string, string | symbol>>(downloadRequests.current);
-
-  const updateDownloadStatus = useCallback((hash: string, status?: string | symbol) => {
-    const next = new Map(downloadRequests.current);
-    if (status === undefined) next.delete(hash);
-    else next.set(hash, status);
-    downloadRequests.current = next;
-    setDownloadStatus(next);
-  }, []);
-
-  const queueSearchDownload = useCallback(async (
-    hash: string, create: (signal: AbortSignal) => Promise<DownloadSummary>
-  ) => {
-    const key = hash.toLowerCase();
-    if (downloadRequests.current.has(key)) throw new OperationCancelledError();
-    const pending = Symbol();
-    const signal = session.current.signal;
-    updateDownloadStatus(key, pending);
-    try {
-      const job = await create(signal);
-      if (!signal.aborted) updateDownloadStatus(key, job.id);
-    } finally {
-      if (downloadRequests.current.get(key) === pending) updateDownloadStatus(key);
-    }
-  }, [updateDownloadStatus]);
-
-  const forgetDownload = useCallback((job: DownloadSummary) => {
-    const key = job.hash.toLowerCase();
-    if (downloadRequests.current.get(key) === job.id) updateDownloadStatus(key);
-  }, [updateDownloadStatus]);
+  const sessionSignal = session.current.signal;
+  const searchDownloads = useSearchDownloads();
 
   const resetProtectedState = useCallback(() => {
     setSnapshot(null);
@@ -297,8 +274,10 @@ export function App({ appearance }: { appearance: Appearance }) {
     setNatStatus(null);
     setIpFilterStatus(null);
     setVpnGuardStatus(null);
+    setSettingsStatusErrors({});
     setSettings(null);
     setSettingsSurface(null);
+    setSettingsReadError("");
     setCategories([]);
     setFriends([]);
     setLibraryScan(null);
@@ -331,6 +310,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   }, []);
 
   const navigateToTab = useCallback((nextTab: Tab) => {
+    setSettingsSectionTarget(null);
     navigate({ tab: nextTab, mobile: route.mobile });
   }, [navigate, route.mobile]);
 
@@ -341,6 +321,7 @@ export function App({ appearance }: { appearance: Appearance }) {
 
   useEffect(() => {
     const syncRoute = () => {
+      setSettingsSectionTarget(null);
       setMobileMenuExpanded(false);
       setAppearanceOpen(false);
       setSupportingReadError("");
@@ -517,33 +498,26 @@ export function App({ appearance }: { appearance: Appearance }) {
     };
   }, [tab, refreshGeneration, authState]);
 
+  const readsSettings = tab === "settings" || tab === "network";
   useEffect(() => {
-    if (authState !== "authenticated" || !["settings", "network"].includes(tab)) {
+    if (authState !== "authenticated" || sessionSignal.aborted || !readsSettings) {
       return;
     }
     let cancelled = false;
     const loadSettings = async () => {
       try {
-        const [nextSettings, nextNetworkStatus, nextNatStatus, nextIpFilterStatus, nextVpnGuardStatus, nextSettingsSurface] = await Promise.all([
-          client.getSettings(),
-          client.get<NetworkStatus>("network"),
-          client.get<NatStatus>("nat"),
-          client.get<IpFilterStatus>("ip-filter"),
-          client.get<VpnGuardStatus>("vpn-guard"),
-          client.get<SettingsSurface>("settings/surface")
+        const [nextSettings, nextSettingsSurface] = await Promise.all([
+          client.getSettings(sessionSignal),
+          client.get<SettingsSurface>("settings/surface", sessionSignal)
         ]);
-        if (!cancelled) {
-          setSupportingReadError("");
+        if (!cancelled && !sessionSignal.aborted) {
+          setSettingsReadError("");
           setSettings(nextSettings);
-          setNetworkStatus(nextNetworkStatus);
-          setNatStatus(nextNatStatus);
-          setIpFilterStatus(nextIpFilterStatus);
-          setVpnGuardStatus(nextVpnGuardStatus);
           setSettingsSurface(nextSettingsSurface);
         }
       } catch (caught) {
-        if (!cancelled) {
-          setSupportingReadError(errorMessage(caught));
+        if (!cancelled && !sessionSignal.aborted) {
+          setSettingsReadError(errorMessage(caught));
         }
       }
     };
@@ -551,7 +525,29 @@ export function App({ appearance }: { appearance: Appearance }) {
     return () => {
       cancelled = true;
     };
-  }, [tab, authState]);
+  }, [readsSettings, authState, sessionSignal]);
+
+  useEffect(() => {
+    if (authState !== "authenticated" || sessionSignal.aborted || tab !== "settings") return;
+    let cancelled = false;
+    const readStatus = async <T,>(card: SettingsStatusCard, path: string, publish: (value: T) => void) => {
+      const revision = settingsStatusRevision.current[card];
+      const isCurrent = () => !cancelled && !sessionSignal.aborted && settingsStatusRevision.current[card] === revision;
+      try {
+        const status = await client.get<T>(path, sessionSignal);
+        if (!isCurrent()) return;
+        publish(status);
+        setSettingsStatusErrors((current) => ({ ...current, [card]: "" }));
+      } catch (caught) {
+        if (isCurrent()) setSettingsStatusErrors((current) => ({ ...current, [card]: errorMessage(caught) }));
+      }
+    };
+    void readStatus<NetworkStatus>("network", "network", setNetworkStatus);
+    void readStatus<NatStatus>("nat", "nat", setNatStatus);
+    void readStatus<VpnGuardStatus>("vpnGuard", "vpn-guard", setVpnGuardStatus);
+    void readStatus<IpFilterStatus>("ipFilter", "ip-filter", setIpFilterStatus);
+    return () => { cancelled = true; };
+  }, [tab, authState, sessionSignal]);
 
   useEffect(() => {
     if (authState !== "authenticated" || tab !== "diagnostics") {
@@ -607,36 +603,49 @@ export function App({ appearance }: { appearance: Appearance }) {
     };
   }, [tab, refreshGeneration, authState]);
 
+  const forgetSearch = useCallback((searchId: string) => {
+    setSearches((current) => current.filter((search) => search.id !== searchId));
+    setSelectedSearch((current) => current?.id === searchId ? null : current);
+    setSearchResults((current) => current?.searchId === searchId ? null : current);
+  }, []);
+
   const readSearchSessions = useCallback(async (signal: AbortSignal) => {
     const query = new URLSearchParams({ limit: "100" });
     if (searchSessionCursor) query.set("cursor", searchSessionCursor);
     try {
       const collection = await client.getPage<SearchItem>(`searches?${query}`, signal);
-      if (signal.aborted) return;
+      if (signal.aborted || sessionSignal.aborted) return;
       setSearches(collection.data);
       setSearchSessionNextCursor(collection.meta.nextCursor);
       setSearchSessionsError("");
       if (needsRecentSearch && collection.data[0]) navigateToSearch(collection.data[0].id, true);
     } catch (caught) {
-      if (!signal.aborted) setSearchSessionsError(errorMessage(caught));
+      if (!signal.aborted && !sessionSignal.aborted) setSearchSessionsError(errorMessage(caught));
     }
-  }, [needsRecentSearch, searchSessionCursor, navigateToSearch]);
+  }, [needsRecentSearch, searchSessionCursor, navigateToSearch, sessionSignal]);
 
   const readSearchResults = useCallback(async (signal: AbortSignal) => {
-    if (!route.searchId) return;
-    const path = `searches/${route.searchId}`;
+    const searchId = route.searchId;
+    if (!searchId) return;
+    const path = `searches/${searchId}`;
     const query = new URLSearchParams({ limit: String(SEARCH_RESULT_PAGE_SIZE), sort: searchSort, order: searchOrder });
     if (selectedSearchCursor) query.set("cursor", selectedSearchCursor);
     const [search, results] = await Promise.allSettled([
       client.get<SearchItem>(path, signal),
       client.getPage<SearchResult>(`${path}/results?${query}`, signal)
     ]);
-    if (signal.aborted) return;
+    if (signal.aborted || sessionSignal.aborted) return;
+    if (search.status === "rejected" && search.reason instanceof RestError && search.reason.status === 404) {
+      // WHY: the header owns session existence even if the parallel page read succeeded.
+      forgetSearch(searchId);
+      setSearchError({ key: searchResultKey, message: errorMessage(search.reason) });
+      return;
+    }
     if (search.status === "fulfilled") setSelectedSearch(search.value);
-    if (results.status === "fulfilled") setSearchResults({ key: searchResultKey, page: results.value });
+    if (results.status === "fulfilled") setSearchResults({ searchId, key: searchResultKey, page: results.value });
     const failure = [search, results].find((result) => result.status === "rejected");
     setSearchError(failure ? { key: searchResultKey, message: errorMessage(failure.reason) } : null);
-  }, [route.searchId, searchSort, searchOrder, selectedSearchCursor, searchResultKey]);
+  }, [route.searchId, searchSort, searchOrder, selectedSearchCursor, searchResultKey, sessionSignal, forgetSearch]);
 
   const searchActive = authState === "authenticated" && tab === "search";
   useRefreshRead(searchActive ? readSearchSessions : null, refreshGeneration);
@@ -729,8 +738,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const resetSession = () => {
     session.current.abort();
     session.current = new AbortController();
-    downloadRequests.current = new Map();
-    setDownloadStatus(downloadRequests.current);
+    searchDownloads.reset();
     setAuthState("checking");
     resetProtectedState();
   };
@@ -780,6 +788,28 @@ export function App({ appearance }: { appearance: Appearance }) {
     }
   };
 
+  const runStatusAction = <T,>(
+    card: SettingsStatusCard, path: string, publish: (value: T) => void, success: string
+  ) => {
+    if (sessionSignal.aborted) return;
+    const revision = ++settingsStatusRevision.current[card];
+    const isCurrent = () => !sessionSignal.aborted && settingsStatusRevision.current[card] === revision;
+    void run(async () => {
+      let status: T;
+      try {
+        status = await client.post<T>(path, undefined, sessionSignal);
+      } catch (caught) {
+        if (!isCurrent()) throw new OperationCancelledError();
+        throw caught;
+      }
+      if (!isCurrent()) throw new OperationCancelledError();
+      // WHY: A tab re-entry may have started a status read while this action was pending.
+      ++settingsStatusRevision.current[card];
+      publish(status);
+      setSettingsStatusErrors((current) => ({ ...current, [card]: "" }));
+    }, success, { refresh: false });
+  };
+
   const stats: Partial<Stats> = snapshot?.status?.stats ?? {};
   const transfers = downloadPreview;
   const kad: KadStatus = snapshot?.kad ?? {};
@@ -813,7 +843,6 @@ export function App({ appearance }: { appearance: Appearance }) {
     return () => { document.title = original; };
   }, [authState, route.mobile, Boolean(snapshot), downloadRate, uploadRate]);
   const kadStatus = kad.connected ? "Connected" : kad.running ? "Starting" : "Stopped";
-  const sessionSignal = session.current.signal;
 
   const tabs: { tab: Tab; label: string; icon: ComponentChildren; value?: string; state?: TabStatus }[] = [
     { tab: "overview", label: "Dashboard", icon: <Activity size={16} /> },
@@ -837,8 +866,8 @@ export function App({ appearance }: { appearance: Appearance }) {
     selectedSearch,
     resultPage: searchResults?.key === searchResultKey ? searchResults.page : null,
     readError: (searchError?.key === searchResultKey ? searchError.message : "") || searchSessionsError,
-    downloadStatus,
-    queueDownload: queueSearchDownload,
+    pendingDownloads: searchDownloads.pending,
+    queueDownload: (key, create) => searchDownloads.queue(key, sessionSignal, create),
     resultCursor: selectedSearchCursor,
     sessionCursor: searchSessionCursor,
     sessionNextCursor: searchSessionNextCursor,
@@ -865,26 +894,25 @@ export function App({ appearance }: { appearance: Appearance }) {
       setSearchPage({ searchId: search.id, cursor: null });
       navigateToSearch(search.id);
     },
-    onSearchDeleted: () => {
-      setSelectedSearch(null);
-      setSearchResults(null);
-      setSearchPage({ searchId: "", cursor: null });
-      navigateToTab("search");
+    onSearchDeleted: (searchId) => {
+      if (sessionSignal.aborted) return;
+      forgetSearch(searchId);
+      setSearchPage((current) => current.searchId === searchId ? { searchId: "", cursor: null } : current);
+      const current = routeFromPathname(window.location.pathname);
+      if (current?.tab === "search" && current.searchId === searchId) {
+        navigate({ tab: "search", mobile: current.mobile });
+      }
+      refresh();
     },
     onSearchesCleared: () => {
-      setSearches([]);
+      if (sessionSignal.aborted) return;
+      // WHY: the clear receipt contains no IDs. Re-read to keep sessions created after the clear.
       setSearchSessionCursor(null);
       setSearchSessionNextCursor(null);
-      setSearchResults(null);
-      setSelectedSearch(null);
-      setSearchPage({ searchId: "", cursor: null });
-      navigateToTab("search");
+      refresh();
     }
   };
-  const downloadsProps = {
-    categories, client, run, refreshGeneration,
-    onDownloadRemoved: (job: DownloadSummary) => { if (!sessionSignal.aborted) forgetDownload(job); }
-  };
+  const downloadsProps = { categories, client, run, refreshGeneration };
   const authForm = (
     <section class="auth-card card" aria-labelledby="auth-title">
       <div class="card-body">
@@ -979,7 +1007,7 @@ export function App({ appearance }: { appearance: Appearance }) {
               <span><UploadCloud size={15} aria-hidden="true" /><span class="visually-hidden">Upload rate </span>{uploadRate}</span>
             </div>}
             {authState === "authenticated" && <UpdateWarning message={
-              refreshError || (showsLibraryScan ? libraryScanError : "") || supportingReadError
+              refreshError || (showsLibraryScan ? libraryScanError : "") || (tab === "network" ? settingsReadError : "") || supportingReadError
             } />}
             <div class="appearance-control" ref={appearanceControl}>
               <button type="button" class="header-icon" ref={appearanceButton} aria-label="Appearance" title="Appearance"
@@ -1070,17 +1098,25 @@ export function App({ appearance }: { appearance: Appearance }) {
                 natStatus={natStatus}
                 ipFilterStatus={ipFilterStatus}
                 vpnGuardStatus={vpnGuardStatus}
+                editorReadError={settingsReadError}
+                statusReadErrors={settingsStatusErrors}
+                refreshNat={() => runStatusAction<NatStatus>("nat", "nat/operations/refresh", setNatStatus, "NAT refresh completed")}
+                probeVpnGuard={() => runStatusAction<VpnGuardStatus>("vpnGuard", "vpn-guard/operations/probe", setVpnGuardStatus, "VPN Guard probe completed")}
+                reloadIpFilter={() => runStatusAction<IpFilterStatus>("ipFilter", "ip-filter/operations/reload", setIpFilterStatus, "IP filter reloaded")}
                 focusedSection={settingsSectionTarget}
                 client={client}
                 run={run}
-                onSettingsSaved={(nextSettings) => setSettings(nextSettings)}
+                sessionSignal={sessionSignal}
+                onSettingsSaved={(nextSettings) => {
+                  if (!sessionSignal.aborted) setSettings(nextSettings);
+                }}
                 openSection={(name) => {
-                  setSettingsSectionTarget(name);
                   navigateToTab(settingsSectionTabs[name] ?? "settings");
+                  setSettingsSectionTarget(name);
                 }}
               />
             )}
-            {tab === "diagnostics" && <DiagnosticsView app={appInfo} capabilities={capabilities} runtimeDiagnostics={runtimeDiagnostics} eventStreamStatus={eventStreamStatus} client={client} run={run} />}
+            {tab === "diagnostics" && <DiagnosticsView app={appInfo} capabilities={capabilities} runtimeDiagnostics={runtimeDiagnostics} eventStreamStatus={eventStreamStatus} client={client} run={run} focusStorage={settingsSectionTarget === "storage"} />}
                 {tab === "logs" && <LogsView logs={logs} client={client} run={run} />}
               </>
             )}

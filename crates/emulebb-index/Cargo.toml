@@ -13,9 +13,12 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 binrw.workspace = true
-chrono.workspace = true
+time = { workspace = true, features = ["serde-well-known"] }
 emulebb-metadata = { path = "../emulebb-metadata" }
 emulebb-kad-proto = { path = "../emulebb-kad-proto" }
 rusqlite.workspace = true
 serde.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,12 +1,21 @@
 //! Owned, single-root reconciliation after native watcher loss.
 use super::*;
+use crate::shared_dir_monitor::{RootIoRequest, RootIoResult, run_root_io};
 use emulebb_ed2k::ed2k_transfer::{NativeDirectoryScanIdentity, native_directory_scan_identity};
 use tokio::sync::oneshot;
 
 pub(super) struct WatchRecovery {
     id: i64,
     path: PathBuf,
+    rejoin: Option<WatchRejoin>,
     settled: oneshot::Sender<Result<()>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WatchRejoin {
+    pub(crate) completion: (i64, i64),
+    pub(crate) directory: NativeDirectoryScanIdentity,
+    pub(crate) health_epoch: u64,
 }
 
 /// Queue one owned recovery behind existing reload work. The receipt may be
@@ -15,6 +24,7 @@ pub(crate) fn queue_watch_recovery(
     core: &EmulebbCore,
     root_id: i64,
     path: PathBuf,
+    rejoin: Option<WatchRejoin>,
 ) -> Result<Option<oneshot::Receiver<Result<()>>>> {
     anyhow::ensure!(root_id > 0, "watch recovery requires an active root ID");
     let mut state = core.shared_reload_control.state.lock().unwrap();
@@ -30,6 +40,7 @@ pub(crate) fn queue_watch_recovery(
     state.recovery = Some(WatchRecovery {
         id: root_id,
         path,
+        rejoin,
         settled,
     });
     start_reload_worker(core, &mut state);
@@ -49,10 +60,13 @@ impl WatchRecovery {
                 ..Default::default()
             };
         });
-        let result = run_watch_recovery(core, self.id, self.path).await;
+        let result = run_watch_recovery(core, self.id, self.path, self.rejoin).await;
         record_reload_progress(core, |progress| {
-            progress.phase = if result.is_ok() { "idle" } else { "failed" }.into();
-            progress.error_code = result.is_err().then(|| "SCAN_FAILED".into());
+            let failed = result
+                .as_ref()
+                .is_err_and(|error| !error.is::<SharedIgnorePolicyChanged>());
+            progress.phase = if failed { "failed" } else { "idle" }.into();
+            progress.error_code = failed.then(|| "SCAN_FAILED".into());
             finish_reload_progress(progress);
         });
         if let Err(error) = &result {
@@ -62,7 +76,12 @@ impl WatchRecovery {
     }
 }
 
-async fn run_watch_recovery(core: &EmulebbCore, id: i64, path: PathBuf) -> Result<()> {
+async fn run_watch_recovery(
+    core: &EmulebbCore,
+    id: i64,
+    path: PathBuf,
+    rejoin: Option<WatchRejoin>,
+) -> Result<()> {
     anyhow::ensure!(
         core.lifecycle_state_name() == "running",
         "daemon is closing"
@@ -70,9 +89,21 @@ async fn run_watch_recovery(core: &EmulebbCore, id: i64, path: PathBuf) -> Resul
     let metadata = core.metadata_store.clone();
     let walk_path = path.clone();
     let policy = load_shared_file_ignore_policy(core)?;
+    let revision = policy.revision();
     let (watermark, identity, files, skipped) = tokio::task::spawn_blocking(move || {
         let watermark = metadata.watched_root_recovery_watermark(id, &walk_path)?;
+        anyhow::ensure!(
+            watermark.ignore_rules_revision() == revision,
+            SharedIgnorePolicyChanged
+        );
         let identity = watched_root_identity(&walk_path)?;
+        if let Some(rejoin) = rejoin {
+            anyhow::ensure!(
+                identity == rejoin.directory
+                    && metadata.shared_root_scan_completion(&walk_path)? == Some(rejoin.completion),
+                "watched-root rejoin observation changed before recovery"
+            );
+        }
         let mut files = Vec::new();
         let skipped =
             collect_shared_directory_files_with_policy(&walk_path, &mut files, &policy, true)?;
@@ -88,6 +119,7 @@ async fn run_watch_recovery(core: &EmulebbCore, id: i64, path: PathBuf) -> Resul
         Ok::<_, anyhow::Error>((watermark, identity, files, skipped))
     })
     .await??;
+    check_scan_ignore_policy(core, revision)?;
     record_reload_progress(core, |progress| {
         progress.phase = "planning".into();
         progress.scanned_count = files.len();
@@ -115,7 +147,7 @@ async fn run_watch_recovery(core: &EmulebbCore, id: i64, path: PathBuf) -> Resul
         );
     });
     anyhow::ensure!(
-        hash_reload_targets(core, plan.to_hash).await,
+        hash_reload_targets(core, plan.to_hash, revision).await?,
         "watched-root payload verification was incomplete"
     );
     anyhow::ensure!(
@@ -123,14 +155,30 @@ async fn run_watch_recovery(core: &EmulebbCore, id: i64, path: PathBuf) -> Resul
         "daemon is closing"
     );
 
+    // A native identity probe can block on an unavailable mount. Only
+    // fence the transaction, and reject observations from an older epoch.
+    let epoch = core.ed2k_transfers.root_observation_epoch().await;
+    let RootIoResult::DirectoryIdentity(observed) =
+        run_root_io(core, RootIoRequest::DirectoryIdentity(path.clone())).await?
+    else {
+        unreachable!()
+    };
+    anyhow::ensure!(
+        observed.context("watched-root identity unavailable")? == identity,
+        "watched-root directory changed during recovery"
+    );
+    anyhow::ensure!(
+        core.lifecycle_state_name() == "running",
+        "daemon is closing"
+    );
+    let mutation = core
+        .ed2k_transfers
+        .begin_observed_root_mutation(epoch)
+        .await?
+        .context("root state changed during watched-root identity probe")?;
     let metadata = core.metadata_store.clone();
-    let mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
     let changed = tokio::task::spawn_blocking(move || {
         let _mutation = mutation;
-        anyhow::ensure!(
-            watched_root_identity(&path)? == identity,
-            "watched-root directory changed during recovery"
-        );
         metadata.recover_watched_root_memberships(&path, &watermark, members)
     })
     .await??;

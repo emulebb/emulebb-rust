@@ -23,6 +23,12 @@ pub struct FriendWriteTiming {
     pub execution: std::time::Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataCategoryDeletion {
+    pub deleted: bool,
+    pub affected_downloads: bool,
+}
+
 pub(crate) fn seed_host_storage_defaults(
     tx: &rusqlite::Transaction<'_>,
     storage: &crate::InitialProfileStorage,
@@ -174,8 +180,9 @@ impl super::MetadataStore {
         Ok(changed != 0)
     }
 
-    /// Clear only assignments to this category and delete it atomically.
-    pub fn delete_category(&self, id: i64, incoming: &Path) -> Result<bool> {
+    /// Delete the category and clear its assignments atomically. Report whether
+    /// the deletion changed a visible download's category.
+    pub fn delete_category(&self, id: i64, incoming: &Path) -> Result<MetadataCategoryDeletion> {
         ensure!(id > 0, "invalid category ID");
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -186,6 +193,14 @@ impl super::MetadataStore {
                 |row| row.get(0),
             )
             .optional()?;
+        let affected_downloads: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM download_jobs INDEXED BY download_jobs_category_page_idx
+                WHERE category_id=?1 AND removed_at_s IS NULL
+             )",
+            [id],
+            |row| row.get(0),
+        )?;
         tx.execute(
             "UPDATE download_jobs SET category_id=NULL WHERE category_id=?1",
             [id],
@@ -195,7 +210,11 @@ impl super::MetadataStore {
             sync_category_roots(&tx, incoming)?;
         }
         tx.commit()?;
-        Ok(changed != 0)
+        let deleted = changed != 0;
+        Ok(MetadataCategoryDeletion {
+            deleted,
+            affected_downloads: deleted && affected_downloads,
+        })
     }
 
     /// Traverse one root's membership keys without collecting the affected library.
@@ -605,10 +624,23 @@ mod tests {
             .create_category("Samples", None, None, "Synthetic", Path::new("incoming"))
             .unwrap();
         assert_eq!(store.load_categories().unwrap()[0], category);
-        assert!(
+        assert_eq!(
             store
                 .delete_category(category.id, Path::new("incoming"))
-                .unwrap()
+                .unwrap(),
+            MetadataCategoryDeletion {
+                deleted: true,
+                affected_downloads: false,
+            }
+        );
+        assert_eq!(
+            store
+                .delete_category(category.id, Path::new("incoming"))
+                .unwrap(),
+            MetadataCategoryDeletion {
+                deleted: false,
+                affected_downloads: false,
+            }
         );
         assert!(store.load_categories().unwrap().is_empty());
 
@@ -787,10 +819,14 @@ mod tests {
         store
             .upsert_transfer_manifest(&test_transfer_manifest(&store, 2, Some(third.id)))
             .unwrap();
-        assert!(
+        assert_eq!(
             store
                 .delete_category(second.id, Path::new("incoming"))
-                .unwrap()
+                .unwrap(),
+            MetadataCategoryDeletion {
+                deleted: true,
+                affected_downloads: true,
+            }
         );
         assert_eq!(
             store
@@ -881,7 +917,7 @@ mod tests {
         let store = super::super::MetadataStore::open(&path).unwrap();
         let first = store.create_category("One", None, None, "", &root).unwrap();
         let second = store.create_category("Two", None, None, "", &root).unwrap();
-        assert!(store.delete_category(second.id, &root).unwrap());
+        assert!(store.delete_category(second.id, &root).unwrap().deleted);
         drop(store);
         let store = super::super::MetadataStore::open(&path).unwrap();
         let third = store
@@ -904,6 +940,7 @@ mod tests {
             store
                 .delete_category(category.id, Path::new("incoming"))
                 .unwrap()
+                .deleted
         );
         let stored = store
             .upsert_transfer_manifest_reconciled(&stale, Ok)

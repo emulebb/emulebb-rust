@@ -407,6 +407,7 @@ CREATE TABLE shared_directory_roots (
     scan_required INTEGER NOT NULL DEFAULT 0 CHECK(scan_required IN (0, 1)),
     watch_loss_revision INTEGER NOT NULL DEFAULT 0 CHECK(watch_loss_revision >= 0),
     scan_revision INTEGER NOT NULL DEFAULT 0 CHECK(scan_revision >= 0),
+    admission_revision INTEGER NOT NULL DEFAULT 0 CHECK(admission_revision >= 0),
     shareable INTEGER NOT NULL DEFAULT 1 CHECK(shareable IN (0, 1)),
     accessible INTEGER NOT NULL DEFAULT 1 CHECK(accessible IN (0, 1)),
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
@@ -452,6 +453,7 @@ CREATE TABLE shared_file_memberships (
     first_seen_at_s INTEGER NOT NULL CHECK(first_seen_at_s >= 0),
     last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0),
     removed_at_s INTEGER CHECK(removed_at_s IS NULL OR removed_at_s >= 0),
+    point_admission_revision INTEGER NOT NULL DEFAULT 0 CHECK(point_admission_revision >= 0),
     PRIMARY KEY(root_id, path_id),
     FOREIGN KEY(path_id, known_file_id) REFERENCES local_file_instances(path_id, known_file_id)
         ON UPDATE CASCADE ON DELETE CASCADE
@@ -722,6 +724,7 @@ CREATE TABLE download_delivery_exclusions (
     native_path BLOB NOT NULL,
     reservation_id TEXT NOT NULL UNIQUE CHECK(length(reservation_id)=36),
     originating_job_id INTEGER NOT NULL CHECK(originating_job_id > 0),
+    parent_identity BLOB NOT NULL CHECK(length(parent_identity) BETWEEN 1 AND 64),
     output_identity BLOB CHECK(output_identity IS NULL OR length(output_identity)<=64),
     secondary_identity BLOB CHECK(secondary_identity IS NULL OR length(secondary_identity)<=64),
     CHECK(secondary_identity IS NULL OR output_identity IS NOT NULL),
@@ -738,7 +741,7 @@ WHEN old.output_identity IS NOT NULL AND (new.output_identity IS NOT old.output_
 BEGIN SELECT RAISE(ABORT, 'delivery exclusion identity is immutable'); END;
 
 CREATE TRIGGER download_delivery_exclusion_origin_immutable
-BEFORE UPDATE OF originating_job_id,reservation_id,platform,native_path ON download_delivery_exclusions
+BEFORE UPDATE OF originating_job_id,reservation_id,platform,native_path,parent_identity ON download_delivery_exclusions
 BEGIN SELECT RAISE(ABORT, 'delivery exclusion authority is immutable'); END;
 
 CREATE TABLE download_delivery_attempts (
@@ -747,11 +750,13 @@ CREATE TABLE download_delivery_attempts (
     phase TEXT NOT NULL CHECK(phase IN ('prepared', 'staged', 'published')),
     target_path_id INTEGER NOT NULL REFERENCES local_paths(id),
     staging_path_id INTEGER NOT NULL REFERENCES local_paths(id),
+    destination_path_id INTEGER NOT NULL REFERENCES local_paths(id),
     staging_fingerprint BLOB,
     published_fingerprint BLOB,
     created_at_s INTEGER NOT NULL CHECK(created_at_s >= 0),
     updated_at_s INTEGER NOT NULL CHECK(updated_at_s >= 0),
     CHECK(target_path_id != staging_path_id),
+    CHECK(destination_path_id NOT IN (target_path_id, staging_path_id)),
     CHECK(
         (phase = 'prepared' AND staging_fingerprint IS NULL AND published_fingerprint IS NULL)
         OR (phase = 'staged' AND staging_fingerprint IS NOT NULL AND published_fingerprint IS NULL)
@@ -760,7 +765,7 @@ CREATE TABLE download_delivery_attempts (
 ) STRICT;
 
 CREATE TRIGGER download_delivery_attempt_authority_immutable
-BEFORE UPDATE OF job_id,attempt_id,target_path_id,staging_path_id ON download_delivery_attempts
+BEFORE UPDATE OF job_id,attempt_id,target_path_id,staging_path_id,destination_path_id ON download_delivery_attempts
 BEGIN SELECT RAISE(ABORT, 'delivery attempt authority is immutable'); END;
 
 CREATE INDEX download_delivery_attempts_phase_idx ON download_delivery_attempts(phase, job_id);
@@ -887,8 +892,18 @@ CREATE TABLE peer_credits (
     last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE upload_wait_observations (
+    user_hash BLOB PRIMARY KEY NOT NULL REFERENCES peer_credits(user_hash) ON DELETE CASCADE,
+    known_file_id INTEGER NOT NULL REFERENCES known_files(id) ON DELETE CASCADE,
+    secure_ident_public_key BLOB NOT NULL CHECK(length(secure_ident_public_key) BETWEEN 1 AND 80),
+    elapsed_wait_s INTEGER NOT NULL CHECK(elapsed_wait_s BETWEEN 0 AND 4294967295),
+    last_tcp_reask_at_s INTEGER NOT NULL CHECK(last_tcp_reask_at_s >= 0)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX upload_wait_observations_by_file ON upload_wait_observations(known_file_id);
+
 CREATE TABLE download_job_sources (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0),
     job_id INTEGER NOT NULL REFERENCES download_jobs(id) ON DELETE CASCADE,
     ip TEXT NOT NULL,
     tcp_port INTEGER NOT NULL CHECK(tcp_port BETWEEN 1 AND 65535),
@@ -896,6 +911,7 @@ CREATE TABLE download_job_sources (
     server_ip INTEGER CHECK(server_ip BETWEEN 1 AND 4294967295),
     server_port INTEGER CHECK(server_port BETWEEN 1 AND 65535),
     user_hash BLOB CHECK(user_hash IS NULL OR (length(user_hash) = 16 AND user_hash <> zeroblob(16))),
+    discovery_source INTEGER CHECK(discovery_source IS NULL OR discovery_source BETWEEN 1 AND 6),
     connect_options INTEGER CHECK(connect_options IS NULL OR connect_options BETWEEN 0 AND 255),
     file_comment TEXT NOT NULL DEFAULT '',
     file_rating INTEGER NOT NULL DEFAULT 0 CHECK(file_rating BETWEEN 0 AND 255),
@@ -920,6 +936,17 @@ CREATE UNIQUE INDEX download_job_sources_page_idx ON download_job_sources(job_id
 CREATE INDEX download_job_sources_comments_idx ON download_job_sources(job_id, id)
 WHERE file_comment<>'' OR file_rating>0;
 CREATE INDEX download_job_sources_user_idx ON download_job_sources(job_id, user_hash, id);
+
+CREATE TABLE download_job_hostname_hints (
+    job_id INTEGER NOT NULL REFERENCES download_jobs(id) ON DELETE CASCADE,
+    hostname TEXT NOT NULL CHECK(length(CAST(hostname AS BLOB)) BETWEEN 1 AND
+        (CASE WHEN substr(hostname,-1)='.' THEN 254 ELSE 253 END)
+        AND instr(hostname,char(0))=0 AND hostname NOT GLOB '*[^a-z0-9.-]*'),
+    tcp_port INTEGER NOT NULL CHECK(tcp_port BETWEEN 1 AND 65535),
+    user_hash BLOB CHECK(user_hash IS NULL OR (length(user_hash) = 16 AND user_hash <> zeroblob(16))),
+    connect_options INTEGER CHECK(connect_options IS NULL OR connect_options BETWEEN 0 AND 255),
+    PRIMARY KEY(job_id, hostname, tcp_port)
+) STRICT, WITHOUT ROWID;
 
 -- Validated peer status is separate from discovery hints. One packed data-part
 -- bitmap per source; generation/session/freshness are checked by readers.
@@ -1111,6 +1138,8 @@ CREATE TABLE content_claim_observations (
     UNIQUE(claim_id, fingerprint)
 ) STRICT;
 CREATE UNIQUE INDEX content_claim_observations_page_idx ON content_claim_observations(claim_id, id);
+CREATE INDEX content_claim_note_observations_page_idx ON content_claim_observations(claim_id, id)
+    WHERE origin = 'kad' AND publisher_id IS NOT NULL;
 
 CREATE TABLE search_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0),
@@ -1169,7 +1198,8 @@ CREATE TABLE search_results (
     media_length_seconds INTEGER NOT NULL CHECK(media_length_seconds BETWEEN 0 AND 4294967295),
     media_bitrate_kbps INTEGER NOT NULL CHECK(media_bitrate_kbps BETWEEN 0 AND 4294967295),
     media_codec TEXT NOT NULL,
-    rating INTEGER NOT NULL CHECK(rating BETWEEN 0 AND 5),
+    rating INTEGER CHECK(rating IS NULL OR rating BETWEEN 0 AND 5),
+    rating_sort_key INTEGER GENERATED ALWAYS AS (coalesce(rating,-1)) STORED NOT NULL,
     aich_root BLOB CHECK(aich_root IS NULL OR length(aich_root) = 20),
     complete INTEGER NOT NULL CHECK(complete IN (0, 1)),
     directory TEXT NOT NULL,
@@ -1200,6 +1230,18 @@ CREATE TABLE search_result_observations (
     FOREIGN KEY(session_id, claim_id) REFERENCES search_results(session_id, claim_id) ON DELETE CASCADE,
     FOREIGN KEY(claim_id, observation_id) REFERENCES content_claim_observations(claim_id, id)
 ) STRICT, WITHOUT ROWID;
+
+-- Point to one coherent source-count report within this result's membership.
+CREATE TABLE search_result_source_evidence (
+    session_id INTEGER NOT NULL,
+    claim_id INTEGER NOT NULL,
+    observation_id INTEGER NOT NULL,
+    PRIMARY KEY(session_id, claim_id),
+    FOREIGN KEY(session_id, claim_id, observation_id)
+        REFERENCES search_result_observations(session_id, claim_id, observation_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX search_result_source_evidence_observation_idx
+ON search_result_source_evidence(session_id, claim_id, observation_id);
 
 -- Reporter maxima permit incremental saturated totals without history scans.
 CREATE TABLE search_ed2k_reporter_maxima (
@@ -1259,10 +1301,13 @@ ON search_result_observations(claim_id, observation_id);
 CREATE INDEX categories_temp_path_id_idx ON categories(temp_path_id);
 CREATE INDEX categories_destination_path_id_idx ON categories(destination_path_id);
 CREATE INDEX download_jobs_temp_path_idx ON download_jobs(selected_temp_path_id);
+CREATE INDEX download_jobs_live_temp_path_idx ON download_jobs(selected_temp_path_id)
+WHERE selected_temp_path_id IS NOT NULL AND internal_storage_retired = 0;
 CREATE INDEX download_jobs_category_id_idx ON download_jobs(category_id);
 CREATE INDEX download_jobs_delivered_path_id_idx ON download_jobs(delivered_path_id);
 CREATE INDEX download_delivery_attempts_target_path_id_idx ON download_delivery_attempts(target_path_id);
 CREATE INDEX download_delivery_attempts_staging_path_id_idx ON download_delivery_attempts(staging_path_id);
+CREATE INDEX download_delivery_attempts_destination_path_id_idx ON download_delivery_attempts(destination_path_id);
 CREATE INDEX download_delivery_tombstones_original_path_id_idx ON download_delivery_tombstones(original_path_id);
 CREATE INDEX download_delivery_tombstones_tombstone_path_id_idx ON download_delivery_tombstones(tombstone_path_id);
 CREATE INDEX kad_keyword_publishes_known_file_id_idx ON kad_keyword_publishes(known_file_id);
@@ -1525,7 +1570,7 @@ CREATE INDEX search_results_sort_name_idx ON search_results(session_id,name,clai
 CREATE INDEX search_results_sort_size_sort_key_idx ON search_results(session_id,size_sort_key,claim_id);
 CREATE INDEX search_results_sort_source_count_idx ON search_results(session_id,source_count,claim_id);
 CREATE INDEX search_results_sort_complete_source_count_idx ON search_results(session_id,complete_source_count,claim_id);
-CREATE INDEX search_results_sort_rating_idx ON search_results(session_id,rating,claim_id);
+CREATE INDEX search_results_sort_rating_sort_key_idx ON search_results(session_id,rating_sort_key,claim_id);
 CREATE INDEX search_results_sort_file_type_idx ON search_results(session_id,file_type,claim_id);
 CREATE INDEX search_results_sort_media_artist_idx ON search_results(session_id,media_artist,claim_id);
 CREATE INDEX search_results_sort_media_album_idx ON search_results(session_id,media_album,claim_id);

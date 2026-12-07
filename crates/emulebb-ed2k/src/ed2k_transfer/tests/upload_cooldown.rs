@@ -28,6 +28,7 @@ const STANDARD_BUDGET: u64 = 100 * 1024;
 fn cooldown_config() -> Ed2kUploadQueueConfig {
     Ed2kUploadQueueConfig {
         base_slots: 1,
+        credit_system_enabled: true,
         elastic_percent: 0,
         upload_limit_bytes_per_sec: STANDARD_BUDGET,
         elastic_underfill_bytes_per_sec: 50 * 1024,

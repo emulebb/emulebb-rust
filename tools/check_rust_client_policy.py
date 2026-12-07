@@ -1032,7 +1032,7 @@ def check_workflow_job_timeouts(
         },
         "codeql.yml": {"change-scope": 5, "analyze": 30, "required-codeql": 5},
         "fuzz.yml": {"parser-fuzz": 30},
-        "nightly.yml": {"prepare": 10, "verify-source": 10},
+        "nightly.yml": {"prepare": 30, "verify-source": 10},
         "release.yml": {
             "prepare": 10,
             "verify-source": 15,
@@ -1150,7 +1150,7 @@ def check_scheduled_fuzz_ci(workflow_text: str | None = None) -> list[str]:
 
 
 def check_live_rest_openapi_ci(workflow_text: str | None = None) -> list[str]:
-    """Keep the live Rust response/OpenAPI gate attached to tested Linux bytes."""
+    """Keep live conformance and the Linux producer on the same immutable inputs."""
 
     workflow = ROOT / ".github" / "workflows" / "ci.yml"
     text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
@@ -1167,14 +1167,31 @@ def check_live_rest_openapi_ci(workflow_text: str | None = None) -> list[str]:
         for fragment, description in required.items()
         if fragment not in text
     ]
-    for repository in ("emulebb/emulebb-build-tests", "emulebb/emulebb-tooling"):
-        checkout = re.compile(
-            rf"repository:\s*{re.escape(repository)}\s+ref:\s*([0-9a-f]+)",
-            re.MULTILINE,
-        ).search(text)
-        if checkout is None or not action_ref_is_immutable(checkout.group(1)):
+    workflow_config = yaml.safe_load(text) or {}
+    live = workflow_config.get("jobs", {}).get("rest-openapi", {})
+    env = workflow_config.get("env", {})
+    inputs = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))["inputs"]
+    for name, variable in (
+        ("emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF"),
+        ("emulebb-tooling", "EMULEBB_TOOLING_REF"),
+    ):
+        repository = f"emulebb/{name}"
+        pin = env.get(variable)
+        if not isinstance(pin, str) or not action_ref_is_immutable(pin) or pin != inputs[name]:
+            errors.append(f".github/workflows/ci.yml {variable} must match the pinned CI toolchain input")
+        checkouts = [
+            step for step in live.get("steps", [])
+            if step.get("uses", "").startswith("actions/checkout@")
+            and step.get("with", {}).get("repository") == repository
+        ]
+        if (
+            len(checkouts) != 1
+            or checkouts[0]["with"].get("ref") != f"${{{{ env.{variable} }}}}"
+            or variable in live.get("env", {})
+            or variable in checkouts[0].get("env", {})
+        ):
             errors.append(
-                f".github/workflows/ci.yml must pin {repository} by full commit SHA"
+                f".github/workflows/ci.yml live conformance must use the shared {variable} for {repository}"
             )
     return errors
 
@@ -1383,7 +1400,8 @@ def check_nightly_coordination(
         'source_sha = git_output("rev-parse", "HEAD").lower()': (
             helper, "checked-out workflow revision selection",
         ),
-        "wait_for_source_checks(repository, source_sha)": (helper, "exact-source qualification"),
+        "wait_for_source_checks(repository, source_sha, timeout_seconds=SCHEDULED_CHECK_WAIT_SECONDS)": (
+            helper, "bounded scheduled exact-source qualification"),
         "except SourceChecksNotReady as error": (helper, "explicit source-not-ready handling"),
         '"skip_reason": skip_reason': (helper, "visible scheduled skip reason"),
         "def published_nightly_for_date(": (helper, "daily publication guard"),
@@ -1436,7 +1454,7 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
 
     requirements = {
         "image-candidate": {
-            "variant: [ubuntu, alpine]": "both container variant builds",
+            "variant: [debian, alpine]": "both container variant builds",
             "package-emulebb-rust-image-ci": "canonical provenance-bearing OCI production",
             "--control-rust-repo": "trusted OCI reader",
             "name: emulebb-rust-image-archive-": "separate exact OCI archive retention",
@@ -1452,9 +1470,9 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
             "--archives-dir": "actual OCI archive byte verification",
             "--harness-repo": "pinned OCI platform identity reader",
             "candidate_sha256:": "verified public candidate output",
-            "ubuntu_digest:": "verified Ubuntu digest output",
+            "debian_digest:": "verified Debian digest output",
             "alpine_digest:": "verified Alpine digest output",
-            "subject-digest: ${{ steps.published.outputs.ubuntu_digest }}": "Ubuntu digest attestation",
+            "subject-digest: ${{ steps.published.outputs.debian_digest }}": "Debian digest attestation",
             "subject-digest: ${{ steps.published.outputs.alpine_digest }}": "Alpine digest attestation",
             "push-to-registry: true": "registry provenance retention",
         },
@@ -1477,7 +1495,7 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
             "needs: [prepare, publish-image, publish-native]": "release-before-channel ordering",
             "inputs.channel == 'nightly'": "nightly-only channel gate",
             "release_publish.py promote-nightly": "bound-digest floating-channel promotion",
-            "needs.publish-image.outputs.ubuntu_digest": "verified Ubuntu channel input",
+            "needs.publish-image.outputs.debian_digest": "verified Debian channel input",
             "needs.publish-image.outputs.alpine_digest": "verified Alpine channel input",
         },
         "cleanup-nightlies": {
@@ -1540,23 +1558,27 @@ def check_release_image_security(
         )
         return "" if match is None else match.group("body")
 
+    oci_checkout = "ref: ${{ env.EMULEBB_OCI_BUILD_REF }}"
+    image_build = job_body("image-candidate")
+    if oci_checkout not in image_build or '--package-builder-sha "$EMULEBB_BUILD_REF"' not in image_build:
+        errors.append(".github/workflows/release.yml must bind the OCI producer and native package Builder separately")
     native = job_body("image-native-validation")
     required = {
-        "variant: [ubuntu, alpine]": "both image variants",
+        "variant: [debian, alpine]": "both image variants",
         "architecture: [amd64, arm64]": "both image CPUs",
         "architecture: amd64, runner: ubuntu-24.04}": "native AMD64 runner",
         "architecture: arm64, runner: ubuntu-24.04-arm}": "native ARM64 runner",
         "validate-emulebb-rust-image-ci": "pinned native SPDX JSON and high and critical vulnerability gate",
         "--architecture ${{ matrix.architecture }}": "explicit native CPU selection",
         "--control-rust-repo": "trusted OCI control code",
-        "ref: ${{ env.EMULEBB_BUILD_REF }}": "pinned security owner checkout",
+        oci_checkout: "pinned OCI security owner checkout",
         "name: emulebb-rust-image-native-proof-": "retained native image evidence",
     }
     errors.extend(f".github/workflows/release.yml image-native-validation is missing {description}"
                   for fragment, description in required.items() if fragment not in native)
     if "setup-qemu-action" in native:
         errors.append(".github/workflows/release.yml image-native-validation must not install CPU emulation")
-    build_ref = re.search(r"(?m)^  EMULEBB_BUILD_REF:\s*([^\s]+)\s*$", text)
+    build_ref = re.search(r"(?m)^  EMULEBB_OCI_BUILD_REF:\s*([^\s]+)\s*$", text)
     if build_ref is None or not action_ref_is_immutable(build_ref.group(1)):
         errors.append(".github/workflows/release.yml must pin the image security owner by full commit SHA")
     musl = job_body("musl-package")
@@ -1569,8 +1591,10 @@ def check_release_image_security(
         if fragment not in musl:
             errors.append(f".github/workflows/release.yml musl-package is missing {description}")
     assemble = job_body("assemble-candidate")
+    if oci_checkout not in assemble or "working-directory: emulebb-oci-build" not in assemble:
+        errors.append(".github/workflows/release.yml must assemble image evidence with the pinned OCI Builder")
     for fragment in ("assemble-emulebb-rust-image-evidence-ci",
-                     "pattern: emulebb-rust-image-native-proof-ubuntu-*",
+                     "pattern: emulebb-rust-image-native-proof-debian-*",
                      "pattern: emulebb-rust-image-native-proof-alpine-*"):
         if fragment not in assemble:
             errors.append(".github/workflows/release.yml must carry both native image security sets through candidate assembly")
@@ -1583,7 +1607,7 @@ def check_release_image_security(
     if min(positions) < 0 or not max(positions[:2]) < positions[2] < positions[3]:
         errors.append(".github/workflows/release.yml must checksum the final evidence and documentation before writing the candidate")
     for supplied, filename, pattern, label in (
-        (dockerfile_text, "Dockerfile", r"ghcr\.io/linuxserver/baseimage-ubuntu:resolute", "Ubuntu Resolute"),
+        (dockerfile_text, "Dockerfile", r"ghcr\.io/linuxserver/baseimage-debian:trixie", "Debian 13 (Trixie)"),
         (alpine_text, "Dockerfile.alpine", r"ghcr\.io/linuxserver/baseimage-alpine:3\.24", "Alpine 3.24"),
     ):
         recipe = supplied if supplied is not None else (ROOT / "packaging/docker" / filename).read_text(encoding="utf-8")
@@ -1768,8 +1792,9 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     qualify = jobs.get("android-apk-qualification", {})
     if package.get("needs") != ["prepare", "verify-source"]:
         errors.append("Signed APK packaging must require exact-source qualification")
-    if admission.get("needs") != ["prepare", "android-apk-package"] or admission.get("permissions") != {"contents": "read"}:
-        errors.append("APK admission must require prepared release inputs and the exact signed payload with read-only access")
+    if (admission.get("needs") != ["prepare", "android-apk-package", "android-package"]
+            or admission.get("permissions") != {"contents": "read"}):
+        errors.append("APK admission must require the signed payload and native peer with read-only access")
     if "secrets." in json.dumps(admission):
         errors.append("APK admission must not receive secrets")
     admission_steps = admission.get("steps", [])
@@ -1804,8 +1829,18 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         if sum(step.get("artifact-ids") == exact and step.get("merge-multiple") is True
                and not {"name", "pattern", "github-token", "repository", "run-id"} & set(step) for step in downloads) != 1:
             errors.append("APK admission, runtime and assembly must each download the single exact producer artifact ID")
+    admission_peers = [step for step in admission_steps if step.get("with", {}).get("name") ==
+                       "emulebb-rust-android-developer-payload-x86_64"]
+    if (len(admission_peers) != 1 or admission_peers[0].get("if") or not
+            admission_peers[0].get("uses", "").startswith("actions/download-artifact@")
+            or admission_peers[0]["with"] != {
+                "name": "emulebb-rust-android-developer-payload-x86_64",
+                "path": "${{ runner.temp }}/emulebb-rust-out/peer-input",
+            }):
+        errors.append("APK admission must download the exact same-run x86_64 peer before emulator fan-out")
     admission_commands = [step for step in admission_steps if "tools/check_release_apk.py" in step.get("run", "")]
     expected_admission_env = {
+        "PEER_PAYLOAD": "${{ runner.temp }}/emulebb-rust-out/peer-input",
         "APK_MANIFEST_SHA256": "${{ needs.android-apk-package.outputs.manifest_sha256 }}",
         "APK_SHA256": "${{ needs.android-apk-package.outputs.apk_sha256 }}",
         "APK_PRODUCER_ATTEMPT": "${{ needs.android-apk-package.outputs.producer_attempt }}",
@@ -1868,7 +1903,8 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
             '"$GITHUB_OUTPUT" --universal-api28',
             'printf \'producer_attempt=%s\\n\' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"')),
         (admission, "tools/check_release_apk.py", ('--source-sha "$EXPECTED_SOURCE_SHA"',
-            '--payload "$APK_PAYLOAD" --harness-repo .ci/emulebb-build-tests',
+            '--payload "$APK_PAYLOAD"', '--harness-repo .ci/emulebb-build-tests',
+            '--peer-payload "$PEER_PAYLOAD" --peer-builder-sha "$EMULEBB_BUILD_REF"',
             '--harness-sha "$APK_HARNESS_REF"', '--signer-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
             '--builder-sha "$APK_BUILD_REF"', '--tooling-sha "$EMULEBB_TOOLING_REF"',
             '--miniupnp-sha "$MINIUPNP_REF"', '--pcpnatpmp-sha "$PCPNATPMP_REF"',
@@ -1944,7 +1980,8 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "assemble-emulebb-rust-release-ci": "verified release assembly",
         "native-package-smoke:": "isolated package lifecycle job",
         "needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]": "base candidate dependency on native lifecycle and nightly Android evidence",
-        "needs: [prepare, assemble-candidate, optional-distributions, optional-fedora, optional-nas, optional-scoop]": "sealing waits for optional qualification",
+        "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop]": "sealing waits for Gluetun recovery and optional qualification",
+        "needs.gluetun-controlled.result == 'success'": "successful Gluetun recovery before sealing",
         "python -B emulebb-rust/tools/release_publish.py extend-candidate": "sealing independently verifies and extends the exact base candidate",
         "assemble-candidate:": "non-publishing candidate assembly job",
         "ref: ${{ github.workflow_sha }}": "trusted release-control checkout",

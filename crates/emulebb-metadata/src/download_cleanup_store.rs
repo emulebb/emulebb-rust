@@ -90,8 +90,9 @@ mod tests {
                     SELECT id,id,'retained',16,0,'stopped','pending',0,0 FROM known_files;
                 UPDATE download_jobs SET removed_at_s=1 WHERE id IN (7,50000,99999);
                 WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<1000)
-                INSERT INTO download_delivery_exclusions(platform,native_path,reservation_id,originating_job_id)
-                    SELECT 'test',CAST(printf('/%d',id) AS BLOB),printf('%036d',id),id FROM ids;
+                INSERT INTO download_delivery_exclusions(platform,native_path,reservation_id,originating_job_id,parent_identity)
+                    SELECT 'test',CAST(printf('/%d',id) AS BLOB),printf('%036d',id),id,
+                        X'010101000000000000000100000000000000' FROM ids;
                 COMMIT;").unwrap();
             for (sql, index) in [
                 (

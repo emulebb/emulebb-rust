@@ -666,7 +666,7 @@ async fn inbound_callback_claim_is_scoped_to_the_server_route() {
         .unwrap()
         .expect("other server's same-client-id ticket must remain pending");
     assert_eq!(
-        other_server_session.current().unwrap().unwrap().file_hash,
+        other_server_session.current().unwrap().unwrap().0.file_hash,
         other_server_hash
     );
     other_server_session.finish().unwrap();
@@ -818,8 +818,25 @@ async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
             .await
             .unwrap();
         read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_STARTUPLOADREQ).await;
-        stream.write_all(&encode_accept_upload_req()).await.unwrap();
 
+        let source = crate::ed2k_transfer::DownloadRouteSource::ServerLowId {
+            server: server_endpoint,
+            client_id: peer_client_id,
+        };
+        use crate::ed2k_transfer::DownloadConnectionRoute;
+        assert_eq!(
+            runtime
+                .transfer_runtime
+                .download_connection_route(second_hash_job.token, source),
+            DownloadConnectionRoute::ServerCallback
+        );
+        assert_eq!(
+            runtime
+                .transfer_runtime
+                .download_connection_route(first_hash_job.token, source),
+            DownloadConnectionRoute::Idle
+        );
+        stream.write_all(&encode_accept_upload_req()).await.unwrap();
         let mut recovery_sent = false;
         loop {
             let packet = read_packet(&mut stream).await;
@@ -1061,13 +1078,13 @@ async fn inbound_ticketed_callback_peer_close_consumes_current_and_retains_a4af_
         })
         .unwrap()
         .expect("fresh dispatch must admit the retained callback tail");
-    let captured = retry_session.current().unwrap().unwrap();
+    let (captured, _) = retry_session.current().unwrap().unwrap();
     assert_eq!(
         captured.file_hash, second_hash,
         "the closed session's current file was acknowledged, but its A4AF tail must survive"
     );
     retry_session.acknowledge_download(&captured).unwrap();
-    let captured = retry_session.current().unwrap().unwrap();
+    let (captured, _) = retry_session.current().unwrap().unwrap();
     assert_eq!(
         captured.file_hash, retry_hash,
         "new retry work must follow the retained tail"
@@ -1335,6 +1352,7 @@ async fn udp_firewall_check_request_completes_hello_exchange_before_request() {
     });
 
     let disposition = request_udp_firewall_check(crate::ed2k_tcp::UdpFirewallCheckOptions {
+        hello_reachability: None,
         dht: None,
         binding: crate::networking::EgressBinding::new(
             test_bind_ip(),
@@ -1417,6 +1435,7 @@ async fn udp_firewall_check_request_skips_silent_helper_before_request() {
     });
 
     let error = request_udp_firewall_check(crate::ed2k_tcp::UdpFirewallCheckOptions {
+        hello_reachability: None,
         dht: None,
         binding: crate::networking::EgressBinding::new(
             test_bind_ip(),
@@ -1481,9 +1500,9 @@ async fn firewall_udp_reply_ignores_zero_internal_port_like_stock() {
             external_udp_port,
             sender_udp_key: 0xAABB_CCDD,
         },
+        false,
     )
-    .await
-    .unwrap();
+    .await;
 
     let mut buf = [0u8; 64];
     let recv = tokio::time::timeout(Duration::from_millis(150), udp.recv_from(&mut buf)).await;
@@ -1491,6 +1510,70 @@ async fn firewall_udp_reply_ignores_zero_internal_port_like_stock() {
         recv.is_err(),
         "zero internal port must suppress all UDP replies"
     );
+}
+
+#[tokio::test]
+async fn firewall_udp_reply_marks_an_attached_uploader_as_biased() {
+    let mut runtime = ListenerTestRuntime::new(
+        "kad-fwcheck-upload-relationship",
+        listener_hello_identity(),
+        [0x42; 16],
+        0x1234_5678,
+    )
+    .await;
+    runtime.set_kad_running(true);
+    runtime.use_one_slot_upload_queue().await;
+    let file = runtime
+        .seed_verified_upload_file("shared.bin", vec![0x48; 128])
+        .await;
+    let listener = runtime.spawn_listener_connections(1);
+    let mut peer = connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
+    let internal = tokio::net::UdpSocket::bind((test_bind_ip(), 0))
+        .await
+        .unwrap();
+    let external = tokio::net::UdpSocket::bind((test_bind_ip(), 0))
+        .await
+        .unwrap();
+    let request = FirewallCheckUdpRequest {
+        internal_udp_port: internal.local_addr().unwrap().port(),
+        external_udp_port: external.local_addr().unwrap().port(),
+        sender_udp_key: 0,
+    };
+    let packet = encode_packet(OP_EMULEPROT, OP_FWCHECKUDPREQ, &request.encode());
+    peer.write_all(&packet).await.unwrap();
+    for (socket, port) in [
+        (&internal, request.internal_udp_port),
+        (&external, request.external_udp_port),
+    ] {
+        assert_eq!(
+            read_firewall_udp_reply(socket).await,
+            FirewallUdp {
+                error_code: 0,
+                udp_port: port
+            }
+        );
+    }
+
+    peer.write_all(&encode_start_upload_req(&file.file_hash))
+        .await
+        .unwrap();
+    read_until_opcode(&mut peer, OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ).await;
+    peer.write_all(&packet).await.unwrap();
+    for (socket, port) in [
+        (&internal, request.internal_udp_port),
+        (&external, request.external_udp_port),
+    ] {
+        assert_eq!(
+            read_firewall_udp_reply(socket).await,
+            FirewallUdp {
+                error_code: 1,
+                udp_port: port
+            }
+        );
+    }
+
+    drop(peer);
+    listener.await.unwrap();
 }
 
 #[tokio::test]
@@ -1546,6 +1629,7 @@ async fn kad_firewall_tcp_ack_sends_hello_then_modern_ack() {
         [0x10; 16],
         emule_connect_options(false),
         Duration::from_secs(3),
+        None,
     )
     .await
     .unwrap();

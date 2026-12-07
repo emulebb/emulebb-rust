@@ -325,6 +325,28 @@ async fn invalid_search_spec_is_rejected_before_creating_a_search() {
         (SearchCreate::default(), "query must not be empty"),
         (
             SearchCreate {
+                query: "ED2K://|file|Sample.pdf|12|00112233445566778899aabbccddeeff|/".to_string(),
+                ..SearchCreate::default()
+            },
+            "use POST /api/v1/downloads with an ed2k-link source for eD2K file links",
+        ),
+        (
+            SearchCreate {
+                query: r#""""#.to_string(),
+                extension: "pdf".to_string(),
+                ..SearchCreate::default()
+            },
+            "query must contain a search keyword",
+        ),
+        (
+            SearchCreate {
+                query: "\u{2003}".to_string(),
+                ..SearchCreate::default()
+            },
+            "query must contain a search keyword",
+        ),
+        (
+            SearchCreate {
                 parent_search_id: None,
                 query: "bad type".to_string(),
                 r#type: "executable".to_string(),
@@ -877,7 +899,7 @@ async fn effective_ed2k_config_includes_runtime_servers() {
     .await
     .unwrap();
 
-    let config = core.effective_ed2k_config(&base).await.unwrap();
+    let config = core.effective_ed2k_config(&base).await;
 
     assert!(
         config
@@ -925,8 +947,7 @@ async fn effective_ed2k_config_excludes_disabled_runtime_servers() {
 
     let config = core
         .effective_ed2k_config(&Ed2kRuntimeConfig::default())
-        .await
-        .unwrap();
+        .await;
     assert!(config.server_entries.is_empty());
     assert!(config.server_endpoints.is_empty());
 }
@@ -975,8 +996,7 @@ async fn server_update_reenables_disabled_runtime_servers() {
     );
     let config = core
         .effective_ed2k_config(&Ed2kRuntimeConfig::default())
-        .await
-        .unwrap();
+        .await;
     assert!(
         config
             .server_entries
@@ -995,7 +1015,7 @@ async fn effective_ed2k_config_preserves_ed2k_owned_server_policy() {
         ..Ed2kRuntimeConfig::default()
     };
 
-    let config = core.effective_ed2k_config(&base).await.unwrap();
+    let config = core.effective_ed2k_config(&base).await;
 
     assert!(!config.reconnect_enabled);
     assert!(config.safe_server_connect);
@@ -1044,7 +1064,7 @@ async fn server_point_read_and_plan_merge_preserve_reported_metadata_and_endpoin
     .unwrap();
     let point = core.server("SEED.EXAMPLE:4661").await.unwrap();
     assert_eq!(point.name, "Reported");
-    let config = core.effective_ed2k_config(&base).await.unwrap();
+    let config = core.effective_ed2k_config(&base).await;
     assert_eq!(config.server_entries.len(), 1);
     assert_eq!(config.server_entries[0].host, "Seed.Example");
     assert_eq!(config.server_entries[0].name.as_deref(), Some("Reported"));
@@ -1077,7 +1097,6 @@ async fn server_point_read_and_plan_merge_preserve_reported_metadata_and_endpoin
     assert!(
         core.effective_ed2k_config(&base)
             .await
-            .unwrap()
             .server_entries
             .is_empty()
     );
@@ -1248,8 +1267,7 @@ async fn server_udp_status_persists_and_stale_keys_are_not_reused() {
     server_writer.set_server_public_ip(key_ip);
     let current = reloaded
         .effective_ed2k_config(&Ed2kRuntimeConfig::default())
-        .await
-        .unwrap();
+        .await;
     let current = current
         .server_entries
         .iter()
@@ -1263,8 +1281,7 @@ async fn server_udp_status_persists_and_stale_keys_are_not_reused() {
     server_writer.set_server_public_ip(Ipv4Addr::new(198, 51, 100, 8));
     let stale = reloaded
         .effective_ed2k_config(&Ed2kRuntimeConfig::default())
-        .await
-        .unwrap();
+        .await;
     let stale = stale
         .server_entries
         .iter()
@@ -1294,8 +1311,7 @@ async fn install_test_server_plan_runtime(
     let dht_task = dht.start();
     let initial_config = core
         .effective_ed2k_config(&core.ed2k_network.as_ref().unwrap().ed2k)
-        .await
-        .unwrap();
+        .await;
     let (server_connect_plan, server_connect_plan_rx) =
         tokio::sync::watch::channel(Ed2kServerConnectPlan::new(initial_config, mode));
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
@@ -1651,8 +1667,7 @@ async fn explicit_server_connect_targets_running_server_loop() {
     let dht_task = dht.start();
     let initial_config = core
         .effective_ed2k_config(&core.ed2k_network.as_ref().unwrap().ed2k)
-        .await
-        .unwrap();
+        .await;
     let (server_connect_plan, mut server_connect_plan_rx) = tokio::sync::watch::channel(
         Ed2kServerConnectPlan::new(initial_config, Ed2kServerConnectMode::Manual),
     );
@@ -1744,8 +1759,7 @@ async fn explicit_server_connect_to_live_endpoint_is_idempotent() {
     let dht_task = dht.start();
     let initial_config = core
         .effective_ed2k_config(&core.ed2k_network.as_ref().unwrap().ed2k)
-        .await
-        .unwrap();
+        .await;
     let (server_connect_plan, mut server_connect_plan_rx) =
         tokio::sync::watch::channel(Ed2kServerConnectPlan::new(
             initial_config,
@@ -2081,8 +2095,7 @@ async fn server_obfuscated_login_updates_one_configured_row_and_survives_short_s
     assert_eq!(rows[0].udp_flags, None);
     let config = core
         .effective_ed2k_config(&Ed2kRuntimeConfig::default())
-        .await
-        .unwrap();
+        .await;
     let entry = config
         .server_entries
         .iter()

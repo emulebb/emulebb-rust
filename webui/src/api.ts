@@ -94,6 +94,21 @@ export type ServerStatus = {
   [key: string]: unknown;
 };
 
+export type StorageRole = {
+  kind: "profile" | "temp" | "incoming" | "shared" | "categoryTemp" | "categoryIncoming" | "webUi" | "diagnostics";
+  name?: string;
+};
+
+export type StorageLocation = {
+  path: string | null;
+  displayPath: string;
+  roles: StorageRole[];
+  totalBytes: number | null;
+  availableBytes: number | null;
+};
+
+export type StorageStatus = { locations: StorageLocation[] };
+
 export type RuntimeDiagnostics = {
   processId?: number;
   processResources?: ProcessResources;
@@ -153,7 +168,7 @@ export type DownloadSummary = {
 
 export type DownloadDetail = DownloadSummary & {
   payloadVerified: boolean;
-  delivery: { path: string | null; state: "pending" | "delivered"; ownership: "none" | "owned" | "unowned" } | null;
+  delivery: { path: string | null; displayPath: string | null; state: "pending" | "delivered"; ownership: "none" | "owned" | "unowned" };
   failure: { code: string; message: string; failedAt: number } | null;
 };
 
@@ -178,11 +193,16 @@ export type DownloadEvent = {
   epoch: string;
 } & (
   | { type: "download.changed" | "download.removed"; downloadId: string }
-  | { type: "sync.reset"; reason: "initial" | "reconnect" | "lagged" | "epoch-changed"; missed?: number }
+  | { type: "sync.reset"; reason: "initial" | "reconnect" | "lagged" | "epoch-changed" | "bulk-change"; missed?: number }
 );
 
+export type DownloadDiscoverySource = "serverTcp" | "serverUdp" | "kad" | "sourceExchange" | "searchResult" | "fileLink";
+export type DownloadConnectionRoute = "idle" | "unknown" | "directTcp" | "serverCallback" | "kadBuddyCallback" | "directUdpCallback";
+
 export type DownloadSource = {
-  clientId?: string;
+  discoverySource: DownloadDiscoverySource | null;
+  connectionRoute: DownloadConnectionRoute;
+  id: string;
   userName?: string;
   userHash?: string | null;
   downloadState?: string;
@@ -210,11 +230,11 @@ export type DownloadSource = {
 export type PeerBrowseStart = {
   ok: true;
   alreadyPending: boolean;
-  searchId: string;
+  browseId: string;
 };
 
 export type PeerBrowsePage = {
-  searchId: string;
+  browseId: string;
   status: "pending" | "complete" | "denied" | "timeout" | "disconnected" | "malformed" | "limit";
   total: number;
   offset: number;
@@ -259,7 +279,7 @@ export type SearchResult = {
   media?: SearchResultMedia;
   extension?: string;
   directory?: string;
-  rating?: number;
+  rating: number | null;
   aichHash?: string | null;
   complete?: boolean;
   local: SearchLocalEvidence;
@@ -470,7 +490,9 @@ export type Upload = {
   scoreBreakdown?: UploadScoreBreakdown;
 };
 
-export type LibraryLocation = { path: string; present: boolean };
+export type LibraryLocation =
+  | { path: string; present: boolean }
+  | { path: null; displayPath: string; present: boolean };
 
 export type LibraryFile = {
   hash: string; displayName: string; sizeBytes: number | null; present: boolean; sharingEnabled: boolean;
@@ -811,13 +833,13 @@ export class RestClient {
   }
 
   /** Preserve the opaque saved revision alongside coherent settings data. */
-  async getSettings(): Promise<SettingsSnapshot> {
-    return checkedSettingsSnapshot(await this.request<SettingsSnapshot>("GET", "settings", undefined, "json"));
+  async getSettings(signal?: AbortSignal): Promise<SettingsSnapshot> {
+    return checkedSettingsSnapshot(await this.request<SettingsSnapshot>("GET", "settings", undefined, "json", signal));
   }
 
   /** Submit one CAS write without retry or revision conversion. */
-  async patchSettings(patch: SettingsPatch): Promise<SettingsSnapshot> {
-    return checkedSettingsSnapshot(await this.request<SettingsSnapshot>("PATCH", "settings", patch, "json"));
+  async patchSettings(patch: SettingsPatch, signal?: AbortSignal): Promise<SettingsSnapshot> {
+    return checkedSettingsSnapshot(await this.request<SettingsSnapshot>("PATCH", "settings", patch, "json", signal));
   }
 
   async get<T>(path: string, signal?: AbortSignal): Promise<T> {
@@ -1082,7 +1104,7 @@ function isDownloadEvent(event: unknown): event is DownloadEvent {
   }
   return event.type === "sync.reset" && (
     event.reason === "initial" || event.reason === "reconnect" ||
-    event.reason === "lagged" || event.reason === "epoch-changed"
+    event.reason === "lagged" || event.reason === "epoch-changed" || event.reason === "bulk-change"
   ) && (event.missed === undefined || (
     typeof event.missed === "number" && Number.isInteger(event.missed) && event.missed >= 0
   ));

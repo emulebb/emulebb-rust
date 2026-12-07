@@ -3,11 +3,16 @@ use super::manifest::manifest_progress_bytes;
 use super::store::ScopedLockGuard;
 use super::transfer_sql::{manifest_from_metadata, manifest_to_metadata};
 use super::{
-    Ed2kManifestCheckpointState, Ed2kResumeManifest, Ed2kTransferRuntime, PieceWriteOutcome,
+    DownloadJobChangeObserver, DownloadProgressObserver, Ed2kManifestCheckpointState,
+    Ed2kResumeManifest, Ed2kTransferRuntime, LocalMutationError, PieceWriteOutcome,
 };
 use anyhow::{Context, Result, ensure};
 use emulebb_metadata::{JobId, MetadataTransferManifest};
-use std::{ops::Range, sync::Arc, time::Instant};
+use std::{
+    ops::Range,
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
 
 fn require_payload_authority(
     manifest: &Ed2kResumeManifest,
@@ -29,6 +34,19 @@ fn require_payload_authority(
 }
 
 impl Ed2kTransferRuntime {
+    /// Install the observer before sharing this runtime. Progress notifications
+    /// come from the worker that owns a committed publication.
+    pub fn with_download_progress_observer(mut self, observer: DownloadJobChangeObserver) -> Self {
+        self.download_progress_observer = Some(DownloadProgressObserver(observer));
+        self
+    }
+
+    pub(super) fn download_progress_observer(&self) -> Option<DownloadJobChangeObserver> {
+        self.download_progress_observer
+            .as_ref()
+            .map(|observer| Arc::clone(&observer.0))
+    }
+
     /// The caller captures its proposal under this I/O guard. The existing SQL
     /// worker retains it through publication, even after caller cancellation.
     pub(super) async fn store_manifest_unlocked(
@@ -46,8 +64,14 @@ impl Ed2kTransferRuntime {
         manifest: &Ed2kResumeManifest,
         io: ScopedLockGuard<JobId>,
     ) -> Result<()> {
-        self.store_manifest_checked_unlocked(manifest, io, require_payload_authority(manifest))
-            .await
+        self.store_manifest_with_after_commit(
+            manifest,
+            io,
+            require_payload_authority(manifest),
+            self.download_progress_observer(),
+            |_| (),
+        )
+        .await
     }
 
     pub(super) async fn store_part_verdict_unlocked(
@@ -65,6 +89,7 @@ impl Ed2kTransferRuntime {
                     manifest,
                     io,
                     require_payload_authority(manifest),
+                    self.download_progress_observer(),
                     move |_| {
                         if let Some((work, part)) = verdict {
                             work.finish_part(part);
@@ -81,6 +106,7 @@ impl Ed2kTransferRuntime {
                     manifest,
                     io,
                     |_| Ok(()),
+                    self.download_progress_observer(),
                     move |current| {
                         if let Some((work, part)) = verdict {
                             work.record_failure(current, part);
@@ -92,7 +118,16 @@ impl Ed2kTransferRuntime {
             PieceWriteOutcome::AichConflict => {
                 self.store_aich_conflict_unlocked(manifest, io).await?;
             }
-            _ => self.store_manifest_unlocked(manifest, io).await?,
+            _ => {
+                self.store_manifest_with_after_commit(
+                    manifest,
+                    io,
+                    |_| Ok(()),
+                    self.download_progress_observer(),
+                    |_| (),
+                )
+                .await?;
+            }
         }
         Ok(())
     }
@@ -119,7 +154,7 @@ impl Ed2kTransferRuntime {
         io: ScopedLockGuard<JobId>,
         check: impl FnOnce(&emulebb_metadata::MetadataTransferManifest) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        self.store_manifest_with_after_commit(manifest, io, check, |_| {})
+        self.store_manifest_with_after_commit(manifest, io, check, None, |_| ())
             .await
     }
 
@@ -130,6 +165,7 @@ impl Ed2kTransferRuntime {
         manifest: &Ed2kResumeManifest,
         io: ScopedLockGuard<JobId>,
         check: impl FnOnce(&MetadataTransferManifest) -> Result<()> + Send + 'static,
+        progress: Option<DownloadJobChangeObserver>,
         after_commit: impl FnOnce(&Ed2kResumeManifest) -> T + Send + 'static,
     ) -> Result<T> {
         ensure!(
@@ -158,54 +194,94 @@ impl Ed2kTransferRuntime {
         let checkpoint_claim = self.manifest_checkpoint_state.lock().await.claim_insert()?;
         let cache_claim = self.manifest_cache.lock().await.claim_insert()?;
         let transfer_dir = self.transfer_dir(manifest.token.job_id)?;
-        tokio::fs::create_dir_all(&transfer_dir)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to create ED2K transfer directory {}",
-                    transfer_dir.display()
-                )
-            })?;
         let metadata = self.metadata.clone();
         let cache = Arc::clone(&self.manifest_cache);
         let checkpoints = Arc::clone(&self.manifest_checkpoint_state);
+        let mutations = Arc::clone(&self.local_mutations);
+        let eligibility = Arc::clone(&self.share_eligibility);
+        let dirty = Arc::clone(&self.category_root_dirty);
+        let failed = Arc::clone(&self.share_publication_failed);
         #[cfg(test)]
         let publication_gate = self.local_mutations.take_publication_gate();
         // WHY: the next writer must not capture unpublished state after its
         // predecessor's SQL commits. The worker owns I/O/content/category fences
         // and prepares reconciled resident backing while SQL can still roll back.
         // Global cache locks cover publication only, never SQLite fsync.
-        tokio::task::spawn_blocking(move || -> Result<T> {
+        let publish_manifest = move || -> Result<T> {
             let (_io, _content, _category) = (io, content, category);
-            let current = metadata.upsert_transfer_manifest_reconciled(&row, |stored| {
-                check(&stored)?;
-                permit.publish(manifest_from_metadata(stored)?)
+            mutations.check_commit_state()?;
+            std::fs::create_dir_all(&transfer_dir).with_context(|| {
+                format!(
+                    "failed to create ED2K transfer directory {}",
+                    transfer_dir.display()
+                )
             })?;
-            #[cfg(test)]
-            if let Some((reached, release)) = publication_gate {
-                let _ = reached.send(());
-                let _ = release.recv();
+            let hash = row.file_hash.parse::<emulebb_kad_proto::Ed2kHash>()?;
+            let _stripe = eligibility.begin_mutation(&[hash.0])?;
+            let mut committed = false;
+            let token = row.token;
+            let publish = || -> Result<T> {
+                let current = metadata.upsert_transfer_manifest_reconciled(&row, |stored| {
+                    check(&stored)?;
+                    permit.publish(manifest_from_metadata(stored)?)
+                })?;
+                committed = true;
+                #[cfg(test)]
+                if let Some((reached, release)) = publication_gate {
+                    let _ = reached.send(());
+                    let _ = release.recv();
+                }
+                let verdict = after_commit(&current);
+                let token = current.token;
+                let progress_bytes = manifest_progress_bytes(&current);
+                let mut cache = cache.blocking_lock();
+                let mut checkpoints = checkpoints.blocking_lock();
+                cache.insert_claimed(token.job_id, current, cache_claim);
+                checkpoints.insert_claimed(
+                    token,
+                    Ed2kManifestCheckpointState {
+                        revision,
+                        persisted_bytes_written: progress_bytes,
+                        last_persisted_at: Instant::now(),
+                        dirty_piece_indexes,
+                    },
+                    checkpoint_claim,
+                );
+                drop(checkpoints);
+                drop(cache);
+                if let Some(progress) = progress {
+                    progress(token.job_id);
+                }
+                Ok(verdict)
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(publish));
+            match result {
+                Ok(Ok(verdict)) => return Ok(verdict),
+                Ok(Err(error)) if error.is::<emulebb_metadata::DownloadJobCommitUncertain>() => {
+                    tracing::error!(%error, "download manifest commit outcome is uncertain");
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => tracing::error!(committed, "download manifest worker panicked"),
             }
-            let verdict = after_commit(&current);
-            let token = current.token;
-            let progress = manifest_progress_bytes(&current);
-            let mut cache = cache.blocking_lock();
-            let mut checkpoints = checkpoints.blocking_lock();
-            cache.insert_claimed(token.job_id, current, cache_claim);
-            checkpoints.insert_claimed(
-                token,
-                Ed2kManifestCheckpointState {
-                    revision,
-                    persisted_bytes_written: progress,
-                    last_persisted_at: Instant::now(),
-                    dirty_piece_indexes,
-                },
-                checkpoint_claim,
-            );
-            Ok(verdict)
-        })
-        .await
-        .context("ED2K manifest upsert task panicked")?
+
+            // Invalidate cached sharing authority before releasing the hash.
+            dirty.store(true, Ordering::Release);
+            failed.store(true, Ordering::Release);
+            if committed {
+                // Repopulate these projections from the committed rows on demand.
+                cache.blocking_lock().remove(&token.job_id);
+                checkpoints.blocking_lock().remove(&token);
+                mutations.record_publication_failure();
+                Err(LocalMutationError::Committed.into())
+            } else {
+                mutations.record_uncertain_commit();
+                Err(LocalMutationError::Unknown.into())
+            }
+        };
+        let receipt = self
+            .local_mutations
+            .submit_manifest_publication(publish_manifest)?;
+        receipt.await.map_err(|_| LocalMutationError::Unknown)?
     }
 }
 

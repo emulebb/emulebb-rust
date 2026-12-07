@@ -174,6 +174,11 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
         self.assertFalse(selected(fedora["installed-rpm"]["if"], {"retained_diagnostic": True}))
         production_smoke = next(step for step in fedora["installed-rpm"]["steps"] if "Build and exercise" in step["name"])
         self.assertTrue(any(step is production_smoke for step in fedora["retained-diagnostic"]["steps"]))
+        self.assertEqual(fedora["installed-rpm"]["needs"], "resolve-actions")
+        self.assertEqual(fedora["retained-diagnostic"]["needs"], "resolve-actions")
+        self.assertIn('git/commits/$revision', fedora["resolve-actions"]["steps"][1]["run"])
+        self.assertIn('test -w "$EMULEBB_WORKSPACE_OUTPUT_ROOT"', production_smoke["run"])
+        self.assertIn('realpath -m -- "$report"', production_smoke["run"])
 
 
     def test_api28_candidate_has_a_distinct_gate_and_admits_no_publication(self):

@@ -30,6 +30,7 @@ pub use snapshot::{
 pub const MAX_SAVED_BYTES: usize = 131_072;
 pub const MAX_PATCH_BYTES: usize = 262_144;
 pub const MAX_SNAPSHOT_BYTES: usize = 524_288;
+pub const MAX_DNS_SERVERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -170,7 +171,7 @@ pub enum SharedFilesVisibility {
     Off,
 }
 
-pub const DEFAULT_NICKNAME: &str = "https://emulebb.github.io";
+pub const DEFAULT_NICKNAME: &str = "https://emulebb.org";
 
 /// Product identity advertised in eD2K peer handshakes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -220,7 +221,7 @@ impl Rule {
     fn list_bounds(self) -> Option<(usize, usize)> {
         match self {
             Self::NatBackends => Some((1, NatBackend::ALL.len())),
-            Self::DnsServers => Some((0, 8)),
+            Self::DnsServers => Some((0, MAX_DNS_SERVERS)),
             Self::Ipv4Cidrs => Some((0, 256)),
             _ => None,
         }
@@ -360,6 +361,13 @@ fn issue(
 fn unicast(ip: Ipv4Addr) -> bool {
     !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
 }
+
+/// Accept endpoints that can be used by an interface-bound DNS resolver.
+pub fn is_dns_server_endpoint(endpoint: SocketAddrV4) -> bool {
+    let ip = *endpoint.ip();
+    // WHY: a local DNS stub can forward outside the application's pinned route.
+    unicast(ip) && !ip.is_loopback() && endpoint.port() != 0
+}
 /// Validate that every address in a configured VPN allowlist range is public IPv4.
 pub fn is_public_ipv4_range_only(network: &Ipv4Net) -> bool {
     let non_public = [
@@ -376,7 +384,7 @@ pub fn is_public_ipv4_range_only(network: &Ipv4Net) -> bool {
         (0xc633_6400, 24),
         (0xcb00_7100, 24),
         (0xe000_0000, 4),
-        (0xffff_ffff, 32),
+        (0xf000_0000, 4), // Reserved IPv4 space includes limited broadcast.
     ];
     non_public.iter().all(|(base, prefix)| {
         !ipv4_ranges_overlap(
@@ -401,6 +409,49 @@ fn ipv4_ranges_overlap(
         u32::MAX << (32 - u32::from(shared_prefix))
     };
     (first_base & mask) == (second_base & mask)
+}
+
+fn valid_product_path(value: &str) -> bool {
+    if value.is_empty() || value.contains('\0') {
+        return false;
+    }
+    #[cfg(windows)]
+    if !is_windows_filesystem_path(std::path::Path::new(value)) {
+        return false;
+    }
+    true
+}
+
+/// Check the native path syntax shared by Settings and category storage.
+#[cfg(windows)]
+#[must_use]
+pub fn is_windows_filesystem_path(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    // A rooted or drive-relative path can replace the base when joined even
+    // though it has no fully qualified Windows location.
+    if !path.is_absolute()
+        && (path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))))
+    {
+        return false;
+    }
+    let valid_component = |value: &std::ffi::OsStr| {
+        !value
+            .as_encoded_bytes()
+            .iter()
+            .any(|byte| *byte < b' ' || b"<>:\"/\\|?*".contains(byte))
+    };
+    path.components().all(|component| match component {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::DeviceNS(_) => false,
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                valid_component(server) && valid_component(share)
+            }
+            _ => true,
+        },
+        Component::Normal(name) => valid_component(name),
+        _ => true,
+    })
 }
 
 fn validate_field<T: SettingType>(
@@ -436,9 +487,7 @@ fn validate_field<T: SettingType>(
                 && !v.contains('\0')
                 && (!forbid_controls || !v.chars().any(char::is_control))
         }),
-        Rule::Path => value
-            .as_str()
-            .is_some_and(|v| !v.is_empty() && !v.contains('\0')),
+        Rule::Path => value.as_str().is_some_and(valid_product_path),
         Rule::Ipv4 => value
             .as_str()
             .and_then(|v| v.parse::<Ipv4Addr>().ok())
@@ -465,7 +514,7 @@ fn validate_field<T: SettingType>(
                         && match rule {
                             Rule::DnsServers => item
                                 .parse::<SocketAddrV4>()
-                                .is_ok_and(|addr| unicast(*addr.ip()) && addr.port() != 0),
+                                .is_ok_and(is_dns_server_endpoint),
                             Rule::Ipv4Cidrs => item.parse::<Ipv4Net>().is_ok_and(|net| {
                                 net.addr() == net.network() && is_public_ipv4_range_only(&net)
                             }),
@@ -484,10 +533,13 @@ fn validate_field<T: SettingType>(
                 Rule::Text { .. } => {
                     "Text is outside the supported UTF-8 byte bounds or contains forbidden control characters."
                 }
+                Rule::Path if cfg!(windows) => {
+                    "Use a valid Windows filesystem path relative to the profile or fully qualified."
+                }
                 Rule::Path => "Path must be nonempty UTF-8 without NUL.",
                 Rule::Ipv4 => "Address must be unicast IPv4.",
                 Rule::DnsServers => {
-                    "Use at most eight distinct unicast IPv4 resolvers with nonzero ports."
+                    "Use at most eight distinct non-loopback unicast IPv4 resolvers with nonzero ports."
                 }
                 Rule::NatBackends => "Select one or two distinct supported NAT backends.",
                 Rule::Ipv4Cidrs => "Use at most 256 distinct canonical public IPv4 CIDRs.",

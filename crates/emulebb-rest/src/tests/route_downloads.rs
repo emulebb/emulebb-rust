@@ -103,6 +103,277 @@ async fn create(app: &Router, hash: u8, size: Option<u64>, intent: &str) -> Valu
 }
 
 #[tokio::test]
+async fn download_stop_reports_committed_when_catalogue_publication_fails() {
+    let root = unique_test_dir("committed-download-stop");
+    let database = root.join("metadata.sqlite");
+    let core = Arc::new(
+        EmulebbCore::new(
+            "test",
+            FileIndex::open(&database).unwrap(),
+            root.join("transfers"),
+        )
+        .unwrap(),
+    );
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let created = create(&app, 0x73, Some(16), "started").await;
+    let id = created["id"].as_str().unwrap();
+    let sql = rusqlite::Connection::open(&database).unwrap();
+    // Job reads and the STOP transaction do not need this table, but the
+    // subsequent sharing-policy projection does.
+    sql.execute_batch("ALTER TABLE library_files RENAME TO unavailable_library_files")
+        .unwrap();
+    let (status, reply) = request(
+        &app,
+        "POST",
+        "/api/v1/downloads/stop",
+        Some(json!({"ids":[id]})),
+    )
+    .await;
+    let intent: String = sql
+        .query_row(
+            "SELECT intent FROM download_jobs WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    sql.execute_batch("ALTER TABLE unavailable_library_files RENAME TO library_files")
+        .unwrap();
+
+    assert_eq!(intent, "stopped");
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(
+        reply["data"],
+        json!([{"id":id,"status":"failed","httpStatus":503,"error":{
+            "code":"PERSISTENCE_COMMITTED",
+            "message":"persistence committed but derived publication did not complete",
+            "details":{"committed":true}
+        }}])
+    );
+}
+
+#[tokio::test]
+async fn download_bulk_stop_ends_after_an_uncertain_commit() {
+    let root = unique_test_dir("uncertain-download-stop");
+    let database = root.join("metadata.sqlite");
+    let core = Arc::new(
+        EmulebbCore::new(
+            "test",
+            FileIndex::open(&database).unwrap(),
+            root.join("transfers"),
+        )
+        .unwrap(),
+    );
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let first = create(&app, 0x74, Some(16), "started").await;
+    let second = create(&app, 0x75, Some(16), "started").await;
+    let third = create(&app, 0x76, Some(16), "started").await;
+    let ids = [&first, &second, &third].map(|job| job["id"].as_str().unwrap());
+    let sql = rusqlite::Connection::open(&database).unwrap();
+    sql.execute_batch(
+        "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse_second_stop AFTER UPDATE OF intent ON download_jobs
+         WHEN new.intent='stopped' AND new.id=(SELECT id FROM download_jobs ORDER BY id LIMIT 1 OFFSET 1)
+         BEGIN INSERT INTO fixture_child VALUES(1); END;",
+    )
+    .unwrap();
+
+    let (status, reply) = request(
+        &app,
+        "POST",
+        "/api/v1/downloads/stop",
+        Some(json!({"ids":ids})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    let rows = reply["data"].as_array().unwrap();
+    assert_eq!(rows.len(), ids.len());
+    assert_eq!(
+        rows[0],
+        json!({"id":ids[0],"status":"accepted","httpStatus":202})
+    );
+    for (row, id, code) in [
+        (&rows[1], ids[1], "PERSISTENCE_UNAVAILABLE"),
+        (&rows[2], ids[2], "PERSISTENCE_CLOSING"),
+    ] {
+        assert_eq!(row["id"], id);
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["httpStatus"], 503);
+        assert_eq!(row["error"]["code"], code);
+        assert_eq!(row["error"]["details"], json!({}));
+    }
+
+    let (status, reply) = request(
+        &app,
+        "POST",
+        "/api/v1/downloads/stop",
+        Some(json!({"ids":[ids[2]]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["error"]["code"], "PERSISTENCE_UNAVAILABLE");
+    for (id, expected) in ids.into_iter().zip(["stopped", "started", "started"]) {
+        let intent: String = sql
+            .query_row(
+                "SELECT intent FROM download_jobs WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(intent, expected);
+    }
+}
+
+#[tokio::test]
+async fn download_action_delivers_the_maximum_batch_with_long_ids() {
+    let app = test_router();
+    let ids = (i64::MAX - 99..=i64::MAX)
+        .rev()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>();
+    let (status, reply) = request(
+        &app,
+        "POST",
+        "/api/v1/downloads/verify",
+        Some(json!({"ids":ids})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(reply["meta"], json!({"apiVersion":"v1"}));
+    let results = reply["data"].as_array().unwrap();
+    assert_eq!(results.len(), ids.len());
+    for (row, id) in results.iter().zip(ids) {
+        assert_eq!(row["id"], id);
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["httpStatus"], 404);
+        assert_eq!(row["error"]["code"], "NOT_FOUND");
+    }
+}
+
+#[tokio::test]
+async fn category_delete_emits_one_bulk_reset_after_affected_downloads_are_visible() {
+    let app = test_router();
+    for name in ["Assigned", "Empty"] {
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/categories",
+                Some(json!({"name":name}))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    let mut paths = Vec::new();
+    for hash in [0x65, 0x66] {
+        let job = create(&app, hash, Some(16), "stopped").await;
+        let path = format!("/api/v1/downloads/{}", job["id"].as_str().unwrap());
+        assert_eq!(
+            request(&app, "PATCH", &path, Some(json!({"category":"Assigned"})))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, detail) = request(&app, "GET", &path, None).await;
+        assert_eq!(detail["data"]["category"], "Assigned");
+        paths.push(path);
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events")
+                .header("X-API-Key", "secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let decode = |bytes: &[u8]| -> Value {
+        serde_json::from_str(
+            std::str::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let baseline = decode(&frame);
+    let baseline_id = baseline["id"].as_u64().unwrap();
+    assert_eq!(baseline["reason"], "initial");
+    assert_eq!(
+        request(
+            &app,
+            "PATCH",
+            "/api/v1/categories/Assigned",
+            Some(json!({"comment":""}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&app, "DELETE", "/api/v1/categories/Missing", None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "DELETE", "/api/v1/categories/Empty", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, status) = request(&app, "GET", "/api/v1/events/status", None).await;
+    assert_eq!(status["data"]["latestEventId"], baseline_id);
+
+    assert_eq!(
+        request(&app, "DELETE", "/api/v1/categories/Assigned", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decode(&frame),
+        json!({"type":"sync.reset","id":baseline_id + 1,"epoch":baseline["epoch"],"reason":"bulk-change"})
+    );
+    for path in paths {
+        let (status, detail) = request(&app, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(detail["data"]["category"].is_null());
+    }
+    let (_, status) = request(&app, "GET", "/api/v1/events/status", None).await;
+    assert_eq!(status["data"]["latestEventId"], baseline_id + 1);
+}
+
+#[tokio::test]
 async fn creation_uses_durable_ids_and_preserves_active_duplicate_fields() {
     let app = test_router();
     let first = create(&app, 0x31, None, "stopped").await;
@@ -178,6 +449,10 @@ async fn maximum_download_size_appears_in_both_native_read_models() {
     let (status, detail) = request(&app, "GET", &format!("/api/v1/downloads/{id}"), None).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["data"]["sizeBytes"], size);
+    assert_eq!(
+        detail["data"]["delivery"],
+        json!({"state":"pending","ownership":"none","path":null,"displayPath":null})
+    );
 
     let (status, page) = request(&app, "GET", "/api/v1/downloads?view=all", None).await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -429,5 +704,181 @@ async fn malformed_actions_and_ids_are_rejected_before_effects() {
             .await
             .0,
         StatusCode::METHOD_NOT_ALLOWED
+    );
+}
+
+#[tokio::test]
+async fn download_source_ids_round_trip_routes_and_never_reuse_retired_rows() {
+    use emulebb_metadata::{
+        DownloadDiscoverySource, MetadataDownloadPeerDelta, MetadataDownloadSourceRoute,
+        MetadataTransferFileNameObservation, MetadataTransferSource,
+    };
+
+    let index = FileIndex::in_memory().unwrap();
+    let metadata = index.metadata_store().clone();
+    let core = Arc::new(EmulebbCore::new_in_memory("test", index).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let download = create(&app, 0x92, Some(16), "started").await;
+    let job_id = download["id"].as_str().unwrap().parse().unwrap();
+    let token = metadata.download_job(job_id).unwrap().unwrap().token;
+    let shared_hash = "11".repeat(16);
+    let client_id = u32::from_le_bytes([192, 0, 2, 0]);
+    let callback = |server: &str| {
+        Some(MetadataDownloadSourceRoute::ServerLowId {
+            client_id,
+            server: server.parse().unwrap(),
+        })
+    };
+    let insert = |route, hash: Option<String>| {
+        let source = MetadataTransferSource {
+            ip: "192.0.2.0".into(),
+            tcp_port: 4662,
+            user_hash: hash,
+            connect_options: None,
+            file_comment: String::new(),
+            file_rating: 0,
+        };
+        assert!(
+            metadata
+                .apply_download_peer_delta(
+                    token,
+                    &MetadataDownloadPeerDelta::DiscoveredSource {
+                        source,
+                        route,
+                        discovery_source: Some(DownloadDiscoverySource::ServerTcp),
+                    },
+                )
+                .unwrap()
+                .changed
+        );
+    };
+    insert(None, Some(shared_hash.clone()));
+    insert(callback("198.51.100.20:4661"), None);
+    insert(callback("198.51.100.21:4661"), Some(shared_hash.clone()));
+    for (address, user_hash, name) in [
+        ("192.0.2.0", None, "endpoint-only.bin"),
+        ("203.0.113.9", Some(shared_hash.clone()), "hash-scoped.bin"),
+    ] {
+        assert!(
+            metadata
+                .apply_download_peer_delta(
+                    token,
+                    &MetadataDownloadPeerDelta::ObserveName {
+                        observation: MetadataTransferFileNameObservation {
+                            source_ip: Some(address.into()),
+                            source_tcp_port: Some(4662),
+                            user_hash,
+                            client_software: String::new(),
+                            origin: "peer".into(),
+                            reporter_endpoint: None,
+                            raw_name: name.into(),
+                            normalized_name: name.into(),
+                            observed_at_s: 1,
+                        },
+                        source: None,
+                    },
+                )
+                .unwrap()
+                .changed
+        );
+    }
+
+    let collection = format!("/api/v1/downloads/{job_id}/sources");
+    let (status, page) = request(&app, "GET", &collection, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = page["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let [direct, hashless, shared] = rows.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(direct["lowId"], false);
+    assert_eq!(hashless["userHash"], Value::Null);
+    assert_eq!(shared["userHash"], direct["userHash"]);
+    assert_eq!(direct["address"], "192.0.2.0");
+    assert_eq!(direct["port"], 4662);
+    assert_eq!(hashless["reportedFileNames"], json!([]));
+    assert_eq!(hashless["reportedFileNamesHasMore"], false);
+    assert_eq!(shared["reportedFileNames"][0]["rawName"], "hash-scoped.bin");
+    assert_eq!(shared["reportedFileNames"], direct["reportedFileNames"]);
+    for source in [hashless, shared] {
+        assert_eq!(source["address"], "");
+        assert_eq!(source["port"], 0);
+        assert_eq!(source["userName"], "");
+        assert_eq!(source["viewSharedFiles"], false);
+        assert_eq!(source["sharedFilesRequestPending"], false);
+    }
+    let route_path = |source: &Value| format!("{collection}/{}", source["id"].as_str().unwrap());
+    for source in rows {
+        let (status, detail) = request(&app, "GET", &route_path(source), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&detail["data"], source);
+        assert!(source.get("clientId").is_none());
+    }
+    let direct_path = route_path(direct);
+    let hashless_path = route_path(hashless);
+    let (status, error) = request(
+        &app,
+        "POST",
+        &format!("{hashless_path}/operations/ban"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "INVALID_ARGUMENT");
+    let (status, error) = request(
+        &app,
+        "POST",
+        &format!("{hashless_path}/operations/browse"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no direct address")
+    );
+    let (status, outcome) =
+        request(&app, "POST", &format!("{direct_path}/operations/ban"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(outcome["data"]["banned"], true);
+
+    let stale_path = route_path(shared);
+    let remove = format!("{stale_path}/operations/remove");
+    let stale_id: emulebb_core::DownloadSourceId = shared["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(request(&app, "POST", &remove, None).await.0, StatusCode::OK);
+    assert_eq!(
+        request(&app, "GET", &direct_path, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&app, "GET", &hashless_path, None).await.0,
+        StatusCode::OK
+    );
+
+    insert(callback("198.51.100.21:4661"), Some(shared_hash));
+    let (_, page) = request(&app, "GET", &collection, None).await;
+    let replacement = &page["data"][2];
+    let replacement_id: emulebb_core::DownloadSourceId =
+        replacement["id"].as_str().unwrap().parse().unwrap();
+    assert!(replacement_id > stale_id);
+    assert_eq!(
+        request(&app, "GET", &stale_path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "POST", &remove, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "GET", &route_path(replacement), None).await.0,
+        StatusCode::OK
     );
 }

@@ -117,7 +117,7 @@ pub(super) async fn process(
     if !matches!(current.status.as_str(), "queued" | "running") {
         return Ok(Response::SearchTransitioned);
     }
-    let updated_at = chrono::Utc::now();
+    let updated_at = time::OffsetDateTime::now_utc();
     let status = command.phase.status();
     let transition = MetadataSearchTransition {
         status,
@@ -129,7 +129,7 @@ pub(super) async fn process(
                 MetadataResolvedSearchMethod::parse(method).ok_or(PersistenceError::Worker)
             })
             .transpose()?,
-        updated_at_s: updated_at.timestamp(),
+        updated_at_s: updated_at.unix_timestamp(),
     };
     let id = command.id.parse().map_err(|_| PersistenceError::Worker)?;
     let (response, receive) = oneshot::channel();

@@ -29,6 +29,10 @@ impl PreparedDownloadPatch {
         self.token
     }
 
+    pub fn file_hash(&self) -> emulebb_kad_proto::Ed2kHash {
+        self.hash
+    }
+
     pub fn retain_fence(&self) -> DownloadPatchFence {
         DownloadPatchFence {
             _category: self.cache.retain_fence(),

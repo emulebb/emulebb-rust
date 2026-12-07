@@ -122,11 +122,10 @@ fn exact_cut_and_root_epoch_are_checked_inside_creating_transaction() {
         .execute("UPDATE download_job_counts SET unfinished=unfinished", [])
         .unwrap();
     let gate = DownloadAvailabilityAdmission {
-        initial_peers: &Default::default(),
+        evidence: &Default::default(),
         cut: &cut,
         availability: LocalContentAvailability::ConfirmedAbsent,
         redownload: false,
-        aich_root: None,
         root_epoch: (&epoch, 0),
     };
     assert!(
@@ -138,11 +137,10 @@ fn exact_cut_and_root_epoch_are_checked_inside_creating_transaction() {
     let cut = store.capture_download_availability().unwrap();
     epoch.store(2, Ordering::Release);
     let gate = DownloadAvailabilityAdmission {
-        initial_peers: &Default::default(),
+        evidence: &Default::default(),
         cut: &cut,
         availability: LocalContentAvailability::ConfirmedAbsent,
         redownload: false,
-        aich_root: None,
         root_epoch: (&epoch, 0),
     };
     assert!(
@@ -165,13 +163,12 @@ fn claims_and_active_duplicate_precede_local_choice() {
     let store = MetadataStore::in_memory().unwrap();
     let epoch = AtomicU64::new(0);
     let cut = store.capture_download_availability().unwrap();
-    let initial_peers = Default::default();
+    let evidence = Default::default();
     let gate = || DownloadAvailabilityAdmission {
-        initial_peers: &initial_peers,
+        evidence: &evidence,
         cut: &cut,
         availability: LocalContentAvailability::Unavailable,
         redownload: false,
-        aich_root: None,
         root_epoch: (&epoch, 0),
     };
     assert!(
@@ -206,11 +203,10 @@ fn admission_refuses_a_held_metadata_connection_without_using_old_evidence() {
     let result = store.admit_available_download_job(
         &request(),
         DownloadAvailabilityAdmission {
-            initial_peers: &Default::default(),
+            evidence: &Default::default(),
             cut: &cut,
             availability: LocalContentAvailability::ConfirmedAbsent,
             redownload: false,
-            aich_root: None,
             root_epoch: (&epoch, 0),
         },
     );
@@ -237,11 +233,10 @@ fn admission_refuses_external_writer_and_restores_normal_busy_policy() {
     let result = store.admit_available_download_job(
         &request(),
         DownloadAvailabilityAdmission {
-            initial_peers: &Default::default(),
+            evidence: &Default::default(),
             cut: &cut,
             availability: LocalContentAvailability::ConfirmedAbsent,
             redownload: false,
-            aich_root: None,
             root_epoch: (&epoch, 0),
         },
     );
@@ -264,11 +259,10 @@ fn admission_refuses_external_writer_and_restores_normal_busy_policy() {
         .admit_available_download_job(
             &request(),
             DownloadAvailabilityAdmission {
-                initial_peers: &Default::default(),
+                evidence: &Default::default(),
                 cut: &cut,
                 availability: LocalContentAvailability::ConfirmedAbsent,
                 redownload: false,
-                aich_root: None,
                 root_epoch: (&epoch, 0),
             },
         )
@@ -318,7 +312,7 @@ fn availability_queries_use_content_keysets_without_temp_sort_or_history_scan() 
 }
 
 #[test]
-fn initial_peers_are_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
+fn admission_evidence_is_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
     use crate::{
         DownloadIntent, MetadataDownloadInitialPeers, MetadataTransferFileNameObservation,
         MetadataTransferSource,
@@ -326,6 +320,7 @@ fn initial_peers_are_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
     let store = MetadataStore::in_memory().unwrap();
     let epoch = std::sync::atomic::AtomicU64::new(0);
     let peers = MetadataDownloadInitialPeers {
+        discovery_source: None,
         sources: vec![MetadataTransferSource {
             ip: "192.0.2.1".into(),
             tcp_port: 4662,
@@ -348,25 +343,33 @@ fn initial_peers_are_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
     };
     let mut input = request();
     input.intent = DownloadIntent::Stopped;
+    input.piece_size = 8;
+    input.expected_size_bytes = Some(8);
+    let hashes = vec![[0x31; 16], [0x32; 16]];
+    let evidence = DownloadAdmissionEvidence {
+        initial_peers: peers,
+        md4_part_hashes: hashes.clone(),
+        ..Default::default()
+    };
     // A failure in the final child write must roll back the entire admission.
     store.connection().unwrap().execute_batch("CREATE TRIGGER fail_initial_name BEFORE INSERT ON download_job_file_name_observations BEGIN SELECT RAISE(ABORT,'test child failure'); END;").unwrap();
-    let admit = |cut: &crate::MetadataAvailabilityCut| {
+    let admit = |cut: &crate::MetadataAvailabilityCut, evidence: &DownloadAdmissionEvidence| {
         store.admit_available_download_job(
             &input,
             DownloadAvailabilityAdmission {
                 cut,
                 availability: LocalContentAvailability::ConfirmedAbsent,
                 redownload: false,
-                aich_root: None,
-                initial_peers: &peers,
+                evidence,
                 root_epoch: (&epoch, 0),
             },
         )
     };
-    assert!(admit(&store.capture_download_availability().unwrap()).is_err());
+    assert!(admit(&store.capture_download_availability().unwrap(), &evidence).is_err());
     for table in [
         "download_jobs",
         "download_job_sources",
+        "download_job_md4_part_hashes",
         "download_job_file_name_observations",
         "known_files",
     ] {
@@ -385,19 +388,42 @@ fn initial_peers_are_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
         .unwrap()
         .execute_batch("DROP TRIGGER fail_initial_name")
         .unwrap();
-    let job = admit(&store.capture_download_availability().unwrap())
+    let job = admit(&store.capture_download_availability().unwrap(), &evidence)
         .unwrap()
         .job;
     assert_eq!(job.intent, DownloadIntent::Stopped);
-    let rows = store.download_job_sources_after(job.token, 0, 10).unwrap();
+    let rows = store
+        .download_job_sources_after(job.token, 0, 10)
+        .unwrap()
+        .sources;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].source.ip, "192.0.2.1");
     assert_eq!(rows[0].reported_file_names.len(), 1);
-    let duplicate = admit(&store.capture_download_availability().unwrap()).unwrap();
+    let duplicate_evidence = DownloadAdmissionEvidence {
+        md4_part_hashes: vec![[0x61; 16], [0x62; 16]],
+        ..Default::default()
+    };
+    let duplicate = admit(
+        &store.capture_download_availability().unwrap(),
+        &duplicate_evidence,
+    )
+    .unwrap();
     assert!(!duplicate.created);
     assert_eq!(duplicate.job, job);
+    let manifest = store
+        .download_job_manifest(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert!(manifest.md4_hashset_acquired);
     assert_eq!(
-        store.download_job_sources_after(job.token, 0, 10).unwrap()[0]
+        manifest.md4_hashset,
+        hashes.iter().map(hex::encode).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        store
+            .download_job_sources_after(job.token, 0, 10)
+            .unwrap()
+            .sources[0]
             .reported_file_names
             .len(),
         1
@@ -408,10 +434,226 @@ fn initial_peers_are_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
             .apply_download_peer_delta(
                 job.token,
                 &crate::MetadataDownloadPeerDelta::Source {
-                    source: peers.sources[0].clone(),
+                    source: evidence.initial_peers.sources[0].clone(),
                     description_only: false,
                 }
             )
             .is_err()
     );
+}
+
+#[test]
+fn hostname_link_hints_reopen_and_promote_once_under_the_current_job_token() {
+    use crate::{DownloadDiscoverySource, MetadataDownloadHostnameHint, MetadataDownloadPeerDelta};
+    use std::{net::Ipv4Addr, num::NonZeroU16};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("hostname-hints.sqlite");
+    let store = MetadataStore::open(&database).unwrap();
+    let epoch = std::sync::atomic::AtomicU64::new(0);
+    let mut input = request();
+    input.intent = DownloadIntent::Stopped;
+    let first = MetadataDownloadHostnameHint {
+        hostname: "a.peer.example.".into(),
+        tcp_port: NonZeroU16::new(4662).unwrap(),
+        user_hash: Some([0x12; 16]),
+        connect_options: Some(0x81),
+    };
+    let conflicting = MetadataDownloadHostnameHint {
+        hostname: "b.peer.example".into(),
+        user_hash: Some([0x34; 16]),
+        connect_options: Some(0x87),
+        ..first.clone()
+    };
+    let mut marker_only = [0; 16];
+    marker_only[5] = 0x0e;
+    marker_only[14] = 0x6f;
+    let negative = MetadataDownloadHostnameHint {
+        hostname: "c.peer.example".into(),
+        user_hash: Some(marker_only),
+        connect_options: Some(0),
+        ..first.clone()
+    };
+    let expected = [
+        first.clone(),
+        conflicting.clone(),
+        MetadataDownloadHostnameHint {
+            user_hash: None,
+            ..negative.clone()
+        },
+    ];
+    let mut evidence = DownloadAdmissionEvidence {
+        hostname_hints: vec![
+            first.clone(),
+            conflicting.clone(),
+            negative.clone(),
+            first.clone(),
+        ],
+        ..Default::default()
+    };
+    let admit = |evidence: &DownloadAdmissionEvidence| {
+        store.admit_available_download_job(
+            &input,
+            DownloadAvailabilityAdmission {
+                cut: &store.capture_download_availability().unwrap(),
+                availability: LocalContentAvailability::ConfirmedAbsent,
+                redownload: false,
+                evidence,
+                root_epoch: (&epoch, 0),
+            },
+        )
+    };
+    let stopped = admit(&evidence).unwrap().job;
+    evidence.hostname_hints[0].hostname = "duplicate.peer.example".into();
+    assert!(!admit(&evidence).unwrap().created);
+    let address = Ipv4Addr::new(192, 0, 2, 13);
+    let promote = MetadataDownloadPeerDelta::ConsumeHostnameHint {
+        hint: first.clone(),
+        accepted_ipv4: Some(address),
+    };
+    assert!(
+        store
+            .download_hostname_hints_after(stopped.token, None, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .apply_download_peer_delta(stopped.token, &promote)
+            .is_err()
+    );
+    drop(store);
+
+    let store = MetadataStore::open(&database).unwrap();
+    let running = store
+        .start_download_job(stopped.token, directory.path())
+        .unwrap()
+        .unwrap();
+    let token = running.token;
+    assert_ne!(token.generation, stopped.token.generation);
+    assert!(
+        store
+            .apply_download_peer_delta(stopped.token, &promote)
+            .is_err()
+    );
+    let page = store.download_hostname_hints_after(token, None, 1).unwrap();
+    assert_eq!(page.as_slice(), &expected[..1]);
+    let next = (&page[0].hostname[..], page[0].tcp_port);
+    assert_eq!(
+        store
+            .download_hostname_hints_after(token, Some(next), 4)
+            .unwrap()
+            .as_slice(),
+        &expected[1..]
+    );
+    assert!(
+        store
+            .download_job_sources_after(token, 0, 8)
+            .unwrap()
+            .sources
+            .is_empty()
+    );
+    assert!(
+        !store
+            .apply_download_peer_delta(
+                token,
+                &MetadataDownloadPeerDelta::ConsumeHostnameHint {
+                    hint: MetadataDownloadHostnameHint {
+                        connect_options: None,
+                        ..first.clone()
+                    },
+                    accepted_ipv4: Some(address),
+                }
+            )
+            .unwrap()
+            .changed
+    );
+
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_resolved_source BEFORE INSERT ON download_job_sources
+         BEGIN SELECT RAISE(ABORT,'test promotion failure'); END;",
+        )
+        .unwrap();
+    assert!(store.apply_download_peer_delta(token, &promote).is_err());
+    assert_eq!(
+        store.download_hostname_hints_after(token, None, 4).unwrap(),
+        expected
+    );
+    store
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse_resolved_source")
+        .unwrap();
+
+    assert!(
+        store
+            .apply_download_peer_delta(token, &promote)
+            .unwrap()
+            .changed
+    );
+    let sources = store
+        .download_job_sources_after(token, 0, 8)
+        .unwrap()
+        .sources;
+    assert_eq!(sources.len(), 1);
+    let source_id = sources[0].id;
+    assert_eq!(
+        sources[0].source.user_hash,
+        first.user_hash.map(hex::encode)
+    );
+    assert_eq!(sources[0].source.connect_options, first.connect_options);
+    assert_eq!(
+        sources[0].discovery_source,
+        Some(DownloadDiscoverySource::FileLink)
+    );
+    assert!(
+        !store
+            .apply_download_peer_delta(token, &promote)
+            .unwrap()
+            .changed
+    );
+    assert!(
+        store
+            .apply_download_peer_delta(
+                token,
+                &MetadataDownloadPeerDelta::ConsumeHostnameHint {
+                    hint: conflicting,
+                    accepted_ipv4: Some(address),
+                }
+            )
+            .unwrap()
+            .changed
+    );
+    assert!(
+        store
+            .apply_download_peer_delta(
+                token,
+                &MetadataDownloadPeerDelta::ConsumeHostnameHint {
+                    hint: negative,
+                    accepted_ipv4: None,
+                }
+            )
+            .unwrap()
+            .changed
+    );
+    assert!(
+        store
+            .download_hostname_hints_after(token, None, 4)
+            .unwrap()
+            .is_empty()
+    );
+    let sources = store
+        .download_job_sources_after(token, 0, 8)
+        .unwrap()
+        .sources;
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].id, source_id);
+    assert_eq!(
+        sources[0].source.user_hash,
+        first.user_hash.map(hex::encode)
+    );
+    assert_eq!(sources[0].source.connect_options, first.connect_options);
 }

@@ -1,10 +1,10 @@
 # Contributing To emulebb-rust
 
 Start with the canonical
-[contributor guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-CONTRIBUTING/)
+[contributor guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-CONTRIBUTING/)
 for repository roles, pinned prerequisites, managed workspace setup, supported
 checks and subsystem orientation. API users can instead follow the
-[API-consumer journey](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/).
+[API-consumer journey](https://emulebb.org/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/).
 
 ## Change Policy
 
@@ -38,7 +38,7 @@ change, test/evidence update, or packaging change.
 
 Use `python -m emule_workspace` from the supported Builder checkout with the
 assigned `--workstream`. The
-[contributor guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-CONTRIBUTING/#run-supported-checks)
+[contributor guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-CONTRIBUTING/#run-supported-checks)
 shows scoped Rust and WebUI commands. Inherit the operator's valid workspace,
 output and Cargo variables; never create repo-local targets or repair variables
 inline.

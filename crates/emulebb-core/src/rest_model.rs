@@ -8,7 +8,6 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
 };
 
-use chrono::{DateTime, Utc};
 use emulebb_ed2k::{
     NatConfig, config::Ed2kRuntimeConfig, ed2k_tcp::Ed2kSecureIdent, ipfilter::IpFilter,
     normalize_ed2k_file_name,
@@ -17,6 +16,7 @@ use emulebb_index::{KadLocalStoreConfig, SnoopQueueConfig};
 use emulebb_settings::product::VpnMode;
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -133,8 +133,8 @@ pub struct ServerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_name_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(default, with = "chrono::serde::ts_seconds_option")]
-    pub host_name_resolved_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::timestamp::option")]
+    pub host_name_resolved_at: Option<OffsetDateTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_name_error: Option<String>,
 }
@@ -144,8 +144,8 @@ pub struct ServerInfo {
 pub struct HostNameResolution {
     pub host_name: Option<String>,
     pub host_name_status: String,
-    #[serde(default, with = "chrono::serde::ts_seconds_option")]
-    pub host_name_resolved_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::timestamp::option")]
+    pub host_name_resolved_at: Option<OffsetDateTime>,
     pub host_name_error: Option<String>,
 }
 
@@ -156,8 +156,8 @@ pub struct KadNode {
     pub ip: String,
     pub host_name: Option<String>,
     pub host_name_status: String,
-    #[serde(default, with = "chrono::serde::ts_seconds_option")]
-    pub host_name_resolved_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::timestamp::option")]
+    pub host_name_resolved_at: Option<OffsetDateTime>,
     pub host_name_error: Option<String>,
     pub udp_port: u16,
     pub tcp_port: u16,
@@ -171,10 +171,10 @@ pub struct KadNode {
     pub tcp_firewalled: bool,
     pub received_hello_packet: bool,
     pub bootstrap: bool,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub created_at: DateTime<Utc>,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub last_seen: DateTime<Utc>,
+    #[serde(with = "time::serde::timestamp")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::timestamp")]
+    pub last_seen: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +279,12 @@ pub fn validate_normalized_search_query(query: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         !query.chars().any(char::is_control),
         "query must be valid UTF-8 without control characters"
+    );
+    // WHY: a pasted file URI belongs to download creation. Sending it as a
+    // keyword creates a search session that cannot resolve the link.
+    anyhow::ensure!(
+        crate::ed2k_file_link_body(query).is_none(),
+        "use POST /api/v1/downloads with an ed2k-link source for eD2K file links"
     );
     anyhow::ensure!(
         query.encode_utf16().count() <= 160,
@@ -428,10 +434,10 @@ pub struct Search {
     pub status_reason: Option<String>,
     #[serde(default)]
     pub progress: SearchProgress,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub created_at: DateTime<Utc>,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::timestamp")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::timestamp")]
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,7 +473,7 @@ pub struct SearchResult {
     #[serde(default)]
     pub media: SearchResultMedia,
     #[serde(default)]
-    pub rating: u8,
+    pub rating: Option<u8>,
     /// AICH search-result metadata retained for integrity evidence and future
     /// corroboration. The REST response projection exposes this deliberately
     /// as `aichHash`; generic serialization remains private-by-default.
@@ -505,15 +511,15 @@ pub struct SearchResultObservation {
     #[serde(default)]
     pub media: SearchResultMedia,
     #[serde(default)]
-    pub rating: u8,
+    pub rating: Option<u8>,
     /// Exact AICH identity claimed by this observation. The REST projection
     /// exposes it as `aichHash` so conflicting server claims stay inspectable.
     #[serde(default, skip_serializing)]
     pub aich_hash: String,
     pub complete: bool,
     pub directory: String,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub observed_at: DateTime<Utc>,
+    #[serde(with = "time::serde::timestamp")]
+    pub observed_at: OffsetDateTime,
 }
 
 impl SearchResult {
@@ -585,9 +591,8 @@ impl SearchResult {
         self.rating = self
             .observations
             .iter()
-            .map(|observation| observation.rating)
-            .max()
-            .unwrap_or_default();
+            .filter_map(|observation| observation.rating)
+            .max();
         self.complete = self
             .observations
             .iter()
@@ -759,7 +764,8 @@ pub(crate) fn observation_quality(
         observation.sources,
         observation.complete_sources,
         observation.size_bytes.is_some(),
-        observation.rating,
+        // Keep name and field tie-breaking stable when rating is unreported.
+        observation.rating.unwrap_or_default(),
     )
 }
 
@@ -786,7 +792,7 @@ fn observations_are_equivalent(
 #[cfg(test)]
 mod search_result_name_tests {
     use super::{SearchResult, SearchResultMedia, SearchResultObservation};
-    use chrono::Utc;
+    use time::OffsetDateTime;
 
     fn observation(name: &str, origin: &str) -> SearchResultObservation {
         SearchResultObservation {
@@ -800,21 +806,23 @@ mod search_result_name_tests {
             source_client_port: None,
             file_type: "doc".to_string(),
             media: SearchResultMedia::default(),
-            rating: 0,
+            rating: None,
             aich_hash: String::new(),
             complete: false,
             directory: String::new(),
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
         }
     }
 
     #[test]
     fn search_display_name_uses_normalized_majority_and_retains_raw_observations() {
+        let mut alternate = observation("Wrong.bin", "server");
+        alternate.rating = Some(0);
         let result = SearchResult::from_observations(
             "search".to_string(),
             "doc".to_string(),
             "00112233445566778899aabbccddeeff".to_string(),
-            observation("Wrong.bin", "server"),
+            alternate,
             [
                 observation("Caf%C3%A9.bin", "global"),
                 observation("Cafe\u{301}.bin", "kad"),
@@ -822,6 +830,7 @@ mod search_result_name_tests {
         );
 
         assert_eq!(result.name, "Café.bin");
+        assert_eq!(result.rating, Some(0));
         assert_eq!(result.observations.len(), 3);
         assert!(
             result
@@ -962,8 +971,8 @@ pub enum NullableStringField {
 pub struct Friend {
     pub user_hash: String,
     pub name: String,
-    #[serde(default, with = "chrono::serde::ts_seconds_option")]
-    pub last_seen: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::timestamp::option")]
+    pub last_seen: Option<OffsetDateTime>,
     pub address: Option<String>,
     pub port: u16,
 }
@@ -1151,7 +1160,9 @@ pub struct IpFilterStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadSource {
-    pub client_id: String,
+    pub id: emulebb_metadata::DownloadSourceId,
+    pub discovery_source: Option<emulebb_metadata::DownloadDiscoverySource>,
+    pub connection_route: emulebb_ed2k::ed2k_transfer::DownloadConnectionRoute,
     // Internal source identifiers and connection options are omitted from the
     // eMuleBB `DownloadSource` contract. The peer is conveyed via `address`.
     #[serde(skip_serializing)]

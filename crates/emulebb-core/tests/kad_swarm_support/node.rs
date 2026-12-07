@@ -4,7 +4,6 @@ use std::{
     time::Duration,
 };
 
-use chrono::Utc;
 use emulebb_index::{KadLocalStore, KadLocalStoreConfig};
 use emulebb_kad_dht::{DhtConfig, DhtNode};
 use emulebb_kad_proto::{
@@ -12,6 +11,7 @@ use emulebb_kad_proto::{
     Res, constants::K,
 };
 use emulebb_kad_routing::Contact;
+use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tokio::{sync::Mutex, task::JoinHandle};
 
@@ -136,7 +136,7 @@ impl LocalKadNode {
             target,
             entries,
             publisher_ip,
-            Utc::now(),
+            OffsetDateTime::now_utc(),
         );
     }
 
@@ -212,7 +212,7 @@ async fn handle_packet(
                 dht.own_id(),
                 &req,
                 SEARCH_RESPONSE_LIMIT,
-                Utc::now(),
+                OffsetDateTime::now_utc(),
             );
             send_search_response(dht, from, response).await;
         }
@@ -221,7 +221,7 @@ async fn handle_packet(
                 dht.own_id(),
                 &req,
                 SEARCH_RESPONSE_LIMIT,
-                Utc::now(),
+                OffsetDateTime::now_utc(),
             );
             send_search_response(dht, from, response).await;
         }
@@ -230,7 +230,7 @@ async fn handle_packet(
                 dht.own_id(),
                 &req,
                 SEARCH_RESPONSE_LIMIT,
-                Utc::now(),
+                OffsetDateTime::now_utc(),
             );
             send_search_response(dht, from, response).await;
         }
@@ -243,7 +243,7 @@ async fn handle_packet(
                 req.target,
                 &req.entries,
                 publisher_ip,
-                Utc::now(),
+                OffsetDateTime::now_utc(),
             );
             send_publish_response(dht, from, req.target, load).await;
         }
@@ -257,7 +257,7 @@ async fn handle_packet(
                 source_ip,
                 from.port(),
                 &req.tags,
-                Utc::now(),
+                OffsetDateTime::now_utc(),
             );
             if let Some(load) = load {
                 send_publish_response(dht, from, req.target, load).await;
@@ -272,7 +272,7 @@ async fn handle_packet(
                 req.publisher_id,
                 publisher_ip,
                 &req.tags,
-                Utc::now(),
+                OffsetDateTime::now_utc(),
             );
             if let Some(load) = load {
                 send_publish_response(dht, from, req.target, load).await;

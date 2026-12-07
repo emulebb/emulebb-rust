@@ -43,14 +43,14 @@ impl EmulebbCore {
 
     /// Network/lifecycle state never waits for SQLite, including VPN monitoring.
     pub async fn status(&self) -> Status {
-        let kad_running = self.state.lock().await.kad_running;
+        let kad_requested = self.state.lock().await.kad_requested;
 
         Status {
             lifecycle: AppLifecycle {
                 state: self.lifecycle_state_name().to_string(),
             },
             uptime_secs: self.started_at.elapsed().as_secs(),
-            kad: self.kad_status(kad_running).await,
+            kad: self.kad_status(kad_requested).await,
             ed2k: self.ed2k_status().await,
             indexing: IndexingStatus {
                 enabled: true,
@@ -65,6 +65,14 @@ impl EmulebbCore {
     pub async fn transfer_stats(
         &self,
     ) -> Result<emulebb_ed2k::ed2k_transfer::RetainedRead<TransferStats>> {
+        self.ed2k_transfers
+            .retry_persistence_status_read(|| self.read_transfer_stats())
+            .await
+    }
+
+    async fn read_transfer_stats(
+        &self,
+    ) -> Result<emulebb_ed2k::ed2k_transfer::RetainedRead<TransferStats>> {
         self.persistence_owner.check_coherent_state()?;
         let mut attempts = self.download_attempts.resource_stats();
         attempts.selected.extend(
@@ -76,14 +84,13 @@ impl EmulebbCore {
         );
         attempts.selected.sort_unstable();
         attempts.selected.dedup();
-        let waiting = *self
+        let counts = self
             .ed2k_transfers
-            .waiting_download_count(attempts.selected)
+            .transfer_status_counts(attempts.selected)
             .await?;
-        let counts = self.ed2k_transfers.transfer_counts().await?;
         let native = self.ed2k_transfers.download_resource_snapshot();
         self.persistence_owner.check_coherent_state()?;
-        counts.try_project(4096, |counts| {
+        counts.try_project(4096, |(waiting, counts)| {
             Ok(TransferStats {
                 resources: DownloadResources {
                     active: attempts.active,

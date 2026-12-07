@@ -21,7 +21,9 @@ fn missing_installation_parent_is_not_created_implicitly() {
         initialize(
             &parent.join("profile"),
             &root.path().join("incoming"),
-            &root.path().join("temp")
+            &root.path().join("temp"),
+            None,
+            None,
         )
         .is_err()
     );
@@ -35,7 +37,7 @@ fn interrupted_final_publication_is_preserved_without_replaying_its_journal() {
     let installation = Installation::begin(&profile).unwrap().unwrap();
     installation.create_stage().unwrap();
     let lease = ProfileLease::acquire(&installation.stage, false).unwrap();
-    prepare_stage(&lease, &incoming, &temporary).unwrap();
+    prepare_stage(&lease, &incoming, &temporary, None, VpnMode::Off).unwrap();
     sync_stage(lease.directory()).unwrap();
     renameat_with(
         CWD,
@@ -49,7 +51,7 @@ fn interrupted_final_publication_is_preserved_without_replaying_its_journal() {
     let before = fs::read(&journal).unwrap();
     drop(lease);
     drop(installation);
-    initialize(&profile, &incoming, &temporary).unwrap();
+    initialize(&profile, &incoming, &temporary, None, None).unwrap();
     assert_eq!(fs::read(journal).unwrap(), before);
     let store = MetadataStore::open(profile.join(PROFILE_METADATA_FILE)).unwrap();
     assert_eq!(store.load_app_settings().unwrap().revision.get(), 3);
@@ -59,12 +61,14 @@ fn interrupted_final_publication_is_preserved_without_replaying_its_journal() {
 fn fresh_installation_publishes_canonical_settings_and_private_bootstrap() {
     let root = tempfile::tempdir().unwrap();
     let (profile, incoming, temporary) = inputs(root.path());
-    initialize(&profile, &incoming, &temporary).unwrap();
+    initialize(&profile, &incoming, &temporary, None, None).unwrap();
     let store = MetadataStore::open(profile.join(PROFILE_METADATA_FILE)).unwrap();
     let snapshot = store.load_app_settings().unwrap();
     assert_eq!(snapshot.revision.get(), 3);
     assert_eq!(snapshot.saved.storage.incoming_directory.value, incoming);
     assert_eq!(snapshot.saved.storage.temp_directory.value, temporary);
+    assert_eq!(snapshot.saved.security.vpn_guard.mode.value, VpnMode::Off);
+    assert!(!snapshot.saved.network.hostname_lookup.enabled.value);
     assert_eq!(
         snapshot.saved.storage.incoming_directory.mode,
         ValueMode::Custom
@@ -92,6 +96,127 @@ fn fresh_installation_publishes_canonical_settings_and_private_bootstrap() {
 }
 
 #[test]
+fn gluetun_installation_seeds_settings_once_and_keeps_offline_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let (profile, incoming, temporary) = inputs(root.path());
+    let dns = "9.9.9.9:53";
+    initialize(&profile, &incoming, &temporary, Some(OsStr::new(dns)), None).unwrap();
+
+    let store = MetadataStore::open(profile.join(PROFILE_METADATA_FILE)).unwrap();
+    let saved = store.load_app_settings().unwrap().saved;
+    assert_eq!(
+        saved.network.p2p.bind_interface.value.as_deref(),
+        Some("tun0")
+    );
+    assert_eq!(saved.security.vpn_guard.mode.value, VpnMode::Off);
+    assert!(saved.network.hostname_lookup.enabled.value);
+    assert_eq!(
+        saved.network.hostname_lookup.dns_servers.value,
+        [dns.parse::<SocketAddrV4>().unwrap()]
+    );
+    drop(store);
+
+    run_offline_settings(
+        profile.clone(),
+        OfflineSettingsOperation::Set {
+            key: "network.hostnameLookup.dnsServers".to_owned(),
+            value: r#"["192.0.2.53:53"]"#.to_owned(),
+        },
+    )
+    .unwrap();
+    initialize(
+        &profile,
+        &incoming,
+        &temporary,
+        Some(OsStr::new("1.1.1.1:53")),
+        None,
+    )
+    .unwrap();
+    let store = MetadataStore::open(profile.join(PROFILE_METADATA_FILE)).unwrap();
+    assert_eq!(
+        store
+            .load_app_settings()
+            .unwrap()
+            .saved
+            .network
+            .hostname_lookup
+            .dns_servers
+            .value,
+        ["192.0.2.53:53".parse::<SocketAddrV4>().unwrap()]
+    );
+}
+
+#[test]
+fn fresh_container_keys_are_unique_and_survive_restart() {
+    let direct_root = tempfile::tempdir().unwrap();
+    let (direct, incoming, temporary) = inputs(direct_root.path());
+    initialize(&direct, &incoming, &temporary, None, None).unwrap();
+    let direct_key = host_bootstrap::read(&direct).unwrap().unwrap().api_key;
+
+    let vpn_root = tempfile::tempdir().unwrap();
+    let (vpn, incoming, temporary) = inputs(vpn_root.path());
+    let gluetun_dns = Some(OsStr::new("1.1.1.1:53"));
+    initialize(
+        &vpn,
+        &incoming,
+        &temporary,
+        gluetun_dns,
+        Some(OsStr::new("block")),
+    )
+    .unwrap();
+    let vpn_key = host_bootstrap::read(&vpn).unwrap().unwrap().api_key;
+    assert_eq!(direct_key.len(), 64);
+    assert_eq!(vpn_key.len(), 64);
+    assert_ne!(direct_key, vpn_key);
+
+    initialize(&vpn, &incoming, &temporary, gluetun_dns, None).unwrap();
+    let store = MetadataStore::open(vpn.join(PROFILE_METADATA_FILE)).unwrap();
+    assert_eq!(
+        store
+            .load_app_settings()
+            .unwrap()
+            .saved
+            .security
+            .vpn_guard
+            .mode
+            .value,
+        VpnMode::Block
+    );
+    assert_eq!(
+        host_bootstrap::read(&vpn).unwrap().unwrap().api_key,
+        vpn_key
+    );
+}
+
+#[test]
+fn invalid_gluetun_dns_never_publishes_a_profile_and_can_be_corrected() {
+    let root = tempfile::tempdir().unwrap();
+    let (profile, incoming, temporary) = inputs(root.path());
+    for invalid_dns in ["1.1.1.1", "[::1]:53", "1.1.1.1:0"] {
+        assert!(
+            initialize(
+                &profile,
+                &incoming,
+                &temporary,
+                Some(OsStr::new(invalid_dns)),
+                None,
+            )
+            .is_err()
+        );
+        assert!(!profile.exists());
+    }
+    initialize(
+        &profile,
+        &incoming,
+        &temporary,
+        Some(OsStr::new("1.1.1.1:53")),
+        None,
+    )
+    .unwrap();
+    assert!(profile.is_dir());
+}
+
+#[test]
 fn existing_final_profile_is_preserved_without_loading_or_provisioning_it() {
     let root = tempfile::tempdir().unwrap();
     let (profile, incoming, temporary) = inputs(root.path());
@@ -100,7 +225,7 @@ fn existing_final_profile_is_preserved_without_loading_or_provisioning_it() {
     // Even an abandoned malformed journal cannot authorize replay into final.
     let journal = profile.parent().unwrap().join(".profile.provision.json");
     fs::write(&journal, "interrupted record").unwrap();
-    initialize(&profile, &incoming, &temporary).unwrap();
+    initialize(&profile, &incoming, &temporary, None, None).unwrap();
     assert_eq!(
         fs::read_to_string(profile.join(PROFILE_SETTINGS_FILE)).unwrap(),
         "operator contents"
@@ -117,7 +242,7 @@ fn interruption_after_journal_before_stage_resumes_automatically() {
     assert!(installation.journal_path.is_file());
     assert!(!installation.stage.exists());
     drop(installation);
-    initialize(&profile, &incoming, &temporary).unwrap();
+    initialize(&profile, &incoming, &temporary, None, None).unwrap();
     assert!(profile.join(PROFILE_METADATA_FILE).is_file());
 }
 
@@ -142,7 +267,7 @@ fn resume_preserves_staged_user_edits_and_relative_final_namespace() {
         )
         .unwrap();
     }
-    initialize(&profile, &incoming, &temporary).unwrap();
+    initialize(&profile, &incoming, &temporary, None, None).unwrap();
     let store = MetadataStore::open(profile.join(PROFILE_METADATA_FILE)).unwrap();
     let snapshot = store.load_app_settings().unwrap();
     assert_eq!(snapshot.revision.get(), 4);
@@ -166,14 +291,14 @@ fn already_committed_staging_steps_are_not_replayed() {
     let installation = Installation::begin(&profile).unwrap().unwrap();
     installation.create_stage().unwrap();
     let lease = ProfileLease::acquire(&installation.stage, false).unwrap();
-    prepare_stage(&lease, &incoming, &temporary).unwrap();
+    prepare_stage(&lease, &incoming, &temporary, None, VpnMode::Off).unwrap();
     let before = open_owned_settings(&lease)
         .unwrap()
         .load_app_settings()
         .unwrap();
     drop(lease);
     drop(installation);
-    initialize(&profile, &incoming, &temporary).unwrap();
+    initialize(&profile, &incoming, &temporary, None, None).unwrap();
     let store = MetadataStore::open(profile.join(PROFILE_METADATA_FILE)).unwrap();
     assert_eq!(store.load_app_settings().unwrap(), before);
 }
@@ -194,7 +319,7 @@ fn unknown_or_unbounded_journal_never_creates_or_cleans_a_stage() {
         let unowned = parent.join("unowned");
         fs::create_dir(&unowned).unwrap();
         fs::write(unowned.join("sentinel"), "preserve").unwrap();
-        assert!(initialize(&profile, &incoming, &temporary).is_err());
+        assert!(initialize(&profile, &incoming, &temporary, None, None).is_err());
         assert!(!profile.exists());
         assert_eq!(fs::read_to_string(&journal).unwrap(), contents);
         assert_eq!(
@@ -213,7 +338,7 @@ fn redirected_stage_is_not_opened_or_modified() {
     fs::create_dir(&external).unwrap();
     symlink(&external, &installation.stage).unwrap();
     drop(installation);
-    assert!(initialize(&profile, &incoming, &temporary).is_err());
+    assert!(initialize(&profile, &incoming, &temporary, None, None).is_err());
     assert!(fs::read_dir(external).unwrap().next().is_none());
 }
 
@@ -222,10 +347,10 @@ fn parent_lock_prevents_competing_installations() {
     let root = tempfile::tempdir().unwrap();
     let (profile, incoming, temporary) = inputs(root.path());
     let installation = Installation::begin(&profile).unwrap().unwrap();
-    assert!(initialize(&profile, &incoming, &temporary).is_err());
+    assert!(initialize(&profile, &incoming, &temporary, None, None).is_err());
     assert!(!installation.stage.exists());
     drop(installation);
-    initialize(&profile, &incoming, &temporary).unwrap();
+    initialize(&profile, &incoming, &temporary, None, None).unwrap();
 }
 
 #[test]
@@ -238,7 +363,7 @@ fn redirected_database_is_rejected_before_opening_or_writing_it() {
     fs::write(&external, "preserve").unwrap();
     symlink(&external, installation.stage.join(PROFILE_METADATA_FILE)).unwrap();
     drop(installation);
-    assert!(initialize(&profile, &incoming, &temporary).is_err());
+    assert!(initialize(&profile, &incoming, &temporary, None, None).is_err());
     assert_eq!(fs::read_to_string(external).unwrap(), "preserve");
     assert!(!profile.exists());
 }
@@ -250,7 +375,7 @@ fn no_replace_publication_preserves_a_competing_final_profile() {
     let installation = Installation::begin(&profile).unwrap().unwrap();
     installation.create_stage().unwrap();
     let lease = ProfileLease::acquire(&installation.stage, false).unwrap();
-    prepare_stage(&lease, &incoming, &temporary).unwrap();
+    prepare_stage(&lease, &incoming, &temporary, None, VpnMode::Off).unwrap();
     sync_stage(lease.directory()).unwrap();
     fs::create_dir(&profile).unwrap();
     fs::write(profile.join("sentinel"), "winner").unwrap();
@@ -276,7 +401,7 @@ fn cross_filesystem_publication_has_no_copy_or_overwrite_fallback() {
     let mut installation = Installation::begin(&profile).unwrap().unwrap();
     installation.create_stage().unwrap();
     let lease = ProfileLease::acquire(&installation.stage, false).unwrap();
-    prepare_stage(&lease, &incoming, &temporary).unwrap();
+    prepare_stage(&lease, &incoming, &temporary, None, VpnMode::Off).unwrap();
     installation.destination = shared_memory.path().join("profile");
     assert!(installation.publish().is_err());
     assert!(!installation.destination.exists());

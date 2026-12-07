@@ -1,15 +1,19 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Download, Ellipsis, Search } from "lucide-preact";
-import type { SearchItem } from "./api";
+import type { DownloadSource, SearchItem } from "./api";
 import type { Appearance, AppearancePreference } from "./appearance";
 import { UpdateWarning } from "./components";
 import { formatBytes, formatExactSearchBytes, formatProgress } from "./format";
 import { SearchLocalDetails, SearchLocalLabels } from "./searchLocalEvidence";
+import { searchDownloadKey } from "./searchDownloads";
 import { pathForRoute, type AppRoute, type Tab } from "./routes";
 import {
   DownloadStateLabel,
+  DownloadEvidence,
   SourceCountPair,
+  downloadDiscoveryLabel,
+  downloadConnectionLabel,
   normalizeSearchQuery,
   queueSearchResult,
   searchQueryValidationError,
@@ -198,8 +202,16 @@ export function MobileDownloads(props: DownloadsViewProps) {
         <DownloadStateLabel download={downloads.details} />
         <span>{formatProgress(downloads.details)} · {downloads.details.sizeBytes === null ? "Unknown size" : formatBytes(downloads.details.sizeBytes)}</span>
         {downloads.details.category && <span>Category: {downloads.details.category}</span>}
-        {downloads.details.delivery?.path && <span>File: {downloads.details.delivery.path}</span>}
+        {downloads.details.delivery.displayPath && <span>File: {downloads.details.delivery.displayPath}</span>}
         {downloads.details.failure && <span>{downloads.details.failure.message}</span>}
+        <DownloadEvidence<DownloadSource> key={selectedId} path={`downloads/${selectedId}/sources`}
+          label="Sources" client={props.client} refreshGeneration={props.refreshGeneration}
+          render={(sources) => sources.length === 0 ? <p>No sources for this download.</p>
+            : <ul class="phone-list">{sources.map((source) => <li key={source.id}>
+              <strong>{source.userName || source.address || source.id}</strong>
+              <div>Discovered via {downloadDiscoveryLabel(source)}</div>
+              <div>Connection route {downloadConnectionLabel(source)}</div>
+            </li>)}</ul>} />
         <button type="button" onClick={() => {
           if (downloads.details) downloads.remove(downloads.details, false);
         }}>Remove from list</button>
@@ -263,7 +275,7 @@ export function MobileSearch(props: SearchViewProps) {
     {!results && (props.readError ? <p role="alert">{props.readError}</p> : props.selectedSearchId && <p>Loading results…</p>)}
     {results?.length === 0 && <p>No results.</p>}
     {results?.map((result) => {
-      const status = props.downloadStatus.get(result.hash.toLowerCase());
+      const pending = props.pendingDownloads.has(searchDownloadKey(props.selectedSearchId ?? "", result.id));
       return <article class="phone-card phone-list" key={result.id}>
         <strong>{result.displayName ?? result.hash}</strong>
         <SearchLocalLabels local={result.local} />
@@ -271,9 +283,8 @@ export function MobileSearch(props: SearchViewProps) {
         <div class="phone-card-meta">
           <span title={result.sizeBytes === null ? undefined : result.sizeBytes + " bytes"}>{result.sizeBytes === null ? "Unknown size" : formatExactSearchBytes(result.sizeBytes)}</span>
           <span title="Reported complete and partial source estimates from one search observation">Seeds / Peers <SourceCountPair counts={result.reportedSourceCounts} /></span>
-          {typeof status === "string" ? <span class="phone-queued">Queued</span>
-            : <button type="button" class="phone-primary" disabled={typeof status === "symbol" || !props.selectedSearchId}
-              onClick={() => void queueSearchResult(props, result)}>{typeof status === "symbol" ? "Queuing…" : "Download"}</button>}
+          {result.local.downloadId === null && <button type="button" class="phone-primary" disabled={pending || !props.selectedSearchId}
+              onClick={() => void queueSearchResult(props, result)}>{pending ? "Queuing…" : "Download"}</button>}
         </div>
       </article>;
     })}

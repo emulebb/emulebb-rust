@@ -30,12 +30,17 @@ impl EmulebbCore {
         crate::shared_directories::seal_reload(self);
     }
 
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.lifecycle.load(Ordering::SeqCst) == LIFECYCLE_SHUTTING_DOWN
+    }
+
     /// The REST `app.lifecycle.state` token for the current phase. Must stay
     /// within the contract enum `[starting, running, shuttingdown, done]`.
     pub(crate) fn lifecycle_state_name(&self) -> &'static str {
-        match self.lifecycle.load(Ordering::SeqCst) {
-            LIFECYCLE_SHUTTING_DOWN => "shuttingdown",
-            _ => "running",
+        if self.is_shutting_down() {
+            "shuttingdown"
+        } else {
+            "running"
         }
     }
 }

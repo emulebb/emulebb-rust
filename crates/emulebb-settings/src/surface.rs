@@ -119,6 +119,13 @@ const SETTINGS_SECTION_RESOURCES: &[SettingsSectionResourceSpec] = &[
         description: "Runtime diagnostics and diagnostic operations.",
     },
     SettingsSectionResourceSpec {
+        name: "storage",
+        class: SettingSurfaceClass::ExistingSectionResource,
+        route: "/api/v1/storage",
+        ui_section: "Storage diagnostics",
+        description: "Available and total space for daemon paths, including download folders and sharing roots.",
+    },
+    SettingsSectionResourceSpec {
         name: "logs",
         class: SettingSurfaceClass::ExistingSectionResource,
         route: "/api/v1/logs",

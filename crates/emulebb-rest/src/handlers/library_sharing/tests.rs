@@ -88,6 +88,91 @@ async fn sharing_action_has_ordered_idempotent_hash_outcomes_and_preserves_jobs_
 }
 
 #[tokio::test]
+async fn sharing_commit_uncertainty_preserves_receipts_and_closes_admission() {
+    let root = unique_test_dir("sharing-commit-fault");
+    let database = root.join("catalog.sqlite");
+    let core =
+        Arc::new(EmulebbCore::new("test", FileIndex::open(&database).unwrap(), &root).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let first = known_library_hash(&app, 1).await;
+    let second = known_library_hash(&app, 2).await;
+    let third = known_library_hash(&app, 3).await;
+    let sql = rusqlite::Connection::open(database).unwrap();
+    sql.execute_batch(
+        "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse_second_sharing AFTER UPDATE OF sharing_enabled ON known_files
+         WHEN old.ed2k_hash=x'02020202020202020202020202020202'
+         BEGIN INSERT INTO fixture_child VALUES(1); END;",
+    )
+    .unwrap();
+
+    let (status, body) = request(
+        &app,
+        "POST",
+        PATH,
+        Some(json!({"enabled":false,"hashes":[first,second,third]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(body["data"][0]["hash"], first);
+    assert_eq!(body["data"][0]["status"], "accepted");
+    assert_eq!(body["data"][1]["hash"], second);
+    assert_eq!(body["data"][1]["httpStatus"], 503);
+    assert_eq!(body["data"][1]["error"]["code"], "PERSISTENCE_UNAVAILABLE");
+    assert_eq!(body["data"][1]["error"]["details"], json!({}));
+    assert_eq!(body["data"][2]["hash"], third);
+    assert_eq!(body["data"][2]["httpStatus"], 503);
+    assert_eq!(body["data"][2]["error"]["code"], "PERSISTENCE_CLOSING");
+    let (status, body) = request(
+        &app,
+        "POST",
+        PATH,
+        Some(json!({"enabled":false,"hashes":[third]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "PERSISTENCE_UNAVAILABLE");
+    for (hash, expected) in [(&first, false), (&second, true), (&third, true)] {
+        let enabled: bool = sql
+            .query_row(
+                "SELECT sharing_enabled FROM known_files WHERE lower(hex(ed2k_hash))=?1",
+                [hash],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(enabled, expected);
+    }
+}
+
+#[tokio::test]
+async fn sharing_action_returns_a_full_error_receipt_at_the_batch_limit() {
+    let app = test_router();
+    let hashes = (0..100).map(|id| format!("{id:032x}")).collect::<Vec<_>>();
+    let (status, body) = request(
+        &app,
+        "POST",
+        PATH,
+        Some(json!({"enabled":false,"hashes":hashes})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    let items = body["data"].as_array().unwrap();
+    assert_eq!(items.len(), hashes.len());
+    for (item, hash) in items.iter().zip(hashes) {
+        assert_eq!(item["hash"], hash);
+        assert_eq!(item["httpStatus"], 404);
+        assert_eq!(item["error"]["code"], "NOT_FOUND");
+    }
+}
+
+#[tokio::test]
 async fn malformed_sharing_selection_is_refused_before_any_change() {
     let app = test_router();
     let hash = known_library_hash(&app, 0xab).await;

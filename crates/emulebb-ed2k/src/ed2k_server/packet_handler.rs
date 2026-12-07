@@ -470,10 +470,7 @@ async fn apply_server_ident(
         );
         return;
     }
-    let ident = decode_server_ident_snapshot_with_encoding(
-        payload,
-        server_string_encoding(session.server_flags),
-    );
+    let ident = decode_server_ident_snapshot(payload);
     {
         let mut guard = session.state.write().await;
         if let Some(name) = &ident.name {
@@ -663,23 +660,14 @@ pub(super) struct DecodedServerIdent {
 }
 
 pub(super) fn decode_server_ident_snapshot(payload: &[u8]) -> DecodedServerIdent {
-    decode_server_ident_snapshot_with_encoding(payload, Ed2kStringEncoding::Utf8)
-}
-
-fn decode_server_ident_snapshot_with_encoding(
-    payload: &[u8],
-    encoding: Ed2kStringEncoding,
-) -> DecodedServerIdent {
-    decode_server_ident_details_with_encoding(payload, encoding).unwrap_or_else(|error| {
-        DecodedServerIdent {
-            name: None,
-            description: None,
-            soft_files: None,
-            hard_files: None,
-            offer_files_capability: OfferFilesCapabilityAdvertisement::Invalid(format!(
-                "malformed OP_SERVERIDENT: {error:#}"
-            )),
-        }
+    decode_server_ident_details(payload).unwrap_or_else(|error| DecodedServerIdent {
+        name: None,
+        description: None,
+        soft_files: None,
+        hard_files: None,
+        offer_files_capability: OfferFilesCapabilityAdvertisement::Invalid(format!(
+            "malformed OP_SERVERIDENT: {error:#}"
+        )),
     })
 }
 
@@ -710,13 +698,6 @@ fn set_capability_value(
 }
 
 pub(super) fn decode_server_ident_details(payload: &[u8]) -> Result<DecodedServerIdent> {
-    decode_server_ident_details_with_encoding(payload, Ed2kStringEncoding::Utf8)
-}
-
-fn decode_server_ident_details_with_encoding(
-    payload: &[u8],
-    encoding: Ed2kStringEncoding,
-) -> Result<DecodedServerIdent> {
     if payload.len() < 26 {
         return Ok(DecodedServerIdent {
             name: None,
@@ -739,7 +720,9 @@ fn decode_server_ident_details_with_encoding(
     let mut hard_files = None;
     let mut limit_errors = Vec::new();
     for _ in 0..tag_count {
-        let (tag, rest) = decode_tag_details(cursor, encoding)?;
+        // WHY: servers can send UTF-8 identity tags before advertising Unicode.
+        // Match server.met and tagged UDP, with the same fallback for legacy bytes.
+        let (tag, rest) = decode_tag_details(cursor, Ed2kStringEncoding::Utf8)?;
         cursor = rest;
         match &tag.name {
             DecodedTagName::Numeric(ST_SERVERNAME) => {

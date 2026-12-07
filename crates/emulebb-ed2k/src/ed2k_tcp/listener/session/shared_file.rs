@@ -931,8 +931,10 @@ async fn source_exchange_peers_excluding(
                 Some(None) => continue,
                 None => (entry.user_hash, entry.connect_options),
             };
-            if requester
-                .is_some_and(|requester| requester.excludes((entry.ip, entry.tcp_port), user_hash))
+            if transfer_runtime.is_client_banned(Some(entry.ip), user_hash.as_ref())
+                || requester.is_some_and(|requester| {
+                    requester.excludes((entry.ip, entry.tcp_port), user_hash)
+                })
             {
                 continue;
             }
@@ -960,7 +962,9 @@ async fn source_exchange_peers_excluding(
         live.into_iter()
             .filter_map(|((ip, tcp_port), status)| {
                 let (user_hash, connect_options) = status?;
-                if requester.is_some_and(|requester| requester.excludes((ip, tcp_port), user_hash))
+                if transfer_runtime.is_client_banned(Some(ip), user_hash.as_ref())
+                    || requester
+                        .is_some_and(|requester| requester.excludes((ip, tcp_port), user_hash))
                 {
                     return None;
                 }
@@ -1142,6 +1146,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_source_exchange_omits_banned_recorded_and_live_sources() {
+        use crate::ed2k_transfer::Ed2kSourceHint;
+        use emulebb_metadata::{MetadataPartialShare, MetadataStore, MetadataTransferRange};
+
+        let root = crate::paths::unique_test_dir("sx2-partial-banned-sources");
+        let metadata = MetadataStore::in_memory().unwrap();
+        let runtime =
+            Ed2kTransferRuntime::load_or_create_with_metadata(&root, metadata.clone()).unwrap();
+        let hash = Ed2kHash([0x41; 16]);
+        let size = ED2K_PART_SIZE + 1;
+        let job = crate::ed2k_transfer::test_support::admit_download_job(
+            &runtime,
+            hash,
+            "Sample.bin".into(),
+            size,
+        );
+        drop(runtime.ensure_job(&job).await.unwrap());
+        let shared = Ed2kSharedEntry::from_partial_share(MetadataPartialShare {
+            job_token: job.token,
+            file_hash: hash.to_string(),
+            display_name: "Sample.bin".into(),
+            file_size: size,
+            aich_root: None,
+            upload_priority: "normal".into(),
+            auto_upload_priority: false,
+            comment: String::new(),
+            rating: 0,
+            ranges: vec![MetadataTransferRange {
+                start: 0,
+                end: ED2K_PART_SIZE,
+            }],
+        });
+        let address = |host| Ipv4Addr::new(192, 0, 2, host);
+        for (host, user_hash) in [(1, [0x41; 16]), (2, [0x42; 16]), (4, [0x44; 16])] {
+            runtime
+                .remember_source(
+                    job.token,
+                    Ed2kSourceHint {
+                        ip: address(host).to_string(),
+                        tcp_port: 4662,
+                        user_hash: Some(hex::encode(user_hash)),
+                        connect_options: Some(0x03),
+                        file_comment: String::new(),
+                        file_rating: 0,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        for (host, live_hash) in [(2, [0x52; 16]), (3, [0x53; 16])] {
+            assert!(runtime.note_download_source_part_bitmap(
+                job.token,
+                SocketAddr::from((address(host), 4662)),
+                Some(live_hash),
+                Some(0x07),
+                vec![true, false],
+            ));
+        }
+        // The stale hash on a recorded endpoint cannot ban a different live peer.
+        runtime.ban_client(None, Some([0x42; 16]));
+        let requester = SourceExchangeRequester {
+            peer_addr: SocketAddr::from((address(99), 4662)),
+            direct_endpoint: None,
+            user_hash: None,
+        };
+        for apply_bans in [false, true] {
+            if apply_bans {
+                runtime.ban_client(Some(address(1)), None);
+                runtime.ban_client(None, Some([0x52; 16]));
+                runtime.ban_client(None, Some([0x53; 16]));
+            }
+            let peers = source_exchange_peers(&runtime, &hash, &shared, 4, requester, None)
+                .await
+                .unwrap();
+            let packet = encode_answer_sources2(&hash, 4, &peers).unwrap();
+            let (reply_hash, reply_peers) =
+                crate::ed2k_tcp::codec::decode_answer_sources2_payload(&packet[6..]).unwrap();
+            assert_eq!(reply_hash, hash);
+            if apply_bans {
+                assert_eq!(reply_peers.len(), 1);
+                assert_eq!(reply_peers[0].ip, address(4).octets());
+            } else {
+                assert_eq!(reply_peers.len(), 4);
+                assert!(reply_peers.iter().any(|peer| {
+                    peer.ip == address(2).octets() && peer.user_hash == Some([0x52; 16])
+                }));
+            }
+        }
+        let rows = metadata
+            .download_job_source_endpoints_after(job.token, 0, 4)
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .any(|row| { row.ip == address(2) && row.user_hash == Some([0x42; 16]) })
+        );
+    }
+
+    #[tokio::test]
     async fn source_exchange_cap_counts_only_encodable_peers() {
         use emulebb_metadata::{MetadataDownloadPeerDelta, MetadataStore, MetadataTransferSource};
 
@@ -1179,7 +1282,7 @@ mod tests {
         metadata
             .apply_download_peer_delta(
                 job.token,
-                &MetadataDownloadPeerDelta::RoutedSource {
+                &MetadataDownloadPeerDelta::DiscoveredSource {
                     source: MetadataTransferSource {
                         ip: "203.0.113.9".to_owned(),
                         tcp_port: 4662,
@@ -1188,7 +1291,8 @@ mod tests {
                         file_comment: String::new(),
                         file_rating: 0,
                     },
-                    route: MetadataDownloadSourceRoute::DirectWithServer(server),
+                    route: Some(MetadataDownloadSourceRoute::DirectWithServer(server)),
+                    discovery_source: Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
                 },
             )
             .unwrap();
@@ -1299,7 +1403,9 @@ mod tests {
                     pending_observation: true,
                 });
             }
-            let _reply = queue.start_upload_reply(&runtime, identity, &hash).await;
+            let _reply = queue
+                .start_upload_reply(&runtime, identity, &hash, None)
+                .await;
             assert!(queue.is_attached());
             if marker == 0x23 {
                 queue.release(&runtime).await;

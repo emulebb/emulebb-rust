@@ -2,7 +2,6 @@
 
 use crate::NullableStringField;
 use anyhow::{Result, ensure};
-use emulebb_ed2k::long_path::normal_path;
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) fn normalize_category_name(name: String) -> Result<String> {
@@ -36,37 +35,17 @@ pub(crate) fn resolve_category_path(
                 profile.join(path)
             };
             #[cfg(windows)]
-            validate_windows_category_path(&path)?;
-            let native = normal_path(&path);
-            let value = native.to_str().ok_or_else(|| {
+            ensure!(
+                emulebb_settings::product::is_windows_filesystem_path(&path),
+                "category path must use valid Windows filesystem names"
+            );
+            // Keep a Windows verbatim namespace in the saved execution path.
+            let value = path.to_str().ok_or_else(|| {
                 anyhow::anyhow!("resolved category path cannot be represented as Unicode")
             })?;
             Ok(Some(value.to_owned()))
         }
     }
-}
-
-#[cfg(windows)]
-fn validate_windows_category_path(path: &Path) -> Result<()> {
-    use std::path::Prefix;
-
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => ensure!(
-                !matches!(prefix.kind(), Prefix::DeviceNS(_)),
-                "Windows device namespaces are invalid for category paths"
-            ),
-            Component::Normal(name) => ensure!(
-                !name
-                    .as_encoded_bytes()
-                    .iter()
-                    .any(|byte| { *byte < b' ' || b"<>:\"/\\|?*".contains(byte) }),
-                "category path contains an invalid Windows filename character"
-            ),
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -90,9 +69,12 @@ mod tests {
             assert!(resolve(r"C:drive-relative").is_err());
             assert!(resolve(r"\root-relative").is_err());
             assert!(resolve(r"\\.\pipe\category").is_err());
+            assert!(resolve(r"\\server\bad?share\Incoming").is_err());
             for value in [r"invalid\name*", r"name:stream", "control\u{1}"] {
                 assert!(resolve(value).is_err(), "{value:?}");
             }
+            let volume = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Incoming";
+            assert_eq!(resolve(volume).unwrap().as_deref(), Some(volume));
         }
         #[cfg(unix)]
         assert_eq!(

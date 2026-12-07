@@ -1,21 +1,32 @@
 //! Retained metadata reads, with execution hydration admitted explicitly.
+use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
 use super::read_result::RetainedRead;
 use super::*;
 use crate::ed2k_transfer as transfer;
 use anyhow::Context;
-use emulebb_metadata::{DownloadJobRecord, JobId};
+use emulebb_metadata::{
+    DOWNLOAD_CHANGE_BATCH_LIMIT, DOWNLOAD_CONTENT_PAGE_LIMIT, DownloadContentHead,
+    DownloadContentPage, DownloadJobRecord, JobId, JobToken, MetadataDownloadHostnameHint,
+    MetadataStorageInventory, MetadataStorageInventoryTooLarge, MetadataStore,
+};
+
+const DOWNLOAD_HOSTNAME_HINT_PAGE_SIZE: usize = 4;
 
 #[derive(Clone)]
 pub(in crate::ed2k_transfer) enum JobRead {
     Exact(JobId),
+    StorageInventory,
     Detail(JobId),
     Parts(JobId, Option<u32>, usize),
     VerifiedParts(emulebb_metadata::JobToken),
     Query(emulebb_metadata::DownloadJobQuery),
+    ContentHeads(Vec<JobId>),
+    ContentUpperJob,
+    ContentPage(Option<JobId>, Option<JobId>, usize),
     Counts,
-    Waiting(Vec<JobId>),
+    TransferStatusCounts(Vec<JobId>),
     UploadFile([u8; 16]),
     UploadFiles(Vec<[u8; 16]>, Arc<super::capacity::UploadReadPermit>),
     ServerPage(emulebb_metadata::MetadataServerQuery),
@@ -31,7 +42,6 @@ pub(in crate::ed2k_transfer) enum JobRead {
         emulebb_metadata::JobToken,
         Option<u64>,
     ),
-    TransferCounts,
     Execution(emulebb_metadata::JobToken),
     SelectExecution(emulebb_metadata::JobToken),
     Sources(emulebb_metadata::JobToken, i64, usize),
@@ -47,9 +57,10 @@ pub(in crate::ed2k_transfer) enum JobRead {
     Comments(emulebb_metadata::JobToken, i64, usize),
     Source(
         emulebb_metadata::JobToken,
-        emulebb_metadata::MetadataDownloadSourceSelector,
+        emulebb_metadata::DownloadSourceId,
     ),
     Endpoints(emulebb_metadata::JobToken, i64, usize, bool),
+    HostnameHints(JobToken, Option<(String, NonZeroU16)>),
     Names(emulebb_metadata::JobToken, i64, usize),
     Latest([u8; 16]),
     Publish(Option<[u8; 16]>, usize),
@@ -61,12 +72,16 @@ pub(in crate::ed2k_transfer) enum JobRead {
 }
 pub(in crate::ed2k_transfer) enum JobReadResult {
     Exact(Option<RetainedRead<DownloadJobRecord>>),
+    StorageInventory(RetainedRead<MetadataStorageInventory>),
     Detail(Option<RetainedRead<emulebb_metadata::MetadataDownloadDetail>>),
     Parts(Option<RetainedRead<emulebb_metadata::MetadataDownloadPartPage>>),
     VerifiedParts(Option<RetainedRead<emulebb_metadata::MetadataDownloadVerifiedParts>>),
     Query(RetainedRead<emulebb_metadata::DownloadJobPage>),
+    ContentHeads(Option<RetainedRead<Vec<DownloadContentHead>>>),
+    ContentUpperJob(Option<JobId>),
+    ContentPage(RetainedRead<DownloadContentPage>),
     Counts(RetainedRead<emulebb_metadata::DownloadJobCounts>),
-    Waiting(RetainedRead<u64>),
+    TransferStatusCounts(RetainedRead<(u64, emulebb_metadata::MetadataTransferCounts)>),
     UploadFile(Option<RetainedRead<emulebb_metadata::MetadataUploadFileSummary>>),
     UploadFiles(RetainedRead<emulebb_metadata::MetadataUploadFileBatch>),
     ServerPage(RetainedRead<emulebb_metadata::MetadataServerPage>),
@@ -78,9 +93,8 @@ pub(in crate::ed2k_transfer) enum JobReadResult {
     LibraryFileDetail(Option<RetainedRead<emulebb_metadata::MetadataLibraryFileDetail>>),
     LibraryLocations(Option<RetainedRead<emulebb_metadata::MetadataLibraryLocationPage>>),
     Scheduling(Option<transfer::DownloadSchedulingState>),
-    TransferCounts(RetainedRead<emulebb_metadata::MetadataTransferCounts>),
     Execution(Option<transfer::ResidentManifest>),
-    Sources(RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceEntry>>),
+    Sources(RetainedRead<emulebb_metadata::MetadataDownloadSourcePage>),
     SourceAvailability(RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceAvailability>>),
     UsefulSources(Vec<u8>),
     SourceScarcity(bool),
@@ -88,6 +102,7 @@ pub(in crate::ed2k_transfer) enum JobReadResult {
     Comments(RetainedRead<emulebb_metadata::MetadataDownloadCommentPage>),
     Source(RetainedRead<Option<emulebb_metadata::MetadataDownloadSourceEntry>>),
     Endpoints(RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceEndpoint>>),
+    HostnameHints(RetainedRead<Vec<MetadataDownloadHostnameHint>>),
     Names(RetainedRead<Vec<emulebb_metadata::MetadataDownloadNameEntry>>),
     Page(RetainedRead<Vec<DownloadJobRecord>>),
     Ids(RetainedRead<Vec<JobId>>),
@@ -112,7 +127,24 @@ impl LocalMutationRegistry {
                 );
                 2 * 1024 * 1024 + 4096
             }
-            JobRead::Counts | JobRead::TransferCounts => 4096,
+            JobRead::Counts | JobRead::ContentUpperJob => 4096,
+            JobRead::ContentPage(_, _, limit) => {
+                ensure!(
+                    (1..=DOWNLOAD_CONTENT_PAGE_LIMIT).contains(&limit),
+                    "invalid download content page size"
+                );
+                32 * 1024
+            }
+            JobRead::ContentHeads(ref jobs) => {
+                ensure!(
+                    jobs.len() <= DOWNLOAD_CHANGE_BATCH_LIMIT,
+                    LocalMutationError::TooLarge
+                );
+                jobs.capacity()
+                    .checked_mul(std::mem::size_of::<JobId>())
+                    .and_then(|bytes| bytes.checked_add(128 * 1024))
+                    .ok_or(LocalMutationError::TooLarge)?
+            }
             JobRead::UploadFile(_) | JobRead::UploadFiles(..) => {
                 emulebb_metadata::UPLOAD_FILE_BATCH_BYTES
             }
@@ -164,11 +196,11 @@ impl LocalMutationRegistry {
                 );
                 emulebb_metadata::LIBRARY_READ_MAX_BYTES
             }
-            JobRead::Waiting(ref ids) => ids
+            JobRead::TransferStatusCounts(ref ids) => ids
                 .capacity()
                 .checked_mul(std::mem::size_of::<JobId>())
                 .and_then(|bytes| bytes.checked_add(4096))
-                .context("waiting download request size overflow")?,
+                .context("transfer status request size overflow")?,
             JobRead::Scheduling(..) => transfer::download_scheduling::WORK_BYTES,
             JobRead::UsefulSources(ref tokens, _) => {
                 ensure!(tokens.len() <= 32, "invalid useful-source page");
@@ -196,6 +228,7 @@ impl LocalMutationRegistry {
                 );
                 32 * 1024
             }
+            JobRead::HostnameHints(..) => 4096,
             JobRead::Sources(_, after, limit)
             | JobRead::Names(_, after, limit)
             | JobRead::Comments(_, after, limit) => {
@@ -221,6 +254,7 @@ impl LocalMutationRegistry {
                 ensure!((1..=256).contains(&limit), "invalid publication page");
                 2 * 1024 * 1024 + 4096
             }
+            JobRead::StorageInventory => MetadataStore::STORAGE_INVENTORY_BYTES,
             JobRead::Latest(_) => 1024 * 1024,
             JobRead::Exact(_) | JobRead::Detail(_) => 1024 * 1024,
             JobRead::Execution(_) | JobRead::SelectExecution(_) => 6 * 1024 * 1024,
@@ -267,15 +301,35 @@ impl LocalMutationRegistry {
                 JobRead::Query(query) => metadata.download_job_page(query).map(|value| {
                     JobReadResult::Query(RetainedRead::new(value, capacity.take_result()))
                 }),
+                JobRead::ContentHeads(jobs) => {
+                    metadata.download_content_heads(&jobs).map(|value| {
+                        JobReadResult::ContentHeads(
+                            value.map(|value| RetainedRead::new(value, capacity.take_result())),
+                        )
+                    })
+                }
+                JobRead::ContentUpperJob => metadata
+                    .download_content_upper_job()
+                    .map(JobReadResult::ContentUpperJob),
+                JobRead::ContentPage(after, upper, limit) => metadata
+                    .download_content_page(after, upper, limit)
+                    .map(|value| {
+                        JobReadResult::ContentPage(RetainedRead::new(value, capacity.take_result()))
+                    }),
                 JobRead::Scheduling(runtime, token, expected) => runtime
                     .classify_or_yield_download(token, expected)
                     .map(JobReadResult::Scheduling),
                 JobRead::Counts => metadata.download_job_counts().map(|value| {
                     JobReadResult::Counts(RetainedRead::new(value, capacity.take_result()))
                 }),
-                JobRead::Waiting(ids) => metadata.waiting_download_count(&ids).map(|value| {
-                    JobReadResult::Waiting(RetainedRead::new(value, capacity.take_result()))
-                }),
+                JobRead::TransferStatusCounts(ids) => {
+                    metadata.transfer_status_counts(&ids).map(|value| {
+                        JobReadResult::TransferStatusCounts(RetainedRead::new(
+                            value,
+                            capacity.take_result(),
+                        ))
+                    })
+                }
                 JobRead::UploadFiles(hashes, _permit) => {
                     metadata.upload_file_summaries(&hashes).map(|value| {
                         JobReadResult::UploadFiles(RetainedRead::new(value, capacity.take_result()))
@@ -366,9 +420,6 @@ impl LocalMutationRegistry {
                             value.map(|value| RetainedRead::new(value, capacity.take_result())),
                         )
                     }),
-                JobRead::TransferCounts => metadata.transfer_counts().map(|value| {
-                    JobReadResult::TransferCounts(RetainedRead::new(value, capacity.take_result()))
-                }),
                 JobRead::Detail(id) => metadata.download_job_detail(id).map(|value| {
                     JobReadResult::Detail(
                         value.map(|value| RetainedRead::new(value, capacity.take_result())),
@@ -398,6 +449,18 @@ impl LocalMutationRegistry {
                         JobReadResult::Endpoints(RetainedRead::new(value, capacity.take_result()))
                     })
                 }
+                JobRead::HostnameHints(token, after) => metadata
+                    .download_hostname_hints_after(
+                        token,
+                        after.as_ref().map(|(host, port)| (host.as_str(), *port)),
+                        DOWNLOAD_HOSTNAME_HINT_PAGE_SIZE,
+                    )
+                    .map(|hints| {
+                        JobReadResult::HostnameHints(RetainedRead::new(
+                            hints,
+                            capacity.take_result(),
+                        ))
+                    }),
                 JobRead::Sources(token, after, limit) => metadata
                     .download_job_sources_after(token, after, limit)
                     .map(|value| {
@@ -417,6 +480,21 @@ impl LocalMutationRegistry {
                     .download_job_names_after(token, after, limit)
                     .map(|value| {
                         JobReadResult::Names(RetainedRead::new(value, capacity.take_result()))
+                    }),
+                JobRead::StorageInventory => metadata
+                    .storage_inventory()
+                    .map_err(|error| {
+                        if error.is::<MetadataStorageInventoryTooLarge>() {
+                            LocalMutationError::TooLarge.into()
+                        } else {
+                            error
+                        }
+                    })
+                    .map(|value| {
+                        JobReadResult::StorageInventory(RetainedRead::new(
+                            value,
+                            capacity.take_result(),
+                        ))
                     }),
                 JobRead::Exact(id) => metadata.download_job(id).map(|value| {
                     JobReadResult::Exact(
@@ -524,7 +602,7 @@ impl LocalMutationRegistry {
                     .download_useful_source_counts(
                         &tokens,
                         session,
-                        chrono::Utc::now().timestamp().max(0),
+                        time::OffsetDateTime::now_utc().unix_timestamp().max(0),
                         30,
                     )
                     .map(JobReadResult::UsefulSources),
@@ -759,6 +837,53 @@ impl transfer::Ed2kTransferRuntime {
             .await
             .map_err(|_| LocalMutationError::Unknown)?
     }
+    /// Retry an authoritative status read under brief persistence contention.
+    /// The operation must be read-only and release its admission on failure.
+    /// Neither the caller nor the operation may hold a job or content guard or
+    /// another result lease across attempts.
+    pub async fn retry_persistence_status_read<T, F>(&self, read: impl Fn() -> F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+        const RETRY_TIMEOUT: Duration = Duration::from_secs(1);
+
+        fn is_busy(error: &anyhow::Error) -> bool {
+            matches!(
+                error.downcast_ref::<LocalMutationError>(),
+                Some(LocalMutationError::Busy)
+            )
+        }
+
+        match read().await {
+            Err(error) if is_busy(&error) => {}
+            result => return result,
+        }
+        // A failed projection can wake a capacity listener by dropping its own
+        // source lease. Pace retries so that this cannot cause a busy loop.
+        // Only one caller waits under saturation, with the usual admission caps.
+        let _waiter = self
+            .local_mutations
+            .status_read_waiter
+            .try_lock()
+            .map_err(|_| LocalMutationError::Busy)?;
+        let deadline = tokio::time::Instant::now() + RETRY_TIMEOUT;
+        loop {
+            let next_attempt = tokio::time::Instant::now() + RETRY_INTERVAL;
+            if next_attempt >= deadline {
+                return Err(LocalMutationError::Busy.into());
+            }
+            tokio::time::sleep_until(next_attempt).await;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(LocalMutationError::Busy.into());
+            }
+            match read().await {
+                Err(error) if is_busy(&error) => {}
+                result => return result,
+            }
+        }
+    }
+
     /// Newest-ID native browsing. The existing owner performs SQLite work and
     /// the returned backing keeps its registry charge until final consumption.
     pub async fn query_download_jobs(
@@ -782,27 +907,18 @@ impl transfer::Ed2kTransferRuntime {
         Ok(counts)
     }
 
-    /// Await authoritative dashboard counts on the bounded metadata worker.
-    pub async fn transfer_counts(
+    /// Await authoritative dashboard counts in a single admitted metadata read.
+    pub async fn transfer_status_counts(
         &self,
-    ) -> Result<RetainedRead<emulebb_metadata::MetadataTransferCounts>> {
-        let JobReadResult::TransferCounts(counts) =
-            self.read_job_metadata(JobRead::TransferCounts).await?
+        selected: Vec<JobId>,
+    ) -> Result<RetainedRead<(u64, emulebb_metadata::MetadataTransferCounts)>> {
+        let JobReadResult::TransferStatusCounts(counts) = self
+            .read_job_metadata(JobRead::TransferStatusCounts(selected))
+            .await?
         else {
             unreachable!()
         };
         Ok(counts)
-    }
-
-    /// Fixed-size waiting count with sorted unique IDs from the runtime cohort.
-    /// The request backing shares the existing byte-accounted metadata worker.
-    pub async fn waiting_download_count(&self, selected: Vec<JobId>) -> Result<RetainedRead<u64>> {
-        let JobReadResult::Waiting(count) =
-            self.read_job_metadata(JobRead::Waiting(selected)).await?
-        else {
-            unreachable!()
-        };
-        Ok(count)
     }
 
     pub async fn download_source_endpoints_after(
@@ -813,6 +929,26 @@ impl transfer::Ed2kTransferRuntime {
     ) -> Result<RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceEndpoint>>> {
         self.source_endpoints_after(token, after, limit, false)
             .await
+    }
+
+    /// Read one retained page of unresolved file-link sources in hostname and port order.
+    pub async fn download_hostname_hints_after(
+        &self,
+        token: JobToken,
+        after: Option<(&str, NonZeroU16)>,
+    ) -> Result<RetainedRead<Vec<MetadataDownloadHostnameHint>>> {
+        ensure!(
+            after.is_none_or(|(host, _)| !host.is_empty() && host.len() <= 254),
+            "invalid hostname hint cursor"
+        );
+        let after = after.map(|(host, port)| (host.to_owned(), port));
+        let JobReadResult::HostnameHints(hints) = self
+            .read_job_metadata(JobRead::HostnameHints(token, after))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(hints)
     }
 
     /// Bounded, generation-fenced server LowID candidates ordered by source row ID.
@@ -848,7 +984,7 @@ impl transfer::Ed2kTransferRuntime {
         token: emulebb_metadata::JobToken,
         user_hash: [u8; 16],
     ) -> Result<bool> {
-        let now = chrono::Utc::now().timestamp().max(0);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp().max(0);
         let query = emulebb_metadata::MetadataDownloadScarcityQuery {
             token,
             session_id: self.source_discovery_session,
@@ -884,7 +1020,7 @@ impl transfer::Ed2kTransferRuntime {
             available.len() <= 65534 && available.capacity() <= 65536,
             "unsupported live source geometry"
         );
-        let now = chrono::Utc::now().timestamp().max(0);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp().max(0);
         let query = emulebb_metadata::MetadataDownloadScarcityQuery {
             token,
             session_id: self.source_discovery_session,
@@ -960,7 +1096,7 @@ impl transfer::Ed2kTransferRuntime {
         token: emulebb_metadata::JobToken,
         after: i64,
         limit: usize,
-    ) -> Result<RetainedRead<Vec<emulebb_metadata::MetadataDownloadSourceEntry>>> {
+    ) -> Result<RetainedRead<emulebb_metadata::MetadataDownloadSourcePage>> {
         let JobReadResult::Sources(page) = self
             .read_job_metadata(JobRead::Sources(token, after, limit))
             .await?
@@ -987,11 +1123,10 @@ impl transfer::Ed2kTransferRuntime {
     pub async fn download_source(
         &self,
         token: emulebb_metadata::JobToken,
-        selector: emulebb_metadata::MetadataDownloadSourceSelector,
+        id: emulebb_metadata::DownloadSourceId,
     ) -> Result<RetainedRead<Option<emulebb_metadata::MetadataDownloadSourceEntry>>> {
-        let JobReadResult::Source(source) = self
-            .read_job_metadata(JobRead::Source(token, selector))
-            .await?
+        let JobReadResult::Source(source) =
+            self.read_job_metadata(JobRead::Source(token, id)).await?
         else {
             unreachable!()
         };
@@ -1052,11 +1187,53 @@ impl transfer::Ed2kTransferRuntime {
         Ok(parts)
     }
 
+    pub async fn storage_inventory(&self) -> Result<RetainedRead<MetadataStorageInventory>> {
+        let JobReadResult::StorageInventory(paths) =
+            self.read_job_metadata(JobRead::StorageInventory).await?
+        else {
+            unreachable!()
+        };
+        Ok(paths)
+    }
+
     pub async fn download_job(&self, id: JobId) -> Result<Option<RetainedRead<DownloadJobRecord>>> {
         let JobReadResult::Exact(job) = self.read_job_metadata(JobRead::Exact(id)).await? else {
             unreachable!()
         };
         Ok(job)
+    }
+    pub async fn download_content_heads(
+        &self,
+        jobs: Vec<JobId>,
+    ) -> Result<Option<RetainedRead<Vec<DownloadContentHead>>>> {
+        let JobReadResult::ContentHeads(heads) =
+            self.read_job_metadata(JobRead::ContentHeads(jobs)).await?
+        else {
+            unreachable!()
+        };
+        Ok(heads)
+    }
+    pub async fn download_content_upper_job(&self) -> Result<Option<JobId>> {
+        let JobReadResult::ContentUpperJob(upper) =
+            self.read_job_metadata(JobRead::ContentUpperJob).await?
+        else {
+            unreachable!()
+        };
+        Ok(upper)
+    }
+    pub async fn download_content_page(
+        &self,
+        after: Option<JobId>,
+        upper: Option<JobId>,
+        limit: usize,
+    ) -> Result<RetainedRead<DownloadContentPage>> {
+        let JobReadResult::ContentPage(page) = self
+            .read_job_metadata(JobRead::ContentPage(after, upper, limit))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(page)
     }
     pub async fn download_jobs_after(
         &self,

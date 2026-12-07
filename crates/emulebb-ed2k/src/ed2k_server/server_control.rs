@@ -61,6 +61,12 @@ impl Ed2kServerControlHandle {
         }
     }
 
+    /// Close the server lane when the supervisor is already retiring.
+    pub fn disable(&self) {
+        self.enabled.store(false, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
     /// Requests a fresh server session without changing the enabled state.
     pub fn request_reconnect(&self) {
         self.wake.notify_one();
@@ -81,8 +87,7 @@ impl Ed2kServerControlHandle {
             })
             .expect("ED2K server retirement revision exhausted");
         let revision = previous + 1;
-        self.enabled.store(false, Ordering::SeqCst);
-        self.wake.notify_one();
+        self.disable();
 
         let mut retired = self.retired.clone();
         if *retired.borrow() < revision {

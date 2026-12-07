@@ -506,7 +506,7 @@ mod tests {
     #[test]
     fn search_result_overwide_optional_numbers_leave_the_page_and_other_fields_intact() {
         let mut payload = 2_u32.to_le_bytes().to_vec();
-        for (hash, tag_count) in [(0x11, 6_u32), (0x22, 5_u32)] {
+        for (hash, tag_count) in [(0x11, 6_u32), (0x22, 6_u32)] {
             payload.extend_from_slice(&[hash; 16]);
             payload.extend_from_slice(&[0; 6]);
             payload.extend_from_slice(&tag_count.to_le_bytes());
@@ -528,6 +528,7 @@ mod tests {
                 push_short_int_tag(&mut payload, FT_SOURCES, 0);
                 push_short_int_tag(&mut payload, FT_COMPLETE_SOURCES, u64::from(u32::MAX));
                 push_named_int_tag(&mut payload, "bitrate", overwide);
+                push_short_int_tag(&mut payload, FT_FILERATING, 0);
             }
         }
         payload.push(1);
@@ -542,10 +543,12 @@ mod tests {
         assert_eq!(first.source_count, None);
         assert_eq!(first.complete_source_count, None);
         assert_eq!(first.media_length_seconds, None);
+        assert_eq!(first.rating, None);
         assert_eq!(second.file_size, Some(u64::MAX));
         assert_eq!(second.source_count, Some(0));
         assert_eq!(second.complete_source_count, Some(u32::MAX));
         assert_eq!(second.media_bitrate_kbps, None);
+        assert_eq!(second.rating, Some(0));
     }
 
     #[test]

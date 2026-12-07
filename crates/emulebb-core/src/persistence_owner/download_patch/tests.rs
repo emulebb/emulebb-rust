@@ -147,16 +147,12 @@ async fn conflicting_patch_never_applies_valid_fields() {
 #[tokio::test]
 async fn admitted_patch_finishes_core_publication_after_disconnect() {
     let (core, owner, job) = setup(Some(32));
-    let (_guard, transfer) = core
+    let (guard, _) = core
         .select_download_execution(job.token.job_id)
         .await
         .unwrap()
         .unwrap();
-    core.state
-        .lock()
-        .await
-        .transfers
-        .insert(job.token.job_id.to_string(), transfer);
+    let file_hash = guard.hash();
     let mut events = core.subscribe_download_events(crate::DownloadEventResetReason::Initial, None);
     let gate = Arc::new(PublicationGate::default());
     *owner.publication_gate.lock().unwrap() = Some(Arc::clone(&gate));
@@ -183,7 +179,7 @@ async fn admitted_patch_finishes_core_publication_after_disconnect() {
         "Renamed.bin"
     );
     assert_eq!(
-        core.state.lock().await.transfers[&job.token.job_id.to_string()].name,
+        core.state.lock().await.transfers[&file_hash].name,
         "Sample.bin"
     );
     caller.abort();
@@ -191,13 +187,13 @@ async fn admitted_patch_finishes_core_publication_after_disconnect() {
     gate.release.notify_one();
     owner.close_and_drain().await.unwrap();
     assert!(
-        matches!(events.receiver.try_recv().unwrap(),crate::DownloadEvent::Changed{download_id,..} if download_id==job.token.job_id)
+        matches!(events.receiver.try_recv().unwrap().as_ref(),crate::DownloadEvent::Changed{download_id,..} if *download_id==job.token.job_id)
     );
     assert_eq!(
-        core.state.lock().await.transfers[&job.token.job_id.to_string()].name,
+        core.state.lock().await.transfers[&file_hash].name,
         "Renamed.bin"
     );
-    assert!(!_guard.cancellation().is_cancelled());
+    assert!(!guard.cancellation().is_cancelled());
     assert_eq!(owner_tests::usage(&owner), (0, 0));
 }
 

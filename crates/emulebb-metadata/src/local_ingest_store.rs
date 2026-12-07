@@ -25,6 +25,14 @@ pub struct MetadataIngestRoot {
     pub relative: PathBuf,
 }
 
+/// Root and index publication authorized by one observed ignore policy.
+#[derive(Clone, Copy)]
+pub struct MetadataLocalShareIntent<'a> {
+    pub roots: &'a [MetadataIngestRoot],
+    pub index_type: Option<&'a str>,
+    pub ignore_revision: u64,
+}
+
 /// Borrowed, jointly verified content and its prepared recovery data.
 pub struct MetadataLocalIngestContent<'a> {
     pub content: &'a MetadataVerifiedLocalContent,
@@ -223,8 +231,7 @@ impl MetadataStore {
         prepared: MetadataLocalIngestContent<'_>,
         expected: Option<&MetadataLocalFileInstance>,
         expected_jobs: &[MetadataIngestJob],
-        roots: &[MetadataIngestRoot],
-        index_type: Option<&str>,
+        sharing: Option<MetadataLocalShareIntent<'_>>,
         root_epoch: (&AtomicU64, u64),
     ) -> Result<MetadataIngestCommit> {
         let MetadataLocalIngestContent { content, recovery } = prepared;
@@ -252,6 +259,9 @@ impl MetadataStore {
         for with_recovery in [true, false] {
             tracing::debug!(phase = "connectionWait", with_recovery, "ingest binding");
             let mut conn = self.connection()?;
+            if let Some(sharing) = sharing {
+                self.ensure_shared_ignore_rules_revision(sharing.ignore_revision)?;
+            }
             tracing::debug!(
                 phase = "connectionAcquired",
                 elapsed_ms = started.elapsed().as_millis(),
@@ -276,7 +286,7 @@ impl MetadataStore {
                 elapsed_ms = started.elapsed().as_millis(),
                 "ingest binding"
             );
-            for root in roots {
+            for root in sharing.into_iter().flat_map(|sharing| sharing.roots) {
                 ensure!(
                     Self::admit_local_path_on_connection(
                         &tx,
@@ -289,7 +299,7 @@ impl MetadataStore {
                     "required ingest root is no longer eligible"
                 );
             }
-            if let Some(content_type) = index_type {
+            if let Some(content_type) = sharing.and_then(|sharing| sharing.index_type) {
                 Self::upsert_indexed_file_on_connection(
                     &tx,
                     &MetadataIndexedFile {

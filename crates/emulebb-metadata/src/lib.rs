@@ -5,7 +5,9 @@ pub const ED2K_MAX_FILE_SIZE: u64 = 1 << 38;
 
 mod aich_recovery_store;
 mod app_settings_store;
-pub use app_settings_store::{MetadataAppSettings, MetadataSettingsWriteError};
+pub use app_settings_store::{
+    MetadataAppSettings, MetadataSettingsWriteError, PreparedAppSettings,
+};
 mod content_identity;
 mod content_observation_model;
 mod content_observation_store;
@@ -17,9 +19,10 @@ pub use content_observation_model::{
 };
 mod download_availability;
 pub use download_availability::{
-    AvailabilitySource, DownloadAvailabilityAdmission, LocalContentAvailability,
-    MetadataAvailabilityCandidate, MetadataAvailabilityChanged, MetadataAvailabilityCut,
-    MetadataAvailabilityStep, MetadataLocalContentChoiceRequired,
+    AvailabilitySource, DownloadAdmissionEvidence, DownloadAichClaim,
+    DownloadAvailabilityAdmission, LocalContentAvailability, MetadataAvailabilityCandidate,
+    MetadataAvailabilityChanged, MetadataAvailabilityCut, MetadataAvailabilityStep,
+    MetadataLocalContentChoiceRequired,
 };
 mod delivery_exclusion_store;
 mod discovery_store;
@@ -32,7 +35,9 @@ mod download_hash_store;
 mod download_job_model;
 mod download_job_query;
 pub use download_job_query::{
-    DownloadJobCounts, DownloadJobPage, DownloadJobQuery, DownloadJobView,
+    CurrentDownloadContent, DOWNLOAD_CHANGE_BATCH_LIMIT, DOWNLOAD_CONTENT_PAGE_LIMIT,
+    DownloadContentHead, DownloadContentPage, DownloadJobCounts, DownloadJobPage, DownloadJobQuery,
+    DownloadJobView,
 };
 mod download_browse_store;
 mod download_job_store;
@@ -57,15 +62,18 @@ pub use download_execution_store::{
 };
 pub use download_job_model::{
     DownloadIntent, DownloadJobAdmission, DownloadJobRecord, DownloadJobRequest,
-    DownloadJobStorage, DownloadJobStorageFailure, DownloadJobStorageFailureOutcome, JobId,
-    JobToken,
+    DownloadJobStorage, DownloadJobStorageFailure, DownloadJobStorageFailureOutcome,
+    DownloadSourceId, JobId, JobToken,
+};
+pub use download_peer_store::hostname::{
+    MAX_DOWNLOAD_HOSTNAME_HINTS, MetadataDownloadHostnameHint,
 };
 pub use download_peer_store::{
-    MetadataDownloadAvailabilityQuery, MetadataDownloadCommentEntry, MetadataDownloadCommentPage,
-    MetadataDownloadInitialPeers, MetadataDownloadNameEntry, MetadataDownloadPeerChange,
-    MetadataDownloadPeerDelta, MetadataDownloadScarcityQuery, MetadataDownloadSourceAvailability,
-    MetadataDownloadSourceEndpoint, MetadataDownloadSourceEntry, MetadataDownloadSourceRoute,
-    MetadataDownloadSourceSelector,
+    DownloadDiscoverySource, MetadataDownloadAvailabilityQuery, MetadataDownloadCommentEntry,
+    MetadataDownloadCommentPage, MetadataDownloadInitialPeers, MetadataDownloadNameEntry,
+    MetadataDownloadPeerChange, MetadataDownloadPeerDelta, MetadataDownloadScarcityQuery,
+    MetadataDownloadSourceAvailability, MetadataDownloadSourceEndpoint,
+    MetadataDownloadSourceEntry, MetadataDownloadSourcePage, MetadataDownloadSourceRoute,
 };
 mod identity_model;
 mod identity_store;
@@ -75,7 +83,8 @@ mod kad_routing_store;
 mod library_policy_store;
 mod peer_browse_store;
 pub use peer_browse_store::{
-    KnownPeer, PeerBrowseAttempt, PeerBrowseStatus, SavedPeerBrowse, SavedPeerFile,
+    KnownPeer, PeerBrowseAttempt, PeerBrowseSnapshot, PeerBrowseSnapshotRow, PeerBrowseStatus,
+    SavedPeerBrowse, SavedPeerFile,
 };
 mod library_projection;
 mod library_query;
@@ -84,7 +93,9 @@ pub use library_query::{
     MetadataLibraryFile, MetadataLibraryFileDetail, MetadataLibraryFilePage,
 };
 mod library_read_store;
-pub use library_policy_store::{LibraryTagError, MetadataLibraryTag, MetadataLibraryTagPage};
+pub use library_policy_store::{
+    LibraryPolicyCommitUncertain, LibraryTagError, MetadataLibraryTag, MetadataLibraryTagPage,
+};
 pub use library_read_store::{
     LIBRARY_READ_MAX_BYTES, MetadataLibraryLocation, MetadataLibraryLocationPage,
 };
@@ -102,7 +113,7 @@ mod local_ingest_store;
 pub use local_ingest_store::{
     MetadataIngestCommit, MetadataIngestCommitUncertain, MetadataIngestJob,
     MetadataIngestJobChanged, MetadataIngestPathChanged, MetadataIngestProjection,
-    MetadataIngestRoot, MetadataLocalIngestContent,
+    MetadataIngestRoot, MetadataLocalIngestContent, MetadataLocalShareIntent,
 };
 mod library_scan_store;
 mod model;
@@ -128,7 +139,7 @@ mod schema_validation;
 mod search_model;
 mod search_store;
 mod shared_membership_store;
-pub use library_scan_store::MetadataRootScanWatermark;
+pub use library_scan_store::{MetadataRootScanWatermark, RootScanSuperseded};
 mod snapshot;
 mod sql_value;
 mod store;
@@ -136,11 +147,16 @@ mod text;
 mod transfer_model;
 mod transfer_store;
 mod transfer_validation;
+mod upload_wait_store;
 
 pub use aich_recovery_store::MetadataAichRecoverySet;
 pub use discovery_store::{DiscoveryDomain, DiscoveryInitializationStatus};
 pub use download_evidence_model::{
     MetadataCurrentSharedFile, MetadataDownloadContentVerification, MetadataSharedCopyCandidate,
+};
+pub use download_job_store::{
+    DownloadJobCommitUncertain, MetadataCategoryStorage, MetadataStorageInventory,
+    MetadataStorageInventoryTooLarge,
 };
 pub use identity_model::MetadataLocalIdentity;
 pub use identity_store::KadNodeId;
@@ -167,26 +183,30 @@ pub use native_file::{
     NativeFileFingerprint, NativeFileIdentity, NativeFileIdentityEvidence, NativeFileTimestamp,
 };
 pub use native_path::NativePath;
-pub use peer_model::{MetadataPeerCredit, MetadataPeerCreditDelta};
+pub use peer_model::{MetadataPeerCredit, MetadataPeerCreditDelta, has_usable_peer_user_hash};
 pub use peer_store::{
     MetadataFileUploadDelta, MetadataFileUploadSnapshot, MetadataFileUploadTotals,
 };
 pub use profile_model::{MetadataCategory, MetadataFriend, MetadataServer};
 pub use profile_ownership::ProfileLeaseGuard;
-pub use profile_store::{FriendWriteTiming, valid_category_name};
+pub use profile_store::{FriendWriteTiming, MetadataCategoryDeletion, valid_category_name};
 pub use schema::{SCHEMA_ID, SCHEMA_SQL, SCHEMA_VERSION};
 pub use search_model::{
     MetadataResolvedSearchMethod, MetadataSearchData, MetadataSearchDownloadSeed,
     MetadataSearchHeader, MetadataSearchLocalEvidence, MetadataSearchNameQuality,
-    MetadataSearchNameVote, MetadataSearchPage, MetadataSearchProjection,
-    MetadataSearchPublication, MetadataSearchResultFields, MetadataSearchResultHeader,
-    MetadataSearchResultObservation, MetadataSearchResultSort, MetadataSearchResultSummary,
-    MetadataSearchResultsQuery, MetadataSearchSortOrder, MetadataSearchSpec, MetadataSearchStatus,
-    MetadataSearchTransition, MetadataSearchTransitionReceipt, MissingSearchParent,
+    MetadataSearchNameVote, MetadataSearchObservationScope, MetadataSearchPage,
+    MetadataSearchProjection, MetadataSearchPublication, MetadataSearchResultFields,
+    MetadataSearchResultHeader, MetadataSearchResultObservation, MetadataSearchResultSort,
+    MetadataSearchResultSummary, MetadataSearchResultsQuery, MetadataSearchSortOrder,
+    MetadataSearchSpec, MetadataSearchStatus, MetadataSearchTransition,
+    MetadataSearchTransitionReceipt, MetadataSortedSearchResults, MissingSearchParent,
 };
 pub use search_store::normalized_search_query;
 pub use shared_membership_store::ObservedRootChanged;
-pub use store::{InitialProfileStorage, MetadataStore};
+pub use store::{
+    InitialProfileStorage, MetadataStore, SharedIgnoreCommitUncertain, SharedIgnoreEdit,
+    SharedIgnorePolicyChanged, SharedIgnoreSnapshot,
+};
 pub use text::{canonical_profile_filename, normalize_search_text};
 pub use transfer_model::{
     Ed2kAichRootOrigin, MetadataDeliveryOutputReservation, MetadataDownloadJobPublication,
@@ -198,7 +218,8 @@ pub use transfer_model::{
     MetadataTransferDeliveryState, MetadataTransferDirectoryDeletionAuthority,
     MetadataTransferFileNameObservation, MetadataTransferManifest, MetadataTransferMediaMetadata,
     MetadataTransferPiece, MetadataTransferPublishEntry, MetadataTransferRange,
-    MetadataTransferSource,
+    MetadataTransferSource, TransferDeletionRequestOutcome, TransferRetirementRequestOutcome,
 };
 
 pub use download_hash_store::MetadataDownloadAichState;
+pub use upload_wait_store::{MAX_UPLOAD_WAIT_OBSERVATIONS, MetadataUploadWaitObservation};

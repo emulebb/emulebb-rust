@@ -403,11 +403,7 @@ pub(super) async fn process(
                 };
                 publish_imported(&mut *state.lock().await, snapshot);
             }
-            command
-                .publisher
-                .refresh()
-                .await
-                .map_err(|_| PersistenceError::CommittedPublicationFailed)?;
+            command.publisher.refresh().await;
             return Ok(Response::Servers(Ok(ServerOutcome::Imported(Ok(count)))));
         }
         write => write,
@@ -478,11 +474,7 @@ pub(super) async fn process(
             }
         }
     };
-    command
-        .publisher
-        .refresh()
-        .await
-        .map_err(|_| PersistenceError::CommittedPublicationFailed)?;
+    command.publisher.refresh().await;
     Ok(Response::Servers(Ok(outcome)))
 }
 

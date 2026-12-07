@@ -185,6 +185,27 @@ pub(in crate::ed2k_transfer) fn validate_storage(storage: &DownloadJobStorage) -
 }
 
 impl transfer::Ed2kTransferRuntime {
+    /// Reopen the persisted allocation for a new delivery under its existing
+    /// lifecycle guard. Busy is a retry after releasing that guard.
+    pub(in crate::ed2k_transfer) async fn prepare_new_delivery_storage(
+        &self,
+        token: JobToken,
+        lifecycle: &transfer::store::ScopedLockGuard<emulebb_metadata::JobId>,
+    ) -> Result<()> {
+        let manifest = self.lock_manifest(token).await;
+        self.local_mutations
+            .submit_prepare_storage(
+                self,
+                token,
+                lifecycle.clone(),
+                manifest,
+                StorageAccess::Allocate,
+            )?
+            .await
+            .map_err(|_| LocalMutationError::Unknown)?
+            .map(|_| ())
+    }
+
     /// Prepare only an already persisted allocation. The actual blocking unit,
     /// guards, store and receipt survive cancellation and join the normal drain.
     pub async fn prepare_download_job_storage(

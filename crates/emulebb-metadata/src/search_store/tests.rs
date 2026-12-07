@@ -56,7 +56,7 @@ pub(super) fn fields() -> crate::MetadataSearchResultFields {
         media_length_seconds: 0,
         media_bitrate_kbps: 0,
         media_codec: String::new(),
-        rating: 0,
+        rating: None,
         aich_hash: data_encoding::BASE32_NOPAD.encode(&[0x12; 20]),
         complete: false,
         directory: String::new(),

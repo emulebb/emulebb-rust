@@ -112,10 +112,23 @@ pub enum TraversalKind {
     /// FINDBUDDY walk — after traversal, send the provided FindBuddyReq to each
     /// tolerance-passing responded contact (oracle `CSearch` type FINDBUDDY,
     /// `Search.cpp:864-896`).
-    FindBuddy { request: FindBuddyReq },
+    FindBuddy {
+        request: FindBuddyReq,
+        refused_buddy_ips: HashSet<Ipv4Addr>,
+    },
     /// FINDSOURCE walk used when a LowID source's buddy ID is known but the
     /// buddy endpoint is not. Sends `KADEMLIA_CALLBACK_REQ` to close contacts.
     FindSource { request: CallbackReq },
+}
+
+impl TraversalKind {
+    fn excludes_buddy_contact(&self, contact: &TraversalContact) -> bool {
+        matches!(
+            (self, contact.addr),
+            (Self::FindBuddy { refused_buddy_ips, .. }, SocketAddr::V4(addr))
+                if refused_buddy_ips.contains(addr.ip())
+        )
+    }
 }
 
 /// Policy for the wider `KADEMLIA_FIND_VALUE_MORE` routing reask.
@@ -886,7 +899,20 @@ fn lookup_phase_done(
         return true;
     }
 
-    candidates.iter().take(closest_limit).all(|candidate| {
+    let mut eligible = candidates
+        .iter()
+        .filter(|candidate| !search_kind.excludes_buddy_contact(&candidate.contact))
+        .take(closest_limit);
+    if matches!(
+        search_kind,
+        TraversalKind::FindBuddy { refused_buddy_ips, .. } if !refused_buddy_ips.is_empty()
+    ) && eligible.clone().count() < closest_limit
+    {
+        // Keep looking while cooled routing contacts may still supply referrals.
+        // The lookup loop still stops when every pending query is exhausted.
+        return false;
+    }
+    eligible.all(|candidate| {
         matches!(
             candidate.state,
             CandidateState::Responded | CandidateState::Failed
@@ -998,7 +1024,7 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
     // replies can land. Keep those two deadlines distinct here as well.
     let qt = response_deadline.saturating_duration_since(now);
 
-    let send_to = select_phase2_contacts(responded, target, phase2_fanout);
+    let send_to = select_phase2_contacts(responded, &kind, target, phase2_fanout);
 
     debug!(
         "traversal phase2: walking search packets across {} nodes, qt={:.1}s",
@@ -1186,7 +1212,7 @@ fn search_phase_packet(kind: &TraversalKind, target: NodeId, contact_version: u8
         // Oracle CSearch::StorePacket FINDBUDDY (Search.cpp:864-896): buddy
         // target id + own client hash + own TCP port, sent to each
         // tolerance-passing responded contact as the walk progresses.
-        TraversalKind::FindBuddy { request } => KadPacket::FindBuddyReq(request.clone()),
+        TraversalKind::FindBuddy { request, .. } => KadPacket::FindBuddyReq(request.clone()),
         TraversalKind::FindSource { request } => KadPacket::CallbackReq(request.clone()),
         TraversalKind::FindNode | TraversalKind::Store => unreachable!(),
     }
@@ -1444,17 +1470,20 @@ fn register_traversal_identity(rpc: &RpcManager, contact: &TraversalContact) {
     rpc.register_peer_version_if_higher(contact.addr, contact.version);
 }
 
-fn select_phase2_contacts(
-    responded: &[TraversalContact],
+fn select_phase2_contacts<'a>(
+    responded: &'a [TraversalContact],
+    kind: &TraversalKind,
     target: NodeId,
     phase2_fanout: usize,
-) -> Vec<&TraversalContact> {
+) -> Vec<&'a TraversalContact> {
     // MFC starts with up to 50 possible contacts and walks each closest
     // responder after the lookup stalls. The configured fanout is the explicit
     // ceiling; K is a routing-table bucket size, not a search-result fanout.
     responded
         .iter()
-        .filter(|contact| passes_search_tolerance(target, contact))
+        .filter(|contact| {
+            passes_search_tolerance(target, contact) && !kind.excludes_buddy_contact(contact)
+        })
         .take(phase2_fanout)
         .collect()
 }

@@ -3,7 +3,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use emulebb_metadata::{MetadataStore, PeerBrowseAttempt, SavedPeerFile};
+use emulebb_metadata::{
+    MetadataStore, PeerBrowseAttempt, PeerBrowseSnapshot, PeerBrowseSnapshotRow,
+};
 use tokio::{runtime::Handle, sync::Semaphore};
 
 use super::*;
@@ -19,7 +21,7 @@ pub(super) struct BrowsePersistence {
     bans: Arc<BanStore>,
     automatic_days: AtomicU32,
     observations: Arc<Semaphore>,
-    snapshots: Semaphore,
+    snapshots: Arc<Semaphore>,
 }
 
 fn unix_seconds() -> i64 {
@@ -37,7 +39,7 @@ impl PeerBrowseRegistry {
                 bans,
                 automatic_days: AtomicU32::new(0),
                 observations: Arc::new(Semaphore::new(64)),
-                snapshots: Semaphore::new(1),
+                snapshots: Arc::new(Semaphore::new(1)),
             })),
             ..Self::default()
         }
@@ -170,6 +172,12 @@ impl PeerBrowseSession {
 }
 
 impl PeerBrowseRegistry {
+    fn completed_snapshot_chunks(&self, id: u64) -> Option<VecDeque<Arc<[PeerBrowseResult]>>> {
+        let state = self.state.lock().ok()?;
+        let record = state.searches.get(&id)?;
+        (record.status == PeerBrowseStatus::Complete).then(|| record.chunks.clone())
+    }
+
     pub(super) async fn prepare_persistent_dispatch(&self, connection_id: u64, id: u64) -> bool {
         let Some(persistence) = self.persistence.clone() else {
             return true;
@@ -254,32 +262,33 @@ async fn save_on_completion(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
-    let Ok(_permit) = persistence.snapshots.acquire().await else {
+    let Ok(permit) = Arc::clone(&persistence.snapshots).acquire_owned().await else {
         return;
     };
     let store = persistence.store.clone();
     let read_registry = registry.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let files = if status == PeerBrowseStatus::Complete {
-            read_registry.state.lock().ok().and_then(|state| {
-                state.searches.get(&id).map(|record| {
-                    record
-                        .chunks
-                        .iter()
-                        .flat_map(|chunk| chunk.iter())
-                        .map(|row| SavedPeerFile {
-                            directory: row.directory.as_deref().map(str::to_owned),
-                            file_hash: row.file.file_hash.0,
-                            display_name: row.file.display_name.clone(),
-                            size_bytes: row.file.file_size,
-                        })
-                        .collect()
-                })
-            })
+        let _permit = permit;
+        let chunks = if status == PeerBrowseStatus::Complete {
+            read_registry.completed_snapshot_chunks(id)
         } else {
             None
         };
-        store.finish_peer_browse(attempt, status, unix_seconds(), files)
+        let snapshot = chunks.as_ref().and_then(|chunks| {
+            PeerBrowseSnapshot::prepare(chunks.iter().flat_map(|chunk| chunk.iter()).map(|row| {
+                PeerBrowseSnapshotRow {
+                    directory: row.directory.as_deref(),
+                    file_hash: row.file.file_hash.0,
+                    display_name: &row.file.display_name,
+                    size_bytes: row.file.file_size,
+                }
+            }))
+        });
+        if chunks.is_some() && snapshot.is_none() {
+            tracing::warn!("completed peer browse could not be retained as a saved snapshot");
+        }
+        // Completion belongs to the wire attempt even when its result cannot be saved.
+        store.finish_peer_browse(attempt, status, unix_seconds(), snapshot)
     })
     .await;
     if let Ok(mut state) = registry.state.lock()
@@ -295,6 +304,59 @@ async fn save_on_completion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_snapshot_rows_are_prepared_without_the_registry_lock() {
+        let registry = PeerBrowseRegistry::default();
+        let endpoint = "192.0.2.1:4662".parse().unwrap();
+        let search = {
+            let mut state = registry.state.lock().unwrap();
+            let now = Instant::now();
+            let search = state
+                .new_search(
+                    Peer {
+                        hash: Some([1; 16]),
+                        endpoint,
+                    },
+                    Phase::Directories,
+                    now,
+                )
+                .unwrap();
+            let directory: Arc<str> = "Library".into();
+            let rows = [1, 2].map(|number| PeerBrowseResult {
+                directory: Some(directory.clone()),
+                file: PeerBrowseFile {
+                    file_hash: emulebb_kad_proto::Ed2kHash([number; 16]),
+                    display_name: format!("Sample-{number}.bin"),
+                    file_size: 10,
+                },
+            });
+            state
+                .searches
+                .get_mut(&search)
+                .unwrap()
+                .chunks
+                .push_back(Vec::from(rows).into());
+            state.finish(search, PeerBrowseStatus::Complete, now);
+            search
+        };
+        let chunks = registry.completed_snapshot_chunks(search).unwrap();
+        assert!(Arc::ptr_eq(
+            chunks.front().unwrap()[0].directory.as_ref().unwrap(),
+            chunks.front().unwrap()[1].directory.as_ref().unwrap(),
+        ));
+        let snapshot =
+            PeerBrowseSnapshot::prepare(chunks.iter().flat_map(|chunk| chunk.iter()).map(|row| {
+                assert!(registry.state.try_lock().is_ok());
+                PeerBrowseSnapshotRow {
+                    directory: row.directory.as_deref(),
+                    file_hash: row.file.file_hash.0,
+                    display_name: &row.file.display_name,
+                    size_bytes: row.file.file_size,
+                }
+            }));
+        assert!(snapshot.is_some());
+    }
 
     #[tokio::test]
     async fn automatic_browse_only_occurs_on_future_capable_connections() {

@@ -114,9 +114,7 @@ impl EmulebbCore {
         }
         if added > 0 {
             tracing::info!("added {added} ED2K server(s) discovered via OP_SERVERLIST");
-            if let Err(error) = self.refresh_ed2k_server_connect_plan().await {
-                tracing::warn!("failed to refresh ED2K server plan after discovery: {error}");
-            }
+            self.refresh_ed2k_server_connect_plan().await;
         }
     }
 
@@ -232,11 +230,7 @@ impl EmulebbCore {
                 threshold,
                 "dropped dead ED2K server"
             );
-            if let Err(error) = self.refresh_ed2k_server_connect_plan().await {
-                tracing::warn!(
-                    "failed to refresh ED2K server plan after dead-server drop: {error}"
-                );
-            }
+            self.refresh_ed2k_server_connect_plan().await;
         } else {
             tracing::debug!(
                 endpoint = %stored_endpoint,
@@ -290,9 +284,7 @@ impl EmulebbCore {
             .await
             .servers
             .insert(stored_endpoint, server);
-        if let Err(error) = self.refresh_ed2k_server_connect_plan().await {
-            tracing::warn!("failed to refresh ED2K server plan after obfuscated login: {error}");
-        }
+        self.refresh_ed2k_server_connect_plan().await;
     }
 
     pub(crate) async fn note_ed2k_server_metadata(
@@ -340,9 +332,7 @@ impl EmulebbCore {
             .await
             .servers
             .insert(stored_endpoint.clone(), server);
-        if let Err(error) = self.refresh_ed2k_server_connect_plan().await {
-            tracing::warn!("failed to refresh ED2K server plan after metadata update: {error}");
-        }
+        self.refresh_ed2k_server_connect_plan().await;
         Some(stored_endpoint)
     }
 
@@ -401,9 +391,7 @@ impl EmulebbCore {
             .await
             .servers
             .insert(stored_endpoint.clone(), server);
-        if let Err(error) = self.refresh_ed2k_server_connect_plan().await {
-            tracing::warn!("failed to refresh ED2K server plan after status update: {error}");
-        }
+        self.refresh_ed2k_server_connect_plan().await;
         Some(stored_endpoint)
     }
 

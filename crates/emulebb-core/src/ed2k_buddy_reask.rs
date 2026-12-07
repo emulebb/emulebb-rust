@@ -77,15 +77,12 @@ pub(crate) fn register_kad_buddy_source_for_reask(
     let (Some(buddy_id), Some(buddy_endpoint)) = (source.buddy_id, source.buddy_endpoint) else {
         return false;
     };
-    if !source.has_kad_buddy_reask_target()
-        || !requested_callback_sources.insert(source_key(source))
-    {
+    let Some(endpoint) = source.kad_buddy_reask_reply_endpoint() else {
+        return false;
+    };
+    if !requested_callback_sources.insert(source_key(source)) {
         return false;
     }
-    // The source UDP-answers from its own eD2k UDP endpoint after the buddy
-    // relays our callback, so the reask pending gate keys on it. Fall back to
-    // the TCP port only if the Kad result carried no UDP port.
-    let endpoint = (source.ip, source.source_udp_port.unwrap_or(source.tcp_port));
     let registered = reask_handle.register_kad_buddy_source(ReaskDetachArgs {
         job_token,
         file_hash,

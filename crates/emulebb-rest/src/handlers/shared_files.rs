@@ -9,14 +9,9 @@ use axum::{
 use emulebb_core::{SharedFileIgnorePatternUpdate, SharedFileIgnoreRuleUpdate};
 
 pub(crate) async fn shared_file_ignores(State(state): State<RestState>) -> impl IntoResponse {
-    match state.core.shared_file_ignores() {
-        Ok(exclusions) => api_ok(exclusions).into_response(),
-        Err(error) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::InternalError,
-            error.to_string(),
-        )
-        .into_response(),
+    match state.core.shared_file_ignores().await {
+        Ok(exclusions) => super::resource::item(StatusCode::OK, exclusions),
+        Err(error) => super::persistence::persistence_error(error),
     }
 }
 
@@ -33,13 +28,8 @@ pub(crate) async fn add_shared_file_ignore_pattern(
         .add_shared_file_ignore_pattern(&request.pattern)
         .await
     {
-        Ok(exclusions) => api_ok(exclusions).into_response(),
-        Err(error) => api_error(
-            StatusCode::BAD_REQUEST,
-            ErrorCode::InvalidArgument,
-            error.to_string(),
-        )
-        .into_response(),
+        Ok(exclusions) => super::resource::item(StatusCode::OK, exclusions),
+        Err(error) => super::persistence::persistence_error(error),
     }
 }
 
@@ -60,13 +50,8 @@ pub(crate) async fn remove_shared_file_ignore_pattern(
         .into_response();
     };
     match state.core.remove_shared_file_ignore_pattern(&pattern).await {
-        Ok(exclusions) => api_ok(exclusions).into_response(),
-        Err(error) => api_error(
-            StatusCode::BAD_REQUEST,
-            ErrorCode::InvalidArgument,
-            error.to_string(),
-        )
-        .into_response(),
+        Ok(exclusions) => super::resource::item(StatusCode::OK, exclusions),
+        Err(error) => super::persistence::persistence_error(error),
     }
 }
 
@@ -84,12 +69,7 @@ pub(crate) async fn update_shared_file_ignore_rule(
         .set_shared_file_ignore_rule_enabled(&rule_key, request.enabled)
         .await
     {
-        Ok(exclusions) => api_ok(exclusions).into_response(),
-        Err(error) => api_error(
-            StatusCode::BAD_REQUEST,
-            ErrorCode::InvalidArgument,
-            error.to_string(),
-        )
-        .into_response(),
+        Ok(exclusions) => super::resource::item(StatusCode::OK, exclusions),
+        Err(error) => super::persistence::persistence_error(error),
     }
 }

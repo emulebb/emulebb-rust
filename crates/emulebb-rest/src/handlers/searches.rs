@@ -10,11 +10,29 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use serde_json::json;
+use serde::{Serialize, Serializer};
+use serde_json::{Value, json};
 
 use emulebb_core::{SearchCreate, SearchResultDownloadCreate};
 
 use crate::handlers::prelude::*;
+
+struct ProjectedRows<'a, T, F> {
+    rows: &'a [T],
+    project: F,
+}
+
+impl<'a, T, F: Fn(&T) -> Value> ProjectedRows<'a, T, F> {
+    fn new(rows: &'a [T], project: F) -> Self {
+        Self { rows, project }
+    }
+}
+
+impl<T, F: Fn(&T) -> Value> Serialize for ProjectedRows<'_, T, F> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.rows.iter().map(&self.project))
+    }
+}
 
 pub(crate) async fn create_search(
     State(state): State<RestState>,

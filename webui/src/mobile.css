@@ -142,14 +142,6 @@
   min-width: 0;
 }
 
-.mobile-ui .phone-queued {
-  display: inline-flex;
-  align-items: center;
-  min-height: 44px;
-  color: var(--tblr-success);
-  font-weight: 700;
-}
-
 .mobile-ui :where(button, .phone-button, input:not([type="checkbox"]), select, textarea) {
   min-height: 44px;
   min-width: 0;

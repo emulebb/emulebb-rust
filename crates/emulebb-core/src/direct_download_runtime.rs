@@ -78,6 +78,8 @@ where
             None
         };
     let retry_sources = sources;
+    let mut local_retry_endpoints: HashSet<_> =
+        retry_sources.iter().map(source_endpoint_key).collect();
     let mut retry_round = 0u32;
     let mut last_error: Option<anyhow::Error> = None;
     // Endpoints that detached onto UDP reask across all retry rounds; their leases
@@ -126,6 +128,7 @@ where
             &spawn_context,
             max_parallel_download_peers,
             &mut prepared,
+            &mut local_retry_endpoints,
         );
 
         while let Some(joined) = active_downloads.join_next().await {
@@ -179,7 +182,7 @@ where
                         if !is_primary {
                             alternate_file_outcomes.push(DirectDownloadAlternateOutcome {
                                 job_token: file_result.job_token,
-                                file_hash: result_file_hash.clone(),
+                                file_hash: file_result.file_hash,
                                 source: result_source.clone(),
                                 outcome: file_result.outcome,
                             });
@@ -275,8 +278,15 @@ where
                     }
                 }
                 Err(error) => {
-                    retryable_error_seen |= Some(source_endpoint_key(&source)) != prepared_endpoint
-                        && is_retryable_direct_download_error(&error);
+                    let endpoint = source_endpoint_key(&source);
+                    if Some(endpoint) != prepared_endpoint {
+                        retryable_error_seen |= is_retryable_direct_download_error(&error);
+                        // A peer worker can fail local metadata admission after
+                        // receiving a connection permit but before sending anything.
+                        if crate::download_preparation::source_local_capacity_refused(&error) {
+                            local_retry_endpoints.insert(endpoint);
+                        }
+                    }
                     tracing::warn!(
                         "ED2K direct download peer failed file_hash={} peer={}: {error}",
                         file_hash_hex,
@@ -306,6 +316,7 @@ where
                     accepted_incomplete_peers,
                     last_error: last_error.take(),
                     detached_reask_endpoints: detached_reask_endpoints.clone(),
+                    local_retry_endpoints,
                     no_needed_parts_sources: no_needed_parts_sources.clone(),
                     file_not_found_sources: file_not_found_sources.clone(),
                     alternate_file_outcomes: alternate_file_outcomes.clone(),
@@ -318,6 +329,7 @@ where
                 &spawn_context,
                 max_parallel_download_peers,
                 &mut prepared,
+                &mut local_retry_endpoints,
             );
         }
 
@@ -336,6 +348,7 @@ where
             accepted_incomplete_peers,
             last_error: last_error.take(),
             detached_reask_endpoints: detached_reask_endpoints.clone(),
+            local_retry_endpoints: local_retry_endpoints.clone(),
             no_needed_parts_sources: no_needed_parts_sources.clone(),
             file_not_found_sources: file_not_found_sources.clone(),
             alternate_file_outcomes: alternate_file_outcomes.clone(),
@@ -393,6 +406,7 @@ fn spawn_pending_ed2k_direct_downloads<DownloadFn, DownloadFuture>(
     context: &DirectDownloadSpawnContext<'_, DownloadFn>,
     max_parallel_download_peers: usize,
     prepared: &mut Option<crate::ed2k_direct_download_types::PreparedDirectDownload>,
+    local_retry_endpoints: &mut HashSet<(Ipv4Addr, u16)>,
 ) where
     DownloadFn: Fn(
             Ipv4Addr,
@@ -446,6 +460,7 @@ fn spawn_pending_ed2k_direct_downloads<DownloadFn, DownloadFuture>(
                 break;
             }
         };
+        local_retry_endpoints.remove(&source_endpoint_key(&source));
         let transfer_runtime = Arc::clone(context.transfer_runtime);
         let secure_ident = Arc::clone(context.secure_ident);
         let download_peer = context.download_peer.clone();

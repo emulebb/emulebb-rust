@@ -120,19 +120,16 @@ pub(crate) fn select_ed2k_udp_source_batch(
         current_source_count,
     ));
 
-    for transfer in state.transfers.values() {
-        if transfer.hash == current_transfer.hash
+    for (&file_hash, transfer) in &state.transfers {
+        if file_hash == current_file_hash
             || !is_ed2k_udp_source_batch_transfer_candidate(transfer)
             || transfer.size_bytes == 0
         {
             continue;
         }
-        let Ok(file_hash) = transfer.hash.parse::<Ed2kHash>() else {
-            continue;
-        };
         let source_count = state
             .download_source_registry
-            .candidate_count_for_file(now, &transfer.hash);
+            .candidate_count_for_file(now, file_hash);
         candidates.push((
             file_hash,
             DownloadSourceTarget::from(transfer),
@@ -190,16 +187,13 @@ pub(crate) fn claim_connected_server_source_batch(
 
     let mut candidates = Vec::new();
     candidates.push((current_file_hash, current_transfer.clone()));
-    for transfer in state.transfers.values() {
-        if transfer.hash == current_transfer.hash
+    for (&file_hash, transfer) in &state.transfers {
+        if file_hash == current_file_hash
             || !is_server_source_batch_transfer_candidate(transfer)
             || transfer.size_bytes == 0
         {
             continue;
         }
-        let Ok(file_hash) = transfer.hash.parse::<Ed2kHash>() else {
-            continue;
-        };
         candidates.push((file_hash, DownloadSourceTarget::from(transfer)));
     }
 
@@ -568,7 +562,7 @@ mod tests {
     fn core_state_with_transfers(transfers: impl IntoIterator<Item = Transfer>) -> CoreState {
         let transfers = transfers
             .into_iter()
-            .map(|transfer| (transfer.hash.clone(), transfer))
+            .map(|transfer| (transfer.hash.parse::<Ed2kHash>().unwrap(), transfer))
             .collect();
         CoreState {
             searches: HashMap::new(),
@@ -599,7 +593,7 @@ mod tests {
             ed2k_direct_callback_last_sent: HashMap::new(),
             shared_directories: Vec::new(),
             monitor_shared_hashes: HashMap::new(),
-            kad_running: false,
+            kad_requested: false,
             last_source_count_emit_at: None,
         }
     }

@@ -2,7 +2,7 @@
 
 use super::persistence::{persistence_error, persistence_fields};
 use super::prelude::*;
-use super::resource::{HashOutcome, item};
+use super::resource::{HashOutcome, item_document, wire_json};
 use crate::ErrorCode;
 use axum::{body::Bytes, extract::State, http::StatusCode, response::Response};
 use emulebb_core::{LibraryFileChange, LibrarySharingOutcome, LibrarySharingRequest};
@@ -46,10 +46,16 @@ pub(crate) async fn set_library_sharing(State(state): State<RestState>, body: By
         })
         .await
     {
-        Ok(reply) => item(
-            StatusCode::MULTI_STATUS,
-            reply.map(|values| values.into_iter().map(outcome).collect::<Vec<_>>()),
-        ),
+        Ok(reply) => match reply
+            .into_json(|values| item_document(values.into_iter().map(outcome).collect::<Vec<_>>()))
+        {
+            Ok(bytes) => {
+                let mut response = wire_json(bytes);
+                *response.status_mut() = StatusCode::MULTI_STATUS;
+                response
+            }
+            Err(error) => persistence_error(error.into()),
+        },
         Err(error) => persistence_error(error),
     }
 }

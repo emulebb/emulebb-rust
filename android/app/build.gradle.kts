@@ -68,8 +68,11 @@ abstract class EmulebbRuntimeInventory : DefaultTask() {
 
 val tvDevelopment = providers.gradleProperty("emulebbTvDevelopment").orElse("false").map { it.toBooleanStrict() }
 val universalApi28 = providers.gradleProperty("emulebbUniversalApi28").orElse("false").map { it.toBooleanStrict() }
+val x86Diagnostic = providers.gradleProperty("emulebbX86Diagnostic").orElse("false").map { it.toBooleanStrict() }
 val expandedAbis = tvDevelopment.get() || universalApi28.get()
-require(!tvDevelopment.get() || !universalApi28.get()) { "Select one API 28 APK build mode" }
+require(listOf(tvDevelopment.get(), universalApi28.get(), x86Diagnostic.get()).count { it } <= 1) {
+    "Select one API 28 APK build mode"
+}
 
 android {
     namespace = "org.emulebb.android"
@@ -78,13 +81,17 @@ android {
     ndkVersion = "30.0.16248370"
     defaultConfig {
         applicationId = "org.emulebb.android"
-        minSdk = if (expandedAbis) 28 else 31
+        minSdk = if (expandedAbis || x86Diagnostic.get()) 28 else 31
         targetSdk = 37
         versionCode = providers.gradleProperty("emulebbVersionCode").get().toInt()
         versionName = providers.gradleProperty("emulebbVersionName").get()
         ndk {
-            abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
-            if (expandedAbis) abiFilters.add("armeabi-v7a")
+            if (x86Diagnostic.get()) {
+                abiFilters.add("x86")
+            } else {
+                abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
+                if (expandedAbis) abiFilters.add("armeabi-v7a")
+            }
         }
     }
     buildFeatures { buildConfig = true }
@@ -114,7 +121,7 @@ androidComponents.onVariants { variant ->
     variant.sources.assets?.addGeneratedSourceDirectory(stageAssets, StageAssets::outputDirectory)
 }
 androidComponents.beforeVariants(androidComponents.selector().withBuildType("release")) { variant ->
-    if (tvDevelopment.get()) variant.enable = false
+    if (tvDevelopment.get() || x86Diagnostic.get()) variant.enable = false
 }
 
 val inventoryVariant = providers.gradleProperty("emulebbRuntimeVariant").orElse("release")

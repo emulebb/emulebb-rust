@@ -1,8 +1,9 @@
 use super::*;
-use emulebb_ed2k::ed2k_transfer::RetainedRead;
+use emulebb_ed2k::{Ed2kFileLinkSourceHost, ed2k_transfer::RetainedRead};
 use emulebb_metadata::{
-    DownloadJobRequest, MetadataDownloadInitialPeers, MetadataTransferFileNameObservation,
-    MetadataTransferSource,
+    DownloadAdmissionEvidence, DownloadAichClaim, DownloadDiscoverySource, DownloadJobRequest,
+    MAX_DOWNLOAD_HOSTNAME_HINTS, MetadataDownloadHostnameHint, MetadataDownloadInitialPeers,
+    MetadataTransferFileNameObservation, MetadataTransferSource,
 };
 
 /// Prepared content and peer evidence; no execution state or storage is allocated.
@@ -10,8 +11,7 @@ struct DownloadAdmissionInput {
     hash: String,
     name: String,
     size: Option<u64>,
-    aich: Option<String>,
-    peers: MetadataDownloadInitialPeers,
+    evidence: DownloadAdmissionEvidence,
 }
 
 impl EmulebbCore {
@@ -20,40 +20,65 @@ impl EmulebbCore {
         &self,
         request: DownloadCreate,
     ) -> Result<(bool, RetainedRead<DownloadSummary>)> {
-        let (hash, name, size, aich, sources) = match request.source {
+        let input = match request.source {
             DownloadCreateSource::Ed2kLink { link } => {
                 let parsed = parse_ed2k_link(&link)?;
-                (
-                    parsed.file_hash,
-                    parsed.name,
-                    parsed.size_bytes,
-                    parsed.aich_root.map(hex::encode),
-                    parsed.sources,
-                )
+                let mut sources = Vec::new();
+                let mut hostname_hints = Vec::new();
+                for hint in parsed.sources {
+                    match hint.host {
+                        Ed2kFileLinkSourceHost::Ipv4(ip) => {
+                            sources.push(initial_source(Ed2kSourceHint {
+                                ip: ip.to_string(),
+                                tcp_port: hint.tcp_port.get(),
+                                user_hash: hint.user_hash.map(hex::encode),
+                                connect_options: hint.connect_options,
+                                file_comment: String::new(),
+                                file_rating: 0,
+                            }));
+                        }
+                        Ed2kFileLinkSourceHost::Hostname(hostname)
+                            if hostname_hints.len() < MAX_DOWNLOAD_HOSTNAME_HINTS =>
+                        {
+                            hostname_hints.push(MetadataDownloadHostnameHint {
+                                hostname,
+                                tcp_port: hint.tcp_port,
+                                user_hash: hint.user_hash,
+                                connect_options: hint.connect_options,
+                            });
+                        }
+                        Ed2kFileLinkSourceHost::Hostname(_) => {}
+                    }
+                }
+                DownloadAdmissionInput {
+                    hash: parsed.file_hash,
+                    name: parsed.name,
+                    size: parsed.size_bytes,
+                    evidence: DownloadAdmissionEvidence {
+                        aich_claim: parsed.aich_root.map(DownloadAichClaim::OperatorLink),
+                        md4_part_hashes: parsed.md4_part_hashes,
+                        hostname_hints,
+                        initial_peers: MetadataDownloadInitialPeers {
+                            discovery_source: Some(DownloadDiscoverySource::FileLink),
+                            sources,
+                            observations: Vec::new(),
+                        },
+                    },
+                }
             }
             DownloadCreateSource::Content {
                 hash,
                 name,
                 size_bytes,
-            } => (hash, name, size_bytes, None, Vec::new()),
-        };
-        let peers = MetadataDownloadInitialPeers {
-            sources: sources.into_iter().map(initial_source).collect(),
-            observations: Vec::new(),
-        };
-        self.admit_download(
-            DownloadAdmissionInput {
+            } => DownloadAdmissionInput {
                 hash,
                 name,
-                size,
-                aich,
-                peers,
+                size: size_bytes,
+                evidence: DownloadAdmissionEvidence::default(),
             },
-            request.category,
-            request.intent,
-            request.redownload,
-        )
-        .await
+        };
+        self.admit_download(input, request.category, request.intent, request.redownload)
+            .await
     }
 
     pub async fn download_search_result(
@@ -120,17 +145,21 @@ impl EmulebbCore {
                 }
             })
             .collect();
-        // Live Kad trust votes remain session-local search provenance. The
-        // selected execution must consume them; cached search metadata is not trust.
+        // Compare the displayed root at admission. Only live evidence consumed
+        // by the execution can establish a root for a search-origin download.
         self.admit_download(
             DownloadAdmissionInput {
                 hash: seed.file_hash,
                 name: emulebb_ed2k::normalize_ed2k_file_name(&seed.name),
                 size: seed.size_bytes,
-                aich: None,
-                peers: MetadataDownloadInitialPeers {
-                    sources,
-                    observations,
+                evidence: DownloadAdmissionEvidence {
+                    aich_claim: seed.aich_root.map(DownloadAichClaim::SearchResult),
+                    initial_peers: MetadataDownloadInitialPeers {
+                        discovery_source: Some(DownloadDiscoverySource::SearchResult),
+                        sources,
+                        observations,
+                    },
+                    ..Default::default()
                 },
             },
             request.category,
@@ -152,8 +181,7 @@ impl EmulebbCore {
             hash,
             name,
             size,
-            aich,
-            peers,
+            evidence,
         } = input;
         self.persistence_owner.check_coherent_state()?;
         let hash = hash.parse::<Ed2kHash>()?.to_string();
@@ -173,11 +201,10 @@ impl EmulebbCore {
                 request,
                 category,
                 redownload,
-                aich,
-                peers,
+                evidence,
                 runtime: Arc::clone(&self.ed2k_transfers),
                 attempts: Arc::clone(&self.download_attempts),
-                events: Arc::clone(&self.download_events),
+                on_created: self.download_change_observer(),
                 transport_available: self.download_transport_available(),
             })
             .await

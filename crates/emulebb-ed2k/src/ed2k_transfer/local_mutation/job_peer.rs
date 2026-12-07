@@ -1,8 +1,9 @@
 //! Retained exact-generation peer/name deltas, without manifest snapshots.
 use super::*;
 use crate::ed2k_transfer as transfer;
-use emulebb_metadata::{JobId, JobToken, MetadataDownloadPeerDelta};
-use std::sync::atomic::Ordering;
+use emulebb_metadata::{JobId, JobToken, MetadataDownloadHostnameHint, MetadataDownloadPeerDelta};
+use std::{net::Ipv4Addr, sync::atomic::Ordering};
+use tokio_util::sync::CancellationToken;
 
 impl LocalMutationRegistry {
     fn submit_peer_delta(
@@ -11,6 +12,7 @@ impl LocalMutationRegistry {
         token: JobToken,
         delta: &MetadataDownloadPeerDelta,
         guard: transfer::store::ScopedLockGuard<JobId>,
+        p2p_cancel: Option<&CancellationToken>,
     ) -> Result<oneshot::Receiver<Result<bool>>> {
         let bytes = delta.payload_bytes()?;
         ensure!(bytes <= 512 * 1024, LocalMutationError::TooLarge);
@@ -33,6 +35,7 @@ impl LocalMutationRegistry {
             (None, Self::reserve_unit(&mut state, charge, false, false)?)
         };
         let delta = delta.clone();
+        let p2p_cancel = p2p_cancel.cloned();
         let metadata = runtime.metadata.clone();
         let locks = Arc::clone(&runtime.content_locks);
         let cache = Arc::clone(&runtime.manifest_cache);
@@ -47,13 +50,26 @@ impl LocalMutationRegistry {
             let _guard = guard;
             let mut committed = false;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let job = metadata
-                    .download_job(token.job_id)?
-                    .ok_or_else(|| anyhow!("missing peer callback job"))?;
+                let job = metadata.download_job(token.job_id)?;
+                if matches!(
+                    &delta,
+                    MetadataDownloadPeerDelta::RemoveSourceById(_)
+                        | MetadataDownloadPeerDelta::ConsumeHostnameHint { .. }
+                ) && job.as_ref().is_none_or(|job| job.token != token)
+                {
+                    return Ok(false);
+                }
+                let job = job.ok_or_else(|| anyhow!("missing peer callback job"))?;
                 ensure!(job.token == token, "stale peer callback generation");
                 let hash = job.file_hash.parse::<emulebb_kad_proto::Ed2kHash>()?;
                 let _content =
                     transfer::store::scoped_lock(&locks, job.file_hash).blocking_lock_owned();
+                if p2p_cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Ok(false);
+                }
                 let result = metadata.apply_download_peer_delta(token, &delta)?;
                 committed = true;
                 #[cfg(test)]
@@ -112,14 +128,46 @@ impl transfer::Ed2kTransferRuntime {
         token: JobToken,
         delta: MetadataDownloadPeerDelta,
     ) -> Result<bool> {
+        self.apply_peer_delta_with_cancel(token, delta, None).await
+    }
+
+    /// Consume a pending file-link hostname using the P2P generation that resolved it.
+    pub async fn consume_download_hostname_hint(
+        &self,
+        token: JobToken,
+        hint: MetadataDownloadHostnameHint,
+        accepted_ipv4: Option<Ipv4Addr>,
+        p2p_cancel: CancellationToken,
+    ) -> Result<bool> {
+        self.apply_peer_delta_with_cancel(
+            token,
+            MetadataDownloadPeerDelta::ConsumeHostnameHint {
+                hint,
+                accepted_ipv4,
+            },
+            Some(&p2p_cancel),
+        )
+        .await
+    }
+
+    async fn apply_peer_delta_with_cancel(
+        &self,
+        token: JobToken,
+        delta: MetadataDownloadPeerDelta,
+        p2p_cancel: Option<&CancellationToken>,
+    ) -> Result<bool> {
         let mut priority = None;
         loop {
+            if p2p_cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(false);
+            }
             let capacity_revision = self.local_mutations.capacity_revision();
             let submitted = self.local_mutations.submit_peer_delta(
                 self,
                 token,
                 &delta,
                 self.lock_manifest(token).await,
+                p2p_cancel,
             );
             match submitted {
                 Ok(receipt) => {

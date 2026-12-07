@@ -96,6 +96,58 @@ fn note_block_request_flags_repeat_within_window() {
     assert_eq!(queue.note_block_request(&other, 0, 180_000), None);
 }
 
+#[tokio::test]
+async fn late_secure_ident_uses_only_the_current_waiting_tcp_ask() {
+    let dir = unique_test_dir("late-upload-secure-ident");
+    let runtime = Ed2kTransferRuntime::load_or_create(&dir).unwrap();
+    use_one_slot_queue(&runtime).await;
+    let file = Ed2kHash([0x71; 16]);
+    let mut active = ListenerUploadQueue::new();
+    let active_peer = emule_identity(SocketAddr::from(([198, 51, 100, 2], 4662)));
+    assert_eq!(
+        active
+            .start_upload_reply(&runtime, active_peer, &file, None)
+            .await,
+        Some(encode_accept_upload_req())
+    );
+    assert!(active.pending_tcp_ask.is_none());
+
+    let user_hash = [0x72; 16];
+    let mut waiter = ListenerUploadQueue::new();
+    let mut peer = emule_identity(SocketAddr::from(([198, 51, 100, 3], 4662)));
+    peer.user_hash = Some(user_hash);
+    assert_eq!(
+        waiter
+            .start_upload_reply(&runtime, peer.clone(), &file, None)
+            .await,
+        Some(encode_queue_ranking(1))
+    );
+    let pending = waiter.pending_tcp_ask.as_ref().unwrap();
+    assert_eq!(pending.file_hash, file);
+    assert_eq!(pending.user_hash, user_hash);
+    assert_eq!(
+        pending.connection_id,
+        waiter.session.as_ref().unwrap().connection_id()
+    );
+    assert!(
+        !waiter
+            .complete_pending_tcp_ask(&runtime, peer.clone(), None)
+            .await
+    );
+    assert!(waiter.pending_tcp_ask.is_some());
+    assert!(
+        !waiter
+            .complete_pending_tcp_ask(&runtime, peer.clone(), Some(([0x73; 16], &[1])))
+            .await
+    );
+    assert!(waiter.pending_tcp_ask.is_none());
+    assert!(
+        !waiter
+            .complete_pending_tcp_ask(&runtime, peer, Some((user_hash, &[1])))
+            .await
+    );
+}
+
 /// UP-3: a re-ask on a STALE tracked session runs a FRESH admission — the
 /// oracle treats a re-ask from a client it no longer tracks as a plain
 /// `AddClientToQueue` and answers with the REAL state (SendRankingInfo,
@@ -111,7 +163,7 @@ async fn stale_reask_runs_a_fresh_admission_with_the_real_reply() {
 
     let mut queue = ListenerUploadQueue::new();
     let first = queue
-        .start_upload_reply(&runtime, identity.clone(), &file_hash)
+        .start_upload_reply(&runtime, identity.clone(), &file_hash, None)
         .await;
     assert_eq!(first, Some(encode_accept_upload_req()));
 
@@ -124,7 +176,7 @@ async fn stale_reask_runs_a_fresh_admission_with_the_real_reply() {
     // The re-ask is a fresh admission; the queue is empty, so the peer is
     // granted a REAL slot, not told a synthesized waiting rank.
     let reask = queue
-        .start_upload_reply(&runtime, identity, &file_hash)
+        .start_upload_reply(&runtime, identity, &file_hash, None)
         .await;
     assert_eq!(reask, Some(encode_accept_upload_req()));
     assert_eq!(runtime.upload_queue_snapshot().await.len(), 1);
@@ -152,6 +204,7 @@ async fn rejected_admission_sends_no_packet() {
                 &runtime,
                 emule_identity(SocketAddr::new(shared_ip, port)),
                 &file_hash,
+                None,
             )
             .await;
         let expected = if index == 0 {
@@ -171,6 +224,7 @@ async fn rejected_admission_sends_no_packet() {
             &runtime,
             emule_identity(SocketAddr::new(shared_ip, 4665)),
             &file_hash,
+            None,
         )
         .await;
     assert_eq!(reply, None, "a rejected admission must stay silent");
@@ -192,7 +246,7 @@ async fn banned_peer_start_upload_req_gets_no_reply_and_no_queue_entry() {
 
     let mut queue = ListenerUploadQueue::new();
     let reply = queue
-        .start_upload_reply(&runtime, identity, &file_hash)
+        .start_upload_reply(&runtime, identity, &file_hash, None)
         .await;
     assert_eq!(reply, None, "a banned peer's admission must stay silent");
     assert!(
@@ -221,7 +275,7 @@ async fn queue_rank_is_sent_only_to_emule_extended_protocol_peers() {
     let mut granted = ListenerUploadQueue::new();
     let occupant_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 41)), 4661);
     let reply = granted
-        .start_upload_reply(&runtime, emule_identity(occupant_addr), &file_hash)
+        .start_upload_reply(&runtime, emule_identity(occupant_addr), &file_hash, None)
         .await;
     assert_eq!(reply, Some(encode_accept_upload_req()));
 
@@ -231,7 +285,7 @@ async fn queue_rank_is_sent_only_to_emule_extended_protocol_peers() {
     assert!(!edonkey_identity.is_emule_client);
     let mut edonkey_queue = ListenerUploadQueue::new();
     let reply = edonkey_queue
-        .start_upload_reply(&runtime, edonkey_identity.clone(), &file_hash)
+        .start_upload_reply(&runtime, edonkey_identity.clone(), &file_hash, None)
         .await;
     assert_eq!(reply, None, "a plain-eDonkey waiter must hear nothing");
     assert!(
@@ -243,19 +297,19 @@ async fn queue_rank_is_sent_only_to_emule_extended_protocol_peers() {
     let emule_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 43)), 4663);
     let mut emule_queue = ListenerUploadQueue::new();
     let reply = emule_queue
-        .start_upload_reply(&runtime, emule_identity(emule_addr), &file_hash)
+        .start_upload_reply(&runtime, emule_identity(emule_addr), &file_hash, None)
         .await;
     assert_eq!(reply, Some(encode_queue_ranking(2)));
 
     // A tracked eMule waiter's re-ask still answers with the real rank...
     let reply = emule_queue
-        .start_upload_reply(&runtime, emule_identity(emule_addr), &file_hash)
+        .start_upload_reply(&runtime, emule_identity(emule_addr), &file_hash, None)
         .await;
     assert_eq!(reply, Some(encode_queue_ranking(2)));
 
     // ...and the eDonkey waiter's re-ask stays silent.
     let reply = edonkey_queue
-        .start_upload_reply(&runtime, edonkey_identity, &file_hash)
+        .start_upload_reply(&runtime, edonkey_identity, &file_hash, None)
         .await;
     assert_eq!(reply, None);
     assert_eq!(runtime.upload_queue_snapshot().await.len(), 3);
@@ -280,7 +334,7 @@ async fn release_reclaims_slot_and_is_idempotent() {
     let mut queue = ListenerUploadQueue::new();
     // An empty queue grants the first requester a slot.
     let _reply = queue
-        .start_upload_reply(&runtime, identity, &file_hash)
+        .start_upload_reply(&runtime, identity, &file_hash, None)
         .await;
     assert_eq!(
         runtime.upload_queue_snapshot().await.len(),
@@ -321,7 +375,9 @@ async fn slot_file_hash_tracks_the_granted_slot_not_the_last_request() {
     assert_eq!(queue.slot_file_hash(), None);
 
     // Granting a slot for file A keys the slot on A.
-    let _reply = queue.start_upload_reply(&runtime, identity, &file_a).await;
+    let _reply = queue
+        .start_upload_reply(&runtime, identity, &file_a, None)
+        .await;
     assert_eq!(
         queue.slot_file_hash(),
         Some(file_a),
@@ -356,7 +412,9 @@ async fn verified_reader_cache_survives_repeated_parts_requests_for_slot_file() 
     let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 4662);
     let identity = super::super::upload_peer_identity_from_socket(peer_addr);
     let mut queue = ListenerUploadQueue::new();
-    let _reply = queue.start_upload_reply(&runtime, identity, &hash).await;
+    let _reply = queue
+        .start_upload_reply(&runtime, identity, &hash, None)
+        .await;
 
     let (_, mut reader) = queue
         .take_verified_reader(&runtime, &hash)

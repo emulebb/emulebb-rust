@@ -60,7 +60,12 @@ impl EmulebbCore {
         ensure!((1..=201).contains(&limit), "invalid known peer page size");
         let metadata = self.metadata_store.clone();
         let records = tokio::task::spawn_blocking(move || {
-            metadata.list_known_peers(Utc::now().timestamp(), before_id, limit, hash)
+            metadata.list_known_peers(
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+                before_id,
+                limit,
+                hash,
+            )
         })
         .await??;
         let state = self.state.lock().await;
@@ -102,7 +107,10 @@ impl EmulebbCore {
 
     async fn read_known_peer(&self, id: i64) -> Result<Option<KnownPeer>> {
         let metadata = self.metadata_store.clone();
-        tokio::task::spawn_blocking(move || metadata.known_peer(id, Utc::now().timestamp())).await?
+        tokio::task::spawn_blocking(move || {
+            metadata.known_peer(id, time::OffsetDateTime::now_utc().unix_timestamp())
+        })
+        .await?
     }
 
     pub async fn browse_known_peer(&self, id: i64) -> Result<Option<PeerBrowseStart>> {
@@ -155,7 +163,10 @@ impl EmulebbCore {
         );
         let metadata = self.metadata_store.clone();
         tokio::task::spawn_blocking(move || {
-            if metadata.known_peer(id, Utc::now().timestamp())?.is_none() {
+            if metadata
+                .known_peer(id, time::OffsetDateTime::now_utc().unix_timestamp())?
+                .is_none()
+            {
                 return Ok(None);
             }
             Ok(metadata

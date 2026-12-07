@@ -50,6 +50,8 @@ pub fn router_with_shutdown(
         shutdown,
         process_resources: Arc::default(),
         diagnostic_capture: Arc::new(tokio::sync::Semaphore::new(1)),
+        storage_probe: Arc::default(),
+        web_root_dir: config.web_root_dir.clone(),
     };
     let health_router = Router::new()
         .route("/healthz", get(health))
@@ -61,6 +63,7 @@ pub fn router_with_shutdown(
         .route("/api/v1/events/status", get(event_status))
         .route("/api/v1/app/shutdown", post(shutdown_app))
         .route("/api/v1/diagnostics", get(diagnostics))
+        .route("/api/v1/storage", get(storage))
         .route(
             "/api/v1/diagnostics/bundles",
             post(capture_diagnostic_bundle),
@@ -114,7 +117,7 @@ pub fn router_with_shutdown(
             post(peer_browse),
         )
         .route(
-            "/api/v1/peers/{peerId}/operations/browse/{searchId}",
+            "/api/v1/peers/{peerId}/operations/browse/{browseId}",
             get(peer_browse_page),
         )
         .route(
@@ -218,35 +221,35 @@ pub fn router_with_shutdown(
         .route("/api/v1/downloads/{id}/sources", get(download_sources))
         .route("/api/v1/downloads/{id}/comments", get(download_comments))
         .route(
-            "/api/v1/downloads/{id}/sources/{clientId}",
+            "/api/v1/downloads/{id}/sources/{sourceId}",
             get(download_source),
         )
         .route(
-            "/api/v1/downloads/{id}/sources/{clientId}/operations/browse",
+            "/api/v1/downloads/{id}/sources/{sourceId}/operations/browse",
             post(download_source_browse),
         )
         .route(
-            "/api/v1/downloads/{id}/sources/{clientId}/operations/browse/{searchId}",
+            "/api/v1/downloads/{id}/sources/{sourceId}/operations/browse/{browseId}",
             get(download_source_browse_page),
         )
         .route(
-            "/api/v1/downloads/{id}/sources/{clientId}/operations/add-friend",
+            "/api/v1/downloads/{id}/sources/{sourceId}/operations/add-friend",
             post(download_source_add_friend),
         )
         .route(
-            "/api/v1/downloads/{id}/sources/{clientId}/operations/remove-friend",
+            "/api/v1/downloads/{id}/sources/{sourceId}/operations/remove-friend",
             post(download_source_remove_friend),
         )
         .route(
-            "/api/v1/downloads/{id}/sources/{clientId}/operations/remove",
+            "/api/v1/downloads/{id}/sources/{sourceId}/operations/remove",
             post(download_source_remove),
         )
         .route(
-            "/api/v1/downloads/{id}/sources/{clientId}/operations/ban",
+            "/api/v1/downloads/{id}/sources/{sourceId}/operations/ban",
             post(download_source_ban),
         )
         .route(
-            "/api/v1/downloads/{id}/sources/{clientId}/operations/unban",
+            "/api/v1/downloads/{id}/sources/{sourceId}/operations/unban",
             post(download_source_unban),
         )
         .route("/api/v1/uploads", get(uploads))

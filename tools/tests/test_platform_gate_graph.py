@@ -116,16 +116,25 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(optional["with"]["base_candidate_source_sha"], "${{ needs.prepare.outputs.source_sha }}")
         seal = release["seal-distributions"]
         self.assertEqual(set(seal["needs"]), {
-            "prepare", "assemble-candidate", "optional-distributions", "optional-fedora", "optional-nas", "optional-scoop",
+            "prepare", "assemble-candidate", "optional-distributions", "optional-fedora",
+            "optional-nas", "optional-compose", "optional-scoop", "gluetun-controlled",
         })
-        for name in ("optional-nas", "optional-scoop"):
+        for name in ("optional-nas", "optional-compose", "optional-scoop", "gluetun-controlled"):
             job = release[name]
             self.assertEqual(job["permissions"], optional["permissions"])
             self.assertEqual(job["if"], optional["if"])
             self.assertEqual(job["needs"], optional["needs"])
-            self.assertNotIn(f"needs.{name}.result", seal["if"])
+            if name == "gluetun-controlled":
+                self.assertIn("needs.gluetun-controlled.result == 'success'", seal["if"])
+            else:
+                self.assertNotIn(f"needs.{name}.result", seal["if"])
             self.assertEqual(job["uses"].rpartition("@")[2], job["with"]["builder_ref"])
-            self.assertEqual({k: v for k, v in job["with"].items() if k != "harness_ref"}, optional["with"])
+            self.assertEqual(
+                {k: v for k, v in job["with"].items() if k not in {"builder_ref", "harness_ref", "distribution"}},
+                {k: v for k, v in optional["with"].items() if k != "builder_ref"},
+            )
+        self.assertEqual(release["optional-compose"]["with"]["distribution"], "compose")
+        self.assertEqual(release["gluetun-controlled"]["with"]["distribution"], "gluetun")
         self.assertIn("!cancelled()", seal["if"])
         self.assertNotIn("needs.optional-distributions.result", seal["if"])
         self.assertNotIn("needs.optional-fedora.result", seal["if"])
@@ -138,6 +147,14 @@ class TestPlatformGraph(unittest.TestCase):
                       release["publish-image"]["if"])
         self.assertEqual(set(release["image-candidate"]["needs"]), {"prepare", "native-package", "musl-package"})
         self.assertEqual(release["native-package-smoke"]["needs"], ["prepare", "native-package"])
+        x86 = release["optional-windows-x86-package"]
+        self.assertEqual(x86["strategy"]["matrix"]["include"], [
+            {"os": "windows", "arch": "x86", "slug": "windows-x86", "runner": "windows-2025"},
+        ])
+        self.assertEqual(x86["env"]["NATIVE_PAYLOAD_PREFIX"], "emulebb-rust-port-candidate")
+        self.assertRegex(x86["env"]["EMULEBB_BUILD_REF"], r"^[0-9a-f]{40}$")
+        self.assertEqual(x86["steps"], release["native-package"]["steps"])
+        self.assertNotIn("optional-windows-x86-package", seal["needs"])
         for name in ("optional-macos-package", "optional-macos-smoke"):
             self.assertIn("platform_profile == 'windows-linux'", release[name]["if"])
             self.assertEqual({row["os"] for row in release[name]["strategy"]["matrix"]["include"]}, {"macos"})

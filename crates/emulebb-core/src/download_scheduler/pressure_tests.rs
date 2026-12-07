@@ -126,6 +126,9 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
     let mut workers = JoinSet::new();
     let mut last = None;
     let waiting = ready.pop().unwrap();
+    let crate::DownloadChanges::Reset { through: baseline } = core.download_changes(None) else {
+        panic!("initial poll must return a baseline");
+    };
     core.admit_ready_downloads(&mut ready, &mut last, &mut workers, &clock, &shutdown)
         .await;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -229,6 +232,13 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
         "output delivery is still held"
     );
     drop(verified);
+    let crate::DownloadChanges::Delta { events, .. } = core.download_changes(Some(&baseline))
+    else {
+        panic!("the active download's progress should remain in history");
+    };
+    assert!(events.iter().any(|event| matches!(event.as_ref(),
+        crate::DownloadEvent::Changed { download_id, .. } if *download_id == selected.job_id
+    )));
     let before_retirement = core
         .ed2k_transfers
         .download_resource_snapshot()
@@ -303,4 +313,167 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
     for seed in seeds {
         seed.disconnect_ed2k().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn storage_pressure_releases_ready_source_and_retries_without_start() {
+    let root = crate::unique_runtime_dir("scheduler-storage-pressure");
+    let library = root.join("library");
+    let profile_probe = root.join("profile-probe");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::create_dir_all(&profile_probe).unwrap();
+    let payload = [0xac; 2048];
+    std::fs::write(library.join("Payload.bin"), payload).unwrap();
+    let (seed, network) = local_preparation_core(&root.join("seed"), [0xac; 16], None);
+    seed.create_library_root(&library.to_string_lossy(), false)
+        .await
+        .unwrap()
+        .unwrap();
+    let shares = seed.reload_shared_directories().await.unwrap();
+    let hash = shares
+        .iter()
+        .find(|file| file.name == "Payload.bin")
+        .unwrap()
+        .hash
+        .clone();
+    drop(shares);
+    seed.connect_ed2k().await.unwrap();
+
+    let (receiver, _) = local_preparation_core(&root.join("receiver"), [0xad; 16], None);
+    let receiver = receiver.with_profile_dir(profile_probe.clone());
+    let (_, created) = receiver
+        .create_download(DownloadCreate {
+            source: DownloadCreateSource::Ed2kLink {
+                link: format!(
+                    "ed2k://|file|Payload.bin|{}|{hash}|sources,127.0.0.1:{}|/",
+                    payload.len(),
+                    network.listen_port
+                ),
+            },
+            category: None,
+            intent: DownloadIntent::Started,
+            redownload: false,
+        })
+        .await
+        .unwrap();
+    let id = created.id;
+    drop(created);
+    let token = receiver
+        .ed2k_transfers
+        .download_job(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .token;
+    let shutdown = CancellationToken::new();
+    let mut preparations = JoinSet::new();
+    receiver
+        .select_download_page(
+            &mut DownloadSelection::default(),
+            &mut preparations,
+            &shutdown,
+        )
+        .await
+        .unwrap();
+    let prepared = tokio::time::timeout(Duration::from_secs(10), preparations.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        prepared.source,
+        crate::download_preparation::DownloadPreparation::Direct(_)
+    ));
+
+    // A regular file cannot host the profile reservation on any platform.
+    std::fs::remove_dir(&profile_probe).unwrap();
+    std::fs::write(&profile_probe, []).unwrap();
+    let mut ready = vec![prepared];
+    let (_ticks, clock) = watch::channel(());
+    let mut workers = JoinSet::new();
+    let mut last = None;
+    receiver
+        .admit_ready_downloads(&mut ready, &mut last, &mut workers, &clock, &shutdown)
+        .await;
+    assert!(ready.is_empty());
+    tokio::time::timeout(Duration::from_secs(10), workers.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!receiver.download_attempts.owns_observation(token));
+    assert_eq!(
+        receiver
+            .ed2k_transfers
+            .download_resource_snapshot()
+            .connections,
+        0
+    );
+    let job = receiver
+        .ed2k_transfers
+        .download_job(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.token, token);
+    assert_eq!(job.intent, DownloadIntent::Started);
+    assert!(job.storage.is_none());
+    assert!(job.storage_failure.is_none());
+    drop(job);
+    let detail = receiver.download_detail(id).await.unwrap().unwrap();
+    assert_eq!(detail.summary.state, crate::DownloadState::Queued);
+    assert_eq!(
+        detail.summary.waiting_reason,
+        Some(DownloadWaitingReason::Resources)
+    );
+    drop(detail);
+
+    std::fs::remove_file(&profile_probe).unwrap();
+    std::fs::create_dir(&profile_probe).unwrap();
+    receiver
+        .select_download_page(
+            &mut DownloadSelection::default(),
+            &mut preparations,
+            &shutdown,
+        )
+        .await
+        .unwrap();
+    assert!(
+        preparations.is_empty(),
+        "retry delay should suppress source work"
+    );
+    tokio::time::pause();
+    tokio::time::advance(RETRY_INTERVAL).await;
+    tokio::time::resume();
+    receiver
+        .select_download_page(
+            &mut DownloadSelection::default(),
+            &mut preparations,
+            &shutdown,
+        )
+        .await
+        .unwrap();
+    collect_ready(
+        &mut ready,
+        tokio::time::timeout(Duration::from_secs(10), preparations.join_next())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].guard.token(), token);
+    receiver
+        .admit_ready_downloads(&mut ready, &mut last, &mut workers, &clock, &shutdown)
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), workers.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&receiver.share(&hash).await.unwrap().path).unwrap(),
+        payload
+    );
+    seed.disconnect_ed2k().await.unwrap();
 }

@@ -1,4 +1,4 @@
-use emulebb_ed2k::{NatConfig, ipfilter::IpFilter};
+use emulebb_ed2k::{Ed2kFileLinkSourceHint, Ed2kFileLinkSourceHost, NatConfig, ipfilter::IpFilter};
 use emulebb_index::IndexedFile;
 use emulebb_kad_proto::{NodeId, Tag, TagValue};
 use md4::{Digest, Md4};
@@ -20,10 +20,7 @@ fn test_index_with_settings(index: FileIndex, values: serde_json::Value) -> File
     index
 }
 
-async fn update_test_settings(
-    core: &EmulebbCore,
-    values: serde_json::Value,
-) -> LibraryReply<SettingsSnapshot> {
+async fn update_test_settings(core: &EmulebbCore, values: serde_json::Value) -> SettingsWriteReply {
     let revision = core.settings().await.unwrap().value().revision();
     core.update_settings(&emulebb_settings::product::SettingsPatch {
         expected_revision: revision,
@@ -73,7 +70,7 @@ fn ed2k_link_accepts_unknown_size_with_file_evidence() {
     assert_eq!(parsed.name, "Unknown Size.bin");
     assert_eq!(parsed.aich_root, Some([0; 20]));
     assert_eq!(parsed.sources.len(), 1);
-    assert_eq!(parsed.sources[0].tcp_port, 4662);
+    assert_eq!(parsed.sources[0].tcp_port.get(), 4662);
 }
 
 #[test]
@@ -102,6 +99,42 @@ fn ed2k_link_parser_decodes_valid_aich_root() {
 }
 
 #[test]
+fn ed2k_link_parser_keeps_only_usable_md4_hints() {
+    let size = ED2K_PART_SIZE.to_string();
+    let parts: [[u8; 16]; 2] = [[0xAB; 16], Md4::digest(b"").into()];
+    let file_hash = hex::encode(Md4::digest(parts.concat()));
+    let good_hint = format!(
+        "p={}:{}",
+        hex::encode_upper(parts[0]),
+        hex::encode(parts[1])
+    );
+    let link = |size: &str, hint: &str| {
+        format!(
+            "ed2k://|file|Parts.bin|{size}|{file_hash}|{hint}|h=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|sources,192.0.2.10:4662|/"
+        )
+    };
+    let valid = parse_ed2k_link(&link(&size, &good_hint)).unwrap();
+    assert_eq!(valid.md4_part_hashes, parts);
+    for (size, hint) in [
+        (size.as_str(), "p=".to_owned()),
+        (size.as_str(), "p=not-hex:still-not-hex".to_owned()),
+        (size.as_str(), format!("p={}", hex::encode(parts[0]))),
+        (
+            size.as_str(),
+            format!("p={}:{}", hex::encode(parts[1]), hex::encode(parts[0])),
+        ),
+        (size.as_str(), format!("{good_hint}|{good_hint}")),
+        ("8192", good_hint.clone()),
+        ("", good_hint.clone()),
+    ] {
+        let parsed = parse_ed2k_link(&link(size, &hint)).unwrap();
+        assert!(parsed.md4_part_hashes.is_empty(), "{hint}");
+        assert_eq!(parsed.aich_root, Some([0; 20]));
+        assert_eq!(parsed.sources[0].tcp_port.get(), 4662);
+    }
+}
+
+#[test]
 fn ed2k_link_parser_rejects_malformed_aich_root() {
     let link = "ed2k://|file|Aich.bin|123|00112233445566778899aabbccddeeff|h=AAAA|/";
 
@@ -113,43 +146,83 @@ fn ed2k_link_parser_rejects_malformed_aich_root() {
 
 #[test]
 fn ed2k_link_parser_preserves_explicit_source_connect_options() {
-    let link = "ed2k://|file|Crypt.bin|123|00112233445566778899aabbccddeeff|sources,192.0.2.10:4662:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:7|/";
+    let link = "ed2k://|file|Crypt.bin|123|00112233445566778899aabbccddeeff|/|sources,192.0.2.10:4662:135:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/";
     let parsed = parse_ed2k_link(link).expect("extended ED2K source hint");
 
     assert_eq!(parsed.sources.len(), 1);
     assert_eq!(
         parsed.sources[0],
-        Ed2kSourceHint {
-            ip: "192.0.2.10".to_string(),
-            tcp_port: 4662,
-            user_hash: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
-            connect_options: Some(7),
-            file_comment: String::new(),
-            file_rating: 0,
+        Ed2kFileLinkSourceHint {
+            host: Ed2kFileLinkSourceHost::Ipv4(Ipv4Addr::new(192, 0, 2, 10)),
+            tcp_port: std::num::NonZeroU16::new(4662).unwrap(),
+            user_hash: Some([0xaa; 16]),
+            connect_options: Some(135),
         }
     );
 }
 
 #[test]
-fn ed2k_link_parser_does_not_infer_crypt_support_from_user_hash() {
-    let link = "ed2k://|file|Identity.bin|123|00112233445566778899aabbccddeeff|sources,192.0.2.10:4662:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/";
-    let parsed = parse_ed2k_link(link).expect("identity-only ED2K source hint");
+fn ed2k_link_parser_keeps_plain_and_explicit_crypt_disabled_hints() {
+    let link = "ed2k://|file|Identity.bin|123|00112233445566778899aabbccddeeff|/|sources,192.0.2.10:4662,192.0.2.11:4662:0,192.0.2.12:4662:128,192.0.2.13:4662:0:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/";
+    let parsed = parse_ed2k_link(link).expect("plain and options-only ED2K source hints");
 
-    assert_eq!(parsed.sources.len(), 1);
+    assert_eq!(parsed.sources.len(), 2);
+    assert_eq!(
+        parsed.sources[0].host,
+        Ed2kFileLinkSourceHost::Ipv4(Ipv4Addr::new(192, 0, 2, 10))
+    );
     assert_eq!(parsed.sources[0].connect_options, None);
+    assert_eq!(
+        parsed.sources[1].host,
+        Ed2kFileLinkSourceHost::Ipv4(Ipv4Addr::new(192, 0, 2, 11))
+    );
+    assert_eq!(parsed.sources[1].connect_options, Some(0));
+    assert!(
+        parsed
+            .sources
+            .iter()
+            .all(|source| source.user_hash.is_none())
+    );
 }
 
 #[test]
 fn ed2k_link_parser_enriches_duplicate_source_metadata() {
-    let link = "ed2k://|file|Duplicate.bin|123|00112233445566778899aabbccddeeff|sources,192.0.2.10:4662,192.0.2.10:4662:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:3|/";
+    let link = "ed2k://|file|Duplicate.bin|123|00112233445566778899aabbccddeeff|/|sources,192.0.2.10:4662,192.0.2.10:4662:131:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/";
     let parsed = parse_ed2k_link(link).expect("duplicate ED2K source hints");
 
     assert_eq!(parsed.sources.len(), 1);
-    assert_eq!(
-        parsed.sources[0].user_hash.as_deref(),
-        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-    );
-    assert_eq!(parsed.sources[0].connect_options, Some(3));
+    assert_eq!(parsed.sources[0].user_hash, Some([0xaa; 16]));
+    assert_eq!(parsed.sources[0].connect_options, Some(131));
+}
+
+#[test]
+fn ed2k_link_parser_keeps_placeholder_sources_anonymous_until_a_usable_hash_arrives() {
+    let prefix = "ed2k://|file|Identity.bin|123|00112233445566778899aabbccddeeff|/|sources";
+    for placeholder in [
+        "00000000000000000000000000000000",
+        "00000000000e00000000000000006f00",
+    ] {
+        let anonymous =
+            format!(",192.0.2.10:4662:135:{placeholder},192.0.2.11:4662:128:{placeholder}");
+        let malformed = ",192.0.2.12:4662:135:invalid";
+        let parsed = parse_ed2k_link(&format!("{prefix}{anonymous}{malformed}|/")).unwrap();
+        assert_eq!(parsed.sources.len(), 2);
+        assert!(
+            parsed
+                .sources
+                .iter()
+                .all(|source| source.user_hash.is_none())
+        );
+        assert_eq!(parsed.sources[0].connect_options, Some(135));
+        assert_eq!(parsed.sources[1].connect_options, Some(128));
+
+        let usable = ",192.0.2.10:4662:131:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let parsed = parse_ed2k_link(&format!("{prefix}{anonymous}{usable}|/")).unwrap();
+        assert_eq!(parsed.file_hash, "00112233445566778899aabbccddeeff");
+        assert_eq!(parsed.sources.len(), 2);
+        assert_eq!(parsed.sources[0].user_hash, Some([0xaa; 16]));
+        assert_eq!(parsed.sources[0].connect_options, Some(131));
+    }
 }
 
 mod category_persistence;
@@ -194,7 +267,7 @@ fn tcp_reachability_keeps_ed2k_and_kad_authority_distinct() {
 
 #[tokio::test(start_paused = true)]
 async fn outgoing_buddy_link_completion_wakes_one_reconnect_attempt() {
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let buddy = OutgoingBuddy {
         client_hash: emulebb_kad_proto::Ed2kHash::from_bytes([0x55; 16]),
         tcp_addr: "192.0.2.20:4662".parse().unwrap(),
@@ -204,11 +277,11 @@ async fn outgoing_buddy_link_completion_wakes_one_reconnect_attempt() {
     };
     let need = BuddyNeedInput {
         tcp_firewalled: true,
-        udp_firewalled_verified: true,
+        udp_requires_relay: true,
         kad_connected: true,
     };
     let mut state = KadBuddyState::new();
-    state.mark_search_started(now);
+    state.mark_search_started(now, (None, 0));
     state.set_outgoing_buddy(buddy.clone());
     let state = Arc::new(Mutex::new(state));
     let cancel = CancellationToken::new();
@@ -383,7 +456,7 @@ async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
                 buddy_id,
                 tcp_addr: firewalled_addr,
                 udp_addr: firewalled_addr,
-                registered_at: Utc::now(),
+                registered_at: time::OffsetDateTime::now_utc(),
             },
         )
         .unwrap();
@@ -429,7 +502,7 @@ async fn kad_callback_req_without_held_socket_does_not_relay() {
                 buddy_id,
                 tcp_addr: firewalled_addr,
                 udp_addr: firewalled_addr,
-                registered_at: Utc::now(),
+                registered_at: time::OffsetDateTime::now_utc(),
             },
         )
         .unwrap();
@@ -511,7 +584,7 @@ fn kad_snoop_entry_builders_preserve_passive_search_shapes() {
         0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05, 0x0c, 0x0b, 0x0a, 0x09, 0x10, 0x0f, 0x0e,
         0x0d,
     ]);
-    let now = Utc::now();
+    let now = time::OffsetDateTime::now_utc();
 
     let keyword = build_keyword_snoop_entry(
         &SearchKeyReq {
@@ -653,48 +726,117 @@ async fn passive_keyword_result_indexes_searchable_file_metadata() {
 }
 
 #[tokio::test]
-async fn passive_source_results_are_remembered_for_existing_transfer() {
-    let transfer_root = unique_runtime_dir("emulebb-core-passive-source-memory");
-    let transfer_runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&transfer_root).unwrap());
+async fn passive_kad_source_memory_persists_usable_same_endpoint_observation_in_both_orders() {
+    use crate::kad_passive_replay::collect_passive_source_routes;
+    use emulebb_kad_proto::constants::tag_name;
+
     let file_hash = Ed2kHash::from_bytes([0x41; 16]);
-    let token = admit_scheduler_test_job(
-        &transfer_runtime,
-        &transfer_root,
-        file_hash,
-        "passive-source-target.bin".into(),
-        4096,
-    )
-    .await;
+    let observation = |last_octet, source_id, source_type: Option<u8>| {
+        let mut tags = vec![
+            Tag::new_short(
+                tag_name::SOURCEIP,
+                TagValue::U32(u32::from(Ipv4Addr::new(198, 51, 100, last_octet))),
+            ),
+            Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(4662)),
+            Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(4672)),
+        ];
+        if let Some(source_type) = source_type {
+            tags.push(Tag::new_short(
+                tag_name::SOURCETYPE,
+                TagValue::U8(source_type),
+            ));
+        }
+        let observation =
+            SourceResult::from_tags(file_hash, Ed2kHash::from_bytes([source_id; 16]), tags)
+                .unwrap();
+        assert_eq!(observation.source_type, source_type.unwrap_or_default());
+        observation
+    };
 
-    remember_passive_source_results(
-        &transfer_runtime,
-        token,
-        &[SourceResult {
+    let usable = observation(22, 0x52, Some(1));
+    let independent = observation(23, 0x53, Some(4));
+    let missing = observation(22, 0x54, None);
+    let ignored = observation(22, 0x55, Some(2));
+    let reserved = observation(22, 0x56, Some(7));
+    let mut crypt_required_without_identity = observation(22, 0, Some(1));
+    crypt_required_without_identity.obfuscation_options = Some(0x07);
+    let mut buddy = observation(22, 0x57, Some(3));
+    buddy.buddy_id = Some([0x58; 16]);
+    buddy.buddy_ip = Some(Ipv4Addr::new(198, 51, 100, 24));
+    buddy.buddy_port = 4673;
+
+    for (observations, cap, expected) in [
+        (
+            vec![&missing, &usable, &independent],
+            3,
+            vec![&usable, &independent],
+        ),
+        (
+            vec![&usable, &missing, &independent],
+            3,
+            vec![&usable, &independent],
+        ),
+        (
+            vec![&crypt_required_without_identity, &usable, &independent],
+            2,
+            vec![&usable],
+        ),
+        (vec![&usable, &buddy, &independent], 2, vec![&usable]),
+        (vec![&buddy, &usable, &independent], 2, vec![&usable]),
+        (
+            vec![
+                &missing,
+                &ignored,
+                &reserved,
+                &crypt_required_without_identity,
+                &usable,
+            ],
+            4,
+            vec![],
+        ),
+    ] {
+        let transfer_root = unique_runtime_dir("emulebb-core-passive-source-memory");
+        let transfer_runtime =
+            Arc::new(Ed2kTransferRuntime::load_or_create(&transfer_root).unwrap());
+        let token = admit_scheduler_test_job(
+            &transfer_runtime,
+            &transfer_root,
             file_hash,
-            source_id: Ed2kHash::from_bytes([0x52; 16]),
-            ip: Ipv4Addr::new(198, 51, 100, 22),
-            tcp_port: 4662,
-            udp_port: 4672,
-            obfuscation_options: Some(0x03),
-            source_type: 1,
-            buddy_id: None,
-            buddy_ip: None,
-            buddy_port: 0,
-        }],
-    )
-    .await;
+            "passive-source-target.bin".into(),
+            4096,
+        )
+        .await;
+        let (observed, routes) = collect_passive_source_routes(
+            tokio_stream::iter(observations.into_iter().cloned()),
+            cap,
+        )
+        .await;
+        assert_eq!(observed, cap);
+        assert_eq!(routes.len(), expected.len());
+        remember_passive_source_results(&transfer_runtime, token, &routes).await;
 
-    let sources = transfer_runtime
-        .download_sources_after(token, 0, 16)
-        .await
-        .unwrap();
-    assert_eq!(sources.len(), 1);
-    assert_eq!(sources[0].source.ip, "198.51.100.22");
-    assert_eq!(sources[0].source.tcp_port, 4662);
-    assert_eq!(
-        sources[0].source.user_hash.as_deref(),
-        Some("52525252525252525252525252525252")
-    );
+        let source_page = transfer_runtime
+            .download_sources_after(token, 0, 16)
+            .await
+            .unwrap();
+        assert_eq!(source_page.sources.len(), expected.len());
+        for expected in expected {
+            let source = source_page
+                .sources
+                .iter()
+                .find(|row| row.source.ip == expected.ip.to_string())
+                .unwrap();
+            assert_eq!(source.source.tcp_port, expected.tcp_port);
+            assert_eq!(
+                source.discovery_source,
+                Some(emulebb_metadata::DownloadDiscoverySource::Kad)
+            );
+            assert_eq!(
+                source.source.user_hash.as_deref(),
+                Some(expected.source_id.to_string().as_str())
+            );
+        }
+    }
 }
 
 pub(crate) async fn admit_scheduler_test_job(
@@ -715,14 +857,14 @@ pub(crate) async fn admit_scheduler_test_job(
                 piece_size: emulebb_ed2k::ed2k_transfer::ED2K_PART_SIZE,
             },
             true,
-            None,
             &Default::default(),
+            None,
         )
         .await
         .unwrap();
     let token = admitted.job.token;
     drop(admitted);
-    let started = runtime.start_download_job(token, temp).await.unwrap();
+    let started = runtime.start_download_job(token, temp, None).await.unwrap();
     let token = started.as_ref().unwrap().token;
     drop(started);
     drop(
@@ -843,27 +985,27 @@ fn direct_download_options(
     }
 }
 
-fn a4af_test_owner(core: &EmulebbCore, hash: &str) -> DownloadAttemptGuard {
+fn a4af_test_owner(core: &EmulebbCore, hash: Ed2kHash) -> DownloadAttemptGuard {
     let transfer = a4af_test_transfer(core, hash, "downloading");
     core.download_attempts
-        .try_enter(transfer.job_token(), hash.parse().unwrap())
+        .try_enter(transfer.job_token(), hash)
         .unwrap()
 }
 
-fn a4af_test_transfer(core: &EmulebbCore, hash: &str, state_name: &str) -> Transfer {
+fn a4af_test_transfer(core: &EmulebbCore, hash: Ed2kHash, state_name: &str) -> Transfer {
     a4af_test_transfer_with_size(core, hash, state_name, 1)
 }
 
 fn a4af_test_transfer_with_size(
     core: &EmulebbCore,
-    hash: &str,
+    hash: Ed2kHash,
     state_name: &str,
     size: u64,
 ) -> Transfer {
     let job = core
         .metadata_store
         .admit_download_job(&emulebb_metadata::DownloadJobRequest {
-            file_hash: hash.to_owned(),
+            file_hash: hash.to_string(),
             display_name: "Sample.bin".into(),
             expected_size_bytes: Some(size),
             category_id: None,

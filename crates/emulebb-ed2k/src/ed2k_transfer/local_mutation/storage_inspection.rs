@@ -9,6 +9,7 @@ use std::path::PathBuf;
 pub struct StorageSpaceReservation {
     pub path: PathBuf,
     pub bytes: u64,
+    /// A positive fixed reserve in bytes, or zero to resolve it from volume capacity.
     pub floor: u64,
     pub required: bool,
 }

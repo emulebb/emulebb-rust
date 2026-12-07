@@ -137,14 +137,8 @@ pub(crate) async fn library_files(
         .as_deref()
         .map(|value| {
             let position = decode_cursor(value, &scope)?;
-            let mut hash = [0; 16];
-            if position.len() != 32
-                || position.bytes().any(|b| b.is_ascii_uppercase())
-                || hex::decode_to_slice(position, &mut hash).is_err()
-            {
-                return Err(Box::new(super::resource::invalid("invalid library cursor")));
-            }
-            Ok(hash)
+            emulebb_core::parse_canonical_md4(&position)
+                .ok_or_else(|| Box::new(super::resource::invalid("invalid library cursor")))
         })
         .transpose()
     {
