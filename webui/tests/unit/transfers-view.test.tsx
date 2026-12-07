@@ -61,7 +61,7 @@ describe("DownloadsView", () => {
 
   it("browses a remembered direct source without an active transfer session", async () => {
     const client = new RestClient();
-    const download: DownloadSummary = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped" };
+    const download: DownloadSummary = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped", waitingReason: null };
     const detail: DownloadDetail = {
       ...download, payloadVerified: false, failure: null,
       delivery: { path: null, displayPath: null, state: "pending", ownership: "none" },
