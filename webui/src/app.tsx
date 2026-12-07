@@ -849,8 +849,8 @@ export function App({ appearance }: { appearance: Appearance }) {
     selectedSearch,
     resultPage: searchResults?.key === searchResultKey ? searchResults.page : null,
     readError: (searchError?.key === searchResultKey ? searchError.message : "") || searchSessionsError,
-    downloadStatus: searchDownloads.status,
-    queueDownload: (key, create) => searchDownloads.queue(key, sessionSignal, () => create(sessionSignal)),
+    pendingDownloads: searchDownloads.pending,
+    queueDownload: (key, create) => searchDownloads.queue(key, sessionSignal, create),
     resultCursor: selectedSearchCursor,
     sessionCursor: searchSessionCursor,
     sessionNextCursor: searchSessionNextCursor,
@@ -893,10 +893,7 @@ export function App({ appearance }: { appearance: Appearance }) {
       navigateToTab("search");
     }
   };
-  const downloadsProps = {
-    categories, client, run, refreshGeneration,
-    onDownloadRemoved: (job: DownloadSummary) => { if (!sessionSignal.aborted) searchDownloads.forget(job.id); }
-  };
+  const downloadsProps = { categories, client, run, refreshGeneration };
   const authForm = (
     <section class="auth-card card" aria-labelledby="auth-title">
       <div class="card-body">

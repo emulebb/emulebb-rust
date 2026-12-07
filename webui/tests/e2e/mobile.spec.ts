@@ -112,7 +112,9 @@ for (const width of [320, 390]) {
       }
       if (path === "searches/7/results/8/download") {
         await new Promise<void>((resolve) => { finishQueue = resolve; });
-        return route.fulfill({ status: 201, json: { data: { ...mockDownloadFixture()[0], hash: results[7].hash } } });
+        const job = { ...mockDownloadFixture()[0], hash: results[7].hash };
+        results[7].local = { ...emptySearchLocalEvidence, downloadId: job.id };
+        return route.fulfill({ status: 201, json: { data: job } });
       }
       return mock(route);
     });
@@ -133,12 +135,12 @@ for (const width of [320, 390]) {
     await expect(card.getByRole("button", { name: "Queuing…" })).toBeDisabled();
     await expect.poll(() => Boolean(finishQueue)).toBe(true);
     finishQueue?.();
-    await expect(card.getByText("Queued", { exact: true })).toBeVisible();
+    await expect(card.getByText("In downloads", { exact: true })).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath("phone-search.png") });
     await nav.getByRole("link", { name: "Downloads" }).click();
     await expect(page).toHaveURL("/mobile");
     await page.goBack();
-    await expect(card.getByText("Queued", { exact: true })).toBeVisible();
+    await expect(card.getByText("In downloads", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Next page" }).click();
     await expect(page.getByRole("button", { name: "First page" })).toBeEnabled();
     await page.getByText("Search options", { exact: true }).click();

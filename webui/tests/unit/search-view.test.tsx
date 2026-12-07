@@ -8,12 +8,12 @@ import { useSearchDownloads } from "../../src/searchDownloads";
 import { SearchView } from "../../src/views";
 import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
-function TestSearchView(props: Omit<ComponentProps<typeof SearchView>, "downloadStatus" | "queueDownload">) {
+function TestSearchView(props: Omit<ComponentProps<typeof SearchView>, "pendingDownloads" | "queueDownload">) {
   const session = useRef(new AbortController());
   const downloads = useSearchDownloads();
   const signal = session.current.signal;
-  return <SearchView {...props} downloadStatus={downloads.status}
-    queueDownload={(key, create) => downloads.queue(key, signal, () => create(signal))} />;
+  return <SearchView {...props} pendingDownloads={downloads.pending}
+    queueDownload={(key, create) => downloads.queue(key, signal, create)} />;
 }
 
 describe("SearchView", () => {
@@ -140,6 +140,48 @@ describe("SearchView", () => {
       "This content is already recorded locally. Download again? Existing library files will be preserved."
     );
     confirm.mockRestore();
+  });
+
+  it("takes row availability from refreshed local evidence after a download is removed elsewhere", async () => {
+    const client = new RestClient();
+    const submit = vi.spyOn(client, "postWithStatus")
+      .mockResolvedValueOnce({ data: { id: "81" }, status: 201 })
+      .mockResolvedValueOnce({ data: { id: "82" }, status: 201 });
+    const run = vi.fn(async (operation: () => Promise<unknown>) => { await operation(); });
+    const search: SearchItem = { id: "7", query: "sample", status: "completed", resultCount: 1 };
+    const result: SearchResult = {
+      id: "11", hash: "01".repeat(16), displayName: "Sample.bin", sizeBytes: "1",
+      rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence
+    };
+    const resultPage = (local: SearchResult["local"]): CursorPage<SearchResult> => ({
+      data: [{ ...result, local }], meta: { apiVersion: "v1", nextCursor: null, hasMore: false }
+    });
+    const props: ComponentProps<typeof TestSearchView> = {
+      searches: [search], selectedSearch: search, selectedSearchId: search.id,
+      resultPage: resultPage(result.local), resultCursor: null, sessionCursor: null, sessionNextCursor: null,
+      selectSearchSessionsPage: () => {}, categories: [], client, run, selectSearch: () => {},
+      searchSort: "sources", searchOrder: "desc", selectSearchSort: () => {}, selectSearchPage: () => {},
+      onSearchCreated: () => {}, onSearchDeleted: () => {}, onSearchesCleared: () => {}
+    };
+    const { rerender } = render(<TestSearchView {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "Download", exact: true }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    expect(run).toHaveBeenCalledWith(expect.any(Function), "Download request accepted");
+
+    rerender(<TestSearchView {...props}
+      resultPage={resultPage({ ...result.local, inLibrary: true, downloadId: "81" })} />);
+    expect(screen.getByText("In downloads")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Download", exact: true })).not.toBeInTheDocument();
+
+    rerender(<TestSearchView {...props} resultPage={resultPage({
+      ...result.local, inLibrary: true, lastCancellation: { downloadId: "81", cancelledAt: 100 }
+    })} />);
+    expect(screen.getByText("Previously cancelled")).toBeVisible();
+    expect(screen.queryByText("In downloads")).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Download", exact: true }));
+    expect(submit.mock.calls.map(([path]) => path)).toEqual([
+      "searches/7/results/11/download", "searches/7/results/11/download"
+    ]);
   });
 
   it("uses result cursors while distinguishing unreported sizes and ratings from zero", () => {

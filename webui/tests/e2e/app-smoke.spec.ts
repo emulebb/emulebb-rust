@@ -57,11 +57,12 @@ for (const [width, theme] of [[1280, "light"], [1280, "dark"], [1440, "light"], 
   });
 }
 
-test("Search marks acknowledged downloads across results and clears the label after removal", async ({ page }) => {
+test("Search refreshes download state on the exact claim and offers it again after removal", async ({ page }) => {
   const job = mockDownloadFixture()[0];
   const search = { id: "1", query: "Sample", status: "completed", resultCount: 2 };
   const mock = installMockApi([]);
   let posts = 0;
+  let inDownloads = false;
   let finishDownload = () => {};
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname.slice("/api/v1/".length);
@@ -71,8 +72,9 @@ test("Search marks acknowledged downloads across results and clears the label af
     if (path === "searches/1") return route.fulfill({ json: { data: search } });
     if (path === "searches/1/results") return route.fulfill({ json: {
       data: [
-        { id: "11", hash: job.hash, displayName: "Sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence },
-        { id: "12", hash: job.hash.toUpperCase(), displayName: "Other sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }
+        { id: "11", hash: job.hash, displayName: "Sample result", sizeBytes: job.sizeBytes === null ? null : String(job.sizeBytes), rating: null, reportedSourceCounts: null,
+          local: { ...emptySearchLocalEvidence, downloadId: inDownloads ? job.id : null } },
+        { id: "12", hash: job.hash, displayName: "Other sample result", sizeBytes: "8192", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }
       ],
       meta: pageMeta
     } });
@@ -83,9 +85,13 @@ test("Search marks acknowledged downloads across results and clears the label af
         error: { code: "LOCAL_CONTENT_CHOICE_REQUIRED", message: "Choose whether to download again" }
       } });
       await new Promise<void>((resolve) => { finishDownload = resolve; });
+      inDownloads = true;
       return route.fulfill({ status: 201, json: { data: job } });
     }
-    if (path === "downloads/remove") return route.fulfill({ json: { data: [{ id: job.id, status: "accepted" }] } });
+    if (path === "downloads/remove") {
+      inDownloads = false;
+      return route.fulfill({ json: { data: [{ id: job.id, status: "accepted" }] } });
+    }
     return mock(route);
   });
   await page.goto("/searches/1");
@@ -102,19 +108,19 @@ test("Search marks acknowledged downloads across results and clears the label af
   await download.click();
   await expect.poll(() => posts).toBe(3);
   const pending = results.getByRole("button", { name: "Queuing…" });
-  await expect(pending).toHaveCount(2);
-  for (const button of await pending.all()) {
-    await expect(button).toBeDisabled();
-    await button.dispatchEvent("click");
-  }
-  await expect(results.getByText("Queued", { exact: true })).toHaveCount(0);
+  await expect(pending).toHaveCount(1);
+  await expect(pending).toBeDisabled();
+  await pending.dispatchEvent("click");
+  await expect(results.getByRole("button", { name: "Download", exact: true })).toHaveCount(1);
+  await expect(results.getByText("In downloads", { exact: true })).toHaveCount(0);
   expect(posts).toBe(3);
   finishDownload();
-  await expect(results.getByText("Queued", { exact: true })).toHaveCount(2);
+  await expect(row.getByText("In downloads", { exact: true })).toBeVisible();
+  await expect(results.getByText("In downloads", { exact: true })).toHaveCount(1);
 
   await page.getByRole("link", { name: "Downloads", exact: true }).click();
   await page.getByRole("link", { name: "Search", exact: true }).click();
-  await expect(results.getByText("Queued", { exact: true })).toHaveCount(2);
+  await expect(row.getByText("In downloads", { exact: true })).toBeVisible();
   await page.getByRole("link", { name: "Downloads", exact: true }).click();
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Remove from list", exact: true }).click();
