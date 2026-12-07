@@ -74,7 +74,7 @@ impl<T> RetainedRead<T> {
         value: &U,
     ) -> anyhow::Result<RetainedRead<Box<[u8]>>> {
         let (encoded, lease) = encode_bounded_json(value, self.lease.transient_limit(), |bytes| {
-            self.lease.reserve_result(bytes).map_err(Into::into)
+            self.lease.reserve_result(bytes)
         })?;
         Ok(RetainedRead::new(encoded, lease))
     }

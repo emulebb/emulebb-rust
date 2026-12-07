@@ -1419,10 +1419,10 @@ async fn withdraw_unavailable_roots(
             Ok((Some(publication_epoch), changed || previously_withdrawn))
         }
         Ok(Ok(RootSqlResult::Descriptors(_))) => unreachable!(),
-        Ok(Err(error)) => return Err(error),
+        Ok(Err(error)) => Err(error),
         Err(error) => {
             core.shared_root_fault.store(true, Ordering::Release);
-            return Err(error.into());
+            Err(error.into())
         }
     }
 }
