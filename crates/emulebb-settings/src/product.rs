@@ -384,7 +384,7 @@ pub fn is_public_ipv4_range_only(network: &Ipv4Net) -> bool {
         (0xc633_6400, 24),
         (0xcb00_7100, 24),
         (0xe000_0000, 4),
-        (0xffff_ffff, 32),
+        (0xf000_0000, 4), // Reserved IPv4 space includes limited broadcast.
     ];
     non_public.iter().all(|(base, prefix)| {
         !ipv4_ranges_overlap(

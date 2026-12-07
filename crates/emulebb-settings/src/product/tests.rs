@@ -223,6 +223,22 @@ fn dependent_checks_do_not_report_secondary_connection_errors_after_invalid_cap(
 }
 
 #[test]
+fn public_ipv4_ranges_exclude_reserved_space_after_rounding() {
+    for cidr in [
+        "240.0.0.0/4",
+        "240.17.4.6/4",
+        "250.8.1.5/3",
+        "250.0.0.1/32",
+        "255.255.255.255/32",
+    ] {
+        assert!(!is_public_ipv4_range_only(&cidr.parse().unwrap()), "{cidr}");
+    }
+    for cidr in ["223.255.254.0/24", "223.255.254.254/32", "8.8.8.0/24"] {
+        assert!(is_public_ipv4_range_only(&cidr.parse().unwrap()), "{cidr}");
+    }
+}
+
+#[test]
 fn lists_addresses_controls_and_canonical_cidrs_use_current_typed_rules() {
     let initial = SavedSettings::default();
     for (path, value) in [
@@ -257,6 +273,10 @@ fn lists_addresses_controls_and_canonical_cidrs_use_current_typed_rules() {
         (
             "security.vpnGuard.allowedPublicIpCidrs",
             json!(["0.0.0.0/0"]),
+        ),
+        (
+            "security.vpnGuard.allowedPublicIpCidrs",
+            json!(["8.8.8.0/24", "250.0.0.1/32"]),
         ),
         ("network.p2p.bindIp", json!("0.0.0.0")),
         ("network.nickname", json!("Sample\nName")),

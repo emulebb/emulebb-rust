@@ -314,9 +314,16 @@ async fn settings_validation_reports_independent_issues_and_preserves_saved_and_
     let (app, core, _, sql) = atomic_settings_router();
     let before = saved_settings_row(&sql);
     let effective = core.effective_settings().await.unwrap();
-    let (status,error)=atomic_settings_response(&app,"PATCH",json!({"expectedRevision":"1","set":{
-        "network":{"nickname":"","nat":{"enabled":"private-input"}},"transfers":{"upload":{"baseSlots":0}}
-    }})).await;
+    let (status, error) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"1","set":{
+            "network":{"nickname":"","nat":{"enabled":"private-input"}},
+            "transfers":{"upload":{"baseSlots":0}},
+            "security":{"vpnGuard":{"allowedPublicIpCidrs":["240.0.0.0/4"]}}
+        }}),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
     assert_eq!(error["error"]["code"], "INVALID_ARGUMENT");
     let issues = error["error"]["details"]["issues"].as_array().unwrap();
@@ -328,7 +335,8 @@ async fn settings_validation_reports_independent_issues_and_preserves_saved_and_
         vec![
             "network.nickname",
             "network.nat.enabled",
-            "transfers.upload.baseSlots"
+            "transfers.upload.baseSlots",
+            "security.vpnGuard.allowedPublicIpCidrs"
         ]
     );
     assert!(!error.to_string().contains("private-input"));
