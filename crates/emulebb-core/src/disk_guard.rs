@@ -1,5 +1,8 @@
 //! Aggregate protected-volume policy for the bounded selected cohort.
-use crate::{EmulebbCore, download_attempts::DownloadAttemptGuard, physical_disk::volume_key};
+use crate::{
+    EmulebbCore, LocalMutationError, download_attempts::DownloadAttemptGuard,
+    physical_disk::volume_key,
+};
 use anyhow::Result;
 use emulebb_ed2k::{disk_space, ed2k_transfer::StorageSpaceReservation};
 use emulebb_metadata::DownloadIntent;
@@ -126,7 +129,14 @@ impl EmulebbCore {
             result = tokio::time::timeout(
                 STORAGE_ADMISSION_DEADLINE,
                 self.probe_download_storage(guard),
-            ) => result.unwrap_or(Ok(DownloadStorageCapacity::Waiting)),
+            ) => match result {
+                Err(_) => Ok(DownloadStorageCapacity::Waiting),
+                Ok(Err(error)) if matches!(
+                    error.downcast_ref::<LocalMutationError>(),
+                    Some(LocalMutationError::Busy)
+                ) => Ok(DownloadStorageCapacity::Waiting),
+                Ok(result) => result,
+            },
         }
     }
 
@@ -224,6 +234,56 @@ impl EmulebbCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn busy_native_storage_probe_defers_the_job_without_reserving_space() {
+        use crate::{DownloadCreate, DownloadCreateSource};
+        use emulebb_kad_proto::Ed2kHash;
+
+        let core = EmulebbCore::new_in_memory(
+            "storage-admission-busy",
+            emulebb_index::FileIndex::in_memory().unwrap(),
+        )
+        .unwrap();
+        let hash = Ed2kHash::from_bytes([0x74; 16]);
+        let (_, created) = core
+            .create_download(DownloadCreate {
+                source: DownloadCreateSource::Content {
+                    hash: hash.to_string(),
+                    name: "sample.bin".into(),
+                    size_bytes: Some(4096),
+                },
+                category: None,
+                intent: DownloadIntent::Started,
+                redownload: false,
+            })
+            .await
+            .unwrap();
+        let id = created.id;
+        drop(created);
+        let runtime = &core.ed2k_transfers;
+        let job = runtime.download_job(id).await.unwrap().unwrap();
+        let guard = core.download_attempts.try_enter(job.token, hash).unwrap();
+        // Leave enough capacity for an exact job read, but not a filesystem probe.
+        let limit = runtime.download_resource_snapshot().transient_limit;
+        let held = job
+            .try_project(limit - 2 * MIB as usize, |_| Ok(()))
+            .unwrap();
+        assert!(runtime.download_job(id).await.unwrap().is_some());
+
+        let shutdown = CancellationToken::new();
+        assert_eq!(
+            core.check_download_storage_space(&guard, &shutdown)
+                .await
+                .unwrap(),
+            DownloadStorageCapacity::Waiting
+        );
+        assert!(core.download_attempts.storage_reservations().is_empty());
+        let job = runtime.download_job(id).await.unwrap().unwrap();
+        assert_eq!(job.intent, DownloadIntent::Started);
+        assert!(job.storage_failure.is_none());
+        drop(held);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_stalled_storage_admission_defers_the_exact_job() {
