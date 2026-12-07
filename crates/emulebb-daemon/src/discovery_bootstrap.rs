@@ -50,7 +50,6 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let mut retry_available = true;
     loop {
         if !super::wait_for_automatic_p2p_route(core, stop_generation, shutdown).await {
             return false;
@@ -63,8 +62,7 @@ where
         };
         match result {
             Ok(()) => return true,
-            Err(error) if error.is::<DiscoveryRouteInterrupted>() && retry_available => {
-                retry_available = false;
+            Err(error) if error.is::<DiscoveryRouteInterrupted>() => {
                 info!("discovery initialization waiting for route readmission");
             }
             Err(error) => {
@@ -256,7 +254,7 @@ mod tests {
                                 assert_eq!(url, TRUSTED_SERVER_MET_URLS[0]);
                                 let attempt = fetches.get();
                                 fetches.set(attempt + 1);
-                                if interrupted == DiscoveryDomain::Servers && attempt == 0 {
+                                if interrupted == DiscoveryDomain::Servers && attempt < 2 {
                                     return Err(DiscoveryRouteInterrupted::Revoked.into());
                                 }
                                 Ok(one_server_met())
@@ -266,7 +264,7 @@ mod tests {
                         seed_kad_with(&core, || async {
                             let attempt = kad_fetches.get();
                             kad_fetches.set(attempt + 1);
-                            if interrupted == DiscoveryDomain::Kad && attempt == 0 {
+                            if interrupted == DiscoveryDomain::Kad && attempt < 2 {
                                 return Err(DiscoveryRouteInterrupted::Revoked.into());
                             }
                             core.import_kad_nodes_bytes(one_nodes_dat()).await
@@ -278,11 +276,11 @@ mod tests {
             );
             assert_eq!(
                 server_fetches.get(),
-                1 + usize::from(interrupted == DiscoveryDomain::Servers)
+                1 + 2 * usize::from(interrupted == DiscoveryDomain::Servers)
             );
             assert_eq!(
                 kad_fetches.get(),
-                1 + usize::from(interrupted == DiscoveryDomain::Kad)
+                1 + 2 * usize::from(interrupted == DiscoveryDomain::Kad)
             );
             assert_eq!(core.servers().await.len(), 1);
             assert!(!core.kad_discovery_pending().await.unwrap());

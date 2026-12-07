@@ -894,7 +894,10 @@ async fn run_inner(
             let result = if interrupted {
                 info!("automatic ED2K/Kad startup waiting for route readmission");
                 let Some(result) = retry_automatic_after_route_loss(
-                    &connect_core, initial_generation, &mut connect_shutdown,
+                    &connect_core,
+                    initial_generation,
+                    &mut connect_shutdown,
+                    || connect_core.retry_auto_connect_ed2k(initial_generation),
                 ).await else {
                     return;
                 };
@@ -951,16 +954,25 @@ async fn run_inner(
     run_result.and(callback_result).and(final_result)
 }
 
-async fn retry_automatic_after_route_loss(
+async fn retry_automatic_after_route_loss<Fut>(
     core: &EmulebbCore,
     stop_generation: u64,
     shutdown: &mut watch::Receiver<bool>,
-) -> Option<Result<NetworkStatus>> {
-    if !wait_for_automatic_p2p_route(core, stop_generation, shutdown).await {
-        return None;
+    mut connect: impl FnMut() -> Fut,
+) -> Option<Result<NetworkStatus>>
+where
+    Fut: std::future::Future<Output = Result<NetworkStatus>>,
+{
+    while wait_for_automatic_p2p_route(core, stop_generation, shutdown).await {
+        // Await Core's NAT retirement barrier if this attach is revoked.
+        match connect().await {
+            Err(error) if error.is::<AutomaticStartupRouteInterrupted>() => {
+                tracing::debug!("automatic P2P attachment lost its route again");
+            }
+            result => return Some(result),
+        }
     }
-    // Core finishes its NAT retirement barrier if this attach is revoked.
-    Some(core.retry_auto_connect_ed2k(stop_generation).await)
+    None
 }
 
 async fn wait_for_automatic_p2p_route(

@@ -474,10 +474,17 @@ impl EmulebbCore {
 
     /// Wait for the guard to open before an automatic startup attempt.
     pub async fn wait_for_vpn_guard_startup(&self) {
+        if self.ed2k_network.is_none() {
+            return;
+        }
         let mut changes = self.vpn_guard_egress.subscribe();
-        while self.vpn_guard_status().startup_blocked
-            || (self.ed2k_network.is_some() && self.admitted_ed2k_network().is_none())
-        {
+        loop {
+            if self
+                .standalone_p2p_network(&changes.borrow_and_update())
+                .is_ok()
+            {
+                return;
+            }
             if changes.changed().await.is_err() {
                 return;
             }
