@@ -989,9 +989,10 @@ pub(crate) async fn run_root_io(
                     file_size: fingerprint.size_bytes,
                     source_fingerprint: Some(fingerprint),
                 };
-                if !emulebb_ed2k::ed2k_transfer::category_copy_matches(&candidate) {
-                    return Ok(RootIoResult::Inspected(Vec::new()));
-                }
+                anyhow::ensure!(
+                    emulebb_ed2k::ed2k_transfer::category_copy_matches(&candidate),
+                    "delivered output changed before shared root admission"
+                );
                 RootIoRequest::Inspect(roots)
             }
             request => request,
@@ -1612,6 +1613,7 @@ pub(crate) async fn prepare_ingest_roots(
 pub(crate) enum VerifiedPathAdmission {
     Admitted,
     Ignored,
+    OutsideRoots,
     Ineligible,
 }
 
@@ -1644,6 +1646,12 @@ async fn admit_verified_path(
             None
         };
         let roots = crate::shared_directories::root_descriptors(core).await?;
+        // Keep configured ancestry separate from the filesystem observation.
+        // A presently inaccessible matching root still owns its admission.
+        let has_configured_root = epoch.is_some()
+            && roots
+                .iter()
+                .any(|root| root.shareable && path.starts_with(long_path(&root.path)));
         let request = if recover_observed_root {
             RootIoRequest::InspectDelivery(roots, path.to_path_buf(), fingerprint.clone())
         } else {
@@ -1692,7 +1700,11 @@ async fn admit_verified_path(
             }
         }
         if retry
-            || (!admitted && core.metadata_store.shared_ignore_rules_revision() != ignore_revision)
+            || (!admitted
+                && (core.metadata_store.shared_ignore_rules_revision() != ignore_revision
+                    || epoch.is_some_and(|epoch| {
+                        !core.ed2k_transfers.root_observation_is_current(epoch)
+                    })))
         {
             tokio::task::yield_now().await;
             continue;
@@ -1700,6 +1712,9 @@ async fn admit_verified_path(
         if admitted {
             core.queue_ed2k_shared_catalog_publish();
             return Ok(VerifiedPathAdmission::Admitted);
+        }
+        if epoch.is_some() && !has_configured_root {
+            return Ok(VerifiedPathAdmission::OutsideRoots);
         }
         return Ok(VerifiedPathAdmission::Ineligible);
     }
@@ -2087,7 +2102,11 @@ async fn auto_relocate_monitored_path(core: &EmulebbCore, from: &Path, to: &Path
                 tracing::warn!(%error, "failed to refresh catalog after monitored rename");
             }
         }
-        Ok(VerifiedPathAdmission::Ignored | VerifiedPathAdmission::Ineligible) => {
+        Ok(
+            VerifiedPathAdmission::Ignored
+            | VerifiedPathAdmission::OutsideRoots
+            | VerifiedPathAdmission::Ineligible,
+        ) => {
             auto_unshare_monitored_path(core, from).await;
         }
         Err(error) => {
@@ -2254,7 +2273,9 @@ async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
             let admitted = if let Some(fingerprint) = source_fingerprint.as_ref() {
                 match admit_verified_path(core, &key, fingerprint, &share.hash, false).await {
                     Ok(VerifiedPathAdmission::Admitted) => true,
-                    Ok(VerifiedPathAdmission::Ineligible) => false,
+                    Ok(VerifiedPathAdmission::OutsideRoots | VerifiedPathAdmission::Ineligible) => {
+                        false
+                    }
                     Ok(VerifiedPathAdmission::Ignored) => {
                         auto_unshare_monitored_path(core, path).await;
                         return false;

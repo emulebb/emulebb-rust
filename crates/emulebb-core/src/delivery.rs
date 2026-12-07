@@ -138,12 +138,14 @@ impl EmulebbCore {
             &hash,
         )
         .await?;
+        // The verified output remains authoritative if its former category
+        // destination ceased to be a sharing root before finalization.
         ensure!(
             !matches!(
                 admission,
                 crate::shared_dir_monitor::VerifiedPathAdmission::Ineligible
             ),
-            "delivered output is not eligible under an Incoming or category root"
+            "delivered output could not be admitted under a configured sharing root"
         );
         if !self
             .ed2k_transfers

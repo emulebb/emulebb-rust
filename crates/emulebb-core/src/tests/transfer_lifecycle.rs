@@ -949,6 +949,193 @@ async fn ignored_delivery_completes_without_shared_root_membership() {
 }
 
 #[tokio::test]
+async fn delivered_job_finalizes_once_after_category_destination_changes() {
+    let root = unique_runtime_dir("core-delivery-category-moved");
+    let original = root.join("original");
+    let replacement = root.join("replacement");
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap()
+    .with_incoming_dir(root.join("incoming"));
+    let category = core
+        .create_category(crate::CategoryCreate {
+            name: "Media".into(),
+            temp_dir: crate::NullableStringField::Missing,
+            destination_dir: crate::NullableStringField::Value(crate::normal_path_display(
+                &original,
+            )),
+            comment: None,
+        })
+        .await
+        .unwrap();
+    let payload = b"Delivered under the original category destination";
+    let token = ready_download_for_delivery(&core, &root, "Sample.bin", payload).await;
+    core.patch_download(
+        token.job_id,
+        crate::DownloadUpdate {
+            category: Some(Some(category.name)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let Some(job) = core
+        .ed2k_transfers
+        .download_job(token.job_id)
+        .await
+        .unwrap()
+    else {
+        panic!("missing prepared download");
+    };
+    let token = job.token;
+    drop(job);
+    assert!(matches!(
+        core.ed2k_transfers
+            .materialize_completed_payload(token, &original)
+            .await
+            .unwrap(),
+        emulebb_ed2k::ed2k_transfer::Ed2kDeliveryOutcome::Delivered(_)
+    ));
+    let before = core
+        .ed2k_transfers
+        .download_job(token.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        before.delivery_state,
+        emulebb_metadata::MetadataTransferDeliveryState::Delivered
+    );
+    assert!(before.finalized_at_s.is_none());
+    drop(before);
+    let verified = core
+        .metadata_store
+        .download_job_manifest(token.job_id)
+        .unwrap()
+        .unwrap();
+    let path = crate::long_path(verified.delivered_path.as_ref().unwrap());
+    assert!(matches!(
+        crate::shared_dir_monitor::admit_delivered_path(
+            &core,
+            &path,
+            verified.source_fingerprint.as_ref().unwrap(),
+            &verified.file_hash,
+        )
+        .await
+        .unwrap(),
+        crate::shared_dir_monitor::VerifiedPathAdmission::Ineligible
+    ));
+
+    core.update_category(
+        category.id,
+        crate::CategoryUpdate {
+            destination_dir: crate::NullableStringField::Value(crate::normal_path_display(
+                &replacement,
+            )),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut events = core.subscribe_download_events(crate::DownloadEventResetReason::Initial, None);
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 1);
+    assert!(matches!(
+        events.receiver.try_recv().unwrap(),
+        crate::DownloadEvent::Changed { download_id, .. } if download_id == token.job_id
+    ));
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
+    assert!(matches!(
+        events.receiver.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+
+    assert_eq!(path, crate::long_path(&original.join("Sample.bin")));
+    assert_eq!(
+        core.metadata_store
+            .download_job_manifest(token.job_id)
+            .unwrap()
+            .unwrap()
+            .delivered_path,
+        verified.delivered_path
+    );
+    assert_eq!(std::fs::read(&path).unwrap().as_slice(), payload.as_slice());
+    assert!(!replacement.join("Sample.bin").exists());
+    assert!(
+        !core
+            .metadata_store
+            .local_file_has_root_membership(&path)
+            .unwrap()
+    );
+    let job = core
+        .ed2k_transfers
+        .download_job(token.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(job.finalized_at_s.is_some());
+    assert!(job.storage_failure.is_none());
+    drop(job);
+    let completed = core
+        .download_page(emulebb_metadata::DownloadJobQuery {
+            view: emulebb_metadata::DownloadJobView::Completed,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(completed.downloads.len(), 1);
+    assert_eq!(completed.downloads[0].id, token.job_id);
+    drop(completed);
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
+async fn delivery_outside_roots_rechecks_the_verified_output() {
+    let root = unique_runtime_dir("core-delivery-outside-root-verification");
+    let destination = root.join("outside");
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap()
+    .with_incoming_dir(root.join("incoming"));
+    let token = ready_download_for_delivery(&core, &root, "Sample.bin", b"Verified payload").await;
+    core.ed2k_transfers
+        .materialize_completed_payload(token, &destination)
+        .await
+        .unwrap();
+    let (path, fingerprint) = core
+        .ed2k_transfers
+        .register_delivered_local_content(token)
+        .await
+        .unwrap();
+    let job = core
+        .ed2k_transfers
+        .download_job(token.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let hash = job.file_hash.clone();
+    drop(job);
+
+    std::fs::write(&path, b"Changed output with a different byte size").unwrap();
+    let result =
+        crate::shared_dir_monitor::admit_delivered_path(&core, &path, &fingerprint, &hash).await;
+    assert!(result.is_err());
+    assert!(
+        !core
+            .metadata_store
+            .local_file_has_root_membership(&path)
+            .unwrap()
+    );
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn delivered_job_retains_history_and_removal_preserves_output() {
     let root = unique_runtime_dir("core-completed-job-history");
     let incoming = root.join("incoming");
