@@ -646,7 +646,7 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
         <button type="button" class="btn" onClick={props.close}>Close</button>
       </div>
     </div>
-    {props.snapshot && request > 0 && <button type="button" class="btn" onClick={() => {setSearchId(""); setOffset(0); setRequest(0);}}>View last saved list</button>}
+    {props.snapshot && request > 0 && <button type="button" class="btn" onClick={() => {setBrowseId(""); setOffset(0); setRequest(0);}}>View last saved list</button>}
     {savedAt !== null && <p>Saved {new Date(savedAt * 1000).toLocaleString()}</p>}
     <div class="form-row">
       <input class="form-control" aria-label="Filter shared files" placeholder="Filter files" maxLength={64} value={filter} onInput={(event) => {setOffset(0); setFilter(event.currentTarget.value);}} />
