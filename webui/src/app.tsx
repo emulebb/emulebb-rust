@@ -38,6 +38,7 @@ import {
   NetworkStatus,
   Page,
   RestClient,
+  RestError,
   RuntimeDiagnostics,
   SearchItem,
   SearchResult,
@@ -235,7 +236,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [searches, setSearches] = useState<SearchItem[]>([]);
   const [selectedSearch, setSelectedSearch] = useState<SearchItem | null>(null);
   const [searchPage, setSearchPage] = useState<{ searchId: string; cursor: string | null }>({ searchId: "", cursor: null });
-  const [searchResults, setSearchResults] = useState<{ key: string; page: CursorPage<SearchResult> } | null>(null);
+  const [searchResults, setSearchResults] = useState<{ searchId: string; key: string; page: CursorPage<SearchResult> } | null>(null);
   const [searchError, setSearchError] = useState<{ key: string; message: string } | null>(null);
   const [searchSessionsError, setSearchSessionsError] = useState("");
   const [searchSessionCursor, setSearchSessionCursor] = useState<string | null>(null);
@@ -599,36 +600,49 @@ export function App({ appearance }: { appearance: Appearance }) {
     };
   }, [tab, refreshGeneration, authState]);
 
+  const forgetSearch = useCallback((searchId: string) => {
+    setSearches((current) => current.filter((search) => search.id !== searchId));
+    setSelectedSearch((current) => current?.id === searchId ? null : current);
+    setSearchResults((current) => current?.searchId === searchId ? null : current);
+  }, []);
+
   const readSearchSessions = useCallback(async (signal: AbortSignal) => {
     const query = new URLSearchParams({ limit: "100" });
     if (searchSessionCursor) query.set("cursor", searchSessionCursor);
     try {
       const collection = await client.getPage<SearchItem>(`searches?${query}`, signal);
-      if (signal.aborted) return;
+      if (signal.aborted || sessionSignal.aborted) return;
       setSearches(collection.data);
       setSearchSessionNextCursor(collection.meta.nextCursor);
       setSearchSessionsError("");
       if (needsRecentSearch && collection.data[0]) navigateToSearch(collection.data[0].id, true);
     } catch (caught) {
-      if (!signal.aborted) setSearchSessionsError(errorMessage(caught));
+      if (!signal.aborted && !sessionSignal.aborted) setSearchSessionsError(errorMessage(caught));
     }
-  }, [needsRecentSearch, searchSessionCursor, navigateToSearch]);
+  }, [needsRecentSearch, searchSessionCursor, navigateToSearch, sessionSignal]);
 
   const readSearchResults = useCallback(async (signal: AbortSignal) => {
-    if (!route.searchId) return;
-    const path = `searches/${route.searchId}`;
+    const searchId = route.searchId;
+    if (!searchId) return;
+    const path = `searches/${searchId}`;
     const query = new URLSearchParams({ limit: String(SEARCH_RESULT_PAGE_SIZE), sort: searchSort, order: searchOrder });
     if (selectedSearchCursor) query.set("cursor", selectedSearchCursor);
     const [search, results] = await Promise.allSettled([
       client.get<SearchItem>(path, signal),
       client.getPage<SearchResult>(`${path}/results?${query}`, signal)
     ]);
-    if (signal.aborted) return;
+    if (signal.aborted || sessionSignal.aborted) return;
+    if (search.status === "rejected" && search.reason instanceof RestError && search.reason.status === 404) {
+      // WHY: the header owns session existence even if the parallel page read succeeded.
+      forgetSearch(searchId);
+      setSearchError({ key: searchResultKey, message: errorMessage(search.reason) });
+      return;
+    }
     if (search.status === "fulfilled") setSelectedSearch(search.value);
-    if (results.status === "fulfilled") setSearchResults({ key: searchResultKey, page: results.value });
+    if (results.status === "fulfilled") setSearchResults({ searchId, key: searchResultKey, page: results.value });
     const failure = [search, results].find((result) => result.status === "rejected");
     setSearchError(failure ? { key: searchResultKey, message: errorMessage(failure.reason) } : null);
-  }, [route.searchId, searchSort, searchOrder, selectedSearchCursor, searchResultKey]);
+  }, [route.searchId, searchSort, searchOrder, selectedSearchCursor, searchResultKey, sessionSignal, forgetSearch]);
 
   const searchActive = authState === "authenticated" && tab === "search";
   useRefreshRead(searchActive ? readSearchSessions : null, refreshGeneration);
@@ -877,20 +891,22 @@ export function App({ appearance }: { appearance: Appearance }) {
       setSearchPage({ searchId: search.id, cursor: null });
       navigateToSearch(search.id);
     },
-    onSearchDeleted: () => {
-      setSelectedSearch(null);
-      setSearchResults(null);
-      setSearchPage({ searchId: "", cursor: null });
-      navigateToTab("search");
+    onSearchDeleted: (searchId) => {
+      if (sessionSignal.aborted) return;
+      forgetSearch(searchId);
+      setSearchPage((current) => current.searchId === searchId ? { searchId: "", cursor: null } : current);
+      const current = routeFromPathname(window.location.pathname);
+      if (current?.tab === "search" && current.searchId === searchId) {
+        navigate({ tab: "search", mobile: current.mobile });
+      }
+      refresh();
     },
     onSearchesCleared: () => {
-      setSearches([]);
+      if (sessionSignal.aborted) return;
+      // WHY: the clear receipt contains no IDs. Re-read to keep sessions created after the clear.
       setSearchSessionCursor(null);
       setSearchSessionNextCursor(null);
-      setSearchResults(null);
-      setSelectedSearch(null);
-      setSearchPage({ searchId: "", cursor: null });
-      navigateToTab("search");
+      refresh();
     }
   };
   const downloadsProps = { categories, client, run, refreshGeneration };
