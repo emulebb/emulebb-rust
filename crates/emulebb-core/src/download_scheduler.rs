@@ -209,7 +209,7 @@ impl EmulebbCore {
             collect_ready(&mut ready, result);
         }
         for entry in ready {
-            self.discard_download_preparation(entry.guard, entry.source)
+            self.discard_download_preparation(&entry.guard, entry.source)
                 .await;
         }
         while let Some(result) = workers.join_next().await {
@@ -221,7 +221,7 @@ impl EmulebbCore {
 
     async fn discard_download_preparation(
         &self,
-        guard: DownloadAttemptGuard,
+        guard: &DownloadAttemptGuard,
         source: DownloadPreparation,
     ) {
         match source {
@@ -257,7 +257,7 @@ impl EmulebbCore {
                     .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
             {
                 let entry = ready.swap_remove(index);
-                self.discard_download_preparation(entry.guard, entry.source)
+                self.discard_download_preparation(&entry.guard, entry.source)
                     .await;
             } else {
                 index += 1;
@@ -530,12 +530,9 @@ impl EmulebbCore {
         if uses_payload {
             let capacity = self.selected_download_storage(&guard, &shutdown).await;
             if capacity != DownloadStorageCapacity::Ready {
-                let id = guard.token().job_id;
-                let changed =
-                    capacity == DownloadStorageCapacity::Waiting && guard.defer_for_storage(None);
-                self.discard_download_preparation(guard, source).await;
-                if changed {
-                    self.download_events.changed(id);
+                self.discard_download_preparation(&guard, source).await;
+                if capacity == DownloadStorageCapacity::Waiting {
+                    self.finish_download_for_storage(guard, None).await;
                 }
                 return;
             }
@@ -724,12 +721,8 @@ impl EmulebbCore {
         let retired_to = self
             .retire_download_selection(&guard, &mut clock, &shutdown)
             .await;
-        let changed = storage_deferred
-            && retired_to.is_some_and(|token| guard.defer_for_storage(Some(token)));
-        let id = guard.token().job_id;
-        drop(guard);
-        if changed {
-            self.download_events.changed(id);
+        if storage_deferred && let Some(token) = retired_to {
+            self.finish_download_for_storage(guard, Some(token)).await;
         }
     }
 

@@ -995,18 +995,9 @@ impl Ed2kTransferRuntime {
         let hash = hash.to_string();
         let content = self.lock_content(&hash).await;
         let category = self.lock_category_publication().await;
-        let Some(job) = self.download_job(token.job_id).await? else {
+        let Some(job) = self.current_started_download(token, &hash).await? else {
             return Ok(None);
         };
-        if job.token != token
-            || job.file_hash != hash
-            || job.intent != emulebb_metadata::DownloadIntent::Started
-            || job.removed_at_s.is_some()
-            || job.finalized_at_s.is_some()
-            || job.storage_failure.is_some()
-        {
-            return Ok(None);
-        }
         let Some(manifest) = self.load_manifest_optional_unlocked(token).await? else {
             return Ok(None);
         };
@@ -1016,6 +1007,37 @@ impl Ed2kTransferRuntime {
             _category: category,
             _content: content,
             _io: io,
+        }))
+    }
+
+    /// Publish a short runtime-only change while the exact durable generation
+    /// is still started. Do slow work before entering this content lock.
+    pub async fn with_current_started_download<R>(
+        &self,
+        token: JobToken,
+        hash: Ed2kHash,
+        publish: impl FnOnce() -> R + Send,
+    ) -> Result<Option<R>> {
+        let hash = hash.to_string();
+        let _content = self.lock_content(&hash).await;
+        Ok(self
+            .current_started_download(token, &hash)
+            .await?
+            .map(|_| publish()))
+    }
+
+    async fn current_started_download(
+        &self,
+        token: JobToken,
+        hash: &str,
+    ) -> Result<Option<RetainedRead<emulebb_metadata::DownloadJobRecord>>> {
+        Ok(self.download_job(token.job_id).await?.filter(|job| {
+            job.token == token
+                && job.file_hash == hash
+                && job.intent == emulebb_metadata::DownloadIntent::Started
+                && job.removed_at_s.is_none()
+                && job.finalized_at_s.is_none()
+                && job.storage_failure.is_none()
         }))
     }
 

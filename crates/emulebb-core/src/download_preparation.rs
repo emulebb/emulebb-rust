@@ -162,9 +162,10 @@ impl EmulebbCore {
             match self.check_download_storage_space(guard, shutdown).await? {
                 DownloadStorageCapacity::Ready => {}
                 DownloadStorageCapacity::Waiting => {
-                    if guard.defer_for_storage(None) {
-                        self.download_events.changed(guard.token().job_id);
-                    }
+                    self.defer_download_for_storage(guard.token(), guard.hash(), || {
+                        guard.defer_for_storage(None)
+                    })
+                    .await;
                     return Ok(DownloadPreparation::Waiting);
                 }
                 DownloadStorageCapacity::Ineligible => return Ok(DownloadPreparation::Waiting),

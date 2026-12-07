@@ -5,7 +5,8 @@ use crate::{
 };
 use anyhow::Result;
 use emulebb_ed2k::{disk_space, ed2k_transfer::StorageSpaceReservation};
-use emulebb_metadata::DownloadIntent;
+use emulebb_kad_proto::Ed2kHash;
+use emulebb_metadata::{DownloadIntent, JobToken};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -112,6 +113,40 @@ impl EmulebbCore {
     pub fn with_profile_dir(mut self, profile_dir: PathBuf) -> Self {
         self.profile_dir = profile_dir;
         self
+    }
+
+    pub(crate) async fn defer_download_for_storage(
+        &self,
+        token: JobToken,
+        hash: Ed2kHash,
+        record_wait: impl FnOnce() -> bool + Send,
+    ) {
+        if let Err(error) = self
+            .ed2k_transfers
+            .with_current_started_download(token, hash, || {
+                if record_wait() {
+                    self.download_events.changed(token.job_id);
+                }
+            })
+            .await
+        {
+            tracing::debug!(job_id = %token.job_id, %error, "storage wait observation was deferred");
+        }
+    }
+
+    pub(crate) async fn finish_download_for_storage(
+        &self,
+        guard: DownloadAttemptGuard,
+        retired_to: Option<JobToken>,
+    ) {
+        let token = retired_to.unwrap_or_else(|| guard.token());
+        self.defer_download_for_storage(token, guard.hash(), move || {
+            let changed = guard.defer_for_storage(retired_to);
+            // The observer must see the storage wait without the old active slot.
+            drop(guard);
+            changed
+        })
+        .await;
     }
 
     /// Preflight the candidate against already admitted storage reservations.
@@ -222,18 +257,105 @@ impl EmulebbCore {
         if !sufficient {
             return Ok(DownloadStorageCapacity::Waiting);
         }
-        let Some(was_waiting) = guard.reserve_storage() else {
-            return Ok(DownloadStorageCapacity::Ineligible);
-        };
-        if was_waiting {
-            self.download_events.changed(token.job_id);
-        }
-        Ok(DownloadStorageCapacity::Ready)
+        let reserved = self
+            .ed2k_transfers
+            .with_current_started_download(token, guard.hash(), || {
+                let was_waiting = guard.reserve_storage()?;
+                if was_waiting {
+                    self.download_events.changed(token.job_id);
+                }
+                Some(())
+            })
+            .await?
+            .flatten()
+            .is_some();
+        Ok(if reserved {
+            DownloadStorageCapacity::Ready
+        } else {
+            DownloadStorageCapacity::Ineligible
+        })
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn storage_wait_rejects_a_successor_retired_by_operator_control() {
+        use crate::{
+            DownloadChange, DownloadChanges, DownloadCreate, DownloadCreateSource, DownloadEvent,
+        };
+
+        let core = EmulebbCore::new_in_memory(
+            "storage-observation-controls",
+            emulebb_index::FileIndex::in_memory().unwrap(),
+        )
+        .unwrap();
+        for value in [0x91, 0x92, 0x93] {
+            let (_, download) = core
+                .create_download(DownloadCreate {
+                    source: DownloadCreateSource::Ed2kLink {
+                        link: format!("ed2k://|file|Sample.bin|16|{}|/", hex::encode([value; 16])),
+                    },
+                    category: None,
+                    intent: DownloadIntent::Started,
+                    redownload: false,
+                })
+                .await
+                .unwrap();
+            let id = download.id;
+            drop(download);
+            let (guard, _) = core.select_download_execution(id).await.unwrap().unwrap();
+            guard.cancellation().cancel();
+            let successor = core
+                .ed2k_transfers
+                .release_download_job_execution(guard.token())
+                .await
+                .unwrap()
+                .unwrap();
+            let DownloadChanges::Reset { through } = core.download_changes(None) else {
+                panic!("expected polling baseline");
+            };
+            match value {
+                0x92 => assert_eq!(
+                    core.stop_download(id).await.unwrap(),
+                    DownloadChange::Changed
+                ),
+                0x93 => assert_eq!(
+                    core.remove_download(id, false).await.unwrap(),
+                    DownloadChange::Changed
+                ),
+                _ => {}
+            }
+            core.finish_download_for_storage(guard, Some(successor))
+                .await;
+            let waiting = core
+                .download_attempts
+                .resource_waiting_jobs()
+                .contains(&successor);
+            assert!(
+                core.download_attempts
+                    .snapshot()
+                    .iter()
+                    .all(|(token, _)| token.job_id != id)
+            );
+            let DownloadChanges::Delta { events, .. } = core.download_changes(Some(&through))
+            else {
+                panic!("expected the sole storage or operator event");
+            };
+            assert_eq!(waiting, value == 0x91);
+            assert_eq!(events.len(), 1);
+            match events[0].as_ref() {
+                DownloadEvent::Changed { download_id, .. } if value != 0x93 => {
+                    assert_eq!(*download_id, id)
+                }
+                DownloadEvent::Removed { download_id, .. } if value == 0x93 => {
+                    assert_eq!(*download_id, id)
+                }
+                event => panic!("unexpected event {event:?}"),
+            }
+        }
+    }
 
     #[tokio::test]
     async fn busy_native_storage_probe_defers_the_job_without_reserving_space() {
