@@ -1,6 +1,8 @@
 //! Canonical settings share the profile queue, SQL worker and retained quota.
 use super::*;
-use crate::settings::{SettingsMutationError, SettingsSnapshot};
+use crate::settings::{
+    SETTINGS_WRITE_WIRE_BYTES, SettingsMutationError, SettingsSnapshot, SettingsWriteReply,
+};
 use emulebb_metadata::{MetadataAppSettings, MetadataSettingsWriteError};
 use emulebb_settings::product::{
     MAX_SAVED_BYTES, SettingsApplicationPlan, SettingsApplicationStatus, SettingsEdit,
@@ -8,7 +10,7 @@ use emulebb_settings::product::{
 };
 
 pub(super) const RESULT_BYTES: usize = 1024 * 1024;
-pub(super) type Outcome = Result<crate::LibraryReply<SettingsSnapshot>, SettingsMutationError>;
+pub(super) type WriteOutcome = Result<SettingsWriteReply, SettingsMutationError>;
 
 pub(super) enum SettingsCommand {
     Read,
@@ -115,7 +117,7 @@ impl PersistenceOwner {
             })
             .await?
         {
-            Response::Settings(value) => (*value).map_err(|_| PersistenceError::Worker),
+            Response::SettingsRead(value) => Ok(*value),
             _ => Err(PersistenceError::Worker),
         }
     }
@@ -123,14 +125,18 @@ impl PersistenceOwner {
         &self,
         core: &crate::EmulebbCore,
         patch: &SettingsPatch,
-    ) -> Result<Outcome, PersistenceError> {
+    ) -> Result<WriteOutcome, PersistenceError> {
         let bytes = match patch.payload_bytes() {
             Ok(bytes) => bytes,
             Err(error) => return Ok(Err(SettingsMutationError::Invalid(error))),
         };
         let charge = bytes
             .checked_mul(4)
-            .and_then(|bytes| bytes.checked_add(FIXED_CHARGE + RESULT_BYTES + 4 * MAX_SAVED_BYTES))
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    FIXED_CHARGE + RESULT_BYTES + 4 * MAX_SAVED_BYTES + SETTINGS_WRITE_WIRE_BYTES,
+                )
+            })
             .ok_or(PersistenceError::TooLarge)?;
         match self
             .submit_reserved(charge, || {
@@ -143,14 +149,14 @@ impl PersistenceOwner {
             })
             .await?
         {
-            Response::Settings(value) => Ok(*value),
+            Response::SettingsWrite(value) => Ok(*value),
             _ => Err(PersistenceError::Worker),
         }
     }
 }
 
 fn invalid(error: SettingsError) -> Result<Response, PersistenceError> {
-    Ok(Response::Settings(Box::new(Err(
+    Ok(Response::SettingsWrite(Box::new(Err(
         SettingsMutationError::Invalid(error),
     ))))
 }
@@ -165,13 +171,13 @@ pub(super) async fn process(
     else {
         unreachable!()
     };
-    let lease = request.permit.transfer_bytes(RESULT_BYTES)?;
     let SqlOutcome::Read(current) = sql(db, SqlCommand::Read).await? else {
         return Err(PersistenceError::Worker);
     };
     let admitted = state.lock().await.settings.clone();
     match command {
         SettingsCommand::Read => {
+            let lease = request.permit.transfer_bytes(RESULT_BYTES)?;
             let desired = current.saved.values();
             let application = SettingsApplicationStatus::new(
                 desired.differing_keys(admitted.values()),
@@ -180,16 +186,16 @@ pub(super) async fn process(
             .map_err(|_| PersistenceError::Worker)?;
             let value = SettingsSnapshot::new(current, admitted.values().clone(), application)
                 .map_err(|_| PersistenceError::Worker)?;
-            Ok(Response::Settings(Box::new(Ok(crate::LibraryReply {
+            Ok(Response::SettingsRead(Box::new(crate::LibraryReply {
                 value,
                 lease,
-            }))))
+            })))
         }
         SettingsCommand::Write(update) => {
             let SettingsUpdate { core, patch } = *update;
             let (expected, edit) = patch.into_parts();
             if current.revision != expected {
-                return Ok(Response::Settings(Box::new(Err(
+                return Ok(Response::SettingsWrite(Box::new(Err(
                     SettingsMutationError::Conflict {
                         actual: current.revision,
                     },
@@ -202,7 +208,7 @@ pub(super) async fn process(
             let revision = match expected.checked_next() {
                 Ok(value) => value,
                 Err(_) => {
-                    return Ok(Response::Settings(Box::new(Err(
+                    return Ok(Response::SettingsWrite(Box::new(Err(
                         SettingsMutationError::RevisionExhausted,
                     ))));
                 }
@@ -215,6 +221,9 @@ pub(super) async fn process(
                 SettingsApplicationStatus::new(plan.pending_restart().to_vec(), Vec::new())
                     .map_err(|_| PersistenceError::Worker)?;
             let predicted = MetadataAppSettings { revision, saved };
+            let lease = request
+                .permit
+                .transfer_bytes(RESULT_BYTES + SETTINGS_WRITE_WIRE_BYTES)?;
             // Exact read sizing completes before SQL. A committed write never
             // waits for another response reservation or snapshot allocation check.
             let value = match SettingsSnapshot::new(
@@ -236,7 +245,7 @@ pub(super) async fn process(
             {
                 SqlOutcome::Write(Ok(committed)) if committed == predicted => {}
                 SqlOutcome::Write(Err(error)) => {
-                    return Ok(Response::Settings(Box::new(Err(error))));
+                    return Ok(Response::SettingsWrite(Box::new(Err(error))));
                 }
                 _ => return Err(PersistenceError::CommitUnknown),
             }
@@ -256,7 +265,7 @@ pub(super) async fn process(
                 .await
                 .settings
                 .publish(plan.candidate().clone(), application);
-            Ok(Response::Settings(Box::new(Ok(crate::LibraryReply {
+            Ok(Response::SettingsWrite(Box::new(Ok(SettingsWriteReply {
                 value,
                 lease,
             }))))

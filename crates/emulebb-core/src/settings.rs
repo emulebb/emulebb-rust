@@ -1,10 +1,15 @@
 //! Canonical saved/effective settings captured under the profile owner.
-use crate::{EmulebbCore, LibraryReply};
+use crate::{EmulebbCore, LibraryReply, PersistenceError, persistence_owner::ByteLease};
+use bytes::Bytes;
+use emulebb_ed2k::ed2k_transfer::{LocalMutationError, encode_bounded_json};
 use emulebb_metadata::MetadataAppSettings;
 use emulebb_settings::product::{
-    SettingsApplicationStatus, SettingsError, SettingsPatch, SettingsReadData, SettingsRevision,
-    SettingsValues,
+    MAX_SNAPSHOT_BYTES, SettingsApplicationStatus, SettingsError, SettingsPatch, SettingsReadData,
+    SettingsRevision, SettingsValues,
 };
+
+// The capped snapshot plus the native API envelope and decimal revision.
+pub(crate) const SETTINGS_WRITE_WIRE_BYTES: usize = MAX_SNAPSHOT_BYTES + 256;
 
 /// One coherent read. The transport places the revision in native response meta.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +36,42 @@ impl SettingsSnapshot {
     }
     pub fn into_data(self) -> SettingsReadData {
         self.data
+    }
+}
+
+/// A committed settings snapshot with reply bytes admitted before the write.
+pub struct SettingsWriteReply {
+    pub(crate) value: SettingsSnapshot,
+    pub(crate) lease: ByteLease,
+}
+
+impl SettingsWriteReply {
+    pub fn value(&self) -> &SettingsSnapshot {
+        &self.value
+    }
+
+    pub fn into_json<T: serde::Serialize>(
+        self,
+        project: impl FnOnce(SettingsSnapshot) -> T,
+    ) -> Result<Bytes, PersistenceError> {
+        let Self { value, mut lease } = self;
+        let document = project(value);
+        let (value, ()) = encode_bounded_json(&document, SETTINGS_WRITE_WIRE_BYTES, |_| Ok(()))
+            .map_err(|error| {
+                if matches!(
+                    error.downcast_ref::<LocalMutationError>(),
+                    Some(LocalMutationError::TooLarge)
+                ) {
+                    return PersistenceError::CommittedReplyTooLarge;
+                }
+                tracing::warn!(%error, "could not encode committed settings reply");
+                PersistenceError::CommittedAfterWorkerFailure
+            })?;
+        drop(document);
+        lease
+            .shrink_to(value.len())
+            .map_err(|_| PersistenceError::CommittedAfterWorkerFailure)?;
+        Ok(Bytes::from_owner(LibraryReply { value, lease }))
     }
 }
 
@@ -92,7 +133,7 @@ impl EmulebbCore {
     pub async fn update_settings(
         &self,
         patch: &SettingsPatch,
-    ) -> anyhow::Result<LibraryReply<SettingsSnapshot>> {
+    ) -> anyhow::Result<SettingsWriteReply> {
         let owner = self
             .persistence_owner
             .owner(&self.metadata_store, &self.state)?;

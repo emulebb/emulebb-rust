@@ -67,20 +67,13 @@ pub(super) fn library_reply_json<T, U: Serialize>(
     }
 }
 
-fn wire_json(bytes: Bytes) -> Response {
+pub(super) fn wire_json(bytes: Bytes) -> Response {
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         Body::from(bytes),
     )
         .into_response()
 }
-pub(super) fn settings_item<T: Serialize>(
-    data: T,
-    revision: emulebb_settings::product::SettingsRevision,
-) -> Response {
-    (StatusCode::OK, Json(settings_document(data, revision))).into_response()
-}
-
 pub(super) fn settings_document<T: Serialize>(
     data: T,
     revision: emulebb_settings::product::SettingsRevision,

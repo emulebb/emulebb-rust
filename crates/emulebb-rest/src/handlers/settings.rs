@@ -6,14 +6,10 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use emulebb_core::{LibraryReply, SettingsMutationError, SettingsSnapshot};
+use emulebb_core::SettingsMutationError;
 use emulebb_settings::product::{SettingsError, SettingsPatch};
 use serde_json::json;
 
-fn response(reply: LibraryReply<SettingsSnapshot>) -> Response {
-    let revision = reply.value().revision();
-    super::resource::settings_item(reply.map(SettingsSnapshot::into_data), revision)
-}
 fn invalid(error: &SettingsError) -> Response {
     let (status, code) = if *error == SettingsError::DocumentTooLarge {
         (StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::PayloadTooLarge)
@@ -65,7 +61,13 @@ pub(crate) async fn update_settings(State(state): State<RestState>, body: Bytes)
         Err(error) => return invalid(&error),
     };
     match state.core.update_settings(&patch).await {
-        Ok(reply) => response(reply),
+        Ok(reply) => match reply.into_json(|snapshot| {
+            let revision = snapshot.revision();
+            super::resource::settings_document(snapshot.into_data(), revision)
+        }) {
+            Ok(bytes) => super::resource::wire_json(bytes),
+            Err(error) => super::persistence::persistence_error(error.into()),
+        },
         Err(error) => failure(error),
     }
 }

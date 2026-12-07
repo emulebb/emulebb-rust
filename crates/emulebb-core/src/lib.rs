@@ -114,7 +114,7 @@ mod categories;
 mod category_api;
 mod core_settings;
 mod settings;
-pub use settings::{SettingsMutationError, SettingsSnapshot};
+pub use settings::{SettingsMutationError, SettingsSnapshot, SettingsWriteReply};
 mod core_state;
 mod delivery;
 mod diag_ed2k_server_udp;

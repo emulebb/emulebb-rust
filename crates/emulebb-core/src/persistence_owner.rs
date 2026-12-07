@@ -153,7 +153,8 @@ enum Command {
 }
 
 enum Response {
-    Settings(Box<settings::Outcome>),
+    SettingsRead(Box<crate::LibraryReply<crate::SettingsSnapshot>>),
+    SettingsWrite(Box<settings::WriteOutcome>),
     Servers(Result<servers::ServerOutcome, emulebb_metadata::ServerEndpointConflict>),
     RootRead(crate::LibraryReply<crate::library_roots::Value>),
     RootLoss,
@@ -289,6 +290,18 @@ impl ByteLease {
             bytes,
         })
     }
+
+    pub(crate) fn shrink_to(&mut self, bytes: usize) -> Result<(), PersistenceError> {
+        let released = self
+            .bytes
+            .checked_sub(bytes)
+            .ok_or(PersistenceError::Worker)?;
+        let mut quota = self.quota.lock().map_err(|_| PersistenceError::Worker)?;
+        quota.bytes -= released;
+        self.bytes = bytes;
+        quota.available.notify_waiters();
+        Ok(())
+    }
 }
 
 struct KadInput {
@@ -311,20 +324,7 @@ impl DiscoveryImportReservation {
 
     /// The transport frame is gone once body collection returns.
     pub(crate) fn finish_preparation(&mut self) -> Result<(), PersistenceError> {
-        let extra = self
-            .lease
-            .bytes
-            .checked_sub(self.payload_bytes)
-            .ok_or(PersistenceError::Worker)?;
-        let mut quota = self
-            .lease
-            .quota
-            .lock()
-            .map_err(|_| PersistenceError::Worker)?;
-        quota.bytes -= extra;
-        self.lease.bytes -= extra;
-        quota.available.notify_waiters();
-        Ok(())
+        self.lease.shrink_to(self.payload_bytes)
     }
 }
 
