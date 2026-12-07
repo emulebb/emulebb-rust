@@ -49,7 +49,7 @@ pub(crate) use settings::{settings, settings_surface, update_settings};
 pub(crate) mod servers;
 pub(crate) mod shared_files;
 mod storage;
-pub(crate) use storage::storage;
+pub(crate) use storage::{StorageProbePool, storage};
 pub(crate) mod uploads;
 
 pub(crate) use app::{

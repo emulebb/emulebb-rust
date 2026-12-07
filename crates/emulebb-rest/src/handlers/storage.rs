@@ -13,17 +13,19 @@ use emulebb_core::{StorageCapacity, StoragePaths, normal_path_display};
 use emulebb_diagnostics::{PROFILE_LOG_DIRECTORY_NAME, configured_writer_directory};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, mpsc},
-    task::JoinHandle,
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
     time::{Instant, timeout_at},
 };
 
 const PROBE_DEADLINE: Duration = Duration::from_secs(8);
+const MAX_PROBE_WORKERS: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,15 +115,50 @@ fn directory_roles(
 struct StorageProbe {
     report: Storage,
     results: mpsc::UnboundedReceiver<(usize, StorageCapacity)>,
-    worker: JoinHandle<()>,
+    workers: JoinSet<()>,
+}
+
+#[derive(Debug)]
+pub(crate) struct StorageProbePool {
+    request: Semaphore,
+    workers: Arc<Semaphore>,
+    in_flight: Mutex<HashSet<PathBuf>>,
+}
+
+impl Default for StorageProbePool {
+    fn default() -> Self {
+        Self {
+            request: Semaphore::new(1),
+            workers: Arc::new(Semaphore::new(MAX_PROBE_WORKERS)),
+            in_flight: Mutex::new(HashSet::new()),
+        }
+    }
+}
+
+struct StoragePathProbe<'a> {
+    pool: &'a StorageProbePool,
+    path: PathBuf,
+}
+
+impl StorageProbePool {
+    fn begin_path(&self, path: PathBuf) -> Option<StoragePathProbe<'_>> {
+        let inserted = self.in_flight.lock().unwrap().insert(path.clone());
+        inserted.then(|| StoragePathProbe { pool: self, path })
+    }
+}
+
+impl Drop for StoragePathProbe<'_> {
+    fn drop(&mut self) {
+        self.pool.in_flight.lock().unwrap().remove(&self.path);
+    }
 }
 
 impl StorageProbe {
     fn start(
         directories: BTreeMap<PathBuf, Vec<Role>>,
-        permit: OwnedSemaphorePermit,
+        pool: &Arc<StorageProbePool>,
         deadline: Instant,
-        mut probe: impl FnMut(&Path) -> Option<StorageCapacity> + Send + 'static,
+        probe: impl Fn(&Path) -> Option<StorageCapacity> + Send + Sync + 'static,
     ) -> Self {
         let (paths, locations): (Vec<_>, Vec<_>) = directories
             .into_iter()
@@ -137,24 +174,41 @@ impl StorageProbe {
             .unzip();
         // Each inventory entry contributes at most one capacity result.
         let (progress, results) = mpsc::unbounded_channel();
-        let worker = tokio::task::spawn_blocking(move || {
-            // A timed-out mount still owns the permit until the native call returns.
-            let _permit = permit;
-            for (index, path) in paths.into_iter().enumerate() {
-                if progress.is_closed() || Instant::now() >= deadline {
-                    break;
+        let worker_count = paths.len().min(MAX_PROBE_WORKERS);
+        let pending = Arc::new(Mutex::new(paths.into_iter().enumerate()));
+        let probe = Arc::new(probe);
+        let mut workers = JoinSet::new();
+        for _ in 0..worker_count {
+            let Ok(permit) = Arc::clone(&pool.workers).try_acquire_owned() else {
+                break;
+            };
+            let pool = Arc::clone(pool);
+            let pending = Arc::clone(&pending);
+            let probe = Arc::clone(&probe);
+            let progress = progress.clone();
+            workers.spawn_blocking(move || {
+                // A timed-out mount owns its slot and path until the call returns.
+                let _permit = permit;
+                while !progress.is_closed() && Instant::now() < deadline {
+                    let next = pending.lock().unwrap().next();
+                    let Some((index, path)) = next else {
+                        break;
+                    };
+                    let Some(path_probe) = pool.begin_path(path) else {
+                        continue;
+                    };
+                    if let Some(capacity) = probe(&path_probe.path)
+                        && (Instant::now() >= deadline || progress.send((index, capacity)).is_err())
+                    {
+                        break;
+                    }
                 }
-                if let Some(capacity) = probe(&path)
-                    && (Instant::now() >= deadline || progress.send((index, capacity)).is_err())
-                {
-                    break;
-                }
-            }
-        });
+            });
+        }
         Self {
             report: Storage { locations },
             results,
-            worker,
+            workers,
         }
     }
 
@@ -168,16 +222,19 @@ impl StorageProbe {
             while let Some((index, capacity)) = self.results.recv().await {
                 apply_capacity(index, capacity);
             }
-            (&mut self.worker).await
+            while let Some(result) = self.workers.join_next().await {
+                result.ok()?;
+            }
+            Some(())
         })
         .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return None,
+            Ok(Some(())) => {}
+            Ok(None) => return None,
             Err(_) => {
                 self.results.close();
                 // Only queued blocking work can be cancelled here.
-                self.worker.abort();
+                self.workers.abort_all();
                 while let Ok((index, capacity)) = self.results.try_recv() {
                     apply_capacity(index, capacity);
                 }
@@ -197,9 +254,13 @@ fn unavailable(message: &'static str) -> Response {
 }
 
 pub(crate) async fn storage(State(state): State<RestState>) -> Response {
-    let Ok(permit) = state.storage_probe.try_acquire_owned() else {
+    let pool = &state.storage_probe;
+    let Ok(_request) = pool.request.try_acquire() else {
         return unavailable("A storage capacity probe is already running");
     };
+    if pool.workers.available_permits() == 0 {
+        return unavailable("Storage capacity probes are already running");
+    }
     let deadline = Instant::now() + PROBE_DEADLINE;
     let paths = match timeout_at(deadline, state.core.storage_paths()).await {
         Ok(Ok(paths)) => paths,
@@ -210,7 +271,7 @@ pub(crate) async fn storage(State(state): State<RestState>) -> Response {
         configured_writer_directory().and_then(|path| std::path::absolute(path).ok());
     let probe = StorageProbe::start(
         directory_roles(paths, state.web_root_dir, writer_directory),
-        permit,
+        pool,
         deadline,
         StorageCapacity::probe,
     );
@@ -223,11 +284,8 @@ pub(crate) async fn storage(State(state): State<RestState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    use tokio::sync::{Semaphore, oneshot};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
 
     fn shared_roles() -> Vec<Role> {
         vec![Role {
@@ -241,11 +299,11 @@ mod tests {
         let root = crate::rest_test_support::unique_test_dir("storage-unavailable");
         let path = root.join("not-a-directory");
         std::fs::write(&path, "").unwrap();
-        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let pool = Arc::new(StorageProbePool::default());
         let deadline = Instant::now() + PROBE_DEADLINE;
         let report = StorageProbe::start(
             BTreeMap::from([(path, shared_roles())]),
-            permit,
+            &pool,
             deadline,
             StorageCapacity::probe,
         )
@@ -258,49 +316,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn storage_deadline_returns_completed_capacity_and_keeps_the_blocked_permit() {
-        let gate = Arc::new(Semaphore::new(1));
+    async fn blocked_mount_does_not_hide_later_paths_or_consume_another_slot_on_retry() {
+        let pool = Arc::new(StorageProbePool::default());
         let attempts = Arc::new(AtomicUsize::new(0));
         let worker_attempts = Arc::clone(&attempts);
         let (entered, blocked) = oneshot::channel();
-        let mut entered = Some(entered);
+        let entered = Mutex::new(Some(entered));
         let (release, held) = std::sync::mpsc::channel();
-        let directories = ["a-ready", "b-held", "c-unstarted"]
-            .into_iter()
-            .map(|path| (PathBuf::from(path), shared_roles()))
-            .collect();
-        let probe = StorageProbe::start(
-            directories,
-            Arc::clone(&gate).try_acquire_owned().unwrap(),
-            Instant::now() + Duration::from_secs(60),
-            move |path| {
-                worker_attempts.fetch_add(1, Ordering::Relaxed);
-                if path == Path::new("b-held") {
-                    let _ = entered.take().unwrap().send(());
-                    let _ = held.recv();
-                }
-                Some(StorageCapacity {
-                    total_bytes: 100,
-                    available_bytes: 40,
-                })
-            },
-        );
+        let held = Mutex::new(held);
+        let directories = || {
+            ["a-held", "b-ready", "c-ready"]
+                .into_iter()
+                .map(|path| (PathBuf::from(path), shared_roles()))
+                .collect()
+        };
+        let deadline = Instant::now() + PROBE_DEADLINE;
+        let mut probe = StorageProbe::start(directories(), &pool, deadline, move |path| {
+            worker_attempts.fetch_add(1, Ordering::Relaxed);
+            if path == Path::new("a-held") {
+                let _ = entered.lock().unwrap().take().unwrap().send(());
+                let _ = held.lock().unwrap().recv();
+            }
+            Some(StorageCapacity {
+                total_bytes: 100,
+                available_bytes: 40,
+            })
+        });
         blocked.await.unwrap();
-        let report = probe.finish(Instant::now()).await;
-        let busy_while_held = gate.try_acquire().is_err();
+        probe.workers.join_next().await.unwrap().unwrap();
+        let partial = probe.finish(Instant::now()).await.unwrap();
+        let free_workers = pool.workers.available_permits();
+        let retry_attempts = Arc::clone(&attempts);
+        let retry = StorageProbe::start(directories(), &pool, deadline, move |path| {
+            assert_ne!(path, Path::new("a-held"));
+            retry_attempts.fetch_add(1, Ordering::Relaxed);
+            Some(StorageCapacity {
+                total_bytes: 100,
+                available_bytes: 40,
+            })
+        })
+        .finish(deadline)
+        .await;
         release.send(()).unwrap();
-        let _settled = gate.acquire().await.unwrap();
-        assert!(busy_while_held);
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
-        let report = report.unwrap();
-        let capacities: Vec<_> = report
-            .locations
-            .iter()
-            .map(|location| (location.total_bytes, location.available_bytes))
-            .collect();
-        assert_eq!(
-            capacities,
-            [(Some(100), Some(40)), (None, None), (None, None)]
-        );
+        let _settled = pool.workers.acquire_many(2).await.unwrap();
+        assert_eq!(free_workers, 1);
+        assert!(pool.in_flight.lock().unwrap().is_empty());
+        assert_eq!(attempts.load(Ordering::Relaxed), 5);
+        for report in [partial, retry.unwrap()] {
+            let capacities: Vec<_> = report
+                .locations
+                .iter()
+                .map(|location| (location.total_bytes, location.available_bytes))
+                .collect();
+            assert_eq!(
+                capacities,
+                [(None, None), (Some(100), Some(40)), (Some(100), Some(40))]
+            );
+        }
     }
 }

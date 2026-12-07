@@ -51,7 +51,7 @@ pub struct RestState {
     shutdown: Option<watch::Sender<bool>>,
     process_resources: Arc<process_resources::ProcessResourceMonitor>,
     diagnostic_capture: Arc<tokio::sync::Semaphore>,
-    storage_probe: Arc<tokio::sync::Semaphore>,
+    storage_probe: Arc<handlers::StorageProbePool>,
     web_root_dir: Option<PathBuf>,
 }
 #[cfg(all(test, feature = "packet-diagnostics"))]

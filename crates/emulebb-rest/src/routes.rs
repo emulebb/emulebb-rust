@@ -50,7 +50,7 @@ pub fn router_with_shutdown(
         shutdown,
         process_resources: Arc::default(),
         diagnostic_capture: Arc::new(tokio::sync::Semaphore::new(1)),
-        storage_probe: Arc::new(tokio::sync::Semaphore::new(1)),
+        storage_probe: Arc::default(),
         web_root_dir: config.web_root_dir.clone(),
     };
     let health_router = Router::new()
