@@ -7,6 +7,7 @@
 //! nor a restart can skip the final MD4 pass and any applicable trusted AICH check.
 
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -32,6 +33,11 @@ struct FinalRehashComputation {
     part_hashes: Vec<Option<[u8; 16]>>,
     aich_part_hashes: Vec<[u8; 20]>,
     payload_fingerprint: Option<NativeFileFingerprint>,
+}
+
+struct PartDigests {
+    md4: [u8; 16],
+    aich: [u8; 20],
 }
 
 #[cfg(test)]
@@ -94,7 +100,6 @@ impl Ed2kTransferRuntime {
         let file_hash = snapshot.file_hash.clone();
         let token = snapshot.token;
         let payload_path = self.payload_path(token.job_id)?;
-        let expected_size = snapshot.file_size;
         self.invalidate_payload_handle(token);
         let payload_missing = match tokio::fs::symlink_metadata(&payload_path).await {
             Ok(_) => false,
@@ -106,12 +111,19 @@ impl Ed2kTransferRuntime {
             }
         };
         let computation = if payload_missing {
-            failed_content_computation(expected_size, 0)
+            BTreeMap::new()
         } else {
-            let rehash_path = payload_path.clone();
-            tokio::task::spawn_blocking(move || compute_final_rehash(&rehash_path, expected_size))
-                .await
-                .context("ED2K partial recheck task failed")??
+            let work = snapshot.clone();
+            tokio::task::spawn_blocking(move || {
+                let verified = work
+                    .pieces
+                    .iter()
+                    .filter(|piece| piece.state == Ed2kTransferState::Verified)
+                    .map(|piece| piece.piece_index);
+                compute_partial_rehash(&payload_path, work.file_size, verified, File::read_exact)
+            })
+            .await
+            .context("ED2K partial recheck task failed")??
         };
         let _guard = self.lock_manifest(token).await;
         let mut manifest = self.load_aich_manifest_unlocked(token).await?.edit()?;
@@ -127,21 +139,30 @@ impl Ed2kTransferRuntime {
         );
         // Evaluate against the current AICH authority, including part hashes
         // accepted while the read was in flight without a generation change.
-        let damaged_parts = damaged_part_indexes(&manifest, &computation, true)?;
+        let mut damaged_parts = Vec::new();
+        for piece in &manifest.pieces {
+            if piece.state != Ed2kTransferState::Verified {
+                continue;
+            }
+            let read = computation.get(&piece.piece_index);
+            if !part_matches(
+                &manifest,
+                piece.piece_index,
+                read.map(|p| p.md4),
+                read.map(|p| p.aich),
+            )? {
+                damaged_parts.push(piece.piece_index);
+            }
+        }
+        damaged_parts.sort_unstable();
 
         let previous_ranges = manifest.verified_ranges.clone();
         for piece in &mut manifest.pieces {
-            if damaged_parts.contains(&piece.piece_index) {
-                let index = usize::try_from(piece.piece_index).unwrap_or(usize::MAX);
+            if damaged_parts.binary_search(&piece.piece_index).is_ok() {
                 piece.state = Ed2kTransferState::Missing;
                 piece.bytes_written = 0;
                 piece.block_bitmap = None;
-                piece.ich_corrupted = computation
-                    .part_hashes
-                    .get(index)
-                    .copied()
-                    .flatten()
-                    .is_some();
+                piece.ich_corrupted = computation.contains_key(&piece.piece_index);
             }
         }
         rebuild_verified_ranges(&mut manifest);
@@ -226,7 +247,7 @@ impl Ed2kTransferRuntime {
         let expected_file_hash = Ed2kHash::from_str(&manifest.file_hash)
             .with_context(|| format!("invalid ED2K file hash {}", manifest.file_hash))?
             .0;
-        let mut damaged_parts = damaged_part_indexes(&manifest, &computation, false)?;
+        let mut damaged_parts = damaged_part_indexes(&manifest, &computation)?;
         let md4_matches = computation.actual_len == manifest.file_size
             && computation.file_hash == Some(expected_file_hash);
         let aich_matches = trusted_aich_master(&manifest)?.is_none_or(|root| {
@@ -389,24 +410,33 @@ fn mark_verified_parts(manifest: &mut Ed2kResumeManifest, damaged: &[u32]) {
 fn damaged_part_indexes(
     manifest: &Ed2kResumeManifest,
     computation: &FinalRehashComputation,
-    verified_only: bool,
 ) -> Result<Vec<u32>> {
     let mut damaged = Vec::new();
     for piece in &manifest.pieces {
-        if verified_only && piece.state != Ed2kTransferState::Verified {
-            continue;
-        }
         let index = usize::try_from(piece.piece_index).unwrap_or(usize::MAX);
-        let md4 = expected_part_hash(manifest, index)?;
-        let md4_matches =
-            md4.is_some() && computation.part_hashes.get(index).copied().flatten() == md4;
-        let aich_matches = trusted_aich_part_hash(manifest, piece.piece_index)?
-            .is_none_or(|hash| computation.aich_part_hashes.get(index).copied() == Some(hash));
-        if !md4_matches || !aich_matches {
+        if !part_matches(
+            manifest,
+            piece.piece_index,
+            computation.part_hashes.get(index).copied().flatten(),
+            computation.aich_part_hashes.get(index).copied(),
+        )? {
             damaged.push(piece.piece_index);
         }
     }
     Ok(damaged)
+}
+
+fn part_matches(
+    manifest: &Ed2kResumeManifest,
+    index: u32,
+    md4: Option<[u8; 16]>,
+    aich: Option<[u8; 20]>,
+) -> Result<bool> {
+    let expected_md4 = expected_part_hash(manifest, usize::try_from(index)?)?;
+    let expected_aich = trusted_aich_part_hash(manifest, index)?;
+    Ok(expected_md4.is_some()
+        && md4 == expected_md4
+        && expected_aich.is_none_or(|hash| aich == Some(hash)))
 }
 
 fn expected_part_hash(manifest: &Ed2kResumeManifest, index: usize) -> Result<Option<[u8; 16]>> {
@@ -433,18 +463,6 @@ fn decode_md4(hash: &str) -> Result<[u8; 16]> {
         .map_err(|_| anyhow::anyhow!("invalid MD4 hash length {len}"))
 }
 
-fn failed_content_computation(expected_size: u64, actual_len: u64) -> FinalRehashComputation {
-    let part_count = expected_size.div_ceil(ED2K_PART_SIZE);
-    FinalRehashComputation {
-        actual_len,
-        recovery: None,
-        file_hash: None,
-        part_hashes: vec![None; usize::try_from(part_count).unwrap_or(0)],
-        aich_part_hashes: Vec::new(),
-        payload_fingerprint: None,
-    }
-}
-
 fn demote_manifest_after_payload_reset(manifest: &mut Ed2kResumeManifest) {
     for piece in &mut manifest.pieces {
         piece.state = Ed2kTransferState::Missing;
@@ -468,77 +486,24 @@ fn compute_final_rehash_with_reader(
     mut read_payload: impl FnMut(&mut File, &mut [u8]) -> std::io::Result<()>,
 ) -> Result<FinalRehashComputation> {
     let part_count = expected_size.div_ceil(ED2K_PART_SIZE);
-    let path_metadata = path
-        .symlink_metadata()
-        .with_context(|| format!("failed to inspect ED2K payload {}", path.display()))?;
-    anyhow::ensure!(
-        path_metadata.file_type().is_file(),
-        "ED2K payload {} is not a regular file",
-        path.display()
-    );
-    let mut file = File::open(path)
-        .with_context(|| format!("failed to open ED2K payload {}", path.display()))?;
-    let pre_hash_metadata = file
-        .metadata()
-        .with_context(|| format!("failed to inspect opened ED2K payload {}", path.display()))?;
-    let pre_hash_fingerprint =
-        super::ingest::native_file_fingerprint_from_handle(&file, &pre_hash_metadata)
-            .with_context(|| {
-                format!("failed to identify opened ED2K payload {}", path.display())
-            })?;
-    let opened_path_fingerprint = super::ingest::native_file_fingerprint(path)
-        .with_context(|| format!("failed to identify ED2K payload path {}", path.display()))?;
-    anyhow::ensure!(
-        pre_hash_fingerprint == opened_path_fingerprint,
-        "ED2K payload {} changed identity while opening for final rehash",
-        path.display()
-    );
-
+    let (mut file, pre_hash_fingerprint) = open_rehash_payload(path)?;
     let mut part_hashes = Vec::with_capacity(usize::try_from(part_count).unwrap_or(0));
-    file.seek(SeekFrom::Start(0))
-        .with_context(|| format!("failed to seek ED2K payload {}", path.display()))?;
     let mut recovery_parts = Vec::new();
     let mut aich_part_hashes = Vec::new();
-    let mut remaining = expected_size;
     for index in 0..part_count {
-        let part_len = remaining.min(ED2K_PART_SIZE);
-        let mut hasher = Md4::new();
-        let mut part_remaining = part_len;
-        let mut buffer = [0u8; 184_320];
-        let mut leaves = Vec::new();
-        let mut readable = true;
-        while part_remaining > 0 {
-            let chunk_len = usize::try_from(part_remaining.min(buffer.len() as u64)).unwrap_or(0);
-            match read_payload(&mut file, &mut buffer[..chunk_len]) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    readable = false;
-                    break;
-                }
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("failed to read ED2K payload {}", path.display())
-                    });
-                }
-            }
-            hasher.update(&buffer[..chunk_len]);
-            leaves.extend_from_slice(&sha1::Sha1::digest(&buffer[..chunk_len]));
-            part_remaining -= chunk_len as u64;
-        }
-        part_hashes.push(readable.then(|| hasher.finalize().into()));
-        remaining = remaining.saturating_sub(part_len);
-        if !readable {
+        let Some((part, leaves)) = read_rehash_part(
+            &mut file,
+            path,
+            expected_size,
+            u32::try_from(index)?,
+            &mut read_payload,
+        )?
+        else {
             part_hashes.resize(usize::try_from(part_count).unwrap_or(0), None);
             break;
-        }
-        let spec = aich_part_spec(expected_size, u32::try_from(index)?);
-        let (block_hashes, _) = leaves.as_chunks::<20>();
-        aich_part_hashes.push(build_aich_block_tree_root(
-            part_len,
-            spec.is_left_branch,
-            block_hashes,
-            0,
-        )?);
+        };
+        part_hashes.push(Some(part.md4));
+        aich_part_hashes.push(part.aich);
         recovery_parts.push(leaves);
     }
 
@@ -559,45 +524,13 @@ fn compute_final_rehash_with_reader(
         }
         Some(hasher.finalize().into())
     };
-    let post_hash_metadata = file.metadata().with_context(|| {
-        format!(
-            "failed to re-inspect opened ED2K payload {}",
-            path.display()
-        )
-    })?;
-    let post_hash_fingerprint =
-        super::ingest::native_file_fingerprint_from_handle(&file, &post_hash_metadata)
-            .with_context(|| {
-                format!(
-                    "failed to re-identify opened ED2K payload {}",
-                    path.display()
-                )
-            })?;
-    let current_path_metadata = path
-        .symlink_metadata()
-        .with_context(|| format!("failed to re-inspect ED2K payload {}", path.display()))?;
-    anyhow::ensure!(
-        current_path_metadata.file_type().is_file(),
-        "ED2K payload {} changed filesystem type during final rehash",
-        path.display()
-    );
-    let current_path_fingerprint = super::ingest::native_file_fingerprint(path)
-        .with_context(|| format!("failed to re-identify ED2K payload path {}", path.display()))?;
-    anyhow::ensure!(
-        pre_hash_fingerprint == post_hash_fingerprint,
-        "ED2K payload {} changed while final rehash was running",
-        path.display()
-    );
-    anyhow::ensure!(
-        post_hash_fingerprint == current_path_fingerprint,
-        "ED2K payload {} changed path identity during final rehash",
-        path.display()
-    );
+    let fingerprint = validate_rehash_payload(&file, path, &pre_hash_fingerprint)?;
+    let actual_len = fingerprint.size_bytes;
     let payload_fingerprint = pre_hash_fingerprint
-        .safely_matches(&post_hash_fingerprint)
-        .then_some(post_hash_fingerprint);
+        .safely_matches(&fingerprint)
+        .then_some(fingerprint);
     let recovery = if expected_size > 0
-        && post_hash_metadata.len() == expected_size
+        && actual_len == expected_size
         && part_hashes.iter().all(Option::is_some)
     {
         let root = reconstruct_aich_root_from_part_hashes(expected_size, &aich_part_hashes)?;
@@ -611,13 +544,158 @@ fn compute_final_rehash_with_reader(
         None
     };
     Ok(FinalRehashComputation {
-        actual_len: post_hash_metadata.len(),
+        actual_len,
         recovery,
         file_hash: computed_file_hash,
         part_hashes,
         aich_part_hashes,
         payload_fingerprint,
     })
+}
+
+fn compute_partial_rehash(
+    path: &Path,
+    expected_size: u64,
+    verified_parts: impl Iterator<Item = u32>,
+    mut read_payload: impl FnMut(&mut File, &mut [u8]) -> std::io::Result<()>,
+) -> Result<BTreeMap<u32, PartDigests>> {
+    let mut reported = verified_parts.collect::<Vec<_>>();
+    reported.sort_unstable();
+    reported.dedup();
+    let mut digests = BTreeMap::new();
+    if reported.is_empty() {
+        return Ok(digests);
+    }
+    let (mut file, fingerprint) = open_rehash_payload(path)?;
+    for index in reported {
+        let offset = u64::from(index) * ED2K_PART_SIZE;
+        anyhow::ensure!(
+            offset < expected_size,
+            "verified ED2K part {index} lies beyond the expected payload"
+        );
+        let len = (expected_size - offset).min(ED2K_PART_SIZE);
+        if offset + len > fingerprint.size_bytes {
+            // A truncated part has no digest. Process any other complete part independently.
+            continue;
+        }
+        file.seek(SeekFrom::Start(offset)).with_context(|| {
+            format!("failed to seek to ED2K part {index} in {}", path.display())
+        })?;
+        if let Some((part, _)) =
+            read_rehash_part(&mut file, path, expected_size, index, &mut read_payload)?
+        {
+            digests.insert(index, part);
+        }
+    }
+    validate_rehash_payload(&file, path, &fingerprint)?;
+    Ok(digests)
+}
+
+fn read_rehash_part(
+    file: &mut File,
+    path: &Path,
+    expected_size: u64,
+    index: u32,
+    mut read_payload: impl FnMut(&mut File, &mut [u8]) -> std::io::Result<()>,
+) -> Result<Option<(PartDigests, Vec<u8>)>> {
+    let spec = aich_part_spec(expected_size, index);
+    let part_len = (expected_size - u64::from(index) * ED2K_PART_SIZE).min(ED2K_PART_SIZE);
+    let mut remaining = part_len;
+    let mut md4 = Md4::new();
+    let mut buffer = [0u8; 184_320];
+    let mut leaves = Vec::new();
+    while remaining > 0 {
+        let len = usize::try_from(remaining.min(buffer.len() as u64))?;
+        let block = &mut buffer[..len];
+        match read_payload(file, block) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read ED2K payload {}", path.display()));
+            }
+        }
+        md4.update(&*block);
+        leaves.extend_from_slice(&sha1::Sha1::digest(block));
+        remaining -= len as u64;
+    }
+    let (block_hashes, _) = leaves.as_chunks::<20>();
+    let aich = build_aich_block_tree_root(part_len, spec.is_left_branch, block_hashes, 0)?;
+    Ok(Some((
+        PartDigests {
+            md4: md4.finalize().into(),
+            aich,
+        },
+        leaves,
+    )))
+}
+
+fn open_rehash_payload(path: &Path) -> Result<(File, NativeFileFingerprint)> {
+    let metadata = path
+        .symlink_metadata()
+        .with_context(|| format!("failed to inspect ED2K payload {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.file_type().is_file(),
+        "ED2K payload {} is not a regular file",
+        path.display()
+    );
+    let file = File::open(path)
+        .with_context(|| format!("failed to open ED2K payload {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to inspect opened ED2K payload {}", path.display()))?;
+    let fingerprint = super::ingest::native_file_fingerprint_from_handle(&file, &metadata)
+        .with_context(|| format!("failed to identify opened ED2K payload {}", path.display()))?;
+    let path_fingerprint = super::ingest::native_file_fingerprint(path)
+        .with_context(|| format!("failed to identify ED2K payload path {}", path.display()))?;
+    anyhow::ensure!(
+        fingerprint == path_fingerprint,
+        "ED2K payload {} changed identity while opening for rehash",
+        path.display()
+    );
+    Ok((file, fingerprint))
+}
+
+fn validate_rehash_payload(
+    file: &File,
+    path: &Path,
+    pre_hash_fingerprint: &NativeFileFingerprint,
+) -> Result<NativeFileFingerprint> {
+    let post_hash_metadata = file.metadata().with_context(|| {
+        format!(
+            "failed to re-inspect opened ED2K payload {}",
+            path.display()
+        )
+    })?;
+    let post_hash_fingerprint =
+        super::ingest::native_file_fingerprint_from_handle(file, &post_hash_metadata)
+            .with_context(|| {
+                format!(
+                    "failed to re-identify opened ED2K payload {}",
+                    path.display()
+                )
+            })?;
+    let current_path_metadata = path
+        .symlink_metadata()
+        .with_context(|| format!("failed to re-inspect ED2K payload {}", path.display()))?;
+    anyhow::ensure!(
+        current_path_metadata.file_type().is_file(),
+        "ED2K payload {} changed filesystem type during rehash",
+        path.display()
+    );
+    let current_path_fingerprint = super::ingest::native_file_fingerprint(path)
+        .with_context(|| format!("failed to re-identify ED2K payload path {}", path.display()))?;
+    anyhow::ensure!(
+        *pre_hash_fingerprint == post_hash_fingerprint,
+        "ED2K payload {} changed while rehash was running",
+        path.display()
+    );
+    anyhow::ensure!(
+        post_hash_fingerprint == current_path_fingerprint,
+        "ED2K payload {} changed path identity during rehash",
+        path.display()
+    );
+    Ok(post_hash_fingerprint)
 }
 
 #[cfg(test)]
@@ -649,6 +727,45 @@ mod tests {
         assert_eq!(rehash.file_hash, Some(expected_md4.0));
         assert_eq!(rehash.recovery.unwrap().root, expected_aich.master_hash);
         assert_eq!(bytes_read, size);
+    }
+
+    #[test]
+    fn partial_rehash_reads_only_selected_ranges_and_skips_a_truncated_part() {
+        let root = unique_test_dir("ed2k-partial-rehash-read-count");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("sample.bin");
+        let tail_offset = 3 * ED2K_PART_SIZE;
+        let size = tail_offset + 17;
+        assert!(
+            compute_partial_rehash(&path, size, std::iter::empty(), File::read_exact)
+                .unwrap()
+                .is_empty()
+        );
+
+        let payload = File::create(&path).unwrap();
+        payload.set_len(size).unwrap();
+        for (actual_len, has_tail) in [(size, true), (size - 1, false)] {
+            payload.set_len(actual_len).unwrap();
+            let mut bytes_read = 0;
+            let parts = compute_partial_rehash(&path, size, [3, 0].into_iter(), |file, bytes| {
+                let offset = file.stream_position()?;
+                let end = offset + bytes.len() as u64;
+                assert!(end <= ED2K_PART_SIZE || (offset >= tail_offset && end <= size));
+                file.read_exact(bytes)?;
+                bytes_read += bytes.len() as u64;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(parts.len(), if has_tail { 2 } else { 1 });
+            assert!(parts.contains_key(&0));
+            assert_eq!(
+                parts.get(&3).map(|part| part.md4),
+                has_tail.then(|| Md4::digest([0u8; 17]).into())
+            );
+            assert_eq!(bytes_read, ED2K_PART_SIZE + if has_tail { 17 } else { 0 });
+        }
+        drop(payload);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
