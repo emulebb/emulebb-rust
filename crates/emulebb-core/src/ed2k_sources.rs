@@ -562,6 +562,28 @@ pub(crate) fn kad_source_result_to_ed2k_found_source(
     })
 }
 
+fn admit_kad_download_source(sources: &mut Vec<Ed2kFoundSource>, result: SourceResult) {
+    let source_type = result.source_type;
+    let Some(source) = kad_source_result_to_ed2k_found_source(result) else {
+        return;
+    };
+    let actionable = match source_type {
+        1 | 4 => source.is_direct_dialable() && !source.ip.is_unspecified(),
+        3 | 5 => {
+            source.has_kad_buddy_reask_target()
+                || crate::kad_callback_initiator::kad_callback_key(&source).is_some()
+        }
+        6 => source.is_direct_callback_source() && source.user_hash.is_some(),
+        _ => false,
+    };
+    // WHY: route deduplication and enrichment require a usable observation.
+    // Merging partial or anonymous crypt-required reports can hide a later
+    // usable report or combine unrelated fields into a route never reported.
+    if actionable {
+        merge_download_sources(sources, vec![source]);
+    }
+}
+
 pub(crate) async fn collect_kad_download_size(
     dht: &DhtNode,
     query: &str,
@@ -692,12 +714,7 @@ pub(crate) async fn collect_kad_ed2k_sources(
             };
             match tokio::time::timeout(wait, stream.next()).await {
                 Ok(Some(result)) => {
-                    merge_download_sources(
-                        &mut sources,
-                        kad_source_result_to_ed2k_found_source(result)
-                            .into_iter()
-                            .collect(),
-                    );
+                    admit_kad_download_source(&mut sources, result);
                     if sources.len() >= ED2K_DOWNLOAD_KAD_SOURCE_CAP {
                         cancel.cancel();
                         tracing::debug!(

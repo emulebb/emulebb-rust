@@ -10,11 +10,11 @@ use emulebb_kad_dht::SourceResult;
 use emulebb_kad_proto::Ed2kHash;
 
 use super::{
-    ED2K_DIRECT_CALLBACK_COOLDOWN, ED2K_SERVER_CALLBACK_COOLDOWN,
+    ED2K_DIRECT_CALLBACK_COOLDOWN, ED2K_SERVER_CALLBACK_COOLDOWN, admit_kad_download_source,
     cancel_ed2k_direct_callback_request, cancel_ed2k_server_callback_request,
     claim_ed2k_direct_callback_request, claim_ed2k_server_callback_request,
     commit_ed2k_direct_callback_request, commit_ed2k_server_callback_request,
-    configured_server_attempts, ed2k_server_callback_permitted,
+    configured_server_attempts, direct_download_candidate_sources, ed2k_server_callback_permitted,
     global_udp_source_batch_server_attempts, kad_source_result_to_ed2k_found_source,
     merge_download_sources,
 };
@@ -94,6 +94,69 @@ fn kad_source_route_types_exclude_missing_and_reserved_values() {
         assert!(!source.is_direct_dialable(), "type {source_type}");
         assert!(source.has_kad_buddy_reask_target(), "type {source_type}");
     }
+}
+
+#[test]
+fn active_kad_source_selection_admits_usable_same_endpoint_observation_in_both_orders() {
+    let usable = kad_source(4672);
+    let mut independent = usable.clone();
+    independent.ip = Ipv4Addr::new(198, 51, 100, 45);
+    let mut unsupported = usable.clone();
+    unsupported.source_type = 2;
+    let mut crypt_required_without_identity = usable.clone();
+    crypt_required_without_identity.obfuscation_options = Some(0x07);
+    crypt_required_without_identity.source_id = Ed2kHash::from_bytes([0; 16]);
+
+    for unusable in [&unsupported, &crypt_required_without_identity] {
+        for observations in [
+            [unusable, &usable, &independent],
+            [&usable, unusable, &independent],
+        ] {
+            let mut sources = Vec::new();
+            for result in observations {
+                admit_kad_download_source(&mut sources, result.clone());
+            }
+            let candidates = direct_download_candidate_sources(&sources, &Default::default());
+            assert_eq!(candidates, sources);
+            assert_eq!(candidates.len(), 2);
+            assert_eq!(candidates[0].ip, usable.ip);
+            assert_eq!(candidates[0].user_hash, Some(usable.source_id.0));
+            assert_eq!(
+                candidates[0].obfuscation_options,
+                usable.obfuscation_options
+            );
+            assert_eq!(candidates[1].ip, independent.ip);
+        }
+    }
+
+    let mut sources = Vec::new();
+    admit_kad_download_source(&mut sources, unsupported);
+    admit_kad_download_source(&mut sources, crypt_required_without_identity);
+    assert!(sources.is_empty());
+}
+
+#[test]
+fn active_kad_source_selection_preserves_buddy_and_direct_udp_callback_routes() {
+    let buddy_reask = anonymous_kad_buddy_source(4672);
+    let mut findsource = buddy_reask.clone();
+    findsource.source_id = Ed2kHash::from_bytes([0x53; 16]);
+    findsource.buddy_ip = None;
+    findsource.buddy_port = 0;
+    let mut direct_callback = kad_source(4672);
+    direct_callback.source_type = 6;
+    direct_callback.obfuscation_options = Some(0x0b);
+    let mut anonymous_callback = direct_callback.clone();
+    anonymous_callback.source_id = Ed2kHash::from_bytes([0; 16]);
+
+    let mut sources = Vec::new();
+    for source in [anonymous_callback, buddy_reask, findsource, direct_callback] {
+        admit_kad_download_source(&mut sources, source);
+    }
+    assert_eq!(sources.len(), 3);
+    assert!(sources[0].has_kad_buddy_reask_target());
+    assert!(crate::kad_callback_initiator::kad_callback_key(&sources[1]).is_some());
+    assert!(sources[1].buddy_endpoint.is_none());
+    assert!(sources[2].is_direct_callback_source());
 }
 
 #[test]

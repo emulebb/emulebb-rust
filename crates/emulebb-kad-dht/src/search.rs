@@ -10,7 +10,7 @@ use emulebb_kad_proto::{
     Ed2kHash, NodeId, SearchKeyReq, SearchSourceReq, matches_restrictive_keyword_payload,
 };
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -40,6 +40,7 @@ pub struct KadSearchCompletion {
     pub phase2_attempted_count: usize,
     pub phase2_sent_count: usize,
     pub raw_result_count: usize,
+    /// For source searches, the number of decoded observations forwarded to the caller.
     pub accepted_result_count: usize,
     pub elapsed: Duration,
 }
@@ -265,7 +266,7 @@ pub(crate) fn search_sources_by_request(
 
     tokio::spawn(async move {
         let _permit = permit;
-        let (raw_tx, mut raw_rx) =
+        let (raw_tx, raw_rx) =
             mpsc::channel::<SearchResultObservation>(SEARCH_RESULT_STREAM_BUFFER);
         let config = TraversalConfig {
             target,
@@ -284,47 +285,58 @@ pub(crate) fn search_sources_by_request(
 
         let traversal = tokio::spawn(async move { run_traversal(&rpc, initial, config).await });
 
-        let mut seen_sources = HashSet::<(Ipv4Addr, u16, u16)>::new();
-        let mut raw_result_count = 0usize;
-        loop {
-            let next = tokio::select! {
-                _ = cancel.cancelled() => break,
-                next = raw_rx.recv() => next,
-            };
-            let Some(observation) = next else {
-                break;
-            };
-            raw_result_count += 1;
-            if seen_sources.len() >= result_cap {
-                break;
-            }
-
-            let Some(source) = map_source_search_result(
-                requested_file_hash,
-                observation.entry_id,
-                observation.tags,
-            ) else {
-                continue;
-            };
-            let source_key = (source.ip, source.tcp_port, source.udp_port);
-            if !seen_sources.insert(source_key) {
-                continue;
-            }
-            if tx.send(source).await.is_err() {
-                break;
-            }
-        }
-
-        drop(raw_rx);
+        let (raw_result_count, accepted_result_count) =
+            forward_source_observations(raw_rx, &tx, requested_file_hash, result_cap, &cancel)
+                .await;
         if let Ok(traversal) = traversal.await {
             let _ = completion_tx.send(completion_from_traversal(
                 traversal,
                 raw_result_count,
-                seen_sources.len(),
+                accepted_result_count,
             ));
         }
     });
     KadSearchStream::new(rx, completion_rx)
+}
+
+async fn forward_source_observations(
+    mut observations: mpsc::Receiver<SearchResultObservation>,
+    results: &mpsc::Sender<SourceResult>,
+    file_hash: Ed2kHash,
+    observation_cap: usize,
+    cancel: &CancellationToken,
+) -> (usize, usize) {
+    // WHY: route usability depends on the consumer. An observation for an
+    // unusable route must never reserve its endpoint against a later usable
+    // report. Bound all inspected entries, including duplicates and parse failures.
+    let mut raw_count = 0;
+    let mut forwarded_count = 0;
+    while raw_count < observation_cap {
+        let observation = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            observation = observations.recv() => observation,
+        };
+        let Some(observation) = observation else {
+            break;
+        };
+        raw_count += 1;
+        let Some(result) =
+            map_source_search_result(file_hash, observation.entry_id, observation.tags)
+        else {
+            continue;
+        };
+        let sent = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            sent = results.send(result) => sent,
+        };
+        if sent.is_err() {
+            break;
+        }
+        forwarded_count += 1;
+    }
+    (raw_count, forwarded_count)
 }
 
 /// Run a notes search.
@@ -618,6 +630,60 @@ mod tests {
         assert_eq!(source.ip, std::net::Ipv4Addr::new(127, 0, 0, 1));
         assert_eq!(source.tcp_port, 42062);
         assert_eq!(source.udp_port, 42072);
+    }
+
+    #[tokio::test]
+    async fn source_search_forwards_same_endpoint_observations_within_exact_raw_cap() {
+        let file_hash = Ed2kHash::from_bytes([0x44; 16]);
+        let observation = |source_type, ip, entry| SearchResultObservation {
+            entry_id: Ed2kHash::from_bytes([entry; 16]),
+            tags: vec![
+                Tag::new_short(tag_name::SOURCEIP, TagValue::U32(ip)),
+                Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(4662)),
+                Tag::new_short(tag_name::SOURCEUPORT, TagValue::U16(4672)),
+                Tag::new_short(tag_name::SOURCETYPE, TagValue::U8(source_type)),
+            ],
+            responder_addr: "192.0.2.10:4665".parse().unwrap(),
+            responder_version: 9,
+        };
+        let unsupported = observation(2, 0xc633642c, 0x51);
+        let usable = observation(1, 0xc633642c, 0x52);
+        let independent = observation(1, 0xc633642d, 0x53);
+        let mut malformed = independent.clone();
+        malformed.tags.clear();
+
+        for (first, second) in [(&unsupported, &usable), (&usable, &unsupported)] {
+            for cap in [0, 4] {
+                let (input, rx) = mpsc::channel(5);
+                for observation in [&malformed, first, second, &independent, &usable] {
+                    input.try_send(observation.clone()).unwrap();
+                }
+                drop(input);
+                let (output, mut results) = mpsc::channel(5);
+                let counts = forward_source_observations(
+                    rx,
+                    &output,
+                    file_hash,
+                    cap,
+                    &CancellationToken::new(),
+                )
+                .await;
+                drop(output);
+                if cap == 0 {
+                    assert_eq!(counts, (0, 0));
+                    assert!(results.recv().await.is_none());
+                    continue;
+                }
+
+                assert_eq!(counts, (4, 3));
+                for expected in [first, second, &independent] {
+                    let forwarded = results.recv().await.unwrap();
+                    assert_eq!(forwarded.file_hash, file_hash);
+                    assert_eq!(forwarded.source_id, expected.entry_id);
+                }
+                assert!(results.recv().await.is_none());
+            }
+        }
     }
 
     fn restrictive_string_payload(value: &str) -> Vec<u8> {

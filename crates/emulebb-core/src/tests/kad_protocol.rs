@@ -942,6 +942,118 @@ fn kad_req_masks_type_to_low_five_bits_and_rejects_zero() {
     assert_eq!(kad_req_masked_count(0x1F), Some(0x1F));
 }
 
+#[tokio::test]
+async fn kad_routing_reply_withholds_grade_three_until_validated_hello() {
+    use emulebb_kad_proto::{Req, constants::KADEMLIA_FIND_NODE};
+
+    let root = unique_runtime_dir("kad-routing-reply");
+    let config = KadLocalStoreConfig::default();
+    let network = test_network_config_with_store(&root, config, SnoopQueueConfig::default());
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let own_id = NodeId::from_bytes([0x10; 16]);
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some(bind_addr),
+        node_id: own_id,
+        obfuscation_enabled: false,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    let dht_addr = dht.bind_addr().unwrap();
+    let mut inbound = dht.subscribe_packets();
+    let dht_task = dht.start();
+    let reachability = core.ed2k_reachability_authority.begin_runtime();
+    let runtime = KadLocalStoreRuntime {
+        dht,
+        local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
+        publish_cache_checkpoint: Arc::default(),
+        snoop_queue: None,
+        ed2k_listener: Arc::new(TcpListener::bind(bind_addr).await.unwrap()),
+        server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
+        kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
+        reachability: core.ed2k_reachability.clone(),
+        reachability_writer: reachability.writer(),
+        kad_buddy: Arc::new(Mutex::new(KadBuddyState::new())),
+        buddy_registry: BuddySocketRegistry::new(),
+        buddy_link_cancel: Arc::new(std::sync::Mutex::new(None)),
+        buddy_manager_wake: Arc::new(tokio::sync::Notify::new()),
+        transfer_runtime: Arc::clone(&core.ed2k_transfers),
+        callback_sessions: ed2k_callback_session_channel().0,
+        reask_handle: Arc::clone(&core.ed2k_reask_handle),
+        network,
+    };
+    let contact = ContactEntry {
+        node_id: NodeId::from_bytes([0x20; 16]),
+        ip: u32::from_be_bytes([192, 0, 2, 20]),
+        udp_port: 4672,
+        tcp_port: 4662,
+        version: KAD_VERSION,
+    };
+    let contact_addr = SocketAddr::from((Ipv4Addr::from(contact.ip), contact.udp_port));
+    let refresh_contact = async || {
+        runtime
+            .dht
+            .add_contact_from_hello(
+                KadReplyTarget::plaintext(contact_addr),
+                contact.node_id,
+                contact.tcp_port,
+                contact.version,
+                &[],
+                true,
+            )
+            .await
+    };
+    let peer = UdpSocket::bind(bind_addr).await.unwrap();
+    let request = KadPacket::Req(Req {
+        count: KADEMLIA_FIND_NODE,
+        target: contact.node_id,
+        recipient_id: own_id,
+    })
+    .encode()
+    .unwrap();
+    let mut request_contacts = async || {
+        peer.send_to(&request, dht_addr).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+            .await
+            .expect("expected a Kad routing request")
+            .unwrap();
+        handle_kad_local_store_packet(&runtime, received, &mut JoinSet::new())
+            .await
+            .unwrap();
+        let KadPacket::Res(response) = receive_kad_response(&peer, dht_addr).await else {
+            panic!("expected a Kad routing reply");
+        };
+        assert_eq!(response.target, contact.node_id);
+        response.contacts
+    };
+
+    let inserted = refresh_contact().await;
+    assert!(matches!(inserted.mutation, HelloRoutingMutation::Inserted));
+    assert!(inserted.contact_verified);
+    assert_eq!(runtime.dht.routing_contacts().await[0].probe_type, 2);
+    assert_eq!(
+        request_contacts().await.as_slice(),
+        std::slice::from_ref(&contact)
+    );
+
+    assert_eq!(
+        runtime
+            .dht
+            .routing_advance_checking_type(&contact.node_id)
+            .await,
+        Some(3)
+    );
+    assert!(runtime.dht.routing_contacts().await[0].verified);
+    assert!(request_contacts().await.is_empty());
+
+    let updated = refresh_contact().await;
+    assert!(matches!(updated.mutation, HelloRoutingMutation::Updated));
+    assert!(updated.contact_verified);
+    assert_eq!(request_contacts().await, [contact]);
+    dht_task.abort();
+}
+
 #[test]
 fn hello_res_ack_requested_only_for_typed_mutations_and_unverified_key() {
     use emulebb_kad_dht::HelloRoutingUnchangedReason;

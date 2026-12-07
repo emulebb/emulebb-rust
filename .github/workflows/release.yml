@@ -1579,18 +1579,18 @@ jobs:
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
 
-  optional-gluetun-controlled:
+  gluetun-controlled:
     name: Exercise the controlled Gluetun tunnel on both native CPUs
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@50ea9067cdac005afdb09fa3f37c351750024078
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@23212be17e492b5672384526bc7c7e04fbba4caf
     permissions:
       contents: read
       actions: read
     with:
       distribution: gluetun
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 50ea9067cdac005afdb09fa3f37c351750024078
+      builder_ref: 23212be17e492b5672384526bc7c7e04fbba4caf
       harness_ref: 663911f71cc834a22266b8fbe7bfafd1670e0c22
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -1614,11 +1614,12 @@ jobs:
 
   seal-distributions:
     name: Seal base candidate and qualified optional packages
-    needs: [prepare, assemble-candidate, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop]
-    # An individual optional job may fail after other lanes have retained proof.
+    needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop]
+    # The daemon recovery fix ships in every Nightly. Optional bundle lanes qualify independently.
     if: >-
       ${{ !cancelled() && needs.prepare.result == 'success' &&
           needs.assemble-candidate.result == 'success' &&
+          needs.gluetun-controlled.result == 'success' &&
           (inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15

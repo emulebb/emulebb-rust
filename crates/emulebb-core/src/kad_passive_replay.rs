@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashSet,
-    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -12,7 +11,7 @@ use std::{
 };
 
 use anyhow::Result;
-use emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime;
+use emulebb_ed2k::{ed2k_server::Ed2kFoundSource, ed2k_transfer::Ed2kTransferRuntime};
 use emulebb_index::{
     FileIndex, IndexedFile, ScheduledSnoopRequest, SnoopQueue, SnoopQueueFamilyCounts,
 };
@@ -23,10 +22,10 @@ use emulebb_kad_dht::{
 use emulebb_kad_proto::{Ed2kHash, SearchKeyReq, SearchNotesReq, SearchSourceReq};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
-use tokio_stream::StreamExt;
+use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::kad_source_result_to_ed2k_found_source;
+use crate::{kad_source_result_to_ed2k_found_source, merge_download_sources};
 
 const PASSIVE_GENERAL_CRAWL_SECS: u64 = 45;
 const PASSIVE_SOURCE_CRAWL_SECS: u64 = 15;
@@ -145,13 +144,13 @@ async fn run_selected_passive_replay(
             };
             let logical_key = selected.logical_key;
             let token = attempts.selected_token(selected.request.target.0);
-            let source_results =
+            let source_routes =
                 run_passive_source_replay(dht, selected.request, source_stop_after_results).await;
-            if let Some(source_results) = source_results {
+            if let Some(source_routes) = source_routes {
                 if let Some(token) = token {
-                    remember_passive_source_results(transfer_runtime, token, &source_results).await;
+                    remember_passive_source_results(transfer_runtime, token, &source_routes).await;
                 }
-                Some((logical_key, source_results.len()))
+                Some((logical_key, source_routes.len()))
             } else {
                 None
             }
@@ -231,9 +230,9 @@ async fn run_passive_source_replay(
     dht: &DhtNode,
     request: SearchSourceReq,
     source_stop_after_results: usize,
-) -> Option<Vec<SourceResult>> {
+) -> Option<Vec<Ed2kFoundSource>> {
     let cancel = CancellationToken::new();
-    let mut stream = match dht
+    let stream = match dht
         .search_source_request_with_cancel_and_class(
             request.clone(),
             cancel.clone(),
@@ -251,52 +250,57 @@ async fn run_passive_source_replay(
             return None;
         }
     };
-    let mut seen_sources = HashSet::new();
-    let mut results = Vec::new();
-    while let Some(result) = stream.next().await {
-        let source_key = (result.ip, result.tcp_port, result.udp_port);
-        if !seen_sources.insert(source_key) {
-            continue;
-        }
-        results.push(result);
-        if results.len() >= source_stop_after_results {
-            cancel.cancel();
-            break;
-        }
-    }
+    let (observation_count, routes) =
+        collect_passive_source_routes(stream, source_stop_after_results).await;
+    cancel.cancel();
     tracing::debug!(
         target = %request.target,
         start_position = request.start_position,
         size = request.size,
-        result_count = results.len(),
+        observation_count,
+        route_count = routes.len(),
         "completed Kad passive source replay"
     );
-    Some(results)
+    Some(routes)
+}
+
+pub(crate) async fn collect_passive_source_routes(
+    stream: impl Stream<Item = SourceResult> + Unpin,
+    observation_cap: usize,
+) -> (usize, Vec<Ed2kFoundSource>) {
+    // WHY: the replay limit covers all observations, while only dialable
+    // observations can reserve an endpoint in the durable source list.
+    let mut stream = stream.take(observation_cap);
+    let mut observation_count = 0;
+    let mut routes = Vec::new();
+    while let Some(result) = stream.next().await {
+        observation_count += 1;
+        if let Some(route) = kad_source_result_to_ed2k_found_source(result)
+            .filter(|route| route.is_direct_dialable() && !route.ip.is_unspecified())
+        {
+            merge_download_sources(&mut routes, vec![route]);
+        }
+    }
+    (observation_count, routes)
 }
 
 pub(crate) async fn remember_passive_source_results(
     transfer_runtime: &Arc<Ed2kTransferRuntime>,
     token: emulebb_metadata::JobToken,
-    results: &[SourceResult],
+    routes: &[Ed2kFoundSource],
 ) {
-    for result in results {
-        let Some(source) = kad_source_result_to_ed2k_found_source(result.clone()) else {
-            continue;
-        };
-        if !source.is_direct_dialable() {
-            continue;
-        }
+    for source in routes {
         if let Err(error) = transfer_runtime
             .remember_discovered_source(
                 token,
-                &source,
+                source,
                 Some(emulebb_metadata::DownloadDiscoverySource::Kad),
             )
             .await
         {
             tracing::debug!(
-                file_hash = %result.file_hash,
-                source = %SocketAddr::new(IpAddr::V4(result.ip), result.tcp_port),
+                file_hash = %source.file_hash,
+                source = %std::net::SocketAddrV4::new(source.ip, source.tcp_port),
                 "skipping passive Kad source memory: {error:#}"
             );
         }

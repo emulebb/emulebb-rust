@@ -726,20 +726,11 @@ async fn passive_keyword_result_indexes_searchable_file_metadata() {
 }
 
 #[tokio::test]
-async fn passive_kad_source_memory_only_persists_supported_direct_routes() {
+async fn passive_kad_source_memory_persists_usable_same_endpoint_observation_in_both_orders() {
+    use crate::kad_passive_replay::collect_passive_source_routes;
     use emulebb_kad_proto::constants::tag_name;
-    let transfer_root = unique_runtime_dir("emulebb-core-passive-source-memory");
-    let transfer_runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&transfer_root).unwrap());
-    let file_hash = Ed2kHash::from_bytes([0x41; 16]);
-    let token = admit_scheduler_test_job(
-        &transfer_runtime,
-        &transfer_root,
-        file_hash,
-        "passive-source-target.bin".into(),
-        4096,
-    )
-    .await;
 
+    let file_hash = Ed2kHash::from_bytes([0x41; 16]);
     let observation = |last_octet, source_id, source_type: Option<u8>| {
         let mut tags = vec![
             Tag::new_short(
@@ -761,34 +752,91 @@ async fn passive_kad_source_memory_only_persists_supported_direct_routes() {
         assert_eq!(observation.source_type, source_type.unwrap_or_default());
         observation
     };
-    remember_passive_source_results(
-        &transfer_runtime,
-        token,
-        &[
-            observation(22, 0x52, Some(1)),
-            observation(23, 0x53, None),
-            observation(24, 0x54, Some(2)),
-            observation(25, 0x55, Some(7)),
-        ],
-    )
-    .await;
 
-    let source_page = transfer_runtime
-        .download_sources_after(token, 0, 16)
-        .await
-        .unwrap();
-    let sources = &source_page.sources;
-    assert_eq!(sources.len(), 1);
-    assert_eq!(sources[0].source.ip, "198.51.100.22");
-    assert_eq!(sources[0].source.tcp_port, 4662);
-    assert_eq!(
-        sources[0].discovery_source,
-        Some(emulebb_metadata::DownloadDiscoverySource::Kad)
-    );
-    assert_eq!(
-        sources[0].source.user_hash.as_deref(),
-        Some("52525252525252525252525252525252")
-    );
+    let usable = observation(22, 0x52, Some(1));
+    let independent = observation(23, 0x53, Some(4));
+    let missing = observation(22, 0x54, None);
+    let ignored = observation(22, 0x55, Some(2));
+    let reserved = observation(22, 0x56, Some(7));
+    let mut crypt_required_without_identity = observation(22, 0, Some(1));
+    crypt_required_without_identity.obfuscation_options = Some(0x07);
+    let mut buddy = observation(22, 0x57, Some(3));
+    buddy.buddy_id = Some([0x58; 16]);
+    buddy.buddy_ip = Some(Ipv4Addr::new(198, 51, 100, 24));
+    buddy.buddy_port = 4673;
+
+    for (observations, cap, expected) in [
+        (
+            vec![&missing, &usable, &independent],
+            3,
+            vec![&usable, &independent],
+        ),
+        (
+            vec![&usable, &missing, &independent],
+            3,
+            vec![&usable, &independent],
+        ),
+        (
+            vec![&crypt_required_without_identity, &usable, &independent],
+            2,
+            vec![&usable],
+        ),
+        (vec![&usable, &buddy, &independent], 2, vec![&usable]),
+        (vec![&buddy, &usable, &independent], 2, vec![&usable]),
+        (
+            vec![
+                &missing,
+                &ignored,
+                &reserved,
+                &crypt_required_without_identity,
+                &usable,
+            ],
+            4,
+            vec![],
+        ),
+    ] {
+        let transfer_root = unique_runtime_dir("emulebb-core-passive-source-memory");
+        let transfer_runtime =
+            Arc::new(Ed2kTransferRuntime::load_or_create(&transfer_root).unwrap());
+        let token = admit_scheduler_test_job(
+            &transfer_runtime,
+            &transfer_root,
+            file_hash,
+            "passive-source-target.bin".into(),
+            4096,
+        )
+        .await;
+        let (observed, routes) = collect_passive_source_routes(
+            tokio_stream::iter(observations.into_iter().cloned()),
+            cap,
+        )
+        .await;
+        assert_eq!(observed, cap);
+        assert_eq!(routes.len(), expected.len());
+        remember_passive_source_results(&transfer_runtime, token, &routes).await;
+
+        let source_page = transfer_runtime
+            .download_sources_after(token, 0, 16)
+            .await
+            .unwrap();
+        assert_eq!(source_page.sources.len(), expected.len());
+        for expected in expected {
+            let source = source_page
+                .sources
+                .iter()
+                .find(|row| row.source.ip == expected.ip.to_string())
+                .unwrap();
+            assert_eq!(source.source.tcp_port, expected.tcp_port);
+            assert_eq!(
+                source.discovery_source,
+                Some(emulebb_metadata::DownloadDiscoverySource::Kad)
+            );
+            assert_eq!(
+                source.source.user_hash.as_deref(),
+                Some(expected.source_id.to_string().as_str())
+            );
+        }
+    }
 }
 
 pub(crate) async fn admit_scheduler_test_job(
