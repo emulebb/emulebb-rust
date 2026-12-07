@@ -1,4 +1,4 @@
-//! Group shared-directory progress by the storage backing each configured root.
+//! Group shared-directory progress by backing storage.
 //!
 //! On Windows the path is first resolved to its real volume mount point (drive
 //! letter or mounted folder), then the key is the disk number reported by
@@ -6,15 +6,14 @@
 //! physical drive share a group. A multi-extent volume uses its first extent.
 //! Raw FFI mirrors `emulebb-kad-net/src/socket_opts.rs`. Any
 //! Windows resolution failures fall back to a volume-root key. Unix uses the
-//! filesystem device ID as a portable scheduling proxy; separate partitions or
-//! virtual volumes can share underlying hardware. Other platforms use a path-root
-//! proxy. The key is resolved once per configured root, not once per file.
+//! observed filesystem device ID as a portable scheduling proxy; separate
+//! partitions or virtual volumes can share underlying hardware.
 
 use std::path::Path;
 
 /// Stable key for the filesystem volume containing an existing probe directory.
-/// Unlike [`physical_disk_key`], distinct volumes on one physical disk remain
-/// distinct because their free-space pools differ.
+/// Distinct volumes on one physical disk remain distinct because their
+/// free-space pools differ.
 pub(crate) fn volume_key(anchor: &Path) -> String {
     #[cfg(target_os = "android")]
     if let Some(identity) = emulebb_ed2k::disk_space::android_volume_identity(anchor) {
@@ -40,7 +39,7 @@ fn native_volume_key(anchor: &Path) -> String {
     {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(anchor)
-            .map(|metadata| format!("dev:{}", metadata.dev()))
+            .map(|metadata| unix_device_key(metadata.dev()))
             .unwrap_or_else(|_| format!("vol:{}", anchor.display()))
     }
     #[cfg(not(any(windows, unix)))]
@@ -49,21 +48,32 @@ fn native_volume_key(anchor: &Path) -> String {
     }
 }
 
-#[cfg(unix)]
-fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
-    let mut candidate = Some(path);
-    while let Some(current) = candidate {
-        if current.exists() {
-            return Some(current);
-        }
-        candidate = current.parent();
-    }
-    None
+#[cfg(any(unix, test))]
+pub(crate) fn unix_device_key(device_id: u64) -> String {
+    format!("dev:{device_id}")
 }
 
-/// A stable key for reporting hash progress by the backing storage of a root.
-/// Unix identifies the filesystem. Windows uses the primary backing extent.
-pub(crate) fn physical_disk_key(path: &Path) -> String {
+/// Attribute scanned files using the walk's existing metadata on Unix.
+/// Resolve a root key once on other platforms.
+pub(crate) fn scanned_disk_keys(root: &Path) -> impl Fn(&std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = root;
+        // WHY: a recursive walk can cross a real mount without following symlinks.
+        |metadata: &std::fs::Metadata| unix_device_key(metadata.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows marks native folder mounts as symlink-like reparse points.
+        // The walk skips these descendants and can follow an explicit root.
+        let key = physical_disk_key(root);
+        move |_: &std::fs::Metadata| key.clone()
+    }
+}
+
+#[cfg(not(unix))]
+fn physical_disk_key(path: &Path) -> String {
     #[cfg(windows)]
     {
         if let Some(mount_path) = windows_volume_mount_path(path) {
@@ -84,12 +94,6 @@ pub(crate) fn physical_disk_key(path: &Path) -> String {
                 .unwrap_or_else(|| format!("vol:{letter}:")),
             None => "vol:other".to_string(),
         }
-    }
-    #[cfg(unix)]
-    {
-        // WHY: every absolute Unix path starts at `/`. Its first component
-        // cannot distinguish mounted filesystems for independent hash workers.
-        native_volume_key(nearest_existing_ancestor(path).unwrap_or(path))
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -269,6 +273,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[cfg(not(unix))]
     #[test]
     fn key_is_stable_and_non_empty() {
         let p = PathBuf::from("C:\\Windows\\notepad.exe");
@@ -283,15 +288,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unix_grouping_uses_filesystem_identity_for_existing_and_future_paths() {
+    fn unix_scan_grouping_uses_the_observed_metadata_without_reopening_the_path() {
         use std::os::unix::fs::MetadataExt;
         let root = std::env::temp_dir();
-        let expected = format!("dev:{}", std::fs::metadata(&root).unwrap().dev());
-        assert_eq!(physical_disk_key(&root), expected);
+        let metadata = std::fs::metadata(&root).unwrap();
         let future = root
             .join(format!("emulebb-uncreated-{}", uuid::Uuid::new_v4()))
             .join("nested");
-        assert_eq!(physical_disk_key(&future), expected);
+        assert_eq!(
+            scanned_disk_keys(&future)(&metadata),
+            format!("dev:{}", metadata.dev())
+        );
+        assert_eq!(
+            scanned_disk_keys(&root)(&metadata),
+            native_volume_key(&root)
+        );
     }
 
     #[cfg(windows)]

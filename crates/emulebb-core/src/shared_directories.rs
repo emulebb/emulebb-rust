@@ -820,10 +820,7 @@ fn collect_shared_directory_files_with_policy(
     policy: &SharedFileIgnorePolicy,
     strict: bool,
 ) -> Result<usize> {
-    // Resolve the physical disk once per configured root. On a 100k-file
-    // library this avoids 100k volume opens + disk-extent IOCTLs, while every
-    // scanned file still carries the key needed for per-disk progress.
-    let disk_key = physical_disk_key(root);
+    let disk_key = scanned_disk_keys(root);
     // Operator-facing shared-directory boundary: walk the root through the
     // long-path helper so a shared tree deeper than the legacy MAX_PATH (260)
     // limit is still enumerated. The verbatim root flows into every entry path
@@ -879,20 +876,13 @@ fn collect_shared_directory_files_with_policy(
                 skipped_intake_count.set(skipped_intake_count.get() + 1);
                 continue;
             }
-            let path = entry.into_path();
-            let (key, file_size, source_fingerprint) =
-                Ed2kTransferRuntime::scanned_source_identity_from_metadata(&path, &metadata);
+            let file =
+                ScannedSharedFile::from_scan(entry.into_path(), &metadata, disk_key(&metadata));
             anyhow::ensure!(
-                !strict || source_fingerprint.is_some(),
+                !strict || file.source_fingerprint.is_some(),
                 "failed to identify watched-root candidate"
             );
-            output.push(ScannedSharedFile {
-                path,
-                key,
-                disk_key: disk_key.clone(),
-                file_size,
-                source_fingerprint,
-            });
+            output.push(file);
         }
     }
     Ok(skipped_intake_count.get())
@@ -906,7 +896,7 @@ fn collect_initial_publish_candidates(
     output: &mut Vec<ScannedSharedFile>,
     policy: &SharedFileIgnorePolicy,
 ) -> Result<usize> {
-    let disk_key = physical_disk_key(root);
+    let disk_key = scanned_disk_keys(root);
     let root = long_path(root);
     let root = root.as_path();
     let skipped_intake_count = Cell::new(0usize);
@@ -957,16 +947,11 @@ fn collect_initial_publish_candidates(
             skipped_intake_count.set(skipped_intake_count.get() + 1);
             continue;
         }
-        let path = entry.into_path();
-        let (key, file_size, source_fingerprint) =
-            Ed2kTransferRuntime::scanned_source_identity_from_metadata(&path, &metadata);
-        output.push(ScannedSharedFile {
-            path,
-            key,
-            disk_key: disk_key.clone(),
-            file_size,
-            source_fingerprint,
-        });
+        output.push(ScannedSharedFile::from_scan(
+            entry.into_path(),
+            &metadata,
+            disk_key(&metadata),
+        ));
         if output.len().saturating_sub(starting_candidates) >= INITIAL_PUBLISH_CANDIDATE_LIMIT {
             break;
         }
@@ -1291,6 +1276,20 @@ pub(crate) struct ScannedSharedFile {
     source_fingerprint: Option<NativeFileFingerprint>,
 }
 
+impl ScannedSharedFile {
+    fn from_scan(path: PathBuf, metadata: &std::fs::Metadata, disk_key: String) -> Self {
+        let (key, file_size, source_fingerprint) =
+            Ed2kTransferRuntime::scanned_source_identity_from_metadata(&path, metadata);
+        Self {
+            path,
+            key,
+            disk_key,
+            file_size,
+            source_fingerprint,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Core orchestration (kept out of lib.rs to respect its frozen line budget).
 //
@@ -1307,7 +1306,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime;
 use emulebb_metadata::MetadataSharedSourceFailure;
 
-use crate::physical_disk::physical_disk_key;
+use crate::physical_disk::scanned_disk_keys;
 use crate::{EmulebbCore, LocalShare};
 
 #[cfg(test)]

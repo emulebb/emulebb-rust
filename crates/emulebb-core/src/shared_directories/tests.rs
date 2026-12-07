@@ -480,15 +480,39 @@ fn names(mut files: Vec<ScannedSharedFile>) -> Vec<String> {
 
 fn scanned_file(path: &Path) -> ScannedSharedFile {
     let metadata = fs::metadata(path).expect("stat scanned test file");
-    let (key, file_size, source_fingerprint) =
-        Ed2kTransferRuntime::scanned_source_identity_from_metadata(path, &metadata);
-    ScannedSharedFile {
-        path: path.to_path_buf(),
-        key,
-        disk_key: "disk:test".to_string(),
-        file_size,
-        source_fingerprint,
-    }
+    ScannedSharedFile::from_scan(path.to_path_buf(), &metadata, "disk:test".into())
+}
+
+#[tokio::test]
+async fn nested_unix_device_gets_its_own_hash_progress_under_one_root() {
+    use crate::physical_disk::unix_device_key;
+
+    let root = scratch_dir("mixed-scan-devices");
+    let mounted = root.join("mounted");
+    fs::create_dir_all(&mounted).unwrap();
+    let parent_file = root.join("parent.bin");
+    let mounted_file = mounted.join("child.bin");
+    fs::write(&parent_file, b"a").unwrap();
+    fs::write(&mounted_file, b"b").unwrap();
+
+    // Inject the observed device IDs at candidate construction. The fixture
+    // does not need mount capabilities or a second filesystem.
+    let files = [(parent_file, 7), (mounted_file, 9)]
+        .into_iter()
+        .map(|(path, device)| {
+            let metadata = fs::metadata(&path).unwrap();
+            ScannedSharedFile::from_scan(path, &metadata, unix_device_key(device))
+        })
+        .collect();
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let plan = plan_incremental_reload(&core, files).await.unwrap();
+    record_hash_queue(&core, &plan.to_hash);
+    let progress = reload_progress_snapshot(&core);
+    assert_eq!(progress.disk_count, 2);
+    assert_eq!(progress.disks[0].disk_key, "dev:7");
+    assert_eq!(progress.disks[1].disk_key, "dev:9");
+    assert!(progress.disks.iter().all(|disk| disk.planned_count == 1));
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
