@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { RestClient, RestError, type DownloadSummary } from "../../src/api";
+import { RestClient, RestError, type DownloadDetail, type DownloadSummary } from "../../src/api";
 import { DownloadsView, FriendsView } from "../../src/views";
 
 afterEach(() => {
@@ -61,7 +61,11 @@ describe("DownloadsView", () => {
 
   it("browses a remembered direct source without an active transfer session", async () => {
     const client = new RestClient();
-    const download = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped" };
+    const download: DownloadSummary = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped" };
+    const detail: DownloadDetail = {
+      ...download, payloadVerified: false, failure: null,
+      delivery: { path: null, displayPath: null, state: "pending", ownership: "none" },
+    };
     const sources = [
       { id: "7", userName: "Direct source", downloadState: "remembered", port: 4662, lowId: false, viewSharedFiles: false },
       { id: "8", userName: "LowID source", downloadState: "remembered", port: 4662, lowId: true, viewSharedFiles: false },
@@ -70,7 +74,7 @@ describe("DownloadsView", () => {
       data: path.startsWith("downloads?") ? [download] : sources,
       meta: { apiVersion: "v1", nextCursor: null, hasMore: false },
     }));
-    vi.spyOn(client, "get").mockImplementation(async (path) => path === "downloads/1" ? download : {
+    vi.spyOn(client, "get").mockImplementation(async (path) => path === "downloads/1" ? detail : {
       status: "complete", browseId: "7", total: 1, offset: 0,
       files: [{ displayName: "Canary.bin", sizeBytes: 8, fileHash: download.hash, directory: null }],
     });
