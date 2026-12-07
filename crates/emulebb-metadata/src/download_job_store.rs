@@ -47,7 +47,7 @@ const CATEGORY_STORAGE: &str = "SELECT length(CAST(c.name AS BLOB)),c.name,
     LEFT JOIN local_paths t ON t.id=c.temp_path_id
     LEFT JOIN local_paths d ON d.id=c.destination_path_id
     WHERE c.temp_path_id IS NOT NULL OR c.destination_path_id IS NOT NULL
-    ORDER BY c.name COLLATE BINARY";
+    ORDER BY c.id";
 
 pub struct MetadataStorageInventory {
     pub temp: Vec<PathBuf>,
@@ -289,6 +289,9 @@ fn read_category_storage(
             incoming: optional_path_from_row(row, 6, 7)?,
         });
     }
+    // Sort only admitted rows. SQLite's name sort would retain path rows in
+    // a temporary table before the inventory byte limit can stop traversal.
+    result.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     Ok(result)
 }
 
