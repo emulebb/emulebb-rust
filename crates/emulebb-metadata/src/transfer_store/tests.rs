@@ -637,6 +637,105 @@ fn retirement_creation_is_generation_fenced_and_pending_authority_blocks_job_del
 }
 
 #[test]
+fn retirement_reclaims_only_an_unreferenced_target_path_and_keeps_job_outcome() {
+    for target_has_owner in [false, true] {
+        let store = MetadataStore::in_memory().unwrap();
+        let temp = std::env::temp_dir().join("isolated-retirement-paths");
+        let job = completed_download_manifest(&store).token;
+        let storage = store
+            .start_download_job(job, &temp)
+            .unwrap()
+            .unwrap()
+            .storage
+            .unwrap();
+        assert!(store.remove_download_job(job.job_id).unwrap());
+        let journal = store.download_job_retirement(job.job_id).unwrap().unwrap();
+        assert_eq!(journal.source_path.as_ref(), Some(&storage.path));
+        let target = journal.target_path.unwrap();
+        let path_id = |path: &Path| {
+            store
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT id FROM local_paths WHERE platform=?1 AND native_path=?2",
+                    params![
+                        NativePath::platform(),
+                        NativePath::from(path).storage_bytes()
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .unwrap()
+        };
+        let target_id = path_id(&target).unwrap();
+        let category = target_has_owner.then(|| {
+            store
+                .create_category("Other", Some(target.to_str().unwrap()), None, "", &temp)
+                .unwrap()
+        });
+        if !target_has_owner {
+            store
+                .connection()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_retired_path_delete BEFORE DELETE ON local_paths
+                 BEGIN SELECT RAISE(ABORT, 'injected storage metadata failure'); END;",
+                )
+                .unwrap();
+            assert!(store.finalize_transfer_retirement(job.job_id).is_err());
+            let pending = store.download_job_retirement(job.job_id).unwrap().unwrap();
+            assert_eq!(pending.target_path.as_ref(), Some(&target));
+            assert_eq!(path_id(&target), Some(target_id));
+            store
+                .connection()
+                .unwrap()
+                .execute_batch("DROP TRIGGER fail_retired_path_delete")
+                .unwrap();
+        }
+
+        assert!(store.finalize_transfer_retirement(job.job_id).unwrap());
+        assert!(!store.finalize_transfer_retirement(job.job_id).unwrap());
+        assert_eq!(path_id(&target), target_has_owner.then_some(target_id));
+        assert!(path_id(&storage.path).is_some());
+        assert!(path_id(&temp).is_some());
+        if !target_has_owner {
+            let other = temp.join("scan-failure.bin");
+            store
+                .upsert_shared_source_failure(&other, 16, None, "fixture")
+                .unwrap();
+            assert_eq!(path_id(&other), Some(target_id));
+            assert!(!store.clear_shared_source_failure(&target).unwrap());
+            assert_eq!(
+                store.shared_source_failures().unwrap()[0].source_path,
+                other
+            );
+        }
+        assert_eq!(
+            store.load_categories().unwrap(),
+            category.into_iter().collect::<Vec<_>>()
+        );
+        let cleanup = store
+            .removed_download_cleanup_snapshot(job.job_id)
+            .unwrap()
+            .unwrap();
+        assert!(store.finalize_removed_download_job(cleanup.token).unwrap());
+        assert!(store.download_job(job.job_id).unwrap().is_none());
+        assert_eq!(
+            store
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT outcome FROM download_job_outcomes WHERE job_id=?1",
+                    [job.job_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "cancelled"
+        );
+    }
+}
+
+#[test]
 fn publication_collapses_history_and_preserves_current_partial_claim_size() {
     let mut store = MetadataStore::in_memory().unwrap();
     for _ in 0..2 {

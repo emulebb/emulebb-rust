@@ -748,13 +748,14 @@ impl super::MetadataStore {
     }
 
     pub fn clear_shared_source_failure(&self, source_path: &Path) -> Result<bool> {
+        let native = NativePath::from(source_path);
         let conn = self.connection()?;
-        let Some(path_id) = local_path_id(&conn, source_path)? else {
-            return Ok(false);
-        };
+        // Resolve the native path in the deleting statement. Another handle
+        // may reclaim an unowned path row and reuse its integer ID.
         let deleted = conn.execute(
-            "DELETE FROM shared_file_scan_failures WHERE path_id = ?1",
-            params![path_id],
+            "DELETE FROM shared_file_scan_failures WHERE path_id = (
+                SELECT id FROM local_paths WHERE platform=?1 AND native_path=?2)",
+            params![NativePath::platform(), native.storage_bytes()],
         )?;
         Ok(deleted != 0)
     }
@@ -1513,15 +1514,35 @@ impl super::MetadataStore {
     pub fn finalize_transfer_retirement(&self, id: JobId) -> Result<bool> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let pending: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM download_retirements r JOIN download_jobs j ON j.id=r.job_id
-            WHERE r.job_id=?1 AND (j.finalized_at_s IS NOT NULL OR j.removed_at_s IS NOT NULL))",[id],|row| row.get(0))?;
-        if !pending {
+        let target_path_id = tx
+            .query_row(
+                "SELECT r.target_path_id FROM download_retirements r JOIN download_jobs j ON j.id=r.job_id
+                 WHERE r.job_id=?1 AND (j.finalized_at_s IS NOT NULL OR j.removed_at_s IS NOT NULL)",
+                [id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+        let Some(target_path_id) = target_path_id else {
             return Ok(false);
-        }
+        };
         // Output journals retain the compact owner row independently. They do
         // not require large internal piece/source/hash children after safe cleanup.
         retire_job_children(&tx, id)?;
         tx.execute("DELETE FROM download_retirements WHERE job_id=?1", [id])?;
+        if let Some(path_id) = target_path_id {
+            // WHY: each journal creates a new random target. Reclaim its path only
+            // after settlement, and retain it if a real path owner also references it.
+            match tx.execute(
+                "DELETE FROM local_paths WHERE id=?1 AND NOT EXISTS(
+                    SELECT 1 FROM temp.session_verified_local_paths WHERE path_id=?1)",
+                [path_id],
+            ) {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         tx.execute(
             "UPDATE download_jobs SET internal_storage_retired=1,updated_at_s=?2 WHERE id=?1",
             params![id, crate::store::unix_s()],
@@ -2556,21 +2577,6 @@ fn optional_local_path_id(
     path.filter(|path| !path.as_os_str().is_empty())
         .map(|path| upsert_local_path(tx, path))
         .transpose()
-}
-
-fn local_path_id(conn: &rusqlite::Connection, path: &Path) -> Result<Option<i64>> {
-    let native_path = NativePath::from(path);
-    conn.query_row(
-        r#"
-        SELECT id
-        FROM local_paths
-        WHERE platform = ?1 AND native_path = ?2
-        "#,
-        params![NativePath::platform(), native_path.storage_bytes()],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(Into::into)
 }
 
 fn delivery_state_to_sql(state: MetadataTransferDeliveryState) -> &'static str {
