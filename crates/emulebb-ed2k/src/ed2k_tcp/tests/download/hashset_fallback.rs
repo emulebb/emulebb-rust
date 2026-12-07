@@ -2,13 +2,24 @@ use super::*;
 
 #[tokio::test]
 async fn large_file_download_falls_back_to_upload_request_when_hashset_stalls() {
-    let root = unique_test_dir("ed2k-large-file-hashset-stall-fallback");
+    run_hashset_stall_case(ED2K_PART_SIZE + 32_768).await;
+}
+
+#[tokio::test]
+async fn exact_part_size_download_falls_back_to_upload_request_when_hashset_stalls() {
+    run_hashset_stall_case(ED2K_PART_SIZE).await;
+}
+
+async fn run_hashset_stall_case(file_size: u64) {
+    let root = unique_test_dir("ed2k-hashset-stall-fallback");
     let transfer_runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
-    let payload = vec![0x5A; (ED2K_PART_SIZE as usize) + 32_768];
-    let md4_hashset = payload
-        .chunks(ED2K_PART_SIZE as usize)
-        .map(|chunk| Md4::digest(chunk).into())
-        .collect::<Vec<[u8; 16]>>();
+    let payload = vec![0x5A; file_size as usize];
+    let (first_part, remainder) = payload.split_at(ED2K_PART_SIZE as usize);
+    let md4_hashset: [[u8; 16]; 2] = [
+        Md4::digest(first_part).into(),
+        Md4::digest(remainder).into(),
+    ];
+    let needs_file_status = file_size > ED2K_PART_SIZE;
     let file_hash = emulebb_kad_proto::Ed2kHash::from_bytes(
         Md4::digest(md4_hashset.iter().flatten().copied().collect::<Vec<u8>>()).into(),
     );
@@ -61,15 +72,15 @@ async fn large_file_download_falls_back_to_upload_request_when_hashset_stalls() 
             startup_request[5],
             &startup_request[6..],
             &file_hash,
-            payload_for_server.len() as u64,
-            true,
+            file_size,
+            needs_file_status,
         );
 
         let startup_answer = encode_startup_multipacket_ext2_answer(
             &file_hash,
-            payload_for_server.len() as u64,
+            file_size,
             "captured.epub",
-            true,
+            needs_file_status,
         );
         stream.write_all(&startup_answer).await.unwrap();
 
