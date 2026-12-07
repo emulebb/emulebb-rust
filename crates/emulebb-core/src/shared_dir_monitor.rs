@@ -22,9 +22,9 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
 
-use crate::shared_directories::load_shared_file_ignore_policy;
+use crate::shared_directories::{WatchRejoin, load_shared_file_ignore_policy};
 use crate::shared_file_api::SharePathIgnored;
-use emulebb_metadata::MetadataSharedDirectoryRoot;
+use emulebb_metadata::{MetadataSharedDirectoryRoot, MetadataStore};
 
 /// Coalescing window for a bounded raw-event batch. Verified source ingestion
 /// remains responsible for detecting writes that continue during hashing.
@@ -931,6 +931,12 @@ pub(crate) enum RootIoRequest {
         tokio::sync::OwnedMutexGuard<()>,
     ),
     Inspect(Vec<MetadataSharedDirectoryRoot>),
+    Availability {
+        roots: Vec<MetadataSharedDirectoryRoot>,
+        metadata: MetadataStore,
+        epoch: u64,
+        pending: HashSet<PathBuf>,
+    },
     InspectDelivery(
         Vec<MetadataSharedDirectoryRoot>,
         PathBuf,
@@ -944,6 +950,7 @@ pub(crate) enum RootIoResult {
     #[cfg(target_os = "linux")]
     WatchesRefreshed(usize),
     Inspected(Vec<(MetadataSharedDirectoryRoot, bool)>),
+    Availability(RootAvailabilityObservation),
     Canonical(Vec<PathBuf>),
 }
 
@@ -1016,6 +1023,41 @@ pub(crate) async fn run_root_io(
                         .collect(),
                 ))
             }
+            RootIoRequest::Availability {
+                roots,
+                metadata,
+                epoch,
+                pending,
+            } => {
+                let mut observation = RootAvailabilityObservation {
+                    epoch,
+                    roots: HashMap::new(),
+                    watched_rejoins: HashMap::new(),
+                };
+                for root in crate::shared_directories::consolidate_shared_directory_roots(roots) {
+                    let native = long_path(&root.path);
+                    let observed = native.is_dir();
+                    if observed
+                        && root.watch_enabled
+                        && (!root.accessible || pending.contains(&root.path))
+                        && let Some(completion) =
+                            metadata.shared_root_scan_completion(&root.path)?
+                        && let Some(directory) =
+                            emulebb_ed2k::ed2k_transfer::native_directory_scan_identity(&native)
+                    {
+                        observation.watched_rejoins.insert(
+                            root.path.clone(),
+                            WatchRejoin {
+                                completion,
+                                directory,
+                                health_epoch: epoch,
+                            },
+                        );
+                    }
+                    observation.roots.insert(root.path, observed);
+                }
+                Ok(RootIoResult::Availability(observation))
+            }
             RootIoRequest::Canonical(paths) => Ok(RootIoResult::Canonical(
                 paths
                     .iter()
@@ -1030,27 +1072,39 @@ pub(crate) async fn run_root_io(
     result.map_err(|_| crate::persistence_owner::PersistenceError::Worker)?
 }
 
-struct RootAvailabilityObservation {
+pub(crate) struct RootAvailabilityObservation {
     epoch: u64,
     roots: HashMap<PathBuf, bool>,
+    watched_rejoins: HashMap<PathBuf, WatchRejoin>,
 }
 
+#[cfg(test)]
 async fn root_availability_snapshot(
     core: &EmulebbCore,
 ) -> anyhow::Result<RootAvailabilityObservation> {
+    root_availability_snapshot_for(core, HashSet::new()).await
+}
+
+async fn root_availability_snapshot_for(
+    core: &EmulebbCore,
+    pending: HashSet<PathBuf>,
+) -> anyhow::Result<RootAvailabilityObservation> {
     let epoch = core.ed2k_transfers.root_observation_epoch().await;
     let roots = crate::shared_directories::root_descriptors(core).await?;
-    let RootIoResult::Inspected(roots) = run_root_io(core, RootIoRequest::Inspect(roots)).await?
+    let RootIoResult::Availability(observation) = run_root_io(
+        core,
+        RootIoRequest::Availability {
+            roots,
+            metadata: core.metadata_store.clone(),
+            epoch,
+            pending,
+        },
+    )
+    .await?
     else {
         unreachable!()
     };
-    Ok(RootAvailabilityObservation {
-        epoch,
-        roots: roots
-            .into_iter()
-            .map(|(root, observed)| (root.path, observed))
-            .collect(),
-    })
+    Ok(observation)
 }
 
 /// Settle a metadata-owning root update before the profile lease is released.
@@ -1095,7 +1149,8 @@ async fn reconcile_root_availability(
     pending_rejoin: &mut HashMap<PathBuf, Option<(i64, i64)>>,
     allow_recovery_scan: bool,
 ) -> anyhow::Result<()> {
-    let observation = root_availability_snapshot(core).await?;
+    let observation =
+        root_availability_snapshot_for(core, pending_rejoin.keys().cloned().collect()).await?;
     apply_root_availability(
         core,
         observation,
@@ -1116,6 +1171,7 @@ async fn apply_root_availability(
     let RootAvailabilityObservation {
         epoch,
         roots: current,
+        watched_rejoins,
     } = observation;
     let changed = current
         .iter()
@@ -1187,7 +1243,6 @@ async fn apply_root_availability(
         }
     }
     next_pending.retain(|path, _| current.get(path) == Some(&true));
-    let recovered = changed.iter().any(|(_, accessible)| *accessible);
     if !core.shared_reload_running.load(Ordering::Acquire) {
         let mut scanned = Vec::new();
         for (path, baseline) in &next_pending {
@@ -1207,11 +1262,33 @@ async fn apply_root_availability(
     {
         return Ok(());
     }
-    if allow_recovery_scan
-        && (recovered
-            || (!next_pending.is_empty() && !core.shared_reload_running.load(Ordering::Acquire)))
-    {
-        core.reload_shared_directories_detached().await?;
+    if allow_recovery_scan {
+        let targeted = core.shared_root_change.coverage.observe_rejoins(
+            next_pending.iter().filter_map(|(path, baseline)| {
+                let mut cut = *watched_rejoins.get(path)?;
+                if Some(cut.completion) != *baseline {
+                    return None;
+                }
+                // The accepted availability batch can advance the epoch when
+                // other missing roots are withdrawn in the same round.
+                cut.health_epoch = publication_epoch;
+                Some(cut)
+            }),
+            tokio::time::Instant::now(),
+        );
+        let needs_full_scan = |path: &Path| {
+            !watched_rejoins
+                .get(path)
+                .is_some_and(|cut| targeted.contains(&cut.completion.0))
+        };
+        if changed
+            .iter()
+            .any(|(path, accessible)| *accessible && needs_full_scan(path))
+            || (!core.shared_reload_running.load(Ordering::Acquire)
+                && next_pending.keys().any(|path| needs_full_scan(path)))
+        {
+            core.reload_shared_directories_detached().await?;
+        }
     }
     *pending_rejoin = next_pending;
     *previous = current;

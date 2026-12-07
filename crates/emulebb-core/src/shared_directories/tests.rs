@@ -28,7 +28,7 @@ async fn watched_root_recovery_reconciles_deletion_and_creation_without_scanning
         .id;
     for (id, path) in [(target_id, &target), (sibling_id, &sibling)] {
         assert!(store.mark_library_root_scan_required(id).unwrap());
-        let receipt = queue_watch_recovery(&core, id, path.clone())
+        let receipt = queue_watch_recovery(&core, id, path.clone(), None)
             .unwrap()
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), receipt)
@@ -60,7 +60,7 @@ async fn watched_root_recovery_reconciles_deletion_and_creation_without_scanning
     let offline = dir.join("offline");
     fs::rename(&target, &offline).unwrap();
     assert!(store.mark_library_root_scan_required(target_id).unwrap());
-    let receipt = queue_watch_recovery(&core, target_id, target.clone())
+    let receipt = queue_watch_recovery(&core, target_id, target.clone(), None)
         .unwrap()
         .unwrap();
     assert!(receipt.await.unwrap().is_err());
@@ -83,11 +83,11 @@ async fn watched_root_recovery_reconciles_deletion_and_creation_without_scanning
     fs::write(sibling.join("unindexed.bin"), b"untouched sibling change").unwrap();
 
     let gate = core.shared_reload_gate.lock().await;
-    let receipt = queue_watch_recovery(&core, target_id, target.clone())
+    let receipt = queue_watch_recovery(&core, target_id, target.clone(), None)
         .unwrap()
         .unwrap();
     assert!(
-        queue_watch_recovery(&core, sibling_id, sibling.clone())
+        queue_watch_recovery(&core, sibling_id, sibling.clone(), None)
             .unwrap()
             .is_none()
     );

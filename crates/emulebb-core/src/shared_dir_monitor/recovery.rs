@@ -1,7 +1,11 @@
 //! Runtime coverage and one scan receipt for the existing root health worker.
 
-use crate::{EmulebbCore, LibraryRootWatchState as State};
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use crate::{EmulebbCore, LibraryRootWatchState as State, shared_directories::WatchRejoin};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+    time::Duration,
+};
 use tokio::{sync::oneshot, time::Instant};
 
 use super::{RootIoRequest, RootIoResult, run_root_io};
@@ -24,6 +28,7 @@ struct RootCoverage {
     state: State,
     failures: u32,
     retry_at: Instant,
+    rejoin: Option<WatchRejoin>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +61,7 @@ impl WatchCoverage {
                         state,
                         failures: 0,
                         retry_at: now + RETRY_DELAY,
+                        rejoin: None,
                     },
                 )
             })
@@ -71,16 +77,47 @@ impl WatchCoverage {
             .map_or(State::Starting, |root| root.state)
     }
 
-    fn next_due(&self, now: Instant) -> Option<RecoveryToken> {
+    pub(super) fn observe_rejoins(
+        &self,
+        cuts: impl IntoIterator<Item = WatchRejoin>,
+        now: Instant,
+    ) -> HashSet<i64> {
+        let mut state = self.state.lock().unwrap();
+        for root in state.roots.values_mut() {
+            root.rejoin = None;
+        }
+        let mut accepted = HashSet::new();
+        for cut in cuts {
+            let id = cut.completion.0;
+            let Some(root) = state.roots.get_mut(&id) else {
+                // This monitor never owned the root. Keep its normal fallback.
+                continue;
+            };
+            root.rejoin = Some(cut);
+            if root.state == State::Watching {
+                root.state = State::Degraded;
+                root.retry_at = now;
+            }
+            accepted.insert(id);
+        }
+        accepted
+    }
+
+    fn next_due(&self, now: Instant) -> Option<(RecoveryToken, Option<WatchRejoin>)> {
         let state = self.state.lock().unwrap();
         state
             .roots
             .iter()
             .filter(|(_, root)| root.state == State::Degraded && root.retry_at <= now)
             .min_by_key(|(id, root)| (root.retry_at, **id))
-            .map(|(id, _)| RecoveryToken {
-                id: *id,
-                epoch: state.epoch,
+            .map(|(id, root)| {
+                (
+                    RecoveryToken {
+                        id: *id,
+                        epoch: state.epoch,
+                    },
+                    root.rejoin,
+                )
             })
     }
 
@@ -144,9 +181,16 @@ pub(super) async fn run_round(
     {
         return Ok(());
     }
-    let Some(token) = coverage.next_due(now) else {
+    let Some((token, rejoin)) = coverage.next_due(now) else {
         return Ok(());
     };
+    if rejoin.is_some()
+        && core
+            .shared_reload_running
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Ok(());
+    }
     let Some(root) = core
         .native_library_root(token.id)
         .await?
@@ -158,13 +202,24 @@ pub(super) async fn run_round(
         coverage.remove(token);
         return Ok(());
     };
-    if !root.accessible {
+    if !root.accessible && rejoin.is_none() {
         coverage.update(token, State::Degraded, Instant::now());
+        return Ok(());
+    }
+    let rejoin_is_current = || {
+        rejoin.is_none_or(|cut| {
+            !root.accessible
+                && core
+                    .ed2k_transfers
+                    .root_observation_is_current(cut.health_epoch)
+        })
+    };
+    if !rejoin_is_current() {
         return Ok(());
     }
 
     let gate = core.shared_watcher_gate.clone().lock_owned().await;
-    if !coverage.contains(token) {
+    if !coverage.contains(token) || !rejoin_is_current() {
         return Ok(());
     }
     let RootIoResult::WatchRearmed(watching) = run_root_io(
@@ -189,8 +244,11 @@ pub(super) async fn run_round(
             .mark_root_scan_required(token.id)
             .await?;
     }
+    if !rejoin_is_current() {
+        return Ok(());
+    }
     if let Some(result) =
-        crate::shared_directories::queue_watch_recovery(core, token.id, root.path)?
+        crate::shared_directories::queue_watch_recovery(core, token.id, root.path, rejoin)?
     {
         coverage.update(token, State::Reconciling, Instant::now());
         *pending = Some(PendingRecovery {
@@ -206,11 +264,139 @@ pub(super) async fn run_round(
 mod tests {
     use super::*;
     use crate::shared_dir_monitor::{
-        MonitorAction, monitor_shared_key, publish_watch_coverage, start_monitor_with_registration,
-        stop_monitor_locked,
+        MonitorAction, monitor_shared_key, publish_watch_coverage, reconcile_root_availability,
+        root_availability_snapshot, start_monitor_with_registration, stop_monitor_locked,
     };
     use emulebb_metadata::MetadataSharedDirectoryRoot;
     use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn returning_watched_root_rejects_replaced_directory_then_recovers_without_scanning_sibling()
+     {
+        let base = crate::unique_runtime_dir("returning-watch-recovery");
+        let root = base.join("root");
+        let offline = base.join("offline");
+        let sibling = base.join("sibling");
+        let incoming = base.join("incoming");
+        for path in [&root, &sibling, &incoming] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(root.join("Old.bin"), b"old shared content").unwrap();
+        std::fs::write(sibling.join("Sibling.bin"), b"healthy sibling content").unwrap();
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap()
+                .with_incoming_dir(incoming);
+        let store = &core.metadata_store;
+        let id = store
+            .create_library_root(&root, true, true)
+            .unwrap()
+            .unwrap()
+            .id;
+        let sibling_id = store
+            .create_library_root(&sibling, true, true)
+            .unwrap()
+            .unwrap()
+            .id;
+        core.state.lock().await.shared_directories = store.shared_directory_roots().unwrap();
+        core.reload_shared_directories().await.unwrap();
+        let baseline = store.shared_root_scan_completion(&root).unwrap().unwrap();
+        let sibling_completion = store.shared_root_scan_completion(&sibling).unwrap();
+        let coverage = &core.shared_root_change.coverage;
+        // Use the health worker's existing coverage registry without real OS watch events.
+        coverage.replace([(id, true), (sibling_id, true)], Instant::now());
+        core.shared_monitor_stopped.store(false, Ordering::Release);
+        let mut previous = root_availability_snapshot(&core).await.unwrap().roots;
+        let mut rejoins = HashMap::new();
+
+        std::fs::rename(&root, &offline).unwrap();
+        reconcile_root_availability(&core, &mut previous, &mut rejoins, true)
+            .await
+            .unwrap();
+        assert_eq!(core.shares().await.len(), 1);
+        std::fs::remove_file(offline.join("Old.bin")).unwrap();
+        std::fs::write(offline.join("New.bin"), b"verified after the root returns").unwrap();
+        std::fs::rename(&offline, &root).unwrap();
+        reconcile_root_availability(&core, &mut previous, &mut rejoins, true)
+            .await
+            .unwrap();
+        assert!(!core.shared_reload_running.load(Ordering::Acquire));
+
+        let gate = core.shared_reload_gate.lock().await;
+        let mut pending = None;
+        run_round(&core, &mut pending, Instant::now())
+            .await
+            .unwrap();
+        assert!(pending.is_some());
+        run_round(&core, &mut pending, Instant::now())
+            .await
+            .unwrap();
+        assert!(pending.is_some());
+        assert!(!store.library_root(id).unwrap().unwrap().accessible);
+        std::fs::rename(&root, &offline).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        drop(gate);
+        let wait = |recovery: PendingRecovery| async move {
+            tokio::time::timeout(Duration::from_secs(10), recovery.result)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let failed = pending.take().unwrap();
+        let failed_token = failed.token;
+        assert!(wait(failed).await.is_err());
+        crate::shared_directories::drain_reload(&core)
+            .await
+            .unwrap();
+        coverage.update(failed_token, State::Degraded, Instant::now());
+        let unchanged = store.library_root(id).unwrap().unwrap();
+        assert!(!unchanged.accessible);
+        assert!(unchanged.scan_required);
+        assert_eq!(
+            store.shared_root_scan_completion(&root).unwrap(),
+            Some(baseline)
+        );
+        assert_eq!(
+            store.shared_root_scan_completion(&sibling).unwrap(),
+            sibling_completion
+        );
+        assert_eq!(core.shares().await.len(), 1);
+
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&offline, &root).unwrap();
+        reconcile_root_availability(&core, &mut previous, &mut rejoins, true)
+            .await
+            .unwrap();
+        assert!(!core.shared_reload_running.load(Ordering::Acquire));
+        run_round(&core, &mut pending, Instant::now())
+            .await
+            .unwrap();
+        assert!(
+            pending.is_none(),
+            "a new readability sample must keep the retry backoff"
+        );
+        run_round(&core, &mut pending, Instant::now() + RETRY_MAX)
+            .await
+            .unwrap();
+        wait(pending.take().unwrap()).await.unwrap();
+        let repaired = store.library_root(id).unwrap().unwrap();
+        assert!(repaired.accessible);
+        assert!(!repaired.scan_required);
+        assert_eq!(
+            store.shared_root_scan_completion(&root).unwrap(),
+            Some((id, baseline.1 + 1))
+        );
+        assert_eq!(
+            store.shared_root_scan_completion(&sibling).unwrap(),
+            sibling_completion
+        );
+        let offered = core.shares().await;
+        assert_eq!(offered.len(), 2);
+        assert!(offered.iter().any(|share| share.name == "New.bin"));
+        assert!(offered.iter().any(|share| share.name == "Sibling.bin"));
+        core.drain_persistence().await.unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[tokio::test]
     async fn degraded_root_watch_reconciles_then_receives_native_events() {

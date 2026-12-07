@@ -6,7 +6,15 @@ use tokio::sync::oneshot;
 pub(super) struct WatchRecovery {
     id: i64,
     path: PathBuf,
+    rejoin: Option<WatchRejoin>,
     settled: oneshot::Sender<Result<()>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WatchRejoin {
+    pub(crate) completion: (i64, i64),
+    pub(crate) directory: NativeDirectoryScanIdentity,
+    pub(crate) health_epoch: u64,
 }
 
 /// Queue one owned recovery behind existing reload work. The receipt may be
@@ -15,6 +23,7 @@ pub(crate) fn queue_watch_recovery(
     core: &EmulebbCore,
     root_id: i64,
     path: PathBuf,
+    rejoin: Option<WatchRejoin>,
 ) -> Result<Option<oneshot::Receiver<Result<()>>>> {
     anyhow::ensure!(root_id > 0, "watch recovery requires an active root ID");
     let mut state = core.shared_reload_control.state.lock().unwrap();
@@ -30,6 +39,7 @@ pub(crate) fn queue_watch_recovery(
     state.recovery = Some(WatchRecovery {
         id: root_id,
         path,
+        rejoin,
         settled,
     });
     start_reload_worker(core, &mut state);
@@ -49,7 +59,7 @@ impl WatchRecovery {
                 ..Default::default()
             };
         });
-        let result = run_watch_recovery(core, self.id, self.path).await;
+        let result = run_watch_recovery(core, self.id, self.path, self.rejoin).await;
         record_reload_progress(core, |progress| {
             let failed = result
                 .as_ref()
@@ -65,7 +75,12 @@ impl WatchRecovery {
     }
 }
 
-async fn run_watch_recovery(core: &EmulebbCore, id: i64, path: PathBuf) -> Result<()> {
+async fn run_watch_recovery(
+    core: &EmulebbCore,
+    id: i64,
+    path: PathBuf,
+    rejoin: Option<WatchRejoin>,
+) -> Result<()> {
     anyhow::ensure!(
         core.lifecycle_state_name() == "running",
         "daemon is closing"
@@ -81,6 +96,13 @@ async fn run_watch_recovery(core: &EmulebbCore, id: i64, path: PathBuf) -> Resul
             SharedIgnorePolicyChanged
         );
         let identity = watched_root_identity(&walk_path)?;
+        if let Some(rejoin) = rejoin {
+            anyhow::ensure!(
+                identity == rejoin.directory
+                    && metadata.shared_root_scan_completion(&walk_path)? == Some(rejoin.completion),
+                "watched-root rejoin observation changed before recovery"
+            );
+        }
         let mut files = Vec::new();
         let skipped =
             collect_shared_directory_files_with_policy(&walk_path, &mut files, &policy, true)?;

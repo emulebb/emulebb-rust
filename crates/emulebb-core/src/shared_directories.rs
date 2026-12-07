@@ -18,7 +18,7 @@ use walkdir::WalkDir;
 
 mod watch_recovery;
 use watch_recovery::WatchRecovery;
-pub(crate) use watch_recovery::queue_watch_recovery;
+pub(crate) use watch_recovery::{WatchRejoin, queue_watch_recovery};
 
 mod root_paths;
 pub(crate) use root_paths::SharedRootPaths;
