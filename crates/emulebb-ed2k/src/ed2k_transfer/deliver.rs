@@ -1472,18 +1472,7 @@ fn open_staging_file_without_follow(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-#[cfg(unix)]
-fn open_staging_file_without_follow(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    // A racing nonregular file must not block the verifier at open.
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(windows))]
 fn open_staging_file_without_follow(path: &Path) -> std::io::Result<File> {
     super::ingest::open_regular_file_without_follow(path)
 }

@@ -414,9 +414,10 @@ pub(crate) fn open_stable_read_file_without_follow(path: &Path) -> std::io::Resu
 pub(crate) fn open_regular_file_without_follow(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
+    // A FIFO can replace the path before the opened file type is checked.
     OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
 }
 
@@ -670,6 +671,23 @@ mod native_file_fingerprint_tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fingerprint_skips_a_fifo_without_waiting_for_a_writer() {
+        use rustix::fs::{CWD, Mode, OFlags, fcntl_getfl, mkfifoat};
+
+        let directory = tempdir().unwrap();
+        let source = directory.path().join("source.bin");
+        fs::write(&source, b"regular file").unwrap();
+        let regular = open_regular_file_without_follow(&source).unwrap();
+        assert!(fcntl_getfl(&regular).unwrap().contains(OFlags::NONBLOCK));
+        drop(regular);
+
+        fs::remove_file(&source).unwrap();
+        mkfifoat(CWD, &source, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(native_file_fingerprint(&source).is_none());
+    }
 
     #[cfg(windows)]
     #[test]
