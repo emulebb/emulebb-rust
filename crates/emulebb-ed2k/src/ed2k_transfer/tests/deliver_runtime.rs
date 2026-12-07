@@ -131,7 +131,7 @@ async fn finalization_notifies_once_before_the_caller_receives_its_receipt() {
 
 #[tokio::test]
 async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retirement() {
-    use super::super::CompletedOutputVerification;
+    use super::super::DeliveredOutputVerification;
     let root = unique_test_dir("ed2k-explicit-completed-verify");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let job = ingest_completed(&runtime, &root, "Verify.bin").await;
@@ -171,8 +171,8 @@ async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retir
     let original = fs::read(&output).unwrap();
     let modified = fs::metadata(&output).unwrap().modified().unwrap();
     assert_eq!(
-        runtime.verify_completed_output(job.token).await.unwrap(),
-        Some(CompletedOutputVerification::Verified)
+        runtime.verify_delivered_output(job.token).await.unwrap(),
+        Some(DeliveredOutputVerification::Verified)
     );
     fs::write(&output, vec![b'x'; original.len()]).unwrap();
     fs::File::options()
@@ -182,13 +182,13 @@ async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retir
         .set_times(fs::FileTimes::new().set_modified(modified))
         .unwrap();
     assert_eq!(
-        runtime.verify_completed_output(job.token).await.unwrap(),
-        Some(CompletedOutputVerification::Damaged)
+        runtime.verify_delivered_output(job.token).await.unwrap(),
+        Some(DeliveredOutputVerification::Damaged)
     );
     fs::remove_file(&output).unwrap();
     assert_eq!(
-        runtime.verify_completed_output(job.token).await.unwrap(),
-        Some(CompletedOutputVerification::Missing)
+        runtime.verify_delivered_output(job.token).await.unwrap(),
+        Some(DeliveredOutputVerification::Missing)
     );
     assert_eq!(fs::read(&unrelated).unwrap(), original);
     assert!(!output.exists());
@@ -220,8 +220,8 @@ async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retir
     drop(runtime);
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     assert_eq!(
-        runtime.verify_completed_output(job.token).await.unwrap(),
-        Some(CompletedOutputVerification::Missing)
+        runtime.verify_delivered_output(job.token).await.unwrap(),
+        Some(DeliveredOutputVerification::Missing)
     );
     assert_eq!(
         runtime
@@ -234,7 +234,7 @@ async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retir
 }
 
 #[tokio::test]
-async fn completed_verify_refuses_unfinished_and_stale_jobs_without_hydration() {
+async fn delivered_verify_refuses_pending_and_stale_jobs_without_hydration() {
     let root = unique_test_dir("ed2k-completed-verify-authority");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let job = runtime
@@ -249,12 +249,12 @@ async fn completed_verify_refuses_unfinished_and_stale_jobs_without_hydration() 
         })
         .unwrap()
         .job;
-    assert!(runtime.verify_completed_output(job.token).await.is_err());
+    assert!(runtime.verify_delivered_output(job.token).await.is_err());
     let stale = emulebb_metadata::JobToken {
         generation: job.token.generation + 1,
         ..job.token
     };
-    assert!(runtime.verify_completed_output(stale).await.is_err());
+    assert!(runtime.verify_delivered_output(stale).await.is_err());
     assert!(runtime.manifest_cache.lock().await.is_empty());
     assert!(
         runtime

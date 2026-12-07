@@ -236,7 +236,8 @@ impl DownloadControlContext {
 
     async fn verify(&self, id: JobId) -> Result<DownloadChange> {
         use crate::download_attempts::AdmissionDenied;
-        use emulebb_ed2k::ed2k_transfer::CompletedOutputVerification;
+        use emulebb_ed2k::ed2k_transfer::DeliveredOutputVerification;
+        use emulebb_metadata::MetadataTransferDeliveryState;
         let Some(job) = self.runtime.download_job(id).await? else {
             return Ok(DownloadChange::NotFound);
         };
@@ -261,15 +262,15 @@ impl DownloadControlContext {
         }
         guard.rebind(job.token);
         let token = job.token;
-        if job.finalized_at_s.is_some() {
+        if job.delivery_state == MetadataTransferDeliveryState::Delivered {
             drop(job);
-            return match self.runtime.verify_completed_output(token).await? {
+            return match self.runtime.verify_delivered_output(token).await? {
                 None => Ok(DownloadChange::NotFound),
-                Some(CompletedOutputVerification::Verified) => Ok(DownloadChange::Changed),
-                Some(CompletedOutputVerification::Missing) => {
+                Some(DeliveredOutputVerification::Verified) => Ok(DownloadChange::Changed),
+                Some(DeliveredOutputVerification::Missing) => {
                     Err(DownloadControlError::OutputMissing.into())
                 }
-                Some(CompletedOutputVerification::Damaged) => {
+                Some(DeliveredOutputVerification::Damaged) => {
                     Err(DownloadControlError::OutputDamaged.into())
                 }
             };

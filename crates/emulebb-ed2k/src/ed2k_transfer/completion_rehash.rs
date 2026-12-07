@@ -168,8 +168,9 @@ impl Ed2kTransferRuntime {
             let _guard = self.lock_manifest(token).await;
             let mut manifest = self.load_manifest_unlocked(token).await?.edit()?;
             if manifest.delivery_state == super::Ed2kDeliveryState::Delivered {
-                // Materialization is durable even before retirement. Verification
-                // of its output is separate and never restarts this job.
+                // The output needs its own verification. A forced internal
+                // rehash can race materialization after selecting Pending.
+                anyhow::ensure!(!force, super::LocalMutationError::Busy);
                 return Ok(true);
             }
             if !force && !manifest.final_rehash_pending {

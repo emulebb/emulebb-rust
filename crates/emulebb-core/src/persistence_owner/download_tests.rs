@@ -273,6 +273,78 @@ async fn completed_verification_reports_output_damage_without_reopening_history(
 }
 
 #[tokio::test]
+async fn verification_checks_recorded_delivery_before_job_finalization() {
+    use emulebb_ed2k::ed2k_transfer::{Ed2kDeliveryOutcome, LocalMutationError};
+    use emulebb_metadata::MetadataTransferDeliveryState;
+
+    let (core, owner) = setup();
+    let payload = b"delivered output awaiting finalization";
+    let token = verified_payload(&core, payload).await;
+    let Ed2kDeliveryOutcome::Delivered(output) = core
+        .ed2k_transfers
+        .materialize_completed_payload(token, &core.transfer_root.join("incoming"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected newly delivered output");
+    };
+    let before = core
+        .metadata_store
+        .download_job(token.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        before.delivery_state,
+        MetadataTransferDeliveryState::Delivered
+    );
+    assert!(before.finalized_at_s.is_none());
+    assert_eq!(
+        core.verify_download(token.job_id).await.unwrap(),
+        DownloadChange::Changed
+    );
+
+    let error = core
+        .ed2k_transfers
+        .recheck_transfer(token)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<LocalMutationError>(),
+        Some(LocalMutationError::Busy)
+    ));
+
+    // Replacing the delivered file leaves the original internal bytes intact,
+    // even when normal materialization installed a hard link.
+    std::fs::remove_file(&output).unwrap();
+    std::fs::write(&output, vec![b'x'; payload.len()]).unwrap();
+    let error = core.verify_download(token.job_id).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<DownloadControlError>(),
+        Some(&DownloadControlError::OutputDamaged)
+    );
+
+    std::fs::remove_file(&output).unwrap();
+    let error = core.verify_download(token.job_id).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<DownloadControlError>(),
+        Some(&DownloadControlError::OutputMissing)
+    );
+    assert_eq!(
+        std::fs::read(core.ed2k_transfers.payload_path(token.job_id).unwrap()).unwrap(),
+        payload
+    );
+    assert_eq!(
+        core.metadata_store
+            .download_job(token.job_id)
+            .unwrap()
+            .unwrap(),
+        before
+    );
+    assert!(core.download_attempts.verifications().is_empty());
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test]
 async fn verification_batch_larger_than_resident_cohort_releases_each_stopped_view() {
     let (core, owner) = setup();
     let mut ids = Vec::new();

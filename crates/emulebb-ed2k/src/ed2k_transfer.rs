@@ -52,9 +52,9 @@ pub use category_cache::{
     CategoryCacheFence, CategoryCacheMutation, DownloadPatchFence, PreparedCategoryCacheMutation,
     PreparedDownloadPatch,
 };
-mod completed_verification;
 mod completion_rehash;
-pub use completed_verification::CompletedOutputVerification;
+mod delivered_verification;
+pub use delivered_verification::DeliveredOutputVerification;
 mod corruption_blackbox;
 mod credit_ledger;
 pub(crate) use credit_ledger::PeerCreditIdentity;
