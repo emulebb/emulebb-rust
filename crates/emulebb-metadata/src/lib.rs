@@ -75,7 +75,8 @@ mod kad_routing_store;
 mod library_policy_store;
 mod peer_browse_store;
 pub use peer_browse_store::{
-    KnownPeer, PeerBrowseAttempt, PeerBrowseStatus, SavedPeerBrowse, SavedPeerFile,
+    KnownPeer, PeerBrowseAttempt, PeerBrowseSnapshot, PeerBrowseSnapshotRow, PeerBrowseStatus,
+    SavedPeerBrowse, SavedPeerFile,
 };
 mod library_projection;
 mod library_query;
