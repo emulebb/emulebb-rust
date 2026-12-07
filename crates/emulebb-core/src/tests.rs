@@ -149,7 +149,7 @@ fn ed2k_link_parser_rejects_malformed_aich_root() {
 
 #[test]
 fn ed2k_link_parser_preserves_explicit_source_connect_options() {
-    let link = "ed2k://|file|Crypt.bin|123|00112233445566778899aabbccddeeff|sources,192.0.2.10:4662:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:7|/";
+    let link = "ed2k://|file|Crypt.bin|123|00112233445566778899aabbccddeeff|/|sources,192.0.2.10:4662:135:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/";
     let parsed = parse_ed2k_link(link).expect("extended ED2K source hint");
 
     assert_eq!(parsed.sources.len(), 1);
@@ -159,7 +159,7 @@ fn ed2k_link_parser_preserves_explicit_source_connect_options() {
             ip: "192.0.2.10".to_string(),
             tcp_port: 4662,
             user_hash: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
-            connect_options: Some(7),
+            connect_options: Some(135),
             file_comment: String::new(),
             file_rating: 0,
         }
@@ -167,17 +167,26 @@ fn ed2k_link_parser_preserves_explicit_source_connect_options() {
 }
 
 #[test]
-fn ed2k_link_parser_does_not_infer_crypt_support_from_user_hash() {
-    let link = "ed2k://|file|Identity.bin|123|00112233445566778899aabbccddeeff|sources,192.0.2.10:4662:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/";
-    let parsed = parse_ed2k_link(link).expect("identity-only ED2K source hint");
+fn ed2k_link_parser_keeps_plain_and_explicit_crypt_disabled_hints() {
+    let link = "ed2k://|file|Identity.bin|123|00112233445566778899aabbccddeeff|/|sources,192.0.2.10:4662,192.0.2.11:4662:0,192.0.2.12:4662:128,192.0.2.13:4662:0:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/";
+    let parsed = parse_ed2k_link(link).expect("plain and options-only ED2K source hints");
 
-    assert_eq!(parsed.sources.len(), 1);
+    assert_eq!(parsed.sources.len(), 2);
+    assert_eq!(parsed.sources[0].ip, "192.0.2.10");
     assert_eq!(parsed.sources[0].connect_options, None);
+    assert_eq!(parsed.sources[1].ip, "192.0.2.11");
+    assert_eq!(parsed.sources[1].connect_options, Some(0));
+    assert!(
+        parsed
+            .sources
+            .iter()
+            .all(|source| source.user_hash.is_none())
+    );
 }
 
 #[test]
 fn ed2k_link_parser_enriches_duplicate_source_metadata() {
-    let link = "ed2k://|file|Duplicate.bin|123|00112233445566778899aabbccddeeff|sources,192.0.2.10:4662,192.0.2.10:4662:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:3|/";
+    let link = "ed2k://|file|Duplicate.bin|123|00112233445566778899aabbccddeeff|/|sources,192.0.2.10:4662,192.0.2.10:4662:131:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/";
     let parsed = parse_ed2k_link(link).expect("duplicate ED2K source hints");
 
     assert_eq!(parsed.sources.len(), 1);
@@ -185,18 +194,19 @@ fn ed2k_link_parser_enriches_duplicate_source_metadata() {
         parsed.sources[0].user_hash.as_deref(),
         Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     );
-    assert_eq!(parsed.sources[0].connect_options, Some(3));
+    assert_eq!(parsed.sources[0].connect_options, Some(131));
 }
 
 #[test]
 fn ed2k_link_parser_keeps_placeholder_sources_anonymous_until_a_usable_hash_arrives() {
-    let prefix = "ed2k://|file|Identity.bin|123|00112233445566778899aabbccddeeff|sources";
+    let prefix = "ed2k://|file|Identity.bin|123|00112233445566778899aabbccddeeff|/|sources";
     for placeholder in [
         "00000000000000000000000000000000",
         "00000000000e00000000000000006f00",
     ] {
-        let anonymous = format!(",192.0.2.10:4662:{placeholder}:7,192.0.2.11:4662:{placeholder}");
-        let malformed = ",192.0.2.12:4662:invalid";
+        let anonymous =
+            format!(",192.0.2.10:4662:135:{placeholder},192.0.2.11:4662:128:{placeholder}");
+        let malformed = ",192.0.2.12:4662:135:invalid";
         let parsed = parse_ed2k_link(&format!("{prefix}{anonymous}{malformed}|/")).unwrap();
         assert_eq!(parsed.sources.len(), 2);
         assert!(
@@ -205,10 +215,10 @@ fn ed2k_link_parser_keeps_placeholder_sources_anonymous_until_a_usable_hash_arri
                 .iter()
                 .all(|source| source.user_hash.is_none())
         );
-        assert_eq!(parsed.sources[0].connect_options, Some(7));
-        assert_eq!(parsed.sources[1].connect_options, None);
+        assert_eq!(parsed.sources[0].connect_options, Some(135));
+        assert_eq!(parsed.sources[1].connect_options, Some(128));
 
-        let usable = ",192.0.2.10:4662:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let usable = ",192.0.2.10:4662:131:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let parsed = parse_ed2k_link(&format!("{prefix}{anonymous}{usable}|/")).unwrap();
         assert_eq!(parsed.file_hash, "00112233445566778899aabbccddeeff");
         assert_eq!(parsed.sources.len(), 2);
@@ -216,7 +226,7 @@ fn ed2k_link_parser_keeps_placeholder_sources_anonymous_until_a_usable_hash_arri
             parsed.sources[0].user_hash.as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
-        assert_eq!(parsed.sources[0].connect_options, Some(7));
+        assert_eq!(parsed.sources[0].connect_options, Some(131));
     }
 }
 

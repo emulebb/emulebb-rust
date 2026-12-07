@@ -734,7 +734,7 @@ async fn creation_retains_initial_hints_and_later_source_comments() {
     let core = EmulebbCore::new("test", FileIndex::in_memory().unwrap(), &transfer_root).unwrap();
 
     let (_,download)=core.create_download(link_download(
-        "ed2k://|file|Seeded.Link.bin|4096|00112233445566778899aabbccddeeff|sources,192.0.2.10:4662:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,bad-source,192.0.2.10:4662,192.0.2.11:0|/",
+        "ed2k://|file|Seeded.Link.bin|4096|00112233445566778899aabbccddeeff|/|sources,192.0.2.10:4662:135:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,bad-source,192.0.2.10:4662,192.0.2.11:0|/",
         DownloadIntent::Stopped)).await.unwrap();
     let id = download.id;
     drop(download);

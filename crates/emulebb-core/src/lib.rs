@@ -7546,65 +7546,62 @@ fn parse_ed2k_link_sources<'a>(sections: impl Iterator<Item = &'a str>) -> Vec<E
             continue;
         };
         for item in rest.split(',') {
-            let parts = item.split(':').collect::<Vec<_>>();
-            let (address, port, user_hash, connect_options) = match parts.as_slice() {
-                [address, port] => (*address, *port, None, None),
-                [address, port, user_hash] => {
-                    let Ok(user_hash) = parse_ed2k_source_user_hash(user_hash) else {
-                        continue;
-                    };
-                    (*address, *port, user_hash, None)
-                }
-                [address, port, user_hash, connect_options] => {
-                    let Ok(user_hash) = parse_ed2k_source_user_hash(user_hash) else {
-                        continue;
-                    };
-                    let Ok(connect_options) = connect_options.parse::<u8>() else {
-                        continue;
-                    };
-                    (*address, *port, user_hash, Some(connect_options))
-                }
-                _ => continue,
-            };
-            let Ok(ip) = address.parse::<Ipv4Addr>() else {
+            let Some(hint) = parse_ed2k_link_source(item) else {
                 continue;
             };
-            let Ok(tcp_port) = port.parse::<u16>() else {
-                continue;
-            };
-            if ip.is_unspecified() || tcp_port == 0 {
-                continue;
-            };
-            let ip = ip.to_string();
             if let Some(existing) = sources
                 .iter_mut()
-                .find(|source| source.ip == ip && source.tcp_port == tcp_port)
+                .find(|source| source.ip == hint.ip && source.tcp_port == hint.tcp_port)
             {
-                if existing.user_hash.is_none() {
-                    existing.user_hash = user_hash;
-                }
-                if existing.connect_options.is_none() {
-                    existing.connect_options = connect_options;
+                if existing.user_hash.is_none() && hint.user_hash.is_some() {
+                    existing.user_hash = hint.user_hash;
+                    existing.connect_options = hint.connect_options;
+                } else if existing.connect_options.is_none() {
+                    existing.connect_options = hint.connect_options;
                 }
             } else {
-                sources.push(Ed2kSourceHint {
-                    ip: ip.to_string(),
-                    tcp_port,
-                    user_hash,
-                    connect_options,
-                    file_comment: String::new(),
-                    file_rating: 0,
-                });
+                sources.push(hint);
             }
         }
     }
     sources
 }
 
-fn parse_ed2k_source_user_hash(value: &str) -> Result<Option<String>, hex::FromHexError> {
-    let mut hash = [0; 16];
-    hex::decode_to_slice(value, &mut hash)?;
-    Ok(has_usable_peer_user_hash(&hash).then(|| value.to_ascii_lowercase()))
+fn parse_ed2k_link_source(item: &str) -> Option<Ed2kSourceHint> {
+    const LINK_USER_HASH_PRESENT: u8 = 0x80;
+
+    let mut fields = item.split(':');
+    let ip: Ipv4Addr = fields.next()?.parse().ok()?;
+    let tcp_port: u16 = fields.next()?.parse().ok()?;
+    if ip.is_unspecified() || tcp_port == 0 {
+        return None;
+    }
+
+    // aMule appends decimal connection options before the optional user hash.
+    let connect_options = fields.next().map(str::parse::<u8>).transpose().ok()?;
+    let has_user_hash =
+        connect_options.is_some_and(|options| options & LINK_USER_HASH_PRESENT != 0);
+    let user_hash = match (has_user_hash, fields.next()) {
+        (false, None) => None,
+        (true, Some(value)) => {
+            let mut hash = [0; 16];
+            hex::decode_to_slice(value, &mut hash).ok()?;
+            has_usable_peer_user_hash(&hash).then(|| value.to_ascii_lowercase())
+        }
+        _ => return None,
+    };
+    if fields.next().is_some() {
+        return None;
+    }
+
+    Some(Ed2kSourceHint {
+        ip: ip.to_string(),
+        tcp_port,
+        user_hash,
+        connect_options,
+        file_comment: String::new(),
+        file_rating: 0,
+    })
 }
 
 fn should_retry_download_attempt_state(state: &str) -> bool {
