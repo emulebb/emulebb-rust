@@ -778,6 +778,63 @@ async fn batch_keeps_request_order_and_continues_after_item_failure() {
 }
 
 #[tokio::test]
+async fn download_receipt_reserves_wire_bytes_until_the_final_body_reference() {
+    use crate::download_controls::download_receipt_wire_limit;
+
+    let (core, owner) = setup();
+    let first = job(&core, 5, None);
+    let next = job(&core, 6, None);
+    let batch = core
+        .control_downloads(DownloadAction::Stop, &[first.job_id])
+        .await
+        .unwrap();
+    assert_eq!(batch.results()[0].outcome, Ok(DownloadChange::Changed));
+    let wire_limit = download_receipt_wire_limit(1);
+    assert_eq!(
+        tests::usage(&owner),
+        (
+            0,
+            wire_limit + std::mem::size_of::<crate::DownloadControlResult>()
+        )
+    );
+
+    // Leave enough capacity for the control itself, with no room for its reply.
+    let control_bytes = FIXED_CHARGE
+        + 4 * core.transfer_root.as_os_str().len()
+        + 2 * (std::mem::size_of::<JobId>() + std::mem::size_of::<crate::DownloadControlResult>());
+    let free = batch.0.lease.output_limit();
+    let pressure = batch.0.lease.reserve_output(free - control_bytes).unwrap();
+    let error = core.stop_download(next.job_id).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<PersistenceError>(),
+        Some(PersistenceError::Busy)
+    ));
+    assert_eq!(
+        core.metadata_store
+            .download_job(next.job_id)
+            .unwrap()
+            .unwrap()
+            .intent,
+        DownloadIntent::Started
+    );
+
+    // Encoding still succeeds when every byte of capacity is spoken for.
+    let fill = batch.0.lease.reserve_output(control_bytes).unwrap();
+    assert_eq!(tests::usage(&owner), (0, MAX_BYTES));
+    let body = batch.into_json(|rows| [rows[0].id.to_string()]).unwrap();
+    assert_eq!(body.as_ref(), format!("[\"{}\"]", first.job_id).as_bytes());
+    let body_size = body.len();
+    let frame = body.slice(0..1);
+    drop(body);
+    drop(fill);
+    drop(pressure);
+    assert_eq!(tests::usage(&owner), (0, body_size));
+    drop(frame);
+    assert_eq!(tests::usage(&owner), (0, 0));
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test]
 async fn batch_refused_before_admission_changes_no_jobs() {
     let (core, owner) = setup();
     let first = job(&core, 5, None);

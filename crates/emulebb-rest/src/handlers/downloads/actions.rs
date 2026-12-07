@@ -1,6 +1,10 @@
 use super::*;
 use crate::ErrorCode;
-use emulebb_core::{DownloadAction, DownloadChange, DownloadControlError, PersistenceError};
+use crate::handlers::resource::{item_document, wire_json};
+use emulebb_core::{
+    DownloadAction, DownloadChange, DownloadControlError, DownloadControlResult, PersistenceError,
+};
+use serde::Serializer;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -79,78 +83,101 @@ async fn apply(state: RestState, action: DownloadAction, ids: Vec<String>) -> Re
         202
     };
     match state.core.control_downloads(action, &ids).await {
+        Ok(batch) => match batch.into_json(|values| {
+            item_document(BatchOutcomes {
+                values,
+                accepted_status,
+            })
+        }) {
+            Ok(bytes) => {
+                let mut response = wire_json(bytes);
+                *response.status_mut() = StatusCode::MULTI_STATUS;
+                response
+            }
+            Err(error) => super::super::persistence::persistence_error(error.into()),
+        },
         Err(error) => super::super::persistence::persistence_error(error),
-        Ok(batch) => {
-            let data = batch
-                .results()
-                .iter()
-                .map(|value| {
-                    let id = value.id.to_string();
-                    match value.outcome {
-                        Ok(DownloadChange::Changed) => Outcome {
-                            id,
-                            status: "accepted",
-                            http_status: accepted_status,
-                            error: None,
-                        },
-                        Ok(DownloadChange::Unchanged) => Outcome {
-                            id,
-                            status: "unchanged",
-                            http_status: 200,
-                            error: None,
-                        },
-                        Ok(DownloadChange::NotFound) => failure(
-                            id,
-                            StatusCode::NOT_FOUND,
-                            ErrorCode::NotFound,
-                            "download not found",
-                        ),
-                        Err(DownloadControlError::Completed) => failure(
-                            id,
-                            StatusCode::CONFLICT,
-                            ErrorCode::DownloadCompleted,
-                            "completed download cannot be started again",
-                        ),
-                        Err(DownloadControlError::Unavailable) => failure(
-                            id,
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            ErrorCode::DownloadUnavailable,
-                            "download control is temporarily unavailable",
-                        ),
-                        Err(DownloadControlError::Committed) => {
-                            persistence_failure(id, PersistenceError::CommittedPublicationFailed)
-                        }
-                        Err(DownloadControlError::CommitUnknown) => {
-                            persistence_failure(id, PersistenceError::CommitUnknown)
-                        }
-                        Err(DownloadControlError::NotAttempted) => {
-                            persistence_failure(id, PersistenceError::Closing)
-                        }
-                        Err(DownloadControlError::Failed) => failure(
-                            id,
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            ErrorCode::DownloadFailed,
-                            "download control failed",
-                        ),
-                        Err(DownloadControlError::OutputMissing) => failure(
-                            id,
-                            StatusCode::CONFLICT,
-                            ErrorCode::OutputMissing,
-                            "completed output is missing",
-                        ),
-                        Err(DownloadControlError::OutputDamaged) => failure(
-                            id,
-                            StatusCode::CONFLICT,
-                            ErrorCode::OutputDamaged,
-                            "completed output failed verification",
-                        ),
-                    }
-                })
-                .collect::<Vec<_>>();
-            item(StatusCode::MULTI_STATUS, data)
-        }
     }
 }
+
+struct BatchOutcomes {
+    values: Vec<DownloadControlResult>,
+    accepted_status: u16,
+}
+
+impl Serialize for BatchOutcomes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.values
+                .iter()
+                .map(|row| outcome(row, self.accepted_status)),
+        )
+    }
+}
+
+fn outcome(value: &DownloadControlResult, accepted_status: u16) -> Outcome {
+    let id = value.id.to_string();
+    match value.outcome {
+        Ok(DownloadChange::Changed) => Outcome {
+            id,
+            status: "accepted",
+            http_status: accepted_status,
+            error: None,
+        },
+        Ok(DownloadChange::Unchanged) => Outcome {
+            id,
+            status: "unchanged",
+            http_status: 200,
+            error: None,
+        },
+        Ok(DownloadChange::NotFound) => failure(
+            id,
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            "download not found",
+        ),
+        Err(DownloadControlError::Completed) => failure(
+            id,
+            StatusCode::CONFLICT,
+            ErrorCode::DownloadCompleted,
+            "completed download cannot be started again",
+        ),
+        Err(DownloadControlError::Unavailable) => failure(
+            id,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::DownloadUnavailable,
+            "download control is temporarily unavailable",
+        ),
+        Err(DownloadControlError::Committed) => {
+            persistence_failure(id, PersistenceError::CommittedPublicationFailed)
+        }
+        Err(DownloadControlError::CommitUnknown) => {
+            persistence_failure(id, PersistenceError::CommitUnknown)
+        }
+        Err(DownloadControlError::NotAttempted) => {
+            persistence_failure(id, PersistenceError::Closing)
+        }
+        Err(DownloadControlError::Failed) => failure(
+            id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::DownloadFailed,
+            "download control failed",
+        ),
+        Err(DownloadControlError::OutputMissing) => failure(
+            id,
+            StatusCode::CONFLICT,
+            ErrorCode::OutputMissing,
+            "completed output is missing",
+        ),
+        Err(DownloadControlError::OutputDamaged) => failure(
+            id,
+            StatusCode::CONFLICT,
+            ErrorCode::OutputDamaged,
+            "completed output failed verification",
+        ),
+    }
+}
+
 pub(crate) async fn download_start(State(state): State<RestState>, body: Bytes) -> Response {
     let ids = match parse_required_json_body::<Ids>(&body) {
         Ok(value) => value.ids,

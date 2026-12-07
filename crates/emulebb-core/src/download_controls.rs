@@ -1,5 +1,8 @@
 //! Durable job-ID controls; execution is selected separately by the bounded scheduler.
-use crate::{EmulebbCore, core_state::CoreState, download_attempts::DownloadAttemptControl};
+use crate::{
+    EmulebbCore, LibraryReply, PersistenceError, core_state::CoreState,
+    download_attempts::DownloadAttemptControl,
+};
 use anyhow::{Context, Result, ensure};
 use emulebb_ed2k::ed2k_transfer::{Ed2kTransferRuntime, LocalMutationError};
 use emulebb_metadata::{DownloadIntent, JobId};
@@ -58,16 +61,29 @@ pub struct DownloadControlResult {
     pub outcome: std::result::Result<DownloadChange, DownloadControlError>,
 }
 
-/// Request-order results retain their backing charge until the caller drops
-/// them, independently of the owner's request slot.
-pub struct DownloadControlBatch {
-    pub(crate) results: Vec<DownloadControlResult>,
-    pub(crate) _lease: crate::persistence_owner::ByteLease,
+/// A decimal i64 ID and fixed error fields have a bounded wire representation.
+pub(crate) fn download_receipt_wire_limit(items: usize) -> usize {
+    256 + 384 * items
 }
+
+/// Ordered results retain their domain and wire reservations independently of
+/// the owner's request slot.
+pub struct DownloadControlBatch(pub(crate) LibraryReply<Vec<DownloadControlResult>>);
 
 impl DownloadControlBatch {
     pub fn results(&self) -> &[DownloadControlResult] {
-        &self.results
+        self.0.value()
+    }
+
+    pub fn into_json<T: serde::Serialize>(
+        self,
+        project: impl FnOnce(Vec<DownloadControlResult>) -> T,
+    ) -> Result<bytes::Bytes, PersistenceError> {
+        let wire_limit = download_receipt_wire_limit(self.results().len());
+        self.0
+            .into_reserved_json(wire_limit, project)
+            // Losing the receipt leaves the caller unable to reconcile individual writes.
+            .map_err(|_| PersistenceError::CommitUnknown)
     }
 }
 
@@ -124,11 +140,11 @@ impl EmulebbCore {
 
     async fn control_download(&self, id: JobId, action: DownloadAction) -> Result<DownloadChange> {
         let batch = self.control_downloads(action, &[id]).await?;
-        Ok(batch.results[0].outcome?)
+        Ok(batch.results()[0].outcome?)
     }
 
-    /// Admit one bounded batch before changing any job. The persistence owner
-    /// completes every item after admission, including after caller abort.
+    /// Admit a bounded batch and its receipt before changing any job. The owner
+    /// continues after caller abort and stops later items on an uncertain commit.
     pub async fn control_downloads(
         &self,
         action: DownloadAction,

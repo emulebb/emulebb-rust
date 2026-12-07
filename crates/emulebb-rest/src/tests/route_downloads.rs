@@ -237,6 +237,32 @@ async fn download_bulk_stop_ends_after_an_uncertain_commit() {
 }
 
 #[tokio::test]
+async fn download_action_delivers_the_maximum_batch_with_long_ids() {
+    let app = test_router();
+    let ids = (i64::MAX - 99..=i64::MAX)
+        .rev()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>();
+    let (status, reply) = request(
+        &app,
+        "POST",
+        "/api/v1/downloads/verify",
+        Some(json!({"ids":ids})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(reply["meta"], json!({"apiVersion":"v1"}));
+    let results = reply["data"].as_array().unwrap();
+    assert_eq!(results.len(), ids.len());
+    for (row, id) in results.iter().zip(ids) {
+        assert_eq!(row["id"], id);
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["httpStatus"], 404);
+        assert_eq!(row["error"]["code"], "NOT_FOUND");
+    }
+}
+
+#[tokio::test]
 async fn category_delete_emits_one_bulk_reset_after_affected_downloads_are_visible() {
     let app = test_router();
     for name in ["Assigned", "Empty"] {

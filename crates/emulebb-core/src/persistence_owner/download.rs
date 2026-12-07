@@ -1,7 +1,9 @@
 //! Bounded admission and disconnect-independent completion of job controls.
 use super::*;
-use crate::download_controls::DownloadControlContext;
-use crate::{DownloadAction, DownloadControlBatch, DownloadControlError, DownloadControlResult};
+use crate::download_controls::{DownloadControlContext, download_receipt_wire_limit};
+use crate::{
+    DownloadAction, DownloadControlBatch, DownloadControlError, DownloadControlResult, LibraryReply,
+};
 use emulebb_metadata::JobId;
 use std::path::Path;
 
@@ -61,8 +63,8 @@ impl PersistenceOwner {
         root: &Path,
         context: impl FnOnce() -> DownloadControlContext,
     ) -> Result<DownloadControlBatch, PersistenceError> {
-        // Charge request IDs, returned results, and platform path backing before
-        // copying any of them. Per-item failures are fixed-size domain values.
+        // Reserve both the typed receipt and its wire representation before
+        // copying the request or applying any controls.
         let charge = ids
             .len()
             .checked_mul(
@@ -74,7 +76,9 @@ impl PersistenceOwner {
                     .checked_mul(4)
                     .and_then(|path| bytes.checked_add(path))
             })
-            .and_then(|bytes| bytes.checked_add(FIXED_CHARGE))
+            .and_then(|bytes| {
+                bytes.checked_add(FIXED_CHARGE + download_receipt_wire_limit(ids.len()))
+            })
             .ok_or(PersistenceError::TooLarge)?;
         match self
             .submit_reserved(charge, || {
@@ -105,7 +109,10 @@ pub(super) async fn process(
         .capacity()
         .checked_mul(std::mem::size_of::<DownloadControlResult>())
         .ok_or(PersistenceError::TooLarge)?;
-    let lease = request.permit.transfer_bytes(result_bytes)?;
+    let reply_bytes = result_bytes
+        .checked_add(download_receipt_wire_limit(command.ids.len()))
+        .ok_or(PersistenceError::TooLarge)?;
+    let lease = request.permit.transfer_bytes(reply_bytes)?;
     let mut uncertain = false;
     for id in command.ids {
         if uncertain {
@@ -128,8 +135,8 @@ pub(super) async fn process(
         uncertain = result.outcome == Err(DownloadControlError::CommitUnknown);
         results.push(result);
     }
-    Ok(Response::Downloads(DownloadControlBatch {
-        results,
-        _lease: lease,
-    }))
+    Ok(Response::Downloads(DownloadControlBatch(LibraryReply {
+        value: results,
+        lease,
+    })))
 }
