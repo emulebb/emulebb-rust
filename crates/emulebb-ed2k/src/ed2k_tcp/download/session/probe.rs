@@ -380,6 +380,7 @@ async fn run_probe(
             secure_ident: options.secure_ident.as_ref(),
             runtime,
             parts,
+            accepted_callback_dht: None,
         },
         state,
         None,

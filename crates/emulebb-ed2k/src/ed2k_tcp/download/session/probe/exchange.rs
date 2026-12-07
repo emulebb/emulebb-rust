@@ -15,6 +15,7 @@ pub(super) struct ProbeExchangeOptions<'a> {
     pub secure_ident: &'a Ed2kSecureIdent,
     pub runtime: &'a Ed2kTransferRuntime,
     pub parts: usize,
+    pub accepted_callback_dht: Option<&'a emulebb_kad_dht::DhtNode>,
 }
 
 pub(super) struct PreparedPeerMetadata {
@@ -90,6 +91,13 @@ pub(super) async fn exchange_probe(
         };
         let received_at = std::time::Instant::now();
         match (packet.protocol, packet.opcode) {
+            (OP_EMULEPROT, OP_FWCHECKUDPREQ) if state.hello_complete => {
+                if let Some(dht) = options.accepted_callback_dht {
+                    let request = FirewallCheckUdpRequest::decode(&packet.payload)?;
+                    // The listener already bound this callback to a download.
+                    reply_with_firewall_udp(dht, peer_addr.ip(), request, true).await;
+                }
+            }
             (OP_EDONKEYPROT, OP_HELLO | OP_HELLOANSWER) => {
                 let profile = if packet.opcode == OP_HELLO {
                     decode_hello_profile(&packet.payload)?

@@ -743,7 +743,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         let attempt = async {
                         let preparation = probe_accepted_file(AcceptedFileProbeOptions {
                             dispatcher: &mut transport, peer_addr, hello_identity: response_identity.clone(),
-                            secure_ident: secure_ident.as_ref(), runtime: transfer_runtime,
+                            secure_ident: secure_ident.as_ref(), runtime: transfer_runtime, dht,
                             job_token: download.job_token, file_hash: download.file_hash,
                             file_size: download.file_size, profile: hello_profile.clone(),
                             connection_state: connection_state.clone(), timeout: probe_timeout,

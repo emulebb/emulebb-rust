@@ -12,6 +12,14 @@ async fn accepted_probe_preserves_listener_ownership_without_hydration_or_payloa
         probe_accepted_file,
     };
     use crate::ed2k_tcp::{Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher};
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some(test_bind_addr()),
+        node_id: NodeId::from_bytes([0x61; 16]),
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    dht.set_running(true);
     for mode in 0..3 {
         let root = unique_test_dir("accepted-availability-probe");
         let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
@@ -53,6 +61,30 @@ async fn accepted_probe_preserves_listener_ownership_without_hydration_or_payloa
                         crate::ed2k_tcp::OP_ASKSHAREDFILES,
                         &[],
                     )
+                );
+                let udp = tokio::net::UdpSocket::bind((test_bind_ip(), 0))
+                    .await
+                    .unwrap();
+                let port = udp.local_addr().unwrap().port();
+                let request = FirewallCheckUdpRequest {
+                    internal_udp_port: port,
+                    external_udp_port: 0,
+                    sender_udp_key: 0,
+                };
+                stream
+                    .write_all(&encode_packet(
+                        OP_EMULEPROT,
+                        OP_FWCHECKUDPREQ,
+                        &request.encode(),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    read_firewall_udp_reply(&udp).await,
+                    FirewallUdp {
+                        error_code: 1,
+                        udp_port: port
+                    },
                 );
                 stream
                     .write_all(&crate::ed2k_tcp::codec::encode_empty_shared_files_answer())
@@ -121,6 +153,7 @@ async fn accepted_probe_preserves_listener_ownership_without_hydration_or_payloa
             hello_identity: peer_hello_identity(),
             secure_ident: secure.as_ref(),
             runtime: runtime.as_ref(),
+            dht: &dht,
             job_token: job.token,
             file_hash: if mode == 2 {
                 Ed2kHash([0x62; 16])
