@@ -477,6 +477,7 @@ async fn direct_download_scheduler_attributes_a4af_results_to_the_switched_file(
             },
             false,
             &Default::default(),
+            None,
         )
         .await
         .unwrap();

@@ -203,7 +203,7 @@ impl EmulebbCore {
                 evidence,
                 runtime: Arc::clone(&self.ed2k_transfers),
                 attempts: Arc::clone(&self.download_attempts),
-                events: Arc::clone(&self.download_events),
+                on_created: self.download_change_observer(),
                 transport_available: self.download_transport_available(),
             })
             .await

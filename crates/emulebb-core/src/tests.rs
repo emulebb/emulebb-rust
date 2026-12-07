@@ -813,6 +813,7 @@ pub(crate) async fn admit_scheduler_test_job(
             },
             true,
             &Default::default(),
+            None,
         )
         .await
         .unwrap();

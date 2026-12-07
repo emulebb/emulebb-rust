@@ -2,7 +2,7 @@
 use super::*;
 use crate::{DownloadSummary, download_attempts::DownloadAttemptControl};
 use anyhow::Context;
-use emulebb_ed2k::ed2k_transfer::{Ed2kTransferRuntime, RetainedRead};
+use emulebb_ed2k::ed2k_transfer::{DownloadJobChangeObserver, Ed2kTransferRuntime, RetainedRead};
 use emulebb_metadata::{DownloadAdmissionEvidence, DownloadJobRequest};
 
 pub(crate) struct DownloadCreateCommand {
@@ -12,7 +12,7 @@ pub(crate) struct DownloadCreateCommand {
     pub evidence: DownloadAdmissionEvidence,
     pub runtime: Arc<Ed2kTransferRuntime>,
     pub attempts: Arc<DownloadAttemptControl>,
-    pub events: Arc<crate::download_events::DownloadEvents>,
+    pub on_created: DownloadJobChangeObserver,
     pub transport_available: bool,
 }
 
@@ -83,7 +83,12 @@ pub(super) async fn process(
         .await?;
     let admitted = command
         .runtime
-        .admit_download_job(&command.request, command.redownload, &command.evidence)
+        .admit_download_job(
+            &command.request,
+            command.redownload,
+            &command.evidence,
+            Some(command.on_created),
+        )
         .await?;
     #[cfg(test)]
     let gate = publication_gate.lock().unwrap().clone();
@@ -92,11 +97,10 @@ pub(super) async fn process(
         gate.entered.notify_one();
         gate.release.notified().await;
     }
-    // Publish immediately after durable admission, before response projection
-    // can fail or the requesting connection can discard its reply.
+    // The native admission owner already notified observers at commit.
+    // Wake scheduling after successful catalog publication.
     if admitted.created {
         command.attempts.changed.notify_one();
-        command.events.changed(admitted.job.token.job_id);
     }
     let _fence = command.runtime.lock_category_publication().await;
     let running = command.attempts.snapshot();

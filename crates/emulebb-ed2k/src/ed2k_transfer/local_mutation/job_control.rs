@@ -15,7 +15,12 @@ const CONTROL_WORKSPACE: usize = PUBLICATION_WORKSPACE + 1024 * 1024;
 const MAX_DOWNLOAD_NAME_BYTES: usize = 65_536;
 
 enum Control<'a> {
-    Admit(&'a DownloadJobRequest, bool, &'a DownloadAdmissionEvidence),
+    Admit(
+        &'a DownloadJobRequest,
+        bool,
+        &'a DownloadAdmissionEvidence,
+        Option<&'a transfer::DownloadJobChangeObserver>,
+    ),
     Start(
         JobToken,
         &'a Path,
@@ -38,7 +43,12 @@ enum Control<'a> {
     ),
 }
 enum OwnedControl {
-    Admit(DownloadJobRequest, bool, DownloadAdmissionEvidence),
+    Admit(
+        DownloadJobRequest,
+        bool,
+        DownloadAdmissionEvidence,
+        Option<transfer::DownloadJobChangeObserver>,
+    ),
     Start(
         JobToken,
         PathBuf,
@@ -78,7 +88,7 @@ impl LocalMutationRegistry {
     ) -> Result<oneshot::Receiver<Result<RetainedRead<ControlResult>>>> {
         // Validate caller backing before cloning it under the admitted workspace.
         match &change {
-            Control::Admit(request, _, evidence) => {
+            Control::Admit(request, _, evidence, _) => {
                 evidence.payload_bytes()?;
                 ensure!(
                     request.file_hash.len() == 32
@@ -100,9 +110,12 @@ impl LocalMutationRegistry {
         Self::reap(&mut state);
         let lease = Self::reserve_unit(&mut state, CONTROL_WORKSPACE, true, false)?;
         let change = match change {
-            Control::Admit(request, redownload, evidence) => {
-                OwnedControl::Admit(request.clone(), redownload, evidence.clone())
-            }
+            Control::Admit(request, redownload, evidence, observer) => OwnedControl::Admit(
+                request.clone(),
+                redownload,
+                evidence.clone(),
+                observer.cloned(),
+            ),
             Control::Start(token, path, observer) => {
                 OwnedControl::Start(token, path.to_owned(), observer.cloned())
             }
@@ -138,7 +151,7 @@ impl LocalMutationRegistry {
             let mut committed = false;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (hash, old_token) = match &change {
-                    OwnedControl::Admit(request, _, _) => (request.file_hash.clone(), None),
+                    OwnedControl::Admit(request, ..) => (request.file_hash.clone(), None),
                     OwnedControl::Start(token, ..)
                     | OwnedControl::Begin(token, _)
                     | OwnedControl::End(token, _)
@@ -156,7 +169,7 @@ impl LocalMutationRegistry {
                 let hash = hash.parse::<emulebb_kad_proto::Ed2kHash>()?;
                 // Filesystem capacity and SQL snapshots are acquired before any
                 // content/stripe guard. The original worker owns every phase.
-                let availability = if let OwnedControl::Admit(request, redownload, evidence) =
+                let availability = if let OwnedControl::Admit(request, redownload, evidence, _) =
                     &change
                 {
                     let root_cut = epoch.load(Ordering::Acquire);
@@ -211,7 +224,7 @@ impl LocalMutationRegistry {
                 };
                 let stripe = eligibility.begin_mutation(&[hash.0])?;
                 let result = match &change {
-                    OwnedControl::Admit(request, redownload, evidence) => {
+                    OwnedControl::Admit(request, redownload, evidence, observer) => {
                         let (cut, root_cut, state) = availability.as_ref().expect("admission cut");
                         let value = metadata.admit_available_download_job(
                             request,
@@ -224,6 +237,9 @@ impl LocalMutationRegistry {
                             },
                         )?;
                         committed = value.created;
+                        if committed && let Some(observer) = observer {
+                            observer(value.job.token.job_id);
+                        }
                         ControlResult::Admission(value)
                     }
                     OwnedControl::Start(token, path, observer) => {
@@ -370,16 +386,21 @@ impl transfer::Ed2kTransferRuntime {
     }
 
     /// Native admission preserves active duplicates unchanged. Busy occurs
-    /// before effects; after admission the existing owner completes publication.
+    /// before effects. Notify observers under the content fence after the first
+    /// commit, even if later publication fails.
     pub async fn admit_download_job(
         &self,
         request: &DownloadJobRequest,
         redownload: bool,
         evidence: &DownloadAdmissionEvidence,
+        observer: Option<transfer::DownloadJobChangeObserver>,
     ) -> Result<RetainedRead<DownloadJobAdmission>> {
         let result = self
             .local_mutations
-            .submit_control(self, Control::Admit(request, redownload, evidence))?
+            .submit_control(
+                self,
+                Control::Admit(request, redownload, evidence, observer.as_ref()),
+            )?
             .await
             .map_err(|_| LocalMutationError::Unknown)??;
         Ok(result.map(|result| match result {
@@ -606,7 +627,7 @@ mod tests {
         let mut input = request();
         input.expected_size_bytes = Some(32_768);
         let admitted = runtime
-            .admit_download_job(&input, false, &Default::default())
+            .admit_download_job(&input, false, &Default::default(), None)
             .await
             .unwrap();
         let token = admitted.job.token;
@@ -701,7 +722,7 @@ mod tests {
         let mut input = request();
         input.expected_size_bytes = Some(16);
         let admitted = runtime
-            .admit_download_job(&input, false, &Default::default())
+            .admit_download_job(&input, false, &Default::default(), None)
             .await
             .unwrap();
         let token = admitted.job.token;
@@ -780,7 +801,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let runtime = transfer::Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
         let admitted = runtime
-            .admit_download_job(&request(), false, &Default::default())
+            .admit_download_job(&request(), false, &Default::default(), None)
             .await
             .unwrap();
         let token = admitted.job.token;
@@ -841,7 +862,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let runtime = transfer::Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
         let admitted = runtime
-            .admit_download_job(&request(), false, &Default::default())
+            .admit_download_job(&request(), false, &Default::default(), None)
             .await
             .unwrap();
         assert!(admitted.created);
@@ -895,7 +916,7 @@ mod tests {
         duplicate.display_name = "other.bin".into();
         duplicate.intent = emulebb_metadata::DownloadIntent::Stopped;
         let duplicate = runtime
-            .admit_download_job(&duplicate, true, &Default::default())
+            .admit_download_job(&duplicate, true, &Default::default(), None)
             .await
             .unwrap();
         assert!(!duplicate.created);
@@ -926,7 +947,7 @@ mod tests {
                 .unwrap()
         );
         let next = runtime
-            .admit_download_job(&request(), false, &Default::default())
+            .admit_download_job(&request(), false, &Default::default(), None)
             .await
             .unwrap();
         assert!(next.created);
@@ -961,7 +982,7 @@ mod tests {
         let mut input = request();
         input.expected_size_bytes = Some(16);
         let admitted = runtime
-            .admit_download_job(&input, false, &Default::default())
+            .admit_download_job(&input, false, &Default::default(), None)
             .await
             .unwrap();
         let token = admitted.job.token;
@@ -1030,6 +1051,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admission_observer_survives_publication_failure_and_ignores_duplicate() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = transfer::Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+        let (reached, ready) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        runtime
+            .local_mutations
+            .install_publication_gate(reached, gate);
+        let (sender, events) = std::sync::mpsc::channel();
+        let observer: transfer::DownloadJobChangeObserver = Arc::new(move |id| {
+            sender.send(id).unwrap();
+        });
+        let request = request();
+        let evidence = DownloadAdmissionEvidence {
+            initial_peers: emulebb_metadata::MetadataDownloadInitialPeers {
+                sources: vec![emulebb_metadata::MetadataTransferSource {
+                    ip: "192.0.2.9".into(),
+                    tcp_port: 4662,
+                    user_hash: None,
+                    connect_options: None,
+                    file_comment: String::new(),
+                    file_rating: 0,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let receipt = runtime
+            .local_mutations
+            .submit_control(
+                &runtime,
+                Control::Admit(&request, false, &evidence, Some(&observer)),
+            )
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let job = runtime
+            .metadata
+            .latest_download_job(&request.file_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            runtime
+                .metadata
+                .download_job_sources_after(job.token, 0, 10)
+                .unwrap()
+                .sources[0]
+                .source
+                .ip,
+            "192.0.2.9",
+        );
+        let sql = rusqlite::Connection::open(root.path().join("metadata.sqlite")).unwrap();
+        sql.execute_batch("ALTER TABLE library_files RENAME TO unavailable_library_files")
+            .unwrap();
+        release.send(()).unwrap();
+        let Err(error) = receipt.await.unwrap() else {
+            panic!("publication unexpectedly succeeded");
+        };
+        assert!(matches!(
+            error.downcast_ref::<LocalMutationError>(),
+            Some(LocalMutationError::Committed),
+        ));
+        assert_eq!(events.try_recv().unwrap(), job.token.job_id);
+        assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+
+        sql.execute_batch("ALTER TABLE unavailable_library_files RENAME TO library_files")
+            .unwrap();
+        let duplicate = runtime
+            .admit_download_job(&request, false, &evidence, Some(observer))
+            .await
+            .unwrap();
+        assert!(!duplicate.created);
+        assert_eq!(duplicate.job.token, job.token);
+        assert!(events.try_recv().is_err());
+        drop(duplicate);
+        assert!(runtime.local_mutations.seal_and_drain().await.is_err());
+    }
+
+    #[tokio::test]
     async fn cancelled_control_caller_does_not_abandon_publication() {
         let root = tempfile::tempdir().unwrap();
         let runtime = transfer::Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
@@ -1053,7 +1156,7 @@ mod tests {
             ..Default::default()
         };
         let receipt = registry
-            .submit_control(&runtime, Control::Admit(&request(), false, &evidence))
+            .submit_control(&runtime, Control::Admit(&request(), false, &evidence, None))
             .unwrap();
         ready.await.unwrap();
         drop(receipt);
