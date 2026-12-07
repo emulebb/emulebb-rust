@@ -8,7 +8,7 @@ use std::{
 };
 
 use emulebb_kad_proto::Ed2kHash;
-use emulebb_metadata::{MetadataSharedDirectoryRoot, NativeFileFingerprint};
+use emulebb_metadata::{MetadataSharedDirectoryRoot, MetadataStore, NativeFileFingerprint};
 
 use super::super::{Ed2kResumeManifest, Ed2kSharedEntry, Ed2kSharedRange, Ed2kTransferRuntime};
 
@@ -165,6 +165,9 @@ async fn observed_delivery_restores_only_its_path_and_keeps_independent_copy() {
         .metadata
         .set_shared_root_accessible(&root, false)
         .unwrap();
+    let scan_store = MetadataStore::open(profile.join("metadata.sqlite")).unwrap();
+    let failed_scan = scan_store.shared_root_scan_watermark(&root).unwrap();
+    let scan_completion = scan_store.shared_root_scan_completion(&root).unwrap();
     let stale = runtime.root_observation_epoch().await;
     drop(runtime.begin_category_root_mutation().await.unwrap());
     let relative = delivered
@@ -194,6 +197,10 @@ async fn observed_delivery_restores_only_its_path_and_keeps_independent_copy() {
             .unwrap()
             .is_none()
     );
+    assert_eq!(
+        scan_store.shared_root_scan_watermark(&root).unwrap(),
+        failed_scan
+    );
     let epoch = runtime.root_observation_epoch().await;
     assert!(
         runtime
@@ -208,6 +215,26 @@ async fn observed_delivery_restores_only_its_path_and_keeps_independent_copy() {
             )
             .await
             .unwrap()
+    );
+    assert_ne!(
+        scan_store.shared_root_scan_watermark(&root).unwrap(),
+        failed_scan
+    );
+    assert_eq!(
+        scan_store.shared_root_scan_completion(&root).unwrap(),
+        scan_completion
+    );
+    assert!(
+        !scan_store
+            .withdraw_failed_root_scans([(root.clone(), failed_scan)])
+            .unwrap()
+    );
+    assert!(
+        runtime
+            .metadata
+            .next_shared_copy(&delivered.hash, 0, 65_536)
+            .unwrap()
+            .is_some()
     );
     let copy = runtime
         .metadata

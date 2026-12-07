@@ -59,6 +59,7 @@ fn overlapping_roots_withdraw_independently_and_keep_hash_cache() {
         accessible: true,
     });
     store.replace_shared_directory_roots(&roots).unwrap();
+    let initial = store.shared_root_scan_watermark(&root).unwrap();
     let hash = "00112233445566778899aabbccddeeff";
     store
         .connection()
@@ -107,6 +108,7 @@ fn overlapping_roots_withdraw_independently_and_keep_hash_cache() {
         count, 0,
         "membership and verification must roll back together"
     );
+    assert_eq!(store.shared_root_scan_watermark(&root).unwrap(), initial);
     store
         .connection()
         .unwrap()
@@ -142,6 +144,7 @@ fn overlapping_roots_withdraw_independently_and_keep_hash_cache() {
         (0, 0),
         "projection failure must roll back admission"
     );
+    assert_eq!(store.shared_root_scan_watermark(&root).unwrap(), initial);
     let verified_file = (
         file.clone(),
         PathBuf::from("nested/Sample.bin"),
@@ -188,6 +191,9 @@ fn overlapping_roots_withdraw_independently_and_keep_hash_cache() {
             std::iter::once(verified_file.clone()),
         )
         .unwrap();
+    let scanned = store.shared_root_scan_watermark(&root).unwrap();
+    assert_eq!(scanned.admission_revision, initial.admission_revision);
+    assert_eq!(scanned.scan_revision, initial.scan_revision + 1);
     store
         .replace_root_memberships(
             &nested,

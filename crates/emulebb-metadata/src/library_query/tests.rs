@@ -110,7 +110,8 @@ fn fixture() -> MetadataStore {
             tx.execute("INSERT INTO local_file_instances(path_id,known_file_id,size_bytes,native_identity,verified_fingerprint,verified_at_s)
                 VALUES(?1,?2,?3,x'01',x'02',0)",params![path,byte,size]).unwrap();
             tx.execute(
-                "INSERT INTO shared_file_memberships VALUES(1,?1,?2,'Unrelated-copy.bin',0,0,NULL)",
+                "INSERT INTO shared_file_memberships(root_id,path_id,known_file_id,relative_path,first_seen_at_s,last_seen_at_s,removed_at_s)
+                 VALUES(1,?1,?2,'Unrelated-copy.bin',0,0,NULL)",
                 params![path, byte],
             )
             .unwrap();
@@ -539,7 +540,8 @@ fn indexed_queries_seek_all_views_and_sorts_among_a_hundred_thousand_hashes() {
             tx.execute("INSERT INTO local_file_instances(path_id,known_file_id,size_bytes,native_identity,verified_fingerprint,verified_at_s)
                 VALUES(?1,?2,32,x'01',x'02',0)",params![path,id]).unwrap();
             tx.execute(
-                "INSERT INTO shared_file_memberships VALUES(1,?1,?2,'Sample.bin',0,0,NULL)",
+                "INSERT INTO shared_file_memberships(root_id,path_id,known_file_id,relative_path,first_seen_at_s,last_seen_at_s,removed_at_s)
+                 VALUES(1,?1,?2,'Sample.bin',0,0,NULL)",
                 params![path, id],
             )
             .unwrap();

@@ -618,6 +618,7 @@ mod tests {
             }])
             .unwrap();
         // A candidate admitted before identity binding cannot remain eligible afterwards.
+        let stale_scan = store.shared_root_scan_watermark(&root).unwrap();
         store.upsert_verified_local_content(&content).unwrap();
         assert!(
             store
@@ -651,15 +652,37 @@ mod tests {
                 .0
         );
         assert!(store.upsert_verified_local_content(&content).is_err());
+        let member = (
+            alias.clone(),
+            PathBuf::from("different-leaf.bin"),
+            proof.clone(),
+        );
+        store
+            .replace_root_memberships(&root, &stale_scan, std::slice::from_ref(&member))
+            .unwrap();
+        let retained_revision: i64 = store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT point_admission_revision FROM shared_file_memberships WHERE removed_at_s IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(retained_revision > stale_scan.admission_revision);
+        assert_eq!(store.active_shared_content_count().unwrap(), 0);
+        assert!(
+            !store
+                .try_verified_share_batch(&[[0x22; 16]])
+                .unwrap()
+                .unwrap()[0]
+                .0
+        );
         store
             .replace_root_memberships(
                 &root,
                 &store.shared_root_scan_watermark(&root).unwrap(),
-                &[(
-                    alias.clone(),
-                    PathBuf::from("different-leaf.bin"),
-                    proof.clone(),
-                )],
+                &[member],
             )
             .unwrap();
         assert_eq!(

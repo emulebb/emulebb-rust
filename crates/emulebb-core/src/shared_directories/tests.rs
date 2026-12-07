@@ -1510,14 +1510,16 @@ async fn root_scan_keeps_successful_membership_separate_from_offline_root() {
 }
 
 #[tokio::test]
-async fn failed_full_scan_preserves_replacement_and_withdraws_current_sibling() {
+async fn failed_full_scan_preserves_replacement_and_new_share_but_withdraws_offline_sibling() {
     let base = scratch_dir("failed-scan-root-incarnation");
     let incoming = base.join("incoming");
     let original_path = base.join("original");
     let original_offline = base.join("original-offline");
+    let recovered_path = base.join("recovered");
+    let recovered_offline = base.join("recovered-offline");
     let sibling_path = base.join("sibling");
     let sibling_offline = base.join("sibling-offline");
-    for root in [&incoming, &original_path, &sibling_path] {
+    for root in [&incoming, &original_path, &recovered_path, &sibling_path] {
         fs::create_dir_all(root).unwrap();
     }
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap())
@@ -1534,6 +1536,11 @@ async fn failed_full_scan_preserves_replacement_and_withdraws_current_sibling() 
         .await
         .unwrap()
         .unwrap();
+    let recovered = core
+        .create_library_root(recovered_path.to_str().unwrap(), false)
+        .await
+        .unwrap()
+        .unwrap();
     let sibling_file = sibling_path.join("Sample.bin");
     fs::write(&sibling_file, b"retained sibling sample").unwrap();
     let sibling_share = core
@@ -1545,9 +1552,26 @@ async fn failed_full_scan_preserves_replacement_and_withdraws_current_sibling() 
         .unwrap();
 
     fs::rename(&original_path, &original_offline).unwrap();
+    fs::rename(&recovered_path, &recovered_offline).unwrap();
     fs::rename(&sibling_path, &sibling_offline).unwrap();
     let failed = scan_shared_files(&core).await.unwrap().inaccessible_roots;
-    assert_eq!(failed.len(), 2);
+    assert_eq!(failed.len(), 3);
+    let store = &core.metadata_store;
+    let recovered_completion = store.shared_root_scan_completion(&recovered_path).unwrap();
+    fs::rename(&recovered_offline, &recovered_path).unwrap();
+    let recovered_file = recovered_path.join("New.bin");
+    fs::write(&recovered_file, b"sample admitted after the failed walk").unwrap();
+    let recovered_share = core
+        .share_local_file(LocalShareCreate {
+            path: recovered_file.to_str().unwrap().to_owned(),
+            name: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.shared_root_scan_completion(&recovered_path).unwrap(),
+        recovered_completion
+    );
 
     fs::rename(&original_offline, &original_path).unwrap();
     assert!(matches!(
@@ -1571,8 +1595,7 @@ async fn failed_full_scan_preserves_replacement_and_withdraws_current_sibling() 
         .await
         .unwrap();
 
-    let store = &core.metadata_store;
-    assert_eq!(store.active_shared_content_count().unwrap(), 2);
+    assert_eq!(store.active_shared_content_count().unwrap(), 3);
     assert!(
         withdraw_failed_scan_roots(&core, failed.clone())
             .await
@@ -1589,6 +1612,19 @@ async fn failed_full_scan_preserves_replacement_and_withdraws_current_sibling() 
     assert!(!store.library_root(sibling.id).unwrap().unwrap().accessible);
     assert!(
         store
+            .library_root(recovered.id)
+            .unwrap()
+            .unwrap()
+            .accessible
+    );
+    assert!(
+        store
+            .active_local_file_by_hash(&recovered_share.hash)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
             .active_local_file_by_hash(&replacement_share.hash)
             .unwrap()
             .is_some()
@@ -1603,8 +1639,13 @@ async fn failed_full_scan_preserves_replacement_and_withdraws_current_sibling() 
     assert!(publish_reload_catalog(&core, true, || true).await.unwrap());
     assert!(!core.shared_root_unpublished.load(Ordering::Acquire));
     let offered = core.shares().await;
-    assert_eq!(offered.len(), 1);
-    assert_eq!(offered[0].hash, replacement_share.hash);
+    assert_eq!(offered.len(), 2);
+    assert!(
+        offered
+            .iter()
+            .any(|item| item.hash == replacement_share.hash)
+    );
+    assert!(offered.iter().any(|item| item.hash == recovered_share.hash));
 
     assert!(!withdraw_failed_scan_roots(&core, failed).await.unwrap());
     let epoch = core
@@ -1617,6 +1658,98 @@ async fn failed_full_scan_preserves_replacement_and_withdraws_current_sibling() 
     core.ed2k_transfers
         .finish_scoped_root_publication(epoch)
         .await;
+    drop(reload);
+    core.drain_persistence().await.unwrap();
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn successful_full_scan_keeps_newer_point_share_and_prunes_only_older_missing_members() {
+    let base = scratch_dir("successful-scan-point-admission");
+    let incoming = base.join("incoming");
+    let root = base.join("root");
+    let sibling = base.join("sibling");
+    for dir in [&incoming, &root, &sibling] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap())
+        .unwrap()
+        .with_incoming_dir(incoming);
+    let reload = core.shared_reload_gate.lock().await;
+    let store = &core.metadata_store;
+    let root_id = core
+        .create_library_root(root.to_str().unwrap(), false)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let sibling_id = core
+        .create_library_root(sibling.to_str().unwrap(), false)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+
+    let missing_path = root.join("Missing.bin");
+    fs::write(&missing_path, b"previously shared file").unwrap();
+    let missing = core
+        .share_local_file(LocalShareCreate {
+            path: missing_path.to_str().unwrap().to_owned(),
+            name: None,
+        })
+        .await
+        .unwrap();
+    fs::remove_file(&missing_path).unwrap();
+    let sibling_path = sibling.join("Sample.bin");
+    fs::write(&sibling_path, b"file from fresh sibling scan").unwrap();
+    let sibling_share = core
+        .share_native_local_file_with_progress(&sibling_path, None, None)
+        .await
+        .unwrap();
+    let scan = scan_shared_files(&core).await.unwrap();
+    assert!(scan.inaccessible_roots.is_empty());
+    assert_eq!(scan.files.len(), 1);
+    assert_eq!(store.active_shared_content_count().unwrap(), 1);
+
+    let new_path = root.join("New.bin");
+    fs::write(&new_path, b"new share after the root walk").unwrap();
+    let new_share = core
+        .share_local_file(LocalShareCreate {
+            path: new_path.to_str().unwrap().to_owned(),
+            name: None,
+        })
+        .await
+        .unwrap();
+    persist_scanned_roots(&core, scan.root_files).await.unwrap();
+    assert!(publish_reload_catalog(&core, false, || true).await.unwrap());
+    assert_eq!(
+        store.shared_root_scan_completion(&root).unwrap(),
+        Some((root_id, 1))
+    );
+    assert_eq!(
+        store.shared_root_scan_completion(&sibling).unwrap(),
+        Some((sibling_id, 1))
+    );
+    assert!(
+        store
+            .active_local_file_by_hash(&missing.hash)
+            .unwrap()
+            .is_none()
+    );
+    let offered = core.shares().await;
+    assert_eq!(offered.len(), 2);
+    assert!(offered.iter().any(|item| item.hash == new_share.hash));
+    assert!(offered.iter().any(|item| item.hash == sibling_share.hash));
+
+    fs::remove_file(&new_path).unwrap();
+    let current = scan_shared_files(&core).await.unwrap();
+    persist_scanned_roots(&core, current.root_files)
+        .await
+        .unwrap();
+    assert!(publish_reload_catalog(&core, false, || true).await.unwrap());
+    let offered = core.shares().await;
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].hash, sibling_share.hash);
     drop(reload);
     core.drain_persistence().await.unwrap();
     fs::remove_dir_all(base).unwrap();

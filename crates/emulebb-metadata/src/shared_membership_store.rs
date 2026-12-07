@@ -384,26 +384,33 @@ impl MetadataStore {
             return Ok(false);
         }
         let now = unix_s();
+        let admission_revision: i64 = tx.query_row(
+            "UPDATE shared_directory_roots
+             SET admission_revision=admission_revision+1,
+                 accessible=CASE WHEN ?2 THEN 1 ELSE accessible END
+             WHERE id=?1 RETURNING admission_revision",
+            params![root_id, observed_root],
+            |row| row.get(0),
+        )?;
         if observed_root {
-            tx.execute(
-                "UPDATE shared_directory_roots SET accessible=1 WHERE id=?1",
-                [root_id],
-            )?;
             tx.execute("UPDATE shared_directory_root_origins SET accessible=1 WHERE root_id=?1 AND shareable=1", [root_id])?;
         }
         tx.execute(
             "INSERT INTO shared_file_memberships(
-                root_id, path_id, known_file_id, relative_path, first_seen_at_s, last_seen_at_s, removed_at_s
-             ) VALUES (?1, ?2, (SELECT known_file_id FROM local_file_instances WHERE path_id=?2), ?3, ?4, ?4, NULL)
+                root_id, path_id, known_file_id, relative_path, first_seen_at_s, last_seen_at_s,
+                removed_at_s, point_admission_revision
+             ) VALUES (?1, ?2, (SELECT known_file_id FROM local_file_instances WHERE path_id=?2), ?3, ?4, ?4, NULL, ?5)
              ON CONFLICT(root_id, path_id) DO UPDATE SET
                 relative_path = excluded.relative_path,
                 last_seen_at_s = excluded.last_seen_at_s,
-                removed_at_s = NULL",
+                removed_at_s = NULL,
+                point_admission_revision = excluded.point_admission_revision",
             params![
                 root_id,
                 path_id,
                 NativePath::from(relative).display_path(),
-                now
+                now,
+                admission_revision,
             ],
         )?;
         // WHY: replacing unchanged evidence fires the projection's INSERT
@@ -671,7 +678,12 @@ impl MetadataStore {
                 root,
                 watermark.ignore_rules_revision,
             )?;
-            ensure!(current == *watermark, "watch recovery changed during scan");
+            // A point admission does not complete a scan or acknowledge watcher loss.
+            ensure!(
+                current.watch_loss_revision == watermark.watch_loss_revision
+                    && current.scan_revision == watermark.scan_revision,
+                "watch recovery changed during scan"
+            );
             Some(tx.query_row(
                 "SELECT revision FROM library_catalog_revision WHERE id=1",
                 [],
@@ -706,20 +718,27 @@ impl MetadataStore {
             let native_path = NativePath::from(path.as_path());
             // WHY: one atomic scan repeats these point operations for every
             // path. Reuse compiled statements while holding the metadata lock.
-            let (path_id, known_file_id, fingerprint_bytes, secondary) = match tx.prepare_cached(
+            let (path_id, known_file_id, fingerprint_bytes, secondary, point_admission_revision) = match tx.prepare_cached(
                 "SELECT local_file_instances.path_id, local_file_instances.known_file_id,
-                        local_file_instances.verified_fingerprint, local_file_instances.secondary_identity
+                        local_file_instances.verified_fingerprint, local_file_instances.secondary_identity,
+                        COALESCE(m.point_admission_revision,0)
                  FROM local_file_instances
                  JOIN local_paths ON local_paths.id = local_file_instances.path_id
+                 LEFT JOIN shared_file_memberships m ON m.path_id=local_file_instances.path_id AND m.root_id=?3
                  WHERE local_paths.platform = ?1 AND local_paths.native_path = ?2")?.query_row(
-                params![NativePath::platform(), native_path.storage_bytes()],
+                params![NativePath::platform(), native_path.storage_bytes(), root_id],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?,
-                    row.get::<_, Vec<u8>>(2)?, crate::native_file::optional_identity_from_row(row, 3)?)),
+                    row.get::<_, Vec<u8>>(2)?, crate::native_file::optional_identity_from_row(row, 3)?, row.get::<_, i64>(4)?)),
             ) {
                 Ok(cached) => cached,
                 Err(rusqlite::Error::QueryReturnedNoRows) if !watched_recovery => continue,
                 Err(error) => return Err(error.into()),
             };
+            // WHY: a newer point admission has better evidence for this path.
+            // Do not restamp the candidate or undo a subsequent withdrawal.
+            if point_admission_revision > watermark.admission_revision {
+                continue;
+            }
             let matched = NativeFileFingerprint::from_storage_bytes(&fingerprint_bytes)
                 .is_some_and(|stored| stored.safely_matches(current_fingerprint));
             if !matched {
@@ -777,8 +796,9 @@ impl MetadataStore {
         tx.execute(
             "UPDATE shared_file_memberships SET removed_at_s = ?2
             WHERE root_id = ?1 AND removed_at_s IS NULL
+              AND point_admission_revision <= ?3
               AND path_id NOT IN (SELECT path_id FROM temp.scanned_membership_paths)",
-            params![root_id, now],
+            params![root_id, now, watermark.admission_revision],
         )?;
         tracing::debug!(
             phase = "membershipsBound",
@@ -874,7 +894,7 @@ impl MetadataStore {
         Ok(any_changed)
     }
 
-    /// Withdraw unsuccessful scans only for the same active root and scan revision.
+    /// Withdraw unsuccessful scans only while both root revisions remain current.
     pub fn withdraw_failed_root_scans(
         &self,
         roots: impl IntoIterator<Item = (PathBuf, MetadataRootScanWatermark)>,
@@ -890,19 +910,21 @@ impl MetadataStore {
                 "SELECT EXISTS(
                      SELECT 1 FROM shared_directory_roots r
                      JOIN local_paths p ON p.id=r.path_id
-                     WHERE r.id=?1 AND r.scan_revision=?2 AND p.platform=?3 AND p.native_path=?4
+                     WHERE r.id=?1 AND r.scan_revision=?2 AND r.admission_revision=?3
+                       AND p.platform=?4 AND p.native_path=?5
                        AND r.enabled=1 AND r.deleted_at_s IS NULL
                  )",
                 params![
                     watermark.root_id,
                     watermark.scan_revision,
+                    watermark.admission_revision,
                     NativePath::platform(),
                     native_path
                 ],
                 |row| row.get(0),
             )?;
-            // WHY: a failed walk has no authority over a replacement at the
-            // same path or over a newer successful scan of the original root.
+            // A replacement root, successful scan or verified path admission
+            // can supersede an earlier failed walk.
             if still_current {
                 any_changed |= set_root_accessibility(&tx, watermark.root_id, false, removed_at)?;
             }

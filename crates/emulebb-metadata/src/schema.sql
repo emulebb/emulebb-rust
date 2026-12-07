@@ -407,6 +407,7 @@ CREATE TABLE shared_directory_roots (
     scan_required INTEGER NOT NULL DEFAULT 0 CHECK(scan_required IN (0, 1)),
     watch_loss_revision INTEGER NOT NULL DEFAULT 0 CHECK(watch_loss_revision >= 0),
     scan_revision INTEGER NOT NULL DEFAULT 0 CHECK(scan_revision >= 0),
+    admission_revision INTEGER NOT NULL DEFAULT 0 CHECK(admission_revision >= 0),
     shareable INTEGER NOT NULL DEFAULT 1 CHECK(shareable IN (0, 1)),
     accessible INTEGER NOT NULL DEFAULT 1 CHECK(accessible IN (0, 1)),
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
@@ -452,6 +453,7 @@ CREATE TABLE shared_file_memberships (
     first_seen_at_s INTEGER NOT NULL CHECK(first_seen_at_s >= 0),
     last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0),
     removed_at_s INTEGER CHECK(removed_at_s IS NULL OR removed_at_s >= 0),
+    point_admission_revision INTEGER NOT NULL DEFAULT 0 CHECK(point_admission_revision >= 0),
     PRIMARY KEY(root_id, path_id),
     FOREIGN KEY(path_id, known_file_id) REFERENCES local_file_instances(path_id, known_file_id)
         ON UPDATE CASCADE ON DELETE CASCADE

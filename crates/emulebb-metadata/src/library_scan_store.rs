@@ -14,6 +14,7 @@ pub struct MetadataRootScanWatermark {
     pub(crate) root_id: i64,
     pub(crate) watch_loss_revision: i64,
     pub(crate) scan_revision: i64,
+    pub(crate) admission_revision: i64,
     pub(crate) ignore_rules_revision: u64,
 }
 
@@ -43,13 +44,13 @@ impl MetadataStore {
             .map_err(Into::into)
     }
 
-    /// Capture the active root's identity and loss revision before scanning it.
+    /// Capture the root identity, watch loss, scan and admission revisions before walking it.
     pub fn shared_root_scan_watermark(&self, root: &Path) -> Result<MetadataRootScanWatermark> {
         let native = NativePath::from(root);
         let conn = self.connection()?;
         let ignore_rules_revision = self.shared_ignore_rules_revision();
         Ok(conn.query_row(
-            "SELECT r.id,r.watch_loss_revision,r.scan_revision FROM shared_directory_roots r
+            "SELECT r.id,r.watch_loss_revision,r.scan_revision,r.admission_revision FROM shared_directory_roots r
              JOIN local_paths p ON p.id=r.path_id
              WHERE p.platform=?1 AND p.native_path=?2 AND r.enabled=1 AND r.deleted_at_s IS NULL",
             params![NativePath::platform(), native.storage_bytes()],
@@ -58,6 +59,7 @@ impl MetadataStore {
                     root_id: row.get(0)?,
                     watch_loss_revision: row.get(1)?,
                     scan_revision: row.get(2)?,
+                    admission_revision: row.get(3)?,
                     ignore_rules_revision,
                 })
             },
@@ -100,7 +102,7 @@ pub(crate) fn watched_root_recovery_watermark_on_connection(
 ) -> Result<MetadataRootScanWatermark> {
     let native = NativePath::from(root);
     conn.query_row(
-        "SELECT r.watch_loss_revision,r.scan_revision FROM shared_directory_roots r
+        "SELECT r.watch_loss_revision,r.scan_revision,r.admission_revision FROM shared_directory_roots r
          JOIN local_paths p ON p.id=r.path_id
          WHERE r.id=?1 AND p.platform=?2 AND p.native_path=?3
            AND r.enabled=1 AND r.deleted_at_s IS NULL AND r.watch_enabled=1
@@ -111,6 +113,7 @@ pub(crate) fn watched_root_recovery_watermark_on_connection(
                 root_id: id,
                 watch_loss_revision: row.get(0)?,
                 scan_revision: row.get(1)?,
+                admission_revision: row.get(2)?,
                 ignore_rules_revision,
             })
         },
