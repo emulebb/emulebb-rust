@@ -627,7 +627,7 @@ fn test_select_phase2_contacts_honors_configured_fanout_above_k() {
         })
         .collect();
 
-    let selected = select_phase2_contacts(&responded, target, 15);
+    let selected = select_phase2_contacts(&responded, &TraversalKind::Store, target, 15);
     assert_eq!(selected.len(), 15);
 }
 
@@ -643,7 +643,7 @@ fn test_select_phase2_contacts_respects_fanout_ceiling() {
         })
         .collect();
 
-    let selected = select_phase2_contacts(&responded, target, 3);
+    let selected = select_phase2_contacts(&responded, &TraversalKind::Store, target, 3);
     assert_eq!(selected.len(), 3);
 }
 
@@ -2018,6 +2018,7 @@ fn find_buddy_request(target: NodeId) -> FindBuddyReq {
 fn find_buddy_req_count_is_the_store_contact_count() {
     let kind = TraversalKind::FindBuddy {
         request: find_buddy_request(NodeId::from_bytes([0x55; 16])),
+        refused_buddy_ips: HashSet::new(),
     };
     assert_eq!(req_count_for_kind(&kind), KADEMLIA_STORE);
     assert_eq!(KADEMLIA_STORE, 0x04);
@@ -2050,6 +2051,7 @@ async fn test_find_buddy_walk_req_carries_store_contact_count() {
             target,
             search_kind: TraversalKind::FindBuddy {
                 request: find_buddy_request(target),
+                refused_buddy_ips: HashSet::new(),
             },
             timeout: Duration::from_millis(100),
             response_grace: Duration::ZERO,
@@ -2129,6 +2131,7 @@ async fn test_find_buddy_action_walk_targets_each_tolerated_responder() {
             responded: &responded,
             kind: TraversalKind::FindBuddy {
                 request: request.clone(),
+                refused_buddy_ips: HashSet::new(),
             },
             target,
             query_timeout: Duration::from_millis(30),
@@ -2172,7 +2175,7 @@ async fn test_find_buddy_action_walk_targets_each_tolerated_responder() {
 /// SEARCHFINDBUDDY_TOTAL (SearchManager.cpp:324), so at most 10 responders are
 /// ever asked per search round.
 #[tokio::test]
-async fn test_find_buddy_action_walk_stops_at_the_oracle_answer_target() {
+async fn test_find_buddy_walk_replaces_refused_ips_within_the_oracle_answer_target() {
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
     let rpc = RpcManager::new(
         Arc::clone(&transport),
@@ -2183,21 +2186,45 @@ async fn test_find_buddy_action_walk_stops_at_the_oracle_answer_target() {
 
     let target = NodeId::from_bytes([0x55; 16]);
     let responded: Vec<TraversalContact> = (1u8..=12)
-        .map(|n| TraversalContact {
-            id: NodeId::from_bytes([0, 0, 0, 0, n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-            addr: format!("192.168.1.{}:4672", n).parse().unwrap(),
-            tcp_port: 0,
-            version: 9,
+        .map(|n| {
+            let mut id = target.0;
+            id[15] ^= n;
+            TraversalContact {
+                id: NodeId::from_bytes(id),
+                addr: format!("192.168.1.{n}:4672").parse().unwrap(),
+                tcp_port: 0,
+                version: 9,
+            }
         })
         .collect();
+
+    let refused_buddy_ips = [Ipv4Addr::new(192, 168, 1, 1)].into_iter().collect();
+    let kind = TraversalKind::FindBuddy {
+        request: find_buddy_request(target),
+        refused_buddy_ips,
+    };
+    let mut candidates = responded
+        .iter()
+        .take(11)
+        .map(|contact| TraversalCandidate {
+            contact: contact.clone(),
+            state: CandidateState::Responded,
+            distance: contact.id.distance(&target),
+        })
+        .collect::<Vec<_>>();
+    candidates[10].state = CandidateState::Pending;
+    assert!(
+        !lookup_phase_done(&candidates, &kind, 10),
+        "the replacement must get a routing query"
+    );
+    candidates[10].state = CandidateState::Responded;
+    assert!(lookup_phase_done(&candidates, &kind, 10));
 
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
             responded: &responded,
-            kind: TraversalKind::FindBuddy {
-                request: find_buddy_request(target),
-            },
+            kind,
             target,
             query_timeout: Duration::from_millis(30),
             // Generous budget: OS timer granularity paces each jump-start emit
@@ -2221,4 +2248,17 @@ async fn test_find_buddy_action_walk_stops_at_the_oracle_answer_target() {
         emulebb_kad_proto::constants::SEARCHFINDBUDDY_TOTAL,
         "the walk must ask exactly SEARCHFINDBUDDY_TOTAL responders"
     );
+    let asked: HashSet<_> = outgoing
+        .into_iter()
+        .map(|(addr, bytes)| {
+            let KadPacket::FindBuddyReq(sent) = KadPacket::decode(&bytes).unwrap() else {
+                panic!("expected KADEMLIA_FINDBUDDY_REQ");
+            };
+            assert_eq!(sent, find_buddy_request(target));
+            addr
+        })
+        .collect();
+    assert!(!asked.contains(&responded[0].addr));
+    assert!(asked.contains(&responded[10].addr));
+    assert!(!asked.contains(&responded[11].addr));
 }

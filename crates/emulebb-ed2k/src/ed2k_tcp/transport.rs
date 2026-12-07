@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    io,
+    fmt, io,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -33,6 +33,16 @@ fn diagnostic_remote_peer_hash(packet: &EmuleTcpPacket) -> Option<[u8; 16]> {
         _ => None,
     }
     .map(|profile| profile.identity.user_hash)
+}
+
+/// Attached only when the socket's actual connect call returned a refusal.
+#[derive(Debug)]
+pub(super) struct PeerTcpConnectRefused(SocketAddr);
+
+impl fmt::Display for PeerTcpConnectRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TCP connection refused by {}", self.0)
+    }
 }
 
 /// One decoded eD2k TCP packet.
@@ -385,9 +395,15 @@ impl Ed2kTransport {
         .with_context(|| {
             format!("failed to pin eD2k egress to the bind interface for {bind_ip}")
         })?;
-        let mut stream = tokio::time::timeout(timeout, socket.connect(peer_addr))
+        let mut stream = match tokio::time::timeout(timeout, socket.connect(peer_addr))
             .await
-            .with_context(|| format!("timed out connecting to eD2k peer {peer_addr}"))??;
+            .with_context(|| format!("timed out connecting to eD2k peer {peer_addr}"))?
+        {
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                return Err(error).context(PeerTcpConnectRefused(peer_addr));
+            }
+            result => result?,
+        };
         stream
             .set_nodelay(true)
             .with_context(|| format!("failed to enable TCP_NODELAY for peer {peer_addr}"))?;

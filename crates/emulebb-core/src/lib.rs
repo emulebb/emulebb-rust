@@ -46,7 +46,7 @@ use emulebb_ed2k::{
         search_source_udp_server_batches,
     },
     ed2k_tcp::{
-        Ed2kCallbackSessionHandle, Ed2kEstablishedPeerContext, Ed2kHelloIdentity,
+        BuddyLinkEnd, Ed2kCallbackSessionHandle, Ed2kEstablishedPeerContext, Ed2kHelloIdentity,
         Ed2kListenerOptions, Ed2kPeerDownloadFile, Ed2kPeerDownloadOptions,
         Ed2kPeerDownloadOutcome, Ed2kPeerDownloadReport, Ed2kPeerUploadContext, Ed2kSecureIdent,
         HelloBuddySnapshot, OutboundBuddyLinkOptions, PeerHelloUdpReachability,
@@ -5976,9 +5976,17 @@ async fn run_kad_buddy_search(
         "starting Kad FINDBUDDY walk near {} (we are firewalled, seeking a buddy)",
         request.buddy_id
     );
+    let refused_ips = runtime
+        .kad_buddy
+        .lock()
+        .await
+        .refused_outgoing_buddy_ips(binding, Instant::now());
+    if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding) {
+        return Ok(());
+    }
     runtime
         .dht
-        .find_buddy_search(request, RpcWorkClass::Interactive)
+        .find_buddy_search(request, RpcWorkClass::Interactive, refused_ips)
         .await;
     Ok(())
 }
@@ -6989,7 +6997,7 @@ async fn handle_kad_find_buddy_res(
     {
         let mut state = runtime.kad_buddy.lock().await;
         if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
-            || !state.offer_outgoing_buddy(&buddy, binding)
+            || !state.offer_outgoing_buddy(&buddy, binding, Instant::now())
         {
             return;
         }
@@ -7058,7 +7066,8 @@ async fn run_outgoing_buddy_offers(
                 result = &mut link => result,
             }
         };
-        let failed_before_end = result.is_err();
+        let refused = matches!(&result, Ok(BuddyLinkEnd::CandidateRefused));
+        let failed_before_end = refused || result.is_err();
         if let Err(error) = result {
             tracing::debug!(peer = %buddy.tcp_addr, "outbound Kad buddy link failed: {error:#}");
         }
@@ -7086,9 +7095,16 @@ async fn run_outgoing_buddy_offers(
             current_cancel.take();
             return;
         }
-        let Some(next) =
-            state.next_outgoing_buddy_offer(buddy.tcp_addr, OffsetDateTime::now_utc(), kad_binding)
-        else {
+        let now = Instant::now();
+        if refused && runtime.dht.is_running() {
+            state.record_outgoing_buddy_refusal(buddy.tcp_addr, kad_binding, now);
+        }
+        let Some(next) = state.next_outgoing_buddy_offer(
+            buddy.tcp_addr,
+            OffsetDateTime::now_utc(),
+            kad_binding,
+            now,
+        ) else {
             current_cancel.take();
             return;
         };

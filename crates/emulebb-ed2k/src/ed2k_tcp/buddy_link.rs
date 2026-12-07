@@ -44,7 +44,7 @@ use super::hello::{
     build_hello_responses, decode_emule_info_profile, decode_hello_answer_profile,
     decode_hello_profile, encode_emule_info_answer, encode_hello_request,
 };
-use super::transport::{Ed2kTransport, EmuleTcpPacket};
+use super::transport::{Ed2kTransport, EmuleTcpPacket, PeerTcpConnectRefused};
 use super::{
     Ed2kCallbackSessionHandle, Ed2kHelloIdentity, OP_BUDDYPING, OP_BUDDYPONG, OP_CALLBACK,
     OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_HELLO, OP_HELLOANSWER,
@@ -55,6 +55,8 @@ use crate::ed2k_client_udp::ReaskSourceHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuddyLinkEnd {
+    /// The TCP dial was explicitly refused before HELLO or link authorization.
+    CandidateRefused,
     Cancelled,
     PeerClosed,
     ReceiveTimedOut,
@@ -139,10 +141,19 @@ pub async fn run_outbound_buddy_link(
         &hello_identity,
         timeout,
     );
-    let mut transport = tokio::select! {
+    let connected = tokio::select! {
         biased;
         () = cancel.cancelled() => return Ok(BuddyLinkEnd::Cancelled),
-        result = connect => result.with_context(|| format!("failed to establish buddy link to {buddy_addr}"))?,
+        result = connect => result,
+    };
+    let mut transport = match connected {
+        Err(error) if error.is::<PeerTcpConnectRefused>() => {
+            debug!("outbound Kad buddy candidate {buddy_addr} refused TCP: {error:#}");
+            return Ok(BuddyLinkEnd::CandidateRefused);
+        }
+        result => {
+            result.with_context(|| format!("failed to establish buddy link to {buddy_addr}"))?
+        }
     };
     let Some(registry_token) = authorize_ready.await else {
         return Ok(BuddyLinkEnd::Cancelled);
@@ -174,6 +185,7 @@ pub async fn run_outbound_buddy_link(
 
     drop(_retire_relay);
     match &result {
+        Ok(BuddyLinkEnd::CandidateRefused) => {}
         Ok(BuddyLinkEnd::Cancelled) => {
             info!("outbound Kad buddy link to {buddy_addr} cancelled")
         }
@@ -578,10 +590,10 @@ mod tests {
 
     use emulebb_kad_dht::{DhtConfig, DhtNode};
     use emulebb_kad_proto::NodeId;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::{TcpListener, TcpSocket, TcpStream};
     use tokio_util::sync::CancellationToken;
 
-    use super::super::transport::{Ed2kTransport, Ed2kTransportMode};
+    use super::super::transport::{Ed2kTransport, Ed2kTransportMode, PeerTcpConnectRefused};
     use super::super::{
         Ed2kHelloIdentity, EmuleTcpPacket, OP_BUDDYPING, OP_BUDDYPONG, OP_CALLBACK, OP_EMULEPROT,
         OP_HELLO, OP_REASKCALLBACKTCP, encode_hello_answer, encode_packet,
@@ -619,6 +631,44 @@ mod tests {
             connect_options: 0,
             direct_udp_callback: false,
         }
+    }
+
+    #[tokio::test]
+    async fn buddy_dial_marks_only_actual_tcp_refusal() {
+        let bind_ip = std::net::Ipv4Addr::LOCALHOST;
+        // Reserve the endpoint without listening. A TCP dial to it is refused
+        // without racing a separate process for a released port.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from((bind_ip, 0))).unwrap();
+        let binding = crate::networking::EgressBinding::new(
+            bind_ip,
+            crate::networking::EgressRoute::DirectSystemRoute,
+        );
+        let result = connect_and_hello_buddy(
+            binding.clone(),
+            socket.local_addr().unwrap(),
+            [0xCD; 16],
+            0,
+            None,
+            &dummy_hello_identity(),
+            Duration::from_secs(6),
+        )
+        .await;
+        let refused = result.expect_err("the reserved port is not listening");
+        assert!(refused.is::<PeerTcpConnectRefused>(), "{refused:#}");
+
+        let result = connect_and_hello_buddy(
+            binding,
+            "[::1]:4662".parse().unwrap(),
+            [0xCD; 16],
+            0,
+            None,
+            &dummy_hello_identity(),
+            Duration::from_secs(1),
+        )
+        .await;
+        let unsupported = result.expect_err("the buddy dial is IPv4-only");
+        assert!(!unsupported.is::<PeerTcpConnectRefused>());
     }
 
     async fn answer_buddy_hello(listener: TcpListener, identity: Ed2kHelloIdentity) {

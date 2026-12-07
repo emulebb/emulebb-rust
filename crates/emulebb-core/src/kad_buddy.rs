@@ -22,7 +22,7 @@
 //!   (`m_tNextFindBuddy`, find-buddy delayed 5 min after a firewall recheck).
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, HashSet, VecDeque},
     net::{Ipv4Addr, SocketAddr},
     time::{Duration, Instant},
 };
@@ -32,6 +32,8 @@ use time::{OffsetDateTime, SignedDuration};
 use tokio_util::sync::CancellationToken;
 
 const MAX_RESERVE_BUDDY_OFFERS: usize = 8;
+const MAX_REFUSED_BUDDY_IPS: usize = 64;
+const BUDDY_REFUSAL_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 const UNVERIFIED_UDP_BUDDY_DELAY: Duration = Duration::from_secs(6 * 60);
 
 /// The installed public IPv4 and lifecycle epoch for Kad UDP.
@@ -161,6 +163,54 @@ pub struct OutgoingBuddy {
     pub acquired_at: OffsetDateTime,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct OutgoingBuddyRefusals {
+    binding: Option<OutgoingBuddyBinding>,
+    retry_at: BTreeMap<Ipv4Addr, Instant>,
+}
+
+impl OutgoingBuddyRefusals {
+    fn record(&mut self, endpoint: SocketAddr, binding: OutgoingBuddyBinding, now: Instant) {
+        let SocketAddr::V4(endpoint) = endpoint else {
+            return;
+        };
+        if self.binding != Some(binding) {
+            self.retry_at.clear();
+            self.binding = Some(binding);
+        }
+        self.retry_at.retain(|_, retry_at| now < *retry_at);
+        self.retry_at
+            .insert(*endpoint.ip(), now + BUDDY_REFUSAL_COOLDOWN);
+        if self.retry_at.len() > MAX_REFUSED_BUDDY_IPS
+            && let Some((oldest, _)) = self.retry_at.iter().min_by_key(|(_, until)| **until)
+        {
+            let oldest = *oldest;
+            self.retry_at.remove(&oldest);
+        }
+    }
+
+    fn contains(&self, endpoint: SocketAddr, binding: OutgoingBuddyBinding, now: Instant) -> bool {
+        let SocketAddr::V4(endpoint) = endpoint else {
+            return false;
+        };
+        self.binding == Some(binding)
+            && self
+                .retry_at
+                .get(endpoint.ip())
+                .is_some_and(|retry_at| now < *retry_at)
+    }
+
+    fn active_ips(&self, binding: OutgoingBuddyBinding, now: Instant) -> HashSet<Ipv4Addr> {
+        if self.binding != Some(binding) {
+            return HashSet::new();
+        }
+        self.retry_at
+            .iter()
+            .filter_map(|(ip, retry_at)| (now < *retry_at).then_some(*ip))
+            .collect()
+    }
+}
+
 /// Process-local buddy/callback subsystem state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KadBuddyState {
@@ -172,6 +222,7 @@ pub struct KadBuddyState {
     outgoing: Option<OutgoingBuddy>,
     outgoing_connecting: bool,
     reserve_buddy_offers: VecDeque<OutgoingBuddy>,
+    outgoing_refusals: OutgoingBuddyRefusals,
     publication_cancel: Option<CancellationToken>,
     /// Timestamp and binding of the last outgoing search.
     last_search: Option<(OffsetDateTime, OutgoingBuddyBinding)>,
@@ -381,14 +432,38 @@ impl KadBuddyState {
         }
     }
 
+    /// Suppress the IPv4 address from a current route's refused TCP dial.
+    pub(crate) fn record_outgoing_buddy_refusal(
+        &mut self,
+        endpoint: SocketAddr,
+        binding: OutgoingBuddyBinding,
+        now: Instant,
+    ) {
+        self.outgoing_refusals.record(endpoint, binding, now);
+    }
+
+    pub(crate) fn refused_outgoing_buddy_ips(
+        &self,
+        binding: OutgoingBuddyBinding,
+        now: Instant,
+    ) -> HashSet<Ipv4Addr> {
+        self.outgoing_refusals.active_ips(binding, now)
+    }
+
     /// Admit an offer from the active search. A single connecting task owns the
     /// attempt sequence and can take a reserve after a failed HELLO.
     pub(crate) fn offer_outgoing_buddy(
         &mut self,
         buddy: &OutgoingBuddy,
         binding: OutgoingBuddyBinding,
+        monotonic_now: Instant,
     ) -> bool {
-        if self.outgoing.is_some() || !self.outgoing_search_is_current(buddy.acquired_at, binding) {
+        if self.outgoing.is_some()
+            || !self.outgoing_search_is_current(buddy.acquired_at, binding)
+            || self
+                .outgoing_refusals
+                .contains(buddy.tcp_addr, binding, monotonic_now)
+        {
             return false;
         }
         if self.outgoing_connecting {
@@ -435,10 +510,15 @@ impl KadBuddyState {
         failed_endpoint: SocketAddr,
         now: OffsetDateTime,
         binding: OutgoingBuddyBinding,
+        monotonic_now: Instant,
     ) -> Option<OutgoingBuddy> {
         if self.can_establish_outgoing_buddy(now, binding) {
             while let Some(offer) = self.reserve_buddy_offers.pop_front() {
-                if offer.tcp_addr != failed_endpoint {
+                if offer.tcp_addr != failed_endpoint
+                    && !self
+                        .outgoing_refusals
+                        .contains(offer.tcp_addr, binding, monotonic_now)
+                {
                     return Some(offer);
                 }
             }
@@ -751,16 +831,17 @@ mod tests {
         let mut state = KadBuddyState::new();
         let binding = (None, 1);
         let replacement_binding = (None, 2);
+        let now = Instant::now();
         state.mark_search_started(first.acquired_at, binding);
-        assert!(!state.offer_outgoing_buddy(&first, replacement_binding));
-        assert!(state.offer_outgoing_buddy(&first, binding));
-        assert!(!state.offer_outgoing_buddy(&second, binding));
+        assert!(!state.offer_outgoing_buddy(&first, replacement_binding, now));
+        assert!(state.offer_outgoing_buddy(&first, binding, now));
+        assert!(!state.offer_outgoing_buddy(&second, binding, now));
         assert!(!state.can_establish_outgoing_buddy(second.acquired_at, replacement_binding));
         assert!(state.outgoing_buddy_udp_endpoint().is_none());
         assert!(state.outgoing_publication_lease().is_none());
 
         let replacement = state
-            .next_outgoing_buddy_offer(first.tcp_addr, second.acquired_at, binding)
+            .next_outgoing_buddy_offer(first.tcp_addr, second.acquired_at, binding, now)
             .unwrap();
         assert_eq!(replacement, second);
         assert!(state.can_establish_outgoing_buddy(second.acquired_at, binding));
@@ -776,6 +857,59 @@ mod tests {
         assert!(state.outgoing_buddy_udp_endpoint().is_none());
         assert!(state.clear_outgoing_buddy_if(&replacement));
         assert!(lease.is_cancelled());
+    }
+
+    #[test]
+    fn refused_buddy_ip_is_skipped_across_ports_and_attempts_until_cooldown_expires() {
+        let mut state = KadBuddyState::new();
+        let first = outgoing();
+        let alternate_port = OutgoingBuddy {
+            tcp_addr: addr(7, 4663),
+            udp_addr: addr(7, 4673),
+            ..first.clone()
+        };
+        let next_peer = OutgoingBuddy {
+            tcp_addr: addr(8, 4662),
+            udp_addr: addr(8, 4672),
+            ..first.clone()
+        };
+        let now = Instant::now();
+        let binding = (None, 1);
+
+        state.mark_search_started(first.acquired_at, binding);
+        assert!(state.offer_outgoing_buddy(&first, binding, now));
+        assert!(!state.offer_outgoing_buddy(&alternate_port, binding, now));
+        assert!(!state.offer_outgoing_buddy(&next_peer, binding, now));
+
+        state.record_outgoing_buddy_refusal(first.tcp_addr, binding, now);
+        assert_eq!(
+            state.next_outgoing_buddy_offer(first.tcp_addr, first.acquired_at, binding, now),
+            Some(next_peer.clone())
+        );
+        assert!(
+            state
+                .next_outgoing_buddy_offer(next_peer.tcp_addr, first.acquired_at, binding, now)
+                .is_none()
+        );
+        assert!(!state.offer_outgoing_buddy(&alternate_port, binding, now));
+        assert_eq!(
+            state.refused_outgoing_buddy_ips(binding, now),
+            [Ipv4Addr::new(10, 0, 0, 7)].into_iter().collect()
+        );
+        assert!(state.refused_outgoing_buddy_ips((None, 2), now).is_empty());
+
+        let expired_at = now + BUDDY_REFUSAL_COOLDOWN;
+        let later_offer = OutgoingBuddy {
+            acquired_at: first.acquired_at + SignedDuration::hours(1),
+            ..alternate_port
+        };
+        state.mark_search_started(later_offer.acquired_at, binding);
+        assert!(!state.offer_outgoing_buddy(
+            &later_offer,
+            binding,
+            expired_at - Duration::from_millis(1)
+        ));
+        assert!(state.offer_outgoing_buddy(&later_offer, binding, expired_at));
     }
 
     #[test]
