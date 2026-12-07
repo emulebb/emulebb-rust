@@ -784,6 +784,8 @@ pub struct Ed2kServerLoopOptions {
     /// Learned public-IP cell (eMule `theApp` public IP), set from the HighID
     /// `OP_IDCHANGE`. Created by core and shared with the UDP reask loop.
     pub public_ip: crate::reachability::ExternalReachability,
+    /// Daemon-owned probe history retained when this P2P runtime is replaced.
+    pub udp_poll_schedule: Arc<super::ServerUdpPollSchedule>,
     /// Runtime-scoped authority used to issue one pending reachability lease per
     /// server attempt. Only the selected session's lease is activated.
     pub reachability_writer: crate::reachability::RuntimeReachabilityWriter,

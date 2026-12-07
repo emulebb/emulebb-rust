@@ -1232,6 +1232,7 @@ impl EmulebbCore {
             shutdown: Arc::clone(&shutdown),
             server_control: server_control_rx,
             public_ip: ed2k_public_ip.clone(),
+            udp_poll_schedule: Arc::clone(&self.ed2k_server_udp_poll_schedule),
             reachability_writer: reachability_writer.clone(),
             server_list_events: Some(server_list_events_tx),
             callback_sessions: callback_sessions.clone(),

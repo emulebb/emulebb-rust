@@ -92,6 +92,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         shutdown,
         server_control,
         public_ip,
+        udp_poll_schedule,
         reachability_writer,
         server_list_events,
         callback_sessions,
@@ -123,7 +124,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         shutdown: Arc::clone(&shutdown),
         session_cancel: CancellationToken::new(),
         public_ip,
-        udp_poll_schedule: Arc::default(),
+        udp_poll_schedule,
         udp_status_interval,
         activation: ServerSessionActivation::active(),
         server_list_events,
@@ -1189,8 +1190,8 @@ mod tests {
             Ed2kBackgroundSearchInterrupted, Ed2kServerConnectMode, Ed2kServerControlHandle,
             Ed2kServerListEventReceiver, Ed2kServerSearchHandle, OP_IDCHANGE, OP_LOGINREQUEST,
             OP_SEARCHREQUEST, OP_SERVERIDENT, OP_SERVERLIST, OP_SERVERMESSAGE,
-            ed2k_server_control_channel, ed2k_server_list_event_channel, encode_packet,
-            new_ed2k_server_search_channel, search_keyword_via_background_session,
+            ServerUdpPollSchedule, ed2k_server_control_channel, ed2k_server_list_event_channel,
+            encode_packet, new_ed2k_server_search_channel, search_keyword_via_background_session,
         },
         ed2k_tcp::{Ed2kHelloIdentity, ed2k_callback_session_channel, emule_connect_options},
         ed2k_transfer::IndexedSharedCatalog,
@@ -1237,6 +1238,7 @@ mod tests {
             initial_plan,
             connect_options,
             super::super::session_driver::SERVER_UDP_STATUS_TICK,
+            Arc::default(),
         )
     }
 
@@ -1244,6 +1246,7 @@ mod tests {
         initial_plan: Ed2kServerConnectPlan,
         connect_options: u8,
         udp_status_interval: Duration,
+        udp_poll_schedule: Arc<ServerUdpPollSchedule>,
     ) -> TestServerLoop {
         let (plan, plan_rx) = watch::channel(initial_plan);
         let state = Arc::new(RwLock::new(Ed2kServerState::default()));
@@ -1277,6 +1280,7 @@ mod tests {
             shutdown: Arc::clone(&shutdown),
             server_control: server_control_rx,
             public_ip: reachability.clone(),
+            udp_poll_schedule,
             reachability_writer: reachability_lease.writer(),
             server_list_events: Some(server_list_events),
             callback_sessions,
@@ -1421,6 +1425,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connected_udp_status_poll_preserves_cadence_when_runtime_is_replaced() {
+        use super::super::tests::bind_status_poll_test_server;
+        use super::super::{OP_EDONKEYPROT, OP_GLOBSERVSTATREQ};
+
+        let (listener, udp) = bind_status_poll_test_server().await;
+        let endpoint = listener.local_addr().unwrap();
+        let plan = Ed2kServerConnectPlan::new(
+            test_config(vec![endpoint.to_string()], true),
+            Ed2kServerConnectMode::Manual,
+        );
+        let schedule = Arc::new(ServerUdpPollSchedule::default());
+        let tick = Duration::from_millis(50);
+        let start_runtime = || {
+            spawn_test_server_loop_with_status_interval(
+                plan.clone(),
+                emule_connect_options(false),
+                tick,
+                Arc::clone(&schedule),
+            )
+        };
+
+        let first = start_runtime();
+        let mut stream = accept_login_on(&listener).await;
+        establish_login(&mut stream).await;
+        wait_for_connected_endpoint(&first.state, endpoint).await;
+        let mut packet = [0u8; 64];
+        let (len, _) = timeout(Duration::from_secs(1), udp.recv_from(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 6);
+        assert_eq!(&packet[..2], &[OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
+        stop_test_server_loop(first).await;
+
+        let replacement = start_runtime();
+        let mut stream = accept_login_on(&listener).await;
+        establish_login(&mut stream).await;
+        wait_for_connected_endpoint(&replacement.state, endpoint).await;
+        assert!(
+            timeout(tick * 5, udp.recv_from(&mut packet)).await.is_err(),
+            "a replacement P2P runtime must honor the daemon's existing poll deadline"
+        );
+        stop_test_server_loop(replacement).await;
+    }
+
+    #[tokio::test]
     async fn connected_udp_status_poll_preserves_cadence_and_rejects_a_superseded_address_reply() {
         use std::net::Ipv4Addr;
 
@@ -1439,6 +1489,7 @@ mod tests {
             ),
             emule_connect_options(false),
             tick,
+            Arc::default(),
         );
         let mut stream = accept_login_on(&listener).await;
         establish_login(&mut stream).await;
