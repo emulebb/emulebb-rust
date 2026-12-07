@@ -96,7 +96,7 @@ describe("canonical settings", () => {
     await waitFor(() => expect(screen.getByText("Saved changes require a daemon restart.")).toBeInTheDocument());
     expect(identity).toHaveDisplayValue("Stock eMule 0.72a");
     expect(screen.getByText("Running: eMuleBB Rust")).toBeInTheDocument();
-    expect(screen.getByLabelText("Nickname", { exact: true })).toHaveValue("https://emulebb.github.io");
+    expect(screen.getByLabelText("Nickname", { exact: true })).toHaveValue("https://emulebb.org");
   });
 
   it("resets a custom leaf and shows saved versus running state", async () => {
@@ -153,7 +153,7 @@ describe("canonical settings", () => {
     expect(patch).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "Discard and reload" }));
     await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(screen.getByLabelText("Nickname", { exact: true })).toHaveValue("https://emulebb.github.io"));
+    await waitFor(() => expect(screen.getByLabelText("Nickname", { exact: true })).toHaveValue("https://emulebb.org"));
     expect(patch).toHaveBeenCalledTimes(1);
   });
 

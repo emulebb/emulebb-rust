@@ -344,7 +344,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     names = {artifact["name"] for artifact in data["artifacts"]}
     local = local_asset_urls is not None
     nightly = not local and data.get("channel") == "nightly"
-    docs = "https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/"
+    docs = "https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/"
     if local:
         if (data.get("origin") != "local-development" or "workflow" not in data or data["workflow"] is not None
                 or data.get("publicationEligible") is not False or set(local_asset_urls) != names | {candidate_name}):

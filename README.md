@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://emulebb.github.io/assets/brand/rust-social-preview.png" alt="eMuleBB Rust, the universal eMule daemon" width="960" height="480" />
+  <img src="https://emulebb.org/assets/brand/rust-social-preview.png" alt="eMuleBB Rust, the universal eMule daemon" width="960" height="480" />
 </p>
 
 <h1 align="center">eMuleBB Rust</h1>
@@ -11,13 +11,13 @@
 
 <p align="center">
   <a href="https://github.com/emulebb/emulebb-rust/releases"><strong>Nightly downloads</strong></a> &nbsp;&middot;&nbsp;
-  <a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/"><strong>First launch</strong></a>
+  <a href="https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/"><strong>First launch</strong></a>
 </p>
 <p align="center">
   <a href="#downloads-and-platforms">Platforms</a> &middot;
-  <a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-CONTRIBUTING/">Contribute</a> &middot;
-  <a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/">REST API</a> &middot;
-  <a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/#roadmap">Roadmap</a> &middot;
+  <a href="https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-CONTRIBUTING/">Contribute</a> &middot;
+  <a href="https://emulebb.org/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/">REST API</a> &middot;
+  <a href="https://emulebb.org/emulebb-tooling/products/emulebb-rust/#roadmap">Roadmap</a> &middot;
   <a href="#help-and-security">Help</a>
 </p>
 <p align="center">
@@ -54,7 +54,7 @@ release's `SHA256SUMS` before installing.
 | **Docker and generic NAS** | Linux amd64, arm64 | OCI image or Docker Compose bundle listed in the Nightly release notes |
 
 **Install and run.** Follow the
-[platform guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/)
+[platform guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/)
 for profile paths, storage access, and 24/7 operation. The macOS DMGs are
 unsigned and unnotarized. On Android, open the app and start its foreground
 service after installation or reboot.
@@ -101,7 +101,7 @@ on Linux amd64 or arm64.
 
 ## Get started
 
-1. Follow your [platform's run instructions](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/).
+1. Follow your [platform's run instructions](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/).
    Keep the complete extracted archive layout, including `webui`.
 2. Open **<http://127.0.0.1:20017/>** on the daemon host. The default listener
    is **`0.0.0.0:20017`**. Native packages use the ready key
@@ -119,7 +119,7 @@ settings; mutable client settings live in the profile database.
 Startup may fetch discovery inputs and start configured networking. During beta,
 an incompatible database requires an entirely fresh profile; preserve the
 stopped old profile, payloads and matching binary for rollback. The
-[getting-started guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/)
+[getting-started guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/)
 covers everyday operation, shutdown and troubleshooting.
 
 ## Use the API
@@ -127,8 +127,8 @@ covers everyday operation, shutdown and troubleshooting.
 All `/api/v1` routes use the **`X-API-Key`** header. Start with read-only
 `GET /api/v1/capabilities` and `GET /api/v1/status`; keep credentials in headers.
 
-- [API consumer guide](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/)
-- [OpenAPI contract](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/api/REST-API-OPENAPI.yaml)
+- [API consumer guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/)
+- [OpenAPI contract](https://emulebb.org/emulebb-tooling/products/emulebb-rust/api/REST-API-OPENAPI.yaml)
 
 The beta API is still evolving; use the contract for your selected build.
 
@@ -148,7 +148,7 @@ this trust set. Updated roots arrive with new client builds.
 <td width="50%" valign="top">
 <h3>Work on the client</h3>
 <p>Improve the daemon, browser console, tests or documentation.</p>
-<a href="https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-CONTRIBUTING/">Build and validation guide</a> &middot; <a href="CONTRIBUTING.md">Contributing</a>
+<a href="https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-CONTRIBUTING/">Build and validation guide</a> &middot; <a href="CONTRIBUTING.md">Contributing</a>
 </td>
 <td width="50%" valign="top">
 <h3>Find the next change</h3>
@@ -160,7 +160,7 @@ this trust set. Updated roots arrive with new client builds.
 
 ## Help and security
 
-- [Troubleshoot startup, listeners and logs](https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/#common-problems).
+- [Troubleshoot startup, listeners and logs](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/#common-problems).
 - [Report a bug](https://github.com/emulebb/emulebb-rust/issues) with the package
   version and sanitized reproduction steps.
 - Follow [private security reporting](SECURITY.md) for vulnerabilities.

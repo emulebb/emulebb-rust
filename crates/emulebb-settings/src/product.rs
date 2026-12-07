@@ -171,7 +171,7 @@ pub enum SharedFilesVisibility {
     Off,
 }
 
-pub const DEFAULT_NICKNAME: &str = "https://emulebb.github.io";
+pub const DEFAULT_NICKNAME: &str = "https://emulebb.org";
 
 /// Product identity advertised in eD2K peer handshakes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
