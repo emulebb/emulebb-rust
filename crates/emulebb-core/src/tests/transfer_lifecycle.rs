@@ -1262,6 +1262,15 @@ async fn delivery_outside_roots_rechecks_the_verified_output() {
     let result =
         crate::shared_dir_monitor::admit_delivered_path(&core, &path, &fingerprint, &hash).await;
     assert!(result.is_err());
+    core.metadata_store
+        .add_shared_file_ignore_pattern("*.bin")
+        .unwrap();
+    let result =
+        crate::shared_dir_monitor::admit_delivered_path(&core, &path, &fingerprint, &hash).await;
+    let Err(error) = result else {
+        panic!("an ignored replacement must fail delivery verification");
+    };
+    assert!(format!("{error:#}").contains("delivered output changed before shared root admission"));
     assert!(
         !core
             .metadata_store

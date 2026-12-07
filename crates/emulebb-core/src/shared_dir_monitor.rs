@@ -1631,16 +1631,29 @@ async fn admit_verified_path(
     path: &Path,
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
-    recover_observed_root: bool,
+    is_delivery: bool,
 ) -> anyhow::Result<VerifiedPathAdmission> {
     let metadata = tokio::fs::metadata(long_path(path)).await?;
     for _ in 0..16 {
         let policy = load_shared_file_ignore_policy(core)?;
         if policy.should_ignore(path, &metadata) {
+            if is_delivery {
+                // Ignoring the file skips sharing, but finalization still
+                // needs the same delivery evidence as admission outside roots.
+                run_root_io(
+                    core,
+                    RootIoRequest::InspectDelivery(
+                        Vec::new(),
+                        path.to_path_buf(),
+                        fingerprint.clone(),
+                    ),
+                )
+                .await?;
+            }
             return Ok(VerifiedPathAdmission::Ignored);
         }
         let ignore_revision = policy.revision();
-        let epoch = if recover_observed_root {
+        let epoch = if is_delivery {
             Some(core.ed2k_transfers.root_observation_epoch().await)
         } else {
             None
@@ -1652,7 +1665,7 @@ async fn admit_verified_path(
             && roots
                 .iter()
                 .any(|root| root.shareable && path.starts_with(long_path(&root.path)));
-        let request = if recover_observed_root {
+        let request = if is_delivery {
             RootIoRequest::InspectDelivery(roots, path.to_path_buf(), fingerprint.clone())
         } else {
             RootIoRequest::Inspect(roots)
@@ -1663,7 +1676,7 @@ async fn admit_verified_path(
         let mut admitted = false;
         let mut retry = false;
         for (root, observed) in roots {
-            if !root.shareable || !observed || (!root.accessible && !recover_observed_root) {
+            if !root.shareable || !observed || (!root.accessible && !is_delivery) {
                 continue;
             }
             let root_path = &root.path;
@@ -1687,7 +1700,7 @@ async fn admit_verified_path(
                 Ok(value) => admitted |= value,
                 Err(error)
                     if error.is::<emulebb_metadata::SharedIgnorePolicyChanged>()
-                        || recover_observed_root
+                        || is_delivery
                             && matches!(
                             error.downcast_ref::<emulebb_ed2k::ed2k_transfer::LocalMutationError>(),
                             Some(emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy)
