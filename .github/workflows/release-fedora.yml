@@ -101,7 +101,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
-          ref: 02bc8e0abe5a7826d8914efd4bf658da5b5226f6
+          ref: ad9544e7e2331d193156111eedeec76520fb0cee
           path: tooling
           persist-credentials: false
       - name: Download the source-bound GNU payload
