@@ -295,7 +295,8 @@ use ed2k_sources::{
 };
 use kad_buddy::{
     BuddyNeedInput, FindBuddyReqRefusal, INCOMING_BUDDY_ATTACH_TIMEOUT_SECS, IncomingBuddy,
-    KadBuddyState, OutgoingBuddy, buddy_search_target, find_buddy_res_matches,
+    KadBuddyState, OutgoingBuddy, OutgoingBuddyBinding, buddy_search_target,
+    find_buddy_res_matches, synchronized_outgoing_buddy_binding,
 };
 #[cfg(test)]
 use kad_hello::{
@@ -5732,9 +5733,9 @@ const KAD_BUDDY_TICK_SECS: u64 = 30;
 const KAD_BUDDY_LINK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Buddy-management driver (oracle `ClientList` buddy upkeep + `Kademlia`
-/// find-buddy timer): when we are TCP-firewalled (LowID) with a verified-
-/// firewalled UDP status and Kad is bootstrapped, search Kad near our derived
-/// buddy target and ask a reachable candidate to be our buddy
+/// find-buddy timer): when we are TCP-firewalled (LowID) and UDP has been
+/// verified closed or stayed unverified, search Kad near our derived buddy
+/// target and ask a reachable candidate to be our buddy
 /// (`KADEMLIA_FINDBUDDY_REQ`). The `FINDBUDDY_RES` reply is recorded by the
 /// inbound dispatch. Re-search resumes automatically after a buddy is lost.
 async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>) {
@@ -5758,7 +5759,7 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
             break;
         }
 
-        let need = current_buddy_need(&runtime).await;
+        let (need, binding) = current_buddy_need(&runtime).await;
         if !need.needs_buddy() {
             searches.abort_all();
         }
@@ -5778,7 +5779,7 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
         );
 
         let now = OffsetDateTime::now_utc();
-        {
+        let search_binding = {
             let mut state = runtime.kad_buddy.lock().await;
             // Drop buddies we no longer need (became reachable / firewalled),
             // mirroring the oracle ClientList buddy upkeep.
@@ -5818,13 +5819,20 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
                 );
                 runtime.buddy_registry.clear_inbound();
             }
-            if !searches.is_empty() || !state.should_search(need, now) {
+            let Some(binding) = binding else {
+                continue;
+            };
+            if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
+                || !searches.is_empty()
+                || !state.should_search(need, now)
+            {
                 continue;
             }
-            state.mark_search_started(now);
-        }
+            state.mark_search_started(now, binding);
+            binding
+        };
         let search_runtime = runtime.clone();
-        searches.spawn(async move { run_kad_buddy_search(&search_runtime).await });
+        searches.spawn(async move { run_kad_buddy_search(&search_runtime, search_binding).await });
     }
     let mut state = runtime.kad_buddy.lock().await;
     state.clear_outgoing_buddy();
@@ -5834,32 +5842,58 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
 }
 
 /// Evaluate the current "do we need a buddy?" inputs from live state.
-async fn current_buddy_need(runtime: &KadBuddyRuntime) -> BuddyNeedInput {
+async fn current_buddy_need(
+    runtime: &KadBuddyRuntime,
+) -> (BuddyNeedInput, Option<OutgoingBuddyBinding>) {
     read_buddy_need(
         &runtime.dht,
+        &runtime.reachability,
         &runtime.ed2k_listener,
         &runtime.server_state,
         &runtime.kad_firewall,
+        &runtime.kad_buddy,
     )
     .await
 }
 
+fn outgoing_buddy_binding(
+    dht: &DhtNode,
+    reachability: &ExternalReachability,
+) -> Option<OutgoingBuddyBinding> {
+    let binding = dht.udp_probe_binding();
+    // The live address can change before the Kad key binding is refreshed.
+    synchronized_outgoing_buddy_binding(binding, reachability.get())
+}
+
 async fn read_buddy_need(
     dht: &DhtNode,
+    reachability: &ExternalReachability,
     listener: &TcpListener,
     server_state: &Arc<RwLock<Ed2kServerState>>,
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
-) -> BuddyNeedInput {
+    kad_buddy: &Arc<Mutex<KadBuddyState>>,
+) -> (BuddyNeedInput, Option<OutgoingBuddyBinding>) {
     let tcp_firewalled = current_kad_tcp_firewalled(listener, server_state, kad_firewall).await;
-    let udp_firewalled_verified = {
+    let udp_verdict = {
         let firewall = kad_firewall.lock().await;
-        firewall.udp_verified && !firewall.udp_open
+        outgoing_buddy_binding(dht, reachability).and_then(|binding| {
+            firewall
+                .current_udp_verdict(binding, OffsetDateTime::now_utc())
+                .map(|open| (binding, open))
+        })
     };
-    BuddyNeedInput {
+    let mut state = kad_buddy.lock().await;
+    let binding = outgoing_buddy_binding(dht, reachability);
+    let udp_open = udp_verdict
+        .and_then(|(verdict_binding, open)| (binding == Some(verdict_binding)).then_some(open));
+    let need = state.observe_outgoing_buddy_need(
+        Instant::now(),
+        binding,
         tcp_firewalled,
-        udp_firewalled_verified,
-        kad_connected: dht.is_running() && dht.is_bootstrapped(),
-    }
+        dht.is_running() && dht.is_bootstrapped(),
+        udp_open,
+    );
+    (need, binding)
 }
 
 /// Run one buddy search (oracle `CSearchManager::FindBuddy` -> `CSearch` type
@@ -5869,7 +5903,13 @@ async fn read_buddy_need(
 /// the oracle answer target within the FINDBUDDY search lifetime
 /// (Search.cpp:864-896,1653-1657). Each `FINDBUDDY_RES` reply is recorded by
 /// the unsolicited inbound dispatch into [`KadBuddyState`].
-async fn run_kad_buddy_search(runtime: &KadBuddyRuntime) -> Result<()> {
+async fn run_kad_buddy_search(
+    runtime: &KadBuddyRuntime,
+    binding: OutgoingBuddyBinding,
+) -> Result<()> {
+    if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding) {
+        return Ok(());
+    }
     let request = build_kad_find_buddy_request(
         runtime.dht.own_id(),
         runtime.network.user_hash,
@@ -6870,6 +6910,18 @@ async fn handle_kad_find_buddy_res(
     if !from.is_ipv4() || res.tcp_port == 0 || !runtime.dht.is_running() {
         return;
     }
+    let (need, binding) = read_buddy_need(
+        &runtime.dht,
+        &runtime.reachability,
+        &runtime.ed2k_listener,
+        &runtime.server_state,
+        &runtime.kad_firewall,
+        &runtime.kad_buddy,
+    )
+    .await;
+    let Some(binding) = binding.filter(|_| need.needs_buddy()) else {
+        return;
+    };
     let buddy = OutgoingBuddy {
         client_hash: res.client_hash,
         tcp_addr: SocketAddr::new(from.ip(), res.tcp_port),
@@ -6880,7 +6932,9 @@ async fn handle_kad_find_buddy_res(
     let cancel = CancellationToken::new();
     {
         let mut state = runtime.kad_buddy.lock().await;
-        if !state.offer_outgoing_buddy(&buddy) {
+        if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
+            || !state.offer_outgoing_buddy(&buddy, binding)
+        {
             return;
         }
         if let Some(previous) = runtime
@@ -6896,7 +6950,7 @@ async fn handle_kad_find_buddy_res(
         runtime.clone(),
         buddy,
         cancel,
-        runtime.dht.udp_probe_binding(),
+        binding,
     ));
 }
 
@@ -6904,7 +6958,7 @@ async fn run_outgoing_buddy_offers(
     runtime: KadLocalStoreRuntime,
     mut buddy: OutgoingBuddy,
     cancel: CancellationToken,
-    kad_binding: (Option<Ipv4Addr>, u64),
+    kad_binding: OutgoingBuddyBinding,
 ) {
     let network = &runtime.network;
     let binding =
@@ -6959,12 +7013,16 @@ async fn run_outgoing_buddy_offers(
         if current_cancel.as_ref() != Some(&cancel) {
             return;
         }
-        if !failed_before_end {
+        if !failed_before_end
+            || cancel.is_cancelled()
+            || outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(kad_binding)
+        {
             state.clear_outgoing_buddy();
             current_cancel.take();
             return;
         }
-        let Some(next) = state.next_outgoing_buddy_offer(buddy.tcp_addr, OffsetDateTime::now_utc())
+        let Some(next) =
+            state.next_outgoing_buddy_offer(buddy.tcp_addr, OffsetDateTime::now_utc(), kad_binding)
         else {
             current_cancel.take();
             return;
@@ -6975,18 +7033,21 @@ async fn run_outgoing_buddy_offers(
 
 async fn wait_for_buddy_binding_change(
     runtime: &KadLocalStoreRuntime,
-    binding: (Option<Ipv4Addr>, u64),
+    binding: OutgoingBuddyBinding,
 ) {
-    while runtime.dht.udp_probe_binding() == binding
-        && read_buddy_need(
+    loop {
+        let (need, current_binding) = read_buddy_need(
             &runtime.dht,
+            &runtime.reachability,
             &runtime.ed2k_listener,
             &runtime.server_state,
             &runtime.kad_firewall,
+            &runtime.kad_buddy,
         )
-        .await
-        .needs_buddy()
-    {
+        .await;
+        if current_binding != Some(binding) || !need.needs_buddy() {
+            return;
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -6995,17 +7056,18 @@ async fn authorize_outgoing_buddy(
     runtime: &KadLocalStoreRuntime,
     buddy: &OutgoingBuddy,
     cancel: &CancellationToken,
-    binding: (Option<Ipv4Addr>, u64),
+    binding: OutgoingBuddyBinding,
 ) -> Option<emulebb_ed2k::buddy_socket::OutboundBuddyToken> {
-    if !read_buddy_need(
+    let (need, current_binding) = read_buddy_need(
         &runtime.dht,
+        &runtime.reachability,
         &runtime.ed2k_listener,
         &runtime.server_state,
         &runtime.kad_firewall,
+        &runtime.kad_buddy,
     )
-    .await
-    .needs_buddy()
-    {
+    .await;
+    if current_binding != Some(binding) || !need.needs_buddy() {
         return None;
     }
     let IpAddr::V4(ip) = buddy.udp_addr.ip() else {
@@ -7016,8 +7078,8 @@ async fn authorize_outgoing_buddy(
     if cancel.is_cancelled()
         || current.as_ref() != Some(cancel)
         || !runtime.dht.is_running()
-        || runtime.dht.udp_probe_binding() != binding
-        || !state.can_establish_outgoing_buddy(OffsetDateTime::now_utc())
+        || outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
+        || !state.can_establish_outgoing_buddy(OffsetDateTime::now_utc(), binding)
     {
         return None;
     }

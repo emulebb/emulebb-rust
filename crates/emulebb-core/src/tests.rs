@@ -240,11 +240,11 @@ async fn outgoing_buddy_link_completion_wakes_one_reconnect_attempt() {
     };
     let need = BuddyNeedInput {
         tcp_firewalled: true,
-        udp_firewalled_verified: true,
+        udp_requires_relay: true,
         kad_connected: true,
     };
     let mut state = KadBuddyState::new();
-    state.mark_search_started(now);
+    state.mark_search_started(now, (None, 0));
     state.set_outgoing_buddy(buddy.clone());
     let state = Arc::new(Mutex::new(state));
     let cancel = CancellationToken::new();

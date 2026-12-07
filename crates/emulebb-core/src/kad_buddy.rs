@@ -24,6 +24,7 @@
 use std::{
     collections::VecDeque,
     net::{Ipv4Addr, SocketAddr},
+    time::{Duration, Instant},
 };
 
 use emulebb_kad_proto::{Ed2kHash, NodeId, Tag, TagName, TagValue, tag_name};
@@ -31,6 +32,17 @@ use time::{OffsetDateTime, SignedDuration};
 use tokio_util::sync::CancellationToken;
 
 const MAX_RESERVE_BUDDY_OFFERS: usize = 8;
+const UNVERIFIED_UDP_BUDDY_DELAY: Duration = Duration::from_secs(6 * 60);
+
+/// The installed public IPv4 and lifecycle epoch for Kad UDP.
+pub(crate) type OutgoingBuddyBinding = (Option<Ipv4Addr>, u64);
+
+pub(crate) fn synchronized_outgoing_buddy_binding(
+    installed: OutgoingBuddyBinding,
+    public_ipv4: Option<Ipv4Addr>,
+) -> Option<OutgoingBuddyBinding> {
+    (installed.0 == public_ipv4).then_some(installed)
+}
 
 /// Read the advertised relay addresses in the stock IPv4 DWORD byte order.
 pub(crate) fn source_publish_buddy_ips(tags: &[Tag]) -> impl Iterator<Item = Ipv4Addr> + '_ {
@@ -66,25 +78,22 @@ pub const FIND_BUDDY_RETRY_SECS: i64 = 1_200;
 /// first, yet short enough that an abandoned slot is reusable within one window.
 pub const INCOMING_BUDDY_ATTACH_TIMEOUT_SECS: i64 = 20 * 60;
 
-/// Whether the local node currently believes it is TCP-firewalled (LowID) *and*
-/// has a verified-firewalled UDP status, the exact condition under which the
-/// oracle starts looking for a buddy (`ClientList.cpp` upkeep:
-/// `IsFirewalled() && IsFirewalledUDP(true)`).
+/// The local reachability decision used to own an outgoing buddy relationship.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuddyNeedInput {
     /// We advertise the eD2k/Kad TCP-firewalled (LowID) bit.
     pub tcp_firewalled: bool,
-    /// Our Kad UDP firewall check has converged on a firewalled verdict.
-    pub udp_firewalled_verified: bool,
+    /// The local node needs a relay because UDP is closed or remains unverified.
+    pub udp_requires_relay: bool,
     /// Kad is bootstrapped/connected (a search would actually run).
     pub kad_connected: bool,
 }
 
 impl BuddyNeedInput {
-    /// True when the oracle would actively try to acquire a buddy.
+    /// True when an outgoing buddy is warranted.
     #[must_use]
     pub fn needs_buddy(self) -> bool {
-        self.tcp_firewalled && self.udp_firewalled_verified && self.kad_connected
+        self.tcp_firewalled && self.udp_requires_relay && self.kad_connected
     }
 }
 
@@ -164,8 +173,10 @@ pub struct KadBuddyState {
     outgoing_connecting: bool,
     reserve_buddy_offers: VecDeque<OutgoingBuddy>,
     publication_cancel: Option<CancellationToken>,
-    /// Timestamp of our last buddy search attempt (rate-limiting the search).
-    last_search_at: Option<OffsetDateTime>,
+    /// Timestamp and binding of the last outgoing search.
+    last_search: Option<(OffsetDateTime, OutgoingBuddyBinding)>,
+    /// Start of continuous missing UDP proof for this binding.
+    unverified_since: Option<(OutgoingBuddyBinding, Instant)>,
     /// Liveness watermark for the [`Self::incoming`] claim: the last time we
     /// either registered it or observed its buddy TCP session attached. Drives
     /// the LOWID-G2 expiry of a claim whose buddy never connects, or whose held
@@ -342,11 +353,42 @@ impl KadBuddyState {
             .filter(|buddy| buddy.buddy_id == callback_buddy_id)
     }
 
+    /// Evaluate one sample of outbound reachability. An absent binding means the
+    /// live public address and the Kad key binding have not synchronized.
+    pub(crate) fn observe_outgoing_buddy_need(
+        &mut self,
+        now: Instant,
+        binding: Option<OutgoingBuddyBinding>,
+        tcp_firewalled: bool,
+        kad_connected: bool,
+        udp_open: Option<bool>,
+    ) -> BuddyNeedInput {
+        self.unverified_since = binding
+            .filter(|_| tcp_firewalled && kad_connected && udp_open.is_none())
+            .map(|binding| {
+                self.unverified_since
+                    .filter(|(previous_binding, _)| *previous_binding == binding)
+                    .unwrap_or((binding, now))
+            });
+        let unverified_timed_out = self.unverified_since.is_some_and(|(_, since)| {
+            now.saturating_duration_since(since) >= UNVERIFIED_UDP_BUDDY_DELAY
+        });
+        BuddyNeedInput {
+            tcp_firewalled,
+            udp_requires_relay: binding.is_some()
+                && (udp_open == Some(false) || unverified_timed_out),
+            kad_connected,
+        }
+    }
+
     /// Admit an offer from the active search. A single connecting task owns the
     /// attempt sequence and can take a reserve after a failed HELLO.
-    pub(crate) fn offer_outgoing_buddy(&mut self, buddy: &OutgoingBuddy) -> bool {
-        let now = buddy.acquired_at;
-        if self.outgoing.is_some() || !self.outgoing_search_is_current(now) {
+    pub(crate) fn offer_outgoing_buddy(
+        &mut self,
+        buddy: &OutgoingBuddy,
+        binding: OutgoingBuddyBinding,
+    ) -> bool {
+        if self.outgoing.is_some() || !self.outgoing_search_is_current(buddy.acquired_at, binding) {
             return false;
         }
         if self.outgoing_connecting {
@@ -364,9 +406,14 @@ impl KadBuddyState {
         true
     }
 
-    fn outgoing_search_is_current(&self, now: OffsetDateTime) -> bool {
-        self.last_search_at.is_some_and(|started| {
-            now >= started
+    fn outgoing_search_is_current(
+        &self,
+        now: OffsetDateTime,
+        binding: OutgoingBuddyBinding,
+    ) -> bool {
+        self.last_search.is_some_and(|(started, search_binding)| {
+            binding == search_binding
+                && now >= started
                 && now - started
                     < SignedDuration::seconds(
                         emulebb_kad_proto::constants::SEARCHFINDBUDDY_LIFETIME_SECS as i64,
@@ -374,8 +421,12 @@ impl KadBuddyState {
         })
     }
 
-    pub(crate) fn can_establish_outgoing_buddy(&self, now: OffsetDateTime) -> bool {
-        self.outgoing_connecting && self.outgoing_search_is_current(now)
+    pub(crate) fn can_establish_outgoing_buddy(
+        &self,
+        now: OffsetDateTime,
+        binding: OutgoingBuddyBinding,
+    ) -> bool {
+        self.outgoing_connecting && self.outgoing_search_is_current(now, binding)
     }
 
     /// Advance the active attempt sequence or end it at the search deadline.
@@ -383,8 +434,9 @@ impl KadBuddyState {
         &mut self,
         failed_endpoint: SocketAddr,
         now: OffsetDateTime,
+        binding: OutgoingBuddyBinding,
     ) -> Option<OutgoingBuddy> {
-        if self.outgoing_connecting && self.outgoing_search_is_current(now) {
+        if self.can_establish_outgoing_buddy(now, binding) {
             while let Some(offer) = self.reserve_buddy_offers.pop_front() {
                 if offer.tcp_addr != failed_endpoint {
                     return Some(offer);
@@ -426,7 +478,7 @@ impl KadBuddyState {
         if let Some(cancel) = self.publication_cancel.take() {
             cancel.cancel();
         }
-        self.last_search_at = None;
+        self.last_search = None;
     }
 
     /// Drop the acquired buddy only when it still belongs to the completed link.
@@ -443,22 +495,24 @@ impl KadBuddyState {
     ///
     /// Mirrors the oracle upkeep: only when we need a buddy, do not already have
     /// one, and the per-search cooldown ([`FIND_BUDDY_RETRY_SECS`]) has elapsed.
-    /// A buddy is only sought once the firewalled verdict is *verified*, so a
-    /// transient status never triggers a search.
     #[must_use]
     pub fn should_search(&self, need: BuddyNeedInput, now: OffsetDateTime) -> bool {
         if !need.needs_buddy() || self.outgoing.is_some() || self.outgoing_connecting {
             return false;
         }
-        match self.last_search_at {
+        match self.last_search {
             None => true,
-            Some(last) => now - last >= SignedDuration::seconds(FIND_BUDDY_RETRY_SECS),
+            Some((last, _)) => now - last >= SignedDuration::seconds(FIND_BUDDY_RETRY_SECS),
         }
     }
 
-    /// Record that a buddy search was started now (rate-limit bookkeeping).
-    pub fn mark_search_started(&mut self, now: OffsetDateTime) {
-        self.last_search_at = Some(now);
+    /// Remember the search deadline and the binding that may accept its offers.
+    pub(crate) fn mark_search_started(
+        &mut self,
+        now: OffsetDateTime,
+        binding: OutgoingBuddyBinding,
+    ) {
+        self.last_search = Some((now, binding));
     }
 }
 
@@ -501,7 +555,7 @@ mod tests {
     fn needs_buddy_requires_all_three_conditions() {
         let base = BuddyNeedInput {
             tcp_firewalled: true,
-            udp_firewalled_verified: true,
+            udp_requires_relay: true,
             kad_connected: true,
         };
         assert!(base.needs_buddy());
@@ -514,7 +568,7 @@ mod tests {
         );
         assert!(
             !BuddyNeedInput {
-                udp_firewalled_verified: false,
+                udp_requires_relay: false,
                 ..base
             }
             .needs_buddy()
@@ -695,17 +749,21 @@ mod tests {
         second.tcp_addr = addr(8, 4662);
         second.udp_addr = addr(8, 4672);
         let mut state = KadBuddyState::new();
-        state.mark_search_started(first.acquired_at);
-        assert!(state.offer_outgoing_buddy(&first));
-        assert!(!state.offer_outgoing_buddy(&second));
+        let binding = (None, 1);
+        let replacement_binding = (None, 2);
+        state.mark_search_started(first.acquired_at, binding);
+        assert!(!state.offer_outgoing_buddy(&first, replacement_binding));
+        assert!(state.offer_outgoing_buddy(&first, binding));
+        assert!(!state.offer_outgoing_buddy(&second, binding));
+        assert!(!state.can_establish_outgoing_buddy(second.acquired_at, replacement_binding));
         assert!(state.outgoing_buddy_udp_endpoint().is_none());
         assert!(state.outgoing_publication_lease().is_none());
 
         let replacement = state
-            .next_outgoing_buddy_offer(first.tcp_addr, second.acquired_at)
+            .next_outgoing_buddy_offer(first.tcp_addr, second.acquired_at, binding)
             .unwrap();
         assert_eq!(replacement, second);
-        assert!(state.can_establish_outgoing_buddy(second.acquired_at));
+        assert!(state.can_establish_outgoing_buddy(second.acquired_at, binding));
         state.set_outgoing_buddy(replacement.clone());
         let lease = state.outgoing_publication_lease().unwrap();
         assert_eq!(
@@ -721,10 +779,83 @@ mod tests {
     }
 
     #[test]
+    fn unknown_udp_allows_buddy_search_only_after_six_continuous_minutes() {
+        let mut state = KadBuddyState::new();
+        let start = Instant::now();
+        let binding = Some((Some(Ipv4Addr::new(192, 0, 2, 1)), 1));
+        let mut needs_buddy = |seconds, udp_open| {
+            state
+                .observe_outgoing_buddy_need(
+                    start + Duration::from_secs(seconds),
+                    binding,
+                    true,
+                    true,
+                    udp_open,
+                )
+                .needs_buddy()
+        };
+        for seconds in [0, 180, 359] {
+            assert!(!needs_buddy(seconds, None));
+        }
+        assert!(needs_buddy(360, None));
+        assert!(!needs_buddy(361, Some(true)));
+        assert!(!needs_buddy(361, None));
+        assert!(needs_buddy(361, Some(false)));
+        assert!(!crate::kad_publish_schedule::kad_publish_allowed(
+            crate::kad_publish_schedule::KadPublishGateInput {
+                kad_connected: true,
+                tcp_firewalled: true,
+                buddy_connected: state.has_outgoing_buddy(),
+                udp_open: false,
+            },
+        ));
+    }
+
+    #[test]
+    fn unknown_udp_buddy_window_restarts_after_tcp_kad_or_binding_changes() {
+        let mut state = KadBuddyState::new();
+        let start = Instant::now();
+        let mut needs_buddy = |seconds, binding, tcp_firewalled, kad_connected| {
+            state
+                .observe_outgoing_buddy_need(
+                    start + Duration::from_secs(seconds),
+                    binding,
+                    tcp_firewalled,
+                    kad_connected,
+                    None,
+                )
+                .needs_buddy()
+        };
+        let address_a = Some(Ipv4Addr::new(192, 0, 2, 1));
+        let address_b = Some(Ipv4Addr::new(192, 0, 2, 2));
+        let binding_a = Some((address_a, 1));
+        let binding_b = Some((address_b, 2));
+        assert!(!needs_buddy(0, binding_a, true, true));
+        assert!(needs_buddy(360, binding_a, true, true));
+
+        // Fail closed while the new public address is ahead of Kad key sync.
+        let unsynchronized = synchronized_outgoing_buddy_binding((address_a, 1), address_b);
+        assert_eq!(unsynchronized, None);
+        assert!(!needs_buddy(360, unsynchronized, true, true));
+        assert!(!needs_buddy(360, binding_b, true, true));
+        assert!(needs_buddy(720, binding_b, true, true));
+
+        // Returning to the previous address still starts a new window.
+        let binding_a_again = Some((address_a, 3));
+        assert!(!needs_buddy(720, binding_a_again, true, true));
+        assert!(!needs_buddy(1080, binding_a_again, false, true));
+        assert!(!needs_buddy(1080, binding_a_again, true, true));
+        assert!(!needs_buddy(1440, binding_a_again, true, false));
+        assert!(!needs_buddy(1440, binding_a_again, true, true));
+        assert!(needs_buddy(1800, binding_a_again, true, true));
+        assert!(!needs_buddy(1800, Some((address_a, 4)), true, true));
+    }
+
+    #[test]
     fn should_search_only_when_needed_and_without_buddy() {
         let need = BuddyNeedInput {
             tcp_firewalled: true,
-            udp_firewalled_verified: true,
+            udp_requires_relay: true,
             kad_connected: true,
         };
         let now = OffsetDateTime::now_utc();
@@ -738,7 +869,7 @@ mod tests {
         // are firewalled again.
         let not_needed = BuddyNeedInput {
             tcp_firewalled: false,
-            udp_firewalled_verified: false,
+            udp_requires_relay: false,
             ..need
         };
         assert!(state.release_buddies_if_unneeded(not_needed));
@@ -755,7 +886,7 @@ mod tests {
             .unwrap();
         let reachable = BuddyNeedInput {
             tcp_firewalled: false,
-            udp_firewalled_verified: false,
+            udp_requires_relay: false,
             kad_connected: true,
         };
         assert!(!state.release_buddies_if_unneeded(reachable));
@@ -763,7 +894,7 @@ mod tests {
 
         let firewalled = BuddyNeedInput {
             tcp_firewalled: true,
-            udp_firewalled_verified: true,
+            udp_requires_relay: true,
             kad_connected: true,
         };
         assert!(state.release_buddies_if_unneeded(firewalled));
@@ -774,12 +905,12 @@ mod tests {
     fn clear_outgoing_buddy_reenables_prompt_research() {
         let need = BuddyNeedInput {
             tcp_firewalled: true,
-            udp_firewalled_verified: true,
+            udp_requires_relay: true,
             kad_connected: true,
         };
         let now = OffsetDateTime::now_utc();
         let mut state = KadBuddyState::new();
-        state.mark_search_started(now);
+        state.mark_search_started(now, (None, 0));
         state.set_outgoing_buddy(outgoing());
         assert!(state.has_outgoing_buddy());
         assert!(!state.should_search(need, now));
@@ -810,12 +941,12 @@ mod tests {
     fn should_search_respects_retry_cooldown() {
         let need = BuddyNeedInput {
             tcp_firewalled: true,
-            udp_firewalled_verified: true,
+            udp_requires_relay: true,
             kad_connected: true,
         };
         let now = OffsetDateTime::now_utc();
         let mut state = KadBuddyState::new();
-        state.mark_search_started(now);
+        state.mark_search_started(now, (None, 0));
         assert!(!state.should_search(need, now));
         assert!(!state.should_search(
             need,

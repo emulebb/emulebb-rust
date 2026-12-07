@@ -2,7 +2,7 @@ use std::net::IpAddr;
 
 use super::{
     ExternalPortDiscoveryOutcome, FirewallUdpPacketOutcome, FirewalledResponseOutcome,
-    KadFirewallState,
+    KadFirewallState, UDP_VERIFICATION_MAX_AGE_SECS,
 };
 use time::{SignedDuration, macros::datetime};
 
@@ -58,6 +58,118 @@ fn udp_round_marks_open_on_matching_port() {
     assert!(state.udp_open);
     assert!(state.udp_verified);
     assert_eq!(state.last_reported_port, Some(41000));
+}
+
+#[test]
+fn current_udp_verdict_requires_its_completed_address_and_epoch() {
+    let started_at = datetime!(2026-03-22 22:30:00 UTC);
+    let completed_at = started_at + SignedDuration::seconds(10);
+    let recheck_at = completed_at + SignedDuration::minutes(1);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let helpers = [
+        "203.0.113.10".parse().unwrap(),
+        "203.0.113.11".parse().unwrap(),
+    ];
+    let address = Some("192.0.2.1".parse().unwrap());
+    let binding = (address, 1);
+    let next_binding = (Some("192.0.2.2".parse().unwrap()), 2);
+    let next_epoch = (address, 3);
+
+    for open in [true, false] {
+        let mut state = KadFirewallState::default();
+        assert!(state.begin_udp_check_for_binding(helpers, [41000], started_at, binding, deadline));
+        assert_eq!(state.current_udp_verdict(binding, started_at), None);
+        if open {
+            assert!(matches!(
+                state.record_firewall_udp_packet(helpers[0], 0, 41000, completed_at),
+                FirewallUdpPacketOutcome::Open(_)
+            ));
+        } else {
+            for helper in helpers {
+                state.record_udp_check_request_sent(helper);
+                state.record_helper_test_failed(helper, "helper reported a closed port");
+            }
+            assert!(!state.finish_udp_check(completed_at).unwrap().open);
+        }
+
+        assert_eq!(state.current_udp_verdict(binding, completed_at), Some(open));
+        assert_eq!(state.current_udp_verdict(next_binding, completed_at), None);
+        assert_eq!(state.current_udp_verdict(next_epoch, completed_at), None);
+        assert!(state.begin_udp_check_for_binding(
+            helpers,
+            [41000],
+            recheck_at,
+            next_binding,
+            deadline
+        ));
+        assert_eq!(state.current_udp_verdict(next_binding, recheck_at), None);
+        assert_eq!(state.current_udp_verdict(binding, recheck_at), Some(open));
+        state.cancel_udp_check();
+        assert_eq!(state.current_udp_verdict(next_binding, recheck_at), None);
+        assert_eq!(state.current_udp_verdict(binding, recheck_at), Some(open));
+        assert!(state.udp_verified);
+        assert_eq!(state.udp_open, open);
+
+        assert!(state.begin_udp_check_for_binding(
+            helpers,
+            [41000],
+            recheck_at,
+            next_epoch,
+            deadline
+        ));
+        for helper in helpers {
+            state.record_udp_check_request_sent(helper);
+            state.record_helper_test_failed(helper, "helper reported a closed port");
+        }
+        assert!(!state.finish_udp_check(recheck_at).unwrap().open);
+        assert_eq!(
+            state.current_udp_verdict(next_epoch, recheck_at),
+            Some(false)
+        );
+        assert_eq!(state.current_udp_verdict(binding, recheck_at), None);
+    }
+}
+
+#[test]
+fn current_udp_verdict_rejects_stale_or_future_observations() {
+    let mut state = KadFirewallState::default();
+    let completed_at = datetime!(2026-03-22 22:30:00 UTC);
+    let second = SignedDuration::seconds(1);
+    let stale_at = completed_at + SignedDuration::seconds(UDP_VERIFICATION_MAX_AGE_SECS);
+    let binding = (None, 0);
+    let helper = "203.0.113.10".parse().unwrap();
+    assert!(begin_test_round(
+        &mut state,
+        [helper],
+        [41000],
+        completed_at
+    ));
+    assert!(matches!(
+        state.record_firewall_udp_packet(helper, 0, 41000, completed_at),
+        FirewallUdpPacketOutcome::Open(_)
+    ));
+
+    assert_eq!(
+        state.current_udp_verdict(binding, completed_at - second),
+        None
+    );
+    assert_eq!(
+        state.current_udp_verdict(binding, stale_at - second),
+        Some(true)
+    );
+    assert_eq!(state.current_udp_verdict(binding, stale_at), None);
+
+    state.record_udp_check_inconclusive("first inconclusive result");
+    assert_eq!(
+        state.current_udp_verdict(binding, completed_at + second),
+        Some(true)
+    );
+    state.record_udp_check_inconclusive("second inconclusive result");
+    assert_eq!(
+        state.current_udp_verdict(binding, completed_at + second),
+        None
+    );
+    assert!(state.udp_verified);
 }
 
 #[test]

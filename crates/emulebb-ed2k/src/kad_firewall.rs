@@ -158,6 +158,8 @@ pub struct KadFirewallState {
     pub tcp_firewalled_verdict: Option<bool>,
     /// Time at which the current UDP verdict was established.
     udp_verified_at: Option<OffsetDateTime>,
+    /// Address and socket epoch of the completed verdict, independent of a recheck.
+    udp_verified_binding: Option<(Option<Ipv4Addr>, u64)>,
     udp_peer_verification: Option<UdpPeerVerification>,
     /// Consecutive completed UDP checks which could not establish a verdict.
     udp_inconclusive_rounds: u8,
@@ -708,6 +710,7 @@ impl KadFirewallState {
         }
 
         self.udp_verified = false;
+        self.udp_verified_binding = None;
         self.udp_peer_verification = None;
         self.last_error = Some(
             if self.udp_inconclusive_rounds >= UDP_VERIFICATION_INCONCLUSIVE_ROUND_LIMIT {
@@ -725,6 +728,22 @@ impl KadFirewallState {
             && self.udp_verified_at.is_some_and(|verified_at| {
                 (now - verified_at).whole_seconds() < UDP_VERIFICATION_MAX_AGE_SECS
             })
+    }
+
+    /// A fresh open (`true`) or closed (`false`) verdict for this exact binding.
+    /// A recheck on a new binding cannot reuse the previous public status.
+    #[must_use]
+    pub fn current_udp_verdict(
+        &self,
+        binding: (Option<Ipv4Addr>, u64),
+        now: OffsetDateTime,
+    ) -> Option<bool> {
+        (self.udp_verified_binding == Some(binding)
+            && self
+                .udp_verified_at
+                .is_some_and(|verified_at| now >= verified_at)
+            && self.udp_verification_is_fresh(now))
+        .then_some(self.udp_open)
     }
 
     /// Proof survives an ordinary recheck only while its address and socket
@@ -762,6 +781,7 @@ impl KadFirewallState {
         self.udp_open = true;
         self.udp_verified = true;
         self.udp_verified_at = Some(prepared_at);
+        self.udp_verified_binding = None;
         self.udp_peer_verification = None;
         self.udp_inconclusive_rounds = 0;
         self.last_udp_check_succeeded_at = Some(prepared_at);
@@ -804,6 +824,7 @@ impl KadFirewallState {
         self.udp_open = open;
         self.udp_verified = true;
         self.udp_verified_at = Some(completed_at);
+        self.udp_verified_binding = self.udp_check_binding;
         self.udp_inconclusive_rounds = 0;
         if open {
             self.last_udp_check_succeeded_at = Some(completed_at);
