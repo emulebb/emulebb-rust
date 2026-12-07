@@ -1,16 +1,14 @@
 //! Authenticated, read-only storage capacity for the diagnostics screen.
 
-use crate::{
-    ErrorCode, RestState,
-    envelope::{api_error, api_ok},
-};
+use crate::{ErrorCode, RestState, envelope::api_error};
 use axum::{
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use emulebb_core::{StorageCapacity, StoragePaths, normal_path_display};
+use emulebb_core::{RetainedRead, StorageCapacity, StoragePaths, normal_path_display};
 use emulebb_diagnostics::{PROFILE_LOG_DIRECTORY_NAME, configured_writer_directory};
+use emulebb_metadata::MetadataRetainedStoragePaths;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -78,7 +76,10 @@ fn directory_roles(
     paths: StoragePaths,
     web_root: Option<PathBuf>,
     writer_directory: Option<PathBuf>,
-) -> BTreeMap<PathBuf, Vec<Role>> {
+) -> (
+    BTreeMap<PathBuf, Vec<Role>>,
+    RetainedRead<MetadataRetainedStoragePaths>,
+) {
     let mut directories = BTreeMap::<_, Vec<Role>>::new();
     let mut add = |path, kind, name| {
         let roles = directories.entry(path).or_default();
@@ -122,7 +123,7 @@ fn directory_roles(
     if let Some(path) = writer_directory {
         add(path, RoleKind::Diagnostics, Some("Event logs".into()));
     }
-    directories
+    (directories, paths.retained)
 }
 
 struct StorageProbe {
@@ -277,14 +278,12 @@ pub(crate) async fn storage(State(state): State<RestState>) -> Response {
     };
     let writer_directory =
         configured_writer_directory().and_then(|path| std::path::absolute(path).ok());
-    let probe = StorageProbe::start(
-        directory_roles(paths, state.web_root_dir, writer_directory),
-        pool,
-        deadline,
-        StorageCapacity::probe,
-    );
+    let (directories, retained) = directory_roles(paths, state.web_root_dir, writer_directory);
+    let probe = StorageProbe::start(directories, pool, deadline, StorageCapacity::probe);
     match probe.finish(deadline).await {
-        Some(storage) => api_ok(storage).into_response(),
+        Some(storage) => {
+            super::resource::retained_json(&retained, &super::resource::item_document(storage))
+        }
         None => unavailable("Storage capacity is temporarily unavailable"),
     }
 }

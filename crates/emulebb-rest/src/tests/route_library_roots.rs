@@ -33,6 +33,62 @@ async fn request(
 }
 
 #[tokio::test]
+async fn storage_view_retains_response_bytes_until_the_last_transport_slice_is_dropped() {
+    use emulebb_ed2k::ed2k_transfer::TransferPersistenceLimits;
+    use emulebb_metadata::MetadataStore;
+    use http_body_util::BodyExt;
+
+    let root = unique_test_dir("storage-response-admission");
+    let core = Arc::new(EmulebbCore::new("test", FileIndex::in_memory().unwrap(), root).unwrap());
+    let app = router(
+        Arc::clone(&core),
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/storage")
+                .header("X-API-Key", "secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let frame = response.into_body().frame().await.unwrap().unwrap();
+    let bytes = frame.into_data().unwrap();
+    let transport_slice = bytes.slice(..1);
+    drop(bytes);
+
+    // The isolated Core uses Native's default budget. Leave room for the
+    // retained inventory itself, with all remaining bytes under test pressure.
+    let pressure = TransferPersistenceLimits::default().transient_bytes()
+        - MetadataStore::RETAINED_STORAGE_PATHS_BYTES;
+    let input = core.storage_paths().await.unwrap().retained;
+    let error = input.try_project(pressure, |_| Ok(())).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<emulebb_core::LocalMutationError>(),
+        Some(emulebb_core::LocalMutationError::Busy)
+    ));
+    drop(transport_slice);
+
+    let input = core.storage_paths().await.unwrap().retained;
+    let held = input.try_project(pressure, |_| Ok(())).unwrap();
+    let (status, _, value) = request(&app, "GET", "/api/v1/storage", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["error"]["code"], "PERSISTENCE_BUSY");
+    drop(held);
+    assert_eq!(
+        request(&app, "GET", "/api/v1/storage", None).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn storage_view_reports_each_configured_root_with_all_its_roles() {
     let fixture = unique_test_dir("storage-capacity");
     let profile = fixture.join("profile");
