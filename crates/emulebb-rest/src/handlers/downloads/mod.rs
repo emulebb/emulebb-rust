@@ -105,7 +105,9 @@ pub(crate) async fn download(State(state): State<RestState>, Path(id): Path<Stri
         Err(error) => return *error,
     };
     match state.core.download_detail(id).await {
-        Ok(Some(value)) => item(StatusCode::OK, &*value),
+        Ok(Some(value)) => {
+            super::resource::retained_json(&value, &super::resource::item_document(&*value))
+        }
         Ok(None) => missing(),
         Err(error) => super::persistence::persistence_error(error),
     }

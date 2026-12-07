@@ -99,43 +99,90 @@ async fn download_source_wire_frames_keep_their_native_read_charge() {
     assert_eq!(item["data"], page["data"][0]);
     assert_eq!(item["meta"], json!({"apiVersion":"v1"}));
 
-    for path in [&collection, &detail] {
-        let request = || {
-            Request::builder()
-                .uri(path.as_str())
-                .header("X-API-Key", "secret")
-                .body(Body::empty())
-                .unwrap()
-        };
-        let mut retained = Vec::new();
-        let mut refused = false;
-        for _ in 0..48 {
-            let response = app.clone().oneshot(request()).await.unwrap();
-            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-                let error: Value =
-                    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
-                        .unwrap();
-                assert_eq!(error["error"]["code"], "PERSISTENCE_BUSY");
-                refused = true;
-                break;
-            }
-            assert_eq!(response.status(), StatusCode::OK);
-            let mut body = response.into_body();
-            let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
-            assert!(frame.len() > 384 * 1024);
-            retained.push(frame.clone());
-            drop(frame);
-            drop(body);
-        }
-        assert!(!retained.is_empty(), "{path}");
-        assert!(
-            refused,
-            "source response frames must exhaust read capacity for {path}"
-        );
-        drop(retained);
-        assert_eq!(
-            app.clone().oneshot(request()).await.unwrap().status(),
-            StatusCode::OK
-        );
+    assert_download_frames_hold_read_charge(&app, &collection).await;
+    assert_download_frames_hold_read_charge(&app, &detail).await;
+}
+
+#[tokio::test]
+async fn download_list_wire_frames_keep_their_native_read_charge() {
+    use emulebb_metadata::{DownloadIntent, DownloadJobRequest};
+
+    let index = FileIndex::in_memory().unwrap();
+    let metadata = index.metadata_store();
+    for value in 0x51..=0x59 {
+        metadata
+            .admit_download_job(&DownloadJobRequest {
+                file_hash: format!("{value:02x}").repeat(16),
+                display_name: format!("Sample-{value}-{}.bin", "x".repeat(48 * 1024)),
+                expected_size_bytes: Some(16),
+                category_id: None,
+                intent: DownloadIntent::Stopped,
+                piece_size: emulebb_ed2k::ed2k_transfer::ED2K_PART_SIZE,
+            })
+            .unwrap();
     }
+    let core = Arc::new(EmulebbCore::new_in_memory("test", index).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let path = "/api/v1/downloads?limit=8";
+    let (status, page) = request(&app, "GET", path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["data"].as_array().unwrap().len(), 8);
+    assert_eq!(page["data"][0]["id"], "9");
+    assert_eq!(page["meta"]["hasMore"], true);
+    let next = page["meta"]["nextCursor"].as_str().unwrap();
+    let (status, page) = request(&app, "GET", &format!("{path}&cursor={next}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["data"].as_array().unwrap().len(), 1);
+    assert_eq!(page["data"][0]["id"], "1");
+    assert_eq!(
+        page["meta"],
+        json!({"apiVersion":"v1","nextCursor":null,"hasMore":false})
+    );
+    assert_download_frames_hold_read_charge(&app, path).await;
+}
+
+async fn assert_download_frames_hold_read_charge(app: &Router, path: &str) {
+    let request = || {
+        Request::builder()
+            .uri(path)
+            .header("X-API-Key", "secret")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let mut retained = Vec::new();
+    let mut refused = false;
+    for _ in 0..48 {
+        let response = app.clone().oneshot(request()).await.unwrap();
+        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            let error: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(error["error"]["code"], "PERSISTENCE_BUSY");
+            refused = true;
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(frame.len() > 384 * 1024);
+        retained.push(frame.clone());
+        drop(frame);
+        drop(body);
+    }
+    assert!(!retained.is_empty(), "{path}");
+    assert!(
+        refused,
+        "response frames must exhaust read capacity for {path}"
+    );
+    drop(retained);
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
 }

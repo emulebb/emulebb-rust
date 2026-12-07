@@ -75,13 +75,13 @@ pub(crate) async fn downloads(State(state): State<RestState>, RawQuery(raw): Raw
         })
         .await
     {
-        Ok(value) => page(
-            &value.downloads,
-            value
+        Ok(value) => {
+            let next = value
                 .next_before
-                .map(|id| encode_cursor(&scope, id.get() as u64)),
-            value.has_more,
-        ),
+                .map(|id| encode_cursor(&scope, id.get() as u64));
+            let document = resource::page_document(&value.downloads, next, value.has_more, None);
+            resource::retained_json(&value, &document)
+        }
         Err(error) => super::super::persistence::persistence_error(error),
     }
 }
@@ -115,13 +115,13 @@ async fn evidence(
             Err(_) => return invalid_cursor(),
         };
         return match state.core.download_parts_page(id, after, limit).await {
-            Ok(Some(value)) => page(
-                &value.parts,
-                value
+            Ok(Some(value)) => {
+                let next = value
                     .next_after
-                    .map(|position| encode_cursor(&scope, u64::from(position))),
-                value.has_more,
-            ),
+                    .map(|position| encode_cursor(&scope, u64::from(position)));
+                let document = resource::page_document(&value.parts, next, value.has_more, None);
+                resource::retained_json(&value, &document)
+            }
             Ok(None) => missing(),
             Err(error) => super::super::persistence::persistence_error(error),
         };
@@ -144,13 +144,13 @@ async fn evidence(
         };
     }
     match state.core.download_comments_page(id, after, limit).await {
-        Ok(Some(value)) => page(
-            &value.comments,
-            value
+        Ok(Some(value)) => {
+            let next = value
                 .next_after
-                .map(|position| encode_cursor(&scope, position as u64)),
-            value.has_more,
-        ),
+                .map(|position| encode_cursor(&scope, position as u64));
+            let document = resource::page_document(&value.comments, next, value.has_more, None);
+            resource::retained_json(&value, &document)
+        }
         Ok(None) => missing(),
         Err(error) => super::super::persistence::persistence_error(error),
     }
