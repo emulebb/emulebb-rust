@@ -162,8 +162,10 @@ fn candidate_failure_and_escaped_size_failure_happen_before_any_sql_write() {
         Some(SettingsError::Validation(_))
     ));
     let mut large = SettingsEdit::default();
-    large.set.storage.incoming_directory =
-        PartialValue::Set(std::path::PathBuf::from("\\".repeat(70_000)));
+    // Use valid relative path syntax on Windows. The unescaped bytes fit but
+    // the backslash escaping pushes the saved JSON past its size limit.
+    let path = format!("{}leaf", "x\\".repeat(44_000));
+    large.set.storage.incoming_directory = PartialValue::Set(std::path::PathBuf::from(path));
     let error = store.edit_app_settings(&large).unwrap_err();
     assert_eq!(
         error.downcast_ref::<SettingsError>(),
