@@ -416,19 +416,42 @@ fn valid_product_path(value: &str) -> bool {
         return false;
     }
     #[cfg(windows)]
-    {
-        use std::path::{Component, Path};
-
-        let path = Path::new(value);
-        // A Windows rooted or drive-relative path can replace the profile base
-        // when joined even though it is not an absolute path.
-        if !path.is_absolute()
-            && (path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))))
-        {
-            return false;
-        }
+    if !is_windows_filesystem_path(std::path::Path::new(value)) {
+        return false;
     }
     true
+}
+
+/// Check the native path syntax shared by Settings and category storage.
+#[cfg(windows)]
+#[must_use]
+pub fn is_windows_filesystem_path(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    // A rooted or drive-relative path can replace the base when joined even
+    // though it has no fully qualified Windows location.
+    if !path.is_absolute()
+        && (path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))))
+    {
+        return false;
+    }
+    let valid_component = |value: &std::ffi::OsStr| {
+        !value
+            .as_encoded_bytes()
+            .iter()
+            .any(|byte| *byte < b' ' || b"<>:\"/\\|?*".contains(byte))
+    };
+    path.components().all(|component| match component {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::DeviceNS(_) => false,
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                valid_component(server) && valid_component(share)
+            }
+            _ => true,
+        },
+        Component::Normal(name) => valid_component(name),
+        _ => true,
+    })
 }
 
 fn validate_field<T: SettingType>(
@@ -511,7 +534,7 @@ fn validate_field<T: SettingType>(
                     "Text is outside the supported UTF-8 byte bounds or contains forbidden control characters."
                 }
                 Rule::Path if cfg!(windows) => {
-                    "Use nonempty UTF-8 without NUL and a profile-relative or fully qualified Windows path."
+                    "Use a valid Windows filesystem path relative to the profile or fully qualified."
                 }
                 Rule::Path => "Path must be nonempty UTF-8 without NUL.",
                 Rule::Ipv4 => "Address must be unicast IPv4.",

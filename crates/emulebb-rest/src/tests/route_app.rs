@@ -350,31 +350,42 @@ async fn settings_windows_paths_require_profile_relative_or_fully_qualified_form
     let (app, core, _, sql) = atomic_settings_router();
     let before = saved_settings_row(&sql);
     let effective_before = core.effective_settings().await.unwrap();
-    let (status, error) = atomic_settings_response(
-        &app,
-        "PATCH",
-        json!({"expectedRevision":"1","set":{
+    for settings in [
+        json!({
             "storage":{
                 "incomingDirectory":r"\Incoming",
                 "tempDirectory":r"C:Temp"
             },
             "security":{"ipFilter":{"filePath":r"\ipfilter.dat"}}
-        }}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
-    assert_eq!(error["error"]["code"], "INVALID_ARGUMENT");
-    let issues = error["error"]["details"]["issues"].as_array().unwrap();
-    assert_eq!(issues.len(), 3);
-    for key in [
-        "storage.incomingDirectory",
-        "storage.tempDirectory",
-        "security.ipFilter.filePath",
+        }),
+        json!({
+            "storage":{
+                "incomingDirectory":r"\\.\pipe\Incoming",
+                "tempDirectory":r"C:\media\bad*name"
+            },
+            "security":{"ipFilter":{"filePath":r"\\server\bad?share\ipfilter.dat"}}
+        }),
     ] {
-        assert!(
-            issues.iter().any(|issue| issue["key"] == key),
-            "{key}: {error}"
-        );
+        let (status, error) = atomic_settings_response(
+            &app,
+            "PATCH",
+            json!({"expectedRevision":"1","set":settings}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"]["code"], "INVALID_ARGUMENT");
+        let issues = error["error"]["details"]["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 3);
+        for key in [
+            "storage.incomingDirectory",
+            "storage.tempDirectory",
+            "security.ipFilter.filePath",
+        ] {
+            assert!(
+                issues.iter().any(|issue| issue["key"] == key),
+                "{key}: {error}"
+            );
+        }
     }
     assert_eq!(saved_settings_row(&sql), before);
     assert_eq!(core.effective_settings().await.unwrap(), effective_before);
