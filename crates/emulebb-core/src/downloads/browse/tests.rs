@@ -73,6 +73,23 @@ async fn detail_matches_summary_and_exposes_bounded_storage_failure_without_reco
     assert!(current.storage.is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn delivery_path_keeps_an_escaped_unix_path_display_only() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+    let path = Path::new(OsStr::from_bytes(b"/incoming-\xff/Sample.bin"));
+    let delivery = DownloadDelivery::from_native_path(
+        DownloadDeliveryState::Delivered,
+        DownloadDeliveryOwnership::Owned,
+        Some(path),
+    );
+    let value = serde_json::to_value(delivery).unwrap();
+    assert_eq!(value["state"], "delivered");
+    assert_eq!(value.get("path"), Some(&serde_json::Value::Null));
+    assert_eq!(value["displayPath"], r"/incoming-\xFF/Sample.bin");
+}
+
 #[cfg(windows)]
 #[test]
 fn delivery_path_preserves_windows_namespace_and_escapes_for_display() {
