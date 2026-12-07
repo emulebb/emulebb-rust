@@ -489,7 +489,9 @@ export type Upload = {
   scoreBreakdown?: UploadScoreBreakdown;
 };
 
-export type LibraryLocation = { path: string; present: boolean };
+export type LibraryLocation =
+  | { path: string; present: boolean }
+  | { path: null; displayPath: string; present: boolean };
 
 export type LibraryFile = {
   hash: string; displayName: string; sizeBytes: number | null; present: boolean; sharingEnabled: boolean;

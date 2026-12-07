@@ -57,6 +57,7 @@ async fn library_files_use_canonical_route_and_envelope() {
     assert_eq!(detail["data"]["comment"], "");
     assert_eq!(detail["data"]["rating"], 0);
     let locations = get_json(&app, &format!("/api/v1/library/files/{hash}/locations")).await;
+    assert!(locations["data"][0].get("displayPath").is_none());
     assert_eq!(
         std::path::Path::new(locations["data"][0]["path"].as_str().unwrap())
             .canonicalize()
@@ -251,6 +252,66 @@ async fn library_location_pages_preserve_cached_paths_when_sharing_is_disabled()
     assert_eq!(
         cached["data"], first["data"],
         "reading cached evidence must not inspect the deleted file"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn library_location_never_offers_an_escaped_filename_as_a_native_path() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let runtime_dir = unique_test_dir("library-location-native-path");
+    let library = runtime_dir.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let invalid = library.join(OsString::from_vec(b"media\xff".to_vec()));
+    let literal = library.join(r"media\xFF");
+    let invalid_payload = b"first";
+    let literal_payload = b"another file";
+    std::fs::write(&invalid, invalid_payload).unwrap();
+    std::fs::write(&literal, literal_payload).unwrap();
+
+    let core = Arc::new(
+        EmulebbCore::new(
+            "test",
+            FileIndex::in_memory().unwrap(),
+            runtime_dir.join("transfers"),
+        )
+        .unwrap(),
+    );
+    core.create_library_root(library.to_str().unwrap(), false)
+        .await
+        .unwrap()
+        .unwrap();
+    settle_setup_scan(&core).await;
+    let shares = core.shares().await;
+    assert_eq!(shares.len(), 2);
+    let hash_by_size = |size: usize| {
+        &shares
+            .iter()
+            .find(|share| share.size_bytes == size as u64)
+            .unwrap()
+            .hash
+    };
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let get_locations = |size| format!("/api/v1/library/files/{}/locations", hash_by_size(size));
+    let invalid_location = get_json(&app, &get_locations(invalid_payload.len())).await;
+    let literal_location = get_json(&app, &get_locations(literal_payload.len())).await;
+    let invalid_row = &invalid_location["data"][0];
+    let literal_row = &literal_location["data"][0];
+    assert_eq!(invalid_row["present"], true);
+    assert_eq!(literal_row["present"], true);
+    assert!(invalid_row.get("path").unwrap().is_null());
+    assert_eq!(invalid_row["displayPath"], literal_row["path"]);
+    assert!(literal_row.get("displayPath").is_none());
+    assert_eq!(
+        std::fs::read(literal_row["path"].as_str().unwrap()).unwrap(),
+        literal_payload,
     );
 }
 

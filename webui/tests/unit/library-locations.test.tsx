@@ -25,3 +25,16 @@ it("keeps only the visible location page and resets paging when the selected has
   await screen.findByText("No cached copies.");
   expect(screen.queryByText("/library/Second.bin")).not.toBeInTheDocument();
 });
+
+it("labels a cached copy with an escaped path as display only", async () => {
+  const client = new RestClient();
+  vi.spyOn(client, "getPage").mockResolvedValue({
+    data: [{ path: null, displayPath: String.raw`/library/media\xFF`, present: true }],
+    meta: { apiVersion: "v1", nextCursor: null, hasMore: false },
+  });
+  render(<LibraryLocations client={client} hash={"11".repeat(16)} refreshGeneration={0} />);
+
+  expect(await screen.findByText(String.raw`/library/media\xFF`)).toBeInTheDocument();
+  expect(screen.getByText("(display only)")).toBeInTheDocument();
+  expect(screen.getByText("Present")).toBeInTheDocument();
+});
