@@ -882,8 +882,8 @@ fn retained_delivery_destinations_charge_once_and_survive_until_last_journal_set
         1025
     );
     assert_eq!(
-        store.storage_inventory().unwrap().incoming,
-        [destination.clone()]
+        store.storage_inventory().unwrap().incoming.as_slice(),
+        std::slice::from_ref(&destination)
     );
 
     // Narrow the cohort to two real journals before exercising their exact
@@ -917,8 +917,8 @@ fn retained_delivery_destinations_charge_once_and_survive_until_last_journal_set
         Some(destination_id)
     );
     assert_eq!(
-        store.storage_inventory().unwrap().incoming,
-        [destination.clone()]
+        store.storage_inventory().unwrap().incoming.as_slice(),
+        std::slice::from_ref(&destination)
     );
     assert!(
         store

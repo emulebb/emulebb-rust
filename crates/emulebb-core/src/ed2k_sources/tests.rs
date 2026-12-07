@@ -292,7 +292,7 @@ fn incomplete_anonymous_kad_buddy_offers_do_not_form_a_new_route() {
     for (first, second) in [(&id_only, &endpoint_only), (&endpoint_only, &id_only)] {
         let mut sources = vec![first.clone()];
         merge_download_sources(&mut sources, vec![second.clone()]);
-        assert_eq!(sources, [first.clone()]);
+        assert_eq!(sources.as_slice(), std::slice::from_ref(first));
         assert!(!sources[0].has_kad_buddy_reask_target());
     }
 }

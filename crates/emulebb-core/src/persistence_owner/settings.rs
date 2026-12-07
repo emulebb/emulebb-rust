@@ -34,7 +34,7 @@ impl SqlCommand {
     }
 }
 pub(super) enum SqlOutcome {
-    Read(MetadataAppSettings),
+    Read(Box<MetadataAppSettings>),
     Prepared(Result<Box<PreparedAppSettings>, SettingsMutationError>),
     Committed(Result<(), SettingsMutationError>),
 }
@@ -70,7 +70,7 @@ pub(super) fn execute(
     match command {
         SqlCommand::Read => store
             .load_app_settings()
-            .map(SqlOutcome::Read)
+            .map(|settings| SqlOutcome::Read(Box::new(settings)))
             .map_err(storage),
         SqlCommand::Prepare { expected, edit } => Ok(SqlOutcome::Prepared(
             match store.prepare_app_settings(*expected, edit) {
@@ -192,7 +192,7 @@ pub(super) async fn process(
                 admitted.application().failed().to_vec(),
             )
             .map_err(|_| PersistenceError::Worker)?;
-            let value = SettingsSnapshot::new(current, admitted.values().clone(), application)
+            let value = SettingsSnapshot::new(*current, admitted.values().clone(), application)
                 .map_err(|_| PersistenceError::Worker)?;
             Ok(Response::SettingsRead(Box::new(crate::LibraryReply {
                 value,
