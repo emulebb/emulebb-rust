@@ -3,8 +3,8 @@ use super::read_result::RetainedRead;
 use super::*;
 use crate::ed2k_transfer as transfer;
 use emulebb_metadata::{
-    DownloadJobAdmission, DownloadJobRecord, DownloadJobRequest, DownloadJobStorageFailure,
-    DownloadJobStorageFailureOutcome, JobToken, MetadataDownloadInitialPeers,
+    DownloadAdmissionEvidence, DownloadJobAdmission, DownloadJobRecord, DownloadJobRequest,
+    DownloadJobStorageFailure, DownloadJobStorageFailureOutcome, JobToken,
 };
 use std::{
     path::{Path, PathBuf},
@@ -15,12 +15,7 @@ const CONTROL_WORKSPACE: usize = PUBLICATION_WORKSPACE + 1024 * 1024;
 const MAX_DOWNLOAD_NAME_BYTES: usize = 65_536;
 
 enum Control<'a> {
-    Admit(
-        &'a DownloadJobRequest,
-        bool,
-        Option<&'a str>,
-        &'a MetadataDownloadInitialPeers,
-    ),
+    Admit(&'a DownloadJobRequest, bool, &'a DownloadAdmissionEvidence),
     Start(JobToken, &'a Path),
     Begin(JobToken, Option<&'a Path>),
     End(
@@ -31,12 +26,7 @@ enum Control<'a> {
     Fail(JobToken, &'a DownloadJobStorageFailure),
 }
 enum OwnedControl {
-    Admit(
-        DownloadJobRequest,
-        bool,
-        Option<String>,
-        MetadataDownloadInitialPeers,
-    ),
+    Admit(DownloadJobRequest, bool, DownloadAdmissionEvidence),
     Start(JobToken, PathBuf),
     Begin(JobToken, Option<PathBuf>),
     End(
@@ -68,12 +58,11 @@ impl LocalMutationRegistry {
     ) -> Result<oneshot::Receiver<Result<RetainedRead<ControlResult>>>> {
         // Validate caller backing before cloning it under the admitted workspace.
         match &change {
-            Control::Admit(request, _, aich, initial_peers) => {
-                initial_peers.payload_bytes()?;
+            Control::Admit(request, _, evidence) => {
+                evidence.payload_bytes()?;
                 ensure!(
                     request.file_hash.len() == 32
-                        && request.display_name.len() <= MAX_DOWNLOAD_NAME_BYTES
-                        && aich.is_none_or(|root| root.len() == 40),
+                        && request.display_name.len() <= MAX_DOWNLOAD_NAME_BYTES,
                     LocalMutationError::TooLarge
                 );
             }
@@ -91,12 +80,9 @@ impl LocalMutationRegistry {
         Self::reap(&mut state);
         let lease = Self::reserve_unit(&mut state, CONTROL_WORKSPACE, true, false)?;
         let change = match change {
-            Control::Admit(request, redownload, aich, initial_peers) => OwnedControl::Admit(
-                request.clone(),
-                redownload,
-                aich.map(str::to_owned),
-                initial_peers.clone(),
-            ),
+            Control::Admit(request, redownload, evidence) => {
+                OwnedControl::Admit(request.clone(), redownload, evidence.clone())
+            }
             Control::Start(token, path) => OwnedControl::Start(token, path.to_owned()),
             Control::Begin(token, path) => OwnedControl::Begin(token, path.map(Path::to_owned)),
             Control::End(token, guard) => OwnedControl::End(token, guard),
@@ -126,7 +112,7 @@ impl LocalMutationRegistry {
             let mut committed = false;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (hash, old_token) = match &change {
-                    OwnedControl::Admit(request, _, _, _) => (request.file_hash.clone(), None),
+                    OwnedControl::Admit(request, _, _) => (request.file_hash.clone(), None),
                     OwnedControl::Start(token, _)
                     | OwnedControl::Begin(token, _)
                     | OwnedControl::End(token, _)
@@ -144,52 +130,51 @@ impl LocalMutationRegistry {
                 let hash = hash.parse::<emulebb_kad_proto::Ed2kHash>()?;
                 // Filesystem capacity and SQL snapshots are acquired before any
                 // content/stripe guard. The original worker owns every phase.
-                let availability =
-                    if let OwnedControl::Admit(request, redownload, _, initial_peers) = &change {
-                        let root_cut = epoch.load(Ordering::Acquire);
-                        ensure!(root_cut.is_multiple_of(2), LocalMutationError::Busy);
-                        let cut = metadata.capture_download_availability()?;
-                        let active = metadata.active_download_job(&hash.to_string())?.is_some();
-                        let state = if active || *redownload {
-                            emulebb_metadata::LocalContentAvailability::Unavailable
-                        } else {
-                            // Retain all admitted input through the filesystem phase.
-                            let input_bytes = 128 * 1024
-                                + request.display_name.len()
-                                + initial_peers.payload_bytes()?;
-                            lease.enter_filesystem(input_bytes, super::availability::WORKSPACE)?;
-                            let mut budget = super::availability::ScanBudget::default();
-                            let (mut state, present) = super::availability::scan(
+                let availability = if let OwnedControl::Admit(request, redownload, evidence) =
+                    &change
+                {
+                    let root_cut = epoch.load(Ordering::Acquire);
+                    ensure!(root_cut.is_multiple_of(2), LocalMutationError::Busy);
+                    let cut = metadata.capture_download_availability()?;
+                    let active = metadata.active_download_job(&hash.to_string())?.is_some();
+                    let state = if active || *redownload {
+                        emulebb_metadata::LocalContentAvailability::Unavailable
+                    } else {
+                        // Retain all admitted input through the filesystem phase.
+                        let input_bytes =
+                            128 * 1024 + request.display_name.len() + evidence.payload_bytes()?;
+                        lease.enter_filesystem(input_bytes, super::availability::WORKSPACE)?;
+                        let mut budget = super::availability::ScanBudget::default();
+                        let (mut state, present) = super::availability::scan(
+                            &metadata,
+                            &hash.to_string(),
+                            &cut,
+                            &mut budget,
+                        )?;
+                        drop(present);
+                        #[cfg(test)]
+                        lease.pause_after_probe();
+                        // WHY: a physical-only change during a scheduling gap
+                        // must not turn stale absence into creation permission.
+                        // Both passes share one work budget. After the final
+                        // probe neither capacity nor content admission may wait.
+                        if state == emulebb_metadata::LocalContentAvailability::ConfirmedAbsent {
+                            let (fresh, present) = super::availability::scan(
                                 &metadata,
                                 &hash.to_string(),
                                 &cut,
                                 &mut budget,
                             )?;
                             drop(present);
-                            #[cfg(test)]
-                            lease.pause_after_probe();
-                            // WHY: a physical-only change during a scheduling gap
-                            // must not turn stale absence into creation permission.
-                            // Both passes share one work budget. After the final
-                            // probe neither capacity nor content admission may wait.
-                            if state == emulebb_metadata::LocalContentAvailability::ConfirmedAbsent
-                            {
-                                let (fresh, present) = super::availability::scan(
-                                    &metadata,
-                                    &hash.to_string(),
-                                    &cut,
-                                    &mut budget,
-                                )?;
-                                drop(present);
-                                state = fresh;
-                            }
-                            lease.try_enter_publication(CONTROL_WORKSPACE)?;
-                            state
-                        };
-                        Some((cut, root_cut, state))
-                    } else {
-                        None
+                            state = fresh;
+                        }
+                        lease.try_enter_publication(CONTROL_WORKSPACE)?;
+                        state
                     };
+                    Some((cut, root_cut, state))
+                } else {
+                    None
+                };
                 let content_lock = transfer::store::scoped_lock(&locks, hash.to_string());
                 let content = if matches!(&change, OwnedControl::Admit(..)) {
                     content_lock
@@ -200,7 +185,7 @@ impl LocalMutationRegistry {
                 };
                 let stripe = eligibility.begin_mutation(&[hash.0])?;
                 let result = match &change {
-                    OwnedControl::Admit(request, redownload, aich, initial_peers) => {
+                    OwnedControl::Admit(request, redownload, evidence) => {
                         let (cut, root_cut, state) = availability.as_ref().expect("admission cut");
                         let value = metadata.admit_available_download_job(
                             request,
@@ -208,8 +193,7 @@ impl LocalMutationRegistry {
                                 cut,
                                 availability: *state,
                                 redownload: *redownload,
-                                aich_root: aich.as_deref(),
-                                initial_peers,
+                                evidence,
                                 root_epoch: (&epoch, *root_cut),
                             },
                         )?;
@@ -355,15 +339,11 @@ impl transfer::Ed2kTransferRuntime {
         &self,
         request: &DownloadJobRequest,
         redownload: bool,
-        aich_root: Option<&str>,
-        initial_peers: &MetadataDownloadInitialPeers,
+        evidence: &DownloadAdmissionEvidence,
     ) -> Result<RetainedRead<DownloadJobAdmission>> {
         let result = self
             .local_mutations
-            .submit_control(
-                self,
-                Control::Admit(request, redownload, aich_root, initial_peers),
-            )?
+            .submit_control(self, Control::Admit(request, redownload, evidence))?
             .await
             .map_err(|_| LocalMutationError::Unknown)??;
         Ok(result.map(|result| match result {
@@ -577,7 +557,7 @@ mod tests {
         let mut input = request();
         input.expected_size_bytes = Some(32_768);
         let admitted = runtime
-            .admit_download_job(&input, false, None, &Default::default())
+            .admit_download_job(&input, false, &Default::default())
             .await
             .unwrap();
         let token = admitted.job.token;
@@ -672,7 +652,7 @@ mod tests {
         let mut input = request();
         input.expected_size_bytes = Some(16);
         let admitted = runtime
-            .admit_download_job(&input, false, None, &Default::default())
+            .admit_download_job(&input, false, &Default::default())
             .await
             .unwrap();
         let token = admitted.job.token;
@@ -751,7 +731,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let runtime = transfer::Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
         let admitted = runtime
-            .admit_download_job(&request(), false, None, &Default::default())
+            .admit_download_job(&request(), false, &Default::default())
             .await
             .unwrap();
         let token = admitted.job.token;
@@ -812,7 +792,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let runtime = transfer::Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
         let admitted = runtime
-            .admit_download_job(&request(), false, None, &Default::default())
+            .admit_download_job(&request(), false, &Default::default())
             .await
             .unwrap();
         assert!(admitted.created);
@@ -852,7 +832,7 @@ mod tests {
         duplicate.display_name = "other.bin".into();
         duplicate.intent = emulebb_metadata::DownloadIntent::Stopped;
         let duplicate = runtime
-            .admit_download_job(&duplicate, true, None, &Default::default())
+            .admit_download_job(&duplicate, true, &Default::default())
             .await
             .unwrap();
         assert!(!duplicate.created);
@@ -882,7 +862,7 @@ mod tests {
                 .unwrap()
         );
         let next = runtime
-            .admit_download_job(&request(), false, None, &Default::default())
+            .admit_download_job(&request(), false, &Default::default())
             .await
             .unwrap();
         assert!(next.created);
@@ -916,7 +896,7 @@ mod tests {
         let mut input = request();
         input.expected_size_bytes = Some(16);
         let admitted = runtime
-            .admit_download_job(&input, false, None, &Default::default())
+            .admit_download_job(&input, false, &Default::default())
             .await
             .unwrap();
         let token = admitted.job.token;
@@ -982,20 +962,23 @@ mod tests {
         let (reached, ready) = oneshot::channel();
         let (release, gate) = std::sync::mpsc::channel();
         registry.install_publication_gate(reached, gate);
-        let peers = MetadataDownloadInitialPeers {
-            discovery_source: None,
-            sources: vec![emulebb_metadata::MetadataTransferSource {
-                ip: "192.0.2.9".into(),
-                tcp_port: 4662,
-                user_hash: None,
-                connect_options: None,
-                file_comment: String::new(),
-                file_rating: 0,
-            }],
-            observations: Vec::new(),
+        let evidence = DownloadAdmissionEvidence {
+            initial_peers: emulebb_metadata::MetadataDownloadInitialPeers {
+                discovery_source: None,
+                sources: vec![emulebb_metadata::MetadataTransferSource {
+                    ip: "192.0.2.9".into(),
+                    tcp_port: 4662,
+                    user_hash: None,
+                    connect_options: None,
+                    file_comment: String::new(),
+                    file_rating: 0,
+                }],
+                observations: Vec::new(),
+            },
+            ..Default::default()
         };
         let receipt = registry
-            .submit_control(&runtime, Control::Admit(&request(), false, None, &peers))
+            .submit_control(&runtime, Control::Admit(&request(), false, &evidence))
             .unwrap();
         ready.await.unwrap();
         drop(receipt);

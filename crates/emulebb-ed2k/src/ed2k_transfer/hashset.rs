@@ -17,7 +17,7 @@ pub(super) struct Ed2kPayloadHashsets {
 }
 
 /// Return the stock MD4 count, including the terminal empty part on exact multiples.
-pub(crate) fn expected_md4_hash_count(file_size: u64) -> Result<u16> {
+pub fn expected_md4_hash_count(file_size: u64) -> Result<u16> {
     validate_hashset_file_size(file_size)?;
     let whole_parts = file_size / ED2K_PART_SIZE;
     let count = whole_parts + u64::from(whole_parts > 0);

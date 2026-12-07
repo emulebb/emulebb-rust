@@ -75,9 +75,36 @@ pub struct DownloadAvailabilityAdmission<'a> {
     pub cut: &'a MetadataAvailabilityCut,
     pub availability: LocalContentAvailability,
     pub redownload: bool,
-    pub initial_peers: &'a crate::MetadataDownloadInitialPeers,
-    pub aich_root: Option<&'a str>,
+    pub evidence: &'a DownloadAdmissionEvidence,
     pub root_epoch: (&'a std::sync::atomic::AtomicU64, u64),
+}
+
+/// Optional evidence for a newly admitted job. The protocol owner verifies
+/// part hashes against the supplied file identity before submitting them.
+#[derive(Debug, Clone, Default)]
+pub struct DownloadAdmissionEvidence {
+    pub initial_peers: crate::MetadataDownloadInitialPeers,
+    pub aich_root: Option<String>,
+    pub md4_part_hashes: Vec<[u8; 16]>,
+}
+
+impl DownloadAdmissionEvidence {
+    pub fn payload_bytes(&self) -> Result<usize> {
+        ensure!(
+            self.aich_root.as_ref().is_none_or(|root| root.len() == 40),
+            "invalid download admission AICH root length"
+        );
+        let bytes = self
+            .initial_peers
+            .payload_bytes()?
+            .saturating_add(self.aich_root.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.md4_part_hashes.capacity() * size_of::<[u8; 16]>());
+        ensure!(
+            bytes <= 512 * 1024,
+            "download admission evidence exceeds command allowance"
+        );
+        Ok(bytes)
+    }
 }
 impl DownloadAvailabilityAdmission<'_> {
     pub(crate) fn check_root(&self) -> Result<()> {

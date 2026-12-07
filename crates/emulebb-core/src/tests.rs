@@ -102,6 +102,42 @@ fn ed2k_link_parser_decodes_valid_aich_root() {
 }
 
 #[test]
+fn ed2k_link_parser_keeps_only_usable_md4_hints() {
+    let size = ED2K_PART_SIZE.to_string();
+    let parts: [[u8; 16]; 2] = [[0xAB; 16], Md4::digest(b"").into()];
+    let file_hash = hex::encode(Md4::digest(parts.concat()));
+    let good_hint = format!(
+        "p={}:{}",
+        hex::encode_upper(parts[0]),
+        hex::encode(parts[1])
+    );
+    let link = |size: &str, hint: &str| {
+        format!(
+            "ed2k://|file|Parts.bin|{size}|{file_hash}|{hint}|h=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|sources,192.0.2.10:4662|/"
+        )
+    };
+    let valid = parse_ed2k_link(&link(&size, &good_hint)).unwrap();
+    assert_eq!(valid.md4_part_hashes, parts);
+    for (size, hint) in [
+        (size.as_str(), "p=".to_owned()),
+        (size.as_str(), "p=not-hex:still-not-hex".to_owned()),
+        (size.as_str(), format!("p={}", hex::encode(parts[0]))),
+        (
+            size.as_str(),
+            format!("p={}:{}", hex::encode(parts[1]), hex::encode(parts[0])),
+        ),
+        (size.as_str(), format!("{good_hint}|{good_hint}")),
+        ("8192", good_hint.clone()),
+        ("", good_hint.clone()),
+    ] {
+        let parsed = parse_ed2k_link(&link(size, &hint)).unwrap();
+        assert!(parsed.md4_part_hashes.is_empty(), "{hint}");
+        assert_eq!(parsed.aich_root, Some([0; 20]));
+        assert_eq!(parsed.sources[0].tcp_port, 4662);
+    }
+}
+
+#[test]
 fn ed2k_link_parser_rejects_malformed_aich_root() {
     let link = "ed2k://|file|Aich.bin|123|00112233445566778899aabbccddeeff|h=AAAA|/";
 
@@ -715,7 +751,6 @@ pub(crate) async fn admit_scheduler_test_job(
                 piece_size: emulebb_ed2k::ed2k_transfer::ED2K_PART_SIZE,
             },
             true,
-            None,
             &Default::default(),
         )
         .await

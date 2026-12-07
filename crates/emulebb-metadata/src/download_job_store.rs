@@ -5,7 +5,7 @@ use crate::{
     native_path::optional_path_from_row,
     store::{decode_fixed_hex, unix_s, upsert_local_path},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(crate) const MAX_JOB_TEXT_BYTES: usize = 65_536;
@@ -214,12 +214,12 @@ impl MetadataStore {
         gate: Option<crate::DownloadAvailabilityAdmission<'_>>,
     ) -> Result<DownloadJobAdmission> {
         if let Some(gate) = &gate {
-            gate.initial_peers.payload_bytes()?;
+            gate.evidence.payload_bytes()?;
         }
         let hash = decode_fixed_hex(&request.file_hash, 16, "ED2K hash")?;
         let aich = gate
             .as_ref()
-            .and_then(|g| g.aich_root)
+            .and_then(|g| g.evidence.aich_root.as_deref())
             .map(|root| decode_fixed_hex(root, 20, "AICH root"))
             .transpose()?;
         ensure!(
@@ -333,18 +333,34 @@ impl MetadataStore {
             expected.is_none_or(|size| (1..=ED2K_MAX_FILE_SIZE as i64).contains(&size)),
             "unsupported eD2K download size"
         );
+        let md4_hashes = gate
+            .as_ref()
+            .map(|gate| gate.evidence.md4_part_hashes.as_slice())
+            .unwrap_or_default();
         tx.execute("INSERT INTO download_jobs(known_file_id,expected_size_bytes,display_name,part_size_bytes,part_count,
-            intent,category_id,delivery_state,created_at_s,updated_at_s,aich_root,aich_root_origin)
-            VALUES(?1,?2,?3,?4,0,?5,?6,'pending',?7,?7,?8,CASE WHEN ?8 IS NOT NULL THEN 'operator_link' END)",
-            params![known,expected,request.display_name,i64::try_from(request.piece_size)?,request.intent.as_str(),request.category_id,unix_s(),aich])?;
+            intent,category_id,delivery_state,created_at_s,updated_at_s,aich_root,aich_root_origin,md4_hashset_acquired)
+            VALUES(?1,?2,?3,?4,0,?5,?6,'pending',?7,?7,?8,CASE WHEN ?8 IS NOT NULL THEN 'operator_link' END,?9)",
+            params![known,expected,request.display_name,i64::try_from(request.piece_size)?,request.intent.as_str(),request.category_id,unix_s(),aich,!md4_hashes.is_empty()])?;
         let id = JobId::new(tx.last_insert_rowid())?;
+        if !md4_hashes.is_empty() {
+            let size = request
+                .expected_size_bytes
+                .context("MD4 admission requires a supplied file size")?;
+            crate::download_hash_store::insert_download_md4_hashes(
+                &tx,
+                id,
+                size,
+                request.piece_size,
+                md4_hashes,
+            )?;
+        }
         tx.execute(
             "UPDATE known_files SET latest_download_job_id=?2 WHERE id=?1",
             params![known, id],
         )?;
         let job = read_job(&tx, id)?.expect("inserted job");
         if let Some(gate) = &gate {
-            gate.initial_peers.insert(&tx, job.token)?;
+            gate.evidence.initial_peers.insert(&tx, job.token)?;
             gate.check_root()?;
         }
         tx.commit()?;

@@ -276,7 +276,7 @@ mod tests {
             piece_size: transfer::ED2K_PART_SIZE,
         };
         let admitted = runtime
-            .admit_download_job(&request, false, None, &Default::default())
+            .admit_download_job(&request, false, &Default::default())
             .await
             .unwrap();
         let token = admitted.job.token;

@@ -476,7 +476,6 @@ async fn direct_download_scheduler_attributes_a4af_results_to_the_switched_file(
                 piece_size: emulebb_ed2k::ed2k_transfer::ED2K_PART_SIZE,
             },
             false,
-            None,
             &Default::default(),
         )
         .await

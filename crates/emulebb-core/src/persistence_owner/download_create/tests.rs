@@ -26,6 +26,60 @@ fn request() -> DownloadCreate {
 }
 
 #[tokio::test]
+async fn valid_link_md4_is_bound_only_to_the_new_download_job() {
+    use emulebb_ed2k::ed2k_transfer::ED2K_PART_SIZE;
+    use md4::{Digest, Md4};
+
+    let (core, owner) = setup();
+    let parts: [[u8; 16]; 2] = [[0xAB; 16], Md4::digest(b"").into()];
+    let file_hash = hex::encode(Md4::digest(parts.concat()));
+    let request = |hint: &str, redownload| DownloadCreate {
+        source: DownloadCreateSource::Ed2kLink {
+            link: format!("ed2k://|file|Parts.bin|{ED2K_PART_SIZE}|{file_hash}|p={hint}|/"),
+        },
+        category: None,
+        intent: DownloadIntent::Stopped,
+        redownload,
+    };
+    let hint = format!("{}:{}", hex::encode(parts[0]), hex::encode(parts[1]));
+
+    let (created, initial) = core
+        .create_download(request("invalid", false))
+        .await
+        .unwrap();
+    assert!(created);
+    let admitted = |id| {
+        core.metadata_store
+            .download_job_manifest(id)
+            .unwrap()
+            .unwrap()
+    };
+    let initial_id = initial.id;
+    assert!(!admitted(initial_id).md4_hashset_acquired);
+    drop(initial);
+
+    let (created, duplicate) = core.create_download(request(&hint, true)).await.unwrap();
+    assert!(!created);
+    assert_eq!(duplicate.id, initial_id);
+    assert!(!admitted(initial_id).md4_hashset_acquired);
+    drop(duplicate);
+    assert!(core.metadata_store.remove_download_job(initial_id).unwrap());
+
+    let (created, new) = core.create_download(request(&hint, true)).await.unwrap();
+    assert!(created);
+    assert_ne!(new.id, initial_id);
+    let stored = admitted(new.id);
+    assert!(stored.md4_hashset_acquired);
+    assert_eq!(
+        stored.md4_hashset,
+        parts.iter().map(hex::encode).collect::<Vec<_>>()
+    );
+    assert!(stored.verified_ranges.is_empty());
+    drop(new);
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test]
 async fn caller_abort_after_sql_cannot_skip_scheduler_publication() {
     let (core, owner) = setup();
     let mut events = core.subscribe_download_events(crate::DownloadEventResetReason::Initial, None);

@@ -7280,6 +7280,7 @@ struct ParsedEd2kLink {
     name: String,
     size_bytes: Option<u64>,
     aich_root: Option<[u8; 20]>,
+    md4_part_hashes: Vec<[u8; 16]>,
     sources: Vec<Ed2kSourceHint>,
 }
 
@@ -7327,13 +7328,47 @@ fn parse_ed2k_link(link: &str) -> Result<ParsedEd2kLink> {
         Some(size)
     };
     let sections = &parts[3..];
+    let file_hash = file_hash.to_string();
+    let md4_part_hashes = size_bytes
+        .and_then(|size| parse_ed2k_link_md4_hashset(sections, &file_hash, size))
+        .unwrap_or_default();
     Ok(ParsedEd2kLink {
-        file_hash: file_hash.to_string(),
+        file_hash,
         name: name.into_owned(),
         size_bytes,
         aich_root: parse_ed2k_link_aich_root(sections.iter().copied())?,
+        md4_part_hashes,
         sources: parse_ed2k_link_sources(sections.iter().copied()),
     })
+}
+
+fn parse_ed2k_link_md4_hashset(
+    sections: &[&str],
+    file_hash: &str,
+    size: u64,
+) -> Option<Vec<[u8; 16]>> {
+    use emulebb_ed2k::ed2k_transfer::{expected_md4_hash_count, validate_md4_hashset};
+
+    let mut hints = sections
+        .iter()
+        .filter_map(|section| section.strip_prefix("p="));
+    let encoded = hints.next()?;
+    if hints.next().is_some() {
+        return None;
+    }
+    let count = usize::from(expected_md4_hash_count(size).ok()?);
+    let hashes = encoded.split(':');
+    if count == 0 || hashes.clone().count() != count {
+        return None;
+    }
+    let mut part_hashes = Vec::with_capacity(count);
+    for hash in hashes {
+        let mut digest = [0; 16];
+        hex::decode_to_slice(hash, &mut digest).ok()?;
+        part_hashes.push(digest);
+    }
+    validate_md4_hashset(file_hash, &part_hashes).ok()?;
+    Some(part_hashes)
 }
 
 fn parse_ed2k_link_aich_root<'a>(

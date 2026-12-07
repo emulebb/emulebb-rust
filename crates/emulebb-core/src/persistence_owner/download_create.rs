@@ -3,14 +3,13 @@ use super::*;
 use crate::{DownloadSummary, download_attempts::DownloadAttemptControl};
 use anyhow::Context;
 use emulebb_ed2k::ed2k_transfer::{Ed2kTransferRuntime, RetainedRead};
-use emulebb_metadata::{DownloadJobRequest, MetadataDownloadInitialPeers};
+use emulebb_metadata::{DownloadAdmissionEvidence, DownloadJobRequest};
 
 pub(crate) struct DownloadCreateCommand {
     pub request: DownloadJobRequest,
     pub category: Option<String>,
     pub redownload: bool,
-    pub aich: Option<String>,
-    pub peers: MetadataDownloadInitialPeers,
+    pub evidence: DownloadAdmissionEvidence,
     pub runtime: Arc<Ed2kTransferRuntime>,
     pub attempts: Arc<DownloadAttemptControl>,
     pub events: Arc<crate::download_events::DownloadEvents>,
@@ -24,8 +23,7 @@ impl DownloadCreateCommand {
             .capacity()
             .saturating_add(self.request.display_name.capacity())
             .saturating_add(self.category.as_ref().map_or(0, String::capacity))
-            .saturating_add(self.aich.as_ref().map_or(0, String::capacity))
-            .saturating_add(self.peers.payload_bytes().unwrap_or(usize::MAX))
+            .saturating_add(self.evidence.payload_bytes().unwrap_or(usize::MAX))
     }
 }
 
@@ -34,7 +32,7 @@ impl PersistenceOwner {
         &self,
         command: DownloadCreateCommand,
     ) -> anyhow::Result<(bool, RetainedRead<DownloadSummary>)> {
-        command.peers.payload_bytes()?;
+        command.evidence.payload_bytes()?;
         let charge = command
             .bytes()
             .checked_mul(2)
@@ -85,12 +83,7 @@ pub(super) async fn process(
         .await?;
     let admitted = command
         .runtime
-        .admit_download_job(
-            &command.request,
-            command.redownload,
-            command.aich.as_deref(),
-            &command.peers,
-        )
+        .admit_download_job(&command.request, command.redownload, &command.evidence)
         .await?;
     #[cfg(test)]
     let gate = publication_gate.lock().unwrap().clone();

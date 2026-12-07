@@ -122,11 +122,10 @@ fn exact_cut_and_root_epoch_are_checked_inside_creating_transaction() {
         .execute("UPDATE download_job_counts SET unfinished=unfinished", [])
         .unwrap();
     let gate = DownloadAvailabilityAdmission {
-        initial_peers: &Default::default(),
+        evidence: &Default::default(),
         cut: &cut,
         availability: LocalContentAvailability::ConfirmedAbsent,
         redownload: false,
-        aich_root: None,
         root_epoch: (&epoch, 0),
     };
     assert!(
@@ -138,11 +137,10 @@ fn exact_cut_and_root_epoch_are_checked_inside_creating_transaction() {
     let cut = store.capture_download_availability().unwrap();
     epoch.store(2, Ordering::Release);
     let gate = DownloadAvailabilityAdmission {
-        initial_peers: &Default::default(),
+        evidence: &Default::default(),
         cut: &cut,
         availability: LocalContentAvailability::ConfirmedAbsent,
         redownload: false,
-        aich_root: None,
         root_epoch: (&epoch, 0),
     };
     assert!(
@@ -165,13 +163,12 @@ fn claims_and_active_duplicate_precede_local_choice() {
     let store = MetadataStore::in_memory().unwrap();
     let epoch = AtomicU64::new(0);
     let cut = store.capture_download_availability().unwrap();
-    let initial_peers = Default::default();
+    let evidence = Default::default();
     let gate = || DownloadAvailabilityAdmission {
-        initial_peers: &initial_peers,
+        evidence: &evidence,
         cut: &cut,
         availability: LocalContentAvailability::Unavailable,
         redownload: false,
-        aich_root: None,
         root_epoch: (&epoch, 0),
     };
     assert!(
@@ -206,11 +203,10 @@ fn admission_refuses_a_held_metadata_connection_without_using_old_evidence() {
     let result = store.admit_available_download_job(
         &request(),
         DownloadAvailabilityAdmission {
-            initial_peers: &Default::default(),
+            evidence: &Default::default(),
             cut: &cut,
             availability: LocalContentAvailability::ConfirmedAbsent,
             redownload: false,
-            aich_root: None,
             root_epoch: (&epoch, 0),
         },
     );
@@ -237,11 +233,10 @@ fn admission_refuses_external_writer_and_restores_normal_busy_policy() {
     let result = store.admit_available_download_job(
         &request(),
         DownloadAvailabilityAdmission {
-            initial_peers: &Default::default(),
+            evidence: &Default::default(),
             cut: &cut,
             availability: LocalContentAvailability::ConfirmedAbsent,
             redownload: false,
-            aich_root: None,
             root_epoch: (&epoch, 0),
         },
     );
@@ -264,11 +259,10 @@ fn admission_refuses_external_writer_and_restores_normal_busy_policy() {
         .admit_available_download_job(
             &request(),
             DownloadAvailabilityAdmission {
-                initial_peers: &Default::default(),
+                evidence: &Default::default(),
                 cut: &cut,
                 availability: LocalContentAvailability::ConfirmedAbsent,
                 redownload: false,
-                aich_root: None,
                 root_epoch: (&epoch, 0),
             },
         )
@@ -318,7 +312,7 @@ fn availability_queries_use_content_keysets_without_temp_sort_or_history_scan() 
 }
 
 #[test]
-fn initial_peers_are_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
+fn admission_evidence_is_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
     use crate::{
         DownloadIntent, MetadataDownloadInitialPeers, MetadataTransferFileNameObservation,
         MetadataTransferSource,
@@ -349,25 +343,33 @@ fn initial_peers_are_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
     };
     let mut input = request();
     input.intent = DownloadIntent::Stopped;
+    input.piece_size = 8;
+    input.expected_size_bytes = Some(8);
+    let hashes = vec![[0x31; 16], [0x32; 16]];
+    let evidence = DownloadAdmissionEvidence {
+        initial_peers: peers,
+        md4_part_hashes: hashes.clone(),
+        ..Default::default()
+    };
     // A failure in the final child write must roll back the entire admission.
     store.connection().unwrap().execute_batch("CREATE TRIGGER fail_initial_name BEFORE INSERT ON download_job_file_name_observations BEGIN SELECT RAISE(ABORT,'test child failure'); END;").unwrap();
-    let admit = |cut: &crate::MetadataAvailabilityCut| {
+    let admit = |cut: &crate::MetadataAvailabilityCut, evidence: &DownloadAdmissionEvidence| {
         store.admit_available_download_job(
             &input,
             DownloadAvailabilityAdmission {
                 cut,
                 availability: LocalContentAvailability::ConfirmedAbsent,
                 redownload: false,
-                aich_root: None,
-                initial_peers: &peers,
+                evidence,
                 root_epoch: (&epoch, 0),
             },
         )
     };
-    assert!(admit(&store.capture_download_availability().unwrap()).is_err());
+    assert!(admit(&store.capture_download_availability().unwrap(), &evidence).is_err());
     for table in [
         "download_jobs",
         "download_job_sources",
+        "download_job_md4_part_hashes",
         "download_job_file_name_observations",
         "known_files",
     ] {
@@ -386,7 +388,7 @@ fn initial_peers_are_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
         .unwrap()
         .execute_batch("DROP TRIGGER fail_initial_name")
         .unwrap();
-    let job = admit(&store.capture_download_availability().unwrap())
+    let job = admit(&store.capture_download_availability().unwrap(), &evidence)
         .unwrap()
         .job;
     assert_eq!(job.intent, DownloadIntent::Stopped);
@@ -394,9 +396,26 @@ fn initial_peers_are_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].source.ip, "192.0.2.1");
     assert_eq!(rows[0].reported_file_names.len(), 1);
-    let duplicate = admit(&store.capture_download_availability().unwrap()).unwrap();
+    let duplicate_evidence = DownloadAdmissionEvidence {
+        md4_part_hashes: vec![[0x61; 16], [0x62; 16]],
+        ..Default::default()
+    };
+    let duplicate = admit(
+        &store.capture_download_availability().unwrap(),
+        &duplicate_evidence,
+    )
+    .unwrap();
     assert!(!duplicate.created);
     assert_eq!(duplicate.job, job);
+    let manifest = store
+        .download_job_manifest(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert!(manifest.md4_hashset_acquired);
+    assert_eq!(
+        manifest.md4_hashset,
+        hashes.iter().map(hex::encode).collect::<Vec<_>>()
+    );
     assert_eq!(
         store.download_job_sources_after(job.token, 0, 10).unwrap()[0]
             .reported_file_names
@@ -409,7 +428,7 @@ fn initial_peers_are_atomic_for_stopped_jobs_and_duplicates_are_unchanged() {
             .apply_download_peer_delta(
                 job.token,
                 &crate::MetadataDownloadPeerDelta::Source {
-                    source: peers.sources[0].clone(),
+                    source: evidence.initial_peers.sources[0].clone(),
                     description_only: false,
                 }
             )
