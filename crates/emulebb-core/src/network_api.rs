@@ -538,7 +538,7 @@ impl EmulebbCore {
             .ed2k_network
             .as_deref()
             .context("ED2K network is not configured")?;
-        let (network, route_permit) = if automatic_generation.is_some() {
+        let (mut network, route_permit) = if automatic_generation.is_some() {
             self.automatic_startup_egress()
                 .map_or((None, None), |(network, permit)| {
                     (Some(network), Some(permit))
@@ -562,13 +562,18 @@ impl EmulebbCore {
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled)
         };
-        if let Some(network) = &network
-            && let Err(error) = network
+        if let Some(admitted) = &network
+            && let Err(error) = admitted
                 .egress_route
-                .interface_index(network.bind_ip, "P2P startup")
+                .interface_index(admitted.bind_ip, "P2P startup")
             && !route_revoked()
         {
-            return Err(error);
+            if automatic_generation.is_some() {
+                tracing::debug!(%error, "automatic P2P startup binding needs readmission");
+                network = None;
+            } else {
+                return Err(error);
+            }
         }
         if let Some(endpoint) = endpoint {
             let _ = parse_server_endpoint(endpoint)?;

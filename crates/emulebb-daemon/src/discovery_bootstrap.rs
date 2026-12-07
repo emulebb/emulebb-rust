@@ -50,8 +50,9 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<()>>,
 {
+    let mut delay = Duration::ZERO;
     loop {
-        if !super::wait_for_automatic_p2p_route(core, stop_generation, shutdown).await {
+        if !super::wait_for_automatic_p2p_route(core, stop_generation, shutdown, delay).await {
             return false;
         }
         let result = tokio::select! {
@@ -63,6 +64,7 @@ where
         match result {
             Ok(()) => return true,
             Err(error) if error.is::<DiscoveryRouteInterrupted>() => {
+                delay = super::P2P_ROUTE_RETRY_DELAY;
                 info!("discovery initialization waiting for route readmission");
             }
             Err(error) => {
@@ -242,6 +244,7 @@ mod tests {
             let (_sender, mut shutdown) = watch::channel(false);
             let server_fetches = Cell::new(0);
             let kad_fetches = Cell::new(0);
+            let started = tokio::time::Instant::now();
             assert!(
                 initialize_with(
                     &core,
@@ -274,6 +277,7 @@ mod tests {
                 )
                 .await
             );
+            assert!(started.elapsed() >= 2 * crate::P2P_ROUTE_RETRY_DELAY);
             assert_eq!(
                 server_fetches.get(),
                 1 + 2 * usize::from(interrupted == DiscoveryDomain::Servers)

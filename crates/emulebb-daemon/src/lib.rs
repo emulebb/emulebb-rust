@@ -62,6 +62,7 @@ pub use emulebb_core::{
 };
 
 const REGULAR_DIAGNOSTIC_SUMMARY_INTERVAL: Duration = Duration::from_secs(10);
+const P2P_ROUTE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const AUTO_CONNECT_POPULARITY_WAIT: Duration = Duration::from_secs(60);
 const AUTO_CONNECT_POPULARITY_POLL: Duration = Duration::from_millis(500);
 const AUTO_CONNECT_TARGET_VERIFY: Duration = Duration::from_secs(12);
@@ -963,7 +964,8 @@ async fn retry_automatic_after_route_loss<Fut>(
 where
     Fut: std::future::Future<Output = Result<NetworkStatus>>,
 {
-    while wait_for_automatic_p2p_route(core, stop_generation, shutdown).await {
+    while wait_for_automatic_p2p_route(core, stop_generation, shutdown, P2P_ROUTE_RETRY_DELAY).await
+    {
         // Await Core's NAT retirement barrier if this attach is revoked.
         match connect().await {
             Err(error) if error.is::<AutomaticStartupRouteInterrupted>() => {
@@ -979,12 +981,19 @@ async fn wait_for_automatic_p2p_route(
     core: &EmulebbCore,
     stop_generation: u64,
     shutdown: &mut watch::Receiver<bool>,
+    delay: Duration,
 ) -> bool {
     tokio::select! {
         biased;
         _ = shutdown.wait_for(|stopping| *stopping) => false,
         () = core.wait_for_p2p_stop(stop_generation) => false,
-        () = core.wait_for_vpn_guard_startup() => true,
+        () = async {
+            if !delay.is_zero() {
+                // A socket can see a stale adapter before the monitor refreshes its inventory.
+                tokio::time::sleep(delay).await;
+            }
+            core.wait_for_vpn_guard_startup().await;
+        } => true,
     }
 }
 

@@ -1495,6 +1495,34 @@ async fn vpn_guard_cancels_startup_during_initial_nat_wait() {
 }
 
 #[tokio::test]
+async fn automatic_startup_retries_when_the_admitted_adapter_disappears_before_inventory_refresh() {
+    use emulebb_ed2k::networking::{EgressBinding, EgressRoute, InterfaceRoutingId};
+
+    let root = unique_runtime_dir("vpn-startup-stale-adapter");
+    let core = core_with_guarded_local_p2p(&root, false, true);
+    core.publish_p2p_binding(
+        Some(EgressBinding::new(
+            Ipv4Addr::LOCALHOST,
+            EgressRoute::AdmittedInterface(Arc::new(InterfaceRoutingId::new(
+                "unavailable-adapter".into(),
+                u32::MAX,
+            ))),
+        )),
+        None,
+        true,
+    );
+    assert!(!core.vpn_guard_status().startup_blocked);
+    let error = core
+        .auto_connect_ed2k(core.initial_p2p_generation())
+        .await
+        .unwrap_err();
+    assert!(error.is::<crate::AutomaticStartupRouteInterrupted>());
+    assert!(core.state.lock().await.kad_requested);
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn automatic_startup_route_retry_preserves_operator_stops_and_retires_pending_nat() {
     let root = unique_runtime_dir("vpn-automatic-startup-retry");
     let core = Arc::new(core_with_guarded_local_p2p(&root, true, true));
