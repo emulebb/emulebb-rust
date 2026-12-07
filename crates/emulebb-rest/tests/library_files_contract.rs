@@ -267,7 +267,16 @@ async fn library_location_never_offers_an_escaped_filename_as_a_native_path() {
     let literal = library.join(r"media\xFF");
     let invalid_payload = b"first";
     let literal_payload = b"another file";
-    std::fs::write(&invalid, invalid_payload).unwrap();
+    // WHY: APFS rejects non-UTF-8 names. The retained-path test covers the
+    // response contract on these filesystems without manufacturing disk files.
+    match std::fs::write(&invalid, invalid_payload) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            std::fs::remove_dir_all(&runtime_dir).unwrap();
+            return;
+        }
+        Err(error) => panic!("failed to write native-byte library fixture: {error}"),
+    }
     std::fs::write(&literal, literal_payload).unwrap();
 
     let core = Arc::new(
@@ -313,6 +322,93 @@ async fn library_location_never_offers_an_escaped_filename_as_a_native_path() {
         std::fs::read(literal_row["path"].as_str().unwrap()).unwrap(),
         literal_payload,
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn library_location_projects_non_utf8_cached_paths_without_filesystem_probes() {
+    use emulebb_metadata::{
+        MetadataVerifiedLocalContent, NativeFileFingerprint, NativeFileIdentity,
+        NativeFileTimestamp,
+    };
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+    let runtime_dir = unique_test_dir("library-location-cached-byte-path");
+    let library = runtime_dir.join("library");
+    let index = FileIndex::in_memory().unwrap();
+    let store = index.metadata_store();
+    let core = Arc::new(EmulebbCore::new("test", index, runtime_dir.join("transfers")).unwrap());
+    store
+        .create_library_root(&library, false, true)
+        .unwrap()
+        .unwrap();
+
+    let invalid = OsStr::from_bytes(b"media\xff");
+    let literal = OsStr::new(r"media\xFF");
+    for (inode, hash_byte, name) in [(1, "01", invalid), (2, "02", literal)] {
+        let path = library.join(name);
+        let fingerprint = NativeFileFingerprint {
+            identity: NativeFileIdentity::Unix {
+                device_id: 1,
+                inode_number: inode,
+            },
+            size_bytes: 1,
+            modified: NativeFileTimestamp::new(1, 0).unwrap(),
+            changed: Some(NativeFileTimestamp::new(2, 0).unwrap()),
+        };
+        store
+            .upsert_verified_local_content(&MetadataVerifiedLocalContent {
+                file_hash: hash_byte.repeat(16),
+                display_name: "Sample.bin".into(),
+                file_size: 1,
+                part_size: 1,
+                md4_hashset: Vec::new(),
+                aich_root: None,
+                aich_hashset: Vec::new(),
+                path: path.clone(),
+                fingerprint: fingerprint.clone(),
+                secondary_identity: None,
+                upload_priority: "normal".into(),
+                auto_upload_priority: false,
+                comment: String::new(),
+                rating: 0,
+            })
+            .unwrap();
+        assert!(
+            store
+                .admit_local_path_to_root(&library, &path, Path::new(name), &fingerprint)
+                .unwrap()
+        );
+    }
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let invalid = get_json(
+        &app,
+        &format!("/api/v1/library/files/{}/locations", "01".repeat(16)),
+    )
+    .await;
+    let literal = get_json(
+        &app,
+        &format!("/api/v1/library/files/{}/locations", "02".repeat(16)),
+    )
+    .await;
+    let invalid_row = &invalid["data"][0];
+    let literal_row = &literal["data"][0];
+    assert!(!library.exists());
+    assert_eq!(invalid_row["present"], true);
+    assert_eq!(literal_row["present"], true);
+    assert_eq!(invalid_row.get("path"), Some(&Value::Null));
+    assert_eq!(
+        literal_row["path"],
+        library.join(r"media\xFF").to_str().unwrap()
+    );
+    assert_eq!(invalid_row["displayPath"], literal_row["path"]);
+    assert!(literal_row.get("displayPath").is_none());
 }
 
 async fn settle_setup_scan(core: &EmulebbCore) {

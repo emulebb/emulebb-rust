@@ -590,7 +590,7 @@ mod tests {
 
     use emulebb_kad_dht::{DhtConfig, DhtNode};
     use emulebb_kad_proto::NodeId;
-    use tokio::net::{TcpListener, TcpSocket, TcpStream};
+    use tokio::net::{TcpListener, TcpStream};
     use tokio_util::sync::CancellationToken;
 
     use super::super::transport::{Ed2kTransport, Ed2kTransportMode, PeerTcpConnectRefused};
@@ -636,17 +636,18 @@ mod tests {
     #[tokio::test]
     async fn buddy_dial_marks_only_actual_tcp_refusal() {
         let bind_ip = std::net::Ipv4Addr::LOCALHOST;
-        // Reserve the endpoint without listening. A TCP dial to it is refused
-        // without racing a separate process for a released port.
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind(SocketAddr::from((bind_ip, 0))).unwrap();
+        // Use a closed listener. A bound socket that never listened can
+        // leave the connection pending on macOS.
+        let listener = TcpListener::bind((bind_ip, 0)).await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
         let binding = crate::networking::EgressBinding::new(
             bind_ip,
             crate::networking::EgressRoute::DirectSystemRoute,
         );
         let result = connect_and_hello_buddy(
             binding.clone(),
-            socket.local_addr().unwrap(),
+            closed_addr,
             [0xCD; 16],
             0,
             None,
@@ -654,7 +655,7 @@ mod tests {
             Duration::from_secs(6),
         )
         .await;
-        let refused = result.expect_err("the reserved port is not listening");
+        let refused = result.expect_err("the listener has closed");
         assert!(refused.is::<PeerTcpConnectRefused>(), "{refused:#}");
 
         let result = connect_and_hello_buddy(

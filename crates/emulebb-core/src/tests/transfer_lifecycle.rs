@@ -1287,6 +1287,17 @@ async fn delivery_detail_never_exposes_the_escaped_lookalike_as_a_native_path() 
 
     let root = unique_runtime_dir("core-delivery-native-path");
     let incoming = root.join(OsString::from_vec(b"incoming-\xff".to_vec()));
+    // WHY: APFS rejects non-UTF-8 names. Separately test path projection
+    // without disk access, and still exercise delivery on filesystems that
+    // accept these names.
+    match std::fs::create_dir(&incoming) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            std::fs::remove_dir(&root).unwrap();
+            return;
+        }
+        Err(error) => panic!("failed to create native-byte delivery fixture: {error}"),
+    }
     let core = EmulebbCore::new(
         "test",
         FileIndex::in_memory().unwrap(),
