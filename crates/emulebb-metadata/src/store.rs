@@ -62,6 +62,17 @@ impl std::error::Error for SharedIgnoreCommitUncertain {
     }
 }
 
+#[derive(Debug)]
+pub struct SharedIgnorePolicyChanged;
+
+impl std::fmt::Display for SharedIgnorePolicyChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shared file ignore rules changed during the operation")
+    }
+}
+
+impl std::error::Error for SharedIgnorePolicyChanged {}
+
 type StorageInitializer = Box<dyn FnOnce() -> Result<InitialProfileStorage>>;
 
 #[derive(Debug, Clone)]
@@ -755,6 +766,16 @@ impl MetadataStore {
         self.ignore_rules_revision.load(Ordering::Acquire)
     }
 
+    /// Compare while holding the profile connection guard so a rule edit
+    /// cannot interleave with the following admission transaction.
+    pub(crate) fn ensure_shared_ignore_rules_revision(&self, expected: u64) -> Result<()> {
+        ensure!(
+            self.shared_ignore_rules_revision() == expected,
+            SharedIgnorePolicyChanged
+        );
+        Ok(())
+    }
+
     /// Read the rules and the cache revision under the same connection guard.
     pub fn shared_ignore_rules_snapshot(&self) -> Result<(u64, Vec<String>, Vec<String>)> {
         let conn = self.connection()?;
@@ -796,10 +817,13 @@ impl MetadataStore {
         if growing && snapshot.is_none() {
             return Ok((false, None));
         }
-        transaction.commit().map_err(SharedIgnoreCommitUncertain)?;
+        let commit = transaction.commit();
+        // Treat an uncertain commit as a possible rule change for every
+        // decision still holding the old compiled policy.
         if changed {
             self.ignore_rules_revision.fetch_add(1, Ordering::Release);
         }
+        commit.map_err(SharedIgnoreCommitUncertain)?;
         Ok((changed, snapshot))
     }
 
@@ -938,6 +962,32 @@ fn shared_ignore_budget_rolls_back_add_and_allows_oversized_cleanup() {
         .unwrap();
     assert!(changed);
     assert_eq!(rules.unwrap().custom, [first]);
+}
+
+#[cfg(test)]
+#[test]
+fn shared_ignore_commit_uncertainty_retires_the_previous_policy_generation() {
+    let store = MetadataStore::in_memory().unwrap();
+    let revision = store.shared_ignore_rules_revision();
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE synthetic_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE synthetic_child(id INTEGER REFERENCES synthetic_parent(id)
+             DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER synthetic_ignore_commit_failure AFTER INSERT ON shared_file_ignore_patterns
+         BEGIN INSERT INTO synthetic_child VALUES (1); END;",
+        )
+        .unwrap();
+
+    let Err(error) = store.edit_shared_ignore_rules(SharedIgnoreEdit::Add("*.private"), 1024)
+    else {
+        panic!("the deferred foreign key must fail at commit");
+    };
+    assert!(error.is::<SharedIgnoreCommitUncertain>());
+    assert_eq!(store.shared_ignore_rules_revision(), revision + 1);
+    assert!(store.shared_file_ignore_patterns().unwrap().is_empty());
 }
 
 /// Reconcile aggregate root and membership eligibility after origin changes.

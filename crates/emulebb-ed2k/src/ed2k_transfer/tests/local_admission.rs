@@ -74,6 +74,7 @@ async fn admit(
             file.path.strip_prefix(normalized_root).unwrap(),
             &file.fingerprint,
             None,
+            runtime.metadata.shared_ignore_rules_revision(),
         )
         .await
 }
@@ -83,6 +84,68 @@ async fn reached(receiver: tokio::sync::oneshot::Receiver<()>) {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn stale_ignore_policy_cannot_admit_verified_path_or_recover_root() {
+    let profile = crate::paths::unique_test_dir("observed-delivery-policy-change");
+    let root = profile.join("recovered");
+    let runtime = Ed2kTransferRuntime::load_or_create(&profile).unwrap();
+    let delivered = prepare_path(&runtime, &root, "delivered.bin", b"new content").await;
+    configure_roots(&runtime, &[&root]);
+    assert!(
+        runtime
+            .metadata
+            .set_shared_root_accessible(&root, false)
+            .unwrap()
+    );
+    let (root_id, _) = runtime
+        .metadata
+        .shared_root_scan_completion(&root)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !runtime
+            .metadata
+            .library_root(root_id)
+            .unwrap()
+            .unwrap()
+            .accessible
+    );
+    let root_epoch = runtime.root_observation_epoch().await;
+    let revision = runtime.metadata.shared_ignore_rules_revision();
+    runtime
+        .metadata
+        .add_shared_file_ignore_pattern("*.bin")
+        .unwrap();
+    let error = runtime
+        .admit_monitored_shared_path(
+            &delivered.hash,
+            &root,
+            &delivered.path,
+            Path::new("delivered.bin"),
+            &delivered.fingerprint,
+            Some(root_epoch),
+            revision,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.is::<emulebb_metadata::SharedIgnorePolicyChanged>());
+    assert!(
+        !runtime
+            .metadata
+            .local_file_has_root_membership(&delivered.path)
+            .unwrap()
+    );
+    assert!(
+        !runtime
+            .metadata
+            .library_root(root_id)
+            .unwrap()
+            .unwrap()
+            .accessible
+    );
+    runtime.drain_local_mutations().await.unwrap();
 }
 
 #[tokio::test]
@@ -116,6 +179,7 @@ async fn observed_delivery_restores_only_its_path_and_keeps_independent_copy() {
             relative,
             &delivered.fingerprint,
             Some(stale),
+            runtime.metadata.shared_ignore_rules_revision(),
         )
         .await
         .unwrap_err();
@@ -139,7 +203,8 @@ async fn observed_delivery_restores_only_its_path_and_keeps_independent_copy() {
                 &delivered.path,
                 relative,
                 &delivered.fingerprint,
-                Some(epoch)
+                Some(epoch),
+                runtime.metadata.shared_ignore_rules_revision(),
             )
             .await
             .unwrap()

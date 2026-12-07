@@ -912,6 +912,43 @@ async fn ready_download_for_delivery(
 }
 
 #[tokio::test]
+async fn ignored_delivery_completes_without_shared_root_membership() {
+    let root = unique_runtime_dir("core-ignored-delivery");
+    let incoming = root.join("incoming");
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap()
+    .with_incoming_dir(incoming.clone());
+    core.metadata_store
+        .add_shared_file_ignore_pattern("*.bin")
+        .unwrap();
+    let payload = b"Completed but excluded by the sharing policy";
+    let token = ready_download_for_delivery(&core, &root, "Sample.bin", payload).await;
+    assert!(core.deliver_completed_download(token).await.unwrap());
+    let path = crate::long_path(&incoming.join("Sample.bin"));
+    assert_eq!(std::fs::read(&path).unwrap().as_slice(), payload.as_slice());
+    assert!(
+        !core
+            .metadata_store
+            .local_file_has_root_membership(&path)
+            .unwrap()
+    );
+    let job = core
+        .ed2k_transfers
+        .download_job(token.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(job.finalized_at_s.is_some());
+    assert!(job.storage_failure.is_none());
+    drop(job);
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn delivered_job_retains_history_and_removal_preserves_output() {
     let root = unique_runtime_dir("core-completed-job-history");
     let incoming = root.join("incoming");

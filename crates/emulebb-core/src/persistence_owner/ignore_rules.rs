@@ -111,14 +111,25 @@ pub(super) async fn process(
         response,
     })
     .map_err(|_| PersistenceError::Worker)?;
-    let DbResponse::IgnoreRules(changed, rules) = receive.await.map_err(|_| {
-        if command.reload.is_some() {
-            PersistenceError::CommitUnknown
-        } else {
-            PersistenceError::Worker
+    let result = receive
+        .await
+        .map_err(|_| {
+            if command.reload.is_some() {
+                PersistenceError::CommitUnknown
+            } else {
+                PersistenceError::Worker
+            }
+        })
+        .flatten();
+    if matches!(&result, Err(PersistenceError::CommitUnknown)) {
+        // Reconcile a possibly committed policy while preserving the unknown
+        // result for the caller. A shutting-down profile reconciles on restart.
+        if let Some(reload) = command.reload {
+            let _ = reload.arm();
         }
-    })??
-    else {
+        return Err(PersistenceError::CommitUnknown);
+    }
+    let DbResponse::IgnoreRules(changed, rules) = result? else {
         return Err(PersistenceError::Worker);
     };
     if changed {

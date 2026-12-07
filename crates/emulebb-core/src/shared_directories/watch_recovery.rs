@@ -51,8 +51,11 @@ impl WatchRecovery {
         });
         let result = run_watch_recovery(core, self.id, self.path).await;
         record_reload_progress(core, |progress| {
-            progress.phase = if result.is_ok() { "idle" } else { "failed" }.into();
-            progress.error_code = result.is_err().then(|| "SCAN_FAILED".into());
+            let failed = result
+                .as_ref()
+                .is_err_and(|error| !error.is::<SharedIgnorePolicyChanged>());
+            progress.phase = if failed { "failed" } else { "idle" }.into();
+            progress.error_code = failed.then(|| "SCAN_FAILED".into());
             finish_reload_progress(progress);
         });
         if let Err(error) = &result {
@@ -70,8 +73,13 @@ async fn run_watch_recovery(core: &EmulebbCore, id: i64, path: PathBuf) -> Resul
     let metadata = core.metadata_store.clone();
     let walk_path = path.clone();
     let policy = load_shared_file_ignore_policy(core)?;
+    let revision = policy.revision();
     let (watermark, identity, files, skipped) = tokio::task::spawn_blocking(move || {
         let watermark = metadata.watched_root_recovery_watermark(id, &walk_path)?;
+        anyhow::ensure!(
+            watermark.ignore_rules_revision() == revision,
+            SharedIgnorePolicyChanged
+        );
         let identity = watched_root_identity(&walk_path)?;
         let mut files = Vec::new();
         let skipped =
@@ -88,6 +96,7 @@ async fn run_watch_recovery(core: &EmulebbCore, id: i64, path: PathBuf) -> Resul
         Ok::<_, anyhow::Error>((watermark, identity, files, skipped))
     })
     .await??;
+    check_scan_ignore_policy(core, revision)?;
     record_reload_progress(core, |progress| {
         progress.phase = "planning".into();
         progress.scanned_count = files.len();
@@ -115,7 +124,7 @@ async fn run_watch_recovery(core: &EmulebbCore, id: i64, path: PathBuf) -> Resul
         );
     });
     anyhow::ensure!(
-        hash_reload_targets(core, plan.to_hash).await,
+        hash_reload_targets(core, plan.to_hash, revision).await?,
         "watched-root payload verification was incomplete"
     );
     anyhow::ensure!(

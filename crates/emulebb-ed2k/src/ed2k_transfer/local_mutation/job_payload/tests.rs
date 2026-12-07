@@ -324,13 +324,14 @@ async fn ingest_rebind_keeps_independent_payload_in_atomic_two_hash_publication(
             &path,
             "rebound.bin",
             None,
-            transfer::LocalIngestOptions {
+            Some(emulebb_metadata::MetadataLocalShareIntent {
                 roots: &[emulebb_metadata::MetadataIngestRoot {
                     root: root.path().to_path_buf(),
                     relative: "rebound.bin".into(),
                 }],
                 index_type: None,
-            },
+                ignore_revision: runtime.metadata.shared_ignore_rules_revision(),
+            }),
         )
         .await
         .unwrap();

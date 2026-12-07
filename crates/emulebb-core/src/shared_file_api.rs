@@ -3,6 +3,17 @@ use crate::persistence_owner::ignore_rules::IgnoreRuleRequest;
 use crate::shared_file_publication::TrackedPublishPhase;
 use emulebb_ed2k::ed2k_server::{Ed2kOfferFilePublishPhase, Ed2kOfferFilesPublication};
 
+#[derive(Debug)]
+pub(crate) struct SharePathIgnored;
+
+impl std::fmt::Display for SharePathIgnored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("local share path is excluded from sharing")
+    }
+}
+
+impl std::error::Error for SharePathIgnored {}
+
 struct SharedFilePublicationContext {
     ed2k_connected: bool,
     ed2k_publication: Option<Ed2kOfferFilesPublication>,
@@ -53,7 +64,14 @@ impl EmulebbCore {
         );
         let share = self
             .share_native_local_file_with_intent(path, request.name, progress, &roots)
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.is::<emulebb_metadata::SharedIgnorePolicyChanged>() {
+                    emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy.into()
+                } else {
+                    error
+                }
+            })?;
         self.share(&share.hash)
             .await
             .context("admitted local share is absent from the active library")
@@ -86,10 +104,12 @@ impl EmulebbCore {
             .await
             .with_context(|| format!("failed to inspect {}", source_path.display()))?;
         ensure!(metadata.is_file(), "local share path is not a file");
+        let policy = load_shared_file_ignore_policy(self)?;
         ensure!(
-            !load_shared_file_ignore_policy(self)?.should_ignore(source_path, &metadata),
-            "local share path is excluded from sharing"
+            !policy.should_ignore(source_path, &metadata),
+            SharePathIgnored
         );
+        let ignore_revision = policy.revision();
         let display_name = match requested_name {
             Some(name) => name,
             None => emulebb_metadata::NativePath::from(source_path)
@@ -102,12 +122,13 @@ impl EmulebbCore {
                 source_path,
                 &display_name,
                 progress,
-                emulebb_ed2k::ed2k_transfer::LocalIngestOptions {
+                Some(emulebb_metadata::MetadataLocalShareIntent {
                     roots,
                     index_type: Some(
                         ed2k_file_type_search_term(&display_name).unwrap_or("unknown"),
                     ),
-                },
+                    ignore_revision,
+                }),
             )
             .await?;
         self.queue_ed2k_shared_catalog_publish();

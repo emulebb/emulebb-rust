@@ -81,6 +81,7 @@ fn overlapping_roots_withdraw_independently_and_keep_hash_cache() {
                 &fingerprint,
                 hash,
                 None,
+                store.shared_ignore_rules_revision(),
             )
             .is_err()
     );

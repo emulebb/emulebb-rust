@@ -79,7 +79,8 @@ async fn root_sql_failure_keeps_state_and_serving_then_retry_succeeds() {
                 &native,
                 std::path::Path::new("copy.bin"),
                 &fingerprint,
-                None
+                None,
+                store.shared_ignore_rules_revision(),
             )
             .await
             .unwrap()
@@ -162,7 +163,8 @@ async fn cancelled_root_deletion_reconciles_memberships_and_preserves_payload() 
                 &native,
                 std::path::Path::new("sample.bin"),
                 &fingerprint,
-                None
+                None,
+                core.metadata_store.shared_ignore_rules_revision(),
             )
             .await
             .unwrap()

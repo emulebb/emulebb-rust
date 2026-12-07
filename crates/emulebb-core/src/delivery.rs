@@ -123,7 +123,6 @@ impl EmulebbCore {
             .register_delivered_local_content(token)
             .await?;
         let normalized_path = crate::long_path(&path);
-        let file_metadata = tokio::fs::metadata(&normalized_path).await?;
         let job = self
             .ed2k_transfers
             .download_job(token.job_id)
@@ -132,20 +131,20 @@ impl EmulebbCore {
         ensure!(job.token == token, "stale delivered job admission");
         let hash = job.file_hash.clone();
         drop(job);
-        if !crate::shared_directories::load_shared_file_ignore_policy(self)?
-            .should_ignore(&normalized_path, &file_metadata)
-        {
-            ensure!(
-                crate::shared_dir_monitor::admit_delivered_path(
-                    self,
-                    &normalized_path,
-                    &fingerprint,
-                    &hash
-                )
-                .await?,
-                "delivered output is not eligible under an Incoming or category root"
-            );
-        }
+        let admission = crate::shared_dir_monitor::admit_delivered_path(
+            self,
+            &normalized_path,
+            &fingerprint,
+            &hash,
+        )
+        .await?;
+        ensure!(
+            !matches!(
+                admission,
+                crate::shared_dir_monitor::VerifiedPathAdmission::Ineligible
+            ),
+            "delivered output is not eligible under an Incoming or category root"
+        );
         if !self.ed2k_transfers.complete_download_job(token).await? {
             let current = self.ed2k_transfers.download_job(token.job_id).await?;
             ensure!(

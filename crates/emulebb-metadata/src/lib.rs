@@ -102,7 +102,7 @@ mod local_ingest_store;
 pub use local_ingest_store::{
     MetadataIngestCommit, MetadataIngestCommitUncertain, MetadataIngestJob,
     MetadataIngestJobChanged, MetadataIngestPathChanged, MetadataIngestProjection,
-    MetadataIngestRoot, MetadataLocalIngestContent,
+    MetadataIngestRoot, MetadataLocalIngestContent, MetadataLocalShareIntent,
 };
 mod library_scan_store;
 mod model;
@@ -189,7 +189,7 @@ pub use search_store::normalized_search_query;
 pub use shared_membership_store::ObservedRootChanged;
 pub use store::{
     InitialProfileStorage, MetadataStore, SharedIgnoreCommitUncertain, SharedIgnoreEdit,
-    SharedIgnoreSnapshot,
+    SharedIgnorePolicyChanged, SharedIgnoreSnapshot,
 };
 pub use text::{canonical_profile_filename, normalize_search_text};
 pub use transfer_model::{

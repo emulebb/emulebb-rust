@@ -396,6 +396,10 @@ impl MetadataStore {
 
     /// Atomically admit a particular verified copy and prepare its bounded
     /// catalog projection before committing the membership change.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "flat verified path commit boundary"
+    )]
     pub fn admit_shared_path_with_projection(
         &self,
         root: &Path,
@@ -404,6 +408,7 @@ impl MetadataStore {
         current: &NativeFileFingerprint,
         file_hash: &str,
         observed_root: Option<(&std::sync::atomic::AtomicU64, u64)>,
+        ignore_revision: u64,
     ) -> Result<
         Option<(
             crate::MetadataTransferCatalogEntry,
@@ -411,6 +416,7 @@ impl MetadataStore {
         )>,
     > {
         let mut conn = self.connection()?;
+        self.ensure_shared_ignore_rules_revision(ignore_revision)?;
         let tx = conn.transaction()?;
         if !Self::admit_local_path_on_connection(
             &tx,
@@ -617,6 +623,9 @@ impl MetadataStore {
             "root admission"
         );
         let tx = conn.transaction()?;
+        // Ignore edits advance this revision while holding the same connection
+        // guard. A stale walk must neither admit paths nor retire memberships.
+        self.ensure_shared_ignore_rules_revision(watermark.ignore_rules_revision)?;
         let root_id: i64 = tx.query_row(
             "SELECT shared_directory_roots.id
              FROM shared_directory_roots
@@ -633,7 +642,10 @@ impl MetadataStore {
         );
         let catalog_revision = if watched_recovery {
             let current = crate::library_scan_store::watched_root_recovery_watermark_on_connection(
-                &tx, root_id, root,
+                &tx,
+                root_id,
+                root,
+                watermark.ignore_rules_revision,
             )?;
             ensure!(current == *watermark, "watch recovery changed during scan");
             Some(tx.query_row(

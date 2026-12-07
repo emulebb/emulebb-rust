@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use emulebb_metadata::{
-    MetadataVerifiedLocalContent, NativeFileFingerprint, NativeFileIdentity, NativeFileTimestamp,
+    MetadataLocalShareIntent, MetadataVerifiedLocalContent, NativeFileFingerprint,
+    NativeFileIdentity, NativeFileTimestamp,
 };
 
 use super::hashset::build_md4_and_aich_hashsets_from_reader_with_progress;
@@ -48,13 +49,6 @@ pub(super) fn encode_hashset<const N: usize>(hashes: &[[u8; N]]) -> Vec<String> 
     encoded
 }
 
-/// Internal publication intent supplied by Core before owned ingestion begins.
-#[derive(Default)]
-pub struct LocalIngestOptions<'a> {
-    pub roots: &'a [emulebb_metadata::MetadataIngestRoot],
-    pub index_type: Option<&'a str>,
-}
-
 pub(super) struct PreparedLocalIngest {
     pub content: MetadataVerifiedLocalContent,
     pub recovery: emulebb_metadata::MetadataAichRecoverySet,
@@ -68,13 +62,8 @@ impl Ed2kTransferRuntime {
         source_path: &Path,
         display_name: &str,
     ) -> Result<Ed2kLocalIngestSummary> {
-        self.ingest_local_file_owned(
-            source_path,
-            display_name,
-            None,
-            LocalIngestOptions::default(),
-        )
-        .await
+        self.ingest_local_file_owned(source_path, display_name, None, None)
+            .await
     }
 
     pub async fn ingest_local_file_with_progress(
@@ -83,13 +72,8 @@ impl Ed2kTransferRuntime {
         display_name: &str,
         observer: LocalIngestProgressObserver,
     ) -> Result<Ed2kLocalIngestSummary> {
-        self.ingest_local_file_owned(
-            source_path,
-            display_name,
-            Some(observer),
-            LocalIngestOptions::default(),
-        )
-        .await
+        self.ingest_local_file_owned(source_path, display_name, Some(observer), None)
+            .await
     }
 
     /// One retained blocking unit owns preparation, SQL, and publication after
@@ -100,7 +84,7 @@ impl Ed2kTransferRuntime {
         source_path: &Path,
         display_name: &str,
         observer: Option<LocalIngestProgressObserver>,
-        options: LocalIngestOptions<'_>,
+        sharing: Option<MetadataLocalShareIntent<'_>>,
     ) -> Result<Ed2kLocalIngestSummary> {
         let display_name = display_name.trim();
         anyhow::ensure!(
@@ -114,7 +98,7 @@ impl Ed2kTransferRuntime {
                 source_path,
                 display_name,
                 observer.as_ref(),
-                &options,
+                sharing,
             ) {
                 Ok(receive) => {
                     return receive

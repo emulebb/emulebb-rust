@@ -54,6 +54,7 @@ pub(super) enum PathMutation<'a> {
         relative: &'a std::path::Path,
         fingerprint: &'a emulebb_metadata::NativeFileFingerprint,
         observed_root: Option<u64>,
+        ignore_revision: u64,
     },
 }
 
@@ -68,6 +69,7 @@ enum OwnedPathMutation {
         relative: std::path::PathBuf,
         fingerprint: emulebb_metadata::NativeFileFingerprint,
         observed_root: Option<u64>,
+        ignore_revision: u64,
     },
 }
 
@@ -503,12 +505,14 @@ impl LocalMutationRegistry {
                 relative,
                 fingerprint,
                 observed_root,
+                ignore_revision,
             } => OwnedPathMutation::Admit {
                 root: root.to_path_buf(),
                 path: path.to_path_buf(),
                 relative: relative.to_path_buf(),
                 fingerprint: fingerprint.clone(),
                 observed_root,
+                ignore_revision,
             },
         };
         let (response, receive) = oneshot::channel();
@@ -540,6 +544,7 @@ impl LocalMutationRegistry {
                         relative,
                         fingerprint,
                         observed_root,
+                        ignore_revision,
                     } => {
                         let admission = metadata.admit_shared_path_with_projection(
                             &root,
@@ -548,6 +553,7 @@ impl LocalMutationRegistry {
                             &fingerprint,
                             &hash,
                             observed_root.map(|expected| (root_epoch.as_ref(), expected)),
+                            ignore_revision,
                         );
                         let admission = match admission {
                             Err(error) if error.is::<emulebb_metadata::ObservedRootChanged>() => {
@@ -599,7 +605,12 @@ impl LocalMutationRegistry {
                             tracing::error!(%error, "local mutation committed but publication failed");
                             Err(LocalMutationError::Committed.into())
                         }
-                        Err(error) if error.is::<LocalMutationError>() => Err(error),
+                        Err(error)
+                            if error.is::<LocalMutationError>()
+                                || error.is::<emulebb_metadata::SharedIgnorePolicyChanged>() =>
+                        {
+                            Err(error)
+                        }
                         Err(error) => {
                             tracing::warn!(%error, "local mutation failed before commit");
                             Err(LocalMutationError::Storage.into())

@@ -69,6 +69,10 @@ pub fn category_copy_matches(candidate: &emulebb_metadata::MetadataSharedCopyCan
 impl Ed2kTransferRuntime {
     /// Admit a verified monitored path and publish its catalog entry under the
     /// tracked owner. Capacity waits retain only the current caller's event.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "flat verified path admission boundary"
+    )]
     pub async fn admit_monitored_shared_path(
         &self,
         file_hash: &str,
@@ -77,6 +81,7 @@ impl Ed2kTransferRuntime {
         relative: &std::path::Path,
         fingerprint: &emulebb_metadata::NativeFileFingerprint,
         observed_root: Option<u64>,
+        ignore_revision: u64,
     ) -> anyhow::Result<bool> {
         let hash = file_hash.parse::<Ed2kHash>()?;
         loop {
@@ -93,6 +98,7 @@ impl Ed2kTransferRuntime {
                         relative,
                         fingerprint,
                         observed_root,
+                        ignore_revision,
                     },
                     manifest_guard,
                     stripe_guard,

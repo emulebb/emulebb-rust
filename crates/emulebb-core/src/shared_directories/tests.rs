@@ -1505,6 +1505,7 @@ fn shared_scan_applies_custom_patterns_and_removable_defaults() {
     fs::write(root.join("public.bin"), b"public").unwrap();
 
     let policy = SharedFileIgnorePolicy::new(
+        0,
         vec!["private*.bin".to_string()],
         vec!["noise.desktop-ini".to_string()],
     )
@@ -1529,7 +1530,7 @@ fn custom_ignore_distinguishes_native_bytes_from_a_replacement_character() {
     fs::write(&unicode, b"Unicode file name").unwrap();
     fs::write(&native, b"native file name").unwrap();
 
-    let policy = SharedFileIgnorePolicy::new(vec!["*-\u{fffd}.bin".into()], vec![]).unwrap();
+    let policy = SharedFileIgnorePolicy::new(0, vec!["*-\u{fffd}.bin".into()], vec![]).unwrap();
     let mut output = Vec::new();
     let skipped =
         collect_shared_directory_files_with_policy(&root, &mut output, &policy, false).unwrap();
@@ -1594,6 +1595,66 @@ fn compiled_ignore_policy_reuses_unchanged_rules_and_invalidates_after_edits() {
             .should_ignore_file_name("desktop.ini")
     );
     fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn outdated_ignore_snapshot_cannot_admit_or_withdraw_root_membership() {
+    let root = scratch_dir("outdated-ignore-scan");
+    let path = root.join("policy.private.bin");
+    fs::write(&path, b"known payload").unwrap();
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let store = &core.metadata_store;
+    store
+        .create_library_root(&root, false, true)
+        .unwrap()
+        .unwrap();
+    core.share_native_local_file_with_progress(&path, None, None)
+        .await
+        .unwrap();
+
+    let roots = store.shared_directory_roots().unwrap();
+    assert_eq!(roots.len(), 1);
+    let scan = || {
+        scan_shared_directory_roots(
+            roots.clone(),
+            load_shared_file_ignore_policy(&core).unwrap(),
+            store.clone(),
+        )
+    };
+    let rule = "*.private.bin";
+    let included = scan().await.unwrap();
+    assert_eq!(included.root_files[0].files.len(), 1);
+    store.add_shared_file_ignore_pattern(rule).unwrap();
+    let error = persist_scanned_roots(&core, included.root_files)
+        .await
+        .unwrap_err();
+    assert!(error.is::<SharedIgnorePolicyChanged>());
+    assert_eq!(store.active_shared_content_count().unwrap(), 0);
+
+    store.remove_shared_file_ignore_pattern(rule).unwrap();
+    let included = scan().await.unwrap();
+    persist_scanned_roots(&core, included.root_files)
+        .await
+        .unwrap();
+    assert_eq!(store.active_shared_content_count().unwrap(), 1);
+
+    store.add_shared_file_ignore_pattern(rule).unwrap();
+    let excluded = scan().await.unwrap();
+    assert!(excluded.root_files[0].files.is_empty());
+    store.remove_shared_file_ignore_pattern(rule).unwrap();
+    let error = persist_scanned_roots(&core, excluded.root_files)
+        .await
+        .unwrap_err();
+    assert!(error.is::<SharedIgnorePolicyChanged>());
+    assert_eq!(store.active_shared_content_count().unwrap(), 1);
+
+    store.add_shared_file_ignore_pattern(rule).unwrap();
+    let excluded = scan().await.unwrap();
+    persist_scanned_roots(&core, excluded.root_files)
+        .await
+        .unwrap();
+    assert_eq!(store.active_shared_content_count().unwrap(), 0);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

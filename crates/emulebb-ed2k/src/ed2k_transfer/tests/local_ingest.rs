@@ -1,6 +1,6 @@
 //! Real retained hash/binding work, including cancellation and two identities.
 use super::super::*;
-use emulebb_metadata::{MetadataIngestRoot, MetadataSharedDirectoryRoot};
+use emulebb_metadata::{MetadataIngestRoot, MetadataLocalShareIntent, MetadataSharedDirectoryRoot};
 use std::{
     fs,
     path::Path,
@@ -37,13 +37,14 @@ async fn share(
             &root.join(name),
             name,
             None,
-            LocalIngestOptions {
+            Some(MetadataLocalShareIntent {
                 roots: &[MetadataIngestRoot {
                     root: root.to_path_buf(),
                     relative: name.into(),
                 }],
                 index_type: Some("unknown"),
-            },
+                ignore_revision: runtime.metadata.shared_ignore_rules_revision(),
+            }),
         )
         .await
 }
@@ -70,6 +71,65 @@ async fn reached(ready: tokio::sync::oneshot::Receiver<()>) {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn ignore_edit_during_hash_rejects_binding_before_membership() {
+    let (runtime, root) = runtime("owned-ingest-ignore-edit");
+    let path = root.join("sample.bin");
+    fs::write(&path, b"policy changes while this file is hashing").unwrap();
+    let (observer, ready, release) = hash_gate();
+    let revision = runtime.metadata.shared_ignore_rules_revision();
+    let caller = {
+        let runtime = Arc::clone(&runtime);
+        let path = path.clone();
+        let root = root.clone();
+        tokio::spawn(async move {
+            runtime
+                .ingest_local_file_owned(
+                    &path,
+                    "sample.bin",
+                    Some(observer),
+                    Some(MetadataLocalShareIntent {
+                        roots: &[MetadataIngestRoot {
+                            root,
+                            relative: "sample.bin".into(),
+                        }],
+                        index_type: Some("unknown"),
+                        ignore_revision: revision,
+                    }),
+                )
+                .await
+        })
+    };
+    reached(ready).await;
+    runtime
+        .metadata
+        .add_shared_file_ignore_pattern("*.bin")
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(
+        caller
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is::<emulebb_metadata::SharedIgnorePolicyChanged>()
+    );
+    let native = crate::long_path::long_path(&path);
+    assert!(
+        runtime
+            .metadata
+            .local_file_instance(&native)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !runtime
+            .metadata
+            .local_file_has_root_membership(&native)
+            .unwrap()
+    );
+    runtime.drain_local_mutations().await.unwrap();
 }
 
 #[tokio::test]
@@ -415,13 +475,14 @@ async fn unrelated_root_epoch_during_hash_does_not_discard_prepared_bytes() {
                     &path,
                     "sample.bin",
                     Some(observer),
-                    LocalIngestOptions {
+                    Some(MetadataLocalShareIntent {
                         roots: &[MetadataIngestRoot {
                             root,
                             relative: "sample.bin".into(),
                         }],
                         index_type: Some("unknown"),
-                    },
+                        ignore_revision: runtime.metadata.shared_ignore_rules_revision(),
+                    }),
                 )
                 .await
         })

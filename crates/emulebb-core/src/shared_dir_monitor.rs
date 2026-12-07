@@ -23,6 +23,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use crate::shared_directories::load_shared_file_ignore_policy;
+use crate::shared_file_api::SharePathIgnored;
 use emulebb_metadata::MetadataSharedDirectoryRoot;
 
 /// Coalescing window for a bounded raw-event batch. Verified source ingestion
@@ -1257,6 +1258,16 @@ async fn reconcile_invalidated_shared_source(
         .await
     {
         Ok(share) => {
+            if let Some(fingerprint) = source_fingerprint.as_ref() {
+                match admit_verified_path(core, &key, fingerprint, &share.hash, false).await {
+                    Ok(VerifiedPathAdmission::Ignored) => {
+                        return finish_unavailable_invalidated_source(core, invalidation, &key)
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(error) => return TargetedRehashOutcome::Retry(error),
+                }
+            }
             let replaced = register_monitor_shared_hash(
                 core,
                 key.clone(),
@@ -1264,11 +1275,6 @@ async fn reconcile_invalidated_shared_source(
                 source_fingerprint.clone(),
             )
             .await;
-            if let Some(fingerprint) = source_fingerprint.as_ref()
-                && let Err(error) = admit_monitored_path(core, &key, fingerprint, &share.hash).await
-            {
-                tracing::warn!(path = %key.display(), %error, "failed to admit monitored shared file");
-            }
             let mut stale_hashes = vec![invalidation.file_hash.clone()];
             if let Some(replaced) = replaced
                 && !stale_hashes
@@ -1294,6 +1300,9 @@ async fn reconcile_invalidated_shared_source(
                 "re-hashed invalidated shared source",
             );
             TargetedRehashOutcome::Complete
+        }
+        Err(error) if error.is::<SharePathIgnored>() => {
+            finish_unavailable_invalidated_source(core, invalidation, &key).await
         }
         Err(error) => TargetedRehashOutcome::Retry(error),
     }
@@ -1354,7 +1363,10 @@ pub(crate) async fn admit_monitored_path(
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
 ) -> anyhow::Result<bool> {
-    admit_verified_path(core, path, fingerprint, file_hash, false).await
+    Ok(matches!(
+        admit_verified_path(core, path, fingerprint, file_hash, false).await?,
+        VerifiedPathAdmission::Admitted
+    ))
 }
 
 /// Capture only matching ordinary roots using the existing tracked descriptor
@@ -1395,12 +1407,18 @@ pub(crate) async fn prepare_ingest_roots(
     Err(emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy.into())
 }
 
+pub(crate) enum VerifiedPathAdmission {
+    Admitted,
+    Ignored,
+    Ineligible,
+}
+
 pub(crate) async fn admit_delivered_path(
     core: &EmulebbCore,
     path: &Path,
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<VerifiedPathAdmission> {
     admit_verified_path(core, path, fingerprint, file_hash, true).await
 }
 
@@ -1410,8 +1428,14 @@ async fn admit_verified_path(
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
     recover_observed_root: bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<VerifiedPathAdmission> {
+    let metadata = tokio::fs::metadata(long_path(path)).await?;
     for _ in 0..16 {
+        let policy = load_shared_file_ignore_policy(core)?;
+        if policy.should_ignore(path, &metadata) {
+            return Ok(VerifiedPathAdmission::Ignored);
+        }
+        let ignore_revision = policy.revision();
         let epoch = if recover_observed_root {
             Some(core.ed2k_transfers.root_observation_epoch().await)
         } else {
@@ -1446,13 +1470,15 @@ async fn admit_verified_path(
                     relative,
                     fingerprint,
                     epoch,
+                    ignore_revision,
                 )
                 .await
             {
                 Ok(value) => admitted |= value,
                 Err(error)
-                    if recover_observed_root
-                        && matches!(
+                    if error.is::<emulebb_metadata::SharedIgnorePolicyChanged>()
+                        || recover_observed_root
+                            && matches!(
                             error.downcast_ref::<emulebb_ed2k::ed2k_transfer::LocalMutationError>(),
                             Some(emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy)
                         ) =>
@@ -1463,14 +1489,17 @@ async fn admit_verified_path(
                 Err(error) => return Err(error),
             }
         }
-        if retry {
+        if retry
+            || (!admitted && core.metadata_store.shared_ignore_rules_revision() != ignore_revision)
+        {
             tokio::task::yield_now().await;
             continue;
         }
         if admitted {
             core.queue_ed2k_shared_catalog_publish();
+            return Ok(VerifiedPathAdmission::Admitted);
         }
-        return Ok(admitted);
+        return Ok(VerifiedPathAdmission::Ineligible);
     }
     Err(emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy.into())
 }
@@ -1827,8 +1856,8 @@ async fn auto_relocate_monitored_path(core: &EmulebbCore, from: &Path, to: &Path
             return false;
         }
     }
-    match admit_monitored_path(core, &new_key, fingerprint, &previous.hash).await {
-        Ok(true) => {
+    match admit_verified_path(core, &new_key, fingerprint, &previous.hash, false).await {
+        Ok(VerifiedPathAdmission::Admitted) => {
             if let Err(error) = core
                 .ed2k_transfers
                 .withdraw_monitored_shared_path(&previous.hash, &old_key)
@@ -1856,7 +1885,9 @@ async fn auto_relocate_monitored_path(core: &EmulebbCore, from: &Path, to: &Path
                 tracing::warn!(%error, "failed to refresh catalog after monitored rename");
             }
         }
-        Ok(false) => auto_unshare_monitored_path(core, from).await,
+        Ok(VerifiedPathAdmission::Ignored | VerifiedPathAdmission::Ineligible) => {
+            auto_unshare_monitored_path(core, from).await;
+        }
         Err(error) => {
             tracing::warn!(from = %from.display(), to = %to.display(), %error, "failed to admit renamed shared path")
         }
@@ -2018,6 +2049,22 @@ async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
         .await
     {
         Ok(share) => {
+            let admitted = if let Some(fingerprint) = source_fingerprint.as_ref() {
+                match admit_verified_path(core, &key, fingerprint, &share.hash, false).await {
+                    Ok(VerifiedPathAdmission::Admitted) => true,
+                    Ok(VerifiedPathAdmission::Ineligible) => false,
+                    Ok(VerifiedPathAdmission::Ignored) => {
+                        auto_unshare_monitored_path(core, path).await;
+                        return false;
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %key.display(), %error, "failed to admit monitored shared file");
+                        return false;
+                    }
+                }
+            } else {
+                false
+            };
             let replaced = register_monitor_shared_hash(
                 core,
                 key.clone(),
@@ -2025,17 +2072,6 @@ async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
                 source_fingerprint.clone(),
             )
             .await;
-            let admitted = if let Some(fingerprint) = source_fingerprint.as_ref() {
-                match admit_monitored_path(core, &key, fingerprint, &share.hash).await {
-                    Ok(admitted) => admitted,
-                    Err(error) => {
-                        tracing::warn!(path = %key.display(), %error, "failed to admit monitored shared file");
-                        false
-                    }
-                }
-            } else {
-                false
-            };
             if admitted {
                 // WHY: Windows can report only a destination Share for a rename.
                 // Retire vanished paths for this hash so the deterministic first
@@ -2076,6 +2112,9 @@ async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
                 }
             }
             tracing::debug!(path = %path.display(), hash = %share.hash, "auto-shared monitored file");
+        }
+        Err(error) if error.is::<SharePathIgnored>() => {
+            auto_unshare_monitored_path(core, path).await
         }
         Err(error) => {
             tracing::warn!(

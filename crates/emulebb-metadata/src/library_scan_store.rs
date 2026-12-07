@@ -7,13 +7,20 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::{MetadataStore, NativePath};
 
-/// Evidence captured before walking a root. Only that root incarnation and
-/// losses observed before this watermark can be acknowledged by the scan.
+/// Evidence captured before walking a root. The scan must use the same ignore
+/// policy and can only acknowledge losses observed before this watermark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataRootScanWatermark {
     pub(crate) root_id: i64,
     pub(crate) watch_loss_revision: i64,
     pub(crate) scan_revision: i64,
+    pub(crate) ignore_rules_revision: u64,
+}
+
+impl MetadataRootScanWatermark {
+    pub fn ignore_rules_revision(&self) -> u64 {
+        self.ignore_rules_revision
+    }
 }
 
 #[cfg(test)]
@@ -39,7 +46,9 @@ impl MetadataStore {
     /// Capture the active root's identity and loss revision before scanning it.
     pub fn shared_root_scan_watermark(&self, root: &Path) -> Result<MetadataRootScanWatermark> {
         let native = NativePath::from(root);
-        Ok(self.connection()?.query_row(
+        let conn = self.connection()?;
+        let ignore_rules_revision = self.shared_ignore_rules_revision();
+        Ok(conn.query_row(
             "SELECT r.id,r.watch_loss_revision,r.scan_revision FROM shared_directory_roots r
              JOIN local_paths p ON p.id=r.path_id
              WHERE p.platform=?1 AND p.native_path=?2 AND r.enabled=1 AND r.deleted_at_s IS NULL",
@@ -49,6 +58,7 @@ impl MetadataStore {
                     root_id: row.get(0)?,
                     watch_loss_revision: row.get(1)?,
                     scan_revision: row.get(2)?,
+                    ignore_rules_revision,
                 })
             },
         )?)
@@ -61,7 +71,12 @@ impl MetadataStore {
         root: &Path,
     ) -> Result<MetadataRootScanWatermark> {
         let conn = self.connection()?;
-        watched_root_recovery_watermark_on_connection(&conn, id, root)
+        watched_root_recovery_watermark_on_connection(
+            &conn,
+            id,
+            root,
+            self.shared_ignore_rules_revision(),
+        )
     }
 
     /// Record one coalesced loss episode for an active immutable root ID.
@@ -81,6 +96,7 @@ pub(crate) fn watched_root_recovery_watermark_on_connection(
     conn: &rusqlite::Connection,
     id: i64,
     root: &Path,
+    ignore_rules_revision: u64,
 ) -> Result<MetadataRootScanWatermark> {
     let native = NativePath::from(root);
     conn.query_row(
@@ -95,6 +111,7 @@ pub(crate) fn watched_root_recovery_watermark_on_connection(
                 root_id: id,
                 watch_loss_revision: row.get(0)?,
                 scan_revision: row.get(1)?,
+                ignore_rules_revision,
             })
         },
     )

@@ -50,6 +50,35 @@ fn watched_root_recovery_refuses_a_newer_loss_before_changing_the_scan_revision(
 }
 
 #[test]
+fn watched_root_recovery_keeps_loss_pending_after_an_ignore_rule_edit() {
+    let store = MetadataStore::in_memory().unwrap();
+    let path = std::env::temp_dir().join("watch-recovery-newer-policy");
+    let id = store
+        .create_library_root(&path, true, true)
+        .unwrap()
+        .unwrap()
+        .id;
+    assert!(store.mark_library_root_scan_required(id).unwrap());
+    let before = store.shared_root_scan_completion(&path).unwrap();
+    let stale = store.watched_root_recovery_watermark(id, &path).unwrap();
+
+    store.add_shared_file_ignore_pattern("*.private").unwrap();
+    let empty: [(PathBuf, PathBuf, NativeFileFingerprint); 0] = [];
+    let error = store
+        .recover_watched_root_memberships(&path, &stale, &empty)
+        .unwrap_err();
+    assert!(error.is::<crate::SharedIgnorePolicyChanged>());
+    assert_eq!(store.shared_root_scan_completion(&path).unwrap(), before);
+    assert_eq!(loss_state(&store, id), (true, 1));
+
+    let current = store.watched_root_recovery_watermark(id, &path).unwrap();
+    store
+        .recover_watched_root_memberships(&path, &current, &empty)
+        .unwrap();
+    assert_eq!(loss_state(&store, id), (false, 1));
+}
+
+#[test]
 fn a_scan_cannot_acknowledge_losses_that_arrive_after_its_watermark() {
     let store = MetadataStore::in_memory().unwrap();
     let path = std::env::temp_dir().join("scan-loss-watermark");
