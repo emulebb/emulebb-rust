@@ -100,7 +100,7 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
             elif mutation == "apk-assembler":
                 assembler = next(step for step in workflow["jobs"]["assemble-candidate"]["steps"]
                                  if "assemble-rust-android-apk-evidence-ci" in step.get("run", ""))
-                assembler["working-directory"] = "emulebb-image-build"
+                assembler["working-directory"] = "emulebb-native-build"
             elif mutation == "apk-pin":
                 producer = next(step for step in workflow["jobs"]["assemble-candidate"]["steps"]
                                 if step.get("with", {}).get("path") == "emulebb-apk-build")

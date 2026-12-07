@@ -1558,6 +1558,10 @@ def check_release_image_security(
         )
         return "" if match is None else match.group("body")
 
+    oci_checkout = "ref: ${{ env.EMULEBB_OCI_BUILD_REF }}"
+    image_build = job_body("image-candidate")
+    if oci_checkout not in image_build or '--package-builder-sha "$EMULEBB_BUILD_REF"' not in image_build:
+        errors.append(".github/workflows/release.yml must bind the OCI producer and native package Builder separately")
     native = job_body("image-native-validation")
     required = {
         "variant: [debian, alpine]": "both image variants",
@@ -1567,14 +1571,14 @@ def check_release_image_security(
         "validate-emulebb-rust-image-ci": "pinned native SPDX JSON and high and critical vulnerability gate",
         "--architecture ${{ matrix.architecture }}": "explicit native CPU selection",
         "--control-rust-repo": "trusted OCI control code",
-        "ref: ${{ env.EMULEBB_BUILD_REF }}": "pinned security owner checkout",
+        oci_checkout: "pinned OCI security owner checkout",
         "name: emulebb-rust-image-native-proof-": "retained native image evidence",
     }
     errors.extend(f".github/workflows/release.yml image-native-validation is missing {description}"
                   for fragment, description in required.items() if fragment not in native)
     if "setup-qemu-action" in native:
         errors.append(".github/workflows/release.yml image-native-validation must not install CPU emulation")
-    build_ref = re.search(r"(?m)^  EMULEBB_BUILD_REF:\s*([^\s]+)\s*$", text)
+    build_ref = re.search(r"(?m)^  EMULEBB_OCI_BUILD_REF:\s*([^\s]+)\s*$", text)
     if build_ref is None or not action_ref_is_immutable(build_ref.group(1)):
         errors.append(".github/workflows/release.yml must pin the image security owner by full commit SHA")
     musl = job_body("musl-package")
@@ -1587,6 +1591,8 @@ def check_release_image_security(
         if fragment not in musl:
             errors.append(f".github/workflows/release.yml musl-package is missing {description}")
     assemble = job_body("assemble-candidate")
+    if oci_checkout not in assemble or "working-directory: emulebb-oci-build" not in assemble:
+        errors.append(".github/workflows/release.yml must assemble image evidence with the pinned OCI Builder")
     for fragment in ("assemble-emulebb-rust-image-evidence-ci",
                      "pattern: emulebb-rust-image-native-proof-debian-*",
                      "pattern: emulebb-rust-image-native-proof-alpine-*"):

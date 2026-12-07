@@ -1045,6 +1045,7 @@ class TestCandidateControl(unittest.TestCase):
             values = owner.CandidateContext.call_args.kwargs
             self.assertEqual(values["source"]["emulebbBuild"], "2" * 40)
             self.assertEqual(values["release_validator_build_sha"], "8" * 40)
+            self.assertEqual(values["oci_builder_sha"], "c" * 40)
             owner.ApkSourceContext.assert_called_once_with("9" * 40, "a" * 40)
             self.assertEqual(values["apk_version_code"], 216000001)
             self.assertEqual(values["apk_signer_sha256"], "b" * 64)
@@ -1058,7 +1059,7 @@ class TestCandidateControl(unittest.TestCase):
             "RELEASE_VERSION": "0.1.0-beta.2", "RELEASE_CHANNEL": "candidate",
             "EMULEBB_SOURCE_REVISION": "1" * 40, "EMULEBB_BUILD_REF": "2" * 40,
             "EMULEBB_BUILD_TESTS_REF": "3" * 40, "EMULEBB_TOOLING_REF": "4" * 40,
-            "EMULEBB_RELEASE_VALIDATOR_REF": "8" * 40,
+            "EMULEBB_RELEASE_VALIDATOR_REF": "8" * 40, "EMULEBB_OCI_BUILD_REF": "c" * 40,
             "MINIUPNP_REF": "5" * 40, "PCPNATPMP_REF": "6" * 40,
             "GITHUB_REPOSITORY": "example/project", "GITHUB_RUN_ID": "101",
             "GITHUB_RUN_ATTEMPT": "2", "GITHUB_WORKFLOW_SHA": "7" * 40,
@@ -1070,6 +1071,7 @@ class TestCandidateControl(unittest.TestCase):
             ])
         self.assertEqual(args.source_sha, "1" * 40)
         self.assertEqual(args.emulebb_build_ref, "2" * 40)
+        self.assertEqual(args.oci_builder_ref, "c" * 40)
         self.assertEqual(args.emulebb_build_tests_ref, "3" * 40)
         self.assertEqual(args.workflow_sha, "7" * 40)
         self.assertEqual((args.repository, args.run_id, args.run_attempt), ("example/project", "101", "2"))
@@ -1079,7 +1081,8 @@ class TestCandidateControl(unittest.TestCase):
         return [
             "--release-dir", str(root), "--release-version", "0.1.0-beta.2", "--channel", "candidate",
             "--source-sha", "1" * 40, "--emulebb-build-ref", "2" * 40,
-            "--release-validator-build-ref", "8" * 40, "--emulebb-build-tests-ref", "3" * 40, "--emulebb-tooling-ref", "4" * 40,
+            "--release-validator-build-ref", "8" * 40, "--oci-builder-ref", "c" * 40,
+            "--emulebb-build-tests-ref", "3" * 40, "--emulebb-tooling-ref", "4" * 40,
             "--emulebb-miniupnp-ref", "5" * 40, "--emulebb-libpcpnatpmp-ref", "6" * 40,
             "--repository", "example/project", "--run-id", "101", "--run-attempt", "2",
             "--workflow-sha", "7" * 40, "--build-repo", str(root / "build"),

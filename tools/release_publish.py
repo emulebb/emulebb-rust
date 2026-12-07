@@ -321,6 +321,7 @@ def candidate_context(args: argparse.Namespace, owner):
                   "runAttempt": args.run_attempt, "workflowSha": args.workflow_sha},
         platform_profile=args.platform_profile,
         release_validator_build_sha=args.release_validator_build_ref,
+        oci_builder_sha=args.oci_builder_ref,
         producer_build_root=getattr(args, "producer_build_repo", None),
         **apk,
     ).checked()
@@ -868,6 +869,7 @@ def build_parser() -> argparse.ArgumentParser:
             "release-version": "RELEASE_VERSION", "channel": "RELEASE_CHANNEL",
             "source-sha": "EMULEBB_SOURCE_REVISION", "emulebb-build-ref": "EMULEBB_BUILD_REF",
             "release-validator-build-ref": "EMULEBB_RELEASE_VALIDATOR_REF",
+            "oci-builder-ref": "EMULEBB_OCI_BUILD_REF",
             "emulebb-build-tests-ref": "EMULEBB_BUILD_TESTS_REF", "emulebb-tooling-ref": "EMULEBB_TOOLING_REF",
             "emulebb-miniupnp-ref": "MINIUPNP_REF", "emulebb-libpcpnatpmp-ref": "PCPNATPMP_REF",
             "repository": "GITHUB_REPOSITORY", "run-id": "GITHUB_RUN_ID",

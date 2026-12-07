@@ -751,7 +751,7 @@ class TestReleaseImageSecurity(unittest.TestCase):
     def test_rejects_a_floating_shared_image_security_owner(self) -> None:
         workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         workflow, count = re.subn(
-            r"(?m)^  EMULEBB_BUILD_REF: [0-9a-f]{40}$", "  EMULEBB_BUILD_REF: main", workflow
+            r"(?m)^  EMULEBB_OCI_BUILD_REF: [0-9a-f]{40}$", "  EMULEBB_OCI_BUILD_REF: main", workflow
         )
         self.assertEqual(count, 1)
         errors = CHECKER.check_release_image_security(workflow)

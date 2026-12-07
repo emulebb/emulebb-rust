@@ -126,8 +126,10 @@ class TestPlatformGraph(unittest.TestCase):
             self.assertEqual(job["needs"], optional["needs"])
             self.assertNotIn(f"needs.{name}.result", seal["if"])
             self.assertEqual(job["uses"].rpartition("@")[2], job["with"]["builder_ref"])
-            self.assertEqual({k: v for k, v in job["with"].items() if k not in {"harness_ref", "distribution"}},
-                             optional["with"])
+            self.assertEqual(
+                {k: v for k, v in job["with"].items() if k not in {"builder_ref", "harness_ref", "distribution"}},
+                {k: v for k, v in optional["with"].items() if k != "builder_ref"},
+            )
         self.assertEqual(release["optional-compose"]["with"]["distribution"], "compose")
         self.assertEqual(release["optional-gluetun-controlled"]["with"]["distribution"], "gluetun")
         self.assertIn("!cancelled()", seal["if"])
@@ -148,7 +150,10 @@ class TestPlatformGraph(unittest.TestCase):
         ])
         self.assertEqual(x86["env"]["NATIVE_PAYLOAD_PREFIX"], "emulebb-rust-port-candidate")
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
-        self.assertEqual(x86["env"]["EMULEBB_BUILD_REF"], workflow["env"]["EMULEBB_RELEASE_VALIDATOR_REF"])
+        x86_builder = x86["env"]["EMULEBB_BUILD_REF"]
+        self.assertRegex(x86_builder, r"^[0-9a-f]{40}$")
+        self.assertNotEqual(x86_builder, workflow["env"]["EMULEBB_BUILD_REF"])
+        self.assertNotEqual(x86_builder, workflow["env"]["EMULEBB_RELEASE_VALIDATOR_REF"])
         self.assertEqual(x86["steps"], release["native-package"]["steps"])
         self.assertNotIn("optional-windows-x86-package", seal["needs"])
         for name in ("optional-macos-package", "optional-macos-smoke"):

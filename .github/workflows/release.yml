@@ -78,8 +78,9 @@ env:
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:db218575bd4e6087bc59237db9730c4055b65b160624c3a0c688450e5e207415
   EMULEBB_BUILD_TESTS_REF: 93c6f4352472d66af114db770307e1168f4659af
   EMULEBB_TOOLING_REF: ad9544e7e2331d193156111eedeec76520fb0cee
-  # The signed APK producer assembles its runtime proofs from its own checkout.
-  EMULEBB_RELEASE_VALIDATOR_REF: &distribution-builder-ref e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
+  # OCI production and native proof assembly share their own immutable Builder.
+  EMULEBB_OCI_BUILD_REF: 70a16633f49153f5b65273f85e10f57ca7c7dc89
+  EMULEBB_RELEASE_VALIDATOR_REF: 70a16633f49153f5b65273f85e10f57ca7c7dc89
   EMULEBB_APK_BUILD_REF: 4e8d55196736331a13c60793db5965951042d7f8
   EMULEBB_APK_BUILD_TESTS_REF: 1782e8aa19a7b3f1b8470a8f1516d04a91ec9f8f
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
@@ -514,7 +515,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: *distribution-builder-ref
+      EMULEBB_BUILD_REF: e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -1120,7 +1121,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ env.EMULEBB_BUILD_REF }}
+          ref: ${{ env.EMULEBB_OCI_BUILD_REF }}
           path: .ci/emulebb-build
           persist-credentials: false
       - name: Set up Python
@@ -1172,7 +1173,7 @@ jobs:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
         run: >-
           python -B -m emule_workspace package-emulebb-rust-image-ci
-          --use-ci-image-mirrors
+          --use-ci-image-mirrors --package-builder-sha "$EMULEBB_BUILD_REF"
           --variant ${{ matrix.variant }} --release-version "$RELEASE_VERSION"
           --assets-dir "${{ runner.temp }}/emulebb-rust-out/image-inputs"
           --control-rust-repo "${{ github.workspace }}/.ci/control"
@@ -1227,7 +1228,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ env.EMULEBB_BUILD_REF }}
+          ref: ${{ env.EMULEBB_OCI_BUILD_REF }}
           path: .ci/emulebb-build
           persist-credentials: false
       - name: Checkout pinned image lifecycle harness
@@ -1353,12 +1354,19 @@ jobs:
           path: emulebb-apk-build
           persist-credentials: false
       - &release-producer-checkout
-        name: Checkout the pinned producer for release evidence
+        name: Checkout pinned native package producer for release evidence
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
           ref: ${{ env.EMULEBB_BUILD_REF }}
-          path: emulebb-image-build
+          path: emulebb-native-build
+          persist-credentials: false
+      - name: Checkout pinned OCI Builder for image evidence assembly
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ env.EMULEBB_OCI_BUILD_REF }}
+          path: emulebb-oci-build
           persist-credentials: false
       - &candidate-harness
         name: Checkout pinned image evidence reader
@@ -1453,7 +1461,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/emulebb-rust-out/image-evidence/alpine
       - name: Bind both native CPU proofs to each exact OCI archive
-        working-directory: emulebb-image-build
+        working-directory: emulebb-oci-build
         shell: bash
         env:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
@@ -1509,7 +1517,7 @@ jobs:
             --release-dir "$RELEASE_DIR" \
             --output "$RELEASE_DIR/emulebb-rust-v$RELEASE_VERSION-candidate-manifest.json" \
             --archives-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/artifacts" \
-            --build-repo emulebb-build --producer-build-repo emulebb-image-build \
+            --build-repo emulebb-build --producer-build-repo emulebb-native-build \
             --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests \
             --github-output "$GITHUB_OUTPUT"
       - name: Retain the verified base release candidate
@@ -1527,13 +1535,13 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions) }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@70a16633f49153f5b65273f85e10f57ca7c7dc89
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: e0c42707e42aa0a21d7c9569bff45cfddf11c2ec
+      builder_ref: 70a16633f49153f5b65273f85e10f57ca7c7dc89
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1667,7 +1675,7 @@ jobs:
             --base-release-dir "$OUTPUT_ROOT/base-candidate" --base-manifest-sha256 "$BASE_MANIFEST_SHA256" \
             --qualified-distributions-dir "$OUTPUT_ROOT/qualified-distributions" \
             --release-dir "$OUTPUT_ROOT/release/rust-v$RELEASE_VERSION" --archives-dir "$OUTPUT_ROOT/artifacts" \
-            --build-repo emulebb-build --producer-build-repo emulebb-image-build \
+            --build-repo emulebb-build --producer-build-repo emulebb-native-build \
             --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests \
             --github-output "$GITHUB_OUTPUT" --summary-output "$GITHUB_STEP_SUMMARY"
       - name: Retain the exact public release candidate
@@ -1828,7 +1836,7 @@ jobs:
         run: >-
           python -B emulebb-rust/tools/release_publish.py publish-images
           --release-dir "$RELEASE_DIR" --archives-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/artifacts"
-          --build-repo emulebb-build --producer-build-repo emulebb-image-build --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests
+          --build-repo emulebb-build --producer-build-repo emulebb-native-build --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests
           --assembled-candidate-sha256 "$ASSEMBLED_CANDIDATE_SHA" --github-output "$GITHUB_OUTPUT"
       - name: Attest the published Debian digest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -1905,7 +1913,7 @@ jobs:
         run: |
           set -euo pipefail
           python -B emulebb-rust/tools/release_publish.py release-assets \
-            --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-image-build --apk-harness-repo emulebb-apk-tests \
+            --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-native-build --apk-harness-repo emulebb-apk-tests \
             --verified-candidate-sha256 "$VERIFIED_CANDIDATE_SHA" --phase before-upload --github-output "$GITHUB_OUTPUT"
       - name: Attest the exact native release candidate
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -1932,7 +1940,7 @@ jobs:
         run: |
           set -euo pipefail
           python -B emulebb-rust/tools/release_publish.py release-assets \
-            --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-image-build --apk-harness-repo emulebb-apk-tests \
+            --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-native-build --apk-harness-repo emulebb-apk-tests \
             --verified-candidate-sha256 "$VERIFIED_CANDIDATE_SHA" --phase after-upload --release-id "$RELEASE_ID"
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false
 
