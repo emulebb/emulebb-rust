@@ -35,6 +35,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     str::FromStr,
+    time::Instant,
 };
 
 use anyhow::{Context, Result};
@@ -354,8 +355,12 @@ fn classify_delivered_output_blocking(
     {
         return Ok(DeliveredOutputIdentity::Matching(Some(current)));
     }
+    let expected = DeliveryPayloadIdentity {
+        size: expected_size,
+        hash: expected_hash,
+    };
     Ok(
-        match verify_delivery_handle(&mut file, path, expected_size, expected_hash)? {
+        match verify_delivery_handle(&mut file, path, expected, "existing-artifact")? {
             Some(fingerprint) => DeliveredOutputIdentity::Matching(Some(fingerprint)),
             None => DeliveredOutputIdentity::Foreign,
         },
@@ -564,7 +569,12 @@ impl Ed2kTransferRuntime {
                 let mut input = verified.file;
                 let copy = (|| -> Result<()> {
                     input.seek(SeekFrom::Start(0))?;
-                    copy_delivery_bytes(&mut input, &mut output, &target)?;
+                    copy_delivery_bytes(
+                        &mut input,
+                        &mut output,
+                        &target,
+                        "staging-to-direct-target",
+                    )?;
                     output.sync_all()?;
                     sync_delivery_parent_retained(&target)
                 })();
@@ -590,7 +600,7 @@ impl Ed2kTransferRuntime {
                     return Err(error);
                 }
                 let fingerprint =
-                    verify_delivery_handle(&mut output, &target, expected.size, expected.hash)?
+                    verify_delivery_handle(&mut output, &target, expected, "direct-target")?
                         .context("reserved delivery failed verification")?;
                 anyhow::ensure!(
                     delivery_path_fingerprint(&requested_target)? == fingerprint,
@@ -664,7 +674,7 @@ impl Ed2kTransferRuntime {
         let path = long_path(path);
         tracing::debug!("verifying published delivery");
         self.run_delivery_io(guard, move || {
-            verify_delivery_handle(&mut file, &path, expected.size, expected.hash)?.with_context(
+            verify_delivery_handle(&mut file, &path, expected, "published-target")?.with_context(
                 || format!("published delivery failed verification: {}", path.display()),
             )
         })
@@ -1271,8 +1281,8 @@ fn open_verified_staging_file(
     let path = long_path(path);
     let mut file = open_staging_file_without_follow(&path)
         .with_context(|| format!("failed to open delivery staging file {}", path.display()))?;
-    let fingerprint = verify_delivery_handle(&mut file, &path, expected.size, expected.hash)?
-        .with_context(|| {
+    let fingerprint =
+        verify_delivery_handle(&mut file, &path, expected, "staging")?.with_context(|| {
             format!(
                 "delivery staging file failed verification: {}",
                 path.display()
@@ -1320,16 +1330,40 @@ fn delivery_path_fingerprint(path: &Path) -> Result<NativeFileFingerprint> {
 fn verify_delivery_handle(
     file: &mut File,
     path: &Path,
-    expected_size: u64,
-    expected_hash: [u8; 16],
+    expected: DeliveryPayloadIdentity,
+    phase: &'static str,
 ) -> Result<Option<NativeFileFingerprint>> {
-    verify_delivery_handle_with(
+    let started = Instant::now();
+    let mut reads = DeliveryVerificationReads::default();
+    let result = verify_delivery_handle_with(
         file,
         path,
-        expected_size,
-        expected_hash,
+        expected.size,
+        expected.hash,
+        &mut reads,
         compute_ed2k_hash_from_handle,
-    )
+    );
+    let outcome = match &result {
+        Ok(Some(_)) => "verified",
+        Ok(None) => "mismatch",
+        Err(_) => "failed",
+    };
+    tracing::debug!(
+        phase,
+        outcome,
+        priming_read_bytes = reads.priming_bytes,
+        completed_md4_passes = reads.md4_passes,
+        completed_md4_bytes = expected.size.saturating_mul(u64::from(reads.md4_passes)),
+        elapsed_us = started.elapsed().as_micros(),
+        "delivery verification I/O finished"
+    );
+    result
+}
+
+#[derive(Default)]
+struct DeliveryVerificationReads {
+    priming_bytes: u8,
+    md4_passes: u8,
 }
 
 fn verify_delivery_handle_with(
@@ -1337,6 +1371,7 @@ fn verify_delivery_handle_with(
     path: &Path,
     expected_size: u64,
     expected_hash: [u8; 16],
+    reads: &mut DeliveryVerificationReads,
     mut hash_pass: impl FnMut(&mut File, u64) -> Result<[u8; 16]>,
 ) -> Result<Option<NativeFileFingerprint>> {
     let opened = delivery_handle_fingerprint(file, path)?;
@@ -1348,6 +1383,7 @@ fn verify_delivery_handle_with(
     if expected_size != 0 {
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut [0])?;
+        reads.priming_bytes += 1;
     }
     let mut before = delivery_handle_fingerprint(file, path)?;
     for attempt in 0..2 {
@@ -1357,6 +1393,7 @@ fn verify_delivery_handle_with(
             path.display()
         );
         let hash = hash_pass(file, expected_size)?;
+        reads.md4_passes += 1;
         let after = delivery_handle_fingerprint(file, path)?;
         let named = delivery_path_fingerprint(path)?;
         anyhow::ensure!(
@@ -1454,7 +1491,7 @@ fn stage_delivery_payload_blocking(source: &Path, staging_path: &Path, size: u64
     let copied = (|| -> Result<()> {
         match File::open(source) {
             Ok(mut input) => {
-                copy_delivery_bytes(&mut input, &mut output, &staging_path)?;
+                copy_delivery_bytes(&mut input, &mut output, &staging_path, "source-to-staging")?;
             }
             Err(error) if size == 0 && error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -1470,7 +1507,12 @@ fn stage_delivery_payload_blocking(source: &Path, staging_path: &Path, size: u64
     copied
 }
 
-fn copy_delivery_bytes(input: &mut File, output: &mut File, destination: &Path) -> Result<()> {
+fn copy_delivery_bytes(
+    input: &mut File,
+    output: &mut File,
+    destination: &Path,
+    phase: &'static str,
+) -> Result<()> {
     #[cfg(test)]
     if delivery_storage_full_paths()
         .lock()
@@ -1481,8 +1523,29 @@ fn copy_delivery_bytes(input: &mut File, output: &mut File, destination: &Path) 
         output.write_all(&[0x5a])?;
         return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
     }
-    std::io::copy(input, output)
-        .with_context(|| format!("failed to copy delivery bytes to {}", destination.display()))?;
+    let started = Instant::now();
+    let bytes_copied = match std::io::copy(input, output) {
+        Ok(bytes_copied) => bytes_copied,
+        Err(error) => {
+            tracing::debug!(
+                phase,
+                outcome = "failed",
+                error_kind = ?error.kind(),
+                elapsed_us = started.elapsed().as_micros(),
+                "delivery copy I/O finished"
+            );
+            return Err(error).with_context(|| {
+                format!("failed to copy delivery bytes to {}", destination.display())
+            });
+        }
+    };
+    tracing::debug!(
+        phase,
+        outcome = "copied",
+        logical_read_bytes = bytes_copied,
+        elapsed_us = started.elapsed().as_micros(),
+        "delivery copy I/O finished"
+    );
     Ok(())
 }
 
@@ -1753,7 +1816,12 @@ mod tests {
 
     #[test]
     fn delivery_rehashes_once_after_timestamp_drift() {
-        for (second_drift, change_bytes) in [(false, false), (true, false), (false, true)] {
+        for (first_drift, second_drift, change_bytes) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
             use std::io::Write;
             use std::time::{Duration, UNIX_EPOCH};
 
@@ -1767,8 +1835,14 @@ mod tests {
                 .unwrap();
             let expected = compute_ed2k_hash_from_handle(&mut file, 5).unwrap();
             let mut passes = 0;
-            let result =
-                verify_delivery_handle_with(&mut file, &path, 5, expected, |file, size| {
+            let mut reads = DeliveryVerificationReads::default();
+            let result = verify_delivery_handle_with(
+                &mut file,
+                &path,
+                5,
+                expected,
+                &mut reads,
+                |file, size| {
                     let digest = compute_ed2k_hash_from_handle(file, size)?;
                     passes += 1;
                     if change_bytes && passes == 1 {
@@ -1776,14 +1850,18 @@ mod tests {
                         file.write_all(b"wrong")?;
                         file.sync_all()?;
                     }
-                    if passes == 1 || second_drift {
+                    if (passes == 1 && first_drift) || (passes == 2 && second_drift) {
                         file.set_times(std::fs::FileTimes::new().set_modified(
                             UNIX_EPOCH + Duration::from_secs(1_700_000_000 + passes),
                         ))?;
                     }
                     Ok(digest)
-                });
-            assert_eq!(passes, 2);
+                },
+            );
+            let expected_passes = if first_drift { 2 } else { 1 };
+            assert_eq!(passes, expected_passes);
+            assert_eq!(reads.priming_bytes, 1);
+            assert_eq!(u64::from(reads.md4_passes), expected_passes);
             if second_drift {
                 assert!(
                     result
