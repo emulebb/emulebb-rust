@@ -325,6 +325,21 @@ async fn invalid_search_spec_is_rejected_before_creating_a_search() {
         (SearchCreate::default(), "query must not be empty"),
         (
             SearchCreate {
+                query: r#""""#.to_string(),
+                extension: "pdf".to_string(),
+                ..SearchCreate::default()
+            },
+            "query must contain a search keyword",
+        ),
+        (
+            SearchCreate {
+                query: "\u{2003}".to_string(),
+                ..SearchCreate::default()
+            },
+            "query must contain a search keyword",
+        ),
+        (
+            SearchCreate {
                 parent_search_id: None,
                 query: "bad type".to_string(),
                 r#type: "executable".to_string(),

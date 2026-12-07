@@ -124,6 +124,10 @@ async fn search_create_body_uses_canonical_validation() {
             "query must not be empty",
         ),
         (
+            r#"{"query":"\"\"","extension":"pdf"}"#.to_string(),
+            "query must contain a search keyword",
+        ),
+        (
             r#"{"query":"bad\u0001query"}"#.to_string(),
             "query must be valid UTF-8 without control characters",
         ),

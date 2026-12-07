@@ -8,6 +8,16 @@ impl EmulebbCore {
     pub async fn create_search(&self, mut request: SearchCreate) -> Result<Search> {
         request.canonicalize();
         request.validate()?;
+        // WHY: a syntactically nonempty query can encode to no keyword, even
+        // with structured filters. Reject it before reserving a durable search.
+        let expression = emulebb_ed2k::ed2k_server::encode_kad_search_expression(
+            &request.query,
+            &search_criteria_from_request(&request),
+        )?;
+        ensure!(
+            !expression.is_empty(),
+            "query must contain a search keyword"
+        );
         let owner = self
             .persistence_owner
             .owner(&self.metadata_store, &self.state)?;
@@ -55,10 +65,6 @@ impl EmulebbCore {
             self.ed2k_network.is_some(),
             state.settings.values().network.ed2k_enabled,
             state.settings.values().network.kad_enabled,
-        )?;
-        let _ = emulebb_ed2k::ed2k_server::encode_kad_search_expression(
-            &request.query,
-            &search_criteria_from_request(&request),
         )?;
         let prepared_queue_entry = {
             let queue = self.search_queue.lock();
