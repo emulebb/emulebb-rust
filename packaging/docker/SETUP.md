@@ -61,6 +61,12 @@ docker compose -f compose.gluetun.example.yaml up -d --wait
 
 On a fresh profile, `emulebb-profile-init` configures eMuleBB's DNS resolver and binds peer networking to `tun0`. Leave `network.p2p.bindIp` unset to let the daemon follow a renewed tunnel address. Gluetun's firewall is the kill switch for this shared network namespace. The example selects VPN Guard `off` for fresh profiles. Set `EMULEBB_GLUETUN_VPN_GUARD=block` before first startup to enable the additional daemon guard. eMuleBB owns its NAT-PMP leases when port mapping is enabled.
 
+A tunnel reset can briefly leave peer networking waiting for the configured
+interface while the WebUI and REST stay available. When Gluetun restores
+`tun0`, the daemon reopens its peer listeners, DNS resolver, and NAT-PMP
+leases on the new address. A manual eD2K disconnect or Kad stop during the
+outage remains in effect.
+
 The Compose environment seeds fresh profiles only. For an existing profile, stop eMuleBB and leave Gluetun running so the shared network namespace stays available. Apply the intended changes with offline settings commands as your configured container UID and GID. This example uses UID and GID `1000` from the defaults and the Hide.me resolver.
 
 ```sh
