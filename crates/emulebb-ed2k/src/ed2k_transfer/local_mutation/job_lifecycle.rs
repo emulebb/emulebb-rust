@@ -1,11 +1,12 @@
 //! Short durable lifecycle publication, separate from potentially slow cleanup.
 use super::*;
 use crate::ed2k_transfer as transfer;
-use emulebb_metadata::{JobId, JobToken};
+use emulebb_metadata::{JobId, JobToken, TransferRetirementRequestOutcome};
 use std::sync::atomic::Ordering;
 
 // One exact content projection plus its selected native path/conversions.
 const LIFECYCLE_WORKSPACE: usize = PUBLICATION_WORKSPACE + 512 * 1024;
+type FinalizationObserver = Arc<dyn Fn(JobId) + Send + Sync>;
 #[derive(Clone, Copy)]
 enum LifecycleChange {
     Complete(JobToken),
@@ -26,6 +27,7 @@ impl LocalMutationRegistry {
         &self,
         runtime: &transfer::Ed2kTransferRuntime,
         change: LifecycleChange,
+        finalized: Option<&FinalizationObserver>,
     ) -> Result<oneshot::Receiver<Result<bool>>> {
         let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
         Self::reap(&mut state);
@@ -50,6 +52,7 @@ impl LocalMutationRegistry {
         let source_exchange = runtime.source_exchange.clone();
         let dirty = Arc::clone(&runtime.category_root_dirty);
         let failed = Arc::clone(&runtime.share_publication_failed);
+        let finalized = finalized.cloned();
         let (sender, receipt) = oneshot::channel();
         #[cfg(test)]
         let publication_gate = state.publication_gate.take();
@@ -66,9 +69,12 @@ impl LocalMutationRegistry {
                 let content = transfer::store::scoped_lock(&locks, job.file_hash.clone())
                     .blocking_lock_owned();
                 let stripe = eligibility.begin_mutation(&[hash.0])?;
+                let mut newly_finalized = false;
                 let changed = match change {
                     LifecycleChange::Complete(token) => {
-                        metadata.request_transfer_retirement(token)?
+                        let outcome = metadata.request_transfer_retirement(token)?;
+                        newly_finalized = outcome == TransferRetirementRequestOutcome::Finalized;
+                        outcome.accepted()
                     }
                     LifecycleChange::Stop(token) => {
                         // WHY: acknowledged appends may still be cache-only.
@@ -143,6 +149,11 @@ impl LocalMutationRegistry {
                     return Ok(false);
                 }
                 committed = true;
+                if newly_finalized && let Some(notify) = finalized {
+                    // Publish the committed identity while the same content
+                    // fence still orders this operation against removal.
+                    notify(id);
+                }
                 #[cfg(test)]
                 if let Some((reached, release)) = publication_gate {
                     let _ = reached.send(());
@@ -216,26 +227,40 @@ impl transfer::Ed2kTransferRuntime {
     /// Invalidate this execution while retaining the durable resumable job and
     /// allocation. A later START drains its old I/O before physical reuse.
     pub async fn stop_download_job(&self, token: JobToken) -> Result<bool> {
-        self.publish_lifecycle(LifecycleChange::Stop(token)).await
+        self.publish_lifecycle(LifecycleChange::Stop(token), None)
+            .await
     }
 
     /// Retain terminal history and accept internal cleanup. This receipt covers
     /// SQL/cache/catalog publication, not completion of physical retirement.
-    pub async fn complete_download_job(&self, token: JobToken) -> Result<bool> {
-        self.publish_lifecycle(LifecycleChange::Complete(token))
+    /// A supplied observer runs once on the first durable finalization, even
+    /// when the waiting caller disconnects before its publication receipt.
+    pub async fn complete_download_job(
+        &self,
+        token: JobToken,
+        finalized: Option<Arc<dyn Fn(JobId) + Send + Sync>>,
+    ) -> Result<bool> {
+        self.publish_lifecycle(LifecycleChange::Complete(token), finalized)
             .await
     }
     /// Both removal choices retire internal pieces; only true authorizes the
     /// separately fingerprint-checked delivered-output deletion workflow.
     pub async fn remove_download_job(&self, id: JobId, delete_data: bool) -> Result<bool> {
-        self.publish_lifecycle(LifecycleChange::Remove(id, delete_data))
+        self.publish_lifecycle(LifecycleChange::Remove(id, delete_data), None)
             .await
     }
-    async fn publish_lifecycle(&self, change: LifecycleChange) -> Result<bool> {
+    async fn publish_lifecycle(
+        &self,
+        change: LifecycleChange,
+        finalized: Option<FinalizationObserver>,
+    ) -> Result<bool> {
         let mut priority = None;
         loop {
             let capacity_revision = self.local_mutations.capacity_revision();
-            match self.local_mutations.submit_lifecycle(self, change) {
+            match self
+                .local_mutations
+                .submit_lifecycle(self, change, finalized.as_ref())
+            {
                 Err(error)
                     if matches!(
                         error.downcast_ref::<LocalMutationError>(),

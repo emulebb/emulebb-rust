@@ -145,7 +145,13 @@ impl EmulebbCore {
             ),
             "delivered output is not eligible under an Incoming or category root"
         );
-        if !self.ed2k_transfers.complete_download_job(token).await? {
+        let events = Arc::clone(&self.download_events);
+        let notify = Arc::new(move |id| events.changed(id));
+        if !self
+            .ed2k_transfers
+            .complete_download_job(token, Some(notify))
+            .await?
+        {
             let current = self.ed2k_transfers.download_job(token.job_id).await?;
             ensure!(
                 current.as_ref().is_some_and(|job| job.token == token

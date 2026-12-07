@@ -230,7 +230,7 @@ async fn completed_verification_reports_output_damage_without_reopening_history(
         .unwrap();
     assert!(
         core.ed2k_transfers
-            .complete_download_job(token)
+            .complete_download_job(token, None)
             .await
             .unwrap()
     );

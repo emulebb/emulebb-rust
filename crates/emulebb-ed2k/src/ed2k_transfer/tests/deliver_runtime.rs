@@ -79,6 +79,57 @@ struct DeletionTombstoneFixture {
 }
 
 #[tokio::test]
+async fn finalization_notifies_once_before_the_caller_receives_its_receipt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = unique_test_dir("ed2k-finalization-notification");
+    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let job = ingest_completed_bytes(&runtime, "Notify.bin", b"Verified finished file").await;
+    let token = job.token;
+    runtime
+        .materialize_completed_payload(token, &root.join("incoming"))
+        .await
+        .unwrap();
+    runtime
+        .register_delivered_local_content(token)
+        .await
+        .unwrap();
+
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&notifications);
+    let callback = Arc::new(move |id| {
+        assert_eq!(id, token.job_id);
+        observed.fetch_add(1, Ordering::SeqCst);
+    });
+    let (reached, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    runtime
+        .local_mutations
+        .install_publication_gate(reached, resume);
+    let caller = {
+        let runtime = Arc::clone(&runtime);
+        let callback = callback.clone();
+        tokio::spawn(async move { runtime.complete_download_job(token, Some(callback)).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notifications.load(Ordering::SeqCst), 1);
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+
+    assert!(
+        runtime
+            .complete_download_job(token, Some(callback))
+            .await
+            .unwrap()
+    );
+    assert_eq!(notifications.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retirement() {
     use super::super::CompletedOutputVerification;
     let root = unique_test_dir("ed2k-explicit-completed-verify");
@@ -93,7 +144,12 @@ async fn explicit_completed_verify_hashes_only_recorded_output_after_piece_retir
         .register_delivered_local_content(job.token)
         .await
         .unwrap();
-    assert!(runtime.complete_download_job(job.token).await.unwrap());
+    assert!(
+        runtime
+            .complete_download_job(job.token, None)
+            .await
+            .unwrap()
+    );
     assert!(
         runtime
             .retire_download_storage(job.token.job_id)
@@ -1294,7 +1350,12 @@ async fn pending_completed_download_cannot_retire_before_local_content_registrat
     let root = unique_test_dir("ed2k-deliver-pending-row-removal");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let job = ingest_completed(&runtime, &root, "Pending.Row.mkv").await;
-    assert!(!runtime.complete_download_job(job.token).await.unwrap());
+    assert!(
+        !runtime
+            .complete_download_job(job.token, None)
+            .await
+            .unwrap()
+    );
     assert!(
         runtime
             .metadata
@@ -1320,7 +1381,12 @@ async fn pending_completed_download_cannot_retire_before_local_content_registrat
         .await
         .unwrap();
     let transfer_dir = runtime.transfer_dir_path(job.token.job_id).unwrap();
-    assert!(runtime.complete_download_job(job.token).await.unwrap());
+    assert!(
+        runtime
+            .complete_download_job(job.token, None)
+            .await
+            .unwrap()
+    );
     let intent = runtime
         .metadata
         .download_job_retirement(job.token.job_id)
@@ -1360,7 +1426,12 @@ async fn retired_download_recovery_reclaims_only_owned_piece_storage() {
         .await
         .unwrap();
     let transfer_dir = runtime.transfer_dir_path(job.token.job_id).unwrap();
-    assert!(runtime.complete_download_job(job.token).await.unwrap());
+    assert!(
+        runtime
+            .complete_download_job(job.token, None)
+            .await
+            .unwrap()
+    );
     let snapshot = runtime
         .metadata
         .download_job_retirement(job.token.job_id)
@@ -1414,7 +1485,12 @@ async fn saturated_delivery_defers_retirement_and_the_next_sweep_recovers_it_onc
         .await
         .unwrap();
     let transfer_dir = runtime.transfer_dir_path(job.token.job_id).unwrap();
-    assert!(runtime.complete_download_job(job.token).await.unwrap());
+    assert!(
+        runtime
+            .complete_download_job(job.token, None)
+            .await
+            .unwrap()
+    );
     let before = fs::read(&delivered).unwrap();
     let journal = runtime
         .metadata
@@ -1519,7 +1595,12 @@ async fn retired_download_recovery_preserves_replaced_piece_directory() {
         .await
         .unwrap();
     let transfer_dir = runtime.transfer_dir_path(job.token.job_id).unwrap();
-    assert!(runtime.complete_download_job(job.token).await.unwrap());
+    assert!(
+        runtime
+            .complete_download_job(job.token, None)
+            .await
+            .unwrap()
+    );
     let snapshot = runtime
         .metadata
         .download_job_retirement(job.token.job_id)

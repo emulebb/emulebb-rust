@@ -1427,14 +1427,18 @@ impl super::MetadataStore {
 
     /// Record terminal completion and durably own only its internal piece
     /// directory. The delivered output and verified local content are retained.
-    pub fn request_transfer_retirement(&self, token: JobToken) -> Result<bool> {
+    pub fn request_transfer_retirement(
+        &self,
+        token: JobToken,
+    ) -> Result<crate::TransferRetirementRequestOutcome> {
+        use crate::TransferRetirementRequestOutcome;
         let id = token.job_id;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let job_id = tx
+        let completion = tx
             .query_row(
                 r#"
-                SELECT download_jobs.id
+                SELECT download_jobs.id, download_jobs.finalized_at_s IS NULL
                 FROM download_jobs
                 JOIN known_files ON known_files.id = download_jobs.known_file_id
                 JOIN verified_local_content ON verified_local_content.known_file_id = known_files.id
@@ -1446,11 +1450,11 @@ impl super::MetadataStore {
                   AND download_jobs.delete_requested_at_s IS NULL
                 "#,
                 params![id,i64::try_from(token.generation)?],
-                |row| row.get::<_, i64>(0),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
             )
             .optional()?;
-        let Some(job_id) = job_id else {
-            return Ok(false);
+        let Some((job_id, newly_finalized)) = completion else {
+            return Ok(TransferRetirementRequestOutcome::Ineligible);
         };
         tx.execute(
             "UPDATE download_jobs SET finalized_at_s=coalesce(finalized_at_s,?2), updated_at_s=?2 WHERE id=?1",
@@ -1458,7 +1462,11 @@ impl super::MetadataStore {
         )?;
         reserve_internal_retirement(&tx, token.job_id)?;
         tx.commit()?;
-        Ok(true)
+        Ok(if newly_finalized {
+            TransferRetirementRequestOutcome::Finalized
+        } else {
+            TransferRetirementRequestOutcome::AlreadyFinalized
+        })
     }
 
     pub fn pending_transfer_retirement_jobs_after(

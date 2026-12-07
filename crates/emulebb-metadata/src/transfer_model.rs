@@ -180,6 +180,20 @@ pub struct MetadataTransferAichIdentity {
     pub generation: u64,
 }
 
+/// SQL result of a generation-fenced request to finalize delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferRetirementRequestOutcome {
+    Ineligible,
+    Finalized,
+    AlreadyFinalized,
+}
+
+impl TransferRetirementRequestOutcome {
+    pub fn accepted(self) -> bool {
+        self != Self::Ineligible
+    }
+}
+
 /// Small canonical state needed when publishing a transfer's shared entry.
 /// Progress geometry remains owned by the exact execution's I/O fence.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -204,7 +204,7 @@ pub use transfer_model::{
     MetadataTransferDeliveryState, MetadataTransferDirectoryDeletionAuthority,
     MetadataTransferFileNameObservation, MetadataTransferManifest, MetadataTransferMediaMetadata,
     MetadataTransferPiece, MetadataTransferPublishEntry, MetadataTransferRange,
-    MetadataTransferSource,
+    MetadataTransferSource, TransferRetirementRequestOutcome,
 };
 
 pub use download_hash_store::MetadataDownloadAichState;

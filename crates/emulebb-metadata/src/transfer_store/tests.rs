@@ -575,7 +575,12 @@ fn retirement_creation_is_generation_fenced_and_pending_authority_blocks_job_del
     manifest.delivered_path = Some(std::env::temp_dir().join("retirement-generation.bin"));
     store.upsert_transfer_manifest(&manifest).unwrap();
     assert!(store.stop_download_job(manifest.token).unwrap());
-    assert!(!store.request_transfer_retirement(manifest.token).unwrap());
+    assert!(
+        !store
+            .request_transfer_retirement(manifest.token)
+            .unwrap()
+            .accepted()
+    );
     assert!(
         !store
             .transfer_retirement_pending(manifest.token.job_id)
@@ -586,7 +591,12 @@ fn retirement_creation_is_generation_fenced_and_pending_authority_blocks_job_del
         .start_download_job(stopped.token, &std::env::temp_dir())
         .unwrap()
         .unwrap();
-    assert!(store.request_transfer_retirement(resumed.token).unwrap());
+    assert!(
+        store
+            .request_transfer_retirement(resumed.token)
+            .unwrap()
+            .accepted()
+    );
     assert!(
         store
             .request_transfer_deletion(resumed.token.job_id)
@@ -641,7 +651,12 @@ fn publication_collapses_history_and_preserves_current_partial_claim_size() {
                 .join(format!("{}.bin", manifest.token.job_id)),
         );
         store.upsert_transfer_manifest(&manifest).unwrap();
-        assert!(store.request_transfer_retirement(manifest.token).unwrap());
+        assert!(
+            store
+                .request_transfer_retirement(manifest.token)
+                .unwrap()
+                .accepted()
+        );
         assert!(
             store
                 .finalize_transfer_retirement(manifest.token.job_id)
@@ -924,7 +939,14 @@ fn terminal_job_survives_retirement_and_old_callbacks_cannot_touch_redownload() 
         ich_corrupted: false,
     }];
     store.upsert_transfer_manifest(&manifest).unwrap();
-    assert!(store.request_transfer_retirement(manifest.token).unwrap());
+    assert_eq!(
+        store.request_transfer_retirement(manifest.token).unwrap(),
+        crate::TransferRetirementRequestOutcome::Finalized
+    );
+    assert_eq!(
+        store.request_transfer_retirement(manifest.token).unwrap(),
+        crate::TransferRetirementRequestOutcome::AlreadyFinalized
+    );
     let completed = store.download_job(manifest.token.job_id).unwrap().unwrap();
     assert!(completed.finalized_at_s.is_some());
     assert_eq!(completed.checkpointed_bytes, 16);
@@ -3377,7 +3399,12 @@ fn delivered_verification_refresh_is_exact_unowned_and_preserves_terminal_histor
     manifest.source_fingerprint = Some(original.clone());
     store.upsert_transfer_manifest(&manifest).unwrap();
     register_shared_test_job(&store, manifest.token.job_id);
-    assert!(store.request_transfer_retirement(manifest.token).unwrap());
+    assert!(
+        store
+            .request_transfer_retirement(manifest.token)
+            .unwrap()
+            .accepted()
+    );
     let completed = store.download_job(manifest.token.job_id).unwrap().unwrap();
     let mut timestamp_only = original.clone();
     timestamp_only.modified = fingerprint(16, 92).modified;
@@ -3589,7 +3616,12 @@ fn delivered_before_retirement_survives_reopen_without_becoming_pending() {
         manifest
     );
     register_shared_test_job(&store, manifest.token.job_id);
-    assert!(store.request_transfer_retirement(manifest.token).unwrap());
+    assert!(
+        store
+            .request_transfer_retirement(manifest.token)
+            .unwrap()
+            .accepted()
+    );
     assert!(
         store
             .pending_delivery_jobs_after(None, 256)

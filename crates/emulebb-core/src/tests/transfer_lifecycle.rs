@@ -961,7 +961,12 @@ async fn delivered_job_retains_history_and_removal_preserves_output() {
     .with_incoming_dir(incoming.clone());
     let payload = b"Sample completed job payload".repeat(64);
     let token = ready_download_for_delivery(&core, &root, "Sample.bin", &payload).await;
+    let mut events = core.subscribe_download_events(crate::DownloadEventResetReason::Initial, None);
     assert!(core.deliver_completed_download(token).await.unwrap());
+    assert!(matches!(
+        events.receiver.try_recv().unwrap(),
+        crate::DownloadEvent::Changed { download_id, .. } if download_id == token.job_id
+    ));
     let path = incoming.join("Sample.bin");
     assert_eq!(std::fs::read(&path).unwrap(), payload);
     assert!(
@@ -983,17 +988,23 @@ async fn delivered_job_retains_history_and_removal_preserves_output() {
     drop(completed);
     assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
     assert!(!core.deliver_completed_download(token).await.unwrap());
+    assert!(matches!(
+        events.receiver.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     core.ed2k_transfers
         .retire_download_storage(token.job_id)
         .await
         .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), payload);
-    assert!(
-        core.ed2k_transfers
-            .remove_download_job(token.job_id, false)
-            .await
-            .unwrap()
+    assert_eq!(
+        core.remove_download(token.job_id, false).await.unwrap(),
+        crate::DownloadChange::Changed
     );
+    assert!(matches!(
+        events.receiver.try_recv().unwrap(),
+        crate::DownloadEvent::Removed { download_id, .. } if download_id == token.job_id
+    ));
     core.ed2k_transfers
         .cleanup_removed_download_job(token.job_id)
         .await
