@@ -22,6 +22,34 @@ fn remove_store_files(path: &std::path::Path) {
     fs::remove_file(path.with_extension("sqlite-shm")).ok();
 }
 
+fn native_path_row_id(store: &MetadataStore, path: &Path) -> Option<i64> {
+    store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM local_paths WHERE platform=?1 AND native_path=?2",
+            params![
+                NativePath::platform(),
+                NativePath::from(path).storage_bytes()
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+fn persisted_job_outcome(store: &MetadataStore, id: JobId) -> String {
+    store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT outcome FROM download_job_outcomes WHERE job_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 fn completed_download_manifest(store: &MetadataStore) -> MetadataTransferManifest {
     MetadataTransferManifest {
         token: store
@@ -652,21 +680,7 @@ fn retirement_reclaims_only_an_unreferenced_target_path_and_keeps_job_outcome() 
         let journal = store.download_job_retirement(job.job_id).unwrap().unwrap();
         assert_eq!(journal.source_path.as_ref(), Some(&storage.path));
         let target = journal.target_path.unwrap();
-        let path_id = |path: &Path| {
-            store
-                .connection()
-                .unwrap()
-                .query_row(
-                    "SELECT id FROM local_paths WHERE platform=?1 AND native_path=?2",
-                    params![
-                        NativePath::platform(),
-                        NativePath::from(path).storage_bytes()
-                    ],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
-                .unwrap()
-        };
+        let path_id = |path: &Path| native_path_row_id(&store, path);
         let target_id = path_id(&target).unwrap();
         let category = target_has_owner.then(|| {
             store
@@ -720,18 +734,7 @@ fn retirement_reclaims_only_an_unreferenced_target_path_and_keeps_job_outcome() 
             .unwrap();
         assert!(store.finalize_removed_download_job(cleanup.token).unwrap());
         assert!(store.download_job(job.job_id).unwrap().is_none());
-        assert_eq!(
-            store
-                .connection()
-                .unwrap()
-                .query_row(
-                    "SELECT outcome FROM download_job_outcomes WHERE job_id=?1",
-                    [job.job_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .unwrap(),
-            "cancelled"
-        );
+        assert_eq!(persisted_job_outcome(&store, job.job_id), "cancelled");
     }
 }
 
@@ -2285,6 +2288,8 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
     let prepared = store
         .begin_transfer_delivery_attempt(manifest.token, attempt_id, &target_path, &staging_path)
         .unwrap();
+    let target_id = native_path_row_id(&store, &target_path).unwrap();
+    let staging_id = native_path_row_id(&store, &staging_path).unwrap();
     assert_eq!(prepared.file_hash, hash);
     assert_eq!(prepared.attempt_id, attempt_id);
     assert_eq!(
@@ -2424,6 +2429,18 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
         delivered_manifest.expected_size_bytes.unwrap(),
         92,
     ));
+    let rejected: Result<()> = store
+        .upsert_transfer_manifest_reconciled(&delivered_manifest, |_| {
+            anyhow::bail!("synthetic delivery projection failure")
+        });
+    assert!(rejected.is_err());
+    assert_eq!(native_path_row_id(&store, &staging_path), Some(staging_id));
+    assert_eq!(
+        store
+            .download_job_delivery_attempt(manifest.token.job_id)
+            .unwrap(),
+        Some(published)
+    );
     store.upsert_transfer_manifest(&delivered_manifest).unwrap();
     assert!(
         store
@@ -2431,6 +2448,12 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
             .unwrap()
             .is_none(),
         "delivered manifest commit must atomically clear its attempt"
+    );
+    assert_eq!(native_path_row_id(&store, &staging_path), None);
+    assert_eq!(native_path_row_id(&store, &target_path), Some(target_id));
+    assert_eq!(
+        persisted_job_outcome(&store, manifest.token.job_id),
+        "completed"
     );
 
     let mut pending_manifest = delivered_manifest;
@@ -2447,6 +2470,8 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
     let prepared = store
         .begin_transfer_delivery_attempt(manifest.token, attempt_id, &target_path, &staging_path)
         .unwrap();
+    let target_id = native_path_row_id(&store, &target_path).unwrap();
+    let staging_id = native_path_row_id(&store, &staging_path).unwrap();
     assert_eq!(
         prepared.phase,
         MetadataTransferDeliveryAttemptPhase::Prepared
@@ -2459,11 +2484,15 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
             .settle_recovered_delivery_attempt(manifest.token, &wrong_attempt)
             .unwrap()
     );
+    assert_eq!(native_path_row_id(&store, &staging_path), Some(staging_id));
     assert!(
         store
             .settle_recovered_delivery_attempt(manifest.token, &prepared)
             .unwrap()
     );
+    assert_eq!(native_path_row_id(&store, &staging_path), None);
+    assert_eq!(native_path_row_id(&store, &target_path), Some(target_id));
+    assert_eq!(store.table_count("download_job_outcomes").unwrap(), 0);
     assert!(
         store
             .download_job_delivery_attempt(manifest.token.job_id)
@@ -3019,6 +3048,8 @@ fn deletion_tombstone_roundtrips_and_transitions_idempotently() {
             &source_fingerprint,
         )
         .unwrap();
+    let original_id = native_path_row_id(&store, &original_path).unwrap();
+    let abandoned_path_id = native_path_row_id(&store, &abandoned_path).unwrap();
     assert_eq!(
         prepared.phase,
         MetadataTransferDeletionTombstonePhase::Prepared
@@ -3041,10 +3072,39 @@ fn deletion_tombstone_roundtrips_and_transitions_idempotently() {
             .settle_recovered_output_tombstone(cleanup_token, &changed_prepared)
             .unwrap()
     );
+    assert_eq!(
+        native_path_row_id(&store, &abandoned_path),
+        Some(abandoned_path_id)
+    );
     assert!(
         store
             .settle_recovered_output_tombstone(cleanup_token, &prepared)
             .unwrap()
+    );
+    assert_eq!(native_path_row_id(&store, &abandoned_path), None);
+    assert_eq!(
+        native_path_row_id(&store, &original_path),
+        Some(original_id)
+    );
+
+    store
+        .begin_transfer_deletion_tombstone(
+            manifest.token.job_id,
+            abandoned_id,
+            &original_path,
+            &abandoned_path,
+            &source_fingerprint,
+        )
+        .unwrap();
+    assert!(
+        store
+            .clear_prepared_transfer_deletion_tombstone(manifest.token.job_id, abandoned_id)
+            .unwrap()
+    );
+    assert_eq!(native_path_row_id(&store, &abandoned_path), None);
+    assert_eq!(
+        native_path_row_id(&store, &original_path),
+        Some(original_id)
     );
 
     let tombstone_id = Uuid::new_v4();
@@ -3175,11 +3235,13 @@ fn deletion_tombstone_roundtrips_and_transitions_idempotently() {
             .unwrap()
             .is_some()
     );
+    assert!(native_path_row_id(&store, &tombstone_path).is_some());
     assert!(
         store
             .settle_recovered_output_tombstone(recovery_token, &moved)
             .unwrap()
     );
+    assert_eq!(native_path_row_id(&store, &tombstone_path), None);
     if store
         .transfer_retirement_pending(manifest.token.job_id)
         .unwrap()
@@ -3200,6 +3262,14 @@ fn deletion_tombstone_roundtrips_and_transitions_idempotently() {
             .download_job_deletion_tombstone(manifest.token.job_id)
             .unwrap()
             .is_none()
+    );
+    assert_eq!(
+        native_path_row_id(&store, &original_path),
+        Some(original_id)
+    );
+    assert_eq!(
+        persisted_job_outcome(&store, manifest.token.job_id),
+        "completed"
     );
 }
 

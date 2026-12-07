@@ -101,6 +101,19 @@ impl super::MetadataStore {
         }
         let first_delivery = persisted_delivery.is_none()
             && manifest.delivery_state == MetadataTransferDeliveryState::Delivered;
+        let staging_path_id = if first_delivery {
+            // The delivered-state trigger clears this attempt during the update.
+            tx.query_row(
+                "SELECT NULLIF(staging_path_id,target_path_id)
+                 FROM download_delivery_attempts WHERE job_id=?1",
+                [manifest.token.job_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+        } else {
+            None
+        };
         let mut reconciled = manifest.clone();
         if let Some((_, ownership, fingerprint)) = persisted_delivery {
             // WHY: a same-generation checkpoint can predate the dedicated
@@ -237,6 +250,7 @@ impl super::MetadataStore {
             )?;
         }
         if first_delivery {
+            reclaim_unowned_journal_path(&tx, manifest.token.job_id, staging_path_id)?;
             // WHY: delivery is durable before retirement can run. Record the
             // outcome here so a concurrent removal cannot classify it as cancelled.
             tx.execute(
@@ -1121,12 +1135,20 @@ impl super::MetadataStore {
         if !current || delivery_attempt_by_job(&tx, token.job_id)?.as_ref() != Some(expected) {
             return Ok(false);
         }
-        let changed = tx.execute(
-            "DELETE FROM download_delivery_attempts WHERE job_id=?1 AND attempt_id=?2",
-            params![token.job_id, expected.attempt_id.to_string()],
-        )?;
+        let cleared = tx
+            .query_row(
+                "DELETE FROM download_delivery_attempts WHERE job_id=?1 AND attempt_id=?2
+                 RETURNING NULLIF(staging_path_id,target_path_id)",
+                params![token.job_id, expected.attempt_id.to_string()],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+        let Some(staging_path_id) = cleared else {
+            return Ok(false);
+        };
+        reclaim_unowned_journal_path(&tx, token.job_id, staging_path_id)?;
         tx.commit()?;
-        Ok(changed != 0)
+        Ok(true)
     }
 
     pub fn begin_transfer_deletion_tombstone(
@@ -1311,8 +1333,11 @@ impl super::MetadataStore {
         id: JobId,
         tombstone_id: Uuid,
     ) -> Result<bool> {
-        let changed = self.connection()?.execute(
-            r#"
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cleared = tx
+            .query_row(
+                r#"
             DELETE FROM download_delivery_tombstones
             WHERE job_id = (
                 SELECT download_jobs.id
@@ -1323,10 +1348,18 @@ impl super::MetadataStore {
             )
               AND tombstone_id = ?2
               AND phase = 'prepared'
+            RETURNING NULLIF(tombstone_path_id,original_path_id)
             "#,
-            params![id, tombstone_id.hyphenated().to_string()],
-        )?;
-        Ok(changed != 0)
+                params![id, tombstone_id.hyphenated().to_string()],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+        let Some(tombstone_path_id) = cleared else {
+            return Ok(false);
+        };
+        reclaim_unowned_journal_path(&tx, id, tombstone_path_id)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Settle an exact snapshot after reclaiming its owned object or deciding
@@ -1351,12 +1384,20 @@ impl super::MetadataStore {
         {
             return Ok(false);
         }
-        let changed = tx.execute(
-            "DELETE FROM download_delivery_tombstones WHERE job_id=?1 AND tombstone_id=?2",
-            params![token.job_id, expected.tombstone_id.to_string()],
-        )?;
+        let cleared = tx
+            .query_row(
+                "DELETE FROM download_delivery_tombstones WHERE job_id=?1 AND tombstone_id=?2
+                 RETURNING NULLIF(tombstone_path_id,original_path_id)",
+                params![token.job_id, expected.tombstone_id.to_string()],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+        let Some(tombstone_path_id) = cleared else {
+            return Ok(false);
+        };
+        reclaim_unowned_journal_path(&tx, token.job_id, tombstone_path_id)?;
         tx.commit()?;
-        Ok(changed != 0)
+        Ok(true)
     }
 
     /// Additional delivered-output deletion intent. Internal pieces always use
@@ -1529,20 +1570,7 @@ impl super::MetadataStore {
         // not require large internal piece/source/hash children after safe cleanup.
         retire_job_children(&tx, id)?;
         tx.execute("DELETE FROM download_retirements WHERE job_id=?1", [id])?;
-        if let Some(path_id) = target_path_id {
-            // WHY: each journal creates a new random target. Reclaim its path only
-            // after settlement, and retain it if a real path owner also references it.
-            match tx.execute(
-                "DELETE FROM local_paths WHERE id=?1 AND NOT EXISTS(
-                    SELECT 1 FROM temp.session_verified_local_paths WHERE path_id=?1)",
-                [path_id],
-            ) {
-                Ok(_) => {}
-                Err(rusqlite::Error::SqliteFailure(error, _))
-                    if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        reclaim_unowned_journal_path(&tx, id, target_path_id)?;
         tx.execute(
             "UPDATE download_jobs SET internal_storage_retired=1,updated_at_s=?2 WHERE id=?1",
             params![id, crate::store::unix_s()],
@@ -1884,6 +1912,33 @@ fn delivery_attempt_from_row(
         created_at_s: row.get(9)?,
         updated_at_s: row.get(10)?,
     })
+}
+
+// WHY: settled UUID paths can be reclaimed only when the journal no longer
+// owns them. Live job paths, verification markers and other FK owners survive.
+fn reclaim_unowned_journal_path(
+    tx: &rusqlite::Transaction<'_>,
+    job_id: JobId,
+    path_id: Option<i64>,
+) -> Result<()> {
+    let Some(path_id) = path_id else {
+        return Ok(());
+    };
+    match tx.execute(
+        "DELETE FROM local_paths WHERE id=?1
+         AND NOT EXISTS(SELECT 1 FROM temp.session_verified_local_paths WHERE path_id=?1)
+         AND NOT EXISTS(SELECT 1 FROM download_jobs WHERE id=?2
+             AND (storage_path_id=?1 OR selected_temp_path_id=?1 OR delivered_path_id=?1))",
+        params![path_id, job_id],
+    ) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn retire_job_children(tx: &rusqlite::Transaction<'_>, id: JobId) -> Result<()> {
