@@ -477,18 +477,28 @@ impl EmulebbCore {
             return Ok(());
         };
         let hash = job.file_hash.parse()?;
+        let accepted_size = job
+            .accepted_size_bytes
+            .filter(|size| (1..=emulebb_metadata::ED2K_MAX_FILE_SIZE).contains(size));
         if !guard.rebind(job.token) {
             return Ok(());
         }
         drop(selected);
         let cancel = guard.cancellation();
-        let resolution = self.resolve_download_size(network, hash, &cancel);
+        let resolution = async {
+            match accepted_size {
+                Some(size) => Ok(Some(size)),
+                None => self.resolve_download_size(network, hash, &cancel).await,
+            }
+        };
         tokio::pin!(resolution);
         let size = tokio::select! {
-            size = &mut resolution => size?,
+            biased;
             () = shutdown.cancelled() => { cancel.cancel(); resolution.await? }
+            size = &mut resolution => size?,
         };
         if !cancel.is_cancelled()
+            && !shutdown.is_cancelled()
             && let Some(size) = size
         {
             self.ed2k_transfers
@@ -921,6 +931,68 @@ mod tests {
         assert!(!progress.idle(8192));
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(progress.idle(8192));
+    }
+
+    #[tokio::test]
+    async fn metadata_preparation_uses_later_verified_local_size_without_allocating_storage() {
+        use crate::tests::download_preparation::local_preparation_core;
+        use md4::{Digest, Md4};
+
+        let root = crate::unique_runtime_dir("core-later-verified-download-size");
+        let (core, _) = local_preparation_core(&root, [0x71; 16], None);
+        let payload = b"known local payload";
+        let size = payload.len() as u64;
+        let hash = Ed2kHash::from_bytes(Md4::digest(payload).into());
+        let (_, created) = core
+            .create_download(DownloadCreate {
+                source: DownloadCreateSource::Ed2kLink {
+                    link: format!("ed2k://|file|Sample.bin||{hash}|/"),
+                },
+                category: None,
+                intent: emulebb_metadata::DownloadIntent::Started,
+                redownload: false,
+            })
+            .await
+            .unwrap();
+        let id = created.id;
+        drop(created);
+        let original = core.ed2k_transfers.download_job(id).await.unwrap().unwrap();
+        assert_eq!(original.expected_size_bytes, None);
+        assert_eq!(original.accepted_size_bytes, None);
+        drop(original);
+
+        let path = root.join("Sample.bin");
+        std::fs::write(&path, payload).unwrap();
+        let share = core
+            .share_native_local_file_with_progress(&path, None, None)
+            .await
+            .unwrap();
+        assert_eq!(share.hash, hash.to_string());
+
+        for shutting_down in [true, false] {
+            let job = core.ed2k_transfers.download_job(id).await.unwrap().unwrap();
+            assert_eq!(job.expected_size_bytes, None);
+            assert_eq!(job.accepted_size_bytes, Some(size));
+            let guard = core.download_attempts.try_prepare(job.token, hash).unwrap();
+            drop(job);
+            let shutdown = CancellationToken::new();
+            if shutting_down {
+                shutdown.cancel();
+            }
+            core.prepare_download_metadata(guard, shutdown)
+                .await
+                .unwrap();
+
+            let updated = core.ed2k_transfers.download_job(id).await.unwrap().unwrap();
+            assert_eq!(updated.token.job_id, id);
+            assert_eq!(
+                updated.expected_size_bytes,
+                (!shutting_down).then_some(size)
+            );
+            assert!(updated.selected_temp.is_none());
+            assert!(updated.storage.is_none());
+        }
+        core.drain_persistence().await.unwrap();
     }
 
     #[tokio::test]
