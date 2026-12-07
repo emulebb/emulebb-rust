@@ -14,6 +14,7 @@ pub enum DownloadEventResetReason {
     Reconnect,
     Lagged,
     EpochChanged,
+    BulkChange,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,12 +107,28 @@ impl Default for DownloadEvents {
 }
 impl DownloadEvents {
     pub(crate) fn changed(&self, id: JobId) {
-        self.publish(id, false);
+        self.publish(|revision, epoch| DownloadEvent::Changed {
+            id: revision,
+            epoch,
+            download_id: id,
+        });
     }
     pub(crate) fn removed(&self, id: JobId) {
-        self.publish(id, true);
+        self.publish(|revision, epoch| DownloadEvent::Removed {
+            id: revision,
+            epoch,
+            download_id: id,
+        });
     }
-    fn publish(&self, download_id: JobId, removed: bool) {
+    pub(crate) fn bulk_changed(&self) {
+        self.publish(|id, epoch| DownloadEvent::SyncReset {
+            id,
+            epoch,
+            reason: DownloadEventResetReason::BulkChange,
+            missed: None,
+        });
+    }
+    fn publish(&self, event: impl FnOnce(u64, String) -> DownloadEvent) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.revision == u64::MAX {
             state.epoch = uuid::Uuid::new_v4().to_string();
@@ -124,22 +141,7 @@ impl DownloadEvents {
             });
         }
         state.revision += 1;
-        let id = state.revision;
-        let epoch = state.epoch.clone();
-        let event = if removed {
-            DownloadEvent::Removed {
-                id,
-                epoch,
-                download_id,
-            }
-        } else {
-            DownloadEvent::Changed {
-                id,
-                epoch,
-                download_id,
-            }
-        };
-        let _ = self.sender.send(event);
+        let _ = self.sender.send(event(state.revision, state.epoch.clone()));
     }
     fn subscribe(
         &self,

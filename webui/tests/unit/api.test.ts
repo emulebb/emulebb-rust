@@ -249,6 +249,17 @@ describe("RestClient", () => {
     );
   });
 
+  it("accepts a bulk download reset in the current event epoch", async () => {
+    const event = { id: 9, epoch: "epoch", type: "sync.reset", reason: "bulk-change" };
+    const bytes = new TextEncoder().encode(`event: sync.reset\nid: epoch:9\ndata: ${JSON.stringify(event)}\n\n`);
+    const { body } = downloadEventBody([bytes], true);
+    const receive = vi.fn();
+
+    await eventClient(body).streamDownloadEvents(receive);
+
+    expect(receive).toHaveBeenCalledExactlyOnceWith(event, "epoch:9");
+  });
+
   it.each([
     ["a complete oversized frame", new TextEncoder().encode("é".repeat(32_769) + "\n\n"), /buffer limit/],
     ["an incomplete oversized frame", new TextEncoder().encode("x".repeat(65_537)), /buffer limit/],

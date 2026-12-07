@@ -192,7 +192,7 @@ export type DownloadEvent = {
   epoch: string;
 } & (
   | { type: "download.changed" | "download.removed"; downloadId: string }
-  | { type: "sync.reset"; reason: "initial" | "reconnect" | "lagged" | "epoch-changed"; missed?: number }
+  | { type: "sync.reset"; reason: "initial" | "reconnect" | "lagged" | "epoch-changed" | "bulk-change"; missed?: number }
 );
 
 export type DownloadDiscoverySource = "serverTcp" | "serverUdp" | "kad" | "sourceExchange" | "searchResult" | "fileLink";
@@ -1101,7 +1101,7 @@ function isDownloadEvent(event: unknown): event is DownloadEvent {
   }
   return event.type === "sync.reset" && (
     event.reason === "initial" || event.reason === "reconnect" ||
-    event.reason === "lagged" || event.reason === "epoch-changed"
+    event.reason === "lagged" || event.reason === "epoch-changed" || event.reason === "bulk-change"
   ) && (event.missed === undefined || (
     typeof event.missed === "number" && Number.isInteger(event.missed) && event.missed >= 0
   ));

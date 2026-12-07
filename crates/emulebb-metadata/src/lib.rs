@@ -175,7 +175,7 @@ pub use peer_store::{
 };
 pub use profile_model::{MetadataCategory, MetadataFriend, MetadataServer};
 pub use profile_ownership::ProfileLeaseGuard;
-pub use profile_store::{FriendWriteTiming, valid_category_name};
+pub use profile_store::{FriendWriteTiming, MetadataCategoryDeletion, valid_category_name};
 pub use schema::{SCHEMA_ID, SCHEMA_SQL, SCHEMA_VERSION};
 pub use search_model::{
     MetadataResolvedSearchMethod, MetadataSearchData, MetadataSearchDownloadSeed,

@@ -57,6 +57,26 @@ fn lag_reset_replaces_old_receiver_before_delivering_newer_events() {
 }
 
 #[test]
+fn bulk_change_reset_uses_one_revision_in_the_current_epoch() {
+    let events = DownloadEvents::default();
+    let mut subscription = events.subscribe(DownloadEventResetReason::Initial, None);
+    let epoch = subscription.reset.epoch().to_owned();
+    events.changed(job(1));
+    events.bulk_changed();
+    events.removed(job(2));
+    let preceding = subscription.receiver.try_recv().unwrap();
+    let reset = subscription.receiver.try_recv().unwrap();
+    let following = subscription.receiver.try_recv().unwrap();
+    assert_eq!(preceding.cursor(), format!("{epoch}:1"));
+    assert_eq!(reset.cursor(), format!("{epoch}:2"));
+    assert_eq!(following.cursor(), format!("{epoch}:3"));
+    assert_eq!(
+        serde_json::to_value(reset).unwrap(),
+        serde_json::json!({"type":"sync.reset","id":2,"epoch":epoch,"reason":"bulk-change"})
+    );
+}
+
+#[test]
 fn sequence_rollover_changes_epoch_and_emits_reset_before_identity_only_change() {
     let events = DownloadEvents::default();
     events.state.lock().unwrap().revision = u64::MAX;

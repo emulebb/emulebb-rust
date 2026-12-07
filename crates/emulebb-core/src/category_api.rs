@@ -90,7 +90,11 @@ impl EmulebbCore {
             .persistence_owner
             .owner(&self.metadata_store, &self.state)?;
         Ok(owner
-            .category(CategoryCommand::Delete { id, sharing })
+            .category(CategoryCommand::Delete {
+                id,
+                sharing,
+                download_events: Arc::clone(&self.download_events),
+            })
             .await??)
     }
 

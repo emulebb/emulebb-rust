@@ -291,7 +291,12 @@ async fn category_removal_publishes_all_prepared_members_and_preserves_old_reade
     let metadata = runtime.metadata.clone();
     tokio::task::spawn_blocking(move || {
         let plan = plan.prepare().unwrap();
-        assert!(metadata.delete_category(category.id, &root).unwrap());
+        assert!(
+            metadata
+                .delete_category(category.id, &root)
+                .unwrap()
+                .deleted
+        );
         plan.publish().unwrap();
     })
     .await

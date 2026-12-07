@@ -103,6 +103,117 @@ async fn create(app: &Router, hash: u8, size: Option<u64>, intent: &str) -> Valu
 }
 
 #[tokio::test]
+async fn category_delete_emits_one_bulk_reset_after_affected_downloads_are_visible() {
+    let app = test_router();
+    for name in ["Assigned", "Empty"] {
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/categories",
+                Some(json!({"name":name}))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    let mut paths = Vec::new();
+    for hash in [0x65, 0x66] {
+        let job = create(&app, hash, Some(16), "stopped").await;
+        let path = format!("/api/v1/downloads/{}", job["id"].as_str().unwrap());
+        assert_eq!(
+            request(&app, "PATCH", &path, Some(json!({"category":"Assigned"})))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, detail) = request(&app, "GET", &path, None).await;
+        assert_eq!(detail["data"]["category"], "Assigned");
+        paths.push(path);
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events")
+                .header("X-API-Key", "secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let decode = |bytes: &[u8]| -> Value {
+        serde_json::from_str(
+            std::str::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let baseline = decode(&frame);
+    let baseline_id = baseline["id"].as_u64().unwrap();
+    assert_eq!(baseline["reason"], "initial");
+    assert_eq!(
+        request(
+            &app,
+            "PATCH",
+            "/api/v1/categories/Assigned",
+            Some(json!({"comment":""}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&app, "DELETE", "/api/v1/categories/Missing", None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "DELETE", "/api/v1/categories/Empty", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, status) = request(&app, "GET", "/api/v1/events/status", None).await;
+    assert_eq!(status["data"]["latestEventId"], baseline_id);
+
+    assert_eq!(
+        request(&app, "DELETE", "/api/v1/categories/Assigned", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decode(&frame),
+        json!({"type":"sync.reset","id":baseline_id + 1,"epoch":baseline["epoch"],"reason":"bulk-change"})
+    );
+    for path in paths {
+        let (status, detail) = request(&app, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(detail["data"]["category"].is_null());
+    }
+    let (_, status) = request(&app, "GET", "/api/v1/events/status", None).await;
+    assert_eq!(status["data"]["latestEventId"], baseline_id + 1);
+}
+
+#[tokio::test]
 async fn creation_uses_durable_ids_and_preserves_active_duplicate_fields() {
     let app = test_router();
     let first = create(&app, 0x31, None, "stopped").await;

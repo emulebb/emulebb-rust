@@ -1459,3 +1459,84 @@ async fn cancelled_queued_category_create_is_committed_and_published_before_drai
     );
     assert_eq!(usage(&owner), (0, 0));
 }
+
+#[tokio::test]
+async fn cancelled_queued_category_delete_publishes_one_bulk_reset_before_drain() {
+    use crate::{DownloadEvent, DownloadEventResetReason};
+    use emulebb_metadata::{DownloadIntent, DownloadJobRequest};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let core =
+        crate::EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+            .unwrap();
+    let category = core
+        .create_category(crate::CategoryCreate {
+            name: "Assigned".into(),
+            temp_dir: crate::NullableStringField::Missing,
+            destination_dir: crate::NullableStringField::Missing,
+            comment: None,
+        })
+        .await
+        .unwrap();
+    let job = core
+        .metadata_store
+        .admit_download_job(&DownloadJobRequest {
+            file_hash: "65".repeat(16),
+            display_name: "Sample.bin".into(),
+            expected_size_bytes: Some(16),
+            category_id: Some(category.id),
+            intent: DownloadIntent::Stopped,
+            piece_size: 16,
+        })
+        .unwrap()
+        .job;
+    let mut events = core.subscribe_download_events(DownloadEventResetReason::Initial, None);
+    let owner = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap();
+    let held = core.state.lock().await;
+    let friend = {
+        let owner = Arc::clone(&owner);
+        tokio::spawn(async move { owner.add("44".repeat(16), "sample".into()).await })
+    };
+    wait_for_slots(&owner, 1).await;
+    let pending = {
+        let core = core.clone();
+        tokio::spawn(async move { core.delete_category(category.id).await })
+    };
+    wait_for_slots(&owner, 2).await;
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    assert!(matches!(
+        events.receiver.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    drop(held);
+    friend.await.unwrap().unwrap();
+    owner.close_and_drain().await.unwrap();
+
+    let job = core
+        .metadata_store
+        .download_job(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.category_id, None);
+    assert!(core.state.lock().await.categories.is_empty());
+    let reset = events.receiver.try_recv().unwrap();
+    assert_eq!(reset.id(), events.reset.id() + 1);
+    assert_eq!(reset.epoch(), events.reset.epoch());
+    assert!(matches!(
+        reset,
+        DownloadEvent::SyncReset {
+            reason: DownloadEventResetReason::BulkChange,
+            missed: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        events.receiver.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    assert_eq!(usage(&owner), (0, 0));
+}
