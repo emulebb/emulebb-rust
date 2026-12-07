@@ -93,7 +93,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 5e54c65ae335eee84f5907d01707c6ff97017694
+          ref: 589132be7372d89ce29b47099159053b23951385
           path: harness
           persist-credentials: false
       - &fedora-tooling-checkout
