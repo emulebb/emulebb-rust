@@ -1,4 +1,4 @@
-//! Durable watcher-loss state and scan admission, independent of filesystem I/O.
+//! Durable root-loss state and scan admission, independent of filesystem I/O.
 
 use std::path::Path;
 
@@ -8,7 +8,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::{MetadataStore, NativePath};
 
 /// Evidence captured before walking a root. The scan must use the same ignore
-/// policy and can only acknowledge losses observed before this watermark.
+/// policy and cannot publish membership after a newer watcher loss or withdrawal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataRootScanWatermark {
     pub(crate) root_id: i64,
@@ -17,6 +17,16 @@ pub struct MetadataRootScanWatermark {
     pub(crate) admission_revision: i64,
     pub(crate) ignore_rules_revision: u64,
 }
+
+/// The scan's filesystem evidence predates a newer root-loss observation.
+#[derive(Debug)]
+pub struct RootScanSuperseded;
+impl std::fmt::Display for RootScanSuperseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("root loss changed during scan")
+    }
+}
+impl std::error::Error for RootScanSuperseded {}
 
 impl MetadataRootScanWatermark {
     pub fn ignore_rules_revision(&self) -> u64 {
@@ -44,7 +54,7 @@ impl MetadataStore {
             .map_err(Into::into)
     }
 
-    /// Capture the root identity, watch loss, scan and admission revisions before walking it.
+    /// Capture the root identity, loss, scan and admission revisions before walking it.
     pub fn shared_root_scan_watermark(&self, root: &Path) -> Result<MetadataRootScanWatermark> {
         let native = NativePath::from(root);
         let conn = self.connection()?;

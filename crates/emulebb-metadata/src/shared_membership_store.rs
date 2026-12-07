@@ -9,7 +9,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{
-    MetadataRootScanWatermark, MetadataStore, NativeFileFingerprint, NativePath, store::unix_s,
+    MetadataRootScanWatermark, MetadataStore, NativeFileFingerprint, NativePath,
+    RootScanSuperseded, store::unix_s,
 };
 
 const LIBRARY_ROOT_SELECT: &str = "SELECT r.id,p.platform,p.native_path,r.watch_enabled,
@@ -79,8 +80,13 @@ fn set_root_accessibility(
     accessible: bool,
     removed_at: i64,
 ) -> Result<bool> {
+    // WHY: a walk can retain matching fingerprints even after the root goes
+    // offline. Fence those snapshots at the same commit that hides memberships.
     let changed = tx.execute(
-        "UPDATE shared_directory_roots SET accessible=?2 WHERE id=?1 AND accessible!=?2",
+        "UPDATE shared_directory_roots SET accessible=?2,
+            watch_loss_revision=CASE WHEN ?2=0 AND watch_loss_revision<9223372036854775807
+                THEN watch_loss_revision+1 ELSE watch_loss_revision END
+         WHERE id=?1 AND accessible!=?2",
         params![root_id, i64::from(accessible)],
     )?;
     let removed = if accessible {
@@ -600,8 +606,8 @@ impl MetadataStore {
     /// scanned local paths with their live fingerprints; a failed or incomplete
     /// scan must never call this. Only safely matched cache entries are admitted.
     /// Input is consumed within the transaction, without collecting a snapshot.
-    /// The watermark must precede the walk. Newer watcher loss keeps the scan
-    /// required flag set even when this membership transaction succeeds.
+    /// The watermark must precede the walk. A newer watcher loss or root
+    /// withdrawal makes the entire snapshot stale.
     pub fn replace_root_memberships<M>(
         &self,
         root: &Path,
@@ -657,20 +663,25 @@ impl MetadataStore {
         // Ignore edits advance this revision while holding the same connection
         // guard. A stale walk must neither admit paths nor retire memberships.
         self.ensure_shared_ignore_rules_revision(watermark.ignore_rules_revision)?;
-        let root_id: i64 = tx.query_row(
-            "SELECT shared_directory_roots.id
+        let (root_id, loss_revision): (i64, i64) = tx.query_row(
+            "SELECT shared_directory_roots.id, shared_directory_roots.watch_loss_revision
              FROM shared_directory_roots
              JOIN local_paths ON local_paths.id = shared_directory_roots.path_id
              WHERE local_paths.platform = ?1 AND local_paths.native_path = ?2
                AND shared_directory_roots.enabled = 1
                AND shared_directory_roots.deleted_at_s IS NULL",
             params![NativePath::platform(), native_root.storage_bytes()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         ensure!(
             root_id == watermark.root_id,
             "root was replaced during scan"
         );
+        ensure!(
+            loss_revision == watermark.watch_loss_revision,
+            RootScanSuperseded
+        );
+        ensure!(loss_revision < i64::MAX, "root loss revision exhausted");
         let catalog_revision = if watched_recovery {
             let current = crate::library_scan_store::watched_root_recovery_watermark_on_connection(
                 &tx,
@@ -680,8 +691,7 @@ impl MetadataStore {
             )?;
             // A point admission does not complete a scan or acknowledge watcher loss.
             ensure!(
-                current.watch_loss_revision == watermark.watch_loss_revision
-                    && current.scan_revision == watermark.scan_revision,
+                current.scan_revision == watermark.scan_revision,
                 "watch recovery changed during scan"
             );
             Some(tx.query_row(
@@ -805,20 +815,12 @@ impl MetadataStore {
             elapsed_ms = started.elapsed().as_millis(),
             "root admission"
         );
-        // WHY: clear only losses covered by this walk, atomically with its
-        // memberships. At counter exhaustion keep the flag sticky, so a later
-        // loss can never compare equal to an earlier captured watermark.
+        // The same transaction checked the loss cut before writing any members.
         tx.execute(
-            "UPDATE shared_directory_roots SET accessible = 1, last_scanned_at_s = ?2, scan_revision=scan_revision+1,
-             scan_required=CASE WHEN id=?3 AND watch_loss_revision=?4
-                AND watch_loss_revision<9223372036854775807 THEN 0 ELSE scan_required END
-             WHERE id = ?1",
-            params![
-                root_id,
-                now,
-                watermark.root_id,
-                watermark.watch_loss_revision
-            ],
+            "UPDATE shared_directory_roots SET accessible=1, last_scanned_at_s=?2,
+                scan_revision=scan_revision+1, scan_required=0
+             WHERE id=?1",
+            params![root_id, now],
         )?;
         let changed_hashes = match catalog_revision {
             Some(before) => {

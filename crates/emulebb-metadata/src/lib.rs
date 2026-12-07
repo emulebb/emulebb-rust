@@ -129,7 +129,7 @@ mod schema_validation;
 mod search_model;
 mod search_store;
 mod shared_membership_store;
-pub use library_scan_store::MetadataRootScanWatermark;
+pub use library_scan_store::{MetadataRootScanWatermark, RootScanSuperseded};
 mod snapshot;
 mod sql_value;
 mod store;

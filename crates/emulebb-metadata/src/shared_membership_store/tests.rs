@@ -46,6 +46,77 @@ fn failed_root_scan_respects_newer_completion_and_ignore_generation() {
 }
 
 #[test]
+fn withdrawn_root_rejects_stale_cached_memberships_until_a_fresh_scan() {
+    let store = MetadataStore::in_memory().unwrap();
+    let root = std::env::temp_dir().join("emulebb-withdrawn-root");
+    let file = root.join("sample.bin");
+    let id = store
+        .create_library_root(&root, true, true)
+        .unwrap()
+        .unwrap()
+        .id;
+    let hash = "00112233445566778899aabbccddeeff";
+    store.connection().unwrap().execute(
+        "INSERT INTO known_files(ed2k_hash,size_bytes,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
+         VALUES(?1,32,'sample.bin',1,1,1)",
+        params![crate::store::decode_fixed_hex(hash, 16, "ED2K hash").unwrap()],
+    ).unwrap();
+    let fingerprint = NativeFileFingerprint {
+        identity: NativeFileIdentity::Unix {
+            device_id: 7,
+            inode_number: 11,
+        },
+        size_bytes: 32,
+        modified: NativeFileTimestamp::new(1_700_000_000, 1).unwrap(),
+        changed: Some(NativeFileTimestamp::new(1_700_000_001, 2).unwrap()),
+    };
+    store
+        .upsert_local_file_instance(
+            &file,
+            hash,
+            &fingerprint,
+            crate::NativeFileIdentityEvidence::new(fingerprint.identity, None).unwrap(),
+        )
+        .unwrap();
+    let member = [(file.clone(), PathBuf::from("sample.bin"), fingerprint)];
+    let initial = store.shared_root_scan_watermark(&root).unwrap();
+    store
+        .replace_root_memberships(&root, &initial, &member)
+        .unwrap();
+    assert_eq!(store.active_shared_content_count().unwrap(), 1);
+
+    // A walk may start after the watcher flagged loss and still predate the
+    // availability monitor's independent withdrawal.
+    assert!(store.mark_library_root_scan_required(id).unwrap());
+    let stale = store.shared_root_scan_watermark(&root).unwrap();
+    assert!(store.set_shared_root_accessible(&root, false).unwrap());
+    let withdrawn = store.shared_root_scan_watermark(&root).unwrap();
+    assert_eq!(withdrawn.watch_loss_revision, stale.watch_loss_revision + 1);
+    assert_eq!(withdrawn.scan_revision, stale.scan_revision);
+    assert!(!store.set_shared_root_accessible(&root, false).unwrap());
+    assert_eq!(store.shared_root_scan_watermark(&root).unwrap(), withdrawn);
+
+    let commit = || store.replace_root_memberships(&root, &stale, &member);
+    assert!(commit().unwrap_err().is::<RootScanSuperseded>());
+    assert!(!store.library_root(id).unwrap().unwrap().accessible);
+    assert_eq!(store.active_shared_content_count().unwrap(), 0);
+    assert!(store.local_file_instance(&file).unwrap().is_some());
+    assert!(store.library_root(id).unwrap().unwrap().scan_required);
+
+    // A later accessibility observation also cannot revive the pre-loss walk.
+    assert!(store.set_shared_root_accessible(&root, true).unwrap());
+    assert!(commit().unwrap_err().is::<RootScanSuperseded>());
+    assert_eq!(store.active_shared_content_count().unwrap(), 0);
+    store
+        .replace_root_memberships(&root, &withdrawn, &member)
+        .unwrap();
+    assert_eq!(store.active_shared_content_count().unwrap(), 1);
+    let restored = store.library_root(id).unwrap().unwrap();
+    assert!(restored.accessible);
+    assert!(!restored.scan_required);
+}
+
+#[test]
 fn overlapping_roots_withdraw_independently_and_keep_hash_cache() {
     let mut store = MetadataStore::in_memory().unwrap();
     let root = std::env::temp_dir().join("emulebb-membership-root");

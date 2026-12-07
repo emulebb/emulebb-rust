@@ -162,7 +162,7 @@ fn watched_root_recovery_keeps_loss_pending_after_an_ignore_rule_edit() {
 }
 
 #[test]
-fn a_scan_cannot_acknowledge_losses_that_arrive_after_its_watermark() {
+fn a_scan_cannot_commit_after_losses_that_arrive_after_its_watermark() {
     let store = MetadataStore::in_memory().unwrap();
     let path = std::env::temp_dir().join("scan-loss-watermark");
     let root = store
@@ -173,10 +173,18 @@ fn a_scan_cannot_acknowledge_losses_that_arrive_after_its_watermark() {
     assert_eq!(loss_state(&store, root.id), (false, 0));
     assert!(store.mark_library_root_scan_required(root.id).unwrap());
     let first_loss = store.shared_root_scan_watermark(&path).unwrap();
-    finish(&store, &path, &initial).unwrap();
+    assert!(
+        finish(&store, &path, &initial)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
     assert_eq!(loss_state(&store, root.id), (true, 1));
     assert!(store.mark_library_root_scan_required(root.id).unwrap());
-    finish(&store, &path, &first_loss).unwrap();
+    assert!(
+        finish(&store, &path, &first_loss)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
     assert_eq!(loss_state(&store, root.id), (true, 2));
     let current = store.shared_root_scan_watermark(&path).unwrap();
     finish(&store, &path, &current).unwrap();
@@ -273,8 +281,18 @@ fn exhausted_loss_revisions_stay_required_without_overflow_or_false_acknowledgem
     store.mark_library_root_scan_required(root.id).unwrap();
     let watermark = store.shared_root_scan_watermark(&path).unwrap();
     store.mark_library_root_scan_required(root.id).unwrap();
-    finish(&store, &path, &watermark).unwrap();
+    assert!(
+        finish(&store, &path, &watermark)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
+    let latest = store.shared_root_scan_watermark(&path).unwrap();
+    assert!(finish(&store, &path, &latest).is_err());
     assert_eq!(loss_state(&store, root.id), (true, i64::MAX));
+    assert_eq!(
+        store.shared_root_scan_completion(&path).unwrap(),
+        Some((root.id, 0))
+    );
 }
 
 #[test]

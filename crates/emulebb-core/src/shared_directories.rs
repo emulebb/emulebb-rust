@@ -10,7 +10,7 @@ use emulebb_ed2k::long_path::{long_path, normal_path_display};
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{
     MetadataRootScanWatermark, MetadataSharedDirectoryRoot, MetadataStore, NativeFileFingerprint,
-    NativePath, SharedIgnorePolicyChanged,
+    NativePath, RootScanSuperseded, SharedIgnorePolicyChanged,
 };
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
@@ -1240,7 +1240,7 @@ async fn persist_scanned_roots(
         let normalized_root = long_path(&root);
         let metadata = core.metadata_store.clone();
         let root_mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let _root_mutation = root_mutation;
             let members = files.into_iter().filter_map(|file| {
                 let fingerprint = file.source_fingerprint?;
@@ -1249,7 +1249,13 @@ async fn persist_scanned_roots(
             });
             metadata.replace_root_memberships(&root, &watermark, members)
         })
-        .await??;
+        .await?;
+        // The loss owner schedules recovery when the root is ready again.
+        // Finish the other roots and publish their committed catalog normally.
+        match result {
+            Err(error) if error.is::<RootScanSuperseded>() => continue,
+            result => result?,
+        }
     }
     Ok(())
 }
