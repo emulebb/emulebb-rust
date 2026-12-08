@@ -48,11 +48,27 @@ def prepare_webui_workspace(name: str, env: Mapping[str, str] | None = None) -> 
     output_root = require_path_env(process_env, "EMULEBB_WORKSPACE_OUTPUT_ROOT")
     assert_contains_checkout(workspace_root)
     assert_outside_workspace(output_root, workspace_root, "EMULEBB_WORKSPACE_OUTPUT_ROOT")
+    return _stage_webui_workspace(name, output_root, process_env)
 
+
+def prepare_webui_workspace_at(
+    name: str, output_root: Path, env: Mapping[str, str] | None = None,
+) -> WebUiWorkspace:
+    """Stage the same WebUI source for a build with an explicit external output root."""
+    process_env = npm_child_environment(os.environ if env is None else env)
+    output_root = output_root.resolve()
+    assert_paths_do_not_overlap(output_root, (ROOT,), "WebUI output root")
+    if process_env.get("EMULEBB_WORKSPACE_ROOT"):
+        workspace_root = require_path_env(process_env, "EMULEBB_WORKSPACE_ROOT")
+        assert_paths_do_not_overlap(output_root, (workspace_root,), "WebUI output root")
+    return _stage_webui_workspace(name, output_root, process_env)
+
+
+def _stage_webui_workspace(name: str, output_root: Path, process_env: dict[str, str]) -> WebUiWorkspace:
     parent = output_root / "builds" / "rust"
     source_root = parent / f"{name}-source"
     source = source_root / "webui"
-    dist = webui_dist_path(name, process_env)
+    dist = require_output_path(parent / f"{name}-dist", output_root, "WebUI dist")
     require_output_path(source_root, output_root, "WebUI source")
     remove_directory(source_root)
     remove_directory(dist)

@@ -205,6 +205,35 @@ class TestWebUiWorkspace(unittest.TestCase):
                 WEBUI_WORKSPACE.ROOT = original_root
                 WEBUI_WORKSPACE.WEBUI_ROOT = original_webui_root
 
+    def test_explicit_output_stages_the_same_source_and_settings_without_workspace_variables(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir).resolve()
+            managed = root / "workspace"
+            source = managed / "repo"
+            webui = source / "webui"
+            webui.mkdir(parents=True)
+            (webui / "package-lock.json").write_text("{}\n", encoding="utf-8")
+            fixture = source / WEBUI_WORKSPACE.SETTINGS_FIXTURE
+            fixture.parent.mkdir(parents=True)
+            fixture.write_text("{}\n", encoding="utf-8")
+            inherited = {"npm_config_call": "outer", "OTHER": "retained"}
+            with patch.object(WEBUI_WORKSPACE, "ROOT", source), patch.object(WEBUI_WORKSPACE, "WEBUI_ROOT", webui):
+                selected = WEBUI_WORKSPACE.prepare_webui_workspace_at("webui-build", root / "output", inherited)
+                with self.assertRaisesRegex(SystemExit, "overlaps WebUI working path"):
+                    WEBUI_WORKSPACE.prepare_webui_workspace_at("webui-build", source / "in-tree", inherited)
+                with self.assertRaisesRegex(SystemExit, "overlaps WebUI working path"):
+                    WEBUI_WORKSPACE.prepare_webui_workspace_at("webui-build", root, inherited)
+                with self.assertRaisesRegex(SystemExit, "overlaps WebUI working path"):
+                    WEBUI_WORKSPACE.prepare_webui_workspace_at(
+                        "webui-build", managed / "sibling-repo",
+                        {**inherited, "EMULEBB_WORKSPACE_ROOT": str(managed)},
+                    )
+            self.assertEqual((selected.source / "package-lock.json").read_bytes(), (webui / "package-lock.json").read_bytes())
+            self.assertEqual((selected.source.parent / WEBUI_WORKSPACE.SETTINGS_FIXTURE).read_bytes(), fixture.read_bytes())
+            self.assertEqual(selected.env["OTHER"], "retained")
+            self.assertNotIn("npm_config_call", selected.env)
+            self.assertEqual(inherited, {"npm_config_call": "outer", "OTHER": "retained"})
+
     def test_stage_destination_must_be_below_output_root(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_root = Path(temp_dir)
