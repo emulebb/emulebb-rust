@@ -80,7 +80,7 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 4850915f220a3692a513cdf6ef2b72aaa6d9067a
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:2d29269511fe2be0665a0b4c6b94ae4891334c063198e7c5e0f2ca8995dc764d
-  EMULEBB_BUILD_TESTS_REF: d2703e5657af20e2647ed977ddc499a7b66fb72a
+  EMULEBB_BUILD_TESTS_REF: 2fc08c88bf164da255a1e3fb6452d58c60882059
   EMULEBB_TOOLING_REF: 0d887ed255f9e1e6f131ec71374b501d247185b4
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: 4850915f220a3692a513cdf6ef2b72aaa6d9067a
@@ -1612,13 +1612,13 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions) }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@341b4c4d39b5211bfa2a0377ff8ad73b9177eac9
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@6e97e19c1f59a08925f57c11937cf1c2121ac36f
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 341b4c4d39b5211bfa2a0377ff8ad73b9177eac9
+      builder_ref: 6e97e19c1f59a08925f57c11937cf1c2121ac36f
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1634,7 +1634,7 @@ jobs:
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
       builder_ref: 4850915f220a3692a513cdf6ef2b72aaa6d9067a
-      harness_ref: d2703e5657af20e2647ed977ddc499a7b66fb72a
+      harness_ref: 2fc08c88bf164da255a1e3fb6452d58c60882059
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1651,7 +1651,7 @@ jobs:
       distribution: compose
       release_version: ${{ needs.prepare.outputs.release_version }}
       builder_ref: 4850915f220a3692a513cdf6ef2b72aaa6d9067a
-      harness_ref: d2703e5657af20e2647ed977ddc499a7b66fb72a
+      harness_ref: 2fc08c88bf164da255a1e3fb6452d58c60882059
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1668,7 +1668,7 @@ jobs:
       distribution: gluetun
       release_version: ${{ needs.prepare.outputs.release_version }}
       builder_ref: 4850915f220a3692a513cdf6ef2b72aaa6d9067a
-      harness_ref: d2703e5657af20e2647ed977ddc499a7b66fb72a
+      harness_ref: 2fc08c88bf164da255a1e3fb6452d58c60882059
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1684,7 +1684,7 @@ jobs:
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
       builder_ref: 4850915f220a3692a513cdf6ef2b72aaa6d9067a
-      harness_ref: d2703e5657af20e2647ed977ddc499a7b66fb72a
+      harness_ref: 2fc08c88bf164da255a1e3fb6452d58c60882059
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
