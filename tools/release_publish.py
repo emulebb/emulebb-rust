@@ -407,6 +407,8 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         "openwrt": (("OpenWrt x86_64 · guest smoke", stem + "linux-x86_64-openwrt.apk"),),
         "openwrt-arm64": (("OpenWrt aarch64 · guest smoke", stem + "linux-aarch64-openwrt.apk"),),
         "windows-x86": (("Windows 10 32-bit (x86) · native guest smoke", stem + "windows-x86.zip"),),
+        "gnu-s390x": (("IBM Z (s390x) · GNU/Linux portable archive · native guest lifecycle", stem + "linux-s390x-gnu.tar.zst"),),
+        "gnu-loong64": (("LoongArch64 · GNU/Linux portable archive · native guest lifecycle", stem + "linux-loong64-gnu.tar.zst"),),
         "scoop": (("Windows · Scoop · x64 and ARM64 clean install and lifecycle smoke", stem + "scoop.json"),),
     }
     for lane, downloads in optional_downloads.items():

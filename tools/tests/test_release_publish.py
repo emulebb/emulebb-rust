@@ -589,6 +589,8 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             "gluetun": ("gluetun-compose.zip",), "openwrt": ("linux-x86_64-openwrt.apk",),
             "openwrt-arm64": ("linux-aarch64-openwrt.apk",), "scoop": ("scoop.json",),
             "windows-x86": ("windows-x86.zip",),
+            "gnu-s390x": ("linux-s390x-gnu.tar.zst",),
+            "gnu-loong64": ("linux-loong64-gnu.tar.zst",),
         }
         suffixes = tuple(name for names in packages.values() for name in names)
         data = self.inventory(suffixes)
@@ -601,6 +603,8 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 self.assertEqual(sum(f"/emulebb-rust-v{self.version}-{suffix})" in row for row in rows), 1)
         self.assertIn("Windows 10 32-bit (x86) · native guest smoke", downloads)
+        self.assertIn("IBM Z (s390x) · GNU/Linux portable archive", downloads)
+        self.assertIn("LoongArch64 · GNU/Linux portable archive", downloads)
         self.assertIn("Docker Compose with Gluetun · amd64 and arm64 tunnel smoke", downloads)
 
     def test_nightly_omits_windows_x86_and_gluetun_until_their_proofs_are_admitted(self) -> None:
@@ -609,7 +613,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
         self.assertNotIn("Windows 10 32-bit", rendered)
         self.assertNotIn("Gluetun", rendered)
-        for lane in ("windows-x86", "gluetun"):
+        for lane in ("windows-x86", "gnu-s390x", "gnu-loong64", "gluetun"):
             with self.subTest(lane=lane):
                 data["optionalDistributions"] = {lane: {}}
                 with self.assertRaisesRegex(RuntimeError, "missing its download"):
