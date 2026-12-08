@@ -160,6 +160,7 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(guest["runs-on"], {"group": "rust-release-x86", "labels": ["self-hosted", "windows", "x64"]})
         self.assertEqual(set(guest["needs"]), {"prepare", "verify-source", "optional-windows-x86-package"})
         self.assertEqual(guest["permissions"], {"actions": "read", "contents": "read"})
+        self.assertEqual(guest["steps"][0]["with"]["ref"], "${{ github.sha }}")
         for guard in (
             "inputs.require_phase3_ports", "inputs.publish", "inputs.channel == 'nightly'",
             "github.event_name == 'workflow_dispatch'", "github.ref == 'refs/heads/main'",
