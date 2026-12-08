@@ -23,7 +23,7 @@ on:
         type: boolean
         default: false
       require_phase3_ports:
-        description: "Require Arch Linux ARM64, Windows 10 x86, IBM Z and LoongArch64 in the Nightly"
+        description: "Require Arch Linux ARM64, Windows 10 x86 and IBM Z in the Nightly"
         type: boolean
         default: false
       loongarch_iso_sha256:
@@ -111,7 +111,7 @@ jobs:
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF_TYPE" = branch
           test "$CONFLICTING_MODE" = false
-      - name: Validate the four-port publication or unpublished GNU rehearsal
+      - name: Validate the three-port publication or unpublished LoongArch64 rehearsal
         if: ${{ inputs.require_phase3_ports || inputs.loongarch_iso_sha256 || inputs.loongarch_checksums_sha256 }}
         env:
           PUBLISH_PORTS: ${{ inputs.require_phase3_ports && inputs.publish && !inputs.rehearse_optional_distributions && !inputs.android_api28_candidate }}
@@ -123,11 +123,13 @@ jobs:
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           if [[ "$PUBLISH_PORTS" == true ]]; then
             test "$GITHUB_REF" = refs/heads/main
+            test -z "$ISO_SHA256"
+            test -z "$CHECKSUMS_SHA256"
           else
             test "$REHEARSE_GNU" = true
             test "$GITHUB_REF_TYPE" = branch
+            [[ "$ISO_SHA256" =~ ^[0-9a-f]{64}$ && "$CHECKSUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]
           fi
-          [[ "$ISO_SHA256" =~ ^[0-9a-f]{64}$ && "$CHECKSUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]
       - name: Require main for Nightly publication
         if: ${{ github.event_name == 'schedule' || inputs.publish }}
         run: |
