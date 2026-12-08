@@ -855,7 +855,7 @@ async fn materialize_completed_payload_isolated_from_piece_store() {
 }
 
 #[tokio::test]
-async fn staged_attempt_is_installed_and_committed_after_interruption() {
+async fn staged_attempt_is_installed_after_selected_execution_retires() {
     let root = unique_test_dir("ed2k-deliver-recover-staged");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let hash = ingest_completed(&runtime, &root, "Recovered.Staged.mkv").await;
@@ -879,9 +879,17 @@ async fn staged_attempt_is_installed_and_committed_after_interruption() {
             .is_some()
     );
 
+    let successor = runtime
+        .release_download_job_execution(hash.token)
+        .await
+        .unwrap()
+        .expect("retirement fences the selected execution");
+    assert_ne!(successor, hash.token);
+    assert!(runtime.transfer_dir_path(successor.job_id).is_err());
+
     assert_eq!(
         runtime
-            .materialize_completed_payload(hash.token, &incoming)
+            .materialize_completed_payload(successor, &incoming)
             .await
             .unwrap(),
         Ed2kDeliveryOutcome::AlreadyDelivered(target_path.clone())
@@ -897,12 +905,14 @@ async fn staged_attempt_is_installed_and_committed_after_interruption() {
     );
     assert_eq!(
         runtime
-            .manifest(hash.token)
+            .manifest(successor)
             .await
             .unwrap()
             .delivery_ownership,
         Ed2kDeliveryOwnership::Owned
     );
+    assert!(runtime.transfer_dir_path(successor.job_id).is_err());
+    assert_eq!(fs::read_dir(&incoming).unwrap().count(), 1);
 }
 
 #[tokio::test]
