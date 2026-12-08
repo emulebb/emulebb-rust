@@ -33,25 +33,31 @@ channel. Prebuilt packages need no Rust toolchain.
 
 ## Downloads and platforms
 
-Run eMuleBB on a desktop, a Linux server or NAS, or an Android phone or TV.
-The [Nightly release notes](https://github.com/emulebb/emulebb-rust/releases)
-list download links by platform and CPU. Check your asset against the
-release's `SHA256SUMS` before installing.
+Run the same eD2K/Kad daemon on a desktop, Linux server, Raspberry Pi, NAS,
+Android phone or TV. The [Nightly release notes](https://github.com/emulebb/emulebb-rust/releases)
+list the packages included in each build by platform and CPU. Check your
+download against the release's `SHA256SUMS` before installing.
 
 | Where you run it | CPU | What to download |
 | --- | --- | --- |
-| **Windows** | x64, ARM64 | Portable ZIP or Scoop manifest |
-| **Windows 10 (32-bit)** | x86 | Portable ZIP when the Nightly release notes list a qualified x86 build |
-| **Debian and Ubuntu** | x86_64, ARM64 | DEB or AppImage |
-| **Portable Linux** | x86_64, ARM64 | Static musl tar/zstd archive |
+| **Windows (64-bit)** | x64, ARM64 | Portable ZIP or Scoop manifest |
+| **Debian and Ubuntu** | x86_64, ARM64 | DEB and AppImage builds for both CPUs |
+| **Portable Linux** | x86_64, ARM64 | Standalone static musl archive (`.tar.zst`) |
 | **Fedora** | x86_64, ARM64 | RPM |
-| **Arch Linux** | x86_64 | Pacman package |
+| **Arch Linux** | x86_64 | Pacman package (`.pkg.tar.zst`) |
 | **Alpine Linux** | x86_64, ARM64 | Alpine APK package and matching signing key |
-| **OpenWrt** | x86_64, ARM64 | OpenWrt APK for the corresponding firmware target |
+| **OpenWrt routers** | x86_64, ARM64 | OpenWrt APK for `x86/64` or `armsr/armv8` firmware |
 | **macOS** | Intel, Apple Silicon | Thin DMG for either CPU, or one Universal2 DMG |
-| **Android phones, Android TV, and Fire OS** | ARMv7, ARM64, x86_64 | One signed universal APK for Android 9 and newer (API level 28+), including compatible NVIDIA SHIELD and Fire TV devices |
+| **Android phones, Android TV, and compatible Fire TV** | ARMv7, ARM64, x86_64 | One signed universal APK for Android 9 and newer, including compatible NVIDIA SHIELD and Fire OS devices |
 | **Android command line** | ARM64, x86_64 | Native shell tar/zstd archive |
-| **Docker and generic NAS** | Linux amd64, arm64 | OCI image or Docker Compose bundle listed in the Nightly release notes |
+| **Docker on Linux** | amd64, arm64 | Debian 13 or Alpine OCI image on GitHub Container Registry |
+| **Docker Compose on Linux** | amd64, arm64 | Plain Compose bundle pinned to the Debian image |
+| **Generic NAS with Docker Compose** | amd64, arm64 | NAS Compose bundle pinned to the Alpine image |
+
+**Windows 10 32-bit and Arch Linux ARM.** Follow
+[distribution qualification](https://emulebb.org/emulebb-tooling/products/emulebb-rust/active/items/RUST-FEAT-157/)
+for the Windows x86 ZIP and Arch Linux ARM64 package. Check the Nightly release
+table for their download links as builds qualify.
 
 **Install and run.** Follow the
 [platform guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/)
@@ -62,16 +68,14 @@ service after installation or reboot.
 **Choose by evidence.** The Android APK passed on x86_64 emulators across
 API 28–37. The release notes identify qualification for each asset, including
 guest smoke tests and the Android shell archives' compile and ELF checks.
-[Android, SHIELD and Fire OS tracking](https://github.com/emulebb/emulebb-rust/issues/226)
+[Android, NVIDIA SHIELD and Fire TV device compatibility](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#android-9-and-tv)
 
 **Run in a container.** Pull
 [ghcr.io/emulebb/emulebb-rust](https://github.com/emulebb/emulebb-rust/pkgs/container/emulebb-rust)
 using an immutable digest or choose a published version tag. Check the Nightly
-release notes for the base image behind `nightly`. When Debian becomes the
-default, the moving aliases will be `nightly` and `nightly-debian` for Debian
-and `nightly-alpine` for Alpine. Published Ubuntu version tags and the last
-`nightly-ubuntu` image will remain available. The NAS bundle uses Docker Compose
-on Linux amd64 or arm64.
+release notes for the exact image digests. The `nightly` and `nightly-debian`
+tags use Debian 13. Use `nightly-alpine` for Alpine. For routed VPN setups, check
+the release table for the Gluetun Compose bundle.
 [Direct and Gluetun Compose setup](packaging/docker/SETUP.md)
 
 ## What you can do
