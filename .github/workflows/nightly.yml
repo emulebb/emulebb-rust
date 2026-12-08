@@ -22,6 +22,10 @@ on:
         description: "Qualify optional distributions on an unpublished Nightly run"
         type: boolean
         default: false
+      require_phase3_ports:
+        description: "Require Arch Linux ARM64 and Windows 10 x86 in the published Nightly"
+        type: boolean
+        default: false
       fedora_retained_diagnostic:
         description: "Replay the original 66932609 GNU payloads in Fedora 45 without publication"
         type: boolean
@@ -99,6 +103,14 @@ jobs:
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF_TYPE" = branch
           test "$CONFLICTING_MODE" = false
+      - name: Require a manual main publication for the two new packages
+        if: ${{ inputs.require_phase3_ports }}
+        env:
+          VALID_REQUEST: ${{ inputs.publish && !inputs.rehearse_optional_distributions && !inputs.android_api28_candidate }}
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+          test "$VALID_REQUEST" = true
       - name: Require main for Nightly publication
         if: ${{ github.event_name == 'schedule' || inputs.publish }}
         run: |
@@ -171,6 +183,7 @@ jobs:
       channel: nightly
       publish: ${{ github.event_name == 'schedule' || inputs.publish }}
       rehearse_optional_distributions: ${{ inputs.rehearse_optional_distributions || false }}
+      require_phase3_ports: ${{ inputs.require_phase3_ports || false }}
     secrets: inherit
 
   android-api28-candidate:

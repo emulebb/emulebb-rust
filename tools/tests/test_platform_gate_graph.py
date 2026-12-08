@@ -118,6 +118,7 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(set(seal["needs"]), {
             "prepare", "assemble-candidate", "optional-distributions", "optional-fedora",
             "optional-nas", "optional-compose", "optional-scoop", "gluetun-controlled",
+            "windows-x86-guest",
         })
         for name in ("optional-nas", "optional-compose", "optional-scoop", "gluetun-controlled"):
             job = release[name]
@@ -155,6 +156,27 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertRegex(x86["env"]["EMULEBB_BUILD_REF"], r"^[0-9a-f]{40}$")
         self.assertEqual(x86["steps"], release["native-package"]["steps"])
         self.assertNotIn("optional-windows-x86-package", seal["needs"])
+        guest = release["windows-x86-guest"]
+        self.assertEqual(guest["runs-on"], {"group": "rust-release-x86", "labels": ["self-hosted", "windows", "x64"]})
+        self.assertEqual(set(guest["needs"]), {"prepare", "verify-source", "optional-windows-x86-package"})
+        self.assertEqual(guest["permissions"], {"actions": "read", "contents": "read"})
+        for guard in (
+            "inputs.require_phase3_ports", "inputs.publish", "inputs.channel == 'nightly'",
+            "github.event_name == 'workflow_dispatch'", "github.ref == 'refs/heads/main'",
+            "needs.prepare.outputs.source_sha == github.sha",
+        ):
+            self.assertIn(guard, guest["if"])
+        steps = {step["name"]: (index, step) for index, step in enumerate(seal["steps"])}
+        stage, stage_step = steps["Bind the Windows x86 guest receipt to the production ZIP"]
+        admit, _ = steps["Admit exact passing packages before sealing the release"]
+        require, require_step = steps["Require both new platform receipts in the final candidate"]
+        retain, _ = steps["Retain the exact public release candidate"]
+        self.assertLess(stage, admit)
+        self.assertLess(admit, require)
+        self.assertLess(require, retain)
+        self.assertEqual(stage_step["if"], require_step["if"])
+        for distribution in ("arch-arm", "windows-x86"):
+            self.assertIn(f'has("{distribution}")', require_step["run"])
         for name in ("optional-macos-package", "optional-macos-smoke"):
             self.assertIn("platform_profile == 'windows-linux'", release[name]["if"])
             self.assertEqual({row["os"] for row in release[name]["strategy"]["matrix"]["include"]}, {"macos"})
