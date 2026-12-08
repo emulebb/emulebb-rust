@@ -169,15 +169,14 @@ class TestPlatformGraph(unittest.TestCase):
         steps = {step["name"]: (index, step) for index, step in enumerate(seal["steps"])}
         stage, stage_step = steps["Bind the Windows x86 guest receipt to the production ZIP"]
         admit, _ = steps["Admit exact passing packages before sealing the release"]
-        require, require_step = steps["Require all three new platform receipts in the final candidate"]
+        require, require_step = steps["Require all four new platform receipts in the final candidate"]
         retain, _ = steps["Retain the exact public release candidate"]
         self.assertLess(stage, admit)
         self.assertLess(admit, require)
         self.assertLess(require, retain)
         self.assertEqual(stage_step["if"], require_step["if"])
-        for distribution in ("arch-arm", "windows-x86", "gnu-s390x"):
+        for distribution in ("arch-arm", "windows-x86", "gnu-s390x", "gnu-loong64"):
             self.assertIn(f'has("{distribution}")', require_step["run"])
-        self.assertNotIn('has("gnu-loong64")', require_step["run"])
         for job_name, label in (("ibm-z-guest", "IBM Z"), ("loongarch-guest", "LoongArch64")):
             job = release[job_name]
             self.assertEqual(job["needs"], ["prepare", "verify-source"])
@@ -185,11 +184,10 @@ class TestPlatformGraph(unittest.TestCase):
             for guard in ("!inputs.publish && inputs.rehearse_optional_distributions",
                           "needs.prepare.outputs.source_sha == github.sha"):
                 self.assertIn(guard, job["if"])
+            self.assertIn("inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main'", job["if"])
             if job_name == "ibm-z-guest":
-                self.assertIn("inputs.require_phase3_ports && inputs.publish", job["if"])
                 self.assertNotIn("loongarch_iso_sha256", job["if"])
             else:
-                self.assertNotIn("inputs.require_phase3_ports", job["if"])
                 self.assertIn("inputs.loongarch_iso_sha256 != ''", job["if"])
                 self.assertIn("inputs.loongarch_checksums_sha256 != ''", job["if"])
             self.assertRegex(job["with"]["builder_sha"], r"^[0-9a-f]{40}$")
@@ -200,6 +198,7 @@ class TestPlatformGraph(unittest.TestCase):
                 index, step = steps[name]
                 self.assertEqual(step["with"]["artifact-ids"], "${{ needs." + job_name + ".outputs." + output + " }}")
                 self.assertLess(index, admit)
+                self.assertIn("inputs.require_phase3_ports", step["if"])
                 self.assertEqual("loongarch_iso_sha256" in step["if"], job_name == "loongarch-guest")
         bind, bind_step = steps["Bind the requested GNU guest receipts to the exact candidate archives"]
         self.assertLess(bind, admit)
@@ -211,6 +210,9 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(release["loongarch-guest"]["with"]["iso_sha256"], "${{ inputs.loongarch_iso_sha256 }}")
         self.assertEqual(release["loongarch-guest"]["with"]["checksums_sha256"],
                          "${{ inputs.loongarch_checksums_sha256 }}")
+        for field in ("run_id", "artifact_id", "artifact_digest"):
+            self.assertEqual(release["loongarch-guest"]["with"][f"media_{field}"],
+                             "${{ inputs.loongarch_media_" + field + " }}")
         for name in ("optional-macos-package", "optional-macos-smoke"):
             self.assertIn("platform_profile == 'windows-linux'", release[name]["if"])
             self.assertEqual({row["os"] for row in release[name]["strategy"]["matrix"]["include"]}, {"macos"})
@@ -262,6 +264,34 @@ class TestPlatformGraph(unittest.TestCase):
         for name in ("build-macos", "build-android"):
             self.assertIn("preflight", optional["jobs"][name]["needs"])
             self.assertIn("needs.preflight.result == 'success'", optional["jobs"][name]["if"])
+
+    @unittest.skipUnless(BASH, "Media input validation requires Bash")
+    def test_expanded_nightly_requires_retained_media_before_packaging(self):
+        step = next(step for step in jobs("nightly.yml")["prepare"]["steps"]
+                    if step["name"].startswith("Validate LoongArch64 media"))
+        signed_media = {"ISO_SHA256": "a" * 64, "CHECKSUMS_SHA256": "b" * 64}
+        retained = {"MEDIA_RUN_ID": "123", "MEDIA_ARTIFACT_ID": "456", "MEDIA_ARTIFACT_DIGEST": "c" * 64}
+        publication = {"PUBLISH_PORTS": "true", "REHEARSE_GNU": "false",
+                       "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+                       "GITHUB_REF_TYPE": "branch"}
+        rehearsal = {**publication, "PUBLISH_PORTS": "false", "REHEARSE_GNU": "true",
+                     "GITHUB_REF": "refs/heads/feature"}
+
+        def execute(values):
+            env = {**os.environ, **dict.fromkeys(step["env"], ""), **values}
+            return subprocess.run([BASH, "-c", step["run"]], env=env, capture_output=True,
+                                  text=True, timeout=5).returncode
+
+        self.assertEqual(execute({**publication, **signed_media, **retained}), 0)
+        self.assertEqual(execute({**rehearsal, **signed_media, **retained}), 0)
+        self.assertEqual(execute({**rehearsal, **signed_media}), 0)
+        self.assertNotEqual(execute({**publication, **signed_media}), 0)
+        self.assertNotEqual(execute({**publication, **signed_media, **retained,
+                                     "GITHUB_REF": rehearsal["GITHUB_REF"]}), 0)
+        for field in signed_media | retained:
+            with self.subTest(field=field):
+                self.assertNotEqual(execute({**rehearsal, **signed_media, **retained, field: ""}), 0)
+                self.assertNotEqual(execute({**publication, **signed_media, **retained, field: "invalid"}), 0)
 
     def test_reduced_profile_publication_is_rejected_before_loading_any_packaging_owner(self):
         for command in ("publish-images", "release-assets"):

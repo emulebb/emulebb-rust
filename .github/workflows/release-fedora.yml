@@ -85,7 +85,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ffda11932fa1085cafdc19d1248817fbfea3916a
+          ref: 5f3672281b6bf98cb0421d3f04bacc88b1fb94e5
           path: builder
           persist-credentials: false
       - &fedora-harness-checkout
@@ -101,7 +101,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
-          ref: 0d887ed255f9e1e6f131ec71374b501d247185b4
+          ref: 8749f5850a4e38817e33f6e30b9fb2d6e9a62aee
           path: tooling
           persist-credentials: false
       - name: Download the source-bound GNU payload
