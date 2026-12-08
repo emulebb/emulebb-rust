@@ -17,6 +17,7 @@ from webui_workspace import (
     WebUiWorkspace,
     assert_paths_do_not_overlap,
     prepare_webui_workspace,
+    prepare_webui_workspace_at,
     require_output_path,
 )
 
@@ -29,9 +30,11 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="External directory that receives the built WebUI assets.",
     )
+    parser.add_argument("--output-root", type=Path, help="Explicit external build and cache root.")
     args = parser.parse_args(argv)
 
-    workspace = prepare_webui_workspace("webui-build")
+    workspace = (prepare_webui_workspace("webui-build") if args.output_root is None
+                 else prepare_webui_workspace_at("webui-build", args.output_root))
     stage_dir = require_output_path(args.stage_dir, workspace.output_root, "--stage-dir")
     assert_paths_do_not_overlap(stage_dir, (workspace.source.parent, workspace.dist), "--stage-dir")
     build_and_stage(stage_dir, workspace)
