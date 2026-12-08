@@ -254,7 +254,14 @@ impl DownloadControlContext {
         use crate::download_attempts::AdmissionDenied;
         use emulebb_ed2k::ed2k_transfer::DeliveredOutputVerification;
         use emulebb_metadata::MetadataTransferDeliveryState;
-        let Some(job) = self.runtime.download_job(id).await? else {
+        // WHY: a preceding batch item can receive its read result before its
+        // worker slot is reaped. Retry that brief contention before taking an
+        // attempt guard, while this lookup is still independent of any write.
+        let Some(job) = self
+            .runtime
+            .retry_persistence_status_read(|| self.runtime.download_job(id))
+            .await?
+        else {
             return Ok(DownloadChange::NotFound);
         };
         if job.removed_at_s.is_some() {

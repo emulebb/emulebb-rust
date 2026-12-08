@@ -257,8 +257,14 @@ async fn download_action_delivers_the_maximum_batch_with_long_ids() {
     for (row, id) in results.iter().zip(ids) {
         assert_eq!(row["id"], id);
         assert_eq!(row["status"], "failed");
-        assert_eq!(row["httpStatus"], 404);
-        assert_eq!(row["error"]["code"], "NOT_FOUND");
+        assert_eq!(
+            row["httpStatus"], 404,
+            "unexpected verification result: {row}"
+        );
+        assert_eq!(
+            row["error"]["code"], "NOT_FOUND",
+            "unexpected verification result: {row}"
+        );
     }
 }
 
