@@ -169,21 +169,29 @@ class TestPlatformGraph(unittest.TestCase):
         steps = {step["name"]: (index, step) for index, step in enumerate(seal["steps"])}
         stage, stage_step = steps["Bind the Windows x86 guest receipt to the production ZIP"]
         admit, _ = steps["Admit exact passing packages before sealing the release"]
-        require, require_step = steps["Require all four new platform receipts in the final candidate"]
+        require, require_step = steps["Require all three new platform receipts in the final candidate"]
         retain, _ = steps["Retain the exact public release candidate"]
         self.assertLess(stage, admit)
         self.assertLess(admit, require)
         self.assertLess(require, retain)
         self.assertEqual(stage_step["if"], require_step["if"])
-        for distribution in ("arch-arm", "windows-x86", "gnu-s390x", "gnu-loong64"):
+        for distribution in ("arch-arm", "windows-x86", "gnu-s390x"):
             self.assertIn(f'has("{distribution}")', require_step["run"])
+        self.assertNotIn('has("gnu-loong64")', require_step["run"])
         for job_name, label in (("ibm-z-guest", "IBM Z"), ("loongarch-guest", "LoongArch64")):
             job = release[job_name]
             self.assertEqual(job["needs"], ["prepare", "verify-source"])
             self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
-            for guard in ("inputs.require_phase3_ports", "inputs.publish", "inputs.rehearse_optional_distributions",
-                          "github.ref == 'refs/heads/main'", "needs.prepare.outputs.source_sha == github.sha"):
+            for guard in ("!inputs.publish && inputs.rehearse_optional_distributions",
+                          "needs.prepare.outputs.source_sha == github.sha"):
                 self.assertIn(guard, job["if"])
+            if job_name == "ibm-z-guest":
+                self.assertIn("inputs.require_phase3_ports && inputs.publish", job["if"])
+                self.assertNotIn("loongarch_iso_sha256", job["if"])
+            else:
+                self.assertNotIn("inputs.require_phase3_ports", job["if"])
+                self.assertIn("inputs.loongarch_iso_sha256 != ''", job["if"])
+                self.assertIn("inputs.loongarch_checksums_sha256 != ''", job["if"])
             self.assertRegex(job["with"]["builder_sha"], r"^[0-9a-f]{40}$")
             self.assertEqual(job["uses"].rpartition("@")[2], job["with"]["builder_sha"])
             self.assertIn(f"needs.{job_name}.result == 'success'", seal["if"])
@@ -192,9 +200,14 @@ class TestPlatformGraph(unittest.TestCase):
                 index, step = steps[name]
                 self.assertEqual(step["with"]["artifact-ids"], "${{ needs." + job_name + ".outputs." + output + " }}")
                 self.assertLess(index, admit)
-        self.assertLess(steps["Bind both GNU guest receipts to the exact publication archives"][0], admit)
-        self.assertLess(require, steps["Require both GNU receipts in the unpublished rehearsal"][0])
-        self.assertLess(steps["Require both GNU receipts in the unpublished rehearsal"][0], retain)
+                self.assertEqual("loongarch_iso_sha256" in step["if"], job_name == "loongarch-guest")
+        bind, bind_step = steps["Bind the requested GNU guest receipts to the exact candidate archives"]
+        self.assertLess(bind, admit)
+        self.assertIn('if [[ "$LOONG_REQUESTED" == true ]]; then', bind_step["run"])
+        rehearsal, rehearsal_step = steps["Require Arch ARM64 and IBM Z in the unpublished rehearsal"]
+        self.assertLess(require, rehearsal)
+        self.assertLess(rehearsal, retain)
+        self.assertIn('has("arch-arm") and has("gnu-s390x")', rehearsal_step["run"])
         self.assertEqual(release["loongarch-guest"]["with"]["iso_sha256"], "${{ inputs.loongarch_iso_sha256 }}")
         self.assertEqual(release["loongarch-guest"]["with"]["checksums_sha256"],
                          "${{ inputs.loongarch_checksums_sha256 }}")
