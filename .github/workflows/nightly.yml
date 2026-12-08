@@ -23,7 +23,7 @@ on:
         type: boolean
         default: false
       require_phase3_ports:
-        description: "Require Arch Linux ARM64, Windows 10 x86 and IBM Z in the Nightly"
+        description: "Require Arch Linux ARM64, Windows 10 x86, IBM Z and LoongArch64 in the Nightly"
         type: boolean
         default: false
       loongarch_iso_sha256:
@@ -32,6 +32,18 @@ on:
         default: ""
       loongarch_checksums_sha256:
         description: "SHA-256 of the selected ISO's Debian-signed checksum list"
+        type: string
+        default: ""
+      loongarch_media_run_id:
+        description: "Successful Builder main run that retained the signed LoongArch64 media"
+        type: string
+        default: ""
+      loongarch_media_artifact_id:
+        description: "Exact short-lived artifact ID from the Builder LoongArch64 media intake"
+        type: string
+        default: ""
+      loongarch_media_artifact_digest:
+        description: "SHA-256 of the retained LoongArch64 media artifact ZIP"
         type: string
         default: ""
       fedora_retained_diagnostic:
@@ -111,24 +123,30 @@ jobs:
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF_TYPE" = branch
           test "$CONFLICTING_MODE" = false
-      - name: Validate the three-port publication or unpublished LoongArch64 rehearsal
-        if: ${{ inputs.require_phase3_ports || inputs.loongarch_iso_sha256 || inputs.loongarch_checksums_sha256 }}
+      - name: Validate LoongArch64 media for expanded publication or unpublished rehearsal
+        if: >-
+          ${{ inputs.require_phase3_ports || inputs.loongarch_iso_sha256 || inputs.loongarch_checksums_sha256 ||
+              inputs.loongarch_media_run_id || inputs.loongarch_media_artifact_id || inputs.loongarch_media_artifact_digest }}
         env:
           PUBLISH_PORTS: ${{ inputs.require_phase3_ports && inputs.publish && !inputs.rehearse_optional_distributions && !inputs.android_api28_candidate }}
           REHEARSE_GNU: ${{ !inputs.require_phase3_ports && !inputs.publish && inputs.rehearse_optional_distributions && !inputs.android_api28_candidate }}
           ISO_SHA256: ${{ inputs.loongarch_iso_sha256 }}
           CHECKSUMS_SHA256: ${{ inputs.loongarch_checksums_sha256 }}
+          MEDIA_RUN_ID: ${{ inputs.loongarch_media_run_id }}
+          MEDIA_ARTIFACT_ID: ${{ inputs.loongarch_media_artifact_id }}
+          MEDIA_ARTIFACT_DIGEST: ${{ inputs.loongarch_media_artifact_digest }}
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           if [[ "$PUBLISH_PORTS" == true ]]; then
             test "$GITHUB_REF" = refs/heads/main
-            test -z "$ISO_SHA256"
-            test -z "$CHECKSUMS_SHA256"
           else
             test "$REHEARSE_GNU" = true
             test "$GITHUB_REF_TYPE" = branch
-            [[ "$ISO_SHA256" =~ ^[0-9a-f]{64}$ && "$CHECKSUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          fi
+          [[ "$ISO_SHA256" =~ ^[0-9a-f]{64}$ && "$CHECKSUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          if [[ "$PUBLISH_PORTS" == true || -n "$MEDIA_RUN_ID$MEDIA_ARTIFACT_ID$MEDIA_ARTIFACT_DIGEST" ]]; then
+            [[ "$MEDIA_RUN_ID" =~ ^[1-9][0-9]*$ && "$MEDIA_ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$MEDIA_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           fi
       - name: Require main for Nightly publication
         if: ${{ github.event_name == 'schedule' || inputs.publish }}
@@ -205,6 +223,9 @@ jobs:
       require_phase3_ports: ${{ inputs.require_phase3_ports || false }}
       loongarch_iso_sha256: ${{ inputs.loongarch_iso_sha256 || '' }}
       loongarch_checksums_sha256: ${{ inputs.loongarch_checksums_sha256 || '' }}
+      loongarch_media_run_id: ${{ inputs.loongarch_media_run_id || '' }}
+      loongarch_media_artifact_id: ${{ inputs.loongarch_media_artifact_id || '' }}
+      loongarch_media_artifact_digest: ${{ inputs.loongarch_media_artifact_digest || '' }}
     secrets: inherit
 
   android-api28-candidate:

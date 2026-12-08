@@ -41,10 +41,13 @@ download against the release's `SHA256SUMS` before installing.
 | Where you run it | CPU | What to download |
 | --- | --- | --- |
 | **Windows (64-bit)** | x64, ARM64 | Portable ZIP or Scoop manifest |
+| **Windows 10 (32-bit)** | x86 | Portable ZIP when listed in the Nightly release |
 | **Debian and Ubuntu** | x86_64, ARM64 | DEB and AppImage builds for both CPUs |
 | **Portable Linux** | x86_64, ARM64 | Standalone static musl archive (`.tar.zst`) |
 | **Fedora** | x86_64, ARM64 | RPM |
-| **Arch Linux** | x86_64 | Pacman package (`.pkg.tar.zst`) |
+| **Arch Linux** | x86_64, ARM64 | Pacman package (`.pkg.tar.zst`), including Arch Linux ARM when listed in the Nightly release |
+| **IBM Z Linux** | s390x | GNU/Linux portable archive (`.tar.zst`) when listed in the Nightly release |
+| **LoongArch Linux** | LoongArch64 (`loong64`) | GNU/Linux portable archive (`.tar.zst`) when listed in the Nightly release |
 | **Alpine Linux** | x86_64, ARM64 | Alpine APK package and matching signing key |
 | **OpenWrt routers** | x86_64, ARM64 | OpenWrt APK for `x86/64` or `armsr/armv8` firmware |
 | **macOS** | Intel, Apple Silicon | Thin DMG for either CPU, or one Universal2 DMG |
@@ -53,11 +56,6 @@ download against the release's `SHA256SUMS` before installing.
 | **Docker on Linux** | amd64, arm64 | Debian 13 or Alpine OCI image on GitHub Container Registry |
 | **Docker Compose on Linux** | amd64, arm64 | Plain Compose bundle pinned to the Debian image |
 | **Generic NAS with Docker Compose** | amd64, arm64 | NAS Compose bundle pinned to the Alpine image |
-
-**Windows 10 32-bit and Arch Linux ARM.** Follow
-[distribution qualification](https://emulebb.org/emulebb-tooling/products/emulebb-rust/active/items/RUST-FEAT-157/)
-for the Windows x86 ZIP and Arch Linux ARM64 package. Check the Nightly release
-table for their download links as builds qualify.
 
 **Install and run.** Follow the
 [platform guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/)
