@@ -403,8 +403,10 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         "macos-universal2": (("macOS Universal2 · Intel and Apple Silicon", stem + "macos-universal2.dmg"),),
         "nas": (("Generic NAS · Docker Compose · native amd64 and arm64 smoke", stem + "nas-compose.zip"),),
         "compose": (("Debian · Docker Compose · native amd64 and arm64 lifecycle", stem + "compose.zip"),),
+        "gluetun": (("Debian · Docker Compose with Gluetun · amd64 and arm64 tunnel smoke", stem + "gluetun-compose.zip"),),
         "openwrt": (("OpenWrt x86_64 · guest smoke", stem + "linux-x86_64-openwrt.apk"),),
         "openwrt-arm64": (("OpenWrt aarch64 · guest smoke", stem + "linux-aarch64-openwrt.apk"),),
+        "windows-x86": (("Windows 10 32-bit (x86) · native guest smoke", stem + "windows-x86.zip"),),
         "scoop": (("Windows · Scoop · x64 and ARM64 clean install and lifecycle smoke", stem + "scoop.json"),),
     }
     for lane, downloads in optional_downloads.items():
@@ -460,6 +462,8 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             lines.append("")
             if nightly and heading == native_heading and apk in names:
                 if data.get("apkUniversalApi28") is True:
+                    lines.append("Use the same APK on phones, Android TV, and compatible Fire TV devices. See "
+                                 f"[NVIDIA SHIELD and Fire TV model compatibility]({docs}GUIDE-DOWNLOADS-PLATFORMS/#android-9-and-tv).")
                     lines.append("The signed APK passed fresh-profile x86_64 emulator qualification on APIs 28–37. "
                                  "ARMv7 and ARM64 libraries passed static checks.")
                 else:
