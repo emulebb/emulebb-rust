@@ -3,8 +3,9 @@ use super::manifest::manifest_progress_bytes;
 use super::store::ScopedLockGuard;
 use super::transfer_sql::{manifest_from_metadata, manifest_to_metadata};
 use super::{
-    DownloadJobChangeObserver, DownloadProgressObserver, Ed2kManifestCheckpointState,
-    Ed2kResumeManifest, Ed2kTransferRuntime, LocalMutationError, PieceWriteOutcome,
+    DownloadJobChangeObserver, DownloadProgressObserver, Ed2kDeliveryState,
+    Ed2kManifestCheckpointState, Ed2kResumeManifest, Ed2kTransferRuntime, LocalMutationError,
+    PieceWriteOutcome,
 };
 use anyhow::{Context, Result, ensure};
 use emulebb_metadata::{JobId, MetadataTransferManifest};
@@ -193,7 +194,14 @@ impl Ed2kTransferRuntime {
             super::dirty_pieces::DirtyPieces::new(&self.local_mutations.residents, manifest)?;
         let checkpoint_claim = self.manifest_checkpoint_state.lock().await.claim_insert()?;
         let cache_claim = self.manifest_cache.lock().await.claim_insert()?;
-        let transfer_dir = self.transfer_dir(manifest.token.job_id)?;
+        // A journal can prove delivery after the scheduler retires the payload
+        // session. Recording that verified output needs only the metadata fence.
+        let verified_output = manifest.delivery_state == Ed2kDeliveryState::Delivered
+            && manifest.delivered_path.is_some()
+            && manifest.source_fingerprint.is_some();
+        let transfer_dir = (!verified_output)
+            .then(|| self.transfer_dir(manifest.token.job_id))
+            .transpose()?;
         let metadata = self.metadata.clone();
         let cache = Arc::clone(&self.manifest_cache);
         let checkpoints = Arc::clone(&self.manifest_checkpoint_state);
@@ -210,12 +218,14 @@ impl Ed2kTransferRuntime {
         let publish_manifest = move || -> Result<T> {
             let (_io, _content, _category) = (io, content, category);
             mutations.check_commit_state()?;
-            std::fs::create_dir_all(&transfer_dir).with_context(|| {
-                format!(
-                    "failed to create ED2K transfer directory {}",
-                    transfer_dir.display()
-                )
-            })?;
+            if let Some(transfer_dir) = transfer_dir {
+                std::fs::create_dir_all(&transfer_dir).with_context(|| {
+                    format!(
+                        "failed to create ED2K transfer directory {}",
+                        transfer_dir.display()
+                    )
+                })?;
+            }
             let hash = row.file_hash.parse::<emulebb_kad_proto::Ed2kHash>()?;
             let _stripe = eligibility.begin_mutation(&[hash.0])?;
             let mut committed = false;
