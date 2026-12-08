@@ -23,9 +23,17 @@ on:
         type: boolean
         default: false
       require_phase3_ports:
-        description: "Require Arch Linux ARM64 and Windows 10 x86 in the published Nightly"
+        description: "Require Arch Linux ARM64, Windows 10 x86, IBM Z and LoongArch64 in the Nightly"
         type: boolean
         default: false
+      loongarch_iso_sha256:
+        description: "SHA-256 of the selected signed Debian LoongArch64 netinst ISO"
+        type: string
+        default: ""
+      loongarch_checksums_sha256:
+        description: "SHA-256 of the selected ISO's Debian-signed checksum list"
+        type: string
+        default: ""
       fedora_retained_diagnostic:
         description: "Replay the original 66932609 GNU payloads in Fedora 45 without publication"
         type: boolean
@@ -103,14 +111,23 @@ jobs:
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF_TYPE" = branch
           test "$CONFLICTING_MODE" = false
-      - name: Require a manual main publication for the two new packages
-        if: ${{ inputs.require_phase3_ports }}
+      - name: Validate the four-port publication or unpublished GNU rehearsal
+        if: ${{ inputs.require_phase3_ports || inputs.loongarch_iso_sha256 || inputs.loongarch_checksums_sha256 }}
         env:
-          VALID_REQUEST: ${{ inputs.publish && !inputs.rehearse_optional_distributions && !inputs.android_api28_candidate }}
+          PUBLISH_PORTS: ${{ inputs.require_phase3_ports && inputs.publish && !inputs.rehearse_optional_distributions && !inputs.android_api28_candidate }}
+          REHEARSE_GNU: ${{ !inputs.require_phase3_ports && !inputs.publish && inputs.rehearse_optional_distributions && !inputs.android_api28_candidate }}
+          ISO_SHA256: ${{ inputs.loongarch_iso_sha256 }}
+          CHECKSUMS_SHA256: ${{ inputs.loongarch_checksums_sha256 }}
         run: |
+          set -euo pipefail
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
-          test "$GITHUB_REF" = refs/heads/main
-          test "$VALID_REQUEST" = true
+          if [[ "$PUBLISH_PORTS" == true ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+          else
+            test "$REHEARSE_GNU" = true
+            test "$GITHUB_REF_TYPE" = branch
+          fi
+          [[ "$ISO_SHA256" =~ ^[0-9a-f]{64}$ && "$CHECKSUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]
       - name: Require main for Nightly publication
         if: ${{ github.event_name == 'schedule' || inputs.publish }}
         run: |
@@ -184,6 +201,8 @@ jobs:
       publish: ${{ github.event_name == 'schedule' || inputs.publish }}
       rehearse_optional_distributions: ${{ inputs.rehearse_optional_distributions || false }}
       require_phase3_ports: ${{ inputs.require_phase3_ports || false }}
+      loongarch_iso_sha256: ${{ inputs.loongarch_iso_sha256 || '' }}
+      loongarch_checksums_sha256: ${{ inputs.loongarch_checksums_sha256 || '' }}
     secrets: inherit
 
   android-api28-candidate:

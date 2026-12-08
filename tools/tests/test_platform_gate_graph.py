@@ -118,7 +118,7 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(set(seal["needs"]), {
             "prepare", "assemble-candidate", "optional-distributions", "optional-fedora",
             "optional-nas", "optional-compose", "optional-scoop", "gluetun-controlled",
-            "windows-x86-guest",
+            "windows-x86-guest", "ibm-z-guest", "loongarch-guest",
         })
         for name in ("optional-nas", "optional-compose", "optional-scoop", "gluetun-controlled"):
             job = release[name]
@@ -169,14 +169,35 @@ class TestPlatformGraph(unittest.TestCase):
         steps = {step["name"]: (index, step) for index, step in enumerate(seal["steps"])}
         stage, stage_step = steps["Bind the Windows x86 guest receipt to the production ZIP"]
         admit, _ = steps["Admit exact passing packages before sealing the release"]
-        require, require_step = steps["Require both new platform receipts in the final candidate"]
+        require, require_step = steps["Require all four new platform receipts in the final candidate"]
         retain, _ = steps["Retain the exact public release candidate"]
         self.assertLess(stage, admit)
         self.assertLess(admit, require)
         self.assertLess(require, retain)
         self.assertEqual(stage_step["if"], require_step["if"])
-        for distribution in ("arch-arm", "windows-x86"):
+        for distribution in ("arch-arm", "windows-x86", "gnu-s390x", "gnu-loong64"):
             self.assertIn(f'has("{distribution}")', require_step["run"])
+        for job_name, label in (("ibm-z-guest", "IBM Z"), ("loongarch-guest", "LoongArch64")):
+            job = release[job_name]
+            self.assertEqual(job["needs"], ["prepare", "verify-source"])
+            self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
+            for guard in ("inputs.require_phase3_ports", "inputs.publish", "inputs.rehearse_optional_distributions",
+                          "github.ref == 'refs/heads/main'", "needs.prepare.outputs.source_sha == github.sha"):
+                self.assertIn(guard, job["if"])
+            self.assertRegex(job["with"]["builder_sha"], r"^[0-9a-f]{40}$")
+            self.assertEqual(job["uses"].rpartition("@")[2], job["with"]["builder_sha"])
+            self.assertIn(f"needs.{job_name}.result == 'success'", seal["if"])
+            for name, output in (("Download the verified " + label + " package", "package_artifact_id"),
+                                 ("Download the independent " + label + " verifier receipt", "verified_artifact_id")):
+                index, step = steps[name]
+                self.assertEqual(step["with"]["artifact-ids"], "${{ needs." + job_name + ".outputs." + output + " }}")
+                self.assertLess(index, admit)
+        self.assertLess(steps["Bind both GNU guest receipts to the exact publication archives"][0], admit)
+        self.assertLess(require, steps["Require both GNU receipts in the unpublished rehearsal"][0])
+        self.assertLess(steps["Require both GNU receipts in the unpublished rehearsal"][0], retain)
+        self.assertEqual(release["loongarch-guest"]["with"]["iso_sha256"], "${{ inputs.loongarch_iso_sha256 }}")
+        self.assertEqual(release["loongarch-guest"]["with"]["checksums_sha256"],
+                         "${{ inputs.loongarch_checksums_sha256 }}")
         for name in ("optional-macos-package", "optional-macos-smoke"):
             self.assertIn("platform_profile == 'windows-linux'", release[name]["if"])
             self.assertEqual({row["os"] for row in release[name]["strategy"]["matrix"]["include"]}, {"macos"})

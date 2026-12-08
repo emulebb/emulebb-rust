@@ -57,9 +57,17 @@ on:
         type: boolean
         default: false
       require_phase3_ports:
-        description: "Require Arch Linux ARM64 and Windows 10 x86 in this main Nightly"
+        description: "Require Arch Linux ARM64, Windows 10 x86, IBM Z and LoongArch64 in this main Nightly"
         type: boolean
         default: false
+      loongarch_iso_sha256:
+        description: "SHA-256 of the selected signed Debian LoongArch64 netinst ISO"
+        type: string
+        default: ""
+      loongarch_checksums_sha256:
+        description: "SHA-256 of the selected ISO's Debian-signed checksum list"
+        type: string
+        default: ""
     secrets:
       EMULEBB_ANDROID_KEYSTORE_BASE64:
         required: false
@@ -80,11 +88,11 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 4850915f220a3692a513cdf6ef2b72aaa6d9067a
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:2d29269511fe2be0665a0b4c6b94ae4891334c063198e7c5e0f2ca8995dc764d
-  EMULEBB_BUILD_TESTS_REF: 2fc08c88bf164da255a1e3fb6452d58c60882059
+  EMULEBB_BUILD_TESTS_REF: 1a22a2f6992a1fae4170bdf67560e2470dfeb722
   EMULEBB_TOOLING_REF: 0d887ed255f9e1e6f131ec71374b501d247185b4
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: 4850915f220a3692a513cdf6ef2b72aaa6d9067a
-  EMULEBB_RELEASE_VALIDATOR_REF: 4850915f220a3692a513cdf6ef2b72aaa6d9067a
+  EMULEBB_RELEASE_VALIDATOR_REF: e9e46cb376a7dbec6abda9ff17d5d33e235f03d4
   EMULEBB_APK_BUILD_REF: 75b7a112c5ca26f1948552c6a420c414cac3a798
   EMULEBB_APK_BUILD_TESTS_REF: 1782e8aa19a7b3f1b8470a8f1516d04a91ec9f8f
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
@@ -519,7 +527,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: 4850915f220a3692a513cdf6ef2b72aaa6d9067a
+      EMULEBB_BUILD_REF: e9e46cb376a7dbec6abda9ff17d5d33e235f03d4
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -1689,14 +1697,59 @@ jobs:
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
 
+  ibm-z-guest:
+    name: Build and independently qualify the IBM Z archive
+    needs: [prepare, verify-source]
+    if: >-
+      ${{ inputs.channel == 'nightly' && github.event_name == 'workflow_dispatch' &&
+          ((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') ||
+           (!inputs.publish && inputs.rehearse_optional_distributions &&
+            inputs.loongarch_iso_sha256 != '' && inputs.loongarch_checksums_sha256 != '')) &&
+          needs.prepare.outputs.source_sha == github.sha }}
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@e9e46cb376a7dbec6abda9ff17d5d33e235f03d4
+    permissions:
+      actions: read
+      contents: read
+    with:
+      source_sha: ${{ needs.prepare.outputs.source_sha }}
+      release_version: ${{ needs.prepare.outputs.release_version }}
+      exclusive: false
+      builder_sha: e9e46cb376a7dbec6abda9ff17d5d33e235f03d4
+      harness_sha: 1a22a2f6992a1fae4170bdf67560e2470dfeb722
+
+  loongarch-guest:
+    name: Build and independently qualify the LoongArch64 archive
+    needs: [prepare, verify-source]
+    if: >-
+      ${{ inputs.channel == 'nightly' && github.event_name == 'workflow_dispatch' &&
+          ((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') ||
+           (!inputs.publish && inputs.rehearse_optional_distributions &&
+            inputs.loongarch_iso_sha256 != '' && inputs.loongarch_checksums_sha256 != '')) &&
+          needs.prepare.outputs.source_sha == github.sha }}
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@e9e46cb376a7dbec6abda9ff17d5d33e235f03d4
+    permissions:
+      actions: read
+      contents: read
+    with:
+      source_sha: ${{ needs.prepare.outputs.source_sha }}
+      release_version: ${{ needs.prepare.outputs.release_version }}
+      exclusive: false
+      builder_sha: e9e46cb376a7dbec6abda9ff17d5d33e235f03d4
+      harness_sha: 1a22a2f6992a1fae4170bdf67560e2470dfeb722
+      iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
+      checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}
+
   seal-distributions:
     name: Seal base candidate and qualified optional packages
-    needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest]
+    needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest]
     # The daemon recovery fix ships in every Nightly. Optional bundle lanes qualify independently.
     if: >-
       ${{ !cancelled() && needs.prepare.result == 'success' &&
           needs.assemble-candidate.result == 'success' &&
           needs.gluetun-controlled.result == 'success' &&
+          (!inputs.require_phase3_ports || needs.windows-x86-guest.result == 'success') &&
+          (!(inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '')) ||
+           (needs.ibm-z-guest.result == 'success' && needs.loongarch-guest.result == 'success')) &&
           (inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1767,6 +1820,64 @@ jobs:
             --package-dir "$OUTPUT_ROOT/windows-x86-package" --smoke-report "$OUTPUT_ROOT/windows-x86-proof/package-smoke.json" \
             --qualified-dir "$OUTPUT_ROOT/qualified-distributions" --release-version "$RELEASE_VERSION" \
             --source-sha "$EMULEBB_SOURCE_REVISION" --validator-build-sha "$EMULEBB_RELEASE_VALIDATOR_REF"
+      - name: Require exact GNU package and verifier artifact IDs
+        if: ${{ inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '') }}
+        env:
+          IBM_PACKAGE_ID: ${{ needs.ibm-z-guest.outputs.package_artifact_id }}
+          IBM_VERIFIED_ID: ${{ needs.ibm-z-guest.outputs.verified_artifact_id }}
+          LOONG_PACKAGE_ID: ${{ needs.loongarch-guest.outputs.package_artifact_id }}
+          LOONG_VERIFIED_ID: ${{ needs.loongarch-guest.outputs.verified_artifact_id }}
+        run: |
+          set -euo pipefail
+          for id in "$IBM_PACKAGE_ID" "$IBM_VERIFIED_ID" "$LOONG_PACKAGE_ID" "$LOONG_VERIFIED_ID"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]]
+          done
+      - name: Download the verified IBM Z package
+        if: ${{ inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '') }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ibm-z-guest.outputs.package_artifact_id }}
+          path: ${{ runner.temp }}/emulebb-rust-out/gnu-s390x/package
+      - name: Download the independent IBM Z verifier receipt
+        if: ${{ inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '') }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ibm-z-guest.outputs.verified_artifact_id }}
+          path: ${{ runner.temp }}/emulebb-rust-out/gnu-s390x/verification
+      - name: Download the verified LoongArch64 package
+        if: ${{ inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '') }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.loongarch-guest.outputs.package_artifact_id }}
+          path: ${{ runner.temp }}/emulebb-rust-out/gnu-loong64/package
+      - name: Download the independent LoongArch64 verifier receipt
+        if: ${{ inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '') }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.loongarch-guest.outputs.verified_artifact_id }}
+          path: ${{ runner.temp }}/emulebb-rust-out/gnu-loong64/verification
+      - name: Bind both GNU guest receipts to the exact publication archives
+        if: ${{ inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '') }}
+        working-directory: emulebb-build
+        env:
+          OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          BASE_MANIFEST_SHA256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
+          IBM_VERIFIED_SHA: ${{ needs.ibm-z-guest.outputs.verified_receipt_sha }}
+          LOONG_VERIFIED_SHA: ${{ needs.loongarch-guest.outputs.verified_receipt_sha }}
+        run: |
+          set -euo pipefail
+          stage() {
+            local lane="$1" proof_sha="$2"
+            python -B -m emule_workspace stage-rust-gnu-port-distribution-ci \
+              --lane "$lane" --base-release-dir "$OUTPUT_ROOT/base-candidate" \
+              --base-manifest-sha256 "$BASE_MANIFEST_SHA256" --package-dir "$OUTPUT_ROOT/$lane/package" \
+              --guest-verification "$OUTPUT_ROOT/$lane/verification/verified-guest.json" \
+              --guest-verification-sha256 "$proof_sha" --qualified-dir "$OUTPUT_ROOT/qualified-distributions" \
+              --release-version "$RELEASE_VERSION" --source-sha "$EMULEBB_SOURCE_REVISION" \
+              --validator-build-sha "$EMULEBB_RELEASE_VALIDATOR_REF"
+          }
+          stage gnu-s390x "$IBM_VERIFIED_SHA"
+          stage gnu-loong64 "$LOONG_VERIFIED_SHA"
       - name: Admit exact passing packages before sealing the release
         id: candidate
         env:
@@ -1781,12 +1892,19 @@ jobs:
             --build-repo emulebb-build --producer-build-repo emulebb-native-build \
             --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests \
             --github-output "$GITHUB_OUTPUT" --summary-output "$GITHUB_STEP_SUMMARY"
-      - name: Require both new platform receipts in the final candidate
+      - name: Require all four new platform receipts in the final candidate
         if: ${{ inputs.require_phase3_ports }}
         env:
           OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
         run: |
-          jq -e '.optionalDistributions | has("arch-arm") and has("windows-x86")' \
+          jq -e '.optionalDistributions | has("arch-arm") and has("windows-x86") and has("gnu-s390x") and has("gnu-loong64")' \
+            "$OUTPUT_ROOT/release/rust-v$RELEASE_VERSION/emulebb-rust-v$RELEASE_VERSION-candidate-manifest.json"
+      - name: Require both GNU receipts in the unpublished rehearsal
+        if: ${{ !inputs.publish && inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '' }}
+        env:
+          OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+        run: |
+          jq -e '.optionalDistributions | has("gnu-s390x") and has("gnu-loong64")' \
             "$OUTPUT_ROOT/release/rust-v$RELEASE_VERSION/emulebb-rust-v$RELEASE_VERSION-candidate-manifest.json"
       - name: Retain the exact public release candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
