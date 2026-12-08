@@ -202,8 +202,8 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
                       "3f4d6b32e26703c6082839234f43769d5046b3ac7c910033911d1e71d8cd630a", recipe)
         self.assertEqual([line for line in recipe if line.startswith("FROM ")], [
             "FROM ${ALPINE_UNPACK_IMAGE} AS unpack",
-            "FROM ghcr.io/linuxserver/baseimage-alpine:3.24@sha256:"
-            "9c6e3858551c37815ea3362494e1e316bf7f204e8303ff73c860fedbb291882a",
+            "FROM ghcr.io/linuxserver/baseimage-alpine:3.25@sha256:"
+            "76d42714c745a8f4c6592ca6f714bb82978488f57801219d264ff060b2a137c7",
         ])
 
     def test_musl_host_cache_preflight_inherits_an_existing_owned_target(self):
