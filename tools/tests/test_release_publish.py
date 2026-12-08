@@ -576,8 +576,44 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
         for text in ("Android 9+ · ARMv7, ARM64 and x86_64", "fresh-profile x86_64 emulator qualification on APIs 28–37",
                      "ARMv7 and ARM64 libraries passed static checks", "native amd64 and arm64 smoke",
-                     "x64 and ARM64 clean install and lifecycle smoke"):
+                     "x64 and ARM64 clean install and lifecycle smoke", "phones, Android TV, and compatible Fire TV",
+                     "[NVIDIA SHIELD and Fire TV model compatibility]"):
             self.assertIn(text, rendered)
+
+    def test_nightly_lists_each_admitted_package_above_supporting_files(self) -> None:
+        packages = {
+            "alpine-x86_64": ("linux-x86_64-alpine.apk",), "alpine-aarch64": ("linux-aarch64-alpine.apk",),
+            "arch": ("linux-x86_64-arch.pkg.tar.zst",), "arch-arm": ("linux-aarch64-arch.pkg.tar.zst",),
+            "fedora-x86_64": ("linux-x86_64.rpm",), "fedora-aarch64": ("linux-aarch64.rpm",),
+            "macos-universal2": ("macos-universal2.dmg",), "nas": ("nas-compose.zip",), "compose": ("compose.zip",),
+            "gluetun": ("gluetun-compose.zip",), "openwrt": ("linux-x86_64-openwrt.apk",),
+            "openwrt-arm64": ("linux-aarch64-openwrt.apk",), "scoop": ("scoop.json",),
+            "windows-x86": ("windows-x86.zip",),
+        }
+        suffixes = tuple(name for names in packages.values() for name in names)
+        data = self.inventory(suffixes)
+        data.update(channel="nightly", optionalDistributions=dict.fromkeys(packages, {}))
+        data["artifacts"].extend({"name": f"emulebb-rust-{lane}.rsa.pub"} for lane in ("alpine-x86_64", "alpine-aarch64"))
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        downloads, _ = rendered.split("### Verification and supporting files", 1)
+        rows = {line for line in downloads.splitlines() if line.startswith("| ")}
+        for suffix in suffixes:
+            with self.subTest(suffix=suffix):
+                self.assertEqual(sum(f"/emulebb-rust-v{self.version}-{suffix})" in row for row in rows), 1)
+        self.assertIn("Windows 10 32-bit (x86) · native guest smoke", downloads)
+        self.assertIn("Docker Compose with Gluetun · amd64 and arm64 tunnel smoke", downloads)
+
+    def test_nightly_omits_windows_x86_and_gluetun_until_their_proofs_are_admitted(self) -> None:
+        data = self.inventory(("windows-x64.zip",))
+        data["channel"] = "nightly"
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        self.assertNotIn("Windows 10 32-bit", rendered)
+        self.assertNotIn("Gluetun", rendered)
+        for lane in ("windows-x86", "gluetun"):
+            with self.subTest(lane=lane):
+                data["optionalDistributions"] = {lane: {}}
+                with self.assertRaisesRegex(RuntimeError, "missing its download"):
+                    PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
 
     def test_qualified_extra_packages_are_direct_release_downloads(self) -> None:
         suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "linux-x86_64-arch.pkg.tar.zst",
