@@ -618,8 +618,17 @@ class TestReleaseControlTrust(unittest.TestCase):
 
 
 class TestNightlyCoordination(unittest.TestCase):
-    def test_current_workflow_selects_one_daily_green_main_nightly(self) -> None:
+    def test_current_workflow_requires_manual_green_main_publication(self) -> None:
         self.assertEqual(CHECKER.check_nightly_coordination(), [])
+
+    def test_rejects_scheduled_or_implicitly_published_nightlies(self) -> None:
+        workflow = (CHECKER.ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
+        scheduled = workflow.replace("  workflow_dispatch:\n", "  schedule:\n    - cron: '0 0 * * *'\n  workflow_dispatch:\n", 1)
+        self.assertIn("Nightly must run only on manual workflow_dispatch",
+                      CHECKER.check_nightly_coordination(workflow_text=scheduled))
+        implicit = workflow.replace("publish: ${{ inputs.publish }}", "publish: true", 1)
+        self.assertIn("Nightly publication must be explicitly requested on main",
+                      CHECKER.check_nightly_coordination(workflow_text=implicit))
 
     def test_api28_requires_exact_caller_permission_ceiling(self) -> None:
         import yaml
@@ -641,9 +650,8 @@ class TestNightlyCoordination(unittest.TestCase):
             helper_text="def metadata(): pass\n",
         )
 
-        self.assertEqual(len(errors), 10)
         self.assertTrue(any("workflow revision selection" in error for error in errors))
-        self.assertTrue(any("daily publication guard" in error for error in errors))
+        self.assertTrue(any("existing-version publication rejection" in error for error in errors))
 
 
 class TestReleaseImagePromotion(unittest.TestCase):

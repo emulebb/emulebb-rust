@@ -1389,7 +1389,7 @@ def check_nightly_coordination(
     workflow_text: str | None = None,
     helper_text: str | None = None,
 ) -> list[str]:
-    """Keep scheduled nightlies attached to green main and one daily publication."""
+    """Keep Nightly manual and require explicit publication from main."""
 
     workflow_path = ROOT / ".github" / "workflows" / "nightly.yml"
     workflow = (
@@ -1401,22 +1401,13 @@ def check_nightly_coordination(
     helper = helper_path.read_text(encoding="utf-8") if helper_text is None else helper_text
     required = {
         "actions: read": (workflow, "workflow-run read permission"),
-        '--scheduled "${{ github.event_name == \'schedule\' }}"': (
-            workflow,
-            "scheduled source-selection mode",
-        ),
-        '--publish "${{ github.event_name == \'schedule\' || inputs.publish }}"': (
+        '--publish "${{ inputs.publish }}"': (
             workflow,
             "publication-aware metadata mode",
         ),
         'source_sha = git_output("rev-parse", "HEAD").lower()': (
             helper, "checked-out workflow revision selection",
         ),
-        "wait_for_source_checks(repository, source_sha, timeout_seconds=SCHEDULED_CHECK_WAIT_SECONDS)": (
-            helper, "bounded scheduled exact-source qualification"),
-        "except SourceChecksNotReady as error": (helper, "explicit source-not-ready handling"),
-        '"skip_reason": skip_reason': (helper, "visible scheduled skip reason"),
-        "def published_nightly_for_date(": (helper, "daily publication guard"),
         "refusing to republish existing nightly version": (
             helper,
             "existing-version publication rejection",
@@ -1428,9 +1419,21 @@ def check_nightly_coordination(
         if fragment not in source
     ]
     nightly = yaml.safe_load(workflow)
+    triggers = nightly.get(True, nightly.get("on", {}))
+    if not isinstance(triggers, dict) or set(triggers) != {"workflow_dispatch"}:
+        errors.append("Nightly must run only on manual workflow_dispatch")
     jobs = nightly.get("jobs", {})
+    package = jobs.get("package", {})
+    steps = jobs.get("prepare", {}).get("steps", [])
+    main_guard = next((step for step in steps if step.get("name") == "Require main for Nightly publication"), {})
+    dispatch = (triggers.get("workflow_dispatch") or {}) if isinstance(triggers, dict) else {}
+    if (dispatch.get("inputs", {}).get("publish", {}).get("default") is not False
+            or package.get("with", {}).get("publish") != "${{ inputs.publish }}"
+            or main_guard.get("if") != "${{ inputs.publish }}"
+            or '"$GITHUB_REF" != refs/heads/main' not in main_guard.get("run", "")):
+        errors.append("Nightly publication must be explicitly requested on main")
     apk = jobs.get("android-api28-candidate", {})
-    guard = next((step for step in jobs.get("prepare", {}).get("steps", [])
+    guard = next((step for step in steps
                   if step.get("name") == "Require an exclusively unpublished APK candidate request"), {})
     expected = "needs.prepare.outputs.should_build == 'true' && needs.verify-source.result == 'success'"
     # GitHub validates the full reusable job graph's ceiling before applying guards.

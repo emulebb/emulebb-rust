@@ -1,11 +1,6 @@
 name: Nightly
 
 on:
-  schedule:
-    # GitHub schedules are best-effort. The later trigger retries a dropped or
-    # failed primary run; the immutable nightly tag gate prevents duplicates.
-    - cron: "17 2 * * *"
-    - cron: "47 5 * * *"
   workflow_dispatch:
     inputs:
       publish:
@@ -149,7 +144,7 @@ jobs:
             [[ "$MEDIA_RUN_ID" =~ ^[1-9][0-9]*$ && "$MEDIA_ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$MEDIA_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           fi
       - name: Require main for Nightly publication
-        if: ${{ github.event_name == 'schedule' || inputs.publish }}
+        if: ${{ inputs.publish }}
         run: |
           if [ "$GITHUB_REF" != refs/heads/main ]; then
             echo '::error::Nightly publication requires refs/heads/main'
@@ -169,16 +164,7 @@ jobs:
         id: metadata
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python tools/nightly_release.py metadata --force "${{ github.event_name == 'workflow_dispatch' && inputs.force || false }}" --publish "${{ github.event_name == 'schedule' || inputs.publish }}" --scheduled "${{ github.event_name == 'schedule' }}" --github-output "$GITHUB_OUTPUT"
-
-      - name: Explain scheduled Nightly skips
-        if: ${{ github.event_name == 'schedule' && steps.metadata.outputs.should_build == 'false' }}
-        env:
-          NIGHTLY_SOURCE: ${{ steps.metadata.outputs.sha }}
-          NIGHTLY_SKIP_REASON: ${{ steps.metadata.outputs.skip_reason }}
-        run: |
-          reason=${NIGHTLY_SKIP_REASON:-No new source or an existing Nightly for today.}
-          printf '### Scheduled Nightly skipped\n\nSource %s\n\n%s\n' "$NIGHTLY_SOURCE" "$reason" >> "$GITHUB_STEP_SUMMARY"
+        run: python tools/nightly_release.py metadata --force "${{ inputs.force }}" --publish "${{ inputs.publish }}" --github-output "$GITHUB_OUTPUT"
 
   verify-source:
     name: Require green exact-source checks
@@ -218,7 +204,7 @@ jobs:
       source_ref: ${{ needs.prepare.outputs.sha }}
       previous_ref: ${{ needs.prepare.outputs.previous_ref }}
       channel: nightly
-      publish: ${{ github.event_name == 'schedule' || inputs.publish }}
+      publish: ${{ inputs.publish }}
       rehearse_optional_distributions: ${{ inputs.rehearse_optional_distributions || false }}
       require_phase3_ports: ${{ inputs.require_phase3_ports || false }}
       loongarch_iso_sha256: ${{ inputs.loongarch_iso_sha256 || '' }}
