@@ -1348,12 +1348,24 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
         errors.append("Release input preflight must check out the exact native and signed APK source roles")
     commands = [step.get("run", "") for step in steps]
     preflight = next((step for step in steps if "tools/check_release_preflight.py" in step.get("run", "")), {})
+    media = [step for step in steps if "tools/check_release_access.py" in step.get("run", "")]
+    if (len(media) != 1 or media[0].get("if") != "${{ inputs.loongarch_media_artifact_id != '' }}"
+            or media[0].get("env") != {
+                "GH_TOKEN": "${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN }}",
+                "MEDIA_RUN_ID": "${{ inputs.loongarch_media_run_id }}",
+                "MEDIA_ARTIFACT_ID": "${{ inputs.loongarch_media_artifact_id }}",
+                "MEDIA_ARTIFACT_DIGEST": "${{ inputs.loongarch_media_artifact_digest }}",
+            } or " ".join(media[0].get("run", "").split()) !=
+            'python -B tools/check_release_access.py --loongarch-media '
+            '"$MEDIA_RUN_ID" "$MEDIA_ARTIFACT_ID" "$MEDIA_ARTIFACT_DIGEST"'):
+        errors.append("Release media access preflight must use the exact retained artifact and read secret")
     sequence = (
-        "pip install -r tools/requirements-ci.txt", "tools/check_rust_client_policy.py",
+        "tools/check_release_access.py", "pip install -r tools/requirements-ci.txt", "tools/check_rust_client_policy.py",
         "tools/check_release_preflight.py", "tools/nightly_release.py verify-source",
     )
     actual = [marker for command in commands for marker in sequence if marker in command]
-    if (actual != list(sequence) or any("continue-on-error" in step or "if" in step for step in steps)
+    if (actual != list(sequence) or any("continue-on-error" in step or ("if" in step and step not in media)
+                                       for step in steps)
             or any(fragment not in preflight.get("run", "") for fragment in (
                 '--source-sha "$EXPECTED_SOURCE_SHA"', '--builder-repo .ci/emulebb-build --builder-sha "$EMULEBB_BUILD_REF"',
                 '--harness-repo .ci/emulebb-build-tests --harness-sha "$EMULEBB_BUILD_TESTS_REF"',

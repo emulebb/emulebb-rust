@@ -241,6 +241,16 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15.2"
+      - name: Check retained LoongArch media access before packaging
+        if: ${{ inputs.loongarch_media_artifact_id != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN }}
+          MEDIA_RUN_ID: ${{ inputs.loongarch_media_run_id }}
+          MEDIA_ARTIFACT_ID: ${{ inputs.loongarch_media_artifact_id }}
+          MEDIA_ARTIFACT_DIGEST: ${{ inputs.loongarch_media_artifact_digest }}
+        run: >-
+          python -B tools/check_release_access.py --loongarch-media
+          "$MEDIA_RUN_ID" "$MEDIA_ARTIFACT_ID" "$MEDIA_ARTIFACT_DIGEST"
       - name: Install pinned release preflight dependencies
         run: python -m pip install -r tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3
       - name: Check Rust release policy before packaging fan-out
@@ -1043,6 +1053,14 @@ jobs:
             ${{ runner.temp }}/emulebb-rust-out/reports/android-apk/**/*.log
             ${{ runner.temp }}/emulebb-rust-out/reports/android-apk/**/build.json
           if-no-files-found: warn
+          retention-days: 30
+      - name: Retain Kotlin preflight retry diagnostics
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emulebb-rust-android-kotlin-retry-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/emulebb-rust-out/reports/android-apk/**/kotlin-preflight-attempt-*.log
+          if-no-files-found: ignore
           retention-days: 30
 
   android-apk-admission:

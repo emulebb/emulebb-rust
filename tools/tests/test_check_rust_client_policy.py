@@ -485,11 +485,13 @@ class TestReleaseCiGate(unittest.TestCase):
         import yaml
         text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertEqual(CHECKER.check_release_input_preflight(text), [])
-        for mutation in ("wrong-checkout", "wrong-image", "missing-edge", "waived-policy", "inputs-after-source"):
+        for mutation in ("wrong-checkout", "wrong-image", "missing-edge", "waived-policy", "inputs-after-source",
+                         "media-disabled", "media-wrong-token", "media-after-checks"):
             with self.subTest(mutation=mutation):
                 workflow = yaml.safe_load(text)
                 steps = workflow["jobs"]["verify-source"]["steps"]
                 gate = next(step for step in steps if "tools/check_release_preflight.py" in step.get("run", ""))
+                media = next(step for step in steps if "tools/check_release_access.py" in step.get("run", ""))
                 if mutation == "wrong-checkout":
                     checkout = next(step for step in steps if step.get("with", {}).get("path") == ".ci/emulebb-build")
                     checkout["with"]["ref"] = "${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}"
@@ -500,6 +502,13 @@ class TestReleaseCiGate(unittest.TestCase):
                 elif mutation == "waived-policy":
                     policy = next(step for step in steps if "tools/check_rust_client_policy.py" in step.get("run", ""))
                     policy["continue-on-error"] = True
+                elif mutation == "media-disabled":
+                    media["if"] = False
+                elif mutation == "media-wrong-token":
+                    media["env"]["GH_TOKEN"] = "${{ secrets.GITHUB_TOKEN }}"
+                elif mutation == "media-after-checks":
+                    steps.remove(media)
+                    steps.append(media)
                 else:
                     steps.remove(gate)
                     steps.append(gate)
