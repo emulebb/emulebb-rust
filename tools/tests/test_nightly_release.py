@@ -392,7 +392,7 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
 class TestSourceWorkflowEligibility(unittest.TestCase):
     def setUp(self) -> None:
         self.sha = "a" * 40
-        self.ci = {"id": 20, "run_number": 8, "run_attempt": 2, "head_sha": self.sha, "path": ".github/workflows/ci.yml",
+        self.ci = {"id": 20, "run_number": 8, "run_attempt": 2, "head_sha": self.sha, "path": ".github/workflows/ci.yml", "event": "push",
                    "status": "completed", "conclusion": "success"}
         self.codeql = {**self.ci, "id": 30, "run_number": 15, "run_attempt": 1, "path": ".github/workflows/codeql.yml"}
         self.optional = {**self.ci, "id": 40, "run_number": 4, "run_attempt": 1, "path": ".github/workflows/optional-platforms.yml"}
@@ -486,9 +486,19 @@ class TestSourceWorkflowEligibility(unittest.TestCase):
                                    ("completed", "cancelled"), ("completed", "skipped")):
             with self.subTest(status=status, conclusion=conclusion):
                 self.runs["ci.yml"] = [{**self.ci, "id": 10, "run_number": 7, "conclusion": "success"},
-                                       {**self.ci, "status": status, "conclusion": conclusion}]
+                                       {**self.ci, "status": status, "conclusion": conclusion},
+                                       {**self.ci, "id": 21, "run_number": 9, "event": "workflow_dispatch"}]
                 with self.assertRaisesRegex(NIGHTLY.SourceChecksNotReady, "latest workflow attempt"):
                     self.verify()
+
+    def test_ad_hoc_dispatch_does_not_supersede_required_ci(self) -> None:
+        self.ci["event"] = "pull_request"
+        dispatch = {**self.ci, "id": 21, "run_number": 9, "event": "workflow_dispatch"}
+        self.runs["ci.yml"].append(dispatch)
+        self.assertEqual(self.verify()["Required CI"]["runId"], self.ci["id"])
+        self.runs["ci.yml"] = [dispatch]
+        with self.assertRaisesRegex(NIGHTLY.SourceChecksPending, "No Required CI workflow invocation"):
+            self.verify()
 
     def test_missing_source_workflow_is_not_ready(self) -> None:
         self.runs["ci.yml"] = []
@@ -529,6 +539,8 @@ class TestSourceWorkflowEligibility(unittest.TestCase):
         invalid_rows = (
             {},
             {key: value for key, value in self.ci.items() if key != "head_sha"},
+            {key: value for key, value in self.ci.items() if key != "event"},
+            {**self.ci, "event": "unknown"},
             {**self.ci, "head_sha": "b" * 40},
             {**self.ci, "path": ".github/workflows/branch-check.yml"},
         )
