@@ -631,14 +631,19 @@ def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "
             continue
         rows = _action_rows(f"repos/{repository}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100",
                             "workflow_runs", deadline=deadline)
-        if not rows:
-            raise SourceChecksPending(f"No {check} workflow invocation for source {sha}")
         # WHY: this endpoint already filters by source. Dropping malformed or
         # foreign rows would disguise a broken inventory as an ordinary skip.
         for row in rows:
             if (row.get("head_sha") != sha or row.get("path") != f".github/workflows/{workflow}"
+                    or (check == "Required CI" and row.get("event") not in ("push", "pull_request", "workflow_dispatch"))
                     or any(type(row.get(key)) is not int or row[key] <= 0 for key in ("id", "run_number", "run_attempt"))):
                 raise RuntimeError(f"Invalid {check} workflow identity")
+        if check == "Required CI":
+            # WHY: ci.yml dispatches produce Ad-hoc CI checks. Select the latest
+            # push or PR invocation that can produce Required CI.
+            rows = [row for row in rows if row["event"] in ("push", "pull_request")]
+        if not rows:
+            raise SourceChecksPending(f"No {check} workflow invocation for source {sha}")
         # WHY: an older green check must not mask a newer failed or queued
         # workflow, including one whose aggregate job has not started yet.
         # GitHub's run_number increments per workflow invocation and remains

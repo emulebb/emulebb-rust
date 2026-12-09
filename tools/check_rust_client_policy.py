@@ -1608,7 +1608,7 @@ def check_release_image_security(
         errors.append(".github/workflows/release.yml must checksum the final evidence and documentation before writing the candidate")
     for supplied, filename, pattern, label in (
         (dockerfile_text, "Dockerfile", r"ghcr\.io/linuxserver/baseimage-debian:trixie", "Debian 13 (Trixie)"),
-        (alpine_text, "Dockerfile.alpine", r"ghcr\.io/linuxserver/baseimage-alpine:3\.24", "Alpine 3.24"),
+        (alpine_text, "Dockerfile.alpine", r"ghcr\.io/linuxserver/baseimage-alpine:3\.25", "Alpine 3.25"),
     ):
         recipe = supplied if supplied is not None else (ROOT / "packaging/docker" / filename).read_text(encoding="utf-8")
         if not re.search(rf"(?m)^FROM\s+{pattern}@sha256:[0-9a-f]{{64}}\s*$", recipe):

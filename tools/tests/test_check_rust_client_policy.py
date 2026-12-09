@@ -768,9 +768,9 @@ class TestReleaseImageSecurity(unittest.TestCase):
         self.assertTrue(any("must not install CPU emulation" in error for error in errors))
 
     def test_rejects_an_alpine_runtime_without_a_digest(self) -> None:
-        errors = CHECKER.check_release_image_security(alpine_text="FROM ghcr.io/linuxserver/baseimage-alpine:3.24\n")
+        errors = CHECKER.check_release_image_security(alpine_text="FROM ghcr.io/linuxserver/baseimage-alpine:3.25\n")
         self.assertEqual(len(errors), 1)
-        self.assertIn("Alpine 3.24", errors[0])
+        self.assertIn("Alpine 3.25", errors[0])
 
     def test_final_checksum_cannot_precede_image_evidence(self) -> None:
         workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
