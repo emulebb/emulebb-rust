@@ -93,8 +93,20 @@ pub struct DownloadPartPage {
 impl EmulebbCore {
     pub async fn download_detail(&self, id: JobId) -> Result<Option<RetainedRead<DownloadDetail>>> {
         self.persistence_owner.check_coherent_state()?;
+        let started = std::time::Instant::now();
         let _fence = self.ed2k_transfers.lock_category_publication().await;
-        let Some(detail) = self.ed2k_transfers.download_detail(id).await? else {
+        let category_ready = std::time::Instant::now();
+        let detail = self.ed2k_transfers.download_detail(id).await;
+        if started.elapsed() >= std::time::Duration::from_secs(1) {
+            tracing::warn!(
+                job_id = %id,
+                category_wait_ms = (category_ready - started).as_millis(),
+                retained_read_ms = category_ready.elapsed().as_millis(),
+                succeeded = detail.is_ok(),
+                "slow download detail preparation"
+            );
+        }
+        let Some(detail) = detail? else {
             return Ok(None);
         };
         let mut verifying = self.ed2k_transfers.verifying_downloads().await;
