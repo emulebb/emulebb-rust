@@ -54,6 +54,10 @@ struct DownloadSelection {
     after: Option<JobId>,
     pending: Vec<DownloadCandidate>,
     consecutive_ranked: u8,
+    remembered_after: Option<JobId>,
+    remembered_exhausted: bool,
+    remembered: Vec<DownloadCandidate>,
+    last_was_remembered: bool,
 }
 
 struct DownloadCandidate {
@@ -103,6 +107,28 @@ impl DownloadSelection {
             self.consecutive_ranked = self.consecutive_ranked.saturating_add(1);
         }
         Some(job)
+    }
+
+    fn take_for_preparation(&mut self) -> Option<(DownloadCandidate, bool)> {
+        // Alternate when both lanes have work. A direct hint earns a probe,
+        // while only verified availability can rank a ready peer.
+        if !self.last_was_remembered
+            && let Some(job) = self.remembered.pop()
+        {
+            self.pending
+                .retain(|candidate| candidate.token != job.token);
+            self.last_was_remembered = true;
+            return Some((job, true));
+        }
+        if let Some(job) = self.take_next() {
+            self.remembered
+                .retain(|candidate| candidate.token != job.token);
+            self.last_was_remembered = false;
+            return Some((job, false));
+        }
+        let job = self.remembered.pop()?;
+        self.last_was_remembered = true;
+        Some((job, true))
     }
 }
 
@@ -166,7 +192,9 @@ impl EmulebbCore {
             // WHY: source-less preparations retire without retaining a wake.
             // Refill their bounded slots during this cursor pass; once the
             // pass is exhausted, keep the retry clock instead of hot rescanning.
-            if selection.after.is_some()
+            if (selection.after.is_some()
+                || selection.remembered_after.is_some()
+                || !selection.remembered.is_empty())
                 && self.download_attempts.available().1 > 0
                 && let Err(error) = self
                     .select_download_page(&mut selection, &mut preparations, &shutdown)
@@ -197,6 +225,7 @@ impl EmulebbCore {
                 }
                 _ = interval.tick() => {
                     ticks.send_replace(());
+                    selection.remembered_exhausted = false;
                     self.refresh_download_admission(&mut memory).await;
                     if let Err(error) = self.select_download_page(&mut selection, &mut preparations, &shutdown).await {
                         tracing::warn!(%error, "download selection deferred");
@@ -364,6 +393,25 @@ impl EmulebbCore {
         if self.download_attempts.available().1 == 0 {
             return Ok(());
         }
+        if selection.remembered.is_empty() && !selection.remembered_exhausted {
+            let page = self
+                .ed2k_transfers
+                .remembered_download_candidates(selection.remembered_after, PAGE_SIZE)
+                .await?;
+            selection.remembered_after = page.next_after;
+            selection.remembered_exhausted = page.next_after.is_none();
+            selection.remembered = page
+                .candidates
+                .iter()
+                .rev()
+                .map(|job| DownloadCandidate {
+                    token: job.token,
+                    hash: Ed2kHash::from_bytes(job.hash),
+                    remaining_bytes: Some(job.remaining_bytes),
+                    useful_sources: 0,
+                })
+                .collect();
+        }
         if selection.pending.is_empty() {
             let page = self
                 .ed2k_transfers
@@ -392,12 +440,15 @@ impl EmulebbCore {
             job.useful_sources = count;
         }
         while !shutdown.is_cancelled() && self.download_attempts.available().1 > 0 {
-            let Some(DownloadCandidate {
-                token,
-                hash,
-                remaining_bytes,
-                ..
-            }) = selection.take_next()
+            let Some((
+                DownloadCandidate {
+                    token,
+                    hash,
+                    remaining_bytes,
+                    ..
+                },
+                remembered,
+            )) = selection.take_for_preparation()
             else {
                 break;
             };
@@ -413,13 +464,14 @@ impl EmulebbCore {
                 target: "emulebb_core::download_source_preparation",
                 job_id = token.job_id.get(),
                 generation = token.generation,
+                remembered,
                 "download preparation admitted"
             );
             let core = self.clone();
             let shutdown = shutdown.clone();
             workers.spawn(async move {
                 if let Some(remaining_bytes) = remaining_bytes {
-                    match core.prepare_download_sources(&guard, &shutdown).await {
+                    match core.prepare_download_sources(&guard, &shutdown, remembered).await {
                         Ok(crate::download_preparation::DownloadPreparation::Waiting) => None,
                         Ok(source) => {
                             let ready = ReadyDownload { guard, source, remaining_bytes, rare: false, useful_sources: 0 };
@@ -964,6 +1016,28 @@ fn collect_ready(
 mod tests {
     use super::*;
     use crate::{DownloadCreate, DownloadCreateSource};
+
+    #[test]
+    fn remembered_downloads_alternate_with_older_jobs_and_deduplicate_admission() {
+        let candidate = |id| DownloadCandidate {
+            token: JobToken {
+                job_id: JobId::new(id).unwrap(),
+                generation: 0,
+            },
+            hash: Ed2kHash([0; 16]),
+            remaining_bytes: Some(1024),
+            useful_sources: 0,
+        };
+        let mut selection = DownloadSelection {
+            pending: vec![candidate(1), candidate(2), candidate(100)],
+            remembered: vec![candidate(101), candidate(100)],
+            ..Default::default()
+        };
+        let order = std::iter::from_fn(|| selection.take_for_preparation())
+            .map(|(job, remembered)| (job.token.job_id.get(), remembered))
+            .collect::<Vec<_>>();
+        assert_eq!(order, [(100, true), (1, false), (101, true), (2, false)]);
+    }
 
     #[test]
     fn source_bands_prioritize_useful_jobs_and_preserve_an_unknown_probe() {

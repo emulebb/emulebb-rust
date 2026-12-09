@@ -77,7 +77,7 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
             .try_prepare(token, hash.parse().unwrap())
             .unwrap();
         let source = core
-            .prepare_download_sources(&guard, &shutdown)
+            .prepare_download_sources(&guard, &shutdown, false)
             .await
             .unwrap();
         assert!(matches!(

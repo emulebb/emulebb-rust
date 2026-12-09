@@ -37,6 +37,56 @@ fn counts(store: &MetadataStore, unfinished: u64, completed: u64) {
 }
 
 #[test]
+fn remembered_download_cursor_skips_stopped_jobs_and_source_less_history() {
+    let store = MetadataStore::in_memory().unwrap();
+    let unknown = add(&store, 1, None, 8);
+    let stopped = add(&store, 2, None, 8);
+    let remembered = add(&store, 3, None, 8);
+    let conn = store.connection().unwrap();
+    conn.execute(
+        "UPDATE download_jobs SET intent='started' WHERE id IN (?1,?2)",
+        [unknown.token.job_id, remembered.token.job_id],
+    )
+    .unwrap();
+    for (job_id, port) in [
+        (stopped.token.job_id, 4662),
+        (stopped.token.job_id, 4663),
+        (remembered.token.job_id, 4662),
+    ] {
+        conn.execute(
+            "INSERT INTO download_job_sources(job_id,ip,tcp_port,first_seen_at_s,last_seen_at_s)
+             VALUES(?1,'127.0.0.1',?2,1,1)",
+            params![job_id, port],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let first = store.remembered_download_candidates(None, 1).unwrap();
+    assert!(first.candidates.is_empty());
+    assert_eq!(first.next_after, Some(stopped.token.job_id));
+    let second = store
+        .remembered_download_candidates(first.next_after, 1)
+        .unwrap();
+    assert_eq!(second.next_after, Some(remembered.token.job_id));
+    assert_eq!(
+        second.candidates,
+        [RememberedDownloadCandidate {
+            token: remembered.token,
+            hash: [3; 16],
+            remaining_bytes: 16,
+        }]
+    );
+    assert_eq!(
+        store
+            .remembered_download_candidates(second.next_after, 1)
+            .unwrap()
+            .next_after,
+        None
+    );
+}
+
+#[test]
 fn waiting_counter_tracks_lifecycle_and_excludes_only_matching_selected_jobs() {
     let store = MetadataStore::in_memory().unwrap();
     let a = add(&store, 91, None, 8);

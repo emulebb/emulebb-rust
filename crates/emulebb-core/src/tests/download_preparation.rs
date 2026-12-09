@@ -650,7 +650,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
         .unwrap();
     let shutdown = CancellationToken::new();
     let DownloadPreparation::Direct(ready) = download
-        .prepare_download_sources(&guard, &shutdown)
+        .prepare_download_sources(&guard, &shutdown, false)
         .await
         .unwrap()
     else {
@@ -805,7 +805,7 @@ async fn expired_prepared_sources_settle_before_and_after_begin_handoff() {
             .try_prepare(original, hash)
             .unwrap();
         let DownloadPreparation::Direct(mut ready) = download
-            .prepare_download_sources(&guard, &CancellationToken::new())
+            .prepare_download_sources(&guard, &CancellationToken::new(), false)
             .await
             .unwrap()
         else {
@@ -914,7 +914,7 @@ async fn known_size_waiting_preparation_never_hydrates_without_a_useful_source()
         .download_resource_snapshot()
         .resident_bytes;
     assert!(matches!(
-        core.prepare_download_sources(&guard, &CancellationToken::new())
+        core.prepare_download_sources(&guard, &CancellationToken::new(), false)
             .await
             .unwrap(),
         DownloadPreparation::Waiting
