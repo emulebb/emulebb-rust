@@ -1,4 +1,18 @@
 use super::*;
+use crate::{LibraryFileQuery, LibraryFileSort};
+
+fn prepare_statistics_sort(store: &MetadataStore, sort: LibraryFileSort) {
+    store
+        .library_file_page(
+            &LibraryFileQuery {
+                sort,
+                limit: 1,
+                ..Default::default()
+            },
+            crate::LIBRARY_READ_MAX_BYTES,
+        )
+        .unwrap();
+}
 
 fn seed(store: &mut MetadataStore, byte: u8) -> String {
     let hash = hex::encode([byte; 16]);
@@ -207,24 +221,28 @@ fn session_statistic_indexes_support_bounded_scalar_seeks() {
             capture(&delta(&second, 3, 1, 2)),
         ])
         .unwrap();
-    let conn = store.connection().unwrap();
-    for (field, index, expected) in [
+    for (sort, field, index, expected) in [
         (
+            LibraryFileSort::SessionUploadedBytes,
             "uploaded_bytes",
             "session_upload_bytes_idx",
             second.as_str(),
         ),
         (
+            LibraryFileSort::SessionUploadRequests,
             "upload_requests",
             "session_upload_requests_idx",
             second.as_str(),
         ),
         (
+            LibraryFileSort::SessionAcceptedUploads,
             "accepted_sessions",
             "session_upload_accepts_idx",
             first.as_str(),
         ),
     ] {
+        prepare_statistics_sort(&store, sort);
+        let conn = store.connection().unwrap();
         let sql = format!(
             "SELECT lower(hex(ed2k_hash)),{field} FROM temp.session_file_upload_statistics
             WHERE present=0 AND ({field},ed2k_hash)>(?1,?2) ORDER BY {field},ed2k_hash LIMIT 1"
@@ -330,16 +348,51 @@ fn every_statistic_orders_the_full_hundred_thousand_hash_population_without_sort
         .unwrap(),
         100_000
     );
-    for (field, index) in [
-        ("uploaded_bytes", "session_upload_bytes_idx"),
-        ("upload_requests", "session_upload_requests_idx"),
-        ("accepted_sessions", "session_upload_accepts_idx"),
-        ("lifetime_bytes", "lifetime_upload_bytes_idx"),
-        ("lifetime_requests", "lifetime_upload_requests_idx"),
-        ("lifetime_accepts", "lifetime_upload_accepts_idx"),
-        ("last_requested_at_s", "last_upload_requested_idx"),
-        ("last_uploaded_at_s", "last_uploaded_idx"),
+    drop(conn);
+    for (sort, field, index) in [
+        (
+            LibraryFileSort::SessionUploadedBytes,
+            "uploaded_bytes",
+            "session_upload_bytes_idx",
+        ),
+        (
+            LibraryFileSort::SessionUploadRequests,
+            "upload_requests",
+            "session_upload_requests_idx",
+        ),
+        (
+            LibraryFileSort::SessionAcceptedUploads,
+            "accepted_sessions",
+            "session_upload_accepts_idx",
+        ),
+        (
+            LibraryFileSort::LifetimeUploadedBytes,
+            "lifetime_bytes",
+            "lifetime_upload_bytes_idx",
+        ),
+        (
+            LibraryFileSort::LifetimeUploadRequests,
+            "lifetime_requests",
+            "lifetime_upload_requests_idx",
+        ),
+        (
+            LibraryFileSort::LifetimeAcceptedUploads,
+            "lifetime_accepts",
+            "lifetime_upload_accepts_idx",
+        ),
+        (
+            LibraryFileSort::LastRequestedAt,
+            "last_requested_at_s",
+            "last_upload_requested_idx",
+        ),
+        (
+            LibraryFileSort::LastUploadedAt,
+            "last_uploaded_at_s",
+            "last_uploaded_idx",
+        ),
     ] {
+        prepare_statistics_sort(&store, sort);
+        let conn = store.connection().unwrap();
         let sort_key = match field {
             "last_requested_at_s" => "last_requested_key",
             "last_uploaded_at_s" => "last_uploaded_key",
@@ -405,8 +458,7 @@ fn every_statistic_orders_the_full_hundred_thousand_hash_population_without_sort
             0
         );
     }
-    let before = conn.total_changes();
-    drop(conn);
+    let before = store.connection().unwrap().total_changes();
     store.publish_file_upload_captures(&[active]).unwrap();
     assert_eq!(
         store.connection().unwrap().total_changes(),

@@ -243,6 +243,18 @@ fn views_include_client_knowledge_and_preserve_independent_presence_and_policy()
 #[test]
 fn summary_reads_defer_statistics_presence_and_statistics_pages_catch_up() {
     let store = fixture();
+    let statistics_indexes = || {
+        store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM temp.sqlite_schema
+                 WHERE type='index' AND tbl_name='session_file_upload_statistics' AND sql IS NOT NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
     let pending = || {
         store
             .connection()
@@ -257,6 +269,7 @@ fn summary_reads_defer_statistics_presence_and_statistics_pages_catch_up() {
     let summary = page(&store, &query(LibraryFileView::Shared));
     assert_eq!(ids(&summary), vec![hex::encode(hash(2))]);
     assert_eq!(pending(), 2);
+    assert_eq!(statistics_indexes(), 0);
     let statistics_query = LibraryFileQuery {
         view: LibraryFileView::Shared,
         sort: LibraryFileSort::SessionUploadedBytes,
@@ -267,6 +280,7 @@ fn summary_reads_defer_statistics_presence_and_statistics_pages_catch_up() {
     assert_eq!(sorted.total, Some(1));
     assert_eq!(sorted.files, summary.files);
     assert_eq!(pending(), 0);
+    assert_eq!(statistics_indexes(), 1);
 
     // Two refreshes with opposite presence changes collapse to the latest state.
     for accessible in [false, true] {
@@ -288,6 +302,17 @@ fn summary_reads_defer_statistics_presence_and_statistics_pages_catch_up() {
     assert_eq!(sorted.total, Some(1));
     assert_eq!(sorted.files, summary.files);
     assert_eq!(pending(), 0);
+    assert_eq!(statistics_indexes(), 1);
+    let next_sort = page(
+        &store,
+        &LibraryFileQuery {
+            sort: LibraryFileSort::LastUploadedAt,
+            ..statistics_query
+        },
+    );
+    assert_eq!(next_sort.total, Some(1));
+    assert_eq!(next_sort.files, summary.files);
+    assert_eq!(statistics_indexes(), 2);
 }
 
 #[test]
@@ -616,16 +641,18 @@ fn indexed_queries_seek_all_views_and_sorts_among_a_hundred_thousand_hashes() {
     );
     assert_eq!(present.total, Some(100));
     assert_eq!(present.files[0].file_hash, hex::encode(key(99_900)));
-    let statistics_present = page(
-        &store,
-        &LibraryFileQuery {
-            sort: LibraryFileSort::SessionUploadedBytes,
-            count_total: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(statistics_present.total, present.total);
-    assert_eq!(statistics_present.files, present.files);
+    for sort in SORTS.into_iter().filter(|sort| !sort.is_summary()) {
+        let statistics_present = page(
+            &store,
+            &LibraryFileQuery {
+                sort,
+                count_total: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(statistics_present.total, present.total);
+        assert_eq!(statistics_present.files, present.files);
+    }
     for view in [
         LibraryFileView::AllKnown,
         LibraryFileView::Present,

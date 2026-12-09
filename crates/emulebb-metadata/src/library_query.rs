@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, Row, params_from_iter, types::Value};
+use rusqlite::{Connection, OptionalExtension, Row, params_from_iter, types::Value};
 
 use crate::{MetadataFileUploadStatistics, MetadataFileUploadTotals, MetadataStore};
 
@@ -51,11 +51,11 @@ impl LibraryFileSort {
         matches!(self, Self::DisplayName | Self::SizeBytes)
     }
 
-    fn key(self, alias: &str) -> String {
-        // WHY: SQLite expression-index row tuples can order correctly yet walk
-        // the entire presence cohort at a late cursor. Generated non-null key
-        // columns permit actual indexed tuple seeks and distinguish null from 0.
-        let column = match self {
+    // WHY: SQLite expression-index row tuples can order correctly yet walk
+    // the entire presence cohort at a late cursor. Generated non-null key
+    // columns permit actual indexed tuple seeks and distinguish null from 0.
+    fn column(self) -> &'static str {
+        match self {
             Self::DisplayName => "name_key",
             Self::SizeBytes => "size_key",
             Self::SessionUploadedBytes => "uploaded_bytes",
@@ -66,8 +66,29 @@ impl LibraryFileSort {
             Self::LifetimeAcceptedUploads => "lifetime_accepts",
             Self::LastRequestedAt => "last_requested_key",
             Self::LastUploadedAt => "last_uploaded_key",
-        };
-        format!("{alias}.{column}")
+        }
+    }
+
+    fn key(self, alias: &str) -> String {
+        format!("{alias}.{}", self.column())
+    }
+
+    fn ensure_statistics_index(self, conn: &Connection) -> Result<()> {
+        // Build only the index that a statistics page needs, after reconciling
+        // presence so the first build indexes the current rows in one pass.
+        let name = self.index();
+        let exists = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE type='index' AND name=?1)",
+            )?
+            .query_row([name], |row| row.get::<_, bool>(0))?;
+        if !exists {
+            conn.execute_batch(&format!(
+                "CREATE INDEX temp.{name} ON session_file_upload_statistics(present,{},ed2k_hash);",
+                self.column(),
+            ))?;
+        }
+        Ok(())
     }
 }
 
@@ -391,6 +412,10 @@ impl MetadataStore {
             crate::library_projection::refresh_statistics_presence(&tx)?;
         }
         let presence_ready = Instant::now();
+        if !query.sort.is_summary() {
+            query.sort.ensure_statistics_index(&tx)?;
+        }
+        let index_ready = Instant::now();
         crate::library_projection::refresh_names(&tx)?;
         let names_ready = Instant::now();
         let (source, mut values) = source_and_filters(query, search.as_deref());
@@ -445,7 +470,8 @@ impl MetadataStore {
                 connection_wait_ms = (acquired - started).as_millis(),
                 transaction_setup_ms = (refresh_started - acquired).as_millis(),
                 presence_refresh_ms = (presence_ready - refresh_started).as_millis(),
-                name_refresh_ms = (names_ready - presence_ready).as_millis(),
+                statistics_index_ms = (index_ready - presence_ready).as_millis(),
+                name_refresh_ms = (names_ready - index_ready).as_millis(),
                 count_ms = (count_ready - names_ready).as_millis(),
                 page_and_commit_ms = count_ready.elapsed().as_millis(),
                 "slow library file page"
