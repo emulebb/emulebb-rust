@@ -13,6 +13,9 @@ pub(crate) fn initialize(conn: &Connection) -> Result<()> {
          CREATE TEMP TABLE session_library_pending (
             known_file_id INTEGER PRIMARY KEY
          ) STRICT;
+         CREATE TEMP TABLE session_library_statistics_presence_pending (
+            known_file_id INTEGER PRIMARY KEY
+         ) STRICT;
          CREATE TEMP TABLE session_library_revision (
             id INTEGER PRIMARY KEY CHECK(id = 1), cached_durable_revision INTEGER NOT NULL
          ) STRICT;
@@ -39,7 +42,16 @@ pub(crate) fn initialize(conn: &Connection) -> Result<()> {
                 SELECT k.id,k.ed2k_hash,k.size_bytes,k.sharing_enabled FROM known_files k WHERE k.id=new.known_file_id;
          END;
          CREATE TEMP TRIGGER library_file_remove AFTER DELETE ON main.library_files
-         BEGIN DELETE FROM session_library_files WHERE known_file_id=old.known_file_id; END;
+         BEGIN
+            DELETE FROM session_library_files WHERE known_file_id=old.known_file_id;
+            DELETE FROM session_library_statistics_presence_pending WHERE known_file_id=old.known_file_id;
+         END;
+         CREATE TEMP TRIGGER library_file_statistics_presence AFTER UPDATE OF present ON session_library_files
+         WHEN old.present IS NOT new.present
+         BEGIN
+            INSERT INTO session_library_statistics_presence_pending VALUES(new.known_file_id)
+                ON CONFLICT(known_file_id) DO NOTHING;
+         END;
          CREATE TEMP TRIGGER library_file_metadata_update
          AFTER UPDATE OF display_name,size_bytes,sharing_enabled,ed2k_hash ON main.known_files
          BEGIN
@@ -122,16 +134,24 @@ pub(crate) fn refresh(conn: &Connection) -> Result<()> {
          UPDATE temp.session_library_files SET present=EXISTS(
             SELECT 1 FROM temp.session_library_catalog c WHERE c.known_file_id=session_library_files.known_file_id)
             WHERE known_file_id IN (SELECT known_file_id FROM temp.session_library_pending);
-         UPDATE temp.session_file_upload_statistics SET present=(
-            SELECT f.present FROM temp.session_library_files f WHERE f.known_file_id=session_file_upload_statistics.known_file_id)
-            WHERE known_file_id IN (SELECT known_file_id FROM temp.session_library_pending)
-              AND present IS NOT (SELECT f.present FROM temp.session_library_files f
-                  WHERE f.known_file_id=session_file_upload_statistics.known_file_id);
          DELETE FROM temp.session_library_pending;"
     ))?;
     conn.execute(
         "UPDATE temp.session_library_revision SET cached_durable_revision = ?1 WHERE id = 1 AND cached_durable_revision IS NOT ?1",
         [durable],
+    )?;
+    Ok(())
+}
+
+/// Refresh the presence keys in upload-stat sort indexes in the caller's
+/// transaction. Ordinary library reads use the file projection directly.
+pub(crate) fn refresh_statistics_presence(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "UPDATE temp.session_file_upload_statistics AS s SET present=f.present
+         FROM temp.session_library_statistics_presence_pending p
+         CROSS JOIN temp.session_library_files f ON f.known_file_id=p.known_file_id
+         WHERE s.known_file_id=p.known_file_id AND s.present IS NOT f.present;
+         DELETE FROM temp.session_library_statistics_presence_pending;",
     )?;
     Ok(())
 }
