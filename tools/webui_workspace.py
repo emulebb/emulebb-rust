@@ -4,7 +4,11 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -30,6 +34,33 @@ class WebUiWorkspace:
     dist: Path
     env: dict[str, str]
     output_root: Path
+
+
+def install_webui_dependencies(npm: str, workspace: WebUiWorkspace) -> None:
+    """Verify the locked TypeScript launcher after npm's optional install."""
+    install = [npm, "ci", "--ignore-scripts", "--include=optional"]
+    probe = ["node", "node_modules/typescript/lib/tsc.js", "--version"]
+
+    def install_and_probe(args: list[str]) -> subprocess.CompletedProcess[str]:
+        print("+ " + " ".join(args), flush=True)
+        subprocess.run(args, cwd=workspace.source, env=workspace.env, check=True)
+        return subprocess.run(probe, cwd=workspace.source, env=workspace.env,
+                              text=True, capture_output=True, errors="replace")
+
+    result = install_and_probe(install)
+    if result.returncode and re.search(
+        r"(?m)^Error: Unable to resolve @typescript/typescript-[a-z0-9-]+\.", result.stderr
+    ):
+        print("npm omitted the locked TypeScript platform package; retrying with a fresh cache",
+              file=sys.stderr, flush=True)
+        cache = require_output_path(Path(workspace.env["NPM_CONFIG_CACHE"]),
+                                    workspace.output_root, "npm cache")
+        with tempfile.TemporaryDirectory(prefix="locked-install-", dir=cache) as fresh:
+            result = install_and_probe([*install, "--cache", fresh])
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+    result.check_returncode()
+    print(result.stdout, end="", flush=True)
 
 
 def npm_child_environment(env: Mapping[str, str]) -> dict[str, str]:

@@ -32,7 +32,9 @@ class TestWebUiExecutionModes(unittest.TestCase):
                 patch.object(WEBUI_TEST.sys, "platform", platform), \
                 patch.object(WEBUI_TEST, "npm_command", return_value="pinned-npm"), \
                 patch.object(WEBUI_TEST, "prepare_webui_workspace", return_value=workspace) as stage, \
-                patch.object(WEBUI_TEST, "run", side_effect=failure) as run:
+                patch.object(WEBUI_TEST, "run", side_effect=failure) as run, \
+                patch.object(WEBUI_TEST, "install_webui_dependencies",
+                             side_effect=lambda npm, staged: run([npm, "install-locked"], staged)):
             if failure:
                 with self.assertRaises(subprocess.CalledProcessError):
                     WEBUI_TEST.main(arguments)
@@ -48,7 +50,7 @@ class TestWebUiExecutionModes(unittest.TestCase):
                 stage.assert_called_once_with("webui-test")
                 dependencies = ["--with-deps"] if platform == "linux" else []
                 self.assertEqual(commands, [
-                    ["pinned-npm", "ci", "--ignore-scripts"],
+                    ["pinned-npm", "install-locked"],
                     ["pinned-npm", "run", "test:unit"],
                     ["pinned-npm", "exec", "--", "playwright", "install", *dependencies, "chromium", "webkit"],
                     ["pinned-npm", "run", "test:e2e"],
@@ -58,7 +60,7 @@ class TestWebUiExecutionModes(unittest.TestCase):
     def test_linux_system_dependency_setup_is_separate_from_browser_tests(self):
         _, _, setup = self.exercise(["--install-system-deps"], platform="linux")
         self.assertEqual(setup, [
-            ["pinned-npm", "ci", "--ignore-scripts"],
+            ["pinned-npm", "install-locked"],
             ["pinned-npm", "exec", "--", "playwright", "install-deps", "chromium", "webkit"],
         ])
         _, _, commands = self.exercise([], platform="linux", system_dependencies_ready=True)
@@ -77,14 +79,14 @@ class TestWebUiExecutionModes(unittest.TestCase):
         pinned.assert_called_once()
         self.assertEqual(pinned.call_args.args[0], [sys.executable, str(SCRIPT_PATH.with_name("test_webui.py"))])
         stage.assert_called_once_with("webui-typecheck")
-        self.assertEqual(commands, [["pinned-npm", "ci", "--ignore-scripts"], ["pinned-npm", "run", "typecheck"]])
+        self.assertEqual(commands, [["pinned-npm", "install-locked"], ["pinned-npm", "run", "typecheck"]])
 
     def test_unit_only_runs_locked_type_and_unit_checks_without_browsers(self):
         pinned, stage, commands = self.exercise(["--unit-only"])
         pinned.assert_called_once()
         stage.assert_called_once_with("webui-unit")
         self.assertEqual(commands, [
-            ["pinned-npm", "ci", "--ignore-scripts"],
+            ["pinned-npm", "install-locked"],
             ["pinned-npm", "run", "typecheck"],
             ["pinned-npm", "run", "test:unit"],
         ])
@@ -108,6 +110,36 @@ class TestWebUiExecutionModes(unittest.TestCase):
 
 
 class TestWebUiWorkspace(unittest.TestCase):
+    def test_install_retries_only_missing_native_typescript_with_a_fresh_cache(self):
+        install = ["pinned-npm", "ci", "--ignore-scripts", "--include=optional"]
+        probe = ["node", "node_modules/typescript/lib/tsc.js", "--version"]
+        optional_missing = "Error: Unable to resolve @typescript/typescript-darwin-x64. Missing package\n"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "cache"
+            cache.mkdir()
+            workspace = WEBUI_WORKSPACE.WebUiWorkspace(root, root / "dist", {"NPM_CONFIG_CACHE": str(cache)}, root)
+            for first_error, last_error in [(optional_missing, ""), (optional_missing, optional_missing),
+                                            ("Error: compiler failed\n", None)]:
+                with self.subTest(first_error=first_error, last_error=last_error):
+                    first = subprocess.CompletedProcess(probe, 1, "", first_error)
+                    responses = [None, first]
+                    if last_error is not None:
+                        responses += [None, subprocess.CompletedProcess(probe, bool(last_error), "7.0.2", last_error)]
+                    with patch.object(WEBUI_WORKSPACE.subprocess, "run", side_effect=responses) as run, \
+                            patch("builtins.print"):
+                        if last_error == "":
+                            WEBUI_WORKSPACE.install_webui_dependencies("pinned-npm", workspace)
+                        else:
+                            with self.assertRaises(subprocess.CalledProcessError):
+                                WEBUI_WORKSPACE.install_webui_dependencies("pinned-npm", workspace)
+                    commands = [call.args[0] for call in run.call_args_list]
+                    self.assertEqual(commands[:2], [install, probe])
+                    self.assertEqual(len(commands), 2 if last_error is None else 4)
+                    if last_error is not None:
+                        self.assertEqual(commands[2][:-1], [*install, "--cache"])
+                        self.assertEqual(Path(commands[2][-1]).parent, cache)
+
     def test_child_environment_drops_only_inherited_exec_call_without_mutating_parent(self) -> None:
         inherited = {
             "npm_config_call": "outer command", "NPM_CONFIG_CALL": "outer command",

@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-from webui_workspace import WebUiWorkspace, prepare_webui_workspace
+from webui_workspace import WebUiWorkspace, install_webui_dependencies, prepare_webui_workspace
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.unit_only:
         workspace_name = "webui-unit"
     workspace = prepare_webui_workspace(workspace_name)
-    run([npm, "ci", "--ignore-scripts"], workspace)
+    install_webui_dependencies(npm, workspace)
     if args.install_system_deps:
         run([npm, "exec", "--", "playwright", "install-deps", "chromium", "webkit"], workspace)
         return 0

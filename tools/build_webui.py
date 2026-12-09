@@ -16,6 +16,7 @@ sys.dont_write_bytecode = True
 from webui_workspace import (
     WebUiWorkspace,
     assert_paths_do_not_overlap,
+    install_webui_dependencies,
     prepare_webui_workspace,
     prepare_webui_workspace_at,
     require_output_path,
@@ -45,7 +46,7 @@ def build_and_stage(stage_dir: Path, workspace: WebUiWorkspace) -> None:
     if not (workspace.source / "package-lock.json").is_file():
         raise SystemExit("webui/package-lock.json is required; run npm install after dependency edits")
     npm = npm_command()
-    run([npm, "ci", "--ignore-scripts"], workspace)
+    install_webui_dependencies(npm, workspace)
     run(
         [npm, "run", "build", "--", "--outDir", str(workspace.dist), "--emptyOutDir"],
         workspace,
