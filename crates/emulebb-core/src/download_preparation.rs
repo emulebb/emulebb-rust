@@ -264,6 +264,12 @@ impl EmulebbCore {
                 };
                 let mut not_started = false;
                 let result: Result<DownloadPreparation> = async {
+                    tracing::debug!(
+                        target: "emulebb_core::download_source_preparation",
+                        job_id = guard.token().job_id.get(),
+                        generation = guard.token().generation,
+                        "remembered direct source probe started"
+                    );
                     let outcome = tokio::select! {
                         biased;
                         () = shutdown.cancelled() => return Ok(DownloadPreparation::Waiting),
