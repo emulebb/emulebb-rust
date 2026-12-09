@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::{
@@ -78,17 +78,16 @@ type StorageInitializer = Box<dyn FnOnce() -> Result<InitialProfileStorage>>;
 #[derive(Debug, Clone)]
 pub struct MetadataStore {
     pub(crate) conn: Arc<Mutex<Connection>>,
+    download_reader: Option<Arc<Mutex<Connection>>>,
     ignore_rules_revision: Arc<AtomicU64>,
-    // WHY: close the connection before releasing its process profile lease.
-    // Clones retain both handles; independent profile connections share the lease.
+    // Close both connections before releasing the process profile lease.
     _profile_lease: Option<Arc<ProfileLeaseGuard>>,
     initialized_new_schema: bool,
 }
 
 impl MetadataStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        Self::from_connection(conn)
+        Self::open_database(path.as_ref(), None, None)
     }
 
     /// Open under an already acquired OS-backed writable-profile lease.
@@ -99,8 +98,7 @@ impl MetadataStore {
         path: impl AsRef<Path>,
         lease: Arc<ProfileLeaseGuard>,
     ) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        Self::from_connection_with_profile_lease(conn, Some(lease), None)
+        Self::open_database(path.as_ref(), Some(lease), None)
     }
 
     /// Apply storage defaults only within fresh-schema creation. The factory is
@@ -110,11 +108,33 @@ impl MetadataStore {
         lease: Arc<ProfileLeaseGuard>,
         initialize: impl FnOnce() -> Result<InitialProfileStorage> + 'static,
     ) -> Result<Self> {
-        Self::from_connection_with_profile_lease(
-            Connection::open(path)?,
-            Some(lease),
-            Some(Box::new(initialize)),
-        )
+        Self::open_database(path.as_ref(), Some(lease), Some(Box::new(initialize)))
+    }
+
+    fn open_database(
+        path: &Path,
+        lease: Option<Arc<ProfileLeaseGuard>>,
+        initialize: Option<StorageInitializer>,
+    ) -> Result<Self> {
+        let mut store =
+            Self::from_connection_with_profile_lease(Connection::open(path)?, lease, initialize)?;
+        let reader = {
+            let conn = store.connection()?;
+            if let Some(filename) = conn.path().filter(|filename| !filename.is_empty())
+                && conn.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))?
+                    == "wal"
+            {
+                let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                let reader = Connection::open_with_flags(filename, flags)
+                    .context("open read-only download metadata connection")?;
+                reader.pragma_update(None, "busy_timeout", 5000)?;
+                Some(Arc::new(Mutex::new(reader)))
+            } else {
+                None
+            }
+        };
+        store.download_reader = reader;
+        Ok(store)
     }
 
     /// Whether this connection initialized the profile rather than opening one.
@@ -139,6 +159,7 @@ impl MetadataStore {
         // initialization, including all early-error exits below.
         let mut store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            download_reader: None,
             ignore_rules_revision: Arc::default(),
             _profile_lease: profile_lease,
             initialized_new_schema: false,
@@ -177,6 +198,17 @@ impl MetadataStore {
         self.conn
             .lock()
             .map_err(|_| anyhow::anyhow!("metadata database mutex poisoned"))
+    }
+
+    /// Durable download reads can take a committed WAL snapshot while a root
+    /// transaction owns the writer. Connection-local projections use the writer.
+    pub(crate) fn download_read_connection(&self) -> Result<MutexGuard<'_, Connection>> {
+        match &self.download_reader {
+            Some(reader) => reader
+                .lock()
+                .map_err(|_| anyhow::anyhow!("download metadata reader mutex poisoned")),
+            None => self.connection(),
+        }
     }
 
     pub(crate) fn try_connection(&self) -> Result<Option<MutexGuard<'_, Connection>>> {

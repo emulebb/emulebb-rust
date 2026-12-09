@@ -111,7 +111,7 @@ impl MetadataStore {
     /// Bound native path backing before decoding it; no filesystem probe occurs.
     pub fn download_job_detail(&self, id: JobId) -> Result<Option<MetadataDownloadDetail>> {
         let started = std::time::Instant::now();
-        let conn = self.connection()?;
+        let conn = self.download_read_connection()?;
         let connection_ready = std::time::Instant::now();
         let sql = format!(
             "SELECT {JOB_COLUMNS},d.platform,
@@ -167,7 +167,7 @@ impl MetadataStore {
         limit: usize,
     ) -> Result<Option<MetadataDownloadPartPage>> {
         ensure!((1..=256).contains(&limit), "invalid part page size");
-        let mut conn = self.connection()?;
+        let mut conn = self.download_read_connection()?;
         // WHY: geometry and piece checkpoints must describe the same database
         // snapshot, including when another supported connection commits between
         // the header and range reads. Never recover by loading a whole manifest.
