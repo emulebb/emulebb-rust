@@ -286,7 +286,8 @@ impl LocalMutationRegistry {
         #[cfg(test)]
         let mut gate = state.publication_gate.take();
         let (sender, receipt) = oneshot::channel();
-        let library_queued_at = matches!(&request, JobRead::LibraryQuery(_)).then(Instant::now);
+        let read_queued_at =
+            matches!(&request, JobRead::LibraryQuery(_) | JobRead::Detail(_)).then(Instant::now);
         Self::spawn_unit_reply(&mut state, lease, sender, move |capacity| {
             #[cfg(test)]
             if !matches!(request, JobRead::SelectExecution(_))
@@ -372,7 +373,7 @@ impl LocalMutationRegistry {
                 }
                 JobRead::LibraryQuery(query) => {
                     let started = Instant::now();
-                    let queued_at = library_queued_at.expect("library read has an admission time");
+                    let queued_at = read_queued_at.expect("library read has an admission time");
                     let published = accounting.publish_file_statistics();
                     if queued_at.elapsed() >= Duration::from_secs(1) {
                         tracing::warn!(
@@ -420,11 +421,25 @@ impl LocalMutationRegistry {
                             value.map(|value| RetainedRead::new(value, capacity.take_result())),
                         )
                     }),
-                JobRead::Detail(id) => metadata.download_job_detail(id).map(|value| {
-                    JobReadResult::Detail(
-                        value.map(|value| RetainedRead::new(value, capacity.take_result())),
-                    )
-                }),
+                JobRead::Detail(id) => {
+                    let queued_at = read_queued_at.expect("download detail has an admission time");
+                    let started = Instant::now();
+                    let detail = metadata.download_job_detail(id);
+                    if queued_at.elapsed() >= Duration::from_secs(1) {
+                        tracing::warn!(
+                            job_id = %id,
+                            worker_wait_ms = (started - queued_at).as_millis(),
+                            metadata_read_ms = started.elapsed().as_millis(),
+                            succeeded = detail.is_ok(),
+                            "slow download detail worker"
+                        );
+                    }
+                    detail.map(|value| {
+                        JobReadResult::Detail(
+                            value.map(|value| RetainedRead::new(value, capacity.take_result())),
+                        )
+                    })
+                }
                 JobRead::Parts(id, after, limit) => metadata
                     .download_job_parts_after(id, after, limit)
                     .map(|value| {

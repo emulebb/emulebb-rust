@@ -110,7 +110,9 @@ impl MetadataStore {
     /// Read one header and its recorded delivery ownership in one snapshot.
     /// Bound native path backing before decoding it; no filesystem probe occurs.
     pub fn download_job_detail(&self, id: JobId) -> Result<Option<MetadataDownloadDetail>> {
+        let started = std::time::Instant::now();
         let conn = self.connection()?;
+        let connection_ready = std::time::Instant::now();
         let sql = format!(
             "SELECT {JOB_COLUMNS},d.platform,
             CASE WHEN length(d.native_path)<=65536 THEN d.native_path END,
@@ -139,11 +141,20 @@ impl MetadataStore {
             "unowned" => MetadataTransferDeliveryOwnership::Unowned,
             _ => anyhow::bail!("invalid delivery ownership"),
         };
-        Ok(Some(MetadataDownloadDetail {
+        let detail = MetadataDownloadDetail {
             job: row_job(row)?,
             delivered_path: optional_path_from_row(row, 32, 33)?,
             ownership,
-        }))
+        };
+        if started.elapsed() >= std::time::Duration::from_secs(1) {
+            tracing::warn!(
+                job_id = %id,
+                connection_wait_ms = (connection_ready - started).as_millis(),
+                query_ms = connection_ready.elapsed().as_millis(),
+                "slow download detail metadata read"
+            );
+        }
+        Ok(Some(detail))
     }
 
     /// Derive only the requested geometry window and seek its persisted rows
