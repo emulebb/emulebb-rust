@@ -2,6 +2,54 @@ use super::*;
 use crate::{DownloadIntent, DownloadJobRequest, store::upsert_local_path};
 
 #[test]
+fn durable_download_reads_finish_while_root_memberships_are_committing() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let profile = tempfile::tempdir().unwrap();
+    let store = MetadataStore::open(profile.path().join("metadata.db")).unwrap();
+    let root = profile.path().join("shared");
+    store.create_library_root(&root, false, true).unwrap();
+    let watermark = store.shared_root_scan_watermark(&root).unwrap();
+    let id = job(&store, 90, Some(48), 16).token.job_id;
+
+    let reads = thread::scope(|scope| {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let writer = scope.spawn(|| {
+            let members = std::iter::from_fn(move || {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                None::<(PathBuf, PathBuf, crate::NativeFileFingerprint)>
+            });
+            store.replace_root_memberships(&root, &watermark, members)
+        });
+        if let Err(error) = entered_rx.recv_timeout(Duration::from_secs(5)) {
+            drop(release_tx);
+            panic!("root transaction did not reach its input iterator: {error}");
+        }
+        let (read_tx, read_rx) = mpsc::channel();
+        let store = &store;
+        scope.spawn(move || {
+            let reads = (
+                store.download_job_detail(id),
+                store.download_job_parts_after(id, None, 3),
+                store.transfer_status_counts(&[]),
+            );
+            let _ = read_tx.send(reads);
+        });
+        let reads = read_rx.recv_timeout(Duration::from_secs(3));
+        drop(release_tx);
+        writer.join().unwrap().unwrap();
+        reads
+    });
+
+    let (detail, parts, counts) = reads.expect("durable reads waited for the root writer");
+    assert_eq!(detail.unwrap().unwrap().job.token.job_id, id);
+    assert_eq!(parts.unwrap().unwrap().parts.len(), 3);
+    assert_eq!(counts.unwrap().1.total, 1);
+}
+
+#[test]
 fn preparation_status_uses_only_verified_checkpoints_and_data_parts() {
     let store = MetadataStore::in_memory().unwrap();
     let job = job(&store, 91, Some(48), 16);

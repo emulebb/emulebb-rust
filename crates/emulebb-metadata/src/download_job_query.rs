@@ -259,7 +259,7 @@ impl MetadataStore {
         &self,
         selected: &[JobId],
     ) -> Result<(u64, MetadataTransferCounts)> {
-        let mut conn = self.connection()?;
+        let mut conn = self.download_read_connection()?;
         let tx = conn.transaction()?;
         let waiting = waiting_download_count_from_connection(&tx, selected)?;
         let counts = transfer_counts_from_connection(&tx)?;
