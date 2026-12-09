@@ -1351,7 +1351,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
     media = [step for step in steps if "tools/check_release_access.py" in step.get("run", "")]
     if (len(media) != 1 or media[0].get("if") != "${{ inputs.loongarch_media_artifact_id != '' }}"
             or media[0].get("env") != {
-                "GH_TOKEN": "${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN }}",
+                "GH_TOKEN": "${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN || github.token }}",
                 "MEDIA_RUN_ID": "${{ inputs.loongarch_media_run_id }}",
                 "MEDIA_ARTIFACT_ID": "${{ inputs.loongarch_media_artifact_id }}",
                 "MEDIA_ARTIFACT_DIGEST": "${{ inputs.loongarch_media_artifact_digest }}",

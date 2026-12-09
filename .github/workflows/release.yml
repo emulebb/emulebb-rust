@@ -107,8 +107,8 @@ env:
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: 6641e30f9a9d2f26c1fe3f3ead55c1395eb83434
   EMULEBB_RELEASE_VALIDATOR_REF: 6641e30f9a9d2f26c1fe3f3ead55c1395eb83434
-  EMULEBB_APK_BUILD_REF: 341a5f6f69fd511d3b070df1eac7112ba6e637b8
-  EMULEBB_APK_BUILD_TESTS_REF: 1782e8aa19a7b3f1b8470a8f1516d04a91ec9f8f
+  EMULEBB_APK_BUILD_REF: 0c353498dabb1603f1b40505fcc8f75031b0f979
+  EMULEBB_APK_BUILD_TESTS_REF: 477b50bafb32b4f405826792f4497bd65d3ea057
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
@@ -244,7 +244,7 @@ jobs:
       - name: Check retained LoongArch media access before packaging
         if: ${{ inputs.loongarch_media_artifact_id != '' }}
         env:
-          GH_TOKEN: ${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN }}
+          GH_TOKEN: ${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN || github.token }}
           MEDIA_RUN_ID: ${{ inputs.loongarch_media_run_id }}
           MEDIA_ARTIFACT_ID: ${{ inputs.loongarch_media_artifact_id }}
           MEDIA_ARTIFACT_DIGEST: ${{ inputs.loongarch_media_artifact_digest }}
@@ -1054,12 +1054,12 @@ jobs:
             ${{ runner.temp }}/emulebb-rust-out/reports/android-apk/**/build.json
           if-no-files-found: warn
           retention-days: 30
-      - name: Retain Kotlin preflight retry diagnostics
+      - name: Retain Kotlin preflight diagnostics
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: emulebb-rust-android-kotlin-retry-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/emulebb-rust-out/reports/android-apk/**/kotlin-preflight-attempt-*.log
+          name: emulebb-rust-android-kotlin-preflight-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/emulebb-rust-out/reports/android-apk/**/kotlin-preflight*.log
           if-no-files-found: ignore
           retention-days: 30
 
