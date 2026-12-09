@@ -2747,8 +2747,24 @@ impl EmulebbCore {
                     .max(ED2K_DOWNLOAD_KAD_SOURCE_TIMEOUT_FLOOR_SECS),
             );
             let existing_source_count = sources.len();
+            let started = Instant::now();
+            tracing::debug!(
+                target: "emulebb_core::download_source_preparation",
+                job_id = transfer.token.job_id.get(),
+                generation = transfer.token.generation,
+                timeout_seconds = timeout.as_secs(),
+                "Kad source supplement started"
+            );
             let kad_sources = collect_kad_ed2k_sources(&dht, file_hash, file_size, timeout).await;
             let kad_source_count = kad_sources.len();
+            tracing::debug!(
+                target: "emulebb_core::download_source_preparation",
+                job_id = transfer.token.job_id.get(),
+                generation = transfer.token.generation,
+                elapsed_seconds = started.elapsed().as_secs_f64(),
+                source_count = kad_source_count,
+                "Kad source supplement finished"
+            );
             remember_discovery(&kad_sources, emulebb_metadata::DownloadDiscoverySource::Kad);
             merge_download_sources(&mut sources, kad_sources);
             tracing::debug!(

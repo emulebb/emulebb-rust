@@ -409,6 +409,12 @@ impl EmulebbCore {
                     anyhow::bail!("download admission nonce exhausted")
                 }
             };
+            tracing::debug!(
+                target: "emulebb_core::download_source_preparation",
+                job_id = token.job_id.get(),
+                generation = token.generation,
+                "download preparation admitted"
+            );
             let core = self.clone();
             let shutdown = shutdown.clone();
             workers.spawn(async move {
