@@ -1652,13 +1652,13 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions) }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@6e97e19c1f59a08925f57c11937cf1c2121ac36f
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@0c353498dabb1603f1b40505fcc8f75031b0f979
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 6e97e19c1f59a08925f57c11937cf1c2121ac36f
+      builder_ref: 0c353498dabb1603f1b40505fcc8f75031b0f979
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
