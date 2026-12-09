@@ -65,6 +65,7 @@ pub(in crate::ed2k_transfer) enum JobRead {
     Latest([u8; 16]),
     Publish(Option<[u8; 16]>, usize),
     Page(Option<JobId>, usize, bool),
+    RememberedCandidates(Option<JobId>, usize),
     Delivery(Option<JobId>, usize),
     Retirement(Option<JobId>, usize),
     Deletion(Option<JobId>, usize),
@@ -105,6 +106,7 @@ pub(in crate::ed2k_transfer) enum JobReadResult {
     HostnameHints(RetainedRead<Vec<MetadataDownloadHostnameHint>>),
     Names(RetainedRead<Vec<emulebb_metadata::MetadataDownloadNameEntry>>),
     Page(RetainedRead<Vec<DownloadJobRecord>>),
+    RememberedCandidates(RetainedRead<emulebb_metadata::RememberedDownloadPage>),
     Ids(RetainedRead<Vec<JobId>>),
     Publish(Option<RetainedRead<Vec<emulebb_metadata::MetadataTransferPublishEntry>>>),
 }
@@ -237,6 +239,13 @@ impl LocalMutationRegistry {
                     "invalid peer diagnostic page"
                 );
                 1024 * 1024 + 4096
+            }
+            JobRead::RememberedCandidates(_, limit) => {
+                ensure!(
+                    (1..=256).contains(&limit),
+                    "invalid remembered source page size"
+                );
+                4096 + 64 * limit
             }
             JobRead::Page(_, limit, _)
             | JobRead::Delivery(_, limit)
@@ -600,6 +609,14 @@ impl LocalMutationRegistry {
                     .download_jobs_after(after, limit, runnable)
                     .map(|value| {
                         JobReadResult::Page(RetainedRead::new(value, capacity.take_result()))
+                    }),
+                JobRead::RememberedCandidates(after, limit) => metadata
+                    .remembered_download_candidates(after, limit)
+                    .map(|value| {
+                        JobReadResult::RememberedCandidates(RetainedRead::new(
+                            value,
+                            capacity.take_result(),
+                        ))
                     }),
                 JobRead::LiveSourceScarcity(query, size, available, observed) => {
                     if observed.elapsed() > transfer::ED2K_RARE_PART_EVIDENCE_MAX_AGE {
@@ -1258,6 +1275,20 @@ impl transfer::Ed2kTransferRuntime {
     ) -> Result<RetainedRead<Vec<DownloadJobRecord>>> {
         let JobReadResult::Page(page) = self
             .read_job_metadata(JobRead::Page(after, limit, runnable_only))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub async fn remembered_download_candidates(
+        &self,
+        after: Option<JobId>,
+        limit: usize,
+    ) -> Result<RetainedRead<emulebb_metadata::RememberedDownloadPage>> {
+        let JobReadResult::RememberedCandidates(page) = self
+            .read_job_metadata(JobRead::RememberedCandidates(after, limit))
             .await?
         else {
             unreachable!()

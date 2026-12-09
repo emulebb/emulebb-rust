@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::download_job_store::{JOB_COLUMNS, JOB_PAGE_BYTES, job_row_bytes, row_job};
 use crate::transfer_store::transfer_counts_from_connection;
-use crate::{DownloadJobRecord, JobId, MetadataStore, MetadataTransferCounts};
+use crate::{DownloadJobRecord, JobId, JobToken, MetadataStore, MetadataTransferCounts};
 
 pub const DOWNLOAD_CHANGE_BATCH_LIMIT: usize = 1_024;
 pub const DOWNLOAD_CONTENT_PAGE_LIMIT: usize = 200;
@@ -28,7 +28,71 @@ pub struct DownloadContentPage {
     pub next_after: Option<JobId>,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct RememberedDownloadCandidate {
+    pub token: JobToken,
+    pub hash: [u8; 16],
+    pub remaining_bytes: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RememberedDownloadPage {
+    pub candidates: Vec<RememberedDownloadCandidate>,
+    pub next_after: Option<JobId>,
+}
+
 impl MetadataStore {
+    /// Seek direct endpoint rows before testing runnable jobs, so a long
+    /// retained history without sources never gates the first remembered job.
+    pub fn remembered_download_candidates(
+        &self,
+        after: Option<JobId>,
+        limit: usize,
+    ) -> Result<RememberedDownloadPage> {
+        ensure!(
+            (1..=256).contains(&limit),
+            "invalid remembered source page size"
+        );
+        let conn = self.download_read_connection()?;
+        // Bound the indexed input before deduplicating or filtering it. Keep the
+        // last examined ID even if no job in the window is still runnable.
+        let mut stmt = conn.prepare_cached(
+            "WITH hints AS MATERIALIZED (
+                SELECT s.job_id FROM download_job_sources s INDEXED BY download_job_sources_identity_idx
+                WHERE s.job_id>?1 AND s.low_client_id IS NULL
+                ORDER BY s.job_id LIMIT ?2
+             )
+             SELECT DISTINCT h.job_id,j.id,j.execution_generation,k.ed2k_hash,
+                    j.expected_size_bytes-j.checkpointed_bytes
+             FROM hints h LEFT JOIN download_jobs j ON j.id=h.job_id
+                AND j.intent='started' AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL
+                AND j.storage_failure_code IS NULL AND j.delete_requested_at_s IS NULL
+                AND j.expected_size_bytes IS NOT NULL
+             LEFT JOIN known_files k ON k.id=j.known_file_id
+             ORDER BY h.job_id",
+        )?;
+        let mut rows = stmt.query(params![after.map_or(0, JobId::get), i64::try_from(limit)?])?;
+        let mut next_after = None;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next()? {
+            next_after = Some(row.get(0)?);
+            if let Some(job_id) = row.get(1)? {
+                candidates.push(RememberedDownloadCandidate {
+                    token: JobToken {
+                        job_id,
+                        generation: crate::sql_value::unsigned(row, 2)?,
+                    },
+                    hash: row.get_ref(3)?.as_blob()?.try_into()?,
+                    remaining_bytes: crate::sql_value::unsigned(row, 4)?,
+                });
+            }
+        }
+        Ok(RememberedDownloadPage {
+            candidates,
+            next_after,
+        })
+    }
+
     /// Stop a paged bootstrap at the highest current head when it began.
     pub fn download_content_upper_job(&self) -> Result<Option<JobId>> {
         Ok(self.connection()?.query_row(

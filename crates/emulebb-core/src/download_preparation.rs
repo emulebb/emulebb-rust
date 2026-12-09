@@ -140,6 +140,7 @@ impl EmulebbCore {
         &self,
         guard: &DownloadAttemptGuard,
         shutdown: &CancellationToken,
+        prioritise_remembered: bool,
     ) -> Result<DownloadPreparation> {
         let cancel = guard.cancellation();
         let admitted = self.admitted_ed2k_network();
@@ -171,6 +172,20 @@ impl EmulebbCore {
                 DownloadStorageCapacity::Ineligible => return Ok(DownloadPreparation::Waiting),
             }
         }
+        let can_prepare = || {
+            guard.preparation_has_headroom(crate::download_admission::construction_starts(
+                self.ed2k_transfers.download_resource_snapshot(),
+            ))
+        };
+        let mut after = 0;
+        if prioritise_remembered
+            && can_prepare()
+            && let direct @ DownloadPreparation::Direct(_) = self
+                .probe_remembered_direct_sources(guard, shutdown, network, &parts, &mut after)
+                .await?
+        {
+            return Ok(direct);
+        }
         let target = DownloadSourceTarget {
             token: guard.token(),
             hash: guard.hash().to_string(),
@@ -186,12 +201,82 @@ impl EmulebbCore {
                 result.context("discover and retain download sources")?,
         };
         discovered.retain(|source| source.low_id && source.source_server.is_none());
-        if !guard.preparation_has_headroom(crate::download_admission::construction_starts(
-            self.ed2k_transfers.download_resource_snapshot(),
-        )) {
+        if !can_prepare() {
             tracing::trace!(job_id = %guard.token().job_id, "source preparation has no construction capacity");
             return Ok(DownloadPreparation::Waiting);
         }
+        if let direct @ DownloadPreparation::Direct(_) = self
+            .probe_remembered_direct_sources(guard, shutdown, network, &parts, &mut after)
+            .await?
+        {
+            return Ok(direct);
+        }
+        let own = self.own_ed2k_source_identity(network);
+        let bans = self.ed2k_transfers.ban_store();
+        drop_self_sources(&mut discovered, &own);
+        discovered.retain(|source| {
+            !network.ip_filter.is_filtered(source.ip)
+                && !bans.is_banned(Some(source.ip), source.user_hash.as_ref())
+        });
+        for source in discovered {
+            if cancel.is_cancelled() || shutdown.is_cancelled() {
+                break;
+            }
+            if let Some(prepared) = self
+                .prepare_callback_source(guard, &source, &parts.verified_parts, shutdown)
+                .await
+                .context("prepare a discovered callback source")?
+            {
+                return Ok(DownloadPreparation::Callback(Box::new(prepared)));
+            }
+        }
+        let mut after = 0;
+        loop {
+            if cancel.is_cancelled() || shutdown.is_cancelled() {
+                break;
+            }
+            let page = self
+                .ed2k_transfers
+                .download_server_callback_endpoints_after(guard.token(), after, 256)
+                .await
+                .context("read remembered callback sources")?;
+            if page.is_empty() {
+                break;
+            }
+            after = page.last().expect("nonempty callback endpoint page").id;
+            for entry in page.iter() {
+                if cancel.is_cancelled() || shutdown.is_cancelled() {
+                    return Ok(DownloadPreparation::Waiting);
+                }
+                let source = found_source_from_endpoint(guard.hash(), entry);
+                if own.matches(&source) || bans.is_banned(None, source.user_hash.as_ref()) {
+                    continue;
+                }
+                self.register_download_source_candidates(
+                    guard.hash(),
+                    std::slice::from_ref(&source),
+                )
+                .await;
+                if let Some(prepared) = self
+                    .prepare_callback_source(guard, &source, &parts.verified_parts, shutdown)
+                    .await?
+                {
+                    return Ok(DownloadPreparation::Callback(Box::new(prepared)));
+                }
+            }
+        }
+        Ok(DownloadPreparation::Waiting)
+    }
+
+    async fn probe_remembered_direct_sources(
+        &self,
+        guard: &DownloadAttemptGuard,
+        shutdown: &CancellationToken,
+        network: &crate::Ed2kNetworkConfig,
+        parts: &emulebb_metadata::MetadataDownloadVerifiedParts,
+        after: &mut i64,
+    ) -> Result<DownloadPreparation> {
+        let cancel = guard.cancellation();
         let (server_state, hello_udp_reachability) = {
             let runtime = self.ed2k_runtime.lock().await;
             runtime.as_ref().map_or((None, None), |runtime| {
@@ -203,20 +288,19 @@ impl EmulebbCore {
         };
         let own = self.own_ed2k_source_identity(network);
         let bans = self.ed2k_transfers.ban_store();
-        let mut after = 0;
         loop {
             if shutdown.is_cancelled() || cancel.is_cancelled() {
                 return Ok(DownloadPreparation::Waiting);
             }
             let page = self
                 .ed2k_transfers
-                .download_source_endpoints_after(guard.token(), after, 256)
+                .download_source_endpoints_after(guard.token(), *after, 256)
                 .await
                 .context("read remembered direct sources")?;
             if page.is_empty() {
                 break;
             }
-            after = page.last().expect("nonempty endpoint page").id;
+            *after = page.last().expect("nonempty endpoint page").id;
             let hash = guard.hash();
             let sources = page
                 .try_project(64 * 1024, |page| {
@@ -282,7 +366,7 @@ impl EmulebbCore {
                             secure_ident: std::sync::Arc::clone(&network.secure_ident),
                             transfer_runtime: std::sync::Arc::clone(&self.ed2k_transfers),
                             job_token: Some(guard.token()),
-                            file_size: target.size_bytes, verified_parts: &parts.verified_parts,
+                            file_size: parts.file_size_bytes, verified_parts: &parts.verified_parts,
                             timeout: Duration::from_secs(network.ed2k.connect_timeout_secs.max(10)),
                         }) => result.context("probe direct source availability")?,
                     };
@@ -340,58 +424,6 @@ impl EmulebbCore {
                     .await;
                 if let Err(error) = result {
                     tracing::debug!(job_id = %guard.token().job_id, error = %format_args!("{error:#}"), "direct source preparation deferred");
-                }
-            }
-        }
-        drop_self_sources(&mut discovered, &own);
-        discovered.retain(|source| {
-            !network.ip_filter.is_filtered(source.ip)
-                && !bans.is_banned(Some(source.ip), source.user_hash.as_ref())
-        });
-        for source in discovered {
-            if cancel.is_cancelled() || shutdown.is_cancelled() {
-                break;
-            }
-            if let Some(prepared) = self
-                .prepare_callback_source(guard, &source, &parts.verified_parts, shutdown)
-                .await
-                .context("prepare a discovered callback source")?
-            {
-                return Ok(DownloadPreparation::Callback(Box::new(prepared)));
-            }
-        }
-        let mut after = 0;
-        loop {
-            if cancel.is_cancelled() || shutdown.is_cancelled() {
-                break;
-            }
-            let page = self
-                .ed2k_transfers
-                .download_server_callback_endpoints_after(guard.token(), after, 256)
-                .await
-                .context("read remembered callback sources")?;
-            if page.is_empty() {
-                break;
-            }
-            after = page.last().expect("nonempty callback endpoint page").id;
-            for entry in page.iter() {
-                if cancel.is_cancelled() || shutdown.is_cancelled() {
-                    return Ok(DownloadPreparation::Waiting);
-                }
-                let source = found_source_from_endpoint(guard.hash(), entry);
-                if own.matches(&source) || bans.is_banned(None, source.user_hash.as_ref()) {
-                    continue;
-                }
-                self.register_download_source_candidates(
-                    guard.hash(),
-                    std::slice::from_ref(&source),
-                )
-                .await;
-                if let Some(prepared) = self
-                    .prepare_callback_source(guard, &source, &parts.verified_parts, shutdown)
-                    .await?
-                {
-                    return Ok(DownloadPreparation::Callback(Box::new(prepared)));
                 }
             }
         }

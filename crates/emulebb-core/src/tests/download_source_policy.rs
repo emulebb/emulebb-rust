@@ -209,23 +209,26 @@ async fn solicited_sx2_low_ids_dispatch_to_their_own_servers() {
 
     let guard = core.download_attempts.try_prepare(token, hash).unwrap();
     let shutdown = CancellationToken::new();
-    let (result, ()) = tokio::join!(core.prepare_download_sources(&guard, &shutdown), async {
-        let mut expected = vec![0xE3, 0x9C, 127, 0, 0, 1];
-        expected.extend_from_slice(&network.listen_port.to_le_bytes());
-        expected.extend_from_slice(&low_id.to_le_bytes());
-        for (index, receiver) in receivers.iter().enumerate() {
-            let mut datagram = [0; 64];
-            let (len, _) = tokio::time::timeout(
-                Duration::from_secs(if index == 0 { 5 } else { 18 }),
-                receiver.recv_from(&mut datagram),
-            )
-            .await
-            .expect("each server must receive a callback for its own LowID")
-            .unwrap();
-            assert_eq!(&datagram[..len], expected);
-        }
-        shutdown.cancel();
-    },);
+    let (result, ()) = tokio::join!(
+        core.prepare_download_sources(&guard, &shutdown, false),
+        async {
+            let mut expected = vec![0xE3, 0x9C, 127, 0, 0, 1];
+            expected.extend_from_slice(&network.listen_port.to_le_bytes());
+            expected.extend_from_slice(&low_id.to_le_bytes());
+            for (index, receiver) in receivers.iter().enumerate() {
+                let mut datagram = [0; 64];
+                let (len, _) = tokio::time::timeout(
+                    Duration::from_secs(if index == 0 { 5 } else { 18 }),
+                    receiver.recv_from(&mut datagram),
+                )
+                .await
+                .expect("each server must receive a callback for its own LowID")
+                .unwrap();
+                assert_eq!(&datagram[..len], expected);
+            }
+            shutdown.cancel();
+        },
+    );
     assert!(matches!(
         result.unwrap(),
         crate::download_preparation::DownloadPreparation::Waiting
@@ -453,8 +456,8 @@ async fn named_server_callback_refusal_advances_only_the_matching_download() {
     let shutdown = CancellationToken::new();
     let (first, second, _survivor) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
-            core.prepare_download_sources(&first, &shutdown),
-            core.prepare_download_sources(&second, &shutdown),
+            core.prepare_download_sources(&first, &shutdown, false),
+            core.prepare_download_sources(&second, &shutdown, false),
             server_script,
         )
     })

@@ -37,7 +37,7 @@ mod download_job_query;
 pub use download_job_query::{
     CurrentDownloadContent, DOWNLOAD_CHANGE_BATCH_LIMIT, DOWNLOAD_CONTENT_PAGE_LIMIT,
     DownloadContentHead, DownloadContentPage, DownloadJobCounts, DownloadJobPage, DownloadJobQuery,
-    DownloadJobView,
+    DownloadJobView, RememberedDownloadPage,
 };
 mod download_browse_store;
 mod download_job_store;
