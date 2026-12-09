@@ -371,12 +371,13 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
         .expect("start downloader Kad");
     wait_for_kad_connected(&download_core).await;
 
+    let mut jobs = Vec::with_capacity(2);
     for link in [&share.ed2k_link, &second_share.ed2k_link] {
         // WHY: execution preparation for the prior started job shares the
         // bounded mutation workspace with creation. This test caller retries
         // only explicit transient capacity refusal; other errors fail at once.
         // The deadline and new-job assertion preserve the admission contract.
-        let (created, _) = tokio::time::timeout(SEARCH_TIMEOUT, async {
+        let (created, job) = tokio::time::timeout(SEARCH_TIMEOUT, async {
             loop {
                 let result = download_core
                     .create_download(DownloadCreate {
@@ -403,9 +404,10 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
         .await
         .expect("download admission capacity becomes available");
         assert!(created);
+        jobs.push(job.id);
     }
     let completed =
-        wait_for_completed_download(&download_core, &download_metadata, &share.hash).await;
+        wait_for_completed_download(&download_core, &download_metadata, jobs[0], &share.hash).await;
     assert_eq!(completed.size_bytes, payload.len() as u64);
     assert_eq!(
         std::fs::read(&completed.path).expect("read completed Kad transfer payload"),
@@ -443,8 +445,13 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
     );
     drop(completed_page);
 
-    let second_completed =
-        wait_for_completed_download(&download_core, &download_metadata, &second_share.hash).await;
+    let second_completed = wait_for_completed_download(
+        &download_core,
+        &download_metadata,
+        jobs[1],
+        &second_share.hash,
+    )
+    .await;
     assert_eq!(second_completed.size_bytes, second_payload.len() as u64);
     assert_eq!(
         std::fs::read(&second_completed.path).expect("read second completed Kad transfer payload"),

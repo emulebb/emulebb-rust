@@ -55,6 +55,7 @@ pub async fn wait_for_kad_connected(core: &EmulebbCore) {
 pub async fn wait_for_completed_download(
     core: &EmulebbCore,
     metadata: &MetadataStore,
+    job: JobId,
     hash: &str,
 ) -> emulebb_core::LocalShare {
     let deadline = Instant::now() + TRANSFER_TIMEOUT;
@@ -66,14 +67,12 @@ pub async fn wait_for_completed_download(
             })
             .await;
         let share = core.share(hash).await;
-        let completed = page
-            .as_ref()
-            .ok()
-            .and_then(|page| page.downloads.iter().find(|download| download.hash == hash))
-            .map(|download| download.id);
-        if completed.is_some()
-            && let Some(share) = share
-        {
+        let completed = page.as_ref().is_ok_and(|page| {
+            page.downloads
+                .iter()
+                .any(|download| download.id == job && download.hash == hash)
+        });
+        if completed && let Some(share) = share {
             return share;
         }
         if Instant::now() >= deadline {
@@ -81,10 +80,12 @@ pub async fn wait_for_completed_download(
             drop(page);
             let facts = tokio::time::timeout(
                 Duration::from_secs(5),
-                delivery_failure_facts(core, metadata, hash, completed),
+                delivery_failure_facts(core, metadata, hash, job),
             )
             .await;
-            panic!("download did not finish delivery: headers={headers}, evidence={facts:?}");
+            panic!(
+                "download {job:?} did not finish delivery: headers={headers}, evidence={facts:?}"
+            );
         }
         drop(page);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -95,12 +96,11 @@ async fn delivery_failure_facts(
     core: &EmulebbCore,
     metadata: &MetadataStore,
     hash: &str,
-    completed: Option<JobId>,
+    job: JobId,
 ) -> String {
-    let delivered = match completed {
-        None => "no completed job".to_owned(),
-        Some(id) => match core.download_detail(id).await {
-            Ok(Some(detail)) => match &detail.delivery.path {
+    let delivered = match core.download_detail(job).await {
+        Ok(Some(detail)) => {
+            let stat = match &detail.delivery.path {
                 Some(path) => {
                     match tokio::fs::metadata(emulebb_core::long_path(Path::new(path))).await {
                         Ok(stat) => format!("regular={}, size={}", stat.is_file(), stat.len()),
@@ -108,10 +108,20 @@ async fn delivery_failure_facts(
                     }
                 }
                 None => "no delivered path".to_owned(),
-            },
-            Ok(None) => "missing download detail".to_owned(),
-            Err(_) => "download detail error".to_owned(),
-        },
+            };
+            format!(
+                "state={:?}, waiting={:?}, progress={:?}, sources={:?}, verified={}, delivery={:?}, failure={:?}, file={stat}",
+                detail.summary.state,
+                detail.summary.waiting_reason,
+                detail.summary.progress,
+                detail.summary.observed_source_counts,
+                detail.payload_verified,
+                detail.delivery.state,
+                detail.failure,
+            )
+        }
+        Ok(None) => "missing download detail".to_owned(),
+        Err(error) => format!("download detail error: {error:#}"),
     };
     let metadata = metadata.clone();
     let hash = hash.to_owned();
