@@ -387,6 +387,9 @@ impl MetadataStore {
         }
         let refresh_started = Instant::now();
         crate::library_projection::refresh(&tx)?;
+        if !query.sort.is_summary() {
+            crate::library_projection::refresh_statistics_presence(&tx)?;
+        }
         let presence_ready = Instant::now();
         crate::library_projection::refresh_names(&tx)?;
         let names_ready = Instant::now();
