@@ -47,17 +47,6 @@ pub(crate) fn initialize(conn: &Connection) -> Result<()> {
             last_uploaded_key INTEGER GENERATED ALWAYS AS (coalesce(last_uploaded_at_s,-1)) STORED,
             present INTEGER NOT NULL DEFAULT 0 CHECK(present IN (0,1))
          ) STRICT;
-         CREATE INDEX temp.session_upload_bytes_idx
-            ON session_file_upload_statistics(present,uploaded_bytes,ed2k_hash);
-         CREATE INDEX temp.session_upload_requests_idx
-            ON session_file_upload_statistics(present,upload_requests,ed2k_hash);
-         CREATE INDEX temp.session_upload_accepts_idx
-            ON session_file_upload_statistics(present,accepted_sessions,ed2k_hash);
-         CREATE INDEX temp.lifetime_upload_bytes_idx ON session_file_upload_statistics(present,lifetime_bytes,ed2k_hash);
-         CREATE INDEX temp.lifetime_upload_requests_idx ON session_file_upload_statistics(present,lifetime_requests,ed2k_hash);
-         CREATE INDEX temp.lifetime_upload_accepts_idx ON session_file_upload_statistics(present,lifetime_accepts,ed2k_hash);
-         CREATE INDEX temp.last_upload_requested_idx ON session_file_upload_statistics(present,last_requested_key,ed2k_hash);
-         CREATE INDEX temp.last_uploaded_idx ON session_file_upload_statistics(present,last_uploaded_key,ed2k_hash);
          INSERT INTO session_file_upload_statistics(known_file_id,ed2k_hash,uploaded_bytes,upload_requests,accepted_sessions,
             lifetime_bytes,lifetime_requests,lifetime_accepts,last_requested_at_s,last_uploaded_at_s)
             SELECT k.id,k.ed2k_hash,0,0,0,k.all_time_uploaded_bytes,k.all_time_upload_requests,
