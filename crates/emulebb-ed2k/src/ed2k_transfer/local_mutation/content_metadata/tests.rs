@@ -204,6 +204,27 @@ async fn uncertain_sharing_commit_invalidates_runtime_publication() {
 }
 
 #[tokio::test]
+async fn upload_reader_revalidates_after_transient_sharing_publication() {
+    use std::{future::poll_fn, task::Poll};
+
+    let (_root, runtime, hash) = payload().await;
+    let publication = runtime.share_eligibility.begin_mutation(&[hash.0]).unwrap();
+    let admitted = runtime.admit_upload_reader(&hash, None);
+    tokio::pin!(admitted);
+    assert!(poll_fn(|cx| Poll::Ready(admitted.as_mut().poll(cx).is_pending())).await);
+
+    drop(publication);
+    let (_, mut reader) = admitted.await.unwrap().unwrap();
+    assert_eq!(
+        runtime
+            .read_verified_range_with_reader(&mut reader, 0, BYTES.len() as u64, 0)
+            .await
+            .unwrap(),
+        Some(BYTES.to_vec())
+    );
+}
+
+#[tokio::test]
 async fn sharing_mutation_blocks_new_grants_preserves_accepted_reader_and_restores_priority() {
     let (_root, runtime, hash) = payload().await;
     let (_, mut accepted) = runtime

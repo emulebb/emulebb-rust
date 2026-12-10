@@ -12,6 +12,7 @@ use crate::long_path::long_path;
 
 use super::ich_salvage::IchRehashResult;
 use super::manifest::{PieceVerification, rebuild_verified_ranges, verify_piece_for_write};
+use super::metadata::SHARE_ELIGIBILITY_BACKOFF;
 use super::{
     ED2K_EMBLOCK_SIZE, Ed2kResumeManifest, Ed2kSharedRange, Ed2kTransferRuntime, Ed2kTransferState,
     PAYLOAD_FILE_NAME, PieceWriteOutcome, expected_piece_length,
@@ -925,11 +926,41 @@ impl Ed2kTransferRuntime {
         hash: &Ed2kHash,
         cached: Option<Ed2kVerifiedRangeReader>,
     ) -> Result<Option<(super::Ed2kSharedEntry, Ed2kVerifiedRangeReader)>> {
-        let epoch = self.share_eligibility.epoch();
-        let Some(stripes) = self.share_eligibility.stripe_snapshot(&[hash.0]) else {
-            return Ok(None);
-        };
-        let Some(view) = self.local_serving_view(hash).await? else {
+        let mut cached = cached;
+        let mut backoff = SHARE_ELIGIBILITY_BACKOFF.into_iter();
+        loop {
+            let epoch = self.share_eligibility.epoch();
+            if epoch.is_multiple_of(2)
+                && let Some(stripes) = self.share_eligibility.stripe_snapshot(&[hash.0])
+            {
+                let candidate = self.upload_reader_candidate(hash, cached.take()).await?;
+                let catalog = self.shared_catalog.read().await;
+                if catalog.admit_revalidated_epoch(epoch, &stripes) {
+                    return Ok(candidate.filter(|(entry, _)| {
+                        catalog.entry_by_hash(hash).is_some_and(|current| {
+                            !current.compatibility_hint
+                                && current.is_servable()
+                                && current.verified_complete == entry.verified_complete
+                        })
+                    }));
+                }
+                cached = candidate.map(|(_, reader)| reader);
+            }
+            // WHY: a publication can invalidate an otherwise valid reader cut.
+            // Recheck the current file and policy before dropping the peer's request.
+            let Some(delay) = backoff.next() else {
+                return Ok(None);
+            };
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    async fn upload_reader_candidate(
+        &self,
+        hash: &Ed2kHash,
+        cached: Option<Ed2kVerifiedRangeReader>,
+    ) -> Result<Option<(super::Ed2kSharedEntry, Ed2kVerifiedRangeReader)>> {
+        let Some(view) = self.local_upload_serving_view(hash).await? else {
             return Ok(None);
         };
         let entry = super::Ed2kSharedEntry::from_serving_view(&view);
@@ -952,16 +983,6 @@ impl Ed2kTransferRuntime {
                 reader
             }
         };
-        let catalog = self.shared_catalog.read().await;
-        if !catalog.admit_revalidated_epoch(epoch, &stripes)
-            || !catalog.entry_by_hash(hash).is_some_and(|current| {
-                !current.compatibility_hint
-                    && current.is_servable()
-                    && current.verified_complete == view.completed
-            })
-        {
-            return Ok(None);
-        }
         Ok(Some((entry, reader)))
     }
 
