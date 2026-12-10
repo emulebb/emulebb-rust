@@ -27,7 +27,7 @@ use super::{
     Ed2kTransferRuntime, ResidentManifest, RetainedRead,
 };
 
-const FILE_REQUEST_ELIGIBILITY_BACKOFF: [Duration; 3] = [
+pub(super) const SHARE_ELIGIBILITY_BACKOFF: [Duration; 3] = [
     Duration::from_millis(10),
     Duration::from_millis(30),
     Duration::from_millis(90),
@@ -723,7 +723,7 @@ impl Ed2kTransferRuntime {
         let wait_for_eligibility =
             matches!(lookup, ServingLookup::FileRequest | ServingLookup::Upload);
         let mut retry_deadline = None;
-        let mut eligibility_backoff = FILE_REQUEST_ELIGIBILITY_BACKOFF.into_iter();
+        let mut eligibility_backoff = SHARE_ELIGIBILITY_BACKOFF.into_iter();
         loop {
             let mut capacity_revision = self.local_mutations.capacity_revision();
             let view = async {
@@ -823,10 +823,18 @@ impl Ed2kTransferRuntime {
         file_hash: &Ed2kHash,
     ) -> Result<Option<Ed2kSharedEntry>> {
         Ok(self
-            .resolve_local_serving_view(file_hash, ServingLookup::Upload)
+            .local_upload_serving_view(file_hash)
             .await?
             .map(|view| Ed2kSharedEntry::from_serving_view(&view))
             .filter(Ed2kSharedEntry::is_servable))
+    }
+
+    pub(super) async fn local_upload_serving_view(
+        &self,
+        file_hash: &Ed2kHash,
+    ) -> Result<Option<super::Ed2kFileServingView>> {
+        self.resolve_local_serving_view(file_hash, ServingLookup::Upload)
+            .await
     }
 
     /// Whether we share or are downloading the file with this hash.
