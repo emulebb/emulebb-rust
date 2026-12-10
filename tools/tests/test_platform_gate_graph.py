@@ -90,7 +90,8 @@ class TestPlatformGraph(unittest.TestCase):
             self.assertEqual(git("-C", str(worktree), "rev-parse", "HEAD"), ancestor)
 
     def test_selected_package_and_smoke_graphs_share_the_actual_profile_matrix(self):
-        release = jobs("release.yml")
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        release = workflow["jobs"]
         selected_matrix = "${{ fromJSON(needs.prepare.outputs.native_matrix) }}"
         for name in ("native-package", "native-package-smoke"):
             self.assertEqual(release[name]["strategy"]["matrix"]["include"], selected_matrix)
@@ -111,6 +112,8 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(optional["permissions"], {"actions": "read", "contents": "read"})
         self.assertRegex(optional["with"]["builder_ref"], r"^[0-9a-f]{40}$")
         self.assertEqual(optional["uses"].rpartition("@")[2], optional["with"]["builder_ref"])
+        # The recipe producer and the final sealer share the Builder's proof registry.
+        self.assertEqual(optional["with"]["builder_ref"], workflow["env"]["EMULEBB_RELEASE_VALIDATOR_REF"])
         self.assertEqual(optional["with"]["base_candidate_artifact_id"], "${{ needs.assemble-candidate.outputs.artifact_id }}")
         self.assertEqual(optional["with"]["base_candidate_manifest_sha256"], "${{ needs.assemble-candidate.outputs.candidate_sha256 }}")
         self.assertEqual(optional["with"]["base_candidate_source_sha"], "${{ needs.prepare.outputs.source_sha }}")
