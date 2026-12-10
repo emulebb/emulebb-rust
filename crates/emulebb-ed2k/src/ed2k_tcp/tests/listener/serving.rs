@@ -701,7 +701,7 @@ async fn listener_distinguishes_unknown_filename_and_empty_partial_status() {
 }
 
 #[tokio::test]
-async fn listener_revalidates_filename_after_share_eligibility_recovers() {
+async fn listener_revalidates_peer_requests_after_share_eligibility_recovers() {
     let root = tempfile::tempdir().unwrap();
     let payload = b"verified file under an independent share";
     let file_name = "verified.bin";
@@ -709,15 +709,15 @@ async fn listener_revalidates_filename_after_share_eligibility_recovers() {
     std::fs::write(&path, payload).unwrap();
 
     let mut runtime = ListenerTestRuntime::new(
-        "filename-eligibility-retry",
+        "peer-eligibility-retry",
         listener_hello_identity(),
         [0x3c; 16],
         0x1122_3344,
     )
     .await;
-    let transfer = &runtime.transfer_runtime;
+    let transfer = Arc::clone(&runtime.transfer_runtime);
     transfer.ingest_local_file(&path, file_name).await.unwrap();
-    crate::ed2k_transfer::test_support::admit_local_share(transfer, root.path(), &path).await;
+    crate::ed2k_transfer::test_support::admit_local_share(&transfer, root.path(), &path).await;
     let hash = Ed2kHash::from_bytes(Md4::digest(payload).into());
     let root_mutation = transfer.begin_category_root_mutation().await.unwrap();
     let waiting = transfer.signal_file_request_eligibility_wait();
@@ -743,9 +743,23 @@ async fn listener_revalidates_filename_after_share_eligibility_recovers() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let reply = read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_REQFILENAMEANSWER).await;
         assert_eq!(&reply[6..22], &hash.0);
+
+        let root_mutation = transfer.begin_category_root_mutation().await.unwrap();
+        let waiting = transfer.signal_file_request_eligibility_wait();
         request_upload_file(&mut stream, &hash).await;
+        waiting
+            .await
+            .expect("upload request should defer during publication");
+        drop(root_mutation);
         read_until_opcode(&mut stream, OP_EDONKEYPROT, super::OP_ACCEPTUPLOADREQ).await;
+
+        let root_mutation = transfer.begin_category_root_mutation().await.unwrap();
+        let waiting = transfer.signal_file_request_eligibility_wait();
         request_upload_parts(&mut stream, &hash, &[(0, payload.len() as u64)]).await;
+        waiting
+            .await
+            .expect("payload request should defer during publication");
+        drop(root_mutation);
         assert_eq!(
             read_upload_bytes(&mut stream, &hash, 0, payload.len() as u64).await,
             payload
