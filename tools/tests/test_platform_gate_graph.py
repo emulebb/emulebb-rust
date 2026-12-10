@@ -157,6 +157,7 @@ class TestPlatformGraph(unittest.TestCase):
         ])
         self.assertEqual(x86["env"]["NATIVE_PAYLOAD_PREFIX"], "emulebb-rust-port-candidate")
         self.assertRegex(x86["env"]["EMULEBB_BUILD_REF"], r"^[0-9a-f]{40}$")
+        self.assertEqual(x86["env"]["EMULEBB_BUILD_REF"], workflow["env"]["EMULEBB_RELEASE_VALIDATOR_REF"])
         self.assertEqual(x86["steps"], release["native-package"]["steps"])
         self.assertNotIn("optional-windows-x86-package", seal["needs"])
         guest = release["windows-x86-guest"]
