@@ -648,7 +648,8 @@ async fn admitted_actions_return_ordered_multistatus_and_failed_items_have_typed
             .as_array()
             .unwrap()
             .iter()
-            .all(|item| item["status"] == "unchanged")
+            .all(|item| item["status"] == "unchanged"),
+        "unexpected verification items: {value}"
     );
     let (status, _) = request(
         &app,
