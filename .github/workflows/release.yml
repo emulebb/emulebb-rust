@@ -106,7 +106,7 @@ env:
   EMULEBB_TOOLING_REF: 8e558bbfd773a78c4f2d644088bff5aa9ec07d3f
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: e2844f6dbe79d9904c70f69d4a6d4019846763d5
-  EMULEBB_RELEASE_VALIDATOR_REF: e2844f6dbe79d9904c70f69d4a6d4019846763d5
+  EMULEBB_RELEASE_VALIDATOR_REF: b3d369d1f7763bef12ceaf074f963e8c2b6f48b2
   EMULEBB_APK_BUILD_REF: 0c353498dabb1603f1b40505fcc8f75031b0f979
   EMULEBB_APK_BUILD_TESTS_REF: 477b50bafb32b4f405826792f4497bd65d3ea057
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
@@ -1737,7 +1737,7 @@ jobs:
           ((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') ||
            (!inputs.publish && inputs.rehearse_optional_distributions)) &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@e2844f6dbe79d9904c70f69d4a6d4019846763d5
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@b3d369d1f7763bef12ceaf074f963e8c2b6f48b2
     permissions:
       actions: read
       contents: read
@@ -1745,7 +1745,7 @@ jobs:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
-      builder_sha: e2844f6dbe79d9904c70f69d4a6d4019846763d5
+      builder_sha: b3d369d1f7763bef12ceaf074f963e8c2b6f48b2
       harness_sha: 4a41b3ca4bdd4de4fa105e9f7422e1edd7c138f8
 
   loongarch-guest:
@@ -1757,7 +1757,7 @@ jobs:
            (!inputs.publish && inputs.rehearse_optional_distributions)) &&
           inputs.loongarch_iso_sha256 != '' && inputs.loongarch_checksums_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@e2844f6dbe79d9904c70f69d4a6d4019846763d5
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@b3d369d1f7763bef12ceaf074f963e8c2b6f48b2
     permissions:
       actions: read
       contents: read
@@ -1765,7 +1765,7 @@ jobs:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
-      builder_sha: e2844f6dbe79d9904c70f69d4a6d4019846763d5
+      builder_sha: b3d369d1f7763bef12ceaf074f963e8c2b6f48b2
       harness_sha: 4a41b3ca4bdd4de4fa105e9f7422e1edd7c138f8
       iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}
