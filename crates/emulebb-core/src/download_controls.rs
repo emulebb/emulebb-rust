@@ -277,7 +277,13 @@ impl DownloadControlContext {
         guard.wait_for_execution().await;
         // A drained execution fences its callbacks with a new generation.
         // Read the current job after that boundary; never reuse its old token.
-        let Some(job) = self.runtime.download_job(id).await? else {
+        // The verification reservation excludes other attempts, but holds no
+        // storage lock or read result lease while the metadata worker becomes free.
+        let Some(job) = self
+            .runtime
+            .retry_persistence_status_read(|| self.runtime.download_job(id))
+            .await?
+        else {
             return Ok(DownloadChange::NotFound);
         };
         if job.removed_at_s.is_some() {
