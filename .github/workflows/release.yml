@@ -1737,7 +1737,7 @@ jobs:
           ((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') ||
            (!inputs.publish && inputs.rehearse_optional_distributions)) &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@8f8f88b7050aec3484874480a78ec87e2de3a9ca
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@2c2d881e6a2eefd54cd24e25b591b885c511059e
     permissions:
       actions: read
       contents: read
@@ -1745,7 +1745,7 @@ jobs:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
-      builder_sha: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
+      builder_sha: 2c2d881e6a2eefd54cd24e25b591b885c511059e
       harness_sha: ccced1dff429156855cdf9c45f485a0587c421b7
 
   loongarch-guest:
@@ -1757,7 +1757,7 @@ jobs:
            (!inputs.publish && inputs.rehearse_optional_distributions)) &&
           inputs.loongarch_iso_sha256 != '' && inputs.loongarch_checksums_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@8f8f88b7050aec3484874480a78ec87e2de3a9ca
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@2c2d881e6a2eefd54cd24e25b591b885c511059e
     permissions:
       actions: read
       contents: read
@@ -1765,7 +1765,7 @@ jobs:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
-      builder_sha: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
+      builder_sha: 2c2d881e6a2eefd54cd24e25b591b885c511059e
       harness_sha: ccced1dff429156855cdf9c45f485a0587c421b7
       iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}

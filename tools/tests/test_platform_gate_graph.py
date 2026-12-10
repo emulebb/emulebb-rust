@@ -196,6 +196,7 @@ class TestPlatformGraph(unittest.TestCase):
                 self.assertIn("inputs.loongarch_checksums_sha256 != ''", job["if"])
             self.assertRegex(job["with"]["builder_sha"], r"^[0-9a-f]{40}$")
             self.assertEqual(job["uses"].rpartition("@")[2], job["with"]["builder_sha"])
+            self.assertEqual(job["with"]["builder_sha"], workflow["env"]["EMULEBB_RELEASE_VALIDATOR_REF"])
             self.assertIn(f"needs.{job_name}.result == 'success'", seal["if"])
             for name, output in (("Download the verified " + label + " package", "package_artifact_id"),
                                  ("Download the independent " + label + " verifier receipt", "verified_artifact_id")):
