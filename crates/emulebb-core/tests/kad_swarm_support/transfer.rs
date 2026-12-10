@@ -59,6 +59,15 @@ pub async fn wait_for_completed_download(
     hash: &str,
 ) -> emulebb_core::LocalShare {
     let deadline = Instant::now() + TRANSFER_TIMEOUT;
+    // This fixture constructs Core directly, so it must drive the daemon's
+    // recovery sweep when the first delivery attempt defers on admission.
+    let delivery_maintenance = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let _ = core.maintain_download_delivery().await;
+        }
+    };
+    tokio::pin!(delivery_maintenance);
     loop {
         let page = core
             .download_page(emulebb_metadata::DownloadJobQuery {
@@ -88,7 +97,10 @@ pub async fn wait_for_completed_download(
             );
         }
         drop(page);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            _ = &mut delivery_maintenance => unreachable!("delivery maintenance does not exit"),
+        }
     }
 }
 
