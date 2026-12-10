@@ -33,6 +33,12 @@ const FILE_REQUEST_ELIGIBILITY_BACKOFF: [Duration; 3] = [
     Duration::from_millis(90),
 ];
 
+enum ServingLookup {
+    Ownership,
+    FileRequest,
+    Upload,
+}
+
 /// Keeps the selected execution current through the caller's cache update and
 /// notification. Stop and Remove serialize on the same content lock.
 pub struct DownloadExecutionProjection {
@@ -703,16 +709,19 @@ impl Ed2kTransferRuntime {
         &self,
         file_hash: &Ed2kHash,
     ) -> Result<Option<super::Ed2kFileServingView>> {
-        self.local_serving_view_with_progress(file_hash, false)
+        self.resolve_local_serving_view(file_hash, ServingLookup::Ownership)
             .await
     }
 
-    async fn local_serving_view_with_progress(
+    async fn resolve_local_serving_view(
         &self,
         file_hash: &Ed2kHash,
-        include_request_progress: bool,
+        lookup: ServingLookup,
     ) -> Result<Option<super::Ed2kFileServingView>> {
         let hash_hex = file_hash.to_string();
+        let include_request_progress = matches!(lookup, ServingLookup::FileRequest);
+        let wait_for_eligibility =
+            matches!(lookup, ServingLookup::FileRequest | ServingLookup::Upload);
         let mut retry_deadline = None;
         let mut eligibility_backoff = FILE_REQUEST_ELIGIBILITY_BACKOFF.into_iter();
         loop {
@@ -737,12 +746,12 @@ impl Ed2kTransferRuntime {
             }
             .await;
             let error = match view {
-                Ok(ServingView::EligibilityPending) if include_request_progress => {
+                Ok(ServingView::EligibilityPending) if wait_for_eligibility => {
                     let Some(delay) = eligibility_backoff.next() else {
                         return Ok(None);
                     };
-                    // Eligibility can unblock without a capacity notification.
-                    // Drop the manifest guard before waiting and revalidate each try.
+                    // WHY: publication can briefly hide a served file during a wire
+                    // request. Release the manifest guard and revalidate before replying.
                     #[cfg(test)]
                     if let Some(waiting) =
                         self.file_request_eligibility_waiting.lock().unwrap().take()
@@ -799,7 +808,7 @@ impl Ed2kTransferRuntime {
         file_hash: &Ed2kHash,
     ) -> Result<Option<Ed2kSharedEntry>> {
         Ok(self
-            .local_serving_view_with_progress(file_hash, true)
+            .resolve_local_serving_view(file_hash, ServingLookup::FileRequest)
             .await?
             .and_then(|view| {
                 let entry = Ed2kSharedEntry::from_serving_view(&view);
@@ -814,8 +823,9 @@ impl Ed2kTransferRuntime {
         file_hash: &Ed2kHash,
     ) -> Result<Option<Ed2kSharedEntry>> {
         Ok(self
-            .local_entry(file_hash)
+            .resolve_local_serving_view(file_hash, ServingLookup::Upload)
             .await?
+            .map(|view| Ed2kSharedEntry::from_serving_view(&view))
             .filter(Ed2kSharedEntry::is_servable))
     }
 
