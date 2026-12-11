@@ -809,7 +809,7 @@ def validate_draft_assets(*, release: dict | None, assets: list[dict], expected:
 def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path) -> None:
     """Check existing draft assets before upload and the full set before finalizing."""
     channel = data.get("channel")
-    if channel not in {"beta", "nightly", "stable"}:
+    if channel not in ("beta", "nightly", "stable"):
         raise RuntimeError("release assets require a verified publishing channel")
     tag = "rust-v" + args.release_version
     releases = [row for row in gh_rows(f"repos/{args.repository}/releases?per_page=100")
@@ -833,10 +833,14 @@ def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path)
         complete=args.phase == "after-upload", release_id=args.release_id,
     )
     require_publication_source(args.repository, args.source_sha)
-    if args.phase == "before-upload" and args.github_output is not None:
+    if args.github_output is not None:
         with args.github_output.open("a", encoding="utf-8", newline="\n") as stream:
-            if identifier is not None and len(assets) == len(expected):
-                stream.write(f"complete_draft_id={identifier}\n")
+            if args.phase == "before-upload":
+                stream.write(f"prerelease={str(channel != 'stable').lower()}\n")
+                if identifier is not None and len(assets) == len(expected):
+                    stream.write(f"complete_draft_id={identifier}\n")
+            else:
+                stream.write(f"verified_release_id={identifier}\nmake_latest={str(channel == 'stable').lower()}\n")
     print(json.dumps({"phase": args.phase, "releaseId": identifier, "verifiedAssets": len(assets)}, sort_keys=True))
 
 

@@ -2190,7 +2190,7 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/*
-      - name: Upload immutable assets to a draft prerelease
+      - name: Upload immutable assets to a draft release
         id: draft-release
         if: steps.draft-preflight.outputs.complete_draft_id == ''
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
@@ -2198,12 +2198,13 @@ jobs:
           tag_name: rust-v${{ env.RELEASE_VERSION }}
           target_commitish: ${{ needs.prepare.outputs.source_sha }}
           draft: true
-          prerelease: true
+          prerelease: ${{ steps.draft-preflight.outputs.prerelease == 'true' }}
           make_latest: false
           overwrite_files: false
           body_path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/RELEASE-${{ env.RELEASE_VERSION }}-NOTES.md
           files: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/*
       - name: Verify every uploaded asset before finalizing the draft
+        id: verified-draft
         env:
           RELEASE_DIR: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -2212,8 +2213,17 @@ jobs:
           set -euo pipefail
           python -B emulebb-rust/tools/release_publish.py release-assets \
             --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-native-build --apk-harness-repo emulebb-apk-tests \
-            --verified-candidate-sha256 "$VERIFIED_CANDIDATE_SHA" --phase after-upload --release-id "$RELEASE_ID"
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false
+            --verified-candidate-sha256 "$VERIFIED_CANDIDATE_SHA" --phase after-upload --release-id "$RELEASE_ID" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Finalize the verified release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.verified-draft.outputs.verified_release_id }}
+          MAKE_LATEST: ${{ steps.verified-draft.outputs.make_latest }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ && "$MAKE_LATEST" =~ ^(true|false)$ ]]
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f "make_latest=$MAKE_LATEST"
 
   publish-nightly-channel:
     name: Advance both verified nightly image channels

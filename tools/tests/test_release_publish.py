@@ -356,7 +356,7 @@ class TestDraftAssetValidation(unittest.TestCase):
                 self.assertFalse(output.exists())
                 args.phase, args.release_id = "before-upload", None
                 PUBLISH.verify_release_assets(args, data, candidate)
-                self.assertEqual(output.read_text(encoding="utf-8"), "complete_draft_id=42\n")
+                self.assertEqual(output.read_text(encoding="utf-8"), "prerelease=true\ncomplete_draft_id=42\n")
                 args.phase, args.release_id = "after-upload", "42"
                 PUBLISH.verify_release_assets(args, data, candidate)
                 self.assertEqual(gate.call_args_list, [mock.call(args.repository, self.source)] * 3)
@@ -368,6 +368,27 @@ class TestDraftAssetValidation(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Draft asset bytes differ"):
                     PUBLISH.verify_release_assets(args, data, candidate)
                 gate.assert_not_called()
+
+    def test_only_stable_finalization_selects_latest(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            candidate = Path(temp_dir) / "candidate.json"
+            candidate.write_bytes(b"candidate")
+            candidate_asset = {"name": candidate.name, "size": candidate.stat().st_size,
+                               "digest": "sha256:" + hashlib.sha256(b"candidate").hexdigest(), "state": "uploaded"}
+            for channel, version, latest in (("stable", "1.0.0", True), ("beta", "0.1.0-beta.2", False),
+                                             ("nightly", "1.0.1-nightly.20261211.g00123456", False)):
+                with self.subTest(channel=channel):
+                    release = {**self.release, "tag_name": f"rust-v{version}", "prerelease": not latest}
+                    args = argparse.Namespace(release_version=version, repository="example/project",
+                                              source_sha=self.source, phase="after-upload", release_id="42",
+                                              github_output=Path(temp_dir) / f"{channel}-output")
+                    data = {"artifacts": self.expected, "channel": channel}
+                    with (mock.patch.object(PUBLISH, "gh_rows", side_effect=[[release], [*self.assets, candidate_asset]]),
+                          mock.patch.object(PUBLISH, "require_publication_source") as require_source):
+                        PUBLISH.verify_release_assets(args, data, candidate)
+                    require_source.assert_called_once_with(args.repository, self.source)
+                    self.assertEqual(args.github_output.read_text(encoding="utf-8"),
+                                     f"verified_release_id=42\nmake_latest={str(latest).lower()}\n")
 
 
 class TestGitHubReleaseRows(unittest.TestCase):

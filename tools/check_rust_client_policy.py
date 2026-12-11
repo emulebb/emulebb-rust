@@ -1510,9 +1510,13 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
             "--phase after-upload --release-id": "complete uploaded byte comparison before finalization",
             "id: draft-release": "draft release output",
             "draft: true": "draft-first release creation",
+            "prerelease: ${{ steps.draft-preflight.outputs.prerelease == 'true' }}": "verified candidate release channel",
             "overwrite_files: false": "write-once release assets",
+            "RELEASE_ID: ${{ steps.verified-draft.outputs.verified_release_id }}": "uploaded-byte verified release ID",
+            "MAKE_LATEST: ${{ steps.verified-draft.outputs.make_latest }}": "stable-only Latest selection",
             "gh api --method PATCH": "explicit release finalization",
             "-F draft=false": "draft finalization after asset upload",
+            '-f "make_latest=$MAKE_LATEST"': "Latest selection in the verified finalization request",
         },
         "publish-nightly-channel": {
             "needs: [prepare, publish-image, publish-native]": "release-before-channel ordering",
