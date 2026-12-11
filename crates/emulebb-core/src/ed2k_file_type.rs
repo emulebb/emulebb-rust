@@ -1,4 +1,4 @@
-use std::path::Path;
+use emulebb_ed2k::ed2k_file_extension;
 
 /// eMule's internal file families. Archive and CD-image are intentionally
 /// distinct here even though both are published and searched as `Pro` on the
@@ -76,10 +76,7 @@ pub(crate) fn ed2k_file_type_search_term(name: &str) -> Option<&'static str> {
 /// Classify a filename with the stock eMule extension table plus a small set of
 /// unambiguous modern formats already supported by emulebb-rust.
 pub(crate) fn ed2k_file_type_by_name(name: &str) -> Option<Ed2kFileType> {
-    let extension = Path::new(name)
-        .extension()
-        .and_then(|extension| extension.to_str())?
-        .to_ascii_lowercase();
+    let extension = ed2k_file_extension(name)?.to_ascii_lowercase();
     match extension.as_str() {
         "aac" | "ac3" | "aif" | "aifc" | "aiff" | "amr" | "ape" | "au" | "aud" | "audio"
         | "cda" | "dmf" | "dsm" | "dts" | "far" | "flac" | "it" | "m1a" | "m2a" | "m4a" | "mdl"

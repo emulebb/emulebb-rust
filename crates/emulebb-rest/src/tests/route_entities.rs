@@ -462,6 +462,10 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
         crate::responses::search_summary_response(id, &rated)["rating"],
         0
     );
+    rated.summary.name = r"Folder.v1\Readme".into();
+    let network_name = crate::responses::search_summary_response(id, &rated);
+    assert_eq!(network_name["displayName"], r"Folder.v1\Readme");
+    assert_eq!(network_name["extension"], "");
     let app = router(
         core,
         RestServerSettings {

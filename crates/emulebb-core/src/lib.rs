@@ -366,7 +366,7 @@ pub use build_identity::{
 };
 use download_task_supervisor::DownloadTaskSupervisor;
 pub use emulebb_ed2k::NatStatusSnapshot;
-pub use emulebb_ed2k::normalize_ed2k_file_name;
+pub use emulebb_ed2k::{ed2k_file_extension, normalize_ed2k_file_name};
 pub use rest_model::{
     AppInfo, AppLifecycle, Category, CategoryCreate, CategoryUpdate, DownloadConcurrency,
     DownloadConcurrencyMode, DownloadCreate, DownloadCreateSource, DownloadFileNameObservation,
