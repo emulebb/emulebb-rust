@@ -16,19 +16,26 @@ fn setup(
         .persistence_owner
         .owner(&core.metadata_store, &core.state)
         .unwrap();
-    let job = core
-        .metadata_store
+    let job = admit_job(&core, size, DownloadIntent::Started);
+    (core, owner, job)
+}
+
+fn admit_job(
+    core: &EmulebbCore,
+    size: Option<u64>,
+    intent: DownloadIntent,
+) -> emulebb_metadata::DownloadJobRecord {
+    core.metadata_store
         .admit_download_job(&DownloadJobRequest {
             file_hash: "75".repeat(16),
             display_name: "Sample.bin".into(),
             expected_size_bytes: size,
             category_id: None,
-            intent: DownloadIntent::Started,
+            intent,
             piece_size: emulebb_ed2k::ed2k_transfer::ED2K_PART_SIZE,
         })
         .unwrap()
-        .job;
-    (core, owner, job)
+        .job
 }
 
 async fn category(core: &EmulebbCore) -> crate::Category {
@@ -194,6 +201,76 @@ async fn admitted_patch_finishes_core_publication_after_disconnect() {
         "Renamed.bin"
     );
     assert!(!guard.cancellation().is_cancelled());
+    assert_eq!(owner_tests::usage(&owner), (0, 0));
+}
+
+#[tokio::test]
+async fn uncertain_patch_commit_closes_profile_and_native_mutation_admission() {
+    let root = crate::unique_runtime_dir("download-patch-commit");
+    let database = root.join("metadata.sqlite");
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::open(&database).unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap();
+    let owner = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap();
+    let job = admit_job(&core, Some(32), DownloadIntent::Stopped);
+    let id = job.token.job_id;
+    let mut events = core.subscribe_download_events(crate::DownloadEventResetReason::Initial, None);
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER fail_patch_commit AFTER UPDATE OF display_name ON download_jobs
+             WHEN new.display_name='Renamed.bin'
+             BEGIN INSERT INTO fixture_child VALUES(1); END;",
+        )
+        .unwrap();
+
+    let error = core
+        .patch_download(
+            id,
+            DownloadUpdate {
+                name: Some("Renamed.bin".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<PersistenceError>(),
+        Some(PersistenceError::CommitUnknown)
+    ));
+    assert_eq!(core.metadata_store.download_job(id).unwrap().unwrap(), job);
+    assert!(core.state.lock().await.transfers.is_empty());
+    assert!(matches!(
+        events.receiver.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        owner.add("ab".repeat(16), "Peer".into()).await,
+        Err(PersistenceError::CommitUnknown)
+    ));
+    let Err(native_error) = core
+        .ed2k_transfers
+        .start_download_job(job.token, &core.transfer_root, None)
+        .await
+    else {
+        panic!("native start was admitted after the uncertain patch commit");
+    };
+    assert!(matches!(
+        native_error.downcast_ref::<emulebb_ed2k::ed2k_transfer::LocalMutationError>(),
+        Some(emulebb_ed2k::ed2k_transfer::LocalMutationError::Unknown)
+    ));
+    assert!(matches!(
+        owner.close_and_drain().await,
+        Err(PersistenceError::Worker)
+    ));
     assert_eq!(owner_tests::usage(&owner), (0, 0));
 }
 

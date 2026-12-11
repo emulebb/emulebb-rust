@@ -2,7 +2,7 @@
 use super::{library_roots::RESULT_BYTES as ROOT_RESULT_BYTES, *};
 use crate::{Category, LibraryReply, LibraryRootWriteReply};
 use emulebb_ed2k::ed2k_transfer::CategoryCacheMutation;
-use emulebb_metadata::{MetadataCategory, MetadataSharedDirectoryRoot};
+use emulebb_metadata::{DownloadJobCommitUncertain, MetadataCategory, MetadataSharedDirectoryRoot};
 use std::path::PathBuf;
 
 pub(super) const CATEGORY_PROBE_BYTES: usize = 256 * 1024;
@@ -176,6 +176,10 @@ pub(super) fn execute(
         } => {
             let outcome = match store.patch_download_job(publication.token(), &patch) {
                 Ok(outcome) => outcome,
+                Err(error) if error.is::<DownloadJobCommitUncertain>() => {
+                    runtime.record_uncertain_download_patch(publication);
+                    return Err(error.context(PersistenceError::CommitUnknown));
+                }
                 Err(error) => {
                     return match error.downcast::<emulebb_metadata::DownloadPatchError>() {
                         Ok(error) => Ok(CategoryWrite::DownloadPatched(Err(error))),

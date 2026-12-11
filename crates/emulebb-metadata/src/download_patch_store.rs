@@ -3,7 +3,7 @@ use crate::store::unix_s;
 use crate::{
     JobToken, MetadataStore,
     content_identity::check_accepted_identity,
-    download_job_store::{MAX_JOB_TEXT_BYTES, bounded_row_bytes},
+    download_job_store::{MAX_JOB_TEXT_BYTES, bounded_row_bytes, commit_job_write},
     store::decode_fixed_hex,
 };
 use anyhow::Result;
@@ -184,7 +184,9 @@ impl MetadataStore {
             changed,
             size_changed: size != old_size,
         };
-        tx.commit()?;
+        if changed {
+            commit_job_write(tx)?;
+        }
         Ok(Some(result))
     }
 }
