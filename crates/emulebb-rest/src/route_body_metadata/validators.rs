@@ -2,7 +2,7 @@
 mod search;
 use super::{JsonObject, invalid_body_error};
 use axum::response::Response;
-use emulebb_metadata::UploadPriority;
+use emulebb_metadata::{MetadataServerCreate, UploadPriority};
 
 pub(super) fn validate_search_create_body_fields(object: &JsonObject) -> Result<(), Box<Response>> {
     search::validate_search_create_body_fields(object)
@@ -161,7 +161,9 @@ fn validate_path_text_body_field(
 }
 
 pub(super) fn validate_server_create_body_fields(object: &JsonObject) -> Result<(), Box<Response>> {
-    validate_non_empty_text_body_field(object.get("address"), "address")?;
+    let address = validate_non_empty_text_body_field(object.get("address"), "address")?;
+    MetadataServerCreate::validate_address_encoding(address)
+        .map_err(|error| invalid_body_error(error.to_string()))?;
     validate_port_body_field(object.get("port"), "port")?;
     validate_optional_server_body_fields(object)
 }
@@ -303,10 +305,10 @@ fn validate_optional_server_body_fields(object: &JsonObject) -> Result<(), Box<R
     Ok(())
 }
 
-fn validate_non_empty_text_body_field(
-    value: Option<&serde_json::Value>,
+fn validate_non_empty_text_body_field<'a>(
+    value: Option<&'a serde_json::Value>,
     field: &'static str,
-) -> Result<(), Box<Response>> {
+) -> Result<&'a str, Box<Response>> {
     let Some(text) = value.and_then(serde_json::Value::as_str) else {
         return Err(invalid_body_error(format!(
             "{field} must be a non-empty string"
@@ -318,7 +320,7 @@ fn validate_non_empty_text_body_field(
     {
         return Err(invalid_body_error(format!("{field} must not be empty")));
     }
-    Ok(())
+    Ok(text)
 }
 
 fn validate_port_body_field(

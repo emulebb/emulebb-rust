@@ -506,7 +506,16 @@ async fn destructive_confirmation_bodies_use_canonical_validation() {
 
 #[tokio::test]
 async fn server_create_body_uses_canonical_validation() {
-    let app = test_router();
+    let index = FileIndex::in_memory().unwrap();
+    let metadata = index.metadata_store();
+    let core = Arc::new(EmulebbCore::new_in_memory("test", index).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
     let cases = [
         (r#"{}"#, "address must be a non-empty string"),
         (
@@ -516,6 +525,10 @@ async fn server_create_body_uses_canonical_validation() {
         (
             r#"{"address":"   ","port":4661}"#,
             "address must not be empty",
+        ),
+        (
+            r#"{"address":"localhost\u0000suffix","port":4661}"#,
+            "address must not contain NUL characters",
         ),
         (
             r#"{"address":"127.0.0.1"}"#,
@@ -561,6 +574,19 @@ async fn server_create_body_uses_canonical_validation() {
         )
         .await;
     }
+    assert!(metadata.load_servers().unwrap().is_empty());
+
+    let error = metadata
+        .create_server_resource(emulebb_metadata::MetadataServerCreate {
+            address: "localhost\0suffix".into(),
+            port: 4661,
+            priority: "normal".into(),
+            static_server: false,
+            enabled: true,
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "address must not contain NUL characters");
+    assert!(metadata.load_servers().unwrap().is_empty());
 }
 
 #[tokio::test]
