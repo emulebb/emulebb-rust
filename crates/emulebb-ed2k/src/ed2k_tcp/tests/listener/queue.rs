@@ -766,6 +766,91 @@ async fn listener_upload_queue_preserves_waiter_rank_across_file_switch() {
 }
 
 #[tokio::test]
+async fn listener_file_description_follows_the_current_upload_file() {
+    let mut runtime = ListenerTestRuntime::new(
+        "ed2k-upload-file-description",
+        listener_test_identity(0x71, 0x4343_2525, 41002, 41003),
+        [0x6E; 16],
+        0x7788_99AA,
+    )
+    .await;
+    runtime.use_one_slot_upload_queue().await;
+    let first = runtime
+        .seed_verified_upload_file("first.txt", vec![0x7B; 4096])
+        .await;
+    let second = runtime
+        .seed_verified_upload_file("second.txt", vec![0x8C; 4096])
+        .await;
+    for file in [&first, &second] {
+        runtime
+            .transfer_runtime
+            .update_library_file_metadata(&file.file_hash.to_string(), None, Some(("example", 3)))
+            .await
+            .unwrap()
+            .expect("upload file metadata is present");
+    }
+    let server = runtime.spawn_listener_loop();
+    let mut stream =
+        connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        stream
+            .write_all(&encode_request_filename(
+                &first.file_hash,
+                first.payload.len() as u64,
+                FILENAME_EXTENSION_V2,
+                std::iter::empty(),
+            ))
+            .await
+            .unwrap();
+        read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_REQFILENAMEANSWER).await;
+        let packet = read_packet(&mut stream).await;
+        assert_eq!((packet[0], packet[5]), (OP_EMULEPROT, OP_FILEDESC));
+
+        request_upload_file(&mut stream, &first.file_hash).await;
+        let packet = read_packet(&mut stream).await;
+        assert_eq!((packet[0], packet[5]), (OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ));
+
+        stream
+            .write_all(&encode_multipacket_request(
+                &second.file_hash,
+                second.payload.len() as u64,
+                FILENAME_EXTENSION_V2,
+                std::iter::empty(),
+                false,
+                PeerSourceExchangeRequest::None,
+                false,
+            ))
+            .await
+            .unwrap();
+        let packet = read_packet(&mut stream).await;
+        assert_eq!((packet[0], packet[5]), (OP_EMULEPROT, OP_MULTIPACKETANSWER));
+
+        request_upload_file(&mut stream, &second.file_hash).await;
+        let packet = read_packet(&mut stream).await;
+        assert_eq!((packet[0], packet[5]), (OP_EMULEPROT, OP_FILEDESC));
+        let description = decode_file_description_payload(
+            &packet[6..],
+            crate::ed2k_string::Ed2kStringEncoding::Utf8,
+        )
+        .unwrap();
+        assert_eq!(
+            (description.rating, description.comment.as_str()),
+            (3, "example")
+        );
+        let packet = read_packet(&mut stream).await;
+        assert_eq!((packet[0], packet[5]), (OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ));
+
+        request_upload_file(&mut stream, &second.file_hash).await;
+        let packet = read_packet(&mut stream).await;
+        assert_eq!((packet[0], packet[5]), (OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ));
+    })
+    .await
+    .expect("filename and upload startup exchange completes");
+    server.abort();
+}
+
+#[tokio::test]
 async fn listener_ignores_start_upload_for_an_unknown_file() {
     let mut runtime = ListenerTestRuntime::new(
         "ed2k-upload-listener-unknown-file",
