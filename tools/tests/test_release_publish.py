@@ -742,11 +742,16 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         data = self.inventory(("windows-x64.zip", "android-universal.apk"))
         data["channel"] = "stable"
         data["apkUniversalApi28"] = True
+        harness_sha = "a" * 40
+        data["source"] = {"emulebbBuildTests": harness_sha}
         windows = f"emulebb-rust-v{self.version}-windows-x64.zip"
         rendered = PUBLISH.release_download_guidance(data, {"windows-x64": (windows,)}, "candidate-manifest.json")
         downloads = rendered.index("### Quick downloads")
         self.assertLess(rendered.index("[Import your eMule library]"), downloads)
         self.assertLess(rendered.index("[Upgrade and recovery]"), downloads)
+        self.assertLess(rendered.index(
+            f"[Matching importer checkout](https://github.com/emulebb/emulebb-build-tests/tree/{harness_sha})"
+        ), downloads)
         self.assertIn("| Windows x64 | [ZIP]", rendered)
         self.assertIn("| Android 9+ · ARMv7, ARM64 and x86_64 | [Signed universal APK]", rendered)
 

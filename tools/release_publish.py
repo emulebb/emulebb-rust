@@ -488,6 +488,12 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         if data.get("channel") == "stable":
             links.extend((f"[Import your eMule library]({docs}GUIDE-PROFILE-IMPORT/)",
                           f"[Upgrade and recovery]({docs}GUIDE-GETTING-STARTED/#shutdown-updates-and-rollback)"))
+            importer_revision = data.get("source", {}).get("emulebbBuildTests")
+            if isinstance(importer_revision, str) and COMMIT_SHA_RE.fullmatch(importer_revision):
+                links.append(
+                    "[Matching importer checkout](https://github.com/emulebb/emulebb-build-tests/tree/"
+                    f"{importer_revision})"
+                )
         for heading, title, anchor in (
             ("Portable Linux musl", "Portable Linux archives", "portable-linux-musl"),
             ("Android native shell archives", "Android shell archives", "android-native-shell-archives"),
