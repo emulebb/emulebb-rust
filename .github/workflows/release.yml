@@ -122,6 +122,10 @@ jobs:
       platform_profile: ${{ steps.profile.outputs.platform_profile }}
       native_matrix: ${{ steps.profile.outputs.native_matrix }}
       release_version: ${{ steps.identity.outputs.version }}
+      channel: ${{ steps.identity.outputs.channel }}
+      publish: ${{ steps.identity.outputs.publish }}
+      android: ${{ steps.identity.outputs.android }}
+      distributions: ${{ steps.identity.outputs.distributions }}
       source_sha: ${{ steps.source.outputs.sha }}
       apk_version_code: ${{ steps.android-code.outputs.apk_version_code }}
       apk_build_ref: ${{ steps.apk-authority.outputs.build_ref }}
@@ -168,15 +172,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15.2"
-      - name: Bind the platform inventory before any producer runs
-        id: profile
-        env:
-          REQUESTED_PUBLISH: ${{ inputs.publish || false }}
-        run: >-
-          python tools/release_publish.py platform-profile
-          --profile "$RELEASE_PLATFORM_PROFILE" --event-name "$GITHUB_EVENT_NAME"
-          --channel "$RELEASE_CHANNEL" --publish "$REQUESTED_PUBLISH"
-          --github-output "$GITHUB_OUTPUT"
       # WHY: default-branch jobs must not execute an independently selected
       # checkout with access to the default branch's cache scope.
       - name: Bind source and workflow revision
@@ -198,8 +193,28 @@ jobs:
       - name: Derive and validate release version
         id: identity
         env:
+          REQUESTED_CHANNEL: ${{ inputs.channel }}
           REQUESTED_VERSION: ${{ inputs.release_version }}
-        run: python tools/release_publish.py release-identity --requested-version "$REQUESTED_VERSION" --channel "$RELEASE_CHANNEL" --ref-name "$GITHUB_REF_NAME" --ref-type "$GITHUB_REF_TYPE" --github-output "$GITHUB_OUTPUT" --source-root .ci/candidate
+          REQUESTED_PUBLISH: ${{ inputs.publish || false }}
+          REHEARSE_DISTRIBUTIONS: ${{ inputs.rehearse_optional_distributions || false }}
+        run: >-
+          python tools/release_publish.py workflow-identity
+          --event-name "$GITHUB_EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --ref-type "$GITHUB_REF_TYPE"
+          --requested-channel "$REQUESTED_CHANNEL" --requested-version "$REQUESTED_VERSION"
+          --publish "$REQUESTED_PUBLISH" --rehearse-distributions "$REHEARSE_DISTRIBUTIONS"
+          --github-output "$GITHUB_OUTPUT" --source-root .ci/candidate
+      - name: Bind the platform inventory before any producer runs
+        id: profile
+        env:
+          VALIDATED_CHANNEL: ${{ steps.identity.outputs.channel }}
+          VALIDATED_PUBLISH: ${{ steps.identity.outputs.publish }}
+        run: |
+          set -euo pipefail
+          test "$RELEASE_CHANNEL" = "$VALIDATED_CHANNEL"
+          python tools/release_publish.py platform-profile \
+            --profile "$RELEASE_PLATFORM_PROFILE" --event-name "$GITHUB_EVENT_NAME" \
+            --channel "$VALIDATED_CHANNEL" --publish "$VALIDATED_PUBLISH" \
+            --github-output "$GITHUB_OUTPUT"
       - name: Derive one UTC Android version code for every producer and proof
         id: android-code
         run: python tools/release_publish.py android-version-code --github-output "$GITHUB_OUTPUT"

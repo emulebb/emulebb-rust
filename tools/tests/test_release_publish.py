@@ -88,6 +88,39 @@ class TestWorkflowSource(unittest.TestCase):
 
 
 class TestReleaseIdentity(unittest.TestCase):
+    def test_workflow_stable_rehearsal_and_tag_use_the_same_full_inventory(self) -> None:
+        options = dict(event_name="workflow_dispatch", ref_type="branch", ref_name="feature/stable",
+                       requested_channel="", requested_version="", publish=False, stable_rehearsal=True,
+                       rehearse_distributions=False, cargo_version="1.2.3")
+        rehearsal = PUBLISH.resolve_workflow_release(**options)
+        self.assertEqual(rehearsal, {"version": "1.2.3", "channel": "stable", "publish": "false",
+                                     "android": "true", "distributions": "true"})
+        tag = options | {"ref_type": "tag", "ref_name": "rust-v1.2.3", "stable_rehearsal": False}
+        self.assertEqual(PUBLISH.resolve_workflow_release(**tag), rehearsal)
+        self.assertEqual(PUBLISH.resolve_workflow_release(**(tag | {"event_name": "push"})),
+                         rehearsal | {"publish": "true"})
+        for changes in ({"publish": True}, {"requested_channel": "nightly"}, {"event_name": "push"},
+                        {"cargo_version": "1.2.3-beta.2"}, {"requested_version": "1.2.4"}):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                PUBLISH.resolve_workflow_release(**(options | changes))
+
+    def test_workflow_keeps_nightly_publication_on_main_and_beta_at_its_tag(self) -> None:
+        nightly = dict(event_name="workflow_dispatch", ref_type="branch", ref_name="main",
+                       requested_channel="nightly", requested_version="1.2.3-beta.1.nightly.20261211.g00123456",
+                       publish=True, stable_rehearsal=False, rehearse_distributions=False, cargo_version="1.2.3-beta.1")
+        self.assertEqual(PUBLISH.resolve_workflow_release(**nightly)["distributions"], "true")
+        self.assertEqual(PUBLISH.resolve_workflow_release(**(nightly | {"publish": False}))["distributions"], "false")
+        for changes in ({"ref_name": "feature/nightly"}, {"requested_channel": "stable"},
+                        {"requested_channel": "candidate"}, {"rehearse_distributions": True}):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                PUBLISH.resolve_workflow_release(**(nightly | changes))
+        beta = nightly | {"event_name": "push", "ref_type": "tag", "ref_name": "rust-v1.2.3-beta.1",
+                          "requested_channel": "", "requested_version": "", "publish": False}
+        self.assertEqual(PUBLISH.resolve_workflow_release(**beta), {
+            "version": "1.2.3-beta.1", "channel": "beta", "publish": "true",
+            "android": "false", "distributions": "false",
+        })
+
     def test_stable_version_is_an_exact_numbered_tag(self) -> None:
         options = dict(requested_version="", channel="stable", ref_name="rust-v1.2.3",
                        ref_type="tag", cargo_version="1.2.3")

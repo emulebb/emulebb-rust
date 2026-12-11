@@ -1699,7 +1699,7 @@ def check_release_build_identity(workflow_text: str | None = None) -> list[str]:
         "name: Prepare release identity": "release identity preparation job",
         "source_sha: ${{ steps.source.outputs.sha }}": "resolved source output",
         "release_version: ${{ steps.identity.outputs.version }}": "prepared version output",
-        "release_publish.py release-identity": "Cargo-backed version validation",
+        "release_publish.py workflow-identity": "Cargo-backed release mode and version validation",
         "RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}":
             "prepared version propagation",
         "EMULEBB_RELEASE_VERSION: ${{ env.RELEASE_VERSION }}": "runtime distribution version",

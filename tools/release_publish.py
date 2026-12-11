@@ -139,12 +139,20 @@ def resolve_release_version(
     ref_name: str,
     ref_type: str,
     cargo_version: str,
+    stable_rehearsal: bool = False,
 ) -> str:
     """Resolve one release version and bind it to its authoritative source."""
 
     if SEMVER_RE.fullmatch(cargo_version) is None:
         raise RuntimeError(f"Cargo workspace version is not valid SemVer: {cargo_version!r}")
     requested = requested_version.strip()
+
+    if stable_rehearsal:
+        if channel != "stable" or ref_type != "branch" or STABLE_VERSION_RE.fullmatch(cargo_version) is None:
+            raise RuntimeError("stable rehearsals require a branch with a numbered Cargo version")
+        if requested and requested != cargo_version:
+            raise RuntimeError("stable rehearsal version does not match Cargo version")
+        return cargo_version
 
     if channel in {"beta", "stable"}:
         if ref_type != "tag":
@@ -193,6 +201,43 @@ def resolve_release_version(
         return cargo_version
 
     raise RuntimeError(f"unsupported release channel: {channel!r}")
+
+
+def resolve_workflow_release(
+    *, event_name: str, ref_type: str, ref_name: str, requested_channel: str,
+    requested_version: str, publish: bool, stable_rehearsal: bool,
+    rehearse_distributions: bool, cargo_version: str,
+) -> dict[str, str]:
+    """Bind build and publication intent to the trusted workflow event and source."""
+    if event_name in {"push", "workflow_dispatch"} and ref_type == "tag":
+        if publish or stable_rehearsal or rehearse_distributions or requested_channel:
+            raise RuntimeError("release tags derive their publication mode without workflow inputs")
+        version = ref_name.removeprefix("rust-v")
+        channel = "stable" if STABLE_VERSION_RE.fullmatch(version) else "beta"
+        publish = event_name == "push"
+    elif event_name == "workflow_dispatch" and ref_type == "branch":
+        if stable_rehearsal and (publish or requested_channel or rehearse_distributions):
+            raise RuntimeError("stable rehearsal is a standalone unpublished mode")
+        channel = "stable" if stable_rehearsal else requested_channel or "candidate"
+        if channel not in {"candidate", "nightly"} and not stable_rehearsal:
+            raise RuntimeError("manual stable builds require explicit rehearsal mode")
+        if publish and (channel != "nightly" or ref_name != "main" or rehearse_distributions):
+            raise RuntimeError("workflow dispatch can only publish a Nightly from main")
+    else:
+        raise RuntimeError("release requires a tag push or a manual run")
+
+    version = resolve_release_version(
+        requested_version=requested_version, channel=channel, ref_name=ref_name,
+        ref_type=ref_type, cargo_version=cargo_version, stable_rehearsal=stable_rehearsal,
+    )
+    # The stable rehearsal exercises the same inventory as an approved stable tag.
+    return {
+        "version": version,
+        "channel": channel,
+        "publish": str(publish).lower(),
+        "android": str(channel in {"stable", "nightly"}).lower(),
+        "distributions": str(channel == "stable" or rehearse_distributions or (channel == "nightly" and publish)).lower(),
+    }
 
 
 def _read_unique_regular_member(
@@ -879,6 +924,16 @@ def build_parser() -> argparse.ArgumentParser:
     identity.add_argument("--github-output", required=True, type=Path)
     identity.add_argument("--source-root", type=Path, default=ROOT,
                          help="Read Cargo metadata from this candidate directory as data.")
+    intent = subparsers.add_parser("workflow-identity", help="validate release workflow mode before starting producers")
+    intent.add_argument("--event-name", required=True)
+    intent.add_argument("--ref-type", required=True)
+    intent.add_argument("--ref-name", required=True)
+    intent.add_argument("--requested-channel", default="")
+    intent.add_argument("--requested-version", default="")
+    for flag in ("publish", "stable-rehearsal", "rehearse-distributions"):
+        intent.add_argument(f"--{flag}", choices=("true", "false"), default="false")
+    intent.add_argument("--source-root", type=Path, default=ROOT)
+    intent.add_argument("--github-output", required=True, type=Path)
     for command in ("candidate-manifest", "extend-candidate", "verify-candidate", "verify-public-candidate",
                     "release-assets", "publish-images"):
         candidate = subparsers.add_parser(command, help="strict source-bound release evidence control")
@@ -977,6 +1032,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         with args.github_output.open("a", encoding="utf-8") as stream:
             stream.write(f"version={version}\n")
         print(version)
+        return 0
+    if args.command == "workflow-identity":
+        outputs = resolve_workflow_release(
+            event_name=args.event_name, ref_type=args.ref_type, ref_name=args.ref_name,
+            requested_channel=args.requested_channel, requested_version=args.requested_version,
+            publish=args.publish == "true", stable_rehearsal=args.stable_rehearsal == "true",
+            rehearse_distributions=args.rehearse_distributions == "true", cargo_version=workspace_version(args.source_root),
+        )
+        with args.github_output.open("a", encoding="utf-8", newline="\n") as stream:
+            for key, value in outputs.items():
+                stream.write(f"{key}={value}\n")
         return 0
     if args.command in {"candidate-manifest", "extend-candidate", "verify-candidate", "verify-public-candidate",
                         "release-assets", "publish-images"}:
