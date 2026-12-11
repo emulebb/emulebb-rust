@@ -112,11 +112,13 @@ pub(crate) async fn library_files(
     {
         return super::resource::invalid("invalid library filter");
     }
-    if let Err(error) = emulebb_metadata::normalize_library_search(query.q.as_deref()) {
-        return super::resource::invalid(error.to_string());
-    }
-    // Scope excludes paging controls. Hashing bounds the cursor even for a long
-    // search; explicit enum serialization makes the scope stable across builds.
+    let search_key = match emulebb_metadata::normalize_library_search(query.q.as_deref()) {
+        Ok(value) => value,
+        Err(error) => return super::resource::invalid(error.to_string()),
+    };
+    let tag_key = query.tag.as_ref().map(|name| name.to_ascii_lowercase());
+    // Bind the cursor to the predicates used by Metadata, including the
+    // normalized search and case-insensitive ASCII tag identity.
     let mut digest = FilterDigest(Sha256::new());
     serde_json::to_writer(
         &mut digest,
@@ -124,9 +126,9 @@ pub(crate) async fn library_files(
             &query.view,
             &query.sort,
             &query.order,
-            &query.q,
+            &search_key,
             &query.root_id,
-            &query.tag,
+            &tag_key,
             query.sharing_enabled,
         ),
     )

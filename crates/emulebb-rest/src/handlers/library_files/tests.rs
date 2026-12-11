@@ -113,6 +113,68 @@ async fn copyless_library_pages_details_and_explicit_edits_share_one_hash() {
 }
 
 #[tokio::test]
+async fn library_cursor_accepts_equivalent_search_and_tag_predicates() {
+    let app = test_router();
+    let first_hash = known_library_hash(&app, 0x41).await;
+    let second_hash = known_library_hash(&app, 0x42).await;
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/v1/library/tags",
+            Some(json!({"name": "Media"})),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/v1/library/files/tags/add",
+            Some(json!({"tag": "Media", "hashes": [first_hash, second_hash]})),
+        )
+        .await
+        .0,
+        StatusCode::MULTI_STATUS
+    );
+    let (status, first) = request(
+        &app,
+        "GET",
+        "/api/v1/library/files?view=allKnown&q=Sam&tag=Media&limit=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["data"][0]["hash"], first_hash);
+    let cursor = first["meta"]["nextCursor"].as_str().unwrap();
+    for filters in [
+        "q=%20sam%20&tag=Media",
+        "q=Sam&tag=media",
+        "q=%20SAM%20&tag=MEDIA",
+    ] {
+        let uri = format!("/api/v1/library/files?view=allKnown&{filters}&limit=1&cursor={cursor}");
+        let (status, page) = request(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{filters}");
+        assert_eq!(page["data"][0]["hash"], second_hash);
+        assert_eq!(page["meta"]["hasMore"], false);
+    }
+    for filters in [
+        "view=shared&q=Sam&tag=Media",
+        "view=allKnown&sort=sizeBytes&q=Sam&tag=Media",
+        "view=allKnown&order=desc&q=Sam&tag=Media",
+        "view=allKnown&q=Other&tag=Media",
+        "view=allKnown&q=Sam&tag=Other",
+    ] {
+        let uri = format!("/api/v1/library/files?{filters}&limit=1&cursor={cursor}");
+        let (status, error) = request(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{filters}");
+        assert_eq!(error["error"]["code"], "INVALID_ARGUMENT");
+    }
+}
+
+#[tokio::test]
 async fn library_sort_filter_and_paging_inputs_use_the_fixed_contract() {
     let app = test_router();
     known_library_hash(&app, 0x44).await;
