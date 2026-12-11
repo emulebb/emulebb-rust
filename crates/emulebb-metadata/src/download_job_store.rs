@@ -108,6 +108,12 @@ pub(crate) fn validate_job_path(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn validate_job_temp_path(path: &Path) -> Result<()> {
+    validate_job_path(path)?;
+    ensure!(path.is_absolute(), "download temp path must be absolute");
+    Ok(())
+}
+
 pub(crate) fn bounded_row_bytes(
     row: &rusqlite::Row<'_>,
     lengths: &[(usize, usize, usize)],
@@ -652,6 +658,9 @@ impl MetadataStore {
         global_temp: Option<&Path>,
         selecting: bool,
     ) -> Result<Option<DownloadJobRecord>> {
+        if let Some(path) = global_temp {
+            validate_job_temp_path(path)?;
+        }
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current = read_job(&tx, token.job_id)?;
@@ -693,15 +702,14 @@ impl MetadataStore {
                 .optional()?,
             _ => None,
         };
+        if let Some(path) = category_temp.as_deref() {
+            validate_job_temp_path(path)?;
+        }
         let selected = current
             .selected_temp
             .as_deref()
             .or(category_temp.as_deref())
             .or(global_temp);
-        if let Some(path) = selected {
-            validate_job_path(path)?;
-            ensure!(path.is_absolute(), "download temp path must be absolute");
-        }
         let path_id = selected
             .map(|path| upsert_local_path(&tx, path))
             .transpose()?;
