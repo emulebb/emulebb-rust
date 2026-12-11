@@ -6314,6 +6314,12 @@ async fn handle_kad_local_store_packet(
             );
         }
         KadPacket::Firewalled2Req(req) => {
+            if !receiver_verify_key_valid {
+                tracing::debug!(
+                    "ignoring Kad FIREWALLED2_REQ from {from}: receiver key is invalid"
+                );
+                return Ok(());
+            }
             spawn_modern_kad_firewalled_response(
                 dht.clone(),
                 ed2k_listener.local_addr().context(
