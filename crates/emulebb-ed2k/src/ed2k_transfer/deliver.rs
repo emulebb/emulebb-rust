@@ -3,8 +3,8 @@
 //! When a transfer completes, its verified payload still lives only in the
 //! persisted job-specific piece store (`<selected-temp>/<job-id>-<uuid>/pieces.bin`). This module
 //! materializes that payload into an operator-facing file named by the
-//! transfer's canonical name, under a destination directory chosen by the
-//! caller (a category path, or the global incoming directory). This is the
+//! transfer's canonical name, under the current category destination or the
+//! daemon's incoming directory. This is the
 //! eMule "move the finished file into Incoming/<category> by name" step
 //! (`CPartFile::CompleteFile` / `PerformFileComplete`), expressed for the
 //! headless piece-store model.
@@ -43,8 +43,8 @@ use emulebb_kad_proto::Ed2kHash;
 #[cfg(test)]
 use emulebb_metadata::NativePath;
 use emulebb_metadata::{
-    JobId, JobToken, MetadataTransferDeliveryAttempt, MetadataTransferDeliveryAttemptPhase,
-    NativeFileFingerprint,
+    DownloadDeliveryDestination, DownloadDeliveryDestinationChanged, JobId, JobToken,
+    MetadataTransferDeliveryAttempt, MetadataTransferDeliveryAttemptPhase, NativeFileFingerprint,
 };
 use md4::{Digest, Md4};
 use uuid::Uuid;
@@ -69,12 +69,36 @@ static DELIVERY_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 /// Outcome of a delivery attempt for one completed transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ed2kDeliveryOutcome {
-    /// The transfer is not complete yet; nothing was delivered.
+    /// The exact execution was not ready to deliver during this pass.
     NotCompleted,
     /// Delivery was durably recorded. Later external loss never creates a new copy.
     AlreadyDelivered(PathBuf),
     /// The payload was materialized to this path.
     Delivered(PathBuf),
+}
+
+#[derive(Debug)]
+pub struct DeliveryPreflightError {
+    destination: DownloadDeliveryDestination,
+    source: anyhow::Error,
+}
+
+impl DeliveryPreflightError {
+    pub fn destination(&self) -> &DownloadDeliveryDestination {
+        &self.destination
+    }
+}
+
+impl std::fmt::Display for DeliveryPreflightError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not prepare delivery destination")
+    }
+}
+
+impl std::error::Error for DeliveryPreflightError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,7 +116,8 @@ enum AttemptArtifactIdentity {
 }
 
 impl Ed2kTransferRuntime {
-    /// Materialize a completed transfer's payload into `dest_dir` under its
+    /// Materialize a completed transfer's payload into the current category
+    /// destination or `incoming_fallback` under its
     /// canonical name, recording the delivered path on the manifest so the
     /// operation is idempotent across restarts.
     ///
@@ -105,7 +130,7 @@ impl Ed2kTransferRuntime {
     pub async fn materialize_completed_payload(
         &self,
         token: JobToken,
-        dest_dir: &Path,
+        incoming_fallback: &Path,
     ) -> Result<Ed2kDeliveryOutcome> {
         let lifecycle_guard = self.lock_lifecycle(token.job_id).await;
         let metadata = self.metadata.clone();
@@ -218,11 +243,22 @@ impl Ed2kTransferRuntime {
         self.prepare_new_delivery_storage(token, &lifecycle_guard)
             .await?;
         let source = self.payload_path(token.job_id)?;
-        let installed = self
+        let metadata = self.metadata.clone();
+        super::local_mutation::withdrawal_path_charge(incoming_fallback)?;
+        let incoming_fallback = incoming_fallback.to_owned();
+        let destination = tokio::task::spawn_blocking(move || {
+            metadata.download_delivery_destination(token, &incoming_fallback)
+        })
+        .await
+        .context("delivery destination lookup failed")??;
+        let Some(destination) = destination else {
+            return Ok(Ed2kDeliveryOutcome::NotCompleted);
+        };
+        let installed = match self
             .deliver_payload_file(
                 token,
                 &source,
-                dest_dir,
+                &destination,
                 &display_name,
                 DeliveryPayloadIdentity {
                     size: expected_size,
@@ -231,7 +267,13 @@ impl Ed2kTransferRuntime {
                 &lifecycle_guard,
             )
             .await
-            .with_context(|| format!("failed to deliver completed transfer {file_hash}"))?;
+        {
+            Err(error) if error.is::<DownloadDeliveryDestinationChanged>() => {
+                return Ok(Ed2kDeliveryOutcome::NotCompleted);
+            }
+            result => result
+                .with_context(|| format!("failed to deliver completed transfer {file_hash}"))?,
+        };
         let final_path = installed.target_path.clone();
         let fingerprint = installed
             .published_fingerprint
@@ -399,45 +441,66 @@ async fn classify_attempt_artifact(
 }
 
 impl Ed2kTransferRuntime {
-    /// Copy `source` (`pieces.bin`) into `dest_dir` under a collision-free file
+    /// Copy `source` (`pieces.bin`) into the destination under a collision-free file
     /// name. Every temporary artifact is named and owned by a durable delivery
     /// attempt before it is created.
     async fn deliver_payload_file(
         &self,
         token: JobToken,
         source: &Path,
-        dest_dir: &Path,
+        destination: &DownloadDeliveryDestination,
         display_name: &str,
         expected: DeliveryPayloadIdentity,
         guard: &ScopedLockGuard<JobId>,
     ) -> Result<MetadataTransferDeliveryAttempt> {
         validate_delivery_source(source, expected.size).await?;
+        let dest_dir = destination.path();
+        let preflight_error = |source| DeliveryPreflightError {
+            destination: destination.clone(),
+            source,
+        };
         tokio::fs::create_dir_all(long_path(dest_dir))
             .await
-            .with_context(|| {
-                format!("failed to create delivery directory {}", dest_dir.display())
-            })?;
+            .with_context(|| format!("failed to create delivery directory {}", dest_dir.display()))
+            .map_err(preflight_error)?;
 
-        let leaf = DeliveryLeaf::for_destination(dest_dir, display_name).await?;
+        let leaf = DeliveryLeaf::for_destination(dest_dir, display_name)
+            .await
+            .map_err(preflight_error)?;
         for ordinal in 0..=u64::MAX {
             let target_path = dest_dir.join(leaf.candidate(ordinal));
-            if delivery_target_occupied(&target_path).await? {
+            if delivery_target_occupied(&target_path)
+                .await
+                .map_err(preflight_error)?
+            {
                 continue;
             }
-            if self.metadata.delivery_output_is_excluded(&target_path)? {
-                std::fs::canonicalize(dest_dir).with_context(|| {
-                    format!(
-                        "failed to resolve delivery directory {}",
-                        dest_dir.display()
-                    )
-                })?;
+            if self
+                .metadata
+                .delivery_output_is_excluded(&target_path)
+                .map_err(preflight_error)?
+            {
+                std::fs::canonicalize(dest_dir)
+                    .with_context(|| {
+                        format!(
+                            "failed to resolve delivery directory {}",
+                            dest_dir.display()
+                        )
+                    })
+                    .map_err(preflight_error)?;
                 continue;
             }
 
             let attempt_id = Uuid::new_v4();
             let staging_path = dest_dir.join(staging_leaf(attempt_id));
-            self.begin_delivery_attempt(token, attempt_id, &target_path, &staging_path)
-                .await?;
+            self.begin_delivery_attempt(
+                token,
+                attempt_id,
+                &target_path,
+                &staging_path,
+                destination.incoming_fallback(),
+            )
+            .await?;
             let source = source.to_owned();
             let staging = staging_path.clone();
             tracing::debug!("copying delivery payload");
@@ -748,12 +811,20 @@ impl Ed2kTransferRuntime {
         attempt_id: Uuid,
         target_path: &Path,
         staging_path: &Path,
+        incoming_fallback: &Path,
     ) -> Result<MetadataTransferDeliveryAttempt> {
         let metadata = self.metadata.clone();
         let target_path = target_path.to_owned();
         let staging_path = staging_path.to_owned();
+        let incoming_fallback = incoming_fallback.to_owned();
         tokio::task::spawn_blocking(move || {
-            metadata.begin_transfer_delivery_attempt(token, attempt_id, &target_path, &staging_path)
+            metadata.begin_transfer_delivery_attempt(
+                token,
+                attempt_id,
+                &target_path,
+                &staging_path,
+                &incoming_fallback,
+            )
         })
         .await
         .context("ED2K delivery-attempt prepare task panicked")?

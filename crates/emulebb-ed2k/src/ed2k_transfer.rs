@@ -147,7 +147,7 @@ pub use catalog::{
     SharedFileMutation,
 };
 pub(crate) use completion_rehash::mark_final_rehash_pending;
-pub use deliver::Ed2kDeliveryOutcome;
+pub use deliver::{DeliveryPreflightError, Ed2kDeliveryOutcome};
 use download_activity::{Ed2kDownloadActivity, Ed2kSourceActivity};
 pub use download_activity::{Ed2kLiveSource, Ed2kLiveSourceStats, Ed2kObservedSourceCounts};
 mod download_route;

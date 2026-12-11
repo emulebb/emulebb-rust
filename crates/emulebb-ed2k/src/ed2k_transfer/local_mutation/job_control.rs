@@ -3,8 +3,9 @@ use super::read_result::RetainedRead;
 use super::*;
 use crate::ed2k_transfer as transfer;
 use emulebb_metadata::{
-    DownloadAdmissionEvidence, DownloadJobAdmission, DownloadJobRecord, DownloadJobRequest,
-    DownloadJobStorageFailure, DownloadJobStorageFailureOutcome, JobToken,
+    DownloadAdmissionEvidence, DownloadDeliveryDestination, DownloadJobAdmission,
+    DownloadJobRecord, DownloadJobRequest, DownloadJobStorageFailure,
+    DownloadJobStorageFailureOutcome, JobToken,
 };
 use std::{
     path::{Path, PathBuf},
@@ -38,6 +39,7 @@ enum Control<'a> {
     Fail(
         JobToken,
         &'a DownloadJobStorageFailure,
+        Option<&'a DownloadDeliveryDestination>,
         Option<&'a transfer::DownloadJobChangeObserver>,
     ),
 }
@@ -62,6 +64,7 @@ enum OwnedControl {
     Fail(
         JobToken,
         DownloadJobStorageFailure,
+        Option<DownloadDeliveryDestination>,
         Option<transfer::DownloadJobChangeObserver>,
     ),
 }
@@ -123,9 +126,12 @@ impl LocalMutationRegistry {
             Control::Learn(token, size, observer) => {
                 OwnedControl::Learn(token, size, observer.cloned())
             }
-            Control::Fail(token, failure, observer) => {
-                OwnedControl::Fail(token, failure.clone(), observer.cloned())
-            }
+            Control::Fail(token, failure, delivery_preflight, observer) => OwnedControl::Fail(
+                token,
+                failure.clone(),
+                delivery_preflight.cloned(),
+                observer.cloned(),
+            ),
         };
         let metadata = runtime.metadata.clone();
         let publication = super::publication::ContentPublication::new(runtime);
@@ -296,8 +302,12 @@ impl LocalMutationRegistry {
                         }
                         ControlResult::Job(metadata.download_job(token.job_id)?)
                     }
-                    OwnedControl::Fail(token, failure, observer) => {
-                        let value = metadata.fail_download_job_storage(*token, failure)?;
+                    OwnedControl::Fail(token, failure, delivery_preflight, observer) => {
+                        let value = metadata.fail_download_job_storage(
+                            *token,
+                            failure,
+                            delivery_preflight.as_ref(),
+                        )?;
                         committed = value.applied;
                         if committed && let Some(observer) = observer {
                             observer(token.job_id);
@@ -530,11 +540,15 @@ impl transfer::Ed2kTransferRuntime {
         &self,
         token: JobToken,
         failure: &DownloadJobStorageFailure,
+        delivery_preflight: Option<&DownloadDeliveryDestination>,
         observer: Option<transfer::DownloadJobChangeObserver>,
     ) -> Result<RetainedRead<DownloadJobStorageFailureOutcome>> {
         let result = self
             .local_mutations
-            .submit_control(self, Control::Fail(token, failure, observer.as_ref()))?
+            .submit_control(
+                self,
+                Control::Fail(token, failure, delivery_preflight, observer.as_ref()),
+            )?
             .await
             .map_err(|_| LocalMutationError::Unknown)??;
         Ok(result.map(|result| match result {
@@ -596,6 +610,7 @@ mod tests {
                                 123,
                             )
                             .unwrap(),
+                            None,
                             None,
                         )
                         .await
@@ -871,7 +886,7 @@ mod tests {
             DownloadJobStorageFailure::new("TEMP_UNAVAILABLE", "Sample storage offline", 1)
                 .unwrap();
         let stale = runtime
-            .fail_download_job_storage(selected_token, &failure, None)
+            .fail_download_job_storage(selected_token, &failure, None, None)
             .await
             .unwrap();
         assert!(!stale.applied);
@@ -923,7 +938,7 @@ mod tests {
             DownloadJobStorageFailure::new("TEMP_UNAVAILABLE", "sample storage unavailable", 1)
                 .unwrap();
         let fault = runtime
-            .fail_download_job_storage(started, &failure, Some(Arc::clone(&observer)))
+            .fail_download_job_storage(started, &failure, None, Some(Arc::clone(&observer)))
             .await
             .unwrap();
         assert!(fault.applied);
@@ -955,7 +970,7 @@ mod tests {
         assert!(restart.as_ref().unwrap().storage_failure.is_none());
         drop(restart);
         let stale = runtime
-            .fail_download_job_storage(started, &failure, Some(Arc::clone(&observer)))
+            .fail_download_job_storage(started, &failure, None, Some(Arc::clone(&observer)))
             .await
             .unwrap();
         assert!(!stale.applied);
@@ -978,7 +993,7 @@ mod tests {
         assert_ne!(next_token.job_id, restarted.job_id);
         drop(next);
         let old_attempt = runtime
-            .fail_download_job_storage(restarted, &failure, Some(Arc::clone(&observer)))
+            .fail_download_job_storage(restarted, &failure, None, Some(Arc::clone(&observer)))
             .await
             .unwrap();
         assert!(!old_attempt.applied);

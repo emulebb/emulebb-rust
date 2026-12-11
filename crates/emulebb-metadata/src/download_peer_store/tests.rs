@@ -797,6 +797,7 @@ fn payload_verification_does_not_freeze_name_but_attempt_and_terminal_completion
             attempt,
             &root.join("delivered.bin"),
             &root.join(format!(".emulebb-delivery-{attempt}.tmp")),
+            &root,
         )
         .unwrap();
     assert!(

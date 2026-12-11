@@ -394,7 +394,7 @@ fn ending_selection_preserves_started_intent_backing_and_manual_faults() {
         crate::DownloadJobStorageFailure::new("TEMP_UNAVAILABLE", "Sample storage offline", 1)
             .unwrap();
     let failed = store
-        .fail_download_job_storage(ended.token, &fault)
+        .fail_download_job_storage(ended.token, &fault, None)
         .unwrap()
         .job
         .unwrap();
@@ -458,7 +458,7 @@ fn selections_issue_distinct_fences_without_allocating_discovery_backing_or_retr
         crate::DownloadJobStorageFailure::new("TEMP_UNAVAILABLE", "Sample storage offline", 1)
             .unwrap();
     let failed = store
-        .fail_download_job_storage(reselected.token, &fault)
+        .fail_download_job_storage(reselected.token, &fault, None)
         .unwrap()
         .job
         .unwrap();
@@ -598,7 +598,7 @@ fn repeated_start_and_stop_preserve_tokens_and_do_not_write_unchanged_jobs() {
         crate::DownloadJobStorageFailure::new("TEMP_UNAVAILABLE", "Sample storage offline", 1)
             .unwrap();
     let failed = store
-        .fail_download_job_storage(resumed.token, &fault)
+        .fail_download_job_storage(resumed.token, &fault, None)
         .unwrap()
         .job
         .unwrap();
@@ -924,7 +924,7 @@ fn retained_temp_paths_deduplicate_jobs_and_exclude_retired_storage() {
     let faulted = allocate(10, &faulted_root);
     assert!(
         store
-            .fail_download_job_storage(faulted, &storage_failure())
+            .fail_download_job_storage(faulted, &storage_failure(), None)
             .unwrap()
             .applied
     );
@@ -1308,7 +1308,7 @@ fn storage_failure_survives_reopen_stop_and_reopen_until_admitted_start() {
         .unwrap()
         .unwrap();
     let outcome = store
-        .fail_download_job_storage(running.token, &storage_failure())
+        .fail_download_job_storage(running.token, &storage_failure(), None)
         .unwrap();
     assert!(outcome.applied);
     let failed = outcome.job.unwrap();
@@ -1375,7 +1375,7 @@ fn storage_failure_survives_reopen_stop_and_reopen_until_admitted_start() {
     );
     assert!(
         !store
-            .fail_download_job_storage(running.token, &storage_failure())
+            .fail_download_job_storage(running.token, &storage_failure(), None)
             .unwrap()
             .applied
     );
@@ -1402,7 +1402,7 @@ fn failure_and_start_race_obeys_the_captured_generation() {
         let thread = std::thread::spawn(move || {
             ready.wait();
             other
-                .fail_download_job_storage(job.token, &storage_failure())
+                .fail_download_job_storage(job.token, &storage_failure(), None)
                 .unwrap()
         });
         barrier.wait();
@@ -1445,7 +1445,7 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
         vec![job.token.job_id]
     );
     let failed = store
-        .fail_download_job_storage(job.token, &storage_failure())
+        .fail_download_job_storage(job.token, &storage_failure(), None)
         .unwrap();
     assert!(failed.applied);
     assert!(failed.job.as_ref().unwrap().payload_verified);
@@ -1457,7 +1457,8 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
                 job.token,
                 attempt,
                 &temp.join("sample-output.bin"),
-                &temp.join(format!(".emulebb-delivery-{attempt}.tmp"))
+                &temp.join(format!(".emulebb-delivery-{attempt}.tmp")),
+                &temp
             )
             .is_err()
     );
@@ -1491,7 +1492,7 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
     }
     let terminal = store.download_job(job.token.job_id).unwrap().unwrap();
     let refused = store
-        .fail_download_job_storage(resumed.token, &storage_failure())
+        .fail_download_job_storage(resumed.token, &storage_failure(), None)
         .unwrap();
     assert!(!refused.applied);
     assert_eq!(refused.job, Some(terminal.clone()));
@@ -1521,7 +1522,7 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
     let removed = store.download_job(job.token.job_id).unwrap().unwrap();
     for token in [job.token, removed.token] {
         let refused = store
-            .fail_download_job_storage(token, &storage_failure())
+            .fail_download_job_storage(token, &storage_failure(), None)
             .unwrap();
         assert!(!refused.applied);
         assert_eq!(refused.job, Some(removed.clone()));
@@ -1534,7 +1535,7 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
     );
     assert!(store.delete_transfer_manifest(job.token.job_id).unwrap());
     let missing = store
-        .fail_download_job_storage(removed.token, &storage_failure())
+        .fail_download_job_storage(removed.token, &storage_failure(), None)
         .unwrap();
     assert!(!missing.applied);
     assert!(missing.job.is_none());
@@ -1588,7 +1589,7 @@ fn failure_byte_nul_and_timestamp_bounds_are_enforced_by_api_and_schema() {
     }
     let maximum = Failure::new(&"\u{e9}".repeat(32), &"\u{e9}".repeat(2048), i64::MAX).unwrap();
     let failed = store
-        .fail_download_job_storage(job.token, &maximum)
+        .fail_download_job_storage(job.token, &maximum, None)
         .unwrap()
         .job
         .unwrap();
@@ -1607,7 +1608,7 @@ fn failed_start_transaction_rolls_back_failure_and_path_assignment() {
         .unwrap()
         .job;
     let failed = store
-        .fail_download_job_storage(job.token, &storage_failure())
+        .fail_download_job_storage(job.token, &storage_failure(), None)
         .unwrap()
         .job
         .unwrap();
@@ -1633,7 +1634,7 @@ fn compact_failure_pages_charge_maximum_utf8_diagnostics_and_resume() {
         let job = store.admit_download_job(&input).unwrap().job;
         assert!(
             store
-                .fail_download_job_storage(job.token, &failure)
+                .fail_download_job_storage(job.token, &failure, None)
                 .unwrap()
                 .applied
         );

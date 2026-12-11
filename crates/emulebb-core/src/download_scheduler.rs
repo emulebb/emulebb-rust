@@ -1003,7 +1003,7 @@ impl EmulebbCore {
         loop {
             match self
                 .ed2k_transfers
-                .fail_download_job_storage(guard.token(), &failure, Some(observer.clone()))
+                .fail_download_job_storage(guard.token(), &failure, None, Some(observer.clone()))
                 .await
             {
                 Ok(_) => return,

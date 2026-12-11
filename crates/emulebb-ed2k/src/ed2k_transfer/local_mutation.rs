@@ -100,7 +100,7 @@ impl std::fmt::Display for LocalMutationError {
 }
 impl std::error::Error for LocalMutationError {}
 
-fn withdrawal_path_charge(path: &std::path::Path) -> Result<usize> {
+pub(super) fn withdrawal_path_charge(path: &std::path::Path) -> Result<usize> {
     #[cfg(windows)]
     let native_bytes = {
         use std::os::windows::ffi::OsStrExt;

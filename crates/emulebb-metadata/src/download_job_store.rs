@@ -765,9 +765,34 @@ impl MetadataStore {
         &self,
         token: JobToken,
         failure: &crate::DownloadJobStorageFailure,
+        delivery_preflight: Option<&crate::DownloadDeliveryDestination>,
     ) -> Result<crate::DownloadJobStorageFailureOutcome> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(destination) = delivery_preflight {
+            ensure!(
+                destination.token == token,
+                "delivery preflight belongs to a different execution"
+            );
+            let current = crate::transfer_store::resolve_download_delivery_destination(
+                &tx,
+                token,
+                destination.incoming_fallback(),
+            )?;
+            let reserved: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM download_delivery_attempts WHERE job_id=?1)",
+                [token.job_id],
+                |row| row.get(0),
+            )?;
+            // A path failure can fence the job only while the same directory
+            // still owns the next delivery and no journal supersedes the probe.
+            if current.as_deref() != Some(destination.path()) || reserved {
+                return Ok(crate::DownloadJobStorageFailureOutcome {
+                    applied: false,
+                    job: read_job(&tx, token.job_id)?,
+                });
+            }
+        }
         let generation = i64::try_from(token.generation)?;
         // WHY: advancing the existing callback fence prevents a late success from
         // erasing the fault or completing delivery from the failed attempt.

@@ -548,6 +548,7 @@ async fn reserved_partial_is_excluded_from_scan_and_direct_share() {
             attempt,
             &partial,
             &root.join(format!(".emulebb-delivery-{attempt}.tmp")),
+            &root,
         )
         .unwrap();
     assert!(

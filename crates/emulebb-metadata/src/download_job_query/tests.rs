@@ -392,7 +392,7 @@ fn byte_short_pages_resume_without_skipping_and_lookahead_never_hydrates() {
         let job = add(&store, hash, None, 65_536);
         assert!(
             store
-                .fail_download_job_storage(job.token, &failure)
+                .fail_download_job_storage(job.token, &failure, None)
                 .unwrap()
                 .applied
         );

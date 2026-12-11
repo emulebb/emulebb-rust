@@ -103,6 +103,99 @@ fn completed_pending_download_manifest(store: &MetadataStore) -> MetadataTransfe
 }
 
 #[test]
+fn delivery_reservation_and_preflight_fault_compare_the_persisted_destination() {
+    let store = MetadataStore::in_memory().unwrap();
+    let manifest = completed_pending_download_manifest(&store);
+    store.upsert_transfer_manifest(&manifest).unwrap();
+    let token = manifest.token;
+    let fallback = std::env::temp_dir().join("fallback-incoming");
+    let old_path = fallback.join("original");
+    let new_path = fallback.join("replacement");
+    assert_eq!(
+        store
+            .download_delivery_destination(token, &fallback)
+            .unwrap()
+            .unwrap()
+            .path(),
+        fallback
+    );
+    let mut category = store
+        .create_category("Other", None, old_path.to_str(), "", &fallback)
+        .unwrap();
+    assert!(
+        store
+            .assign_transfer_category(token.job_id, Some(category.id))
+            .unwrap()
+    );
+    let captured = store
+        .download_delivery_destination(token, &fallback)
+        .unwrap()
+        .unwrap();
+    assert_eq!(captured.path(), old_path);
+    category.destination_dir = Some(new_path.to_str().unwrap().to_owned());
+    assert!(store.update_category(&category, &fallback).unwrap());
+
+    let attempt_id = Uuid::new_v4();
+    let staging_name = format!(".emulebb-delivery-{attempt_id}.tmp");
+    let old_file = old_path.join("sample.bin");
+    let error = store
+        .begin_transfer_delivery_attempt(
+            token,
+            attempt_id,
+            &old_file,
+            &old_path.join(&staging_name),
+            &fallback,
+        )
+        .unwrap_err();
+    assert!(error.is::<crate::DownloadDeliveryDestinationChanged>());
+    assert!(
+        store
+            .download_job_delivery_attempt(token.job_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(native_path_row_id(&store, &old_file).is_none());
+
+    let failure =
+        crate::DownloadJobStorageFailure::new("DELIVERY_FAILED", "old path unavailable", 1)
+            .unwrap();
+    let outcome = store
+        .fail_download_job_storage(token, &failure, Some(&captured))
+        .unwrap();
+    assert!(!outcome.applied);
+    let job = outcome.job.unwrap();
+    assert_eq!(job.token, token);
+    assert!(job.storage_failure.is_none());
+
+    let current = store
+        .download_delivery_destination(token, &fallback)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.path(), new_path);
+    let new_file = new_path.join("sample.bin");
+    let staging = new_path.join(&staging_name);
+    let prepared = store
+        .begin_transfer_delivery_attempt(token, attempt_id, &new_file, &staging, &fallback)
+        .unwrap();
+    assert_eq!(prepared.target_path, new_file);
+    assert!(
+        !store
+            .fail_download_job_storage(token, &failure, Some(&current))
+            .unwrap()
+            .applied
+    );
+
+    category.destination_dir = None;
+    assert!(store.update_category(&category, &fallback).unwrap());
+    assert_eq!(
+        store
+            .begin_transfer_delivery_attempt(token, attempt_id, &new_file, &staging, &fallback)
+            .unwrap(),
+        prepared
+    );
+}
+
+#[test]
 fn rejected_resident_preparation_rolls_back_progress_transaction() {
     let store = MetadataStore::in_memory().unwrap();
     let manifest = completed_pending_download_manifest(&store);
@@ -385,6 +478,7 @@ fn recovery_settlement_rejects_changed_generation_and_journal_snapshot() {
                 .parent()
                 .unwrap()
                 .join(format!(".emulebb-delivery-{attempt}.tmp")),
+            target.parent().unwrap(),
         )
         .unwrap();
     assert!(
@@ -502,7 +596,13 @@ fn live_journal_callbacks_cannot_advance_or_release_after_stop() {
     let target = std::env::temp_dir().join(format!("{attempt}.bin"));
     let staging = std::env::temp_dir().join(format!(".emulebb-delivery-{attempt}.tmp"));
     store
-        .begin_transfer_delivery_attempt(manifest.token, attempt, &target, &staging)
+        .begin_transfer_delivery_attempt(
+            manifest.token,
+            attempt,
+            &target,
+            &staging,
+            target.parent().unwrap(),
+        )
         .unwrap();
     assert!(store.stop_download_job(manifest.token).unwrap());
     let proof = fingerprint(16, 81);
@@ -888,6 +988,7 @@ fn retained_delivery_destinations_charge_once_and_survive_until_last_journal_set
                 attempt_id,
                 &destination.join(format!("{number}.bin")),
                 &destination.join(format!(".emulebb-delivery-{attempt_id}.tmp")),
+                &destination,
             )
             .unwrap();
         attempts.push((job.token, attempt));
@@ -976,6 +1077,7 @@ fn delivery_pages_bound_native_path_bytes_and_keep_a_resumable_prefix() {
                 attempt,
                 &parent.join(format!("{hash}.bin")),
                 &parent.join(format!(".emulebb-delivery-{attempt}.tmp")),
+                &parent,
             )
             .unwrap();
     }
@@ -1029,7 +1131,13 @@ fn old_generation_cannot_checkpoint_or_begin_delivery_after_stop() {
     let staging = std::env::temp_dir().join(format!(".emulebb-delivery-{attempt}.tmp"));
     assert!(
         store
-            .begin_transfer_delivery_attempt(manifest.token, attempt, &target, &staging)
+            .begin_transfer_delivery_attempt(
+                manifest.token,
+                attempt,
+                &target,
+                &staging,
+                target.parent().unwrap()
+            )
             .is_err()
     );
     assert!(
@@ -2393,7 +2501,13 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
     let target_path = destination.join("Delivery.Attempt.bin");
     let staging_path = destination.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
     let prepared = store
-        .begin_transfer_delivery_attempt(manifest.token, attempt_id, &target_path, &staging_path)
+        .begin_transfer_delivery_attempt(
+            manifest.token,
+            attempt_id,
+            &target_path,
+            &staging_path,
+            target_path.parent().unwrap(),
+        )
         .unwrap();
     let target_id = native_path_row_id(&store, &target_path).unwrap();
     let staging_id = native_path_row_id(&store, &staging_path).unwrap();
@@ -2425,7 +2539,8 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
                 manifest.token,
                 attempt_id,
                 &target_path,
-                &staging_path
+                &staging_path,
+                target_path.parent().unwrap()
             )
             .unwrap(),
         prepared
@@ -2437,6 +2552,7 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
                 Uuid::new_v4(),
                 &target_path,
                 &staging_path,
+                target_path.parent().unwrap(),
             )
             .is_err()
     );
@@ -2581,7 +2697,13 @@ fn download_delivery_attempts_roundtrip_and_transition_idempotently() {
     let manifest = completed_pending_download_manifest(&store);
     store.upsert_transfer_manifest(&manifest).unwrap();
     let prepared = store
-        .begin_transfer_delivery_attempt(manifest.token, attempt_id, &target_path, &staging_path)
+        .begin_transfer_delivery_attempt(
+            manifest.token,
+            attempt_id,
+            &target_path,
+            &staging_path,
+            target_path.parent().unwrap(),
+        )
         .unwrap();
     let target_id = native_path_row_id(&store, &target_path).unwrap();
     let staging_id = native_path_row_id(&store, &staging_path).unwrap();
@@ -2636,12 +2758,19 @@ fn delivery_attempt_requires_an_authoritative_pending_download() {
                 attempt_id,
                 &target_path,
                 &std::env::temp_dir().join("unowned-staging.tmp"),
+                target_path.parent().unwrap(),
             )
             .is_err()
     );
 
     store
-        .begin_transfer_delivery_attempt(manifest.token, attempt_id, &target_path, &staging_path)
+        .begin_transfer_delivery_attempt(
+            manifest.token,
+            attempt_id,
+            &target_path,
+            &staging_path,
+            target_path.parent().unwrap(),
+        )
         .unwrap();
     assert!(
         store
@@ -2664,6 +2793,7 @@ fn delivery_attempt_requires_an_authoritative_pending_download() {
                 attempt_id,
                 &target_path,
                 &staging_path,
+                target_path.parent().unwrap(),
             )
             .is_err()
     );
@@ -2743,6 +2873,7 @@ fn delivery_attempt_requires_an_authoritative_pending_download() {
                 Uuid::new_v4(),
                 &target_path,
                 &staging_path,
+                target_path.parent().unwrap(),
             )
             .is_err()
     );
@@ -3840,7 +3971,7 @@ fn delivery_maintenance_respects_stop_and_manual_storage_retry() {
         crate::DownloadJobStorageFailure::new("DELIVERY_FAILED", "Sample delivery offline", 1)
             .unwrap();
     let failed = store
-        .fail_download_job_storage(started.token, &fault)
+        .fail_download_job_storage(started.token, &fault, None)
         .unwrap()
         .job
         .unwrap();

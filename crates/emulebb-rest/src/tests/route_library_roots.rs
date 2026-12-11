@@ -195,6 +195,7 @@ async fn storage_view_reports_each_configured_root_with_all_its_roles() {
             attempt_id,
             &old_category_incoming.join("Sample.bin"),
             &old_category_incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp")),
+            &incoming,
         )
         .unwrap();
     assert!(metadata.stop_download_job(allocated.token).unwrap());

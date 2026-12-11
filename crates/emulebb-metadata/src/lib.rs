@@ -222,6 +222,7 @@ pub use transfer_model::{
     MetadataTransferPiece, MetadataTransferPublishEntry, MetadataTransferRange,
     MetadataTransferSource, TransferDeletionRequestOutcome, TransferRetirementRequestOutcome,
 };
+pub use transfer_store::{DownloadDeliveryDestination, DownloadDeliveryDestinationChanged};
 
 pub use download_hash_store::MetadataDownloadAichState;
 pub use upload_priority::UploadPriority;
