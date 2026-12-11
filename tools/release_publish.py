@@ -48,6 +48,7 @@ BETA_VERSION_RE = re.compile(
     r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\."
     r"(?:0|[1-9][0-9]*)-beta\.(?:0|[1-9][0-9]*)"
 )
+STABLE_VERSION_RE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 NIGHTLY_SUFFIX_RE = re.compile(r"nightly\.[0-9]{8}\.g[0-9a-f]{7,40}")
 MAX_INDEX_BYTES = 1024 * 1024
 
@@ -145,12 +146,13 @@ def resolve_release_version(
         raise RuntimeError(f"Cargo workspace version is not valid SemVer: {cargo_version!r}")
     requested = requested_version.strip()
 
-    if channel == "beta":
+    if channel in {"beta", "stable"}:
         if ref_type != "tag":
-            raise RuntimeError("beta releases require a rust-v* tag")
+            raise RuntimeError(f"{channel} releases require a rust-v* tag")
         tag = re.fullmatch(r"rust-v(?P<version>.+)", ref_name)
-        if tag is None or SEMVER_RE.fullmatch(tag.group("version")) is None:
-            raise RuntimeError(f"invalid beta release tag: {ref_name!r}")
+        pattern = STABLE_VERSION_RE if channel == "stable" else BETA_VERSION_RE
+        if tag is None or pattern.fullmatch(tag.group("version")) is None:
+            raise RuntimeError(f"invalid {channel} release tag: {ref_name!r}")
         version = tag.group("version")
         if requested and requested != version:
             raise RuntimeError(
@@ -164,11 +166,14 @@ def resolve_release_version(
         return version
 
     if channel == "nightly":
-        if BETA_VERSION_RE.fullmatch(cargo_version) is None:
+        if BETA_VERSION_RE.fullmatch(cargo_version):
+            prefix = f"{cargo_version}."
+        elif STABLE_VERSION_RE.fullmatch(cargo_version):
+            prefix = f"{cargo_version}-"
+        else:
             raise RuntimeError(
-                f"nightly releases require a beta Cargo version, got {cargo_version!r}"
+                f"nightly releases require a numbered or beta Cargo version, got {cargo_version!r}"
             )
-        prefix = f"{cargo_version}."
         suffix = requested.removeprefix(prefix)
         if not requested.startswith(prefix) or NIGHTLY_SUFFIX_RE.fullmatch(suffix) is None:
             raise RuntimeError(
@@ -179,7 +184,7 @@ def resolve_release_version(
 
     if channel == "candidate":
         if ref_type == "tag":
-            raise RuntimeError("tagged releases must use the beta channel")
+            raise RuntimeError("tagged releases must use the beta or stable channel")
         if requested and requested != cargo_version:
             raise RuntimeError(
                 f"candidate version {requested!r} does not match Cargo version "
@@ -768,7 +773,8 @@ def gh_rows(endpoint: str) -> list[dict]:
 
 
 def validate_draft_assets(*, release: dict | None, assets: list[dict], expected: list[dict],
-                          tag: str, source_sha: str, complete: bool, release_id: str | None = None) -> int | None:
+                          tag: str, source_sha: str, prerelease: bool, complete: bool,
+                          release_id: str | None = None) -> int | None:
     """Allow a draft retry only when existing uploaded bytes match the candidate."""
     if release is None:
         if complete:
@@ -776,9 +782,9 @@ def validate_draft_assets(*, release: dict | None, assets: list[dict], expected:
         return None
     identifier = release.get("id")
     if (type(identifier) is not int or identifier <= 0
-            or release.get("draft") is not True or release.get("prerelease") is not True
+            or release.get("draft") is not True or release.get("prerelease") is not prerelease
             or release.get("tag_name") != tag or release.get("target_commitish") != source_sha):
-        raise RuntimeError("Release version already exists outside the expected source-bound prerelease draft")
+        raise RuntimeError("Release version already exists outside the expected source-bound draft and release channel")
     if release_id is not None and (re.fullmatch(r"[1-9][0-9]*", release_id) is None or int(release_id) != identifier):
         raise RuntimeError("Uploaded draft identity changed during publication")
     expected_by_name = {item["name"]: item for item in expected}
@@ -802,6 +808,9 @@ def validate_draft_assets(*, release: dict | None, assets: list[dict], expected:
 
 def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path) -> None:
     """Check existing draft assets before upload and the full set before finalizing."""
+    channel = data.get("channel")
+    if channel not in {"beta", "nightly", "stable"}:
+        raise RuntimeError("release assets require a verified publishing channel")
     tag = "rust-v" + args.release_version
     releases = [row for row in gh_rows(f"repos/{args.repository}/releases?per_page=100")
                 if row.get("tag_name") == tag]
@@ -820,7 +829,8 @@ def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path)
                                     "sizeBytes": candidate.stat().st_size}]
     identifier = validate_draft_assets(
         release=release, assets=assets, expected=expected, tag=tag,
-        source_sha=args.source_sha, complete=args.phase == "after-upload", release_id=args.release_id,
+        source_sha=args.source_sha, prerelease=channel != "stable",
+        complete=args.phase == "after-upload", release_id=args.release_id,
     )
     require_publication_source(args.repository, args.source_sha)
     if args.phase == "before-upload" and args.github_output is not None:

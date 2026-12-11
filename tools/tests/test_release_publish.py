@@ -88,6 +88,28 @@ class TestWorkflowSource(unittest.TestCase):
 
 
 class TestReleaseIdentity(unittest.TestCase):
+    def test_stable_version_is_an_exact_numbered_tag(self) -> None:
+        options = dict(requested_version="", channel="stable", ref_name="rust-v1.2.3",
+                       ref_type="tag", cargo_version="1.2.3")
+        self.assertEqual(PUBLISH.resolve_release_version(**options), "1.2.3")
+        for changes in (
+            {"ref_type": "branch"},
+            {"channel": "beta"},
+            {"ref_name": "rust-v1.2.3-beta.2"},
+            {"ref_name": "rust-v1.2.3+other"},
+            {"cargo_version": "1.2.4"},
+            {"requested_version": "1.2.4"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                PUBLISH.resolve_release_version(**(options | changes))
+
+    def test_post_stable_nightly_is_derived_from_the_numbered_cargo_version(self) -> None:
+        options = dict(channel="nightly", ref_name="main", ref_type="branch", cargo_version="1.2.4")
+        version = "1.2.4-nightly.20261211.g00123456"
+        self.assertEqual(PUBLISH.resolve_release_version(requested_version=version, **options), version)
+        with self.assertRaisesRegex(RuntimeError, "not derived from Cargo version"):
+            PUBLISH.resolve_release_version(requested_version="1.2.3-nightly.20261211.g00123456", **options)
+
     def test_formal_release_is_derived_from_tag_and_matches_cargo(self) -> None:
         self.assertEqual(
             PUBLISH.resolve_release_version(
@@ -263,8 +285,15 @@ class TestDraftAssetValidation(unittest.TestCase):
     def validate(self, **changes):
         return PUBLISH.validate_draft_assets(**{
             "release": self.release, "assets": self.assets, "expected": self.expected,
-            "tag": self.tag, "source_sha": self.source, "complete": False, **changes,
+            "tag": self.tag, "source_sha": self.source, "prerelease": True, "complete": False, **changes,
         })
+
+    def test_numbered_draft_must_have_stable_release_metadata(self) -> None:
+        tag = "rust-v1.0.0"
+        numbered = {**self.release, "tag_name": tag, "prerelease": False}
+        self.assertEqual(self.validate(release=numbered, tag=tag, prerelease=False, complete=True), 42)
+        with self.assertRaisesRegex(RuntimeError, "outside the expected source-bound"):
+            self.validate(release={**numbered, "prerelease": True}, tag=tag, prerelease=False)
 
     def test_matching_subset_can_resume_but_cannot_be_finalized(self) -> None:
         self.assertEqual(self.validate(assets=self.assets[:1]), 42)
@@ -318,7 +347,7 @@ class TestDraftAssetValidation(unittest.TestCase):
             args = argparse.Namespace(release_version=self.tag.removeprefix("rust-v"), repository="example/project",
                                       source_sha=self.source, phase="after-upload", release_id="42",
                                       github_output=output)
-            data = {"artifacts": self.expected}
+            data = {"artifacts": self.expected, "channel": "beta"}
             with mock.patch.object(PUBLISH, "gh_rows", side_effect=[[self.release], assets] * 3) as rows, \
                     mock.patch.object(PUBLISH, "require_publication_source",
                                       side_effect=[RuntimeError("source gate interrupted"), None, None]) as gate:

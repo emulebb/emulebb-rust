@@ -19,18 +19,21 @@ from typing import Sequence
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPOSITORY = "emulebb/emulebb-rust"
 SCHEDULED_CHECK_WAIT_SECONDS = 25 * 60
-PROMOTED_BETA_RE = re.compile(r"\d+\.\d+\.\d+-beta\.\d+")
+VERSION_NUMBER = r"(?:0|[1-9][0-9]*)"
+NUMBERED_VERSION = rf"{VERSION_NUMBER}\.{VERSION_NUMBER}\.{VERSION_NUMBER}"
+NUMBERED_VERSION_RE = re.compile(NUMBERED_VERSION)
+PROMOTED_BETA_RE = re.compile(rf"{NUMBERED_VERSION}-beta\.{VERSION_NUMBER}")
 NIGHTLY_VERSION_RE = re.compile(
-    r"(?P<base>\d+\.\d+\.\d+-beta\.\d+)\.nightly\."
+    rf"(?P<base>{NUMBERED_VERSION}(?P<beta>-beta\.{VERSION_NUMBER})?)"
+    r"(?(beta)\.|-)nightly\."
     r"(?P<date>\d{8})\.g(?P<sha>[0-9a-f]{7,40})"
 )
-NIGHTLY_TAG_RE = re.compile(
-    r"rust-v(?P<version>\d+\.\d+\.\d+-beta\.\d+\.nightly\."
-    r"(?P<date>\d{8})\.g(?P<sha>[0-9a-f]{7,40}))"
-)
+NIGHTLY_TAG_RE = re.compile(rf"rust-v(?P<version>{NIGHTLY_VERSION_RE.pattern})")
 SAFE_REF_RE = re.compile(r"[A-Za-z0-9._/-]+")
 METADATA_SCHEMA_PATH = "crates/emulebb-metadata/src/schema.rs"
 METADATA_SCHEMA_RE = re.compile(r"^pub const SCHEMA_VERSION: i64 = (?P<version>\d+);$", re.MULTILINE)
+PROFILE_MIGRATION_PATH = "crates/emulebb-daemon/src/profile_upgrade/migrations.rs"
+UPGRADE_FLOOR_RE = re.compile(r"^pub\(super\) const MIN_SUPPORTED_SCHEMA: i64 = (?P<version>\d+);$", re.MULTILINE)
 REQUIRED_SOURCE_WORKFLOWS = {"Required CI": "ci.yml", "Required CodeQL": "codeql.yml"}
 REQUIRED_SOURCE_CHECKS = tuple(REQUIRED_SOURCE_WORKFLOWS)
 OPTIONAL_PLATFORM_WORKFLOW = {"Optional Platform CI": "optional-platforms.yml"}
@@ -75,7 +78,7 @@ def git_output(*args: str, root: Path = ROOT) -> str:
 
 
 def workspace_version(root: Path = ROOT) -> str:
-    """Returns the promoted Cargo workspace beta version."""
+    """Returns the Cargo workspace version used to derive nightlies."""
 
     with (root / "Cargo.toml").open("rb") as stream:
         value = str(tomllib.load(stream)["workspace"]["package"]["version"])
@@ -83,7 +86,7 @@ def workspace_version(root: Path = ROOT) -> str:
 
 
 def workspace_version_at_ref(ref: str) -> str:
-    """Returns the promoted Cargo workspace beta version at one Git ref."""
+    """Returns the Cargo workspace version at one Git ref."""
 
     if not SAFE_REF_RE.fullmatch(ref):
         raise RuntimeError(f"unsafe Cargo version ref: {ref}")
@@ -93,24 +96,31 @@ def workspace_version_at_ref(ref: str) -> str:
 
 
 def validate_workspace_version(value: str) -> str:
-    """Requires one promoted beta version suitable for nightly derivation."""
+    """Requires a numbered or beta version suitable for nightly derivation."""
 
-    if not PROMOTED_BETA_RE.fullmatch(value):
-        raise RuntimeError(f"nightly builds require a promoted beta Cargo version, got {value!r}")
+    if not (NUMBERED_VERSION_RE.fullmatch(value) or PROMOTED_BETA_RE.fullmatch(value)):
+        raise RuntimeError(f"nightly builds require a numbered or beta Cargo version, got {value!r}")
     return value
 
 
-def nightly_version(base_version: str, date: str, sha: str) -> str:
-    """Builds the SemVer-ordered nightly version derived from one beta."""
+def nightly_prefix(base_version: str) -> str:
+    suffix = "-nightly." if NUMBERED_VERSION_RE.fullmatch(base_version) else ".nightly."
+    return base_version + suffix
 
-    if not PROMOTED_BETA_RE.fullmatch(base_version):
-        raise ValueError(f"invalid promoted beta version: {base_version}")
+
+def nightly_version(base_version: str, date: str, sha: str) -> str:
+    """Derive a SemVer nightly version from the Cargo version."""
+
+    try:
+        validate_workspace_version(base_version)
+    except RuntimeError as error:
+        raise ValueError(f"invalid Nightly base version: {base_version}") from error
     if not re.fullmatch(r"\d{8}", date):
         raise ValueError(f"invalid nightly date: {date}")
     normalized_sha = sha.lower()
     if not re.fullmatch(r"[0-9a-f]{7,40}", normalized_sha):
         raise ValueError(f"invalid source commit: {sha}")
-    return f"{base_version}.nightly.{date}.g{normalized_sha}"
+    return f"{nightly_prefix(base_version)}{date}.g{normalized_sha}"
 
 
 def metadata_schema_version(source: str) -> int:
@@ -131,14 +141,23 @@ def metadata_schema_version_at_ref(ref: str, *, root: Path = ROOT) -> int:
     return metadata_schema_version(source)
 
 
-def matching_nightly_tags(base_version: str, tags: Sequence[str]) -> list[str]:
-    """Returns well-formed nightly tags for the selected promoted beta."""
+def minimum_upgrade_schema_at_ref(ref: str, *, root: Path) -> int | None:
+    if not git_output("ls-tree", "--name-only", ref, "--", PROFILE_MIGRATION_PATH, root=root):
+        return None
+    text = git_output("show", f"{ref}:{PROFILE_MIGRATION_PATH}", root=root)
+    matches = UPGRADE_FLOOR_RE.findall(text)
+    if len(matches) != 1 or int(matches[0]) < 1:
+        raise RuntimeError("profile migration registry must declare exactly one supported schema floor")
+    return int(matches[0])
 
-    prefix = f"{base_version}.nightly."
+
+def matching_nightly_tags(base_version: str, tags: Sequence[str]) -> list[str]:
+    """Returns well-formed nightly tags for the selected Cargo version."""
+
     matched: list[str] = []
     for tag in tags:
         parsed = NIGHTLY_TAG_RE.fullmatch(tag)
-        if parsed and parsed.group("version").startswith(prefix):
+        if parsed and parsed.group("base") == base_version:
             matched.append(tag)
     return matched
 
@@ -154,7 +173,7 @@ def published_nightly_releases(
     base_version: str,
     releases: Sequence[dict[str, object]],
 ) -> list[dict[str, object]]:
-    """Returns newest-first published nightly prereleases for one beta."""
+    """Returns newest-first published nightlies for one Cargo version."""
 
     matching = [
         release
@@ -163,7 +182,7 @@ def published_nightly_releases(
         and release.get("isDraft") is False
         and isinstance(release.get("publishedAt"), str)
         and NIGHTLY_TAG_RE.fullmatch(str(release.get("tagName", "")))
-        and str(release["tagName"]).startswith(f"rust-v{base_version}.nightly.")
+        and str(release["tagName"]).startswith(f"rust-v{nightly_prefix(base_version)}")
     ]
     matching.sort(key=lambda release: str(release["publishedAt"]), reverse=True)
     return matching
@@ -254,7 +273,7 @@ def metadata(
         "tag",
         "--list",
         "--sort=-creatordate",
-        f"rust-v{base_version}.nightly.*",
+        f"rust-v{nightly_prefix(base_version)}*",
     ).splitlines()
     releases = github_releases(repository)
     published_releases = published_nightly_releases(base_version, releases)
@@ -269,7 +288,12 @@ def metadata(
         run(("git", "merge-base", "--is-ancestor", previous_ref, source_sha))
     except subprocess.CalledProcessError:
         previous_ref = f"rust-v{base_version}"
-        run(("git", "merge-base", "--is-ancestor", previous_ref, source_sha))
+        try:
+            run(("git", "merge-base", "--is-ancestor", previous_ref, source_sha))
+        except subprocess.CalledProcessError:
+            if not NUMBERED_VERSION_RE.fullmatch(base_version):
+                raise
+            previous_ref, _ = release_notes_baseline(source_sha, "", root=ROOT)
     previous_sha = git_output("rev-parse", f"{previous_ref}^{{commit}}").lower()
     schema_version = metadata_schema_version_at_ref(source_sha)
     previous_schema_version = metadata_schema_version_at_ref(previous_ref)
@@ -401,6 +425,7 @@ def render_notes(
     repository: str = DEFAULT_REPOSITORY,
     channel: str = "nightly",
     previous_sha: str | None = None,
+    minimum_upgrade_schema: int | None = None,
 ) -> str:
     """Renders deterministic user-facing notes plus exact source comparison."""
 
@@ -408,14 +433,19 @@ def render_notes(
     if channel == "nightly":
         if not parsed:
             raise ValueError(f"invalid nightly version: {version}")
-        introduction = "This nightly beta was built from the verified source commit."
         baseline_label = "Previous successful nightly"
-        build_label = "nightly beta"
+        build_label = "nightly beta" if parsed.group("beta") else "nightly"
+        introduction = f"This {build_label} was built from the verified source commit."
     elif channel in {"beta", "candidate"} and PROMOTED_BETA_RE.fullmatch(version):
         introduction = ("Validation candidate; not a promoted beta release." if channel == "candidate"
                         else "Beta build from the source commit below. API, configuration and schema compatibility remain unstable.")
         baseline_label = "Comparison baseline"
         build_label = "beta build"
+    elif channel in {"stable", "candidate"} and NUMBERED_VERSION_RE.fullmatch(version):
+        introduction = ("Stable Client release built from the verified source commit." if channel == "stable"
+                        else "Unpublished candidate for a numbered stable release.")
+        baseline_label = "Comparison baseline"
+        build_label = "build"
     else:
         raise ValueError(f"invalid release channel or version: {channel}/{version}")
     if not SAFE_REF_RE.fullmatch(previous_ref) or not re.fullmatch(r"[0-9a-f]{40}", source_sha):
@@ -431,7 +461,8 @@ def render_notes(
         "",
         f"> {product} {introduction}",
         "",
-        *([f"- Base beta: `{parsed.group('base')}`"] if channel == "nightly" else []),
+        *([f"- Base {'beta' if parsed.group('beta') else 'version'}: `{parsed.group('base')}`"]
+          if channel == "nightly" else []),
         f"- Source: [`{source_sha[:8]}`](https://github.com/{repository}/commit/{source_sha})",
         f"- {baseline_label}: `{previous_ref}`",
         *([f"- Baseline commit: `{previous_sha}`"] if previous_sha is not None else []),
@@ -447,6 +478,12 @@ def render_notes(
                 "",
             )
         )
+    elif minimum_upgrade_schema is not None and minimum_upgrade_schema <= previous_schema_version < schema_version:
+        lines.extend((
+            f"- Metadata schema: `{schema_version}` (changed from `{previous_schema_version}` at `{previous_ref}`).",
+            "- Profile schema status: starting this build upgrades the previous profile after taking a backup.",
+            "",
+        ))
     else:
         lines.extend(
             (
@@ -457,6 +494,12 @@ def render_notes(
                 "",
             )
         )
+    if minimum_upgrade_schema is not None:
+        if not 1 <= minimum_upgrade_schema <= schema_version:
+            raise ValueError("invalid profile upgrade schema floor")
+        lines.extend((f"Supported source schemas start at `{minimum_upgrade_schema}`.", ""))
+        if channel == "nightly":
+            lines.extend(("Returning to stable after a Nightly migration requires the matching pre-Nightly backup.", ""))
     for category in ("Added", "Fixed", "Changed", "Engineering"):
         entries = [change for change in changes if change.category == category]
         if not entries:
@@ -478,14 +521,15 @@ def release_notes_baseline(source_sha: str, previous_ref: str, *, root: Path) ->
     if not previous_ref:
         tags = git_output("tag", "--merged", source_sha, "--sort=-version:refname", "--list", "rust-v*", root=root)
         for tag in tags.splitlines():
-            if tag.startswith("rust-v") and PROMOTED_BETA_RE.fullmatch(tag.removeprefix("rust-v")):
+            if tag.startswith("rust-v") and (NUMBERED_VERSION_RE.fullmatch(tag.removeprefix("rust-v"))
+                                              or PROMOTED_BETA_RE.fullmatch(tag.removeprefix("rust-v"))):
                 commit = git_output("rev-parse", "--verify", f"{tag}^{{commit}}", root=root).lower()
                 if commit != source_sha:
                     previous_ref = tag
                     previous_sha = commit
                     break
         else:
-            raise RuntimeError("Release notes require full Git history and an earlier promoted beta ancestor")
+            raise RuntimeError("Release notes require full Git history and an earlier numbered or beta release ancestor")
     if not SAFE_REF_RE.fullmatch(previous_ref) or previous_ref.startswith("-"):
         raise RuntimeError("Release notes require a safe comparison ref")
     if previous_sha is None:
@@ -515,10 +559,14 @@ def write_release_documents(*, version: str, channel: str, source_sha: str, sour
     # objects before building packages, including schemas and the entire range.
     raw_log = git_output("log", "--reverse", "--format=%H%x09%s", f"{baseline_sha}..{source_sha}", root=source_root)
     changes = changes_from_log(raw_log)
+    minimum_upgrade_schema = (minimum_upgrade_schema_at_ref(source_sha, root=source_root)
+                              if channel in {"nightly", "stable"} else None)
+    if channel == "stable" and minimum_upgrade_schema is None:
+        raise RuntimeError("stable release notes require the supported profile upgrade baseline")
     notes = render_notes(version=version, channel=channel, previous_ref=baseline_ref, previous_sha=baseline_sha,
                          source_sha=source_sha, schema_version=metadata_schema_version_at_ref(source_sha, root=source_root),
                          previous_schema_version=metadata_schema_version_at_ref(baseline_sha, root=source_root),
-                         changes=changes, repository=repository)
+                         changes=changes, repository=repository, minimum_upgrade_schema=minimum_upgrade_schema)
     documents = {f"RELEASE-{version}-NOTES.md": notes}
     if channel != "nightly":
         lines = [f"# eMuleBB Rust {version} commit changelog", "", f"Source: `{source_sha}`",
@@ -777,7 +825,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     documents_parser = subparsers.add_parser("release-docs", help="Preflight and generate immutable-source release documents.")
     documents_parser.add_argument("--version", required=True)
-    documents_parser.add_argument("--channel", choices=("beta", "candidate", "nightly"), required=True)
+    documents_parser.add_argument("--channel", choices=("beta", "candidate", "nightly", "stable"), required=True)
     documents_parser.add_argument("--source-sha", required=True)
     documents_parser.add_argument("--source-root", type=Path, required=True)
     documents_parser.add_argument("--previous-ref", default="")
