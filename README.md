@@ -6,12 +6,12 @@
 
 <p align="center">
   <strong>The universal eMule daemon</strong><br />
-  A headless eD2K/Kad client built for resource-efficient sharing, large libraries, and unattended operation. Manage it through its embedded WebUI or authenticated REST API.
+  A headless daemon that acts as an eD2K and Kad client. Use its WebUI or authenticated REST API to find, download, and share files. Run it on an Android phone, a PC, a NAS, or Linux on IBM Z.
 </p>
 
 <p align="center">
-  <a href="https://github.com/emulebb/emulebb-rust/releases"><strong>Nightly downloads</strong></a> &nbsp;&middot;&nbsp;
-  <a href="https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/"><strong>First launch</strong></a>
+  <a href="https://github.com/emulebb/emulebb-rust/releases"><strong>📦 Nightly downloads</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/"><strong>▶ First launch</strong></a>
 </p>
 <p align="center">
   <a href="#downloads-and-platforms">Platforms</a> &middot;
@@ -40,22 +40,22 @@ download against the release's `SHA256SUMS` before installing.
 
 | Where you run it | CPU | What to download |
 | --- | --- | --- |
-| **Windows (64-bit)** | x64, ARM64 | Portable ZIP or Scoop manifest |
-| **Windows 10 (32-bit)** | x86 | Portable ZIP when listed in the Nightly release |
+| **🖥 Windows (64-bit)** | x64, ARM64 | Portable ZIP or Scoop manifest |
+| **🖥 Windows 10 (32-bit)** | x86 | Portable ZIP when listed in the Nightly release |
 | **Debian and Ubuntu** | x86_64, ARM64 | DEB and AppImage builds for both CPUs |
 | **Portable Linux** | x86_64, ARM64 | Standalone static musl archive (`.tar.zst`) |
 | **Fedora** | x86_64, ARM64 | RPM |
 | **Arch Linux** | x86_64, ARM64 | Pacman package (`.pkg.tar.zst`), including Arch Linux ARM when listed in the Nightly release |
-| **IBM Z Linux** | s390x | GNU/Linux portable archive (`.tar.zst`) when listed in the Nightly release |
+| **🖥 IBM Z Linux** | s390x | GNU/Linux portable archive (`.tar.zst`) when listed in the Nightly release |
 | **LoongArch Linux** | LoongArch64 (`loong64`) | GNU/Linux portable archive (`.tar.zst`) when listed in the Nightly release |
 | **Alpine Linux** | x86_64, ARM64 | Alpine APK package and matching signing key |
 | **OpenWrt routers** | x86_64, ARM64 | OpenWrt APK for `x86/64` or `armsr/armv8` firmware |
 | **macOS** | Intel, Apple Silicon | Thin DMG for either CPU, or one Universal2 DMG |
-| **Android phones, Android TV, and compatible Fire TV** | ARMv7, ARM64, x86_64 | One signed universal APK for Android 9 and newer, including compatible NVIDIA SHIELD and Fire OS devices |
+| **📱 Android phones, Android TV, and compatible Fire TV** | ARMv7, ARM64, x86_64 | One signed universal APK for Android 9 and newer, including compatible NVIDIA SHIELD and Fire OS devices |
 | **Android command line** | ARM64, x86_64 | Native shell tar/zstd archive |
 | **Docker on Linux** | amd64, arm64 | Debian 13 or Alpine OCI image on GitHub Container Registry |
 | **Docker Compose on Linux** | amd64, arm64 | Plain Compose bundle pinned to the Debian image |
-| **Generic NAS with Docker Compose** | amd64, arm64 | NAS Compose bundle pinned to the Alpine image |
+| **🗄 NAS with Docker Compose** | amd64, arm64 | NAS Compose bundle pinned to the Alpine image |
 
 **Install and run.** Follow the
 [platform guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/)
@@ -81,25 +81,31 @@ the release table for the Gluetun Compose bundle.
 <table>
 <tr>
 <td width="50%" valign="top">
-<h3>Search and transfer</h3>
+<h3>🔎 Search and transfer</h3>
 <p>Search eD2K/Kad, add downloads and follow transfer progress from the packaged browser console.</p>
 </td>
 <td width="50%" valign="top">
-<h3>Keep your library seeding</h3>
+<h3>📁 Keep your library seeding</h3>
 <p>Share chosen folders, monitor recursive library trees and review hashing as files are added.</p>
 </td>
 </tr>
 <tr>
 <td width="50%" valign="top">
-<h3>Automate through REST</h3>
+<h3>⚙ Automate through REST</h3>
 <p>Connect integrations to an authenticated API with a documented OpenAPI contract.</p>
 </td>
 <td width="50%" valign="top">
-<h3>Inspect your client</h3>
+<h3>📊 Inspect the daemon</h3>
 <p>Review network status, diagnostics, logs and source-bound package checksums.</p>
 </td>
 </tr>
 </table>
+
+## Built to run unattended
+
+- **Large libraries.** The Linux stress tests exercised **50,000 shared files at 512 MiB** and **100,000 at 1 GiB**, each with one CPU, no swap, and 100,000 retained download jobs. Both runs completed a verified transfer and restored state after a restart. [Stress-test results](https://github.com/emulebb/emulebb-rust/issues/351)
+- **Repeatable releases.** [GitHub Actions](https://github.com/emulebb/emulebb-rust/actions) runs CI, builds packages, and checks release candidates. GitHub Releases provides checksums, SBOMs, and qualification reports alongside supported packages.
+- **Dependency maintenance.** [Dependabot](.github/dependabot.yml) opens update PRs. CI and [CodeQL](.github/workflows/codeql.yml) help review them before release.
 
 ## Get started
 
