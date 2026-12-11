@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_JOB_TEXT_BYTES: usize = 65_536;
 pub(crate) const MAX_JOB_PATH_BYTES: usize = 65_536;
@@ -592,16 +592,16 @@ impl MetadataStore {
         Ok(changed)
     }
 
-    /// The caller chooses category/global temp before first filesystem work.
+    /// Select the persisted category temp or running default before filesystem work.
     /// Starting an already healthy allocated job is unchanged. A first start,
     /// restart after stop, or explicit storage retry issues a new generation;
     /// the job's first selected path remains fixed.
     pub fn start_download_job(
         &self,
         token: JobToken,
-        selected_temp: &std::path::Path,
+        global_temp: &Path,
     ) -> Result<Option<DownloadJobRecord>> {
-        self.activate_download_job(token, Some(selected_temp), false)
+        self.activate_download_job(token, Some(global_temp), false)
     }
 
     /// Begin a distinct selected execution without retrying a storage fault or
@@ -610,9 +610,9 @@ impl MetadataStore {
     pub fn begin_download_job_execution(
         &self,
         token: JobToken,
-        selected_temp: Option<&std::path::Path>,
+        global_temp: Option<&Path>,
     ) -> Result<Option<DownloadJobRecord>> {
-        self.activate_download_job(token, selected_temp, true)
+        self.activate_download_job(token, global_temp, true)
     }
 
     /// Fence a quiesced selection while leaving its desired intent, progress
@@ -649,13 +649,9 @@ impl MetadataStore {
     fn activate_download_job(
         &self,
         token: JobToken,
-        selected_temp: Option<&std::path::Path>,
+        global_temp: Option<&Path>,
         selecting: bool,
     ) -> Result<Option<DownloadJobRecord>> {
-        if let Some(path) = selected_temp {
-            validate_job_path(path)?;
-            ensure!(path.is_absolute(), "download temp path must be absolute");
-        }
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current = read_job(&tx, token.job_id)?;
@@ -678,20 +674,42 @@ impl MetadataStore {
             tx.commit()?;
             return Ok(Some(current));
         }
-        let selected = current.selected_temp.as_deref().or(selected_temp);
+        let category_temp = match (
+            current.selected_temp.as_ref(),
+            global_temp,
+            current.category_id,
+        ) {
+            (None, Some(_), Some(category_id)) => tx
+                .query_row(
+                    "SELECT p.platform, CASE WHEN length(p.native_path)<=?2 THEN p.native_path END,
+                        length(p.native_path)
+                 FROM categories c JOIN local_paths p ON p.id=c.temp_path_id WHERE c.id=?1",
+                    params![category_id, i64::try_from(MAX_JOB_PATH_BYTES)?],
+                    |row| {
+                        bounded_row_bytes(row, &[(2, MAX_JOB_PATH_BYTES, 2)])?;
+                        path_from_row(row, 0, 1)
+                    },
+                )
+                .optional()?,
+            _ => None,
+        };
+        let selected = current
+            .selected_temp
+            .as_deref()
+            .or(category_temp.as_deref())
+            .or(global_temp);
+        if let Some(path) = selected {
+            validate_job_path(path)?;
+            ensure!(path.is_absolute(), "download temp path must be absolute");
+        }
         let path_id = selected
             .map(|path| upsert_local_path(&tx, path))
             .transpose()?;
-        let storage = match (&current.storage, selected_temp) {
+        let storage = match (&current.storage, selected) {
             (Some(storage), _) => Some((storage.path.clone(), storage.marker_id)),
-            (None, Some(_)) => {
+            (None, Some(path)) => {
                 let marker = uuid::Uuid::new_v4();
-                Some((
-                    selected
-                        .expect("selected temp")
-                        .join(format!("{}-{marker}", token.job_id)),
-                    marker,
-                ))
+                Some((path.join(format!("{}-{marker}", token.job_id)), marker))
             }
             (None, None) => None,
         };

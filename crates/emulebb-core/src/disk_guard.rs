@@ -6,7 +6,7 @@ use crate::{
 use anyhow::Result;
 use emulebb_ed2k::{disk_space, ed2k_transfer::StorageSpaceReservation};
 use emulebb_kad_proto::Ed2kHash;
-use emulebb_metadata::{DownloadIntent, JobToken};
+use emulebb_metadata::{DownloadIntent, DownloadJobRecord, JobToken};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -15,9 +15,15 @@ const MIN_AUTOMATIC_FLOOR: u64 = 64 * MIB;
 const MAX_AUTOMATIC_FLOOR: u64 = 1024 * MIB;
 const STORAGE_ADMISSION_DEADLINE: Duration = Duration::from_secs(8);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DownloadStoragePaths {
+    temp: PathBuf,
+    incoming: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DownloadStorageCapacity {
-    Ready,
+    Ready(DownloadStoragePaths),
     Waiting,
     Ineligible,
 }
@@ -175,6 +181,75 @@ impl EmulebbCore {
         }
     }
 
+    /// The first probe precedes activation. Compare the actual fixed temp and
+    /// current incoming after hydration, and repeat the physical probe only
+    /// when either changed. A second change yields to the next attempt.
+    pub(crate) async fn revalidate_download_storage_space(
+        &self,
+        guard: &DownloadAttemptGuard,
+        shutdown: &CancellationToken,
+        admitted: &DownloadStoragePaths,
+    ) -> Result<DownloadStorageCapacity> {
+        if shutdown.is_cancelled() {
+            return Ok(DownloadStorageCapacity::Ineligible);
+        }
+        let Some(current) = self.current_download_storage_paths(guard).await? else {
+            return Ok(DownloadStorageCapacity::Ineligible);
+        };
+        if &current == admitted {
+            return Ok(DownloadStorageCapacity::Ready(current));
+        }
+        let result = self.check_download_storage_space(guard, shutdown).await?;
+        if let DownloadStorageCapacity::Ready(checked) = &result {
+            match self.current_download_storage_paths(guard).await? {
+                Some(current) if &current == checked => {}
+                Some(_) => return Ok(DownloadStorageCapacity::Waiting),
+                None => return Ok(DownloadStorageCapacity::Ineligible),
+            }
+        }
+        Ok(result)
+    }
+
+    async fn current_download_storage_paths(
+        &self,
+        guard: &DownloadAttemptGuard,
+    ) -> Result<Option<DownloadStoragePaths>> {
+        if guard.cancellation().is_cancelled() {
+            return Ok(None);
+        }
+        let token = guard.token();
+        let Some(job) = self.ed2k_transfers.download_job(token.job_id).await? else {
+            return Ok(None);
+        };
+        if !accepts_storage(&job, token) {
+            return Ok(None);
+        }
+        Ok(Some(self.resolve_download_storage_paths(&job).await))
+    }
+
+    async fn resolve_download_storage_paths(
+        &self,
+        job: &DownloadJobRecord,
+    ) -> DownloadStoragePaths {
+        let state = self.state.lock().await;
+        let category = job.category_id.and_then(|id| state.categories.get(&id));
+        DownloadStoragePaths {
+            temp: job
+                .selected_temp
+                .clone()
+                .or_else(|| {
+                    category
+                        .and_then(|category| category.temp_dir.as_ref())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| self.transfer_root.clone()),
+            incoming: category
+                .and_then(|category| category.destination_dir.as_ref())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.incoming_dir.clone()),
+        }
+    }
+
     async fn probe_download_storage(
         &self,
         guard: &DownloadAttemptGuard,
@@ -196,38 +271,21 @@ impl EmulebbCore {
             floor: settings.min_free_profile_bytes,
             required: true,
         });
-        let mut current = false;
+        let mut checked_paths = None;
         for selected in tokens {
             let Some(job) = self.ed2k_transfers.download_job(selected.job_id).await? else {
                 continue;
             };
-            if job.token != selected
-                || job.removed_at_s.is_some()
-                || job.finalized_at_s.is_some()
-                || job.storage_failure.is_some()
-                || job.intent != DownloadIntent::Started
-            {
+            if !accepts_storage(&job, selected) {
                 continue;
             }
             let required = selected == token;
-            current |= required;
-            let state = self.state.lock().await;
-            let category = job.category_id.and_then(|id| state.categories.get(&id));
-            let temp = job
-                .selected_temp
-                .clone()
-                .or_else(|| {
-                    category
-                        .and_then(|category| category.temp_dir.as_ref())
-                        .map(PathBuf::from)
-                })
-                .unwrap_or_else(|| self.transfer_root.clone());
-            let incoming = category
-                .and_then(|category| category.destination_dir.as_ref())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| self.incoming_dir.clone());
+            let paths = self.resolve_download_storage_paths(&job).await;
+            if required {
+                checked_paths = Some(paths.clone());
+            }
             input.push(StorageSpaceReservation {
-                path: temp,
+                path: paths.temp,
                 bytes: job
                     .expected_size_bytes
                     .unwrap_or(0)
@@ -236,15 +294,15 @@ impl EmulebbCore {
                 required,
             });
             input.push(StorageSpaceReservation {
-                path: incoming,
+                path: paths.incoming,
                 bytes: job.expected_size_bytes.unwrap_or(0),
                 floor: settings.min_free_incoming_bytes,
                 required,
             });
         }
-        if !current {
+        let Some(checked_paths) = checked_paths else {
             return Ok(DownloadStorageCapacity::Ineligible);
-        }
+        };
         // If the caller times out, the native probe still owns its blocking
         // capacity until it returns. Only this live receipt can reserve space.
         let sufficient = self
@@ -270,15 +328,124 @@ impl EmulebbCore {
             .flatten()
             .is_some();
         Ok(if reserved {
-            DownloadStorageCapacity::Ready
+            DownloadStorageCapacity::Ready(checked_paths)
         } else {
             DownloadStorageCapacity::Ineligible
         })
     }
 }
+
+fn accepts_storage(job: &DownloadJobRecord, token: JobToken) -> bool {
+    job.token == token
+        && job.removed_at_s.is_none()
+        && job.finalized_at_s.is_none()
+        && job.storage_failure.is_none()
+        && job.intent == DownloadIntent::Started
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn first_storage_admission_reprobes_changed_paths_before_payload() {
+        use crate::{CategoryCreate, CategoryUpdate, DownloadCreate, DownloadCreateSource};
+
+        let core = EmulebbCore::new_in_memory(
+            "first-storage-paths",
+            emulebb_index::FileIndex::in_memory().unwrap(),
+        )
+        .unwrap();
+        let category = core
+            .create_category(CategoryCreate {
+                name: "Media".into(),
+                temp_dir: Some(Some("initial-temp".into())),
+                destination_dir: Some(Some("initial-incoming".into())),
+                comment: None,
+            })
+            .await
+            .unwrap();
+        let hash = Ed2kHash::from_bytes([0x76; 16]);
+        let (_, created) = core
+            .create_download(DownloadCreate {
+                source: DownloadCreateSource::Content {
+                    hash: hash.to_string(),
+                    name: "sample.bin".into(),
+                    size_bytes: Some(4096),
+                },
+                category: Some(category.name),
+                intent: DownloadIntent::Started,
+                redownload: false,
+            })
+            .await
+            .unwrap();
+        let id = created.id;
+        drop(created);
+        let token = core.metadata_store.download_job(id).unwrap().unwrap().token;
+        let mut guard = core.download_attempts.try_enter(token, hash).unwrap();
+        let admitted = core
+            .current_download_storage_paths(&guard)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.temp, core.profile_dir.join("initial-temp"));
+        assert_eq!(admitted.incoming, core.profile_dir.join("initial-incoming"));
+
+        let held = core.download_attempts.storage_admission.lock().await;
+        let shutdown = CancellationToken::new();
+        // A blocked physical admission owner does not affect an unchanged cut.
+        assert_eq!(
+            core.revalidate_download_storage_space(&guard, &shutdown, &admitted)
+                .await
+                .unwrap(),
+            DownloadStorageCapacity::Ready(admitted.clone())
+        );
+        core.update_category(
+            category.id,
+            CategoryUpdate {
+                temp_dir: Some(Some("changed-temp".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            core.begin_selected_download(&mut guard)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let fixed = core
+            .current_download_storage_paths(&guard)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fixed.temp, core.profile_dir.join("changed-temp"));
+        assert_eq!(
+            core.revalidate_download_storage_space(&guard, &shutdown, &admitted)
+                .await
+                .unwrap(),
+            DownloadStorageCapacity::Waiting
+        );
+
+        core.update_category(
+            category.id,
+            CategoryUpdate {
+                destination_dir: Some(Some("changed-incoming".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            core.revalidate_download_storage_space(&guard, &shutdown, &fixed)
+                .await
+                .unwrap(),
+            DownloadStorageCapacity::Waiting
+        );
+        drop(held);
+        drop(guard);
+        core.drain_persistence().await.unwrap();
+    }
 
     #[tokio::test]
     async fn storage_wait_rejects_a_successor_retired_by_operator_control() {

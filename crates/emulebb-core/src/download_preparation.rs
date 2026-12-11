@@ -161,7 +161,7 @@ impl EmulebbCore {
         if guard.was_waiting_for_storage() {
             use crate::disk_guard::DownloadStorageCapacity;
             match self.check_download_storage_space(guard, shutdown).await? {
-                DownloadStorageCapacity::Ready => {}
+                DownloadStorageCapacity::Ready(_) => {}
                 DownloadStorageCapacity::Waiting => {
                     self.defer_download_for_storage(guard.token(), guard.hash(), || {
                         guard.defer_for_storage(None)

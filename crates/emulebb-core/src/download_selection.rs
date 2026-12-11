@@ -76,14 +76,13 @@ impl EmulebbCore {
             return Ok(None);
         }
         let hash = job.file_hash.parse()?;
-        let temp = self.download_temp_selection(&job).await?;
         let token = job.token;
         drop(job);
         // Unlike explicit start, selection uses the previously healthy token.
         // A concurrent stop or storage fault changes it and refuses this write.
         let started = self
             .ed2k_transfers
-            .begin_download_job_execution(token, Some(&temp))
+            .begin_download_job_execution(token, Some(&self.transfer_root))
             .await?;
         let Some(job) = started.as_ref() else {
             return Ok(None);

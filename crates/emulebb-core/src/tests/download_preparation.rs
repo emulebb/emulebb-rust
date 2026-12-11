@@ -1008,11 +1008,10 @@ async fn assert_ready_admission_order(prefer_rare: bool) {
                 .unwrap()
                 .unwrap();
             let token = header.token;
-            let temp = download.download_temp_selection(&header).await.unwrap();
             drop(header);
             let selected = download
                 .ed2k_transfers
-                .begin_download_job_execution(token, Some(&temp))
+                .begin_download_job_execution(token, Some(&download.transfer_root))
                 .await
                 .unwrap();
             let token = selected.as_ref().unwrap().token;

@@ -430,15 +430,12 @@ impl transfer::Ed2kTransferRuntime {
     pub async fn start_download_job(
         &self,
         token: JobToken,
-        selected_temp: &Path,
+        global_temp: &Path,
         observer: Option<transfer::DownloadJobChangeObserver>,
     ) -> Result<RetainedRead<Option<DownloadJobRecord>>> {
         let result = self
             .local_mutations
-            .submit_control(
-                self,
-                Control::Start(token, selected_temp, observer.as_ref()),
-            )?
+            .submit_control(self, Control::Start(token, global_temp, observer.as_ref()))?
             .await
             .map_err(|_| LocalMutationError::Unknown)??;
         Ok(result.map(|result| match result {
@@ -451,11 +448,11 @@ impl transfer::Ed2kTransferRuntime {
     pub async fn begin_download_job_execution(
         &self,
         token: JobToken,
-        selected_temp: Option<&Path>,
+        global_temp: Option<&Path>,
     ) -> Result<RetainedRead<Option<DownloadJobRecord>>> {
         let result = self
             .local_mutations
-            .submit_control(self, Control::Begin(token, selected_temp))?
+            .submit_control(self, Control::Begin(token, global_temp))?
             .await
             .map_err(|_| LocalMutationError::Unknown)??;
         Ok(result.map(|result| match result {

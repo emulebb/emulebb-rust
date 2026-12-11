@@ -1,7 +1,7 @@
 //! One SQLite cursor and retry clock for the bounded selected cohort.
 use crate::{
-    EmulebbCore, Transfer,
-    disk_guard::DownloadStorageCapacity,
+    EmulebbCore, LocalMutationError, Transfer,
+    disk_guard::{DownloadStorageCapacity, DownloadStoragePaths},
     download_attempts::{AdmissionDenied, DownloadAttemptGuard},
     download_preparation::DownloadPreparation,
 };
@@ -585,16 +585,23 @@ impl EmulebbCore {
             &source,
             DownloadPreparation::Direct(_) | DownloadPreparation::Callback(_)
         );
-        if uses_payload {
-            let capacity = self.selected_download_storage(&guard, &shutdown).await;
-            if capacity != DownloadStorageCapacity::Ready {
-                self.discard_download_preparation(&guard, source).await;
-                if capacity == DownloadStorageCapacity::Waiting {
-                    self.finish_download_for_storage(guard, None).await;
+        let mut first_storage = if uses_payload {
+            match self
+                .selected_download_storage(&guard, &shutdown, None)
+                .await
+            {
+                DownloadStorageCapacity::Ready(paths) => Some(paths),
+                refusal => {
+                    self.discard_download_preparation(&guard, source).await;
+                    if refusal == DownloadStorageCapacity::Waiting {
+                        self.finish_download_for_storage(guard, None).await;
+                    }
+                    return;
                 }
-                return;
             }
-        }
+        } else {
+            None
+        };
         let mut callback = None;
         let mut prepared = match source {
             DownloadPreparation::Direct(source) => Some(source),
@@ -635,7 +642,6 @@ impl EmulebbCore {
         let cancel = guard.cancellation();
         let mut progress =
             SelectionProgress::new(self.ed2k_transfers.downloaded_session_bytes(guard.token()));
-        let mut recheck_storage = false;
         let mut storage_deferred = false;
         loop {
             if shutdown.is_cancelled()
@@ -654,14 +660,16 @@ impl EmulebbCore {
                 .manifest(guard.token())
                 .await
                 .is_ok_and(|manifest| manifest.final_rehash_pending);
-            if recheck_storage && !final_rehash_pending {
-                let capacity = self.selected_download_storage(&guard, &shutdown).await;
-                if capacity != DownloadStorageCapacity::Ready {
+            if uses_payload && !final_rehash_pending {
+                let previous = first_storage.take();
+                let capacity = self
+                    .selected_download_storage(&guard, &shutdown, previous.as_ref())
+                    .await;
+                if !matches!(capacity, DownloadStorageCapacity::Ready(_)) {
                     storage_deferred = capacity == DownloadStorageCapacity::Waiting;
                     break;
                 }
             }
-            recheck_storage = uses_payload;
             crate::diag_sched::download_attempt_started(&transfer.hash, false);
             let attempt = async {
                 if final_rehash_pending {
@@ -788,9 +796,25 @@ impl EmulebbCore {
         &self,
         guard: &DownloadAttemptGuard,
         shutdown: &CancellationToken,
+        previous: Option<&DownloadStoragePaths>,
     ) -> DownloadStorageCapacity {
-        match self.check_download_storage_space(guard, shutdown).await {
+        let result = match previous {
+            Some(paths) => {
+                self.revalidate_download_storage_space(guard, shutdown, paths)
+                    .await
+            }
+            None => self.check_download_storage_space(guard, shutdown).await,
+        };
+        match result {
             Ok(capacity) => capacity,
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<LocalMutationError>(),
+                    Some(LocalMutationError::Busy)
+                ) =>
+            {
+                DownloadStorageCapacity::Waiting
+            }
             Err(error) => {
                 tracing::debug!(job_id = %guard.token().job_id, %error, "storage capacity check deferred");
                 DownloadStorageCapacity::Ineligible

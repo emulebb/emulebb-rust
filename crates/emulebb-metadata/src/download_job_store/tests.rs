@@ -59,6 +59,124 @@ fn request(hash: u8, size: Option<u64>) -> DownloadJobRequest {
 }
 
 #[test]
+fn first_temp_allocation_resolves_persisted_category_and_preserves_fixed_paths() {
+    use crate::MetadataDownloadPatch;
+
+    let profile = tempfile::tempdir().unwrap();
+    let database = profile.path().join("profile.sqlite");
+    let incoming = profile.path().join("incoming");
+    let global_temp = profile.path().join("effective-temp");
+    let edited_temp = profile.path().join("edited-category-temp");
+    let other_temp = profile.path().join("other-category-temp");
+    let store = MetadataStore::open(&database).unwrap();
+    let mut category = store
+        .create_category(
+            "Media",
+            Some(profile.path().join("old-category-temp").to_str().unwrap()),
+            None,
+            "",
+            &incoming,
+        )
+        .unwrap();
+    let other = store
+        .create_category(
+            "Other",
+            Some(other_temp.to_str().unwrap()),
+            None,
+            "",
+            &incoming,
+        )
+        .unwrap();
+
+    let mut started_request = request(0xa1, Some(100));
+    started_request.category_id = Some(category.id);
+    let job = store.admit_download_job(&started_request).unwrap().job;
+    let discovery = store
+        .begin_download_job_execution(job.token, None)
+        .unwrap()
+        .unwrap();
+    assert!(discovery.selected_temp.is_none());
+    assert!(discovery.storage.is_none());
+    category.temp_dir = Some(edited_temp.to_str().unwrap().to_owned());
+    assert!(store.update_category(&category, &incoming).unwrap());
+    let selected = store
+        .begin_download_job_execution(discovery.token, Some(&global_temp))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        selected.selected_temp.as_deref(),
+        Some(edited_temp.as_path())
+    );
+    let fixed = selected.storage.unwrap();
+    assert_eq!(fixed.path.parent(), Some(edited_temp.as_path()));
+
+    let mut stopped_request = request(0xa2, Some(100));
+    stopped_request.category_id = Some(category.id);
+    stopped_request.intent = DownloadIntent::Stopped;
+    let stopped = store.admit_download_job(&stopped_request).unwrap().job;
+    store
+        .patch_download_job(
+            stopped.token,
+            &MetadataDownloadPatch {
+                category_id: Some(Some(other.id)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let restarted = store
+        .start_download_job(stopped.token, &global_temp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        restarted.selected_temp.as_deref(),
+        Some(other_temp.as_path())
+    );
+
+    assert!(store.stop_download_job(selected.token).unwrap());
+    let stopped = store.download_job(selected.token.job_id).unwrap().unwrap();
+    store
+        .patch_download_job(
+            stopped.token,
+            &MetadataDownloadPatch {
+                category_id: Some(Some(other.id)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .start_download_job(stopped.token, &global_temp)
+        .unwrap()
+        .unwrap();
+
+    category.temp_dir = None;
+    assert!(store.update_category(&category, &incoming).unwrap());
+    stopped_request.file_hash = hex::encode([0xa3; 16]);
+    let inherited = store.admit_download_job(&stopped_request).unwrap().job;
+    let inherited = store
+        .start_download_job(inherited.token, &global_temp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        inherited.selected_temp.as_deref(),
+        Some(global_temp.as_path())
+    );
+    drop(store);
+
+    let reopened = MetadataStore::open(database).unwrap();
+    let job = reopened
+        .download_job(selected.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.category_id, Some(other.id));
+    assert_eq!(job.selected_temp.as_deref(), Some(edited_temp.as_path()));
+    let current = job.storage.unwrap();
+    assert_eq!(current.path, fixed.path);
+    assert_eq!(current.marker_id, fixed.marker_id);
+}
+
+#[test]
 fn explicit_cancellation_survives_job_retirement_and_allows_readding() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("profile.db");
