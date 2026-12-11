@@ -98,7 +98,7 @@ fn embed_windows_resources() {
     assert!(
         matches!(
             channel.as_str(),
-            "development" | "candidate" | "beta" | "nightly"
+            "development" | "candidate" | "beta" | "nightly" | "stable"
         ),
         "the executable resource channel must use a supported build channel"
     );

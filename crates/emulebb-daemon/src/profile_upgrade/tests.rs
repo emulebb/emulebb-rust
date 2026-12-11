@@ -1,0 +1,253 @@
+use super::*;
+
+const ADD_IDENTITY_INDEX: &str = "CREATE INDEX download_jobs_live_storage_identity_idx
+    ON download_jobs(storage_directory_identity)
+    WHERE storage_directory_identity IS NOT NULL AND internal_storage_retired = 0;";
+
+fn upgrade_index_and_settings(transaction: &Transaction<'_>) -> Result<()> {
+    (migrations::STEPS[0].database)(transaction)?;
+    transaction.execute(
+        "UPDATE app_settings SET overrides_json = json_set(json_remove(overrides_json, '$.network.oldNickname'),
+         '$.network.nickname', json_extract(overrides_json, '$.network.oldNickname')) WHERE id = 1",
+        [],
+    )?;
+    Ok(())
+}
+
+fn upgrade_bootstrap(table: &mut toml::Table) -> Result<()> {
+    let rest = table
+        .get_mut("rest")
+        .and_then(toml::Value::as_table_mut)
+        .unwrap();
+    let old_address = rest.remove("old_address").unwrap();
+    rest.insert("bind_addr".to_owned(), old_address);
+    Ok(())
+}
+
+fn migrations() -> [Migration; 2] {
+    [
+        Migration {
+            from: 148,
+            database: |transaction| Ok(transaction.execute_batch(ADD_IDENTITY_INDEX)?),
+            bootstrap: None,
+        },
+        Migration {
+            from: 149,
+            database: upgrade_index_and_settings,
+            bootstrap: Some(upgrade_bootstrap),
+        },
+    ]
+}
+
+fn old_profile(profile: &Path, version: i64) -> Connection {
+    let loaded = crate::DaemonProfile::load(Some(profile.to_owned())).unwrap();
+    drop(loaded);
+    host_bootstrap::publish(
+        profile,
+        "[rest]\napi_key = '0123456789abcdef0123456789abcdef'\nold_address = '127.0.0.1:20018'\n",
+        host_bootstrap::Publication::Replace,
+    )
+    .unwrap();
+    let database = Connection::open(profile.join(PROFILE_METADATA_FILE)).unwrap();
+    database
+        .pragma_update(None, "wal_autocheckpoint", 0)
+        .unwrap();
+    if version == 148 {
+        database
+            .execute_batch("DROP INDEX download_jobs_live_storage_identity_idx")
+            .unwrap();
+    }
+    database
+        .execute_batch("DROP TABLE profile_compatibility")
+        .unwrap();
+    database
+        .execute("UPDATE metadata_schema SET schema_version = ?", [version])
+        .unwrap();
+    database
+        .execute(
+            "UPDATE app_settings SET overrides_json = ? WHERE id=1",
+            [r#"{"network":{"oldNickname":"Example Client"}}"#],
+        )
+        .unwrap();
+    database
+}
+
+#[test]
+fn backup_reads_wal_and_applying_a_skipped_version_preserves_settings_and_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let database = old_profile(profile, 148);
+    let identity = |connection: &Connection| -> String {
+        connection
+            .query_row("SELECT uuid FROM profile", [], |row| row.get(0))
+            .unwrap()
+    };
+    let expected_identity = identity(&database);
+    let prepared = prepare_owned(profile, "stable", 148, &migrations()).unwrap();
+    let id = prepared.pending.as_ref().unwrap().id;
+    prepared.finish(profile).unwrap();
+
+    let backup = backup_directory(profile, id);
+    let saved = connect_read_only(&backup.join(PROFILE_METADATA_FILE)).unwrap();
+    assert_eq!(schema_version(&saved).unwrap(), 148);
+    assert_eq!(identity(&saved), expected_identity);
+    let stored: String = saved
+        .query_row(
+            "SELECT json_extract(overrides_json, '$.network.oldNickname') FROM app_settings",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "Example Client");
+    assert!(
+        fs::read_to_string(backup.join(PROFILE_SETTINGS_FILE))
+            .unwrap()
+            .contains("old_address")
+    );
+
+    let loaded = crate::DaemonProfile::load_for_import(profile.to_owned()).unwrap();
+    assert_eq!(loaded.rest.bind_addr.unwrap().port(), 20018);
+    let metadata = loaded.open_metadata_store().unwrap();
+    assert_eq!(
+        metadata
+            .load_app_settings()
+            .unwrap()
+            .saved
+            .values()
+            .network
+            .nickname,
+        "Example Client"
+    );
+    assert_eq!(identity(&database), expected_identity);
+    assert!(!profile.join(PENDING).exists());
+}
+
+#[test]
+fn interrupted_nightly_is_replayed_and_stable_requires_its_original_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    drop(old_profile(profile, 149));
+    let first = prepare_owned(profile, "nightly", 149, &migrations()).unwrap();
+    let id = first.pending.unwrap().id;
+    // Simulate an interruption between SQLite activation and TOML publication.
+    let backup_toml =
+        fs::read_to_string(backup_directory(profile, id).join(PROFILE_SETTINGS_FILE)).unwrap();
+    host_bootstrap::publish(profile, &backup_toml, host_bootstrap::Publication::Replace).unwrap();
+    assert!(
+        prepare_owned(profile, "stable", 149, &migrations())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("restore the pre-nightly stable backup")
+    );
+    let retry = prepare_owned(profile, "nightly", 149, &migrations()).unwrap();
+    assert_eq!(retry.pending.as_ref().unwrap().id, id);
+    retry.finish(profile).unwrap();
+    assert!(
+        fs::read_to_string(profile.join(PROFILE_SETTINGS_FILE))
+            .unwrap()
+            .contains("bind_addr")
+    );
+    assert_eq!(
+        read_compatibility(&existing_database(profile).unwrap().unwrap())
+            .unwrap()
+            .unwrap()
+            .stable_backup,
+        Some(id)
+    );
+    assert!(prepare_owned(profile, "stable", 149, &migrations()).is_err());
+}
+
+#[test]
+fn unsupported_and_failed_upgrade_leave_the_profile_in_its_source_format() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let database = old_profile(profile, 149);
+    let original = fs::read(profile.join(PROFILE_SETTINGS_FILE)).unwrap();
+    let before = fs::read_dir(profile).unwrap().count();
+    let unsupported = prepare_owned(profile, "stable", 150, &migrations())
+        .err()
+        .unwrap();
+    assert!(
+        unsupported
+            .to_string()
+            .contains("no supported profile upgrade")
+    );
+    assert_eq!(fs::read_dir(profile).unwrap().count(), before);
+    let mut failing = migrations();
+    failing[1].database = |transaction| {
+        (migrations::STEPS[0].database)(transaction)?;
+        bail!("injected migration failure")
+    };
+    assert!(prepare_owned(profile, "stable", 149, &failing).is_err());
+    assert_eq!(schema_version(&database).unwrap(), 149);
+    assert_eq!(
+        fs::read(profile.join(PROFILE_SETTINGS_FILE)).unwrap(),
+        original
+    );
+    assert_eq!(fs::read_dir(profile).unwrap().count(), before);
+}
+
+#[test]
+fn production_step_preserves_current_settings_and_leaves_a_restorable_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("current");
+    let database = old_profile(&profile, 149);
+    database
+        .execute(
+            "UPDATE app_settings SET overrides_json = ? WHERE id=1",
+            [r#"{"network":{"nickname":"Example Client"}}"#],
+        )
+        .unwrap();
+    let original_toml = "# Keep this comment\n[rest]\napi_key = '0123456789abcdef0123456789abcdef'\nbind_addr = '127.0.0.1:20017'\n";
+    host_bootstrap::publish(
+        &profile,
+        original_toml,
+        host_bootstrap::Publication::Replace,
+    )
+    .unwrap();
+    drop(database);
+
+    let prepared = prepare_owned(
+        &profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )
+    .unwrap();
+    let backup = backup_directory(&profile, prepared.pending.as_ref().unwrap().id);
+    prepared.finish(&profile).unwrap();
+    assert_eq!(
+        fs::read_to_string(profile.join(PROFILE_SETTINGS_FILE)).unwrap(),
+        original_toml
+    );
+    let current = existing_database(&profile).unwrap().unwrap();
+    assert_eq!(schema_version(&current).unwrap(), SCHEMA_VERSION);
+    assert!(
+        read_compatibility(&current)
+            .unwrap()
+            .unwrap()
+            .stable_backup
+            .is_none()
+    );
+    let restored = temp.path().join("restored");
+    crate::create_private_profile_dir(&restored).unwrap();
+    for name in [PROFILE_METADATA_FILE, PROFILE_SETTINGS_FILE] {
+        fs::copy(backup.join(name), restored.join(name)).unwrap();
+    }
+    assert_eq!(
+        schema_version(&existing_database(&restored).unwrap().unwrap()).unwrap(),
+        149
+    );
+    assert_eq!(
+        fs::read_to_string(restored.join(PROFILE_SETTINGS_FILE)).unwrap(),
+        original_toml
+    );
+}
+
+#[test]
+fn retained_production_steps_cover_the_support_floor_exactly() {
+    let available: Vec<_> = migrations::STEPS.iter().map(|step| step.from).collect();
+    let expected: Vec<_> = (migrations::MIN_SUPPORTED_SCHEMA..SCHEMA_VERSION).collect();
+    assert_eq!(available, expected);
+}

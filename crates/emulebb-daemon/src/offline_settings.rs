@@ -29,6 +29,7 @@ pub fn run_offline_settings(
 
 /// Open the canonical service under an existing stopped-profile ownership scope.
 pub(super) fn open_owned_settings(lease: &ProfileLease) -> Result<MetadataStore> {
+    crate::profile_upgrade::check_offline(lease)?;
     MetadataStore::open_with_profile_lease(
         lease.directory().join(PROFILE_METADATA_FILE),
         lease.guard(),

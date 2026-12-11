@@ -93,7 +93,7 @@ fn build_identity_is_well_formed() {
     assert!(!BUILD_VERSION.is_empty());
     assert!(matches!(
         BUILD_CHANNEL,
-        "development" | "candidate" | "beta" | "nightly"
+        "development" | "candidate" | "beta" | "nightly" | "stable"
     ));
     assert!(
         BUILD_SOURCE_REVISION == "unknown"

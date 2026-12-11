@@ -869,6 +869,51 @@ mod tests {
     }
 
     #[test]
+    fn import_load_upgrades_a_supported_destination_before_applying_the_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        let profile = DaemonProfile::load_for_import(destination.clone()).unwrap();
+        let database_path = profile.metadata_path();
+        drop(profile);
+        let database = rusqlite::Connection::open(&database_path).unwrap();
+        database
+            .execute_batch(
+                "DROP TABLE profile_compatibility;
+             UPDATE metadata_schema SET schema_version = 149;",
+            )
+            .unwrap();
+        drop(database);
+
+        let archive = temp.path().join("profile.sqlite");
+        let source = name_test_archive(&archive);
+        let media = temp.path().join("Sample.bin");
+        name_fixture_file(&media, 1024);
+        insert_name_fixture(&source, 1, "Sample.bin", 1, None, Some(&media));
+        drop(source);
+        let loaded = DaemonProfile::load_for_import(destination);
+        if matches!(crate::BUILD_CHANNEL, "stable" | "nightly") {
+            let loaded = loaded.unwrap();
+            let result = apply_profile_import(&loaded, &archive, false).unwrap();
+            assert_eq!(result.exact_paths, 1);
+            let metadata = loaded.open_metadata_store().unwrap();
+            let path = emulebb_ed2k::long_path::long_path(&media);
+            assert!(metadata.local_file_instance(&path).unwrap().is_some());
+        } else {
+            assert!(loaded.is_err());
+            let database = rusqlite::Connection::open(database_path).unwrap();
+            assert_eq!(
+                database
+                    .query_row("SELECT schema_version FROM metadata_schema", [], |row| row
+                        .get::<_, i64>(
+                        0
+                    ))
+                    .unwrap(),
+                149
+            );
+        }
+    }
+
+    #[test]
     fn archive_reuses_unique_nfc_stock_hashes_and_preserves_the_native_path() {
         let temp = tempfile::tempdir().unwrap();
         let archive = temp.path().join("profile.sqlite");

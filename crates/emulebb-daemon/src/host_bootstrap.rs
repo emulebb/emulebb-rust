@@ -49,6 +49,7 @@ pub fn validate(rest: &RestBootstrapSettings) -> Result<()> {
 pub fn write(profile_dir: &Path, rest: RestBootstrapSettings) -> Result<()> {
     validate(&rest)?;
     let lease = ProfileLease::acquire(profile_dir, true)?;
+    crate::profile_upgrade::check_offline(&lease)?;
     let text = toml::to_string(&DaemonBootstrapSettings { rest })?;
     publish(lease.directory(), &text, Publication::Replace)
 }

@@ -45,6 +45,7 @@ mod listener_receipt;
 pub mod logging;
 mod profile_import;
 mod profile_ownership;
+mod profile_upgrade;
 mod rest_listener;
 mod shutdown;
 pub mod support_diagnostics;
@@ -158,14 +159,25 @@ impl DaemonProfile {
     /// Existing canonical settings and removed sharing roots are never reseeded.
     pub fn load_hosted(profile_dir: PathBuf, storage: InitialProfileStorage) -> Result<Self> {
         let lease = ProfileLease::acquire(&profile_dir, true)?;
-        Self::load_owned(profile_dir, lease, Some(storage))
+        Self::load_for_startup(profile_dir, lease, Some(storage))
     }
 
     fn load_from_dir(profile_dir: PathBuf) -> Result<Self> {
         // WHY: bootstrap creation, schema initialization and reads of mutable
         // state must all belong to the same exclusive writable-profile session.
         let profile_lease = ProfileLease::acquire(&profile_dir, true)?;
-        Self::load_owned(profile_dir, profile_lease, None)
+        Self::load_for_startup(profile_dir, profile_lease, None)
+    }
+
+    fn load_for_startup(
+        profile_dir: PathBuf,
+        lease: ProfileLease,
+        host_folders: Option<InitialProfileStorage>,
+    ) -> Result<Self> {
+        let upgrade = profile_upgrade::prepare(&lease)?;
+        let profile = Self::load_owned(profile_dir, lease, host_folders)?;
+        upgrade.finish(profile.profile_io_dir())?;
+        Ok(profile)
     }
 
     fn load_owned(

@@ -5,6 +5,12 @@ CREATE TABLE metadata_schema (
     created_at_s INTEGER NOT NULL CHECK(created_at_s >= 0)
 ) STRICT;
 
+CREATE TABLE profile_compatibility (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    stable_schema INTEGER NOT NULL CHECK(stable_schema > 0),
+    nightly_backup_id TEXT CHECK(length(nightly_backup_id) = 36)
+) STRICT;
+
 CREATE TABLE discovery_initialization (
     domain TEXT PRIMARY KEY CHECK(domain IN ('servers', 'kad')),
     status TEXT NOT NULL CHECK(status IN ('pending', 'initialized'))
