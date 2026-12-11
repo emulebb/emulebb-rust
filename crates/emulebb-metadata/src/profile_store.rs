@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::{
+    NativePath,
     profile_model::{MetadataCategory, MetadataFriend, MetadataServer},
     store::{
         bool_to_i64, decode_fixed_hex, refresh_shared_root_eligibility, unix_s, upsert_local_path,
@@ -27,6 +28,17 @@ pub struct FriendWriteTiming {
 pub struct MetadataCategoryDeletion {
     pub deleted: bool,
     pub affected_downloads: bool,
+}
+
+fn validate_category_paths(temp_dir: Option<&str>, destination_dir: Option<&str>) -> Result<()> {
+    for path in [temp_dir, destination_dir].into_iter().flatten() {
+        ensure!(
+            NativePath::fits_storage_byte_limit(Path::new(path)),
+            "category path exceeds {} native bytes",
+            NativePath::STORAGE_BYTE_LIMIT
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn seed_host_storage_defaults(
@@ -121,6 +133,7 @@ impl super::MetadataStore {
         incoming: &Path,
     ) -> Result<MetadataCategory> {
         ensure!(valid_category_name(name), "invalid category name");
+        validate_category_paths(temp_dir, destination_dir)?;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let temp_id = temp_dir
@@ -150,6 +163,10 @@ impl super::MetadataStore {
             category.id > 0 && valid_category_name(&category.name),
             "invalid category"
         );
+        validate_category_paths(
+            category.temp_dir.as_deref(),
+            category.destination_dir.as_deref(),
+        )?;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous: Option<Option<i64>> = tx
@@ -604,6 +621,43 @@ pub(super) fn decode_auxiliary_ports(value: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn category_writes_reject_oversized_native_paths_before_upserting() {
+        let store = crate::MetadataStore::in_memory().unwrap();
+        let incoming = Path::new("incoming");
+        let oversized = "x".repeat(NativePath::STORAGE_BYTE_LIMIT + 1);
+        let initial_path_count: i64 = store
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM local_paths", [], |row| row.get(0))
+            .unwrap();
+        assert!(
+            store
+                .create_category(
+                    "Rejected",
+                    Some("unwritten"),
+                    Some(&oversized),
+                    "",
+                    incoming
+                )
+                .is_err()
+        );
+        let category = store
+            .create_category("Media", None, None, "", incoming)
+            .unwrap();
+        let mut rejected = category.clone();
+        rejected.temp_dir = Some(oversized);
+        rejected.destination_dir = Some("unwritten".to_owned());
+        assert!(store.update_category(&rejected, incoming).is_err());
+        assert_eq!(store.load_categories().unwrap(), [category]);
+        let path_count: i64 = store
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM local_paths", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(path_count, initial_path_count);
+    }
 
     #[test]
     fn profile_state_roundtrips() {

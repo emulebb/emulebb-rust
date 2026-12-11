@@ -33,14 +33,102 @@ async fn request(
 }
 
 #[tokio::test]
+async fn category_write_checks_resolved_native_path_bytes_and_preserves_clearing() {
+    use emulebb_metadata::NativePath;
+    use std::path::{MAIN_SEPARATOR_STR, Path};
+
+    let profile = unique_test_dir("category-path-limit");
+    let index = FileIndex::in_memory().unwrap();
+    let metadata = index.metadata_store();
+    let core = Arc::new(EmulebbCore::new("test", index, profile.join("transfers")).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let (status, _, created) = request(
+        &app,
+        "POST",
+        "/api/v1/categories",
+        Some(json!({"name": "Media", "tempDir": "scratch"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(created["data"]["tempDir"], json!(profile.join("scratch")));
+
+    let units = NativePath::STORAGE_BYTE_LIMIT / if cfg!(windows) { 2 } else { 1 };
+    let component = format!("{}{MAIN_SEPARATOR_STR}", "a".repeat(199));
+    let relative = component.repeat(units / 200) + &"a".repeat(units % 200);
+    assert!(NativePath::fits_storage_byte_limit(Path::new(&relative)));
+    assert!(!NativePath::fits_storage_byte_limit(
+        &profile.join(&relative)
+    ));
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/api/v1/categories",
+            json!({"name": "Rejected", "tempDir": relative}),
+        ),
+        (
+            "PATCH",
+            "/api/v1/categories/Media",
+            json!({"destinationDir": relative, "tempDir": null}),
+        ),
+    ] {
+        assert_invalid_json_response(
+            app.clone(),
+            method,
+            uri,
+            body.to_string(),
+            "category path exceeds 65536 native bytes",
+        )
+        .await;
+    }
+    let categories = metadata.load_categories().unwrap();
+    assert_eq!(categories.len(), 1);
+    assert_eq!(
+        categories[0].temp_dir.as_deref(),
+        profile.join("scratch").to_str()
+    );
+    assert!(categories[0].destination_dir.is_none());
+
+    let (status, _, patched) = request(
+        &app,
+        "PATCH",
+        "/api/v1/categories/Media",
+        Some(json!({"tempDir": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(patched["data"]["tempDir"].is_null());
+    assert!(metadata.load_categories().unwrap()[0].temp_dir.is_none());
+}
+
+#[tokio::test]
 async fn storage_view_reports_a_typed_error_when_its_inventory_exceeds_the_budget() {
     let root = unique_test_dir("storage-inventory-limit");
     let index = FileIndex::in_memory().unwrap();
-    let path = "x".repeat(emulebb_metadata::MetadataStore::STORAGE_INVENTORY_BYTES / 4);
-    index
-        .metadata_store()
-        .create_category("Media", Some(&path), None, "", &root.join("incoming"))
-        .unwrap();
+    let component = "x".repeat(200);
+    let mut base = root.clone();
+    for _ in 0..128 {
+        base.push(&component);
+    }
+    let metadata = index.metadata_store();
+    for number in 0..24 {
+        let path = base.join(format!("temp-{number}"));
+        assert!(emulebb_metadata::NativePath::fits_storage_byte_limit(&path));
+        metadata
+            .create_category(
+                &format!("Media-{number}"),
+                path.to_str(),
+                None,
+                "",
+                &root.join("incoming"),
+            )
+            .unwrap();
+    }
     let core = Arc::new(EmulebbCore::new("test", index, root).unwrap());
     let app = router(
         core,

@@ -1,6 +1,7 @@
 //! Category name and profile-relative path preparation.
 
 use anyhow::{Result, ensure};
+use emulebb_metadata::NativePath;
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) fn normalize_category_name(name: String) -> Result<String> {
@@ -28,6 +29,11 @@ pub(crate) fn resolve_category_path(profile: &Path, value: String) -> Result<Str
     ensure!(
         emulebb_settings::product::is_windows_filesystem_path(&path),
         "category path must use valid Windows filesystem names"
+    );
+    ensure!(
+        NativePath::fits_storage_byte_limit(&path),
+        "category path exceeds {} native bytes",
+        NativePath::STORAGE_BYTE_LIMIT
     );
     // Keep a Windows verbatim namespace in the saved execution path.
     path.into_os_string()

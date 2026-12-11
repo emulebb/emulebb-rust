@@ -1,7 +1,7 @@
 //! Admission, explicit latest-job ownership, and bounded job pages.
 use crate::{
     DownloadIntent, DownloadJobAdmission, DownloadJobRecord, DownloadJobRequest,
-    ED2K_MAX_FILE_SIZE, JobId, JobToken, MetadataContentConflict, MetadataStore,
+    ED2K_MAX_FILE_SIZE, JobId, JobToken, MetadataContentConflict, MetadataStore, NativePath,
     native_path::{optional_path_from_row, path_from_row},
     store::{decode_fixed_hex, unix_s, upsert_local_path},
 };
@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_JOB_TEXT_BYTES: usize = 65_536;
-pub(crate) const MAX_JOB_PATH_BYTES: usize = 65_536;
+pub(crate) const MAX_JOB_PATH_BYTES: usize = NativePath::STORAGE_BYTE_LIMIT;
 pub(crate) const JOB_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// A job mutation reached commit without a definite receipt.
@@ -89,20 +89,9 @@ impl std::fmt::Display for MetadataStorageInventoryTooLarge {
 
 impl std::error::Error for MetadataStorageInventoryTooLarge {}
 
-pub(crate) fn validate_job_path(path: &std::path::Path) -> Result<()> {
-    #[cfg(windows)]
-    let bytes = {
-        use std::os::windows::ffi::OsStrExt;
-        path.as_os_str()
-            .encode_wide()
-            .take(MAX_JOB_PATH_BYTES / 2 + 1)
-            .count()
-            * 2
-    };
-    #[cfg(not(windows))]
-    let bytes = path.as_os_str().as_encoded_bytes().len();
+pub(crate) fn validate_job_path(path: &Path) -> Result<()> {
     ensure!(
-        bytes <= MAX_JOB_PATH_BYTES,
+        NativePath::fits_storage_byte_limit(path),
         "download path exceeds metadata byte allowance"
     );
     Ok(())
