@@ -222,6 +222,8 @@ CREATE TABLE download_job_outcomes (
     expected_size_bytes INTEGER CHECK(expected_size_bytes BETWEEN 1 AND (1 << 38)),
     outcome TEXT NOT NULL CHECK(outcome IN ('completed', 'cancelled')),
     outcome_at_s INTEGER NOT NULL CHECK(outcome_at_s >= 0),
+    cancelled_aich_root BLOB CHECK(length(cancelled_aich_root) = 20),
+    CHECK(outcome = 'cancelled' OR cancelled_aich_root IS NULL),
     CHECK(outcome != 'completed' OR expected_size_bytes IS NOT NULL)
 ) STRICT, WITHOUT ROWID;
 
@@ -230,6 +232,14 @@ CREATE INDEX download_job_outcomes_latest_idx
 
 CREATE INDEX download_job_outcomes_cancelled_size_idx
     ON download_job_outcomes(ed2k_hash, expected_size_bytes, job_id DESC)
+    WHERE outcome = 'cancelled';
+
+CREATE INDEX download_job_outcomes_cancelled_aich_idx
+    ON download_job_outcomes(ed2k_hash, cancelled_aich_root, job_id DESC)
+    WHERE outcome = 'cancelled';
+
+CREATE INDEX download_job_outcomes_cancelled_size_aich_idx
+    ON download_job_outcomes(ed2k_hash, expected_size_bytes, cancelled_aich_root, job_id DESC)
     WHERE outcome = 'cancelled';
 
 CREATE TABLE file_names (

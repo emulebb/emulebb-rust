@@ -11,8 +11,20 @@ use crate::{
     store::decode_fixed_hex,
 };
 
-// WHY: known-size claims use two index seeks (exact and unsized) so mismatched
-// attempts cannot hide an older compatible cancellation or force a history scan.
+// Each branch seeks one exact index prefix before comparing attempt IDs.
+// Neither long incompatible histories nor timestamp order affect the result.
+macro_rules! cancellation_head {
+    ($index:literal, $constraints:literal) => {
+        concat!(
+            "coalesce((SELECT job_id FROM download_job_outcomes INDEXED BY ",
+            $index,
+            " WHERE ed2k_hash=input.hash AND outcome='cancelled' ",
+            $constraints,
+            " ORDER BY job_id DESC LIMIT 1),0)"
+        )
+    };
+}
+
 const LOCAL_EVIDENCE_SQL: &str = concat!(
     "SELECT EXISTS(SELECT 1 FROM library_files WHERE known_file_id=k.id),
         EXISTS(SELECT 1 FROM local_file_instances i INDEXED BY local_file_instances_content_idx
@@ -32,17 +44,50 @@ const LOCAL_EVIDENCE_SQL: &str = concat!(
         cancellation.job_id,cancellation.outcome_at_s
      FROM (SELECT ?1 AS hash) input
      LEFT JOIN known_files k ON k.ed2k_hash=input.hash
-     LEFT JOIN download_job_outcomes cancellation ON cancellation.job_id=CASE
-         WHEN ?2 IS NULL THEN (SELECT job_id FROM download_job_outcomes
-             WHERE ed2k_hash=input.hash AND outcome='cancelled' ORDER BY job_id DESC LIMIT 1)
-         ELSE nullif(max(
-             coalesce((SELECT job_id FROM download_job_outcomes
-                 WHERE ed2k_hash=input.hash AND outcome='cancelled' AND expected_size_bytes=?2
-                 ORDER BY job_id DESC LIMIT 1),0),
-             coalesce((SELECT job_id FROM download_job_outcomes
-                 WHERE ed2k_hash=input.hash AND outcome='cancelled' AND expected_size_bytes IS NULL
-                 ORDER BY job_id DESC LIMIT 1),0)),0)
-         END"
+     LEFT JOIN download_job_outcomes cancellation ON cancellation.job_id=nullif(CASE
+         WHEN ?2 IS NULL AND ?3 IS NULL THEN ",
+    cancellation_head!("download_job_outcomes_latest_idx", ""),
+    " WHEN ?3 IS NULL THEN max(",
+    cancellation_head!(
+        "download_job_outcomes_cancelled_size_idx",
+        "AND expected_size_bytes=?2"
+    ),
+    ",",
+    cancellation_head!(
+        "download_job_outcomes_cancelled_size_idx",
+        "AND expected_size_bytes IS NULL"
+    ),
+    ") WHEN ?2 IS NULL THEN max(",
+    cancellation_head!(
+        "download_job_outcomes_cancelled_aich_idx",
+        "AND cancelled_aich_root=?3"
+    ),
+    ",",
+    cancellation_head!(
+        "download_job_outcomes_cancelled_aich_idx",
+        "AND cancelled_aich_root IS NULL"
+    ),
+    ") ELSE max(",
+    cancellation_head!(
+        "download_job_outcomes_cancelled_size_aich_idx",
+        "AND expected_size_bytes=?2 AND cancelled_aich_root=?3"
+    ),
+    ",",
+    cancellation_head!(
+        "download_job_outcomes_cancelled_size_aich_idx",
+        "AND expected_size_bytes=?2 AND cancelled_aich_root IS NULL"
+    ),
+    ",",
+    cancellation_head!(
+        "download_job_outcomes_cancelled_size_aich_idx",
+        "AND expected_size_bytes IS NULL AND cancelled_aich_root=?3"
+    ),
+    ",",
+    cancellation_head!(
+        "download_job_outcomes_cancelled_size_aich_idx",
+        "AND expected_size_bytes IS NULL AND cancelled_aich_root IS NULL"
+    ),
+    ") END,0)"
 );
 
 pub(super) fn attach(conn: &Connection, results: &mut [MetadataSearchResultHeader]) -> Result<()> {
@@ -103,20 +148,36 @@ mod tests {
             "WITH RECURSIVE files(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM files WHERE n<100000)
              INSERT INTO known_files(id,ed2k_hash,size_bytes,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
              SELECT n,CAST(printf('%016d',n) AS BLOB),32,'sample.bin',0,0,0 FROM files;
-             INSERT INTO download_job_outcomes SELECT id,ed2k_hash,32,'cancelled',id FROM known_files;
-             INSERT INTO download_job_outcomes SELECT 100000+id,ed2k_hash,32,'completed',id FROM known_files;
+             INSERT INTO download_job_outcomes(job_id,ed2k_hash,expected_size_bytes,outcome,outcome_at_s)
+             SELECT id,ed2k_hash,32,'completed',id FROM known_files;
+             INSERT INTO download_job_outcomes(job_id,ed2k_hash,expected_size_bytes,outcome,outcome_at_s,cancelled_aich_root)
+             VALUES(100001,x'30303030303030303030303939393939',32,'cancelled',1,zeroblob(20));
+             WITH RECURSIVE attempts(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM attempts WHERE n<10000)
+             INSERT INTO download_job_outcomes(job_id,ed2k_hash,expected_size_bytes,outcome,outcome_at_s,cancelled_aich_root)
+             SELECT 100001+n,x'30303030303030303030303939393939',32,'cancelled',2,
+                 x'0101010101010101010101010101010101010101' FROM attempts
+             UNION ALL SELECT 110001+n,x'30303030303030303030303939393939',64,'cancelled',3,
+                 zeroblob(20) FROM attempts;
              ANALYZE;",
         ).unwrap();
         let hash = b"0000000000099999";
-        let mut query = conn.prepare(LOCAL_EVIDENCE_SQL).unwrap();
-        let (completed, cancelled): (i64, i64) = query
-            .query_row(params![hash.as_slice(), 32, None::<&[u8]>], |row| {
-                Ok((row.get(4)?, row.get(5)?))
-            })
-            .unwrap();
-        assert_eq!((completed, cancelled), (99_999, 99_999));
-        assert_eq!(query.get_status(StatementStatus::FullscanStep), 0);
-        assert_eq!(query.get_status(StatementStatus::Sort), 0);
-        assert!(query.get_status(StatementStatus::VmStep) < 400);
+        let root = [0_u8; 20];
+        for (size, aich, expected) in [
+            (None, None, 120_001),
+            (Some(32), None, 110_001),
+            (None, Some(root.as_slice()), 120_001),
+            (Some(32), Some(root.as_slice()), 100_001),
+        ] {
+            let mut query = conn.prepare(LOCAL_EVIDENCE_SQL).unwrap();
+            let result: (i64, i64) = query
+                .query_row(params![hash.as_slice(), size, aich], |row| {
+                    Ok((row.get(4)?, row.get(5)?))
+                })
+                .unwrap();
+            assert_eq!(result, (99_999, expected));
+            assert_eq!(query.get_status(StatementStatus::FullscanStep), 0);
+            assert_eq!(query.get_status(StatementStatus::Sort), 0);
+            assert!(query.get_status(StatementStatus::VmStep) < 400);
+        }
     }
 }

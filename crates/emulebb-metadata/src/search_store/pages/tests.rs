@@ -136,7 +136,8 @@ fn job_and_cancellation_evidence_respect_claim_size_and_job_order() {
         .unwrap();
         assert!(
             conn.execute(
-                "INSERT INTO download_job_outcomes VALUES(NULL,zeroblob(16),NULL,'cancelled',0)",
+                "INSERT INTO download_job_outcomes(job_id,ed2k_hash,outcome,outcome_at_s)
+                 VALUES(NULL,zeroblob(16),'cancelled',0)",
                 []
             )
             .is_err()
@@ -156,6 +157,127 @@ fn job_and_cancellation_evidence_respect_claim_size_and_job_order() {
     assert_eq!(large.last_cancellation, Some((newer, 1)));
     assert_eq!(large.download_id, None);
     assert_eq!(read(unknown).last_cancellation, Some((newer, 1)));
+}
+
+#[test]
+fn cancellation_aich_compatibility_survives_job_retirement_and_reopen() {
+    use crate::{
+        DownloadAdmissionEvidence, DownloadAichClaim, DownloadAvailabilityAdmission,
+        LocalContentAvailability,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path().join("search.sqlite");
+    let store = MetadataStore::open(&path).unwrap();
+    let root_epoch = AtomicU64::new(0);
+    let root_a = [0x12; 20];
+    let root_b = [0x34; 20];
+    let cancel = |size, root: Option<[u8; 20]>| {
+        let job_id = store
+            .admit_available_download_job(
+                &crate::DownloadJobRequest {
+                    file_hash: "42".repeat(16),
+                    display_name: "sample.bin".into(),
+                    expected_size_bytes: size,
+                    category_id: None,
+                    intent: crate::DownloadIntent::Stopped,
+                    piece_size: 1024,
+                },
+                DownloadAvailabilityAdmission {
+                    cut: &store.capture_download_availability().unwrap(),
+                    availability: LocalContentAvailability::ConfirmedAbsent,
+                    redownload: false,
+                    evidence: &DownloadAdmissionEvidence {
+                        aich_claim: root.map(DownloadAichClaim::OperatorLink),
+                        ..Default::default()
+                    },
+                    root_epoch: (&root_epoch, 0),
+                },
+            )
+            .unwrap()
+            .job
+            .token
+            .job_id;
+        assert!(store.remove_download_job(job_id).unwrap());
+        let cleanup = store
+            .removed_download_cleanup_snapshot(job_id)
+            .unwrap()
+            .unwrap();
+        assert!(store.finalize_transfer_retirement(job_id).unwrap());
+        assert!(store.finalize_removed_download_job(cleanup.token).unwrap());
+        assert!(store.download_job(job_id).unwrap().is_none());
+        job_id
+    };
+    let exact_a = cancel(Some(32), Some(root_a));
+    let exact_b = cancel(Some(32), Some(root_b));
+    let other_size_a = cancel(Some(64), Some(root_a));
+    let unknown = cancel(None, None);
+    let newest_b = cancel(Some(64), Some(root_b));
+
+    let searches = [
+        (Some(32), Some(root_a), unknown),
+        (Some(32), Some(root_b), unknown),
+        (Some(32), None, unknown),
+        (Some(64), Some(root_a), unknown),
+        (Some(64), Some(root_b), newest_b),
+        (None, Some(root_a), unknown),
+        (None, Some(root_b), newest_b),
+        (None, None, newest_b),
+    ]
+    .map(|(size, root, expected)| {
+        let session = store.create_search(&sample_search()).unwrap();
+        let mut evidence = event(size, "sample.bin");
+        evidence.metadata.aich_root = root;
+        let mut presentation = fields();
+        presentation.aich_hash = root.map_or_else(String::new, |root| {
+            data_encoding::BASE32_NOPAD.encode(&root)
+        });
+        let claim = store
+            .ingest_search_observations(
+                &[evidence],
+                &MetadataSearchProjection {
+                    session_id: session,
+                    fields: vec![presentation],
+                    name_votes: vec![name_vote("sample.bin")],
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .claim_id;
+        (session, claim, expected)
+    });
+    drop(store);
+
+    let reopened = MetadataStore::open(path).unwrap();
+    for (session, claim, expected) in searches {
+        let result = reopened
+            .search_result_header(session, claim)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.local.download_id, None);
+        assert_eq!(
+            result.local.last_cancellation.map(|(job_id, _)| job_id),
+            Some(expected)
+        );
+    }
+    let conn = reopened.connection().unwrap();
+    for (id, root) in [
+        (exact_a, Some(root_a)),
+        (exact_b, Some(root_b)),
+        (other_size_a, Some(root_a)),
+        (unknown, None),
+        (newest_b, Some(root_b)),
+    ] {
+        let stored: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT cancelled_aich_root FROM download_job_outcomes WHERE job_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.as_deref(), root.as_ref().map(<[u8; 20]>::as_slice));
+    }
 }
 
 #[test]

@@ -2013,8 +2013,8 @@ pub(crate) fn request_job_removal(
         // WHY: history must commit with removal before cleanup can delete
         // the job. A later output-delete request keeps the original receipt.
         conn.execute(
-            "INSERT INTO download_job_outcomes(job_id,ed2k_hash,expected_size_bytes,outcome,outcome_at_s)
-             SELECT j.id,k.ed2k_hash,j.expected_size_bytes,'cancelled',j.removed_at_s
+            "INSERT INTO download_job_outcomes(job_id,ed2k_hash,expected_size_bytes,outcome,outcome_at_s,cancelled_aich_root)
+             SELECT j.id,k.ed2k_hash,j.expected_size_bytes,'cancelled',j.removed_at_s,j.aich_root
              FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
              WHERE j.id=?1 AND j.delivery_state='pending'
              ON CONFLICT(job_id) DO NOTHING",

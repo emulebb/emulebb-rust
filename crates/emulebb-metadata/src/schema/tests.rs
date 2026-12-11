@@ -266,7 +266,8 @@ fn executable_download_sizes_follow_the_ed2k_limit() {
          VALUES (1,1,'sample',1,0,'pending',0,0);",
     ).unwrap();
     let job = "UPDATE download_jobs SET expected_size_bytes=?1 WHERE id=1";
-    let outcome = "INSERT INTO download_job_outcomes VALUES (?2,zeroblob(16),?1,'cancelled',0)";
+    let outcome = "INSERT INTO download_job_outcomes(job_id,ed2k_hash,expected_size_bytes,outcome,outcome_at_s)
+        VALUES (?2,zeroblob(16),?1,'cancelled',0)";
     let recovery = "INSERT INTO aich_recovery_sets VALUES (zeroblob(20),?1)";
     let max = i64::try_from(crate::ED2K_MAX_FILE_SIZE).unwrap();
     for size in [0, max + 1] {

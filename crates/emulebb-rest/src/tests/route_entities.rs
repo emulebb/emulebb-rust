@@ -771,8 +771,8 @@ async fn search_result_download_checks_aich_without_persisting_search_root() {
         } else {
             assert_eq!(reply["data"]["id"], existing["data"]["id"]);
         }
-        let (status, result) =
-            request(&app, "GET", path.strip_suffix("/download").unwrap(), None).await;
+        let result_path = path.strip_suffix("/download").unwrap();
+        let (status, result) = request(&app, "GET", result_path, None).await;
         assert_eq!(status, StatusCode::OK, "{result}");
         assert_eq!(
             result["data"]["local"].get("downloadId"),
@@ -782,6 +782,27 @@ async fn search_result_download_checks_aich_without_persisting_search_root() {
                 &existing["data"]["id"]
             })
         );
+        let (status, removed) = request(
+            &app,
+            "POST",
+            "/api/v1/downloads/remove",
+            Some(json!({"ids":[existing["data"]["id"]],"deleteData":false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::MULTI_STATUS, "{removed}");
+        let (status, result) = request(&app, "GET", result_path, None).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let local = &result["data"]["local"];
+        assert_eq!(local["downloadId"], Value::Null);
+        if expected_status == StatusCode::CONFLICT {
+            assert_eq!(local["lastCancellation"], Value::Null);
+        } else {
+            assert_eq!(
+                local["lastCancellation"]["downloadId"],
+                existing["data"]["id"]
+            );
+            assert!(local["lastCancellation"]["cancelledAt"].as_i64().unwrap() > 0);
+        }
     }
 
     let (status, reply) = request(
