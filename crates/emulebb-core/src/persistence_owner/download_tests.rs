@@ -757,15 +757,31 @@ async fn content_bootstrap_bounds_pages_and_replays_overlapping_changes() {
 
 #[tokio::test]
 async fn batch_keeps_request_order_and_continues_after_item_failure() {
-    let (core, owner) = setup();
-    let category = core
-        .metadata_store
-        .create_category("Media", None, None, "", &core.transfer_root)
+    let root = crate::unique_runtime_dir("download-start-batch-error");
+    let database = root.join("metadata.sqlite");
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::open(&database).unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap();
+    let owner = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
         .unwrap();
-    // Deliberately omit cache publication to inject a start-selection failure.
-    let failing = job(&core, 3, Some(category.id));
+    let failing = job(&core, 3, None);
     let succeeding = job(&core, 4, None);
+    core.metadata_store.stop_download_job(failing).unwrap();
     core.metadata_store.stop_download_job(succeeding).unwrap();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_batch_start BEFORE UPDATE OF intent ON download_jobs
+             WHEN old.id={} AND new.intent='started'
+             BEGIN SELECT RAISE(ABORT, 'injected start failure'); END;",
+            failing.job_id,
+        ))
+        .unwrap();
     let absent = JobId::new(900).unwrap();
     let batch = core
         .control_downloads(
@@ -788,6 +804,14 @@ async fn batch_keeps_request_order_and_continues_after_item_failure() {
     );
     assert_eq!(batch.results()[1].outcome, Ok(DownloadChange::NotFound));
     assert_eq!(batch.results()[2].outcome, Ok(DownloadChange::Changed));
+    assert_eq!(
+        core.metadata_store
+            .download_job(failing.job_id)
+            .unwrap()
+            .unwrap()
+            .intent,
+        DownloadIntent::Stopped
+    );
     assert_eq!(
         core.metadata_store
             .download_job(succeeding.job_id)
