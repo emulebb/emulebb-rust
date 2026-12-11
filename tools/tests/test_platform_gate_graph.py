@@ -31,7 +31,7 @@ class TestPlatformGraph(unittest.TestCase):
         job = jobs("release-fedora.yml")["installed-rpm"]
         self.assertEqual(release["jobs"]["optional-fedora"]["with"], {
             "version": "${{ needs.prepare.outputs.release_version }}",
-            "channel": "${{ inputs.channel || 'candidate' }}",
+            "channel": "${{ needs.prepare.outputs.channel }}",
             "source_sha": "${{ needs.prepare.outputs.source_sha }}",
             "allow_failure": True,
         })
@@ -106,7 +106,7 @@ class TestPlatformGraph(unittest.TestCase):
             "android-apk-package", "android-apk-admission", "android-apk-qualification",
         })
         self.assertNotIn("needs.optional-fedora.result", release["assemble-candidate"]["if"])
-        self.assertIn("inputs.channel == 'nightly' && inputs.publish", release["optional-fedora"]["if"])
+        self.assertIn("needs.prepare.outputs.distributions == 'true'", release["optional-fedora"]["if"])
         optional = release["optional-distributions"]
         self.assertEqual(optional["needs"], ["prepare", "assemble-candidate"])
         self.assertEqual(optional["permissions"], {"actions": "read", "contents": "read"})
@@ -134,7 +134,7 @@ class TestPlatformGraph(unittest.TestCase):
                 self.assertNotIn(f"needs.{name}.result", seal["if"])
             self.assertEqual(job["uses"].rpartition("@")[2], job["with"]["builder_ref"])
             self.assertEqual(
-                {k: v for k, v in job["with"].items() if k not in {"builder_ref", "harness_ref", "distribution"}},
+                {k: v for k, v in job["with"].items() if k not in {"builder_ref", "distribution"}},
                 {k: v for k, v in optional["with"].items() if k != "builder_ref"},
             )
         self.assertEqual(release["optional-compose"]["with"]["distribution"], "compose")
@@ -147,7 +147,7 @@ class TestPlatformGraph(unittest.TestCase):
             self.assertTrue(download["with"]["merge-multiple"])
             self.assertTrue(download["with"]["path"].endswith("/qualified-distributions"))
             self.assertNotIn("continue-on-error", download)
-        self.assertIn("inputs.channel == 'nightly' && needs.seal-distributions.result == 'success'",
+        self.assertIn("needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success'",
                       release["publish-image"]["if"])
         self.assertEqual(set(release["image-candidate"]["needs"]), {"prepare", "native-package", "musl-package"})
         self.assertEqual(release["native-package-smoke"]["needs"], ["prepare", "native-package"])

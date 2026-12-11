@@ -36,13 +36,15 @@ class ReleasePreflightTests(unittest.TestCase):
             patch.object(sys, "stdout", new_callable=StringIO) as output,
             patch.object(PREFLIGHT, "checked_checkout", side_effect=lambda path, sha, label: path) as checkout,
             patch.object(PREFLIGHT, "check_apk_schema", return_value="emulebb.android.apk-package/1") as apk,
-            patch.object(PREFLIGHT, "check_android_shell_schema", return_value="emulebb.android.native-package/1"),
+            patch.object(PREFLIGHT, "check_android_shell_schema", return_value="emulebb.android.native-package/1") as shell,
             patch.object(PREFLIGHT, "check_openapi_digest", return_value=(Path("openapi.yaml"), "a" * 64)),
             patch.object(PREFLIGHT, "check_openapi_routes"),
             patch.object(PREFLIGHT, "check_apk_peer_profile") as seed_peer,
-            patch.object(PREFLIGHT, "check_prepared_builder", return_value={"cryptographicallyVerified": True}),
+            patch.object(PREFLIGHT, "check_prepared_builder", return_value={"cryptographicallyVerified": True}) as native,
         ):
             PREFLIGHT.main()
+            shell.assert_called_once_with(builder, validator)
+        native.assert_called_once_with(builder, "1" * 40, "pinned-image")
 
         checkout.assert_any_call(apk_builder, "4" * 40, label="Signed APK Builder")
         checkout.assert_any_call(validator, "6" * 40, label="Package release validator")

@@ -164,6 +164,7 @@ def main() -> None:
     parser.add_argument("--apk-harness-sha", required=True)
     parser.add_argument("--validator-repo", type=Path, required=True)
     parser.add_argument("--validator-sha", required=True)
+    parser.add_argument("--channel", choices=("beta", "candidate", "nightly", "stable"), default="candidate")
     args = parser.parse_args()
     source = checked_checkout(ROOT, args.source_sha, label="Release preflight control")
     builder = checked_checkout(args.builder_repo, args.builder_sha, label="Prepared image Builder")
@@ -174,7 +175,8 @@ def main() -> None:
     validator = checked_checkout(args.validator_repo, args.validator_sha, label="Package release validator")
     apk_schema = check_apk_schema(builder, producer=(apk_builder, args.apk_builder_sha),
                                  harness=(apk_harness, args.apk_harness_sha), validator=(validator, args.validator_sha))
-    shell_schema = check_android_shell_schema(builder, validator)
+    shell_builder, shell_sha = (apk_builder, args.apk_builder_sha) if args.channel == "stable" else (builder, args.builder_sha)
+    shell_schema = check_android_shell_schema(shell_builder, validator)
     contract, openapi_sha256 = check_openapi_digest(source, tooling)
     check_openapi_routes(source, harness, contract)
     check_apk_peer_profile(source, apk_harness, contract)
@@ -184,6 +186,7 @@ def main() -> None:
         "openapiSha256": openapi_sha256,
         "apkSchema": apk_schema, "apkBuilderSha": args.apk_builder_sha, "apkHarnessSha": args.apk_harness_sha,
         "androidShellSchema": shell_schema,
+        "androidShellBuilderSha": shell_sha,
         "apkPeerProfileSeed": "passed",
         "validatorSha": args.validator_sha,
         "preparedImage": args.prepared_image, "preparedImageAttestation": attestation,

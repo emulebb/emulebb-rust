@@ -653,6 +653,18 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertIn("[Build and qualification logs]", rendered)
         self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
 
+    def test_stable_download_page_links_import_and_recovery_guides(self) -> None:
+        data = self.inventory(("windows-x64.zip", "android-universal.apk"))
+        data["channel"] = "stable"
+        data["apkUniversalApi28"] = True
+        windows = f"emulebb-rust-v{self.version}-windows-x64.zip"
+        rendered = PUBLISH.release_download_guidance(data, {"windows-x64": (windows,)}, "candidate-manifest.json")
+        downloads = rendered.index("### Quick downloads")
+        self.assertLess(rendered.index("[Import your eMule library]"), downloads)
+        self.assertLess(rendered.index("[Upgrade and recovery]"), downloads)
+        self.assertIn("| Windows x64 | [ZIP]", rendered)
+        self.assertIn("| Android 9+ · ARMv7, ARM64 and x86_64 | [Signed universal APK]", rendered)
+
     def test_nightly_android_api28_and_optional_download_labels_describe_qualified_targets(self) -> None:
         data = self.inventory(("android-universal.apk", "scoop.json", "nas-compose.zip"))
         data.update(channel="nightly", apkUniversalApi28=True, optionalDistributions={"scoop": {}, "nas": {}})

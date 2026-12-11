@@ -41,14 +41,14 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
         errors = POLICY.check_release_android_packages(yaml.safe_dump(workflow))
         self.assertTrue(any("API 28 release job android-apk-package" in error for error in errors))
 
-    def test_each_failed_prerequisite_remains_blocking_and_nightly_skip_is_not_success(self):
+    def test_each_failed_prerequisite_remains_blocking_when_android_is_required(self):
         # Mutate the actual workflow condition, rather than simulate an Actions runner.
         condition = self.jobs["assemble-candidate"]["if"]
         mutations = [condition.replace(f"needs.{job}.result == 'success'", "true", 1)
                      for job in ("prepare", "native-package-smoke", "musl-package",
                                  "image-native-validation", "android-package", "android-apk-package",
                                  "android-apk-admission", "android-apk-qualification")]
-        mutations.extend((condition.replace("inputs.channel != 'nightly' && ", ""),
+        mutations.extend((condition.replace("needs.prepare.outputs.android == 'false' && ", ""),
                           condition.replace("!cancelled()", "always()"),
                           condition.replace("'skipped'", "'failure'")))
         for mutated in mutations:
@@ -72,7 +72,7 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
                     admission["steps"][-2]["with"]["run-id"] = 321
                 elif fault == "peer-check-removed":
                     admission["steps"][-1]["run"] = admission["steps"][-1]["run"].replace(
-                        '--peer-payload "$PEER_PAYLOAD" --peer-builder-sha "$EMULEBB_BUILD_REF"', "")
+                        '--peer-payload "$PEER_PAYLOAD" --peer-builder-sha "$PEER_BUILD_REF"', "")
                 elif fault == "wrong-harness":
                     admission["steps"][1]["with"]["ref"] = "${{ env.EMULEBB_BUILD_TESTS_REF }}"
                 elif fault == "wrong-archive":
@@ -231,7 +231,9 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(any(step.get("run") == "npm install --global npm@11.20.0" for step in steps))
         checkout = {step["with"]["repository"]: step["with"]["ref"] for step in steps
                     if "repository" in step.get("with", {})}
-        self.assertEqual(checkout["emulebb/emulebb-build"], "${{ env.EMULEBB_BUILD_REF }}")
+        self.assertEqual(checkout["emulebb/emulebb-build"],
+                         "${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.apk_build_ref "
+                         "|| env.EMULEBB_BUILD_REF }}")
         self.assertEqual(checkout["emulebb/emulebb-tooling"], "${{ env.EMULEBB_TOOLING_REF }}")
         self.assertEqual(checkout["emulebb/emulebb-miniupnp"], "${{ env.MINIUPNP_REF }}")
         self.assertEqual(checkout["emulebb/emulebb-libpcpnatpmp"], "${{ env.PCPNATPMP_REF }}")

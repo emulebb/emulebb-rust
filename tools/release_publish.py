@@ -236,7 +236,7 @@ def resolve_workflow_release(
         "channel": channel,
         "publish": str(publish).lower(),
         "android": str(channel in {"stable", "nightly"}).lower(),
-        "distributions": str(channel == "stable" or rehearse_distributions or (channel == "nightly" and publish)).lower(),
+        "distributions": str(channel == "stable" or (channel == "nightly" and (publish or rehearse_distributions))).lower(),
     }
 
 
@@ -353,11 +353,14 @@ def candidate_owner(args: argparse.Namespace):
 
 def candidate_context(args: argparse.Namespace, owner):
     apk = {}
-    if args.apk_universal_api28 not in {"true", "false"} or (args.apk_universal_api28 == "true" and args.channel != "nightly"):
-        raise RuntimeError("API 28 APK candidate mode requires a Nightly release")
-    if args.channel == "nightly":
+    android = args.channel in {"nightly", "stable"}
+    if args.apk_universal_api28 not in {"true", "false"} or (args.apk_universal_api28 == "true" and not android):
+        raise RuntimeError("API 28 APK candidate mode requires a Nightly or stable release")
+    if args.channel == "stable" and args.apk_universal_api28 != "true":
+        raise RuntimeError("Stable APK validation requires the signed universal APK")
+    if android:
         if not all((args.apk_build_ref, args.apk_harness_ref, args.apk_signer_sha256, args.apk_harness_repo, args.apk_version_code)):
-            raise RuntimeError("Nightly APK validation requires explicit source, signer, version code and Harness authorities")
+            raise RuntimeError(f"{args.channel.capitalize()} APK validation requires explicit source, signer, version code and Harness authorities")
         harness = checked_checkout(args.apk_harness_repo, args.apk_harness_ref, label="APK Harness")
         apk = {"apk_sources": owner.ApkSourceContext(args.apk_build_ref, args.apk_harness_ref),
                "apk_signer_sha256": args.apk_signer_sha256, "apk_harness_root": harness,
@@ -394,7 +397,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     stem = f"emulebb-rust-v{version}-"
     names = {artifact["name"] for artifact in data["artifacts"]}
     local = local_asset_urls is not None
-    nightly = not local and data.get("channel") == "nightly"
+    public_release = not local and data.get("channel") in {"nightly", "stable"}
     docs = "https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/"
     if local:
         if (data.get("origin") != "local-development" or "workflow" not in data or data["workflow"] is not None
@@ -409,7 +412,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         target = local_asset_urls[name] if local else f"{base}/{quote(name, safe='')}"
         return f"[{label or name.removeprefix(stem)}]({target})"
 
-    native_heading = "Quick downloads" if nightly else "Native packages"
+    native_heading = "Quick downloads" if public_release else "Native packages"
     groups = {native_heading: [], "Portable Linux musl": []}
     quick_labels = {".zip": "ZIP", ".deb": "DEB (Debian/Ubuntu)", ".appimage": "AppImage", ".dmg": "DMG"}
     platforms = {"windows-x64": "Windows x64", "windows-arm64": "Windows ARM64",
@@ -422,14 +425,14 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         if present:
             heading = "Portable Linux musl" if platform.endswith("-musl") else native_heading
             downloads = (link(name, quick_labels.get(Path(name).suffix.lower(), ""))
-                         if nightly and heading == native_heading else link(name) for name in present)
+                         if public_release and heading == native_heading else link(name) for name in present)
             groups[heading].append((platforms.get(platform, platform), " · ".join(downloads)))
             payloads.update(present)
     # WHY: Builder has already validated the candidate manifest and package
     # proofs. Render its verified public filenames independently of evidence keys.
     apk = stem + "android-universal.apk"
     if apk in names:
-        apk_heading = native_heading if nightly else "Android application"
+        apk_heading = native_heading if public_release else "Android application"
         apk_platform = ("Android 9+ · ARMv7, ARM64 and x86_64" if data.get("apkUniversalApi28") is True
                         else "Android 12+ · ARM64 and x86_64")
         groups.setdefault(apk_heading, []).append((apk_platform, link(apk, "Signed universal APK")))
@@ -479,9 +482,12 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     lines = ["<!-- emulebb-release-downloads:start -->", "## Downloads", ""]
     if local:
         lines.extend(("Unpublished release candidate.", ""))
-    if nightly:
+    if public_release:
         links = [f"[First launch]({docs}GUIDE-GETTING-STARTED/)",
                  f"[Platform and installation guide]({docs}GUIDE-DOWNLOADS-PLATFORMS/)"]
+        if data.get("channel") == "stable":
+            links.extend((f"[Import your eMule library]({docs}GUIDE-PROFILE-IMPORT/)",
+                          f"[Upgrade and recovery]({docs}GUIDE-GETTING-STARTED/#shutdown-updates-and-rollback)"))
         for heading, title, anchor in (
             ("Portable Linux musl", "Portable Linux archives", "portable-linux-musl"),
             ("Android native shell archives", "Android shell archives", "android-native-shell-archives"),
@@ -512,7 +518,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             lines.extend(("| Platform | Download |", "|---|---|"))
             lines.extend(f"| {platform} | {downloads} |" for platform, downloads in rows)
             lines.append("")
-            if nightly and heading == native_heading and apk in names:
+            if public_release and heading == native_heading and apk in names:
                 if data.get("apkUniversalApi28") is True:
                     lines.append("Use the same APK on phones, Android TV, and compatible Fire TV devices. See "
                                  f"[NVIDIA SHIELD and Fire TV model compatibility]({docs}GUIDE-DOWNLOADS-PLATFORMS/#android-9-and-tv).")
@@ -538,7 +544,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             label = {"debian": "Debian 13 (default)", "ubuntu": "Ubuntu", "alpine": "Alpine"}[variant]
             lines.append(f"| {label} | {', '.join(sorted(image['platforms']))} | {reference} |")
         lines.append("")
-    if nightly:
+    if public_release:
         build_run = f"https://github.com/{repository}/actions/runs/{workflow['runId']}#artifacts"
         lines.extend((
             f"[Build and qualification logs]({build_run})", "",

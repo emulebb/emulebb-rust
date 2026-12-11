@@ -19,6 +19,10 @@ on:
         description: "Qualify optional distributions on this unpublished run"
         type: boolean
         default: false
+      stable_rehearsal:
+        description: "Qualify the full stable package inventory without publication"
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       platform_profile:
@@ -97,18 +101,18 @@ permissions:
 
 env:
   RELEASE_PLATFORM_PROFILE: ${{ inputs.platform_profile || 'full' }}
-  RELEASE_CHANNEL: ${{ inputs.channel || (startsWith(github.ref, 'refs/tags/rust-v') && 'beta') || 'candidate' }}
-  EMULEBB_APK_UNIVERSAL_API28: ${{ inputs.channel == 'nightly' && 'true' || 'false' }}
+  RELEASE_CHANNEL: ${{ inputs.channel || (inputs.stable_rehearsal && 'stable') || (github.ref_type == 'tag' && (contains(github.ref_name, '-beta.') && 'beta' || 'stable')) || 'candidate' }}
+  EMULEBB_APK_UNIVERSAL_API28: ${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || (github.ref_type == 'tag' && !contains(github.ref_name, '-beta.'))) && 'true' || 'false' }}
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
-  EMULEBB_BUILD_TESTS_REF: d48af152e7f3caa744ccb157a5c2c7ba48060c96
+  EMULEBB_BUILD_TESTS_REF: 1eaf081100da61fe6b3c33b528ce2f83d912ae12
   EMULEBB_TOOLING_REF: 6079d84ec5298f16f4c97ee1f56a214427b10637
   # OCI production and native proof assembly share their own immutable Builder.
-  EMULEBB_OCI_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
-  EMULEBB_RELEASE_VALIDATOR_REF: 5ca13d3d0a0335d78f12b9347c17d87670f18030
-  EMULEBB_APK_BUILD_REF: 0c353498dabb1603f1b40505fcc8f75031b0f979
-  EMULEBB_APK_BUILD_TESTS_REF: 477b50bafb32b4f405826792f4497bd65d3ea057
+  EMULEBB_OCI_BUILD_REF: be037eb45f255437c992c82233b0fb336b92c423
+  EMULEBB_RELEASE_VALIDATOR_REF: be037eb45f255437c992c82233b0fb336b92c423
+  EMULEBB_APK_BUILD_REF: be037eb45f255437c992c82233b0fb336b92c423
+  EMULEBB_APK_BUILD_TESTS_REF: 1eaf081100da61fe6b3c33b528ce2f83d912ae12
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
@@ -130,6 +134,7 @@ jobs:
       apk_version_code: ${{ steps.android-code.outputs.apk_version_code }}
       apk_build_ref: ${{ steps.apk-authority.outputs.build_ref }}
       apk_harness_ref: ${{ steps.apk-authority.outputs.harness_ref }}
+      harness_ref: ${{ env.EMULEBB_BUILD_TESTS_REF }}
     steps:
       - name: Scope API 28 APK qualification to unpublished manual Nightly runs
         if: ${{ inputs.android_api28_candidate }}
@@ -197,11 +202,13 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.release_version }}
           REQUESTED_PUBLISH: ${{ inputs.publish || false }}
           REHEARSE_DISTRIBUTIONS: ${{ inputs.rehearse_optional_distributions || false }}
+          STABLE_REHEARSAL: ${{ inputs.stable_rehearsal || false }}
         run: >-
           python tools/release_publish.py workflow-identity
           --event-name "$GITHUB_EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --ref-type "$GITHUB_REF_TYPE"
           --requested-channel "$REQUESTED_CHANNEL" --requested-version "$REQUESTED_VERSION"
           --publish "$REQUESTED_PUBLISH" --rehearse-distributions "$REHEARSE_DISTRIBUTIONS"
+          --stable-rehearsal "$STABLE_REHEARSAL"
           --github-output "$GITHUB_OUTPUT" --source-root .ci/candidate
       - name: Bind the platform inventory before any producer runs
         id: profile
@@ -329,10 +336,11 @@ jobs:
           --apk-builder-repo .ci/emulebb-apk-builder --apk-builder-sha "$APK_BUILD_REF"
           --apk-harness-repo .ci/emulebb-apk-harness --apk-harness-sha "$APK_HARNESS_REF"
           --validator-repo .ci/emulebb-release-validator --validator-sha "$EMULEBB_RELEASE_VALIDATOR_REF"
+          --channel "$RELEASE_CHANNEL"
       - name: Verify required checks on the exact source commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_CANDIDATE: ${{ inputs.channel == 'nightly' && github.event_name == 'workflow_dispatch' && !inputs.publish && github.ref_type == 'branch' && github.ref_name != 'main' }}
+          PR_CANDIDATE: ${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal) && github.event_name == 'workflow_dispatch' && needs.prepare.outputs.publish == 'false' && github.ref_type == 'branch' && github.ref_name != 'main' }}
         run: python tools/nightly_release.py verify-source --sha "${{ needs.prepare.outputs.source_sha }}" --platform-profile "${{ needs.prepare.outputs.platform_profile }}" --allow-pr-platform-checks "$PR_CANDIDATE"
 
   native-package:
@@ -566,7 +574,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: 5ca13d3d0a0335d78f12b9347c17d87670f18030
+      EMULEBB_BUILD_REF: be037eb45f255437c992c82233b0fb336b92c423
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -829,7 +837,7 @@ jobs:
 
   android-package:
     name: Android native shell archive (${{ matrix.abi }})
-    if: ${{ inputs.channel == 'nightly' }}
+    if: ${{ needs.prepare.outputs.android == 'true' }}
     needs: [prepare, verify-source]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -854,7 +862,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ env.EMULEBB_BUILD_REF }}
+          ref: ${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.apk_build_ref || env.EMULEBB_BUILD_REF }}
           path: .ci/emulebb-build
           persist-credentials: false
       - name: Checkout pinned release scope
@@ -912,7 +920,7 @@ jobs:
           mkdir -p "$CARGO_TARGET_DIR"
           python -B -m emule_workspace package-rust-android-ci \
             --abi ${{ matrix.abi }} --release-version "$RELEASE_VERSION" \
-            --channel nightly --expected-source-sha "$EXPECTED_SOURCE_SHA"
+            --channel "$RELEASE_CHANNEL" --expected-source-sha "$EXPECTED_SOURCE_SHA"
       - name: Retain native shell payload and compile-only evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -937,7 +945,7 @@ jobs:
 
   android-apk-package:
     name: Signed universal Android application
-    if: ${{ inputs.channel == 'nightly' }}
+    if: ${{ needs.prepare.outputs.android == 'true' }}
     needs: [prepare, verify-source]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -1042,7 +1050,7 @@ jobs:
           unset EMULEBB_ANDROID_KEYSTORE_BASE64
           mkdir -p "$CARGO_TARGET_DIR"
           python -B -m emule_workspace package-rust-android-apk-ci \
-            --release-version "$RELEASE_VERSION" --channel nightly --expected-source-sha "$EXPECTED_SOURCE_SHA" \
+            --release-version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL" --expected-source-sha "$EXPECTED_SOURCE_SHA" \
             --expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256" --version-code "$EMULEBB_ANDROID_VERSION_CODE" \
             --github-output "$GITHUB_OUTPUT" --universal-api28
           printf 'producer_attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -1080,7 +1088,7 @@ jobs:
 
   android-apk-admission:
     name: Admit signed APK and its native peer before emulator fan-out
-    if: ${{ inputs.channel == 'nightly' }}
+    if: ${{ needs.prepare.outputs.android == 'true' }}
     needs: [prepare, android-apk-package, android-package]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1123,12 +1131,13 @@ jobs:
           APK_PRODUCER_ATTEMPT: ${{ needs.android-apk-package.outputs.producer_attempt }}
           APK_BUILD_REF: ${{ needs.prepare.outputs.apk_build_ref }}
           APK_HARNESS_REF: ${{ needs.prepare.outputs.apk_harness_ref }}
+          PEER_BUILD_REF: ${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.apk_build_ref || env.EMULEBB_BUILD_REF }}
           EXPECTED_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
           EMULEBB_ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.apk_version_code }}
         run: >-
           python -B .ci/release-control/tools/check_release_apk.py
-          --payload "$APK_PAYLOAD" --peer-payload "$PEER_PAYLOAD" --peer-builder-sha "$EMULEBB_BUILD_REF"
+          --payload "$APK_PAYLOAD" --peer-payload "$PEER_PAYLOAD" --peer-builder-sha "$PEER_BUILD_REF"
           --harness-repo .ci/emulebb-build-tests
           --harness-sha "$APK_HARNESS_REF" --source-sha "$EXPECTED_SOURCE_SHA"
           --builder-sha "$APK_BUILD_REF" --tooling-sha "$EMULEBB_TOOLING_REF"
@@ -1140,7 +1149,7 @@ jobs:
 
   android-apk-qualification:
     name: Android application runtime (${{ matrix.image }})
-    if: ${{ inputs.channel == 'nightly' }}
+    if: ${{ needs.prepare.outputs.android == 'true' }}
     needs: [prepare, android-apk-package, android-apk-admission, android-package]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -1190,12 +1199,14 @@ jobs:
           APK_BUILD_REF: ${{ needs.prepare.outputs.apk_build_ref }}
           APK_HARNESS_REF: ${{ needs.prepare.outputs.apk_harness_ref }}
           APK_IMAGE: ${{ matrix.image }}
+          PEER_BUILD_REF: ${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.apk_build_ref || env.EMULEBB_BUILD_REF }}
         run: |
           set -euo pipefail
           options=(--universal-api28)
+          if [ "$RELEASE_CHANNEL" = stable ]; then options+=(--channel stable); fi
           case "$APK_IMAGE" in
             apk28|apk29|apk30) ;;
-            *) options+=(--peer-artifacts "$EMULEBB_WORKSPACE_OUTPUT_ROOT/peer-input" --peer-build-ref "$EMULEBB_BUILD_REF" --soak-seconds 60) ;;
+            *) options+=(--peer-artifacts "$EMULEBB_WORKSPACE_OUTPUT_ROOT/peer-input" --peer-build-ref "$PEER_BUILD_REF" --soak-seconds 60) ;;
           esac
           python -B -m emule_workspace qualify-rust-android-apk-ci --image "$APK_IMAGE" \
             --apk-payload "$EMULEBB_WORKSPACE_OUTPUT_ROOT/apk-input" \
@@ -1398,6 +1409,7 @@ jobs:
           --architecture ${{ matrix.architecture }}
           --security-dir "${{ runner.temp }}/emulebb-rust-out/evidence/${{ matrix.variant }}-${{ matrix.architecture }}"
           --control-rust-repo "${{ github.workspace }}"
+          ${{ needs.prepare.outputs.channel == 'stable' && '--expected-channel stable' || '' }}
       - name: Retain bounded native image proof
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1419,7 +1431,7 @@ jobs:
 
   optional-fedora:
     name: Qualify independently installable Fedora RPMs
-    if: ${{ inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish) }}
+    if: ${{ inputs.rehearse_optional_distributions || needs.prepare.outputs.distributions == 'true' }}
     needs: [prepare, native-package]
     uses: ./.github/workflows/release-fedora.yml
     permissions:
@@ -1427,7 +1439,7 @@ jobs:
       actions: read
     with:
       version: ${{ needs.prepare.outputs.release_version }}
-      channel: ${{ inputs.channel || 'candidate' }}
+      channel: ${{ needs.prepare.outputs.channel }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       allow_failure: true
 
@@ -1439,13 +1451,13 @@ jobs:
           needs.musl-package.result == 'success' &&
           needs.image-native-validation.result == 'success' &&
           (needs.android-package.result == 'success' ||
-           (inputs.channel != 'nightly' && needs.android-package.result == 'skipped')) &&
+           (needs.prepare.outputs.android == 'false' && needs.android-package.result == 'skipped')) &&
           (needs.android-apk-package.result == 'success' ||
-           (inputs.channel != 'nightly' && needs.android-apk-package.result == 'skipped')) &&
+           (needs.prepare.outputs.android == 'false' && needs.android-apk-package.result == 'skipped')) &&
           (needs.android-apk-admission.result == 'success' ||
-           (inputs.channel != 'nightly' && needs.android-apk-admission.result == 'skipped')) &&
+           (needs.prepare.outputs.android == 'false' && needs.android-apk-admission.result == 'skipped')) &&
           (needs.android-apk-qualification.result == 'success' ||
-           (inputs.channel != 'nightly' && needs.android-apk-qualification.result == 'skipped')) }}
+           (needs.prepare.outputs.android == 'false' && needs.android-apk-qualification.result == 'skipped')) }}
     needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1478,7 +1490,7 @@ jobs:
           path: emulebb-build
           persist-credentials: false
       - name: Checkout signed APK producer for runtime evidence assembly
-        if: ${{ inputs.channel == 'nightly' }}
+        if: ${{ needs.prepare.outputs.android == 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
@@ -1517,7 +1529,7 @@ jobs:
           persist-credentials: false
       - &candidate-apk-harness
         name: Checkout independently pinned APK evidence reader
-        if: ${{ inputs.channel == 'nightly' }}
+        if: ${{ needs.prepare.outputs.android == 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
@@ -1547,21 +1559,21 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
       - name: Download Android native shell payloads
-        if: ${{ inputs.channel == 'nightly' }}
+        if: ${{ needs.prepare.outputs.android == 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: emulebb-rust-android-developer-payload-*
           merge-multiple: true
           path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
       - name: Download the single signed Android application
-        if: ${{ inputs.channel == 'nightly' }}
+        if: ${{ needs.prepare.outputs.android == 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.android-apk-package.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
       - name: Download ten separate Android runtime proofs
-        if: ${{ inputs.channel == 'nightly' }}
+        if: ${{ needs.prepare.outputs.android == 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: emulebb-rust-android-apk-proof-*
@@ -1615,7 +1627,7 @@ jobs:
           name: emulebb-rust-release-documents
           path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
       - name: Bind ten API proofs to the same signed APK and trusted authorities
-        if: ${{ inputs.channel == 'nightly' }}
+        if: ${{ needs.prepare.outputs.android == 'true' }}
         working-directory: emulebb-apk-build
         env:
           APK_MANIFEST_SHA256: ${{ needs.android-apk-package.outputs.manifest_sha256 }}
@@ -1631,6 +1643,7 @@ jobs:
           --release-version "$RELEASE_VERSION" --apk-build-ref "$EMULEBB_APK_BUILD_REF"
           --apk-harness-ref "$EMULEBB_APK_BUILD_TESTS_REF"
           --evidence-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/apk-evidence" --release-dir "$RELEASE_DIR"
+          ${{ needs.prepare.outputs.channel == 'stable' && '--channel stable' || '' }}
       - name: Verify all payloads and checksum the final public evidence set
         working-directory: emulebb-build
         env:
@@ -1639,6 +1652,7 @@ jobs:
         run: >-
           python -B -m emule_workspace assemble-emulebb-rust-release-ci
           --release-version "$RELEASE_VERSION" --assets-dir "$RELEASE_DIR" --platform-profile "$RELEASE_PLATFORM_PROFILE"
+          ${{ needs.prepare.outputs.channel == 'stable' && '--channel stable' || '' }}
       - name: Verify exact source pins, native proofs and candidate bytes
         id: candidate
         env:
@@ -1656,24 +1670,26 @@ jobs:
         id: retain
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ (inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish)) && 'emulebb-rust-base-candidate' || 'emulebb-rust-release-candidate' }}
+          name: ${{ needs.prepare.outputs.distributions == 'true' && 'emulebb-rust-base-candidate' || 'emulebb-rust-release-candidate' }}
           path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/*
           if-no-files-found: error
           retention-days: 30
 
   optional-distributions:
-    name: Qualify optional packages from the exact base Nightly
+    name: Qualify optional packages from the exact base release
     needs: [prepare, assemble-candidate]
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
-          inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions) }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@5ca13d3d0a0335d78f12b9347c17d87670f18030
+          needs.prepare.outputs.distributions == 'true' }}
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@be037eb45f255437c992c82233b0fb336b92c423
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 5ca13d3d0a0335d78f12b9347c17d87670f18030
+      channel: ${{ needs.prepare.outputs.channel }}
+      harness_ref: ${{ needs.prepare.outputs.harness_ref }}
+      builder_ref: be037eb45f255437c992c82233b0fb336b92c423
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1682,14 +1698,15 @@ jobs:
     name: Qualify NAS Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@8f8f88b7050aec3484874480a78ec87e2de3a9ca
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@be037eb45f255437c992c82233b0fb336b92c423
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
-      harness_ref: d48af152e7f3caa744ccb157a5c2c7ba48060c96
+      channel: ${{ needs.prepare.outputs.channel }}
+      builder_ref: be037eb45f255437c992c82233b0fb336b92c423
+      harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1698,15 +1715,16 @@ jobs:
     name: Qualify direct Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@8f8f88b7050aec3484874480a78ec87e2de3a9ca
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@be037eb45f255437c992c82233b0fb336b92c423
     permissions:
       contents: read
       actions: read
     with:
       distribution: compose
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
-      harness_ref: d48af152e7f3caa744ccb157a5c2c7ba48060c96
+      channel: ${{ needs.prepare.outputs.channel }}
+      builder_ref: be037eb45f255437c992c82233b0fb336b92c423
+      harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1715,15 +1733,16 @@ jobs:
     name: Exercise the controlled Gluetun tunnel on both native CPUs
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@8f8f88b7050aec3484874480a78ec87e2de3a9ca
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@be037eb45f255437c992c82233b0fb336b92c423
     permissions:
       contents: read
       actions: read
     with:
       distribution: gluetun
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
-      harness_ref: d48af152e7f3caa744ccb157a5c2c7ba48060c96
+      channel: ${{ needs.prepare.outputs.channel }}
+      builder_ref: be037eb45f255437c992c82233b0fb336b92c423
+      harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1732,14 +1751,15 @@ jobs:
     name: Qualify Scoop on native Windows x64 and ARM64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@8f8f88b7050aec3484874480a78ec87e2de3a9ca
+    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@be037eb45f255437c992c82233b0fb336b92c423
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_ref: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
-      harness_ref: d48af152e7f3caa744ccb157a5c2c7ba48060c96
+      channel: ${{ needs.prepare.outputs.channel }}
+      builder_ref: be037eb45f255437c992c82233b0fb336b92c423
+      harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1752,7 +1772,7 @@ jobs:
           ((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') ||
            (!inputs.publish && inputs.rehearse_optional_distributions)) &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@5ca13d3d0a0335d78f12b9347c17d87670f18030
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@be037eb45f255437c992c82233b0fb336b92c423
     permissions:
       actions: read
       contents: read
@@ -1760,8 +1780,8 @@ jobs:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
-      builder_sha: 5ca13d3d0a0335d78f12b9347c17d87670f18030
-      harness_sha: d48af152e7f3caa744ccb157a5c2c7ba48060c96
+      builder_sha: be037eb45f255437c992c82233b0fb336b92c423
+      harness_sha: 1eaf081100da61fe6b3c33b528ce2f83d912ae12
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -1772,7 +1792,7 @@ jobs:
            (!inputs.publish && inputs.rehearse_optional_distributions)) &&
           inputs.loongarch_iso_sha256 != '' && inputs.loongarch_checksums_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@5ca13d3d0a0335d78f12b9347c17d87670f18030
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@be037eb45f255437c992c82233b0fb336b92c423
     permissions:
       actions: read
       contents: read
@@ -1780,8 +1800,8 @@ jobs:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
-      builder_sha: 5ca13d3d0a0335d78f12b9347c17d87670f18030
-      harness_sha: d48af152e7f3caa744ccb157a5c2c7ba48060c96
+      builder_sha: be037eb45f255437c992c82233b0fb336b92c423
+      harness_sha: 1eaf081100da61fe6b3c33b528ce2f83d912ae12
       iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ inputs.loongarch_media_run_id }}
@@ -1801,7 +1821,7 @@ jobs:
           (!inputs.require_phase3_ports || needs.windows-x86-guest.result == 'success') &&
           (!(inputs.require_phase3_ports || inputs.rehearse_optional_distributions) || needs.ibm-z-guest.result == 'success') &&
           (!(inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '')) || needs.loongarch-guest.result == 'success') &&
-          (inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish)) }}
+          needs.prepare.outputs.distributions == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -2035,11 +2055,11 @@ jobs:
     name: Publish both verified container variants
     needs: [prepare, image-candidate, assemble-candidate, seal-distributions]
     if: >-
-      ${{ !cancelled() && (github.event_name == 'push' || inputs.publish) &&
+      ${{ !cancelled() && needs.prepare.outputs.publish == 'true' &&
           needs.prepare.result == 'success' && needs.image-candidate.result == 'success' &&
           needs.assemble-candidate.result == 'success' &&
-          ((inputs.channel == 'nightly' && needs.seal-distributions.result == 'success') ||
-           (inputs.channel != 'nightly' && needs.seal-distributions.result == 'skipped')) }}
+          ((needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success') ||
+           (needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:
@@ -2082,7 +2102,7 @@ jobs:
           path: emulebb-build-tests
           persist-credentials: false
       - name: Checkout independently pinned APK evidence reader
-        if: ${{ inputs.channel == 'nightly' }}
+        if: ${{ needs.prepare.outputs.android == 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
@@ -2118,7 +2138,7 @@ jobs:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
           RELEASE_DIR: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ASSEMBLED_CANDIDATE_SHA: ${{ (inputs.channel != 'nightly' && needs.assemble-candidate.outputs.candidate_sha256) || needs.seal-distributions.outputs.candidate_sha256 }}
+          ASSEMBLED_CANDIDATE_SHA: ${{ (needs.prepare.outputs.distributions == 'false' && needs.assemble-candidate.outputs.candidate_sha256) || needs.seal-distributions.outputs.candidate_sha256 }}
         run: >-
           python -B emulebb-rust/tools/release_publish.py publish-images
           --release-dir "$RELEASE_DIR" --archives-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/artifacts"
@@ -2143,7 +2163,7 @@ jobs:
     name: Publish verified native release assets
     needs: [prepare, assemble-candidate, publish-image]
     if: >-
-      ${{ !cancelled() && (github.event_name == 'push' || inputs.publish) &&
+      ${{ !cancelled() && needs.prepare.outputs.publish == 'true' &&
           needs.prepare.result == 'success' && needs.assemble-candidate.result == 'success' &&
           needs.publish-image.result == 'success' }}
     runs-on: ubuntu-24.04
@@ -2177,7 +2197,7 @@ jobs:
           persist-credentials: false
       - *release-producer-checkout
       - name: Checkout independently pinned APK evidence reader
-        if: ${{ inputs.channel == 'nightly' }}
+        if: ${{ needs.prepare.outputs.android == 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
