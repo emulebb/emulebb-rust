@@ -428,6 +428,43 @@ async fn settings_validation_reports_independent_issues_and_preserves_saved_and_
     assert_eq!(core.effective_settings().await.unwrap(), effective);
 }
 
+#[tokio::test]
+async fn settings_rejects_a_blank_bind_interface_and_preserves_the_saved_revision() {
+    let (app, core, _, sql) = atomic_settings_router();
+    let before = saved_settings_row(&sql);
+    let effective = core.effective_settings().await.unwrap();
+    let (status, error) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"1","set":{
+            "network":{"p2p":{"bindInterface":" \t\u{00a0}"}},
+            "security":{"vpnGuard":{"mode":"block"}}
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["code"], "INVALID_ARGUMENT");
+    let issue = &error["error"]["details"]["issues"][0];
+    assert_eq!(issue["key"], "network.p2p.bindInterface");
+    assert_eq!(issue["code"], "invalid-value");
+    assert_eq!(saved_settings_row(&sql), before);
+    assert_eq!(core.effective_settings().await.unwrap(), effective);
+
+    for (revision, selector) in [("1", Some("Local VPN")), ("2", None)] {
+        let (status, updated) = atomic_settings_response(
+            &app,
+            "PATCH",
+            json!({"expectedRevision":revision,"set":{"network":{"p2p":{"bindInterface":selector}}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(
+            updated["data"]["saved"]["network"]["p2p"]["bindInterface"]["value"],
+            json!(selector)
+        );
+    }
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn settings_windows_paths_require_profile_relative_or_fully_qualified_forms() {

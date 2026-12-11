@@ -21,10 +21,12 @@ const integer = (min: number, max: number, step = 1): SettingRule => ({ kind: "i
 export const settingsSurfaceFixture: SettingsSurface = {
   fields: [
     field("network.autoConnect", { kind: "boolean" }),
-    field("network.nickname", { kind: "text", minBytes: 1, maxBytes: 128, forbidControls: true }),
+    field("network.nickname", { kind: "text", minBytes: 1, maxBytes: 128, forbidControls: true, requireNonblank: false }),
     field("network.wireIdentity", { kind: "wireIdentity" }),
     field("network.p2p.bindIp", { kind: "ipv4" }, "restart", "none", true),
-    field("network.p2p.bindInterface", { kind: "text", minBytes: 1, maxBytes: 256, forbidControls: false }, "restart", "none", true),
+    field("network.p2p.bindInterface", {
+      kind: "text", minBytes: 1, maxBytes: 256, forbidControls: false, requireNonblank: true
+    }, "restart", "none", true),
     field("network.p2p.tcpPort", integer(1, 65535), "restart", "port"),
     field("network.connections.maxConnections", integer(1, 2147483647), "live", "connections"),
     field("network.servers.keepaliveMinutes", integer(0, 1440), "restart", "whole minutes"),

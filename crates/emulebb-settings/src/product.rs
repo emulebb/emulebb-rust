@@ -206,6 +206,7 @@ pub enum Rule {
         min_bytes: usize,
         max_bytes: usize,
         forbid_controls: bool,
+        require_nonblank: bool,
     },
     Path,
     Ipv4,
@@ -481,11 +482,13 @@ fn validate_field<T: SettingType>(
             min_bytes,
             max_bytes,
             forbid_controls,
+            require_nonblank,
         } => value.as_str().is_some_and(|v| {
             v.len() >= min_bytes
                 && v.len() <= max_bytes
                 && !v.contains('\0')
                 && (!forbid_controls || !v.chars().any(char::is_control))
+                && (!require_nonblank || !v.trim().is_empty())
         }),
         Rule::Path => value.as_str().is_some_and(valid_product_path),
         Rule::Ipv4 => value
@@ -530,6 +533,12 @@ fn validate_field<T: SettingType>(
             ValidationCode::InvalidValue,
             match rule {
                 Rule::Integer { .. } => "Value is outside the supported integer range or step.",
+                Rule::Text {
+                    require_nonblank: true,
+                    ..
+                } => {
+                    "Text must contain a non-whitespace character and satisfy the UTF-8 byte and character bounds."
+                }
                 Rule::Text { .. } => {
                     "Text is outside the supported UTF-8 byte bounds or contains forbidden control characters."
                 }

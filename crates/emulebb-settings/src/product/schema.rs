@@ -136,13 +136,27 @@ pub(super) fn leaf_schema<T: SettingType>(rule: Rule) -> Value {
             min_bytes,
             max_bytes,
             forbid_controls,
+            require_nonblank,
         } => {
+            let allowed = if forbid_controls {
+                r"[^\u0000-\u001F\u007F-\u009F]"
+            } else {
+                r"[^\u0000]"
+            };
+            // Rust str::trim uses Unicode White_Space, which differs from ECMAScript \s.
+            const WHITE_SPACE: &str =
+                r"\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000";
+            let pattern = if require_nonblank {
+                format!(r"^(?={allowed}*[^\u0000{WHITE_SPACE}]){allowed}*$")
+            } else {
+                format!("^{allowed}*$")
+            };
             let mut text = json!({
                 "type":"string",
                 "maxLength":max_bytes,
                 "x-minUtf8Bytes":min_bytes,
                 "x-maxUtf8Bytes":max_bytes,
-                "pattern":if forbid_controls {r"^[^\u0000-\u001F\u007F-\u009F]*$"} else {r"^[^\u0000]*$"}
+                "pattern":pattern
             });
             if min_bytes > 0 {
                 text["minLength"] = json!(1);
