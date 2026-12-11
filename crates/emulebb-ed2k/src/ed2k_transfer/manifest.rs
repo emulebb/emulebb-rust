@@ -3,7 +3,6 @@ use std::{str::FromStr, time::Instant};
 use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
 
-use crate::normalize_ed2k_file_name;
 use md4::{Digest as Md4Digest, Md4};
 
 use super::{
@@ -101,7 +100,7 @@ pub(crate) fn expected_piece_length(file_size: u64, piece_size: u64, piece_index
     end.saturating_sub(start)
 }
 
-/// Build a default slice-1 transfer job from a file identity.
+/// Build a default slice-1 transfer job from an admitted file identity and display name.
 #[must_use]
 pub fn new_transfer_job(
     token: emulebb_metadata::JobToken,
@@ -112,7 +111,7 @@ pub fn new_transfer_job(
     Ed2kTransferJob {
         token,
         file_hash: file_hash.to_string(),
-        display_name: normalize_ed2k_file_name(&display_name),
+        display_name,
         file_size,
         piece_size: ED2K_PART_SIZE,
     }

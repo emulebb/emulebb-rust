@@ -825,9 +825,10 @@ async fn search_result_download_checks_aich_without_persisting_search_root() {
 
 #[tokio::test]
 async fn search_result_download_accepts_stopped_intent() {
+    const DISPLAY_NAME: &str = "A&eacute;.iso";
     let core = test_search_core(&[IndexedFile {
         ed2k_hash: "00112233445566778899aabbccddeeff".to_string(),
-        name: "Stopped.Indexed.Result.iso".to_string(),
+        name: "A&amp;amp;eacute;.iso".to_string(),
         size_bytes: 42,
         content_type: "iso".to_string(),
         availability_score: 2,
@@ -865,6 +866,7 @@ async fn search_result_download_accepts_stopped_intent() {
     let value: Value = serde_json::from_slice(&body).unwrap();
     let search_id = &observed_search_id;
     let result_id = value["data"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(value["data"][0]["displayName"], DISPLAY_NAME);
     assert_eq!(value["data"][0]["local"]["downloadId"], Value::Null);
     assert_eq!(value["data"][0]["local"]["inLibrary"], false);
     assert_eq!(value["data"][0]["local"]["onDisk"], false);
@@ -889,12 +891,35 @@ async fn search_result_download_accepts_stopped_intent() {
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert!(value["data"]["id"].is_string());
     assert_eq!(value["data"]["intent"], "stopped");
+    assert_eq!(value["data"]["name"], DISPLAY_NAME);
     assert_eq!(value["data"]["hash"], "00112233445566778899aabbccddeeff");
     let id = value["data"]["id"].as_str().unwrap();
     assert_eq!(
         location.to_str().unwrap(),
         format!("/api/v1/downloads/{id}")
     );
+    for (uri, field) in [
+        (location.to_str().unwrap(), "name"),
+        (
+            "/api/v1/library/files/00112233445566778899aabbccddeeff",
+            "displayName",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header("X-API-Key", "secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"][field], DISPLAY_NAME);
+    }
     let result_uri = format!("/api/v1/searches/{search_id}/results/{result_id}");
     for cancelled in [false, true] {
         if cancelled {

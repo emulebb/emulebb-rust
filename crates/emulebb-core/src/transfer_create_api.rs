@@ -184,7 +184,7 @@ impl EmulebbCore {
         self.admit_download(
             DownloadAdmissionInput {
                 hash: seed.file_hash,
-                name: emulebb_ed2k::normalize_ed2k_file_name(&seed.name),
+                name: seed.name,
                 size: seed.size_bytes,
                 evidence: DownloadAdmissionEvidence {
                     aich_claim: seed.aich_root.map(DownloadAichClaim::SearchResult),
