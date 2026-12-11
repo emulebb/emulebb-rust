@@ -3,15 +3,14 @@ use super::*;
 const ADD_IDENTITY_INDEX: &str = "CREATE INDEX download_jobs_live_storage_identity_idx
     ON download_jobs(storage_directory_identity)
     WHERE storage_directory_identity IS NOT NULL AND internal_storage_retired = 0;";
+const ENSURE_COMPATIBILITY_TABLE: &str = "CREATE TABLE IF NOT EXISTS profile_compatibility (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    stable_schema INTEGER NOT NULL CHECK(stable_schema > 0),
+    nightly_backup_id TEXT CHECK(length(nightly_backup_id) = 36)
+) STRICT;";
 
 fn upgrade_index_and_settings(transaction: &Transaction<'_>) -> Result<()> {
-    transaction.execute_batch(
-        "CREATE TABLE profile_compatibility (
-            id INTEGER PRIMARY KEY CHECK(id = 1),
-            stable_schema INTEGER NOT NULL CHECK(stable_schema > 0),
-            nightly_backup_id TEXT CHECK(length(nightly_backup_id) = 36)
-        ) STRICT;",
-    )?;
+    transaction.execute_batch(ENSURE_COMPATIBILITY_TABLE)?;
     transaction.execute(
         "UPDATE app_settings SET overrides_json = json_set(json_remove(overrides_json, '$.network.oldNickname'),
          '$.network.nickname', json_extract(overrides_json, '$.network.oldNickname')) WHERE id = 1",
@@ -141,7 +140,15 @@ fn interrupted_nightly_is_replayed_and_stable_requires_its_original_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
     let source = SCHEMA_VERSION - 1;
-    drop(old_profile(profile, source));
+    let database = old_profile(profile, source);
+    database.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
+    database
+        .execute(
+            "INSERT INTO profile_compatibility (id, stable_schema) VALUES (1, ?)",
+            [source],
+        )
+        .unwrap();
+    drop(database);
     let first = prepare_owned(profile, "nightly", source, &migrations()).unwrap();
     let id = first.pending.unwrap().id;
     // Simulate an interruption between SQLite activation and TOML publication.
@@ -169,6 +176,33 @@ fn interrupted_nightly_is_replayed_and_stable_requires_its_original_backup() {
     assert_eq!(compatibility.stable_backup, Some(id));
     assert_eq!(compatibility.stable_schema, source);
     assert!(prepare_owned(profile, "stable", source, &migrations()).is_err());
+}
+
+#[test]
+fn nightly_only_profile_can_enter_stable_after_a_nightly_upgrade() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let source = SCHEMA_VERSION - 1;
+    drop(old_profile(profile, source));
+
+    let nightly = prepare_owned(profile, "nightly", source, &migrations()).unwrap();
+    let pending = nightly.pending.as_ref().unwrap();
+    let backup = backup_directory(profile, pending.id);
+    assert!(pending.stable_backup.is_none());
+    nightly.finish(profile).unwrap();
+    assert_eq!(
+        schema_version(&connect_read_only(&backup.join(PROFILE_METADATA_FILE)).unwrap()).unwrap(),
+        source
+    );
+
+    let database = existing_database(profile).unwrap().unwrap();
+    assert!(read_compatibility(&database).unwrap().is_none());
+    let stable = prepare_owned(profile, "stable", source, &migrations()).unwrap();
+    assert!(stable.pending.is_none());
+    stable.finish(profile).unwrap();
+    let enrolled = read_compatibility(&database).unwrap().unwrap();
+    assert_eq!(enrolled.stable_schema, SCHEMA_VERSION);
+    assert!(enrolled.stable_backup.is_none());
 }
 
 #[test]

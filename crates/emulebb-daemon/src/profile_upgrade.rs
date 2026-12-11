@@ -147,27 +147,24 @@ fn prepare_owned(
     }
     let steps = upgrade_path(version, floor, migrations)?;
     let id = Uuid::new_v4();
-    let state = state.unwrap_or(Compatibility {
-        stable_schema: version,
-        stable_backup: None,
-    });
-    let compatibility = Compatibility {
-        stable_schema: if channel == "stable" {
-            SCHEMA_VERSION
-        } else {
-            state.stable_schema
-        },
-        stable_backup: if channel == "nightly" {
-            state.stable_backup.or(Some(id))
-        } else {
-            None
-        },
+    let compatibility = if channel == "stable" {
+        Some(Compatibility {
+            stable_schema: SCHEMA_VERSION,
+            stable_backup: None,
+        })
+    } else {
+        // An ordinary recovery backup is still taken when the profile has
+        // never been opened by Stable.
+        state.map(|stable| Compatibility {
+            stable_backup: stable.stable_backup.or(Some(id)),
+            ..stable
+        })
     };
     let pending = Pending {
         id,
         source: version,
         target: SCHEMA_VERSION,
-        stable_backup: compatibility.stable_backup,
+        stable_backup: compatibility.and_then(|stable| stable.stable_backup),
         channel: channel.to_owned(),
     };
     prepare_files(profile, &database, compatibility, &pending, &steps)?;
@@ -224,7 +221,7 @@ fn upgrade_path(mut from: i64, floor: i64, migrations: &[Migration]) -> Result<V
 fn prepare_files(
     profile: &Path,
     source: &Connection,
-    compatibility: Compatibility,
+    compatibility: Option<Compatibility>,
     pending: &Pending,
     steps: &[&Migration],
 ) -> Result<()> {
@@ -287,12 +284,14 @@ fn prepare_files(
             "profile migration changed its source schema marker"
         );
     }
-    transaction.execute(
-        "INSERT INTO profile_compatibility (id, stable_schema, nightly_backup_id) VALUES (1, ?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET stable_schema = excluded.stable_schema,
-                                       nightly_backup_id = excluded.nightly_backup_id",
-        (compatibility.stable_schema, compatibility.stable_backup.map(|id| id.to_string())),
-    )?;
+    if let Some(compatibility) = compatibility {
+        transaction.execute(
+            "INSERT INTO profile_compatibility (id, stable_schema, nightly_backup_id) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET stable_schema = excluded.stable_schema,
+                                           nightly_backup_id = excluded.nightly_backup_id",
+            (compatibility.stable_schema, compatibility.stable_backup.map(|id| id.to_string())),
+        )?;
+    }
     transaction.commit()?;
     verify_integrity(&target)?;
     let bootstrap = match table.filter(|_| changed_bootstrap) {

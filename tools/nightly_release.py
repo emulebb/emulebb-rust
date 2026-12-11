@@ -499,7 +499,8 @@ def render_notes(
             raise ValueError("invalid profile upgrade schema floor")
         lines.extend((f"Supported source schemas start at `{minimum_upgrade_schema}`.", ""))
         if channel == "nightly":
-            lines.extend(("Returning to stable after a Nightly migration requires the matching pre-Nightly backup.", ""))
+            lines.extend(("If this Nightly upgrades a profile previously used for startup or import with Stable, "
+                          "restore the pre-Nightly backup with its matching binary when switching back.", ""))
     for category in ("Added", "Fixed", "Changed", "Engineering"):
         entries = [change for change in changes if change.category == category]
         if not entries:
