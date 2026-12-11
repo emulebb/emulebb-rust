@@ -134,6 +134,13 @@ export function installMockApi(requests: RecordedApiRequest[]) {
     });
 
     const pageMeta = { apiVersion: "v1", nextCursor: null, hasMore: false };
+    if (path === "categories" && request.method() === "GET") {
+      await route.fulfill({ json: {
+        data: [{ name: "Sample-Category", tempDir: null, destinationDir: null, comment: "" }],
+        meta: pageMeta
+      } });
+      return;
+    }
     if (path === "searches") {
       if (request.method() === "POST") {
         const data: SearchItem = {
@@ -421,8 +428,6 @@ function dataFor(method: string, path: string): unknown {
           }
         ]
       };
-    case "categories":
-      return { items: [{ name: "Sample-Category", tempDir: null, destinationDir: null, comment: "" }] };
     case "friends":
       return { items: [] };
     case "ip-filter":

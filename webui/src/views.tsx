@@ -8,6 +8,7 @@ import {
 import { LibraryTags } from "./libraryTags";
 import { clearEd2kHandoff, isEd2kFileLink, readEd2kHandoff } from "./ed2kHandoff";
 import { useRefreshRead } from "./useRefreshRead";
+import { readCategoryPage } from "./categoryPages";
 import { DiagnosticsStorage } from "./diagnosticsStorage";
 import {
   Ban,
@@ -294,7 +295,7 @@ export function DownloadEvidence<T>(props: {
 }
 
 export type DownloadsViewProps = {
-  categories: Category[];
+  categories: readonly string[];
   client: RestClient;
   run: RunFunction;
   refreshGeneration: number;
@@ -436,7 +437,7 @@ export function DownloadsView(props: DownloadsViewProps) {
           <option value="all">All downloads</option><option value="unfinished">Unfinished</option><option value="completed">Completed</option>
         </select>
         <select class="form-select" aria-label="Download category" value={category} onInput={(event) => { setCategory(event.currentTarget.value); changePage(null); }}>
-          <option value="">All categories</option>{props.categories.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
+          <option value="">All categories</option>{props.categories.map((name) => <option key={name} value={name}>{name}</option>)}
         </select>
         <button class="btn" type="button" aria-expanded={linksOpen} aria-controls="download-link-form"
           onClick={() => setLinksOpen((open) => !open)}>Add eD2K links</button>
@@ -466,7 +467,7 @@ export function DownloadsView(props: DownloadsViewProps) {
           <td class="transfer-speed">{formatRate(job.downloadRateBytesPerSecond)}</td>
           <td><SourceCountPair counts={job.observedSourceCounts} /></td>
           <td><select class="form-select" aria-label={`Category for ${job.name}`} value={job.category ?? ""} onInput={(event) => void props.run(() => props.client.patch(`downloads/${job.id}`, { category: event.currentTarget.value || null }), "Category updated")}>
-            <option value="">Uncategorized</option>{props.categories.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
+            <option value="">Uncategorized</option>{props.categories.map((name) => <option key={name} value={name}>{name}</option>)}
           </select></td>
           <td><div class="row-actions">
             <Action title="Start" icon={<Play size={15} />} disabled={job.state === "completed"} onClick={() => void props.run(() => props.client.controlDownloads("start", [job.id]), "Download started")} />
@@ -682,7 +683,7 @@ export type SearchViewProps = {
   sessionNextCursor: string | null;
   selectSearchSessionsPage: (cursor: string | null) => void;
   selectedSearchId?: string;
-  categories: Category[];
+  categories: readonly string[];
   client: RestClient;
   run: RunFunction;
   selectSearch: (searchId: string) => void;
@@ -1113,8 +1114,8 @@ export function SearchView(props: SearchViewProps) {
           </select>
               <select class="form-select" aria-label="Download destination" value={category} onInput={(event) => setCategory(event.currentTarget.value)}>
                 <option value="">Download uncategorized</option>
-                {props.categories.map((category) => (
-                  <option key={category.name} value={category.name}>Download to {category.name}</option>
+                {props.categories.map((name) => (
+                  <option key={name} value={name}>Download to {name}</option>
                 ))}
               </select>
               <label class="check">
@@ -2751,18 +2752,46 @@ function shortTime(value?: number | null): string {
   return date.toLocaleString();
 }
 
-export function CategoriesView(props: { categories: Category[]; client: RestClient; run: RunFunction }) {
+export function CategoriesView(props: { client: RestClient; run: RunFunction; refreshGeneration: number }) {
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [page, setPage] = useState<CursorPage<Category> | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
   const [name, setName] = useState("");
   const [tempDir, setTempDir] = useState("");
   const [destinationDir, setDestinationDir] = useState("");
   const [comment, setComment] = useState("");
+  const read = useCallback(async (signal: AbortSignal) => {
+    setLoading(true);
+    try {
+      const value = await readCategoryPage(props.client, cursor, signal);
+      if (signal.aborted) return;
+      setPage(value);
+      setError("");
+    } catch (caught) {
+      if (!signal.aborted) setError(errorMessage(caught));
+    } finally {
+      if (!signal.aborted) setLoading(false);
+    }
+  }, [props.client, cursor]);
+  useRefreshRead(read, props.refreshGeneration);
+  const changePage = (next: string | null) => {
+    setPage(null);
+    setError("");
+    setCursor(next);
+  };
   const nameError = identityNameError(name);
   const create = async () => {
     await props.client.post("categories", { name, tempDir: optionalString(tempDir), destinationDir: optionalString(destinationDir), comment });
     setName(""); setTempDir(""); setDestinationDir(""); setComment("");
   };
   return <section class="panel card">
-    <div class="section-title"><h2>Categories</h2><span>{props.categories.length} configured</span></div>
+    <div class="section-title"><h2>Categories</h2>
+      {page && <span>{page.data.length} on this page</span>}
+      <UpdateWarning message={page ? error : ""} />
+      <CursorControls cursor={cursor} nextCursor={page?.meta.hasMore ? page.meta.nextCursor : null}
+        loading={loading} change={changePage} />
+    </div>
     <form class="form-row" onSubmit={(event) => { event.preventDefault(); if (!nameError && name) void props.run(create, "Category created"); }}>
       <input class="form-control" value={name} placeholder="Name" onInput={(event) => setName(event.currentTarget.value)} />
       <input class="form-control" value={tempDir} placeholder="Temporary directory" onInput={(event) => setTempDir(event.currentTarget.value)} />
@@ -2771,10 +2800,11 @@ export function CategoriesView(props: { categories: Category[]; client: RestClie
       <button class="btn" type="submit" disabled={!name || Boolean(nameError)}><FolderPlus size={16} />Add</button>
     </form>
     {nameError && <p class="field-error">{nameError}</p>}
+    {!page && (error ? <p role="alert">{error}</p> : <p role="status">Loading…</p>)}
     <TableScroll label="Categories"><table class="table table-vcenter card-table">
       <thead><tr><th>Name</th><th>Temporary directory</th><th>Destination directory</th><th>Comment</th><th>Actions</th></tr></thead>
-      <tbody>{props.categories.map((category) => <CategoryRow key={category.name} category={category} client={props.client} run={props.run} />)}
-      {props.categories.length === 0 && <EmptyRow colSpan={5} text="No categories." />}</tbody>
+      <tbody>{page?.data.map((category) => <CategoryRow key={category.name} category={category} client={props.client} run={props.run} />)}
+      {page?.data.length === 0 && <EmptyRow colSpan={5} text={cursor ? "No categories on this page." : "No categories."} />}</tbody>
     </table></TableScroll>
   </section>;
 }

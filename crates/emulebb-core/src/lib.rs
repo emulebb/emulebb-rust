@@ -112,6 +112,7 @@ mod build_identity;
 mod callback_tracker;
 mod categories;
 mod category_api;
+pub use category_api::{CATEGORY_PAGE_MAX_ROWS, CATEGORY_PAGE_WIRE_BYTES, CategoryPage};
 mod core_settings;
 mod settings;
 pub use settings::{SettingsMutationError, SettingsSnapshot, SettingsWriteReply};

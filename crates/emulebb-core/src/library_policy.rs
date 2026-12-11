@@ -61,7 +61,17 @@ impl<T> LibraryReply<T> {
 
     /// Retain separately admitted wire bytes until the last body clone drops.
     pub fn serialize_json_ref(&self, document: &impl Serialize) -> Result<Bytes, PersistenceError> {
-        let (value, lease) = encode_bounded_json(document, self.lease.output_limit(), |bytes| {
+        self.serialize_json_ref_with_limit(document, self.lease.output_limit())
+    }
+
+    /// Retain the wire bytes of a response with its own maximum encoded size.
+    pub fn serialize_json_ref_with_limit(
+        &self,
+        document: &impl Serialize,
+        limit: usize,
+    ) -> Result<Bytes, PersistenceError> {
+        let limit = limit.min(self.lease.output_limit());
+        let (value, lease) = encode_bounded_json(document, limit, |bytes| {
             self.lease.reserve_output(bytes).map_err(Into::into)
         })
         .map_err(|error| {

@@ -263,6 +263,126 @@ async fn categories_use_canonical_crud_routes() {
 }
 
 #[tokio::test]
+async fn category_page_defaults_to_100_and_resumes_after_a_deleted_anchor() {
+    let index = FileIndex::in_memory().unwrap();
+    let store = index.metadata_store();
+    for number in (1..=101).rev() {
+        store
+            .create_category(
+                &format!("Category-{number}"),
+                None,
+                None,
+                "",
+                std::path::Path::new("incoming"),
+            )
+            .unwrap();
+    }
+    let core = Arc::new(EmulebbCore::new_in_memory("test", index).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let (status, page) = request(&app, "GET", "/api/v1/categories", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = page["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 100);
+    assert_eq!(rows[0]["name"], "Category-101");
+    assert_eq!(rows[99]["name"], "Category-2");
+    assert!(rows[0].get("id").is_none());
+    assert_eq!(page["meta"]["apiVersion"], "v1");
+    assert_eq!(page["meta"]["hasMore"], true);
+    let next = page["meta"]["nextCursor"].as_str().unwrap();
+    assert_eq!(
+        request(&app, "DELETE", "/api/v1/categories/Category-2", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let uri = format!("/api/v1/categories?limit=1&cursor={next}");
+    let (status, page) = request(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["data"].as_array().unwrap().len(), 1);
+    assert_eq!(page["data"][0]["name"], "Category-1");
+    assert_eq!(page["meta"]["hasMore"], false);
+    assert!(page["meta"]["nextCursor"].is_null());
+
+    let wrong_scope = hex::encode("library-tags|1");
+    for query in [
+        "limit=0".to_owned(),
+        "limit=101".to_owned(),
+        format!("cursor={wrong_scope}"),
+    ] {
+        let uri = format!("/api/v1/categories?{query}");
+        let (status, body) = request(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "INVALID_ARGUMENT");
+    }
+}
+
+#[tokio::test]
+async fn category_page_shortens_by_escaped_wire_bytes_and_keeps_the_next_row() {
+    let app = test_router();
+    let comment = "\u{0001}".repeat(140_000);
+    for name in ["First", "Second", "Third"] {
+        let (status, _) = request(
+            &app,
+            "POST",
+            "/api/v1/categories",
+            Some(json!({"name": name, "comment": comment})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, page) = request(&app, "GET", "/api/v1/categories", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["data"].as_array().unwrap().len(), 2);
+    assert_eq!(page["data"][0]["comment"], comment);
+    assert_eq!(page["data"][1]["name"], "Second");
+    let next = page["meta"]["nextCursor"].as_str().unwrap();
+    assert_eq!(page["meta"]["hasMore"], true);
+    let (status, page) = request(
+        &app,
+        "GET",
+        &format!("/api/v1/categories?cursor={next}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["data"].as_array().unwrap().len(), 1);
+    assert_eq!(page["data"][0]["name"], "Third");
+    assert_eq!(page["meta"]["hasMore"], false);
+}
+
+#[tokio::test]
+async fn category_page_reports_a_row_too_large_for_any_page() {
+    let index = FileIndex::in_memory().unwrap();
+    index
+        .metadata_store()
+        .create_category(
+            "Oversized",
+            None,
+            None,
+            &"a".repeat(emulebb_core::CATEGORY_PAGE_WIRE_BYTES),
+            std::path::Path::new("incoming"),
+        )
+        .unwrap();
+    let core = Arc::new(EmulebbCore::new_in_memory("test", index).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let (status, response) = request(&app, "GET", "/api/v1/categories", None).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(response["error"]["code"], "PERSISTENCE_TOO_LARGE");
+}
+
+#[tokio::test]
 async fn friends_use_canonical_crud_routes() {
     let app = test_router();
     let user_hash = "00112233445566778899aabbccddeeff";

@@ -102,8 +102,8 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
-  EMULEBB_BUILD_TESTS_REF: 4d130f906520a3018d9c2ce17d72b39d7733f293
-  EMULEBB_TOOLING_REF: 83657c28465084aed5465879440e03e4119c30e6
+  EMULEBB_BUILD_TESTS_REF: d48af152e7f3caa744ccb157a5c2c7ba48060c96
+  EMULEBB_TOOLING_REF: f7f81e98eb2954f56004914850d738413f14a70a
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_RELEASE_VALIDATOR_REF: 5ca13d3d0a0335d78f12b9347c17d87670f18030
@@ -1674,7 +1674,7 @@ jobs:
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
       builder_ref: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
-      harness_ref: 4d130f906520a3018d9c2ce17d72b39d7733f293
+      harness_ref: d48af152e7f3caa744ccb157a5c2c7ba48060c96
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1691,7 +1691,7 @@ jobs:
       distribution: compose
       release_version: ${{ needs.prepare.outputs.release_version }}
       builder_ref: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
-      harness_ref: 4d130f906520a3018d9c2ce17d72b39d7733f293
+      harness_ref: d48af152e7f3caa744ccb157a5c2c7ba48060c96
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1708,7 +1708,7 @@ jobs:
       distribution: gluetun
       release_version: ${{ needs.prepare.outputs.release_version }}
       builder_ref: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
-      harness_ref: 4d130f906520a3018d9c2ce17d72b39d7733f293
+      harness_ref: d48af152e7f3caa744ccb157a5c2c7ba48060c96
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1724,7 +1724,7 @@ jobs:
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
       builder_ref: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
-      harness_ref: 4d130f906520a3018d9c2ce17d72b39d7733f293
+      harness_ref: d48af152e7f3caa744ccb157a5c2c7ba48060c96
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1746,7 +1746,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
       builder_sha: 5ca13d3d0a0335d78f12b9347c17d87670f18030
-      harness_sha: 4d130f906520a3018d9c2ce17d72b39d7733f293
+      harness_sha: d48af152e7f3caa744ccb157a5c2c7ba48060c96
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -1766,7 +1766,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
       builder_sha: 5ca13d3d0a0335d78f12b9347c17d87670f18030
-      harness_sha: 4d130f906520a3018d9c2ce17d72b39d7733f293
+      harness_sha: d48af152e7f3caa744ccb157a5c2c7ba48060c96
       iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ inputs.loongarch_media_run_id }}

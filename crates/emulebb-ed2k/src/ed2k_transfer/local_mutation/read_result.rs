@@ -156,13 +156,7 @@ pub fn encode_bounded_json<L>(
     limit: usize,
     reserve: impl FnOnce(usize) -> anyhow::Result<L>,
 ) -> anyhow::Result<(Box<[u8]>, L)> {
-    let mut length = EncodedLength {
-        length: Some(0),
-        limit,
-    };
-    let measured = serde_json::to_writer(&mut length, value);
-    let length = length.length.ok_or(super::LocalMutationError::TooLarge)?;
-    measured?;
+    let length = bounded_json_len(value, limit)?;
     // Escaped text can expand sixfold. Reserve simultaneous output separately.
     let lease = reserve(length)?;
     let mut encoded = vec![0u8; length].into_boxed_slice();
@@ -171,6 +165,18 @@ pub fn encode_bounded_json<L>(
     serde_json::to_writer(&mut remaining, value)?;
     anyhow::ensure!(remaining.is_empty(), "read encoding length changed");
     Ok((encoded, lease))
+}
+
+/// Measure the JSON encoding without allocating its buffer, stopping at the limit.
+pub fn bounded_json_len(value: &impl serde::Serialize, limit: usize) -> anyhow::Result<usize> {
+    let mut length = EncodedLength {
+        length: Some(0),
+        limit,
+    };
+    let measured = serde_json::to_writer(&mut length, value);
+    let length = length.length.ok_or(super::LocalMutationError::TooLarge)?;
+    measured?;
+    Ok(length)
 }
 
 struct EncodedLength {

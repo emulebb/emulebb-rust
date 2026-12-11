@@ -1,11 +1,99 @@
 use super::*;
 use crate::persistence_owner::category::{CategoryCommand, CategorySharingContext};
+use emulebb_ed2k::ed2k_transfer::{LocalMutationError, bounded_json_len};
+use std::ops::Bound::{Excluded, Unbounded};
+
+pub const CATEGORY_PAGE_WIRE_BYTES: usize = 2 * 1024 * 1024;
+pub const CATEGORY_PAGE_MAX_ROWS: usize = 100;
+
+pub struct CategoryPage {
+    pub categories: Vec<Category>,
+    pub next_id: Option<i64>,
+}
 
 impl EmulebbCore {
-    pub async fn categories(&self) -> Result<Vec<Category>> {
+    /// Read one page from the authoritative category cache in durable ID order.
+    /// The framing callback measures an empty response with the given continuation.
+    pub async fn category_page(
+        &self,
+        after: i64,
+        limit: usize,
+        framing_bytes: impl Fn(Option<i64>) -> Result<usize, PersistenceError>,
+    ) -> Result<LibraryReply<CategoryPage>> {
+        anyhow::ensure!(
+            after >= 0 && (1..=CATEGORY_PAGE_MAX_ROWS).contains(&limit),
+            "invalid category page"
+        );
+        let owner = self
+            .persistence_owner
+            .owner(&self.metadata_store, &self.state)?;
         let state = self.state.lock().await;
         self.persistence_owner.check_coherent_state()?;
-        Ok(state.categories.values().cloned().collect())
+        let mut remaining = state
+            .categories
+            .range((Excluded(after), Unbounded))
+            .peekable();
+        let mut rows = 0;
+        let mut wire_bytes = 0usize;
+        let mut clone_bytes = 0usize;
+        let mut next_id = None;
+        while rows < limit {
+            let Some((&id, category)) = remaining.next() else {
+                break;
+            };
+            let continuation = remaining.peek().is_some().then_some(id);
+            let framing = framing_bytes(continuation)?;
+            let available = CATEGORY_PAGE_WIRE_BYTES
+                .saturating_sub(framing)
+                .saturating_sub(wire_bytes)
+                .saturating_sub(usize::from(rows != 0));
+            let text_bytes = category.name.len()
+                + category.temp_dir.as_ref().map_or(0, String::len)
+                + category.destination_dir.as_ref().map_or(0, String::len)
+                + category.comment.len();
+            let row_bytes = if text_bytes > available {
+                None
+            } else {
+                match bounded_json_len(category, available) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error)
+                        if matches!(
+                            error.downcast_ref::<LocalMutationError>(),
+                            Some(LocalMutationError::TooLarge)
+                        ) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(PersistenceError::Storage(error.to_string()).into()),
+                }
+            };
+            let Some(row_bytes) = row_bytes else {
+                if rows == 0 {
+                    return Err(PersistenceError::TooLarge.into());
+                }
+                break;
+            };
+            wire_bytes += row_bytes + usize::from(rows != 0);
+            clone_bytes += std::mem::size_of::<Category>() + text_bytes;
+            rows += 1;
+            next_id = continuation;
+        }
+        let lease = owner.reserve_category_page(clone_bytes)?;
+        let mut categories = Vec::with_capacity(rows);
+        categories.extend(
+            state
+                .categories
+                .range((Excluded(after), Unbounded))
+                .take(rows)
+                .map(|(_, value)| value.clone()),
+        );
+        Ok(LibraryReply {
+            value: CategoryPage {
+                categories,
+                next_id,
+            },
+            lease,
+        })
     }
 
     pub async fn category(&self, category_id: i64) -> Result<Option<Category>> {

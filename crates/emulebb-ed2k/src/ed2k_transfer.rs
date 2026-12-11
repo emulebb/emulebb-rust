@@ -103,7 +103,7 @@ pub use local_mutation::StorageSpaceReservation;
 pub use local_mutation::capacity::{TransferPersistenceLimits, UploadReadPermit};
 pub use local_mutation::{
     LocalMutationError, MAX_DOWNLOAD_NAME_BYTES,
-    read_result::{RetainedRead, encode_bounded_json},
+    read_result::{RetainedRead, bounded_json_len, encode_bounded_json},
 };
 mod manifest;
 mod media_metadata;

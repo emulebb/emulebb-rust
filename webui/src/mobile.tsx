@@ -173,7 +173,7 @@ export function MobileDownloads(props: DownloadsViewProps) {
       <label class="phone-field">Category
         <select value={downloads.category} onChange={(event) => { downloads.setCategory(event.currentTarget.value); downloads.changePage(null); }}>
           <option value="">All categories</option>
-          {props.categories.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
+          {props.categories.map((name) => <option key={name} value={name}>{name}</option>)}
         </select>
       </label>
     </div>

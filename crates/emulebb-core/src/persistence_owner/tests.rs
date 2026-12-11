@@ -32,6 +32,53 @@ pub(super) async fn wait_for_slots(owner: &PersistenceOwner, expected: usize) {
 }
 
 #[tokio::test]
+async fn category_page_reserves_clone_bytes_and_keeps_wire_bytes_for_the_last_slice() {
+    let core =
+        crate::EmulebbCore::new_in_memory("test", crate::FileIndex::in_memory().unwrap()).unwrap();
+    core.create_category(crate::CategoryCreate {
+        name: "Media".into(),
+        temp_dir: None,
+        destination_dir: None,
+        comment: Some("queue".into()),
+    })
+    .await
+    .unwrap();
+    let owner = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap();
+    let page = core.category_page(0, 100, |_| Ok(0)).await.unwrap();
+    let cloned_bytes = std::mem::size_of::<crate::Category>() + "Mediaqueue".len();
+    assert_eq!(usage(&owner), (0, cloned_bytes));
+    let wire = page
+        .serialize_json_ref_with_limit(&page.value().categories, crate::CATEGORY_PAGE_WIRE_BYTES)
+        .unwrap();
+    let wire_bytes = wire.len();
+    assert_eq!(usage(&owner), (0, cloned_bytes + wire_bytes));
+    drop(page);
+    let fragment = wire.slice(..1);
+    drop(wire);
+    assert_eq!(usage(&owner), (0, wire_bytes));
+
+    let pressure = owner
+        .reserve_category_page(MAX_BYTES - cloned_bytes.max(wire_bytes))
+        .unwrap();
+    let blocked = core.category_page(0, 100, |_| Ok(0)).await;
+    assert!(matches!(
+        blocked
+            .err()
+            .and_then(|error| error.downcast::<PersistenceError>().ok()),
+        Some(PersistenceError::Busy)
+    ));
+    drop(fragment);
+    let page = core.category_page(0, 100, |_| Ok(0)).await.unwrap();
+    assert_eq!(page.value().categories[0].name, "Media");
+    drop(page);
+    drop(pressure);
+    assert_eq!(usage(&owner), (0, 0));
+}
+
+#[tokio::test]
 async fn root_sql_failure_keeps_state_and_serving_then_retry_succeeds() {
     let uri = format!(
         "file:root-failure-{}?mode=memory&cache=shared",

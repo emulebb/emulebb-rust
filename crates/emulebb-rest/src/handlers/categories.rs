@@ -1,24 +1,76 @@
-//! Download-category REST handlers (`/categories`).
-//!
-//! Extracted verbatim from `lib.rs` during the maintainability restructuring;
-//! behavior is unchanged.
-
+//! Download-category REST handlers.
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use emulebb_core::{CategoryCreate, CategoryUpdate};
+use emulebb_core::{
+    CATEGORY_PAGE_MAX_ROWS, CATEGORY_PAGE_WIRE_BYTES, Category, CategoryCreate, CategoryUpdate,
+    PersistenceError,
+};
+use emulebb_ed2k::ed2k_transfer::bounded_json_len;
 
+use super::resource::{decode_cursor, encode_cursor, identity, page_document, wire_json};
 use crate::handlers::prelude::*;
 
-pub(crate) async fn categories(State(state): State<RestState>) -> impl IntoResponse {
-    match state.core.categories().await {
-        Ok(categories) => api_collection(categories).into_response(),
-        Err(error) => category_error(error),
+const CURSOR_SCOPE: &str = "categories";
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Paging {
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+fn category_page_document(categories: &[Category], next_id: Option<i64>) -> impl Serialize + '_ {
+    let cursor = next_id.map(|id| encode_cursor(CURSOR_SCOPE, &id.to_string()));
+    page_document(categories, cursor, next_id.is_some(), None)
+}
+
+pub(crate) async fn categories(
+    State(state): State<RestState>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = match parse_optional_query::<Paging>(raw.as_deref()) {
+        Ok(query) => query,
+        Err(error) => return *error,
+    };
+    let limit = query.limit.unwrap_or(CATEGORY_PAGE_MAX_ROWS);
+    if !(1..=CATEGORY_PAGE_MAX_ROWS).contains(&limit) {
+        return out_of_range_response("limit", 1, CATEGORY_PAGE_MAX_ROWS as u64);
+    }
+    let after = match query.cursor.as_deref() {
+        Some(cursor) => {
+            match decode_cursor(cursor, CURSOR_SCOPE).and_then(|value| identity(&value)) {
+                Ok(id) => id,
+                Err(error) => return *error,
+            }
+        }
+        None => 0,
+    };
+    let reply = match state
+        .core
+        .category_page(after, limit, |next_id| {
+            bounded_json_len(
+                &category_page_document(&[], next_id),
+                CATEGORY_PAGE_WIRE_BYTES,
+            )
+            .map_err(|_| PersistenceError::Worker)
+        })
+        .await
+    {
+        Ok(reply) => reply,
+        Err(error) => return category_error(error),
+    };
+    let page = reply.value();
+    let document = category_page_document(&page.categories, page.next_id);
+    match reply.serialize_json_ref_with_limit(&document, CATEGORY_PAGE_WIRE_BYTES) {
+        Ok(bytes) => wire_json(bytes),
+        Err(error) => category_error(error.into()),
     }
 }
 

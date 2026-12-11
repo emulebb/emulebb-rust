@@ -65,9 +65,11 @@ async fn profile_state_survives_core_restart() {
     assert_eq!(values.transfers.download_limit_bytes_per_second, 2097152);
     assert!(!values.network.kad_enabled);
 
-    let categories = reloaded.categories().await.unwrap();
+    let page = reloaded.category_page(0, 100, |_| Ok(0)).await.unwrap();
+    let categories = &page.value().categories;
     assert_eq!(categories.len(), 1);
     assert_eq!(categories[0].name, "Samples");
+    drop(page);
 
     let friends = reloaded.friends().await.unwrap();
     assert_eq!(friends.len(), 1);
@@ -106,7 +108,15 @@ async fn profile_state_survives_core_restart() {
         .unwrap();
 
     let reloaded_again = open_core(&metadata_path, &transfer_root);
-    assert!(reloaded_again.categories().await.unwrap().is_empty());
+    assert!(
+        reloaded_again
+            .category_page(0, 100, |_| Ok(0))
+            .await
+            .unwrap()
+            .value()
+            .categories
+            .is_empty()
+    );
     assert!(reloaded_again.friends().await.unwrap().is_empty());
     let disabled_server = reloaded_again.server("192.0.2.10:4661").await.unwrap();
     assert!(!disabled_server.enabled);

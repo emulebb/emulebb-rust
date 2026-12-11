@@ -146,7 +146,8 @@ async fn deleting_a_category_preserves_other_download_categories_and_names() {
         );
     }
     drop(page);
-    let categories = core.categories().await.unwrap();
+    let page = core.category_page(0, 100, |_| Ok(0)).await.unwrap();
+    let categories = &page.value().categories;
     assert!(
         categories
             .iter()
@@ -157,6 +158,7 @@ async fn deleting_a_category_preserves_other_download_categories_and_names() {
             .iter()
             .any(|category| category.id == surviving.id && category.name == surviving.name)
     );
+    drop(page);
     drop(core);
     let core = EmulebbCore::new(
         "test",

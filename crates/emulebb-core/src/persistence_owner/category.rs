@@ -300,6 +300,38 @@ impl CategoryCommand {
 }
 
 impl PersistenceOwner {
+    pub(crate) fn reserve_category_page(
+        &self,
+        bytes: usize,
+    ) -> Result<ByteLease, PersistenceError> {
+        if bytes > MAX_BYTES {
+            return Err(PersistenceError::TooLarge);
+        }
+        let admission = self
+            .admission
+            .lock()
+            .map_err(|_| PersistenceError::Worker)?;
+        let mut quota = admission
+            .quota
+            .lock()
+            .map_err(|_| PersistenceError::Worker)?;
+        if quota.faulted {
+            return Err(PersistenceError::CommitUnknown);
+        }
+        if admission.stopping || admission.sender.is_none() {
+            return Err(PersistenceError::Closing);
+        }
+        quota.bytes = quota
+            .bytes
+            .checked_add(bytes)
+            .filter(|total| *total <= MAX_BYTES)
+            .ok_or(PersistenceError::Busy)?;
+        Ok(ByteLease {
+            bytes,
+            quota: Arc::clone(&admission.quota),
+        })
+    }
+
     pub(crate) async fn create_root(
         &self,
         path: PathBuf,
