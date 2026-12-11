@@ -1136,7 +1136,7 @@ jobs:
           --manifest-sha256 "$APK_MANIFEST_SHA256" --apk-sha256 "$APK_SHA256"
           --signer-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256" --version-code "$EMULEBB_ANDROID_VERSION_CODE"
           --release-version "$RELEASE_VERSION" --producer-attempt "$APK_PRODUCER_ATTEMPT"
-          --universal-api28
+          --channel "$RELEASE_CHANNEL" --universal-api28
 
   android-apk-qualification:
     name: Android application runtime (${{ matrix.image }})

@@ -18,17 +18,18 @@ from release_publish import (
     SHA256_RE,
     checked_checkout,
     resolve_release_version,
+    resolve_workflow_release,
     workspace_version,
 )
 
 
 def check_apk_identity(
     value: dict, *, materials: dict[str, str], version: str, code: int,
-    apk_sha256: str, workflow: dict[str, str],
+    apk_sha256: str, workflow: dict[str, str], channel: str = "nightly",
 ) -> None:
     """Bind the admitted content to its independent producer and workflow inputs."""
     source = materials["emulebbRust"]
-    identity = {"sourceRevision": source, "version": version, "channel": "nightly"}
+    identity = {"sourceRevision": source, "version": version, "channel": channel}
     if (value.get("sourceDirty") is not False or value.get("buildIdentity") != identity
             or type(value.get("versionCode")) is not int or value["versionCode"] != code):
         raise RuntimeError("Signed APK does not match the prepared release identity")
@@ -48,7 +49,7 @@ def check_apk_identity(
 
 
 def expected_workflow(environment: Mapping[str, str], source_sha: str, producer_attempt: str, *,
-                      universal_api28: bool = False) -> dict[str, str]:
+                      universal_api28: bool = False, channel: str = "nightly") -> dict[str, str]:
     """Require the same hosted run and the exact successful material-producing attempt."""
     run_id = environment.get("GITHUB_RUN_ID", "")
     attempt = environment.get("GITHUB_RUN_ATTEMPT", "")
@@ -59,8 +60,13 @@ def expected_workflow(environment: Mapping[str, str], source_sha: str, producer_
             or int(producer_attempt) > int(attempt)):
         raise RuntimeError("APK admission requires this GitHub run and a valid producer attempt")
     event = environment.get("GITHUB_EVENT_NAME")
-    if universal_api28 and (
-        environment.get("GITHUB_REF_TYPE") != "branch"
+    ref_type = environment.get("GITHUB_REF_TYPE")
+    if channel == "stable":
+        if not universal_api28 or not ((event == "workflow_dispatch" and ref_type in {"branch", "tag"})
+                                       or (event == "push" and ref_type == "tag")):
+            raise RuntimeError("stable APK admission requires the universal APK and a release tag or manual rehearsal")
+    elif universal_api28 and (
+        ref_type != "branch"
         or (event != "workflow_dispatch" and (event != "schedule" or environment.get("GITHUB_REF") != "refs/heads/main"))
     ):
         raise RuntimeError("API 28 APK admission requires a manual branch run or scheduled main Nightly")
@@ -68,7 +74,7 @@ def expected_workflow(environment: Mapping[str, str], source_sha: str, producer_
 
 
 def check_peer_payload(root: Path, *, materials: dict[str, str], version: str,
-                       environment: Mapping[str, str], universal_api28: bool) -> str:
+                       environment: Mapping[str, str], universal_api28: bool, channel: str = "nightly") -> str:
     """Reject common native peer input errors before starting the APK matrix."""
     stem = f"emulebb-rust-v{version}-android-x86_64.tar.zst"
     manifest = root / (stem + ".manifest.json")
@@ -78,10 +84,10 @@ def check_peer_payload(root: Path, *, materials: dict[str, str], version: str,
     if not isinstance(value, dict):
         raise RuntimeError("Android native peer manifest must be an object")
     expected = {"schema": "emulebb.android.native-package/1", "asset": stem, "version": version,
-                "channel": "nightly", "abi": "x86_64", "target": "x86_64-linux-android",
+                "channel": channel, "abi": "x86_64", "target": "x86_64-linux-android",
                 "distribution": "native-shell", "runtimeExecution": "not-run", "origin": "github-actions"}
     if any(value.get(key) != entry for key, entry in expected.items()) or value.get("sourceDirty") is not False:
-        raise RuntimeError("Android native peer does not match the Nightly x86_64 payload")
+        raise RuntimeError("Android native peer does not match the selected release x86_64 payload")
     source = value.get("source")
     if (not isinstance(source, dict) or set(source) != set(materials)
             or any(not isinstance(source[key], dict) or source[key].get("commit") != ref
@@ -90,8 +96,8 @@ def check_peer_payload(root: Path, *, materials: dict[str, str], version: str,
     workflow = value.get("workflow")
     attempt = workflow.get("runAttempt") if isinstance(workflow, dict) else None
     if not isinstance(attempt, str) or workflow != expected_workflow(
-            environment, materials["emulebbRust"], attempt, universal_api28=universal_api28):
-        raise RuntimeError("Android native peer does not come from this Nightly run")
+            environment, materials["emulebbRust"], attempt, universal_api28=universal_api28, channel=channel):
+        raise RuntimeError("Android native peer does not come from this release run")
     sbom = stem.removesuffix(".tar.zst") + ".sbom.spdx.json"
     if value.get("sbom") != sbom:
         raise RuntimeError("Android native peer is missing its canonical SBOM")
@@ -121,6 +127,7 @@ def main() -> None:
     parser.add_argument("--apk-sha256", required=True)
     parser.add_argument("--signer-sha256", required=True)
     parser.add_argument("--release-version", required=True)
+    parser.add_argument("--channel", choices=("nightly", "stable"), default="nightly")
     parser.add_argument("--version-code", type=int, required=True)
     parser.add_argument("--producer-attempt", required=True)
     parser.add_argument("--universal-api28", action="store_true")
@@ -135,10 +142,23 @@ def main() -> None:
                    for digest in (args.manifest_sha256, args.apk_sha256, args.signer_sha256))
             or not 1 <= args.version_code <= 2_100_000_000):
         raise RuntimeError("APK admission requires immutable source, checksum and release inputs")
-    workflow = expected_workflow(os.environ, args.source_sha, args.producer_attempt, universal_api28=args.universal_api28)
+    workflow = expected_workflow(os.environ, args.source_sha, args.producer_attempt,
+                                 universal_api28=args.universal_api28, channel=args.channel)
     checked_checkout(ROOT, args.source_sha, label="APK admission release control")
-    version = resolve_release_version(requested_version=args.release_version, channel="nightly",
-                                      ref_name="", ref_type="", cargo_version=workspace_version())
+    cargo_version = workspace_version()
+    if args.channel == "stable":
+        ref_type = os.environ["GITHUB_REF_TYPE"]
+        identity = resolve_workflow_release(
+            event_name=os.environ["GITHUB_EVENT_NAME"], ref_type=ref_type, ref_name=os.environ["GITHUB_REF_NAME"],
+            requested_channel="", requested_version=args.release_version, publish=False,
+            stable_rehearsal=ref_type == "branch", rehearse_distributions=False, cargo_version=cargo_version,
+        )
+        if identity["channel"] != "stable":
+            raise RuntimeError("stable APK admission requires a numbered release")
+        version = identity["version"]
+    else:
+        version = resolve_release_version(requested_version=args.release_version, channel=args.channel,
+                                          ref_name="", ref_type="", cargo_version=cargo_version)
 
     harness = checked_checkout(args.harness_repo, args.harness_sha, label="APK admission Harness")
     owner = harness / "emule_test_harness/android_apk_lifecycle.py"
@@ -154,7 +174,7 @@ def main() -> None:
                   source_sha=args.source_sha, manifest_sha256=args.manifest_sha256,
                   expected_cert_sha256=args.signer_sha256, **contract)
     check_apk_identity(value, materials=materials, version=version, code=args.version_code,
-                       apk_sha256=args.apk_sha256, workflow=workflow)
+                       apk_sha256=args.apk_sha256, workflow=workflow, channel=args.channel)
     sbom_name = f"emulebb-rust-v{version}-android-universal.sbom.spdx.json"
     sbom = args.payload / sbom_name
     if value.get("sbom") != sbom_name or not sbom.is_file() or sbom.is_symlink():
@@ -163,7 +183,8 @@ def main() -> None:
         if hashlib.file_digest(stream, "sha256").hexdigest() != value.get("sbomSha256"):
             raise RuntimeError("Signed APK SBOM does not match the verified manifest")
     peer_sha256 = check_peer_payload(args.peer_payload, version=version, environment=os.environ,
-        universal_api28=args.universal_api28, materials={**materials, "emulebbBuild": args.peer_builder_sha})
+        universal_api28=args.universal_api28, materials={**materials, "emulebbBuild": args.peer_builder_sha},
+        channel=args.channel)
     checked_checkout(harness, args.harness_sha, label="APK admission Harness")
     print(json.dumps({"apkSha256": args.apk_sha256, "manifestSha256": args.manifest_sha256,
                       "peerSha256": peer_sha256, "workflow": workflow,

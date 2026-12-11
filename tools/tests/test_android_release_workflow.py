@@ -21,6 +21,13 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
     def test_current_android_release_graph_passes_policy(self):
         self.assertEqual(POLICY.check_release_android_packages(self.text), [])
 
+    def test_admission_must_use_the_selected_release_channel(self):
+        workflow = self.text.replace('--channel "$RELEASE_CHANNEL" --universal-api28',
+                                     '--channel nightly --universal-api28', 1)
+        self.assertNotEqual(workflow, self.text)
+        self.assertIn("tools/check_release_apk.py must bind all trusted APK authorities",
+                      POLICY.check_release_android_packages(workflow))
+
     def test_api28_child_permissions_remain_read_only_under_the_caller_ceiling(self):
         for job in ("prepare", "verify-source", "android-package", "android-apk-package", "android-apk-admission",
                     "android-apk-qualification", "assemble-android-api28-candidate"):

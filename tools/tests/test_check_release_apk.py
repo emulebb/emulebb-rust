@@ -53,6 +53,17 @@ class ReleaseApkTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 check_apk_identity({**self.manifest, field: value}, **self.arguments)
 
+    def test_stable_apk_must_match_explicit_channel_version_and_source(self):
+        version = "1.2.3"
+        manifest = {**self.manifest,
+                    "buildIdentity": {"sourceRevision": "a" * 40, "version": version, "channel": "stable"},
+                    "apk": {**self.manifest["apk"], "path": f"emulebb-rust-v{version}-android-universal.apk"}}
+        options = {**self.arguments, "version": version, "channel": "stable"}
+        check_apk_identity(manifest, **options)
+        for key, value in (("channel", "nightly"), ("version", "1.2.4"), ("sourceRevision", "b" * 40)):
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "prepared release identity"):
+                check_apk_identity({**manifest, "buildIdentity": {**manifest["buildIdentity"], key: value}}, **options)
+
     def test_reexecution_accepts_exact_earlier_producer_only_inside_the_same_run(self):
         environment = {
             "GITHUB_ACTIONS": "true",
@@ -124,6 +135,22 @@ class ReleaseApkTests(unittest.TestCase):
                           {"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_REF_TYPE": "tag"}):
             with self.subTest(overrides=overrides), self.assertRaisesRegex(RuntimeError, "manual branch run or scheduled main"):
                 expected_workflow({**environment, **overrides}, "a" * 40, "1", universal_api28=True)
+
+    def test_stable_universal_apk_admits_only_tag_or_manual_events(self):
+        environment = {"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW_SHA": self.workflow["workflowSha"],
+                       "GITHUB_REPOSITORY": self.workflow["repository"], "GITHUB_RUN_ID": self.workflow["runId"],
+                       "GITHUB_RUN_ATTEMPT": "1"}
+        for event, ref_type in (("push", "tag"), ("workflow_dispatch", "tag"), ("workflow_dispatch", "branch")):
+            with self.subTest(event=event, ref_type=ref_type):
+                context = {**environment, "GITHUB_EVENT_NAME": event, "GITHUB_REF_TYPE": ref_type}
+                self.assertEqual(expected_workflow(context, "a" * 40, "1", universal_api28=True, channel="stable"),
+                                 self.workflow)
+                with self.assertRaisesRegex(RuntimeError, "stable APK admission requires"):
+                    expected_workflow(context, "a" * 40, "1", channel="stable")
+        for event, ref_type in (("push", "branch"), ("pull_request", "branch"), ("schedule", "branch")):
+            with self.subTest(event=event), self.assertRaisesRegex(RuntimeError, "stable APK admission requires"):
+                expected_workflow({**environment, "GITHUB_EVENT_NAME": event, "GITHUB_REF_TYPE": ref_type},
+                                  "a" * 40, "1", universal_api28=True, channel="stable")
 
 
 if __name__ == "__main__":
