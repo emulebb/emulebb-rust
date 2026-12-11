@@ -166,7 +166,7 @@ enum Response {
     Friend(Option<Friend>),
     Category(Result<Option<crate::Category>, CategoryNameConflict>),
     LibraryTags(Result<crate::LibraryTagReply, emulebb_metadata::LibraryTagError>),
-    IgnoreRules(Option<crate::LibraryReply<crate::SharedFileIgnores>>),
+    IgnoreRules(Option<crate::SharedFileIgnoresReply>),
     LibrarySharing(crate::LibrarySharingReply),
     LibraryMetadata(bool),
     Downloads(crate::DownloadControlBatch),

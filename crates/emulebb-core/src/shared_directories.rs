@@ -677,7 +677,7 @@ impl SharedFileIgnorePolicy {
 pub(crate) fn validate_shared_file_ignore_pattern(pattern: &str) -> Result<()> {
     anyhow::ensure!(
         !pattern.is_empty() && pattern.len() <= 255 && pattern == pattern.trim(),
-        "ignore pattern must be 1 to 255 characters without surrounding whitespace"
+        "ignore pattern must be 1 to 255 UTF-8 bytes without surrounding whitespace"
     );
     anyhow::ensure!(
         !pattern.contains(['/', '\\']),

@@ -356,6 +356,7 @@ pub use shared_directories::{
 use shared_directories::{
     is_shared_file_ignore_rule, load_shared_file_ignore_policy, reload_progress_snapshot,
 };
+pub use shared_file_api::SharedFileIgnoresReply;
 
 mod network_status_defaults;
 mod rest_model;

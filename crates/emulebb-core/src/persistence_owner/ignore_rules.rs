@@ -1,14 +1,16 @@
 //! Sharing exclusions and their scanner publication share one retained request.
 use super::*;
 use crate::{
-    LibraryReply, SharedFileIgnorePattern, SharedFileIgnores,
+    LibraryReply, SharedFileIgnorePattern, SharedFileIgnores, SharedFileIgnoresReply,
     library_policy::RESULT_BYTES,
     shared_directories::{ReloadReservation, reserve_root_reload, shared_file_ignore_rules},
+    shared_file_api::IGNORE_WIRE_BYTES,
 };
 use emulebb_metadata::{SharedIgnoreCommitUncertain, SharedIgnoreEdit, SharedIgnoreSnapshot};
 
 // The built-in rule projection has a fixed number of short records.
 const SNAPSHOT_BYTES: usize = RESULT_BYTES - 8 * 1024;
+const REPLY_BYTES: usize = RESULT_BYTES + IGNORE_WIRE_BYTES;
 
 pub(crate) enum IgnoreRuleRequest {
     List,
@@ -45,7 +47,7 @@ impl PersistenceOwner {
         &self,
         core: &crate::EmulebbCore,
         request: IgnoreRuleRequest,
-    ) -> Result<LibraryReply<SharedFileIgnores>, PersistenceError> {
+    ) -> Result<SharedFileIgnoresReply, PersistenceError> {
         let reload_needed = request.writes();
         let charge = match &request {
             IgnoreRuleRequest::List => 0,
@@ -56,7 +58,7 @@ impl PersistenceOwner {
         };
         let charge = charge
             .checked_mul(4)
-            .and_then(|bytes| bytes.checked_add(FIXED_CHARGE + RESULT_BYTES))
+            .and_then(|bytes| bytes.checked_add(FIXED_CHARGE + REPLY_BYTES))
             .ok_or(PersistenceError::TooLarge)?;
         match self
             .submit_reserved(charge, || {
@@ -104,7 +106,7 @@ pub(super) async fn process(
     else {
         unreachable!()
     };
-    let lease = request.permit.transfer_bytes(RESULT_BYTES)?;
+    let lease = request.permit.transfer_bytes(REPLY_BYTES)?;
     let (response, receive) = oneshot::channel();
     db.send(DbRequest {
         command: DbCommand::IgnoreRules(command.request),
@@ -160,16 +162,59 @@ pub(super) async fn process(
         .into_iter()
         .map(|pattern| SharedFileIgnorePattern { pattern })
         .collect();
-    Ok(Response::IgnoreRules(Some(LibraryReply {
-        value: SharedFileIgnores { custom, defaults },
-        lease,
+    Ok(Response::IgnoreRules(Some(SharedFileIgnoresReply {
+        reply: LibraryReply {
+            value: SharedFileIgnores { custom, defaults },
+            lease,
+        },
+        changed,
     })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persistence_owner::tests::usage;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn shared_file_ignore_reply_retains_wire_bytes_under_pressure() {
+        let core =
+            crate::EmulebbCore::new_in_memory("test", crate::FileIndex::in_memory().unwrap())
+                .unwrap();
+        let owner = core
+            .persistence_owner
+            .owner(&core.metadata_store, &core.state)
+            .unwrap();
+        let pattern = format!("{}*", "é".repeat(127));
+        assert_eq!(pattern.len(), 255);
+        assert!(
+            core.add_shared_file_ignore_pattern(&format!("{pattern}x"))
+                .await
+                .is_err()
+        );
+        let reply = core.add_shared_file_ignore_pattern(&pattern).await.unwrap();
+        crate::shared_directories::drain_reload(&core)
+            .await
+            .unwrap();
+        assert_eq!(usage(&owner), (0, REPLY_BYTES));
+        let pressure = reply
+            .reply
+            .lease
+            .reserve_output(reply.reply.lease.output_limit())
+            .unwrap();
+        let body = reply.into_json(|rules| rules).unwrap();
+        let rules: SharedFileIgnores = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rules.custom[0].pattern, pattern);
+        let size = body.len();
+        let frame = body.slice(0..1);
+        drop(body);
+        drop(pressure);
+        assert_eq!(usage(&owner), (0, size));
+        drop(frame);
+        assert_eq!(usage(&owner), (0, 0));
+        core.drain_persistence().await.unwrap();
+    }
 
     #[tokio::test]
     async fn shared_ignore_rules_reload_after_the_committed_caller_disconnects() {

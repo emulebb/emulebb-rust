@@ -3,7 +3,7 @@ use crate::persistence_owner::{ByteLease, PersistenceError};
 use anyhow::{Result, ensure};
 use bytes::Bytes;
 use emulebb_ed2k::ed2k_transfer::{LocalMutationError, encode_bounded_json};
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 
 pub(crate) const RESULT_BYTES: usize = 64 * 1024;
 
@@ -40,7 +40,7 @@ pub(crate) fn validate_hashes(hashes: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The existing owner charges backing storage until serialization or caller drop.
+/// The profile owner keeps the result charged while it is retained.
 pub struct LibraryReply<T> {
     pub(crate) value: T,
     pub(crate) lease: ByteLease,
@@ -108,11 +108,5 @@ impl<T> LibraryReply<T> {
 impl AsRef<[u8]> for LibraryReply<Box<[u8]>> {
     fn as_ref(&self) -> &[u8] {
         &self.value
-    }
-}
-
-impl<T: Serialize> Serialize for LibraryReply<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        self.value.serialize(serializer)
     }
 }
