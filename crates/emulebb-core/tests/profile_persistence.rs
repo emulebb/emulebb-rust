@@ -65,7 +65,7 @@ async fn profile_state_survives_core_restart() {
     assert_eq!(values.transfers.download_limit_bytes_per_second, 2097152);
     assert!(!values.network.kad_enabled);
 
-    let page = reloaded.category_page(0, 100, |_| Ok(0)).await.unwrap();
+    let page = reloaded.category_page(0, 100, |_| ()).await.unwrap();
     let categories = &page.value().categories;
     assert_eq!(categories.len(), 1);
     assert_eq!(categories[0].name, "Samples");
@@ -110,7 +110,7 @@ async fn profile_state_survives_core_restart() {
     let reloaded_again = open_core(&metadata_path, &transfer_root);
     assert!(
         reloaded_again
-            .category_page(0, 100, |_| Ok(0))
+            .category_page(0, 100, |_| ())
             .await
             .unwrap()
             .value()

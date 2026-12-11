@@ -10,9 +10,7 @@ use serde_json::json;
 
 use emulebb_core::{
     CATEGORY_PAGE_MAX_ROWS, CATEGORY_PAGE_WIRE_BYTES, Category, CategoryCreate, CategoryUpdate,
-    PersistenceError,
 };
-use emulebb_ed2k::ed2k_transfer::bounded_json_len;
 
 use super::resource::{decode_cursor, encode_cursor, identity, page_document, wire_json};
 use crate::handlers::prelude::*;
@@ -54,13 +52,7 @@ pub(crate) async fn categories(
     };
     let reply = match state
         .core
-        .category_page(after, limit, |next_id| {
-            bounded_json_len(
-                &category_page_document(&[], next_id),
-                CATEGORY_PAGE_WIRE_BYTES,
-            )
-            .map_err(|_| PersistenceError::Worker)
-        })
+        .category_page(after, limit, |next_id| category_page_document(&[], next_id))
         .await
     {
         Ok(reply) => reply,

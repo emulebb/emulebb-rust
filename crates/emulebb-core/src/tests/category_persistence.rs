@@ -98,7 +98,7 @@ async fn category_ids_survive_deletion_and_names_are_ascii_case_insensitive() {
     let next = core.create_category(category_create("Next")).await.unwrap();
     assert!(next.id > third.id);
     assert_eq!(
-        core.category_page(0, 100, |_| Ok(0))
+        core.category_page(0, 100, |_| ())
             .await
             .unwrap()
             .value()
@@ -155,7 +155,7 @@ async fn concurrent_case_equivalent_creates_have_one_winner() {
     assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
     let failure = first.err().or_else(|| second.err()).unwrap();
     assert!(failure.downcast_ref::<CategoryNameConflict>().is_some());
-    let page = core.category_page(0, 100, |_| Ok(0)).await.unwrap();
+    let page = core.category_page(0, 100, |_| ()).await.unwrap();
     assert_eq!(page.value().categories.len(), 1);
     core.drain_persistence().await.unwrap();
 }

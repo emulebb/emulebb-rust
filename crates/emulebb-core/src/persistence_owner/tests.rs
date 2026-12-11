@@ -47,7 +47,7 @@ async fn category_page_reserves_clone_bytes_and_keeps_wire_bytes_for_the_last_sl
         .persistence_owner
         .owner(&core.metadata_store, &core.state)
         .unwrap();
-    let page = core.category_page(0, 100, |_| Ok(0)).await.unwrap();
+    let page = core.category_page(0, 100, |_| ()).await.unwrap();
     let cloned_bytes = std::mem::size_of::<crate::Category>() + "Mediaqueue".len();
     assert_eq!(usage(&owner), (0, cloned_bytes));
     let wire = page
@@ -63,7 +63,7 @@ async fn category_page_reserves_clone_bytes_and_keeps_wire_bytes_for_the_last_sl
     let pressure = owner
         .reserve_category_page(MAX_BYTES - cloned_bytes.max(wire_bytes))
         .unwrap();
-    let blocked = core.category_page(0, 100, |_| Ok(0)).await;
+    let blocked = core.category_page(0, 100, |_| ()).await;
     assert!(matches!(
         blocked
             .err()
@@ -71,7 +71,7 @@ async fn category_page_reserves_clone_bytes_and_keeps_wire_bytes_for_the_last_sl
         Some(PersistenceError::Busy)
     ));
     drop(fragment);
-    let page = core.category_page(0, 100, |_| Ok(0)).await.unwrap();
+    let page = core.category_page(0, 100, |_| ()).await.unwrap();
     assert_eq!(page.value().categories[0].name, "Media");
     drop(page);
     drop(pressure);

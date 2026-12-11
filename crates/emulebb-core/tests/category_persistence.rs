@@ -146,7 +146,7 @@ async fn deleting_a_category_preserves_other_download_categories_and_names() {
         );
     }
     drop(page);
-    let page = core.category_page(0, 100, |_| Ok(0)).await.unwrap();
+    let page = core.category_page(0, 100, |_| ()).await.unwrap();
     let categories = &page.value().categories;
     assert!(
         categories

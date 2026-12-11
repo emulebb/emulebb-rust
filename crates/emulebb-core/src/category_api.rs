@@ -1,6 +1,7 @@
 use super::*;
 use crate::persistence_owner::category::{CategoryCommand, CategorySharingContext};
 use emulebb_ed2k::ed2k_transfer::{LocalMutationError, bounded_json_len};
+use serde::Serialize;
 use std::ops::Bound::{Excluded, Unbounded};
 
 pub const CATEGORY_PAGE_WIRE_BYTES: usize = 2 * 1024 * 1024;
@@ -13,12 +14,12 @@ pub struct CategoryPage {
 
 impl EmulebbCore {
     /// Read one page from the authoritative category cache in durable ID order.
-    /// The framing callback measures an empty response with the given continuation.
-    pub async fn category_page(
+    /// The framing callback supplies the response envelope with an empty row array.
+    pub async fn category_page<T: Serialize>(
         &self,
         after: i64,
         limit: usize,
-        framing_bytes: impl Fn(Option<i64>) -> Result<usize, PersistenceError>,
+        framing: impl Fn(Option<i64>) -> T,
     ) -> Result<LibraryReply<CategoryPage>> {
         anyhow::ensure!(
             after >= 0 && (1..=CATEGORY_PAGE_MAX_ROWS).contains(&limit),
@@ -42,7 +43,8 @@ impl EmulebbCore {
                 break;
             };
             let continuation = remaining.peek().is_some().then_some(id);
-            let framing = framing_bytes(continuation)?;
+            let framing = bounded_json_len(&framing(continuation), CATEGORY_PAGE_WIRE_BYTES)
+                .map_err(|_| PersistenceError::Worker)?;
             let available = CATEGORY_PAGE_WIRE_BYTES
                 .saturating_sub(framing)
                 .saturating_sub(wire_bytes)
