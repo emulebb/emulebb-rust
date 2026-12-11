@@ -47,7 +47,7 @@ enum CliCommand {
 enum ImportCommand {
     #[command(hide = true)]
     PrepareProfile,
-    #[command(about = "Import a portable MFC profile export (SQLite)")]
+    #[command(about = "Import a portable stock eMule or eMuleBB MFC library archive (SQLite)")]
     Profile {
         #[arg(value_name = "EXPORT")]
         manifest: PathBuf,
@@ -163,6 +163,15 @@ mod tests {
                 .profile
                 .is_none()
         );
+    }
+
+    #[test]
+    fn public_cli_import_help_names_both_sources() {
+        let help = Cli::try_parse_from(["emulebb-rust", "import", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("stock eMule or eMuleBB MFC"));
+        assert!(!help.contains("prepare-profile"));
     }
 
     #[test]
