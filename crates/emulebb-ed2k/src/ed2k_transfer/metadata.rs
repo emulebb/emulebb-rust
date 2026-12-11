@@ -691,8 +691,14 @@ impl Ed2kTransferRuntime {
             rating: manifest.rating,
         };
         let metadata = self.metadata.clone();
-        tokio::task::spawn_blocking(move || metadata.upsert_verified_local_content(&content))
-            .await??;
+        tokio::task::spawn_blocking(move || {
+            ensure!(
+                !super::is_internal_download_file(&metadata, &content.path)?,
+                "delivered output belongs to internal download storage"
+            );
+            metadata.upsert_verified_local_content(&content)
+        })
+        .await??;
         Ok((path, fingerprint))
     }
 

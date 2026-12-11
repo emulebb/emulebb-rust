@@ -586,6 +586,11 @@ impl LocalMutationRegistry {
                         observed_root,
                         ignore_revision,
                     } => {
+                        if !super::DownloadStorageExclusions::new(&metadata)?
+                            .verifies_public_file(&path, &fingerprint)?
+                        {
+                            return Ok(0);
+                        }
                         let admission = metadata.admit_shared_path_with_projection(
                             &root,
                             &path,

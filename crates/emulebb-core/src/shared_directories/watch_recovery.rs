@@ -107,16 +107,17 @@ async fn run_watch_recovery(
         let mut files = Vec::new();
         let skipped =
             collect_shared_directory_files_with_policy(&walk_path, &mut files, &policy, true)?;
-        if metadata.delivery_output_exclusions_present()? {
-            let mut allowed = Vec::with_capacity(files.len());
-            for file in files {
-                if !metadata.delivery_output_is_excluded(&file.path)? {
-                    allowed.push(file);
-                }
+        let mut storage = DownloadStorageExclusions::new(&metadata)?;
+        let check_delivery = metadata.delivery_output_exclusions_present()?;
+        let mut allowed = Vec::with_capacity(files.len());
+        for file in files {
+            if !storage.contains_file(&file.path)?
+                && !(check_delivery && metadata.delivery_output_is_excluded(&file.path)?)
+            {
+                allowed.push(file);
             }
-            files = allowed;
         }
-        Ok::<_, anyhow::Error>((watermark, identity, files, skipped))
+        Ok::<_, anyhow::Error>((watermark, identity, allowed, skipped))
     })
     .await??;
     check_scan_ignore_policy(core, revision)?;
@@ -179,7 +180,14 @@ async fn run_watch_recovery(
     let metadata = core.metadata_store.clone();
     let changed = tokio::task::spawn_blocking(move || {
         let _mutation = mutation;
-        metadata.recover_watched_root_memberships(&path, &watermark, members)
+        let mut storage = DownloadStorageExclusions::new(&metadata)?;
+        let mut allowed = Vec::with_capacity(members.len());
+        for member in members {
+            if storage.verifies_public_file(&member.0, &member.2)? {
+                allowed.push(member);
+            }
+        }
+        metadata.recover_watched_root_memberships(&path, &watermark, allowed)
     })
     .await??;
     for reused in plan.reused_shares {

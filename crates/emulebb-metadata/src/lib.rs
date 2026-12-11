@@ -57,6 +57,7 @@ mod download_payload_store;
 mod download_peer_store;
 pub use download_payload_store::{MetadataDownloadPayload, MetadataDownloadPayloadPage};
 mod download_progress_store;
+mod download_storage_exclusion;
 pub use download_execution_store::{
     MetadataDownloadExecutionHeader, MetadataDownloadExecutionRow, MetadataDownloadGeometry,
 };

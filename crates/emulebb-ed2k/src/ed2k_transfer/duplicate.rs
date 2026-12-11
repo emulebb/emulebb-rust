@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use emulebb_metadata::{MetadataCurrentSharedFile, NativeFileFingerprint};
+use emulebb_metadata::{MetadataSharedCopyCandidate, MetadataStore, NativeFileFingerprint};
 
 use super::Ed2kTransferRuntime;
 
@@ -11,34 +11,40 @@ pub(super) struct PresentSharedSource {
     pub(super) fingerprint: NativeFileFingerprint,
 }
 
-/// Select the first active path whose on-disk identity still matches its hash evidence.
-pub(super) fn first_present_source(
-    shared_files: Vec<MetadataCurrentSharedFile>,
-) -> Option<PresentSharedSource> {
-    shared_files.into_iter().find_map(|shared_file| {
-        present_source(
-            shared_file.source_path,
-            shared_file.file_size,
-            shared_file.source_fingerprint,
-        )
-    })
+/// Walk eligible copies by key, retaining at most one fingerprint and path.
+pub(super) fn first_verified_shared_source(
+    metadata: &MetadataStore,
+    file_hash: &str,
+) -> Result<Option<PresentSharedSource>> {
+    let mut storage = super::DownloadStorageExclusions::new(metadata)?;
+    let mut cursor = 0;
+    while let Some(candidate) = metadata.next_shared_copy(file_hash, cursor, 65_536)? {
+        cursor = candidate.path_id;
+        let Some(source) = verify_shared_candidate(&mut storage, candidate)? else {
+            continue;
+        };
+        if metadata.mark_session_verified_local_path(&source.metadata_path, &source.fingerprint)? {
+            return Ok(Some(source));
+        }
+    }
+    Ok(None)
 }
 
-pub(super) fn present_source(
-    metadata_path: PathBuf,
-    file_size: u64,
-    fingerprint: Option<NativeFileFingerprint>,
-) -> Option<PresentSharedSource> {
-    let fingerprint = fingerprint?;
-    let path = crate::long_path::long_path(&metadata_path);
-    let current = super::ingest::native_file_fingerprint(&path)?;
-    (fingerprint.size_bytes == file_size && fingerprint.safely_matches(&current)).then_some(
-        PresentSharedSource {
-            path,
-            metadata_path,
-            fingerprint,
-        },
-    )
+pub(super) fn verify_shared_candidate(
+    storage: &mut super::DownloadStorageExclusions<'_>,
+    candidate: MetadataSharedCopyCandidate,
+) -> Result<Option<PresentSharedSource>> {
+    let Some(fingerprint) = candidate.source_fingerprint else {
+        return Ok(None);
+    };
+    let path = crate::long_path::long_path(&candidate.source_path);
+    Ok((fingerprint.size_bytes == candidate.file_size
+        && storage.verifies_public_file(&path, &fingerprint)?)
+    .then_some(PresentSharedSource {
+        path,
+        metadata_path: candidate.source_path,
+        fingerprint,
+    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,30 +117,9 @@ impl Ed2kTransferRuntime {
     ) -> Result<Option<PresentSharedSource>> {
         let metadata = self.metadata.clone();
         let file_hash = file_hash.to_string();
-        tokio::task::spawn_blocking(move || {
-            let mut cursor = 0;
-            while let Some(candidate) = metadata.next_shared_copy(&file_hash, cursor, 65_536)? {
-                cursor = candidate.path_id;
-                if !super::shared_catalog::category_copy_matches(&candidate) {
-                    continue;
-                }
-                let Some(fingerprint) = candidate.source_fingerprint else {
-                    continue;
-                };
-                if metadata
-                    .mark_session_verified_local_path(&candidate.source_path, &fingerprint)?
-                {
-                    return Ok(Some(PresentSharedSource {
-                        path: crate::long_path::long_path(&candidate.source_path),
-                        metadata_path: candidate.source_path,
-                        fingerprint,
-                    }));
-                }
-            }
-            Ok(None)
-        })
-        .await
-        .context("ED2K shared-source evidence query task panicked")?
+        tokio::task::spawn_blocking(move || first_verified_shared_source(&metadata, &file_hash))
+            .await
+            .context("ED2K shared-source evidence query task panicked")?
     }
 
     /// Whether another persisted source still provides the verified bytes for

@@ -895,6 +895,7 @@ fn collect_initial_publish_candidates(
     root: &Path,
     output: &mut Vec<ScannedSharedFile>,
     policy: &SharedFileIgnorePolicy,
+    storage: &mut DownloadStorageExclusions<'_>,
 ) -> Result<usize> {
     let mut disk_key = scanned_disk_keys(root);
     let root = long_path(root);
@@ -929,6 +930,10 @@ fn collect_initial_publish_candidates(
             }
         };
         if !entry.file_type().is_file() {
+            continue;
+        }
+        if storage.contains_file(entry.path())? {
+            skipped_intake_count.set(skipped_intake_count.get() + 1);
             continue;
         }
         let metadata = match entry.metadata() {
@@ -1000,17 +1005,18 @@ async fn scan_initial_publish_cohort(core: &EmulebbCore) -> Result<(u64, Vec<Sca
         unreachable!()
     };
     let policy = load_shared_file_ignore_policy(core)?;
+    let metadata = core.metadata_store.clone();
     tokio::task::spawn_blocking(move || -> Result<_> {
         let mut candidates = Vec::new();
+        let mut storage = DownloadStorageExclusions::new(&metadata)?;
         for (root, _) in roots.into_iter().filter(|(_, observed)| *observed) {
-            collect_initial_publish_candidates(&root.path, &mut candidates, &policy).with_context(
-                || {
+            collect_initial_publish_candidates(&root.path, &mut candidates, &policy, &mut storage)
+                .with_context(|| {
                     format!(
                         "failed to scan initial publish candidates in {}",
                         root.path.display()
                     )
-                },
-            )?;
+                })?;
         }
         Ok((policy.revision(), select_initial_publish_cohort(candidates)))
     })
@@ -1033,6 +1039,7 @@ pub(crate) async fn scan_shared_directory_roots(
         let mut inaccessible_roots = Vec::new();
         let mut skipped_intake_count = 0;
         let check_exclusions = metadata.delivery_output_exclusions_present()?;
+        let mut storage = DownloadStorageExclusions::new(&metadata)?;
         for root in roots {
             let root_path = root.path;
             let watermark = metadata.shared_root_scan_watermark(&root_path)?;
@@ -1059,7 +1066,10 @@ pub(crate) async fn scan_shared_directory_roots(
                         // WHY: both outputs derive from the same path decision.
                         // New reservations after the planning check are fenced
                         // again by ingestion and the root membership commit.
-                        if check_exclusions && metadata.delivery_output_is_excluded(&file.path)? {
+                        if storage.contains_file(&file.path)?
+                            || (check_exclusions
+                                && metadata.delivery_output_is_excluded(&file.path)?)
+                        {
                             continue;
                         }
                         members.push(ScannedRootMember {
@@ -1242,11 +1252,17 @@ async fn persist_scanned_roots(
         let root_mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
         let result = tokio::task::spawn_blocking(move || {
             let _root_mutation = root_mutation;
-            let members = files.into_iter().filter_map(|file| {
-                let fingerprint = file.source_fingerprint?;
-                let relative = file.path.strip_prefix(&normalized_root).ok()?.to_path_buf();
-                Some((file.path, relative, fingerprint))
-            });
+            let mut storage = DownloadStorageExclusions::new(&metadata)?;
+            let mut members = Vec::with_capacity(files.len());
+            for file in files {
+                if let Some(fingerprint) = file.source_fingerprint
+                    && let Ok(relative) = file.path.strip_prefix(&normalized_root)
+                    && storage.verifies_public_file(&file.path, &fingerprint)?
+                {
+                    let relative = relative.to_path_buf();
+                    members.push((file.path, relative, fingerprint));
+                }
+            }
             metadata.replace_root_memberships(&root, &watermark, members)
         })
         .await?;
@@ -1309,7 +1325,7 @@ impl ScannedSharedFile {
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-use emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime;
+use emulebb_ed2k::ed2k_transfer::{DownloadStorageExclusions, Ed2kTransferRuntime};
 use emulebb_metadata::MetadataSharedSourceFailure;
 
 use crate::physical_disk::scanned_disk_keys;
@@ -1679,6 +1695,11 @@ async fn plan_incremental_reload_for(
                     if let Some(current) = fingerprint.as_ref()
                         && let Some(existing) = metadata.reusable_local_file_by_identity(current)?
                     {
+                        if !DownloadStorageExclusions::new(&metadata)?
+                            .verifies_public_file(&key, current)?
+                        {
+                            continue;
+                        }
                         let evidence = emulebb_metadata::NativeFileIdentityEvidence::new(
                             current.identity,
                             existing.secondary_identity,

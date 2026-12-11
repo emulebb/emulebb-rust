@@ -2128,6 +2128,11 @@ async fn auto_relocate_monitored_path(core: &EmulebbCore, from: &Path, to: &Path
     let hash = previous.hash.clone();
     let cached_fingerprint = fingerprint.clone();
     let cache_result = tokio::task::spawn_blocking(move || {
+        if !emulebb_ed2k::ed2k_transfer::DownloadStorageExclusions::new(&metadata)?
+            .verifies_public_file(&new_path, &cached_fingerprint)?
+        {
+            return Ok(false);
+        }
         let existing = metadata
             .reusable_local_file_by_identity(&cached_fingerprint)?
             .context("renamed source has no matching verified identity evidence")?;
@@ -2139,11 +2144,16 @@ async fn auto_relocate_monitored_path(core: &EmulebbCore, from: &Path, to: &Path
             cached_fingerprint.identity,
             existing.secondary_identity,
         )?;
-        metadata.upsert_local_file_instance(&new_path, &hash, &cached_fingerprint, evidence)
+        metadata.upsert_local_file_instance(&new_path, &hash, &cached_fingerprint, evidence)?;
+        Ok::<_, anyhow::Error>(true)
     })
     .await;
     match cache_result {
-        Ok(Ok(())) => {}
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            auto_unshare_monitored_path(core, from).await;
+            return false;
+        }
         Ok(Err(error)) => {
             tracing::warn!(from = %from.display(), to = %to.display(), %error, "failed to cache renamed shared path");
             return false;

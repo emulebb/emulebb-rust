@@ -241,9 +241,12 @@ pub(super) fn execute(
             .next_shared_copy(&hex::encode(hash), after, 65_536)
             .map(CategoryWrite::Copy),
         CategoryDbCommand::MarkCopy(candidate) => match candidate.source_fingerprint {
-            Some(fingerprint) => store
-                .mark_session_verified_local_path(&candidate.source_path, &fingerprint)
-                .map(CategoryWrite::Marked),
+            Some(fingerprint) => Ok(CategoryWrite::Marked(
+                emulebb_ed2k::ed2k_transfer::DownloadStorageExclusions::new(store)?
+                    .verifies_public_file(&candidate.source_path, &fingerprint)?
+                    && store
+                        .mark_session_verified_local_path(&candidate.source_path, &fingerprint)?,
+            )),
             None => Ok(CategoryWrite::Marked(false)),
         },
         CategoryDbCommand::Partial(hash) => store

@@ -382,6 +382,135 @@ async fn cancelled_direct_share_finishes_owned_index_membership_and_publication(
 }
 
 #[tokio::test]
+async fn overlapping_category_storage_does_not_share_internal_payloads() {
+    use crate::{CategoryCreate, DownloadCreate, DownloadCreateSource};
+    use emulebb_ed2k::ed2k_transfer::is_internal_download_file;
+    use emulebb_metadata::DownloadIntent;
+    use md4::{Digest, Md4};
+
+    let profile = scratch_dir("overlapping-category-storage");
+    let work = profile.join("category");
+    fs::create_dir(&work).unwrap();
+    let transfer_root = profile.join("temp");
+    let database = profile.join("metadata.sqlite");
+    let open = || {
+        EmulebbCore::new("test", FileIndex::open(&database).unwrap(), &transfer_root)
+            .unwrap()
+            .with_profile_dir(profile.clone())
+    };
+    let core = open();
+    let category = core
+        .create_category(CategoryCreate {
+            name: "Overlap".into(),
+            temp_dir: Some(Some("category".into())),
+            destination_dir: Some(Some("category".into())),
+            comment: None,
+        })
+        .await
+        .unwrap();
+    let part_size = emulebb_ed2k::ed2k_transfer::ED2K_PART_SIZE;
+    let part = vec![0x35; part_size as usize];
+    let part_hashes: Vec<[u8; 16]> = vec![Md4::digest(&part).into(), Md4::digest(b"tail").into()];
+    let hash = Ed2kHash::from_bytes(Md4::digest(part_hashes.concat()).into());
+    let (_, reply) = core
+        .create_download(DownloadCreate {
+            source: DownloadCreateSource::Content {
+                hash: hash.to_string(),
+                name: "Original.bin".into(),
+                size_bytes: Some(part_size + 4),
+            },
+            category: Some(category.name),
+            intent: DownloadIntent::Stopped,
+            redownload: false,
+        })
+        .await
+        .unwrap();
+    let id = reply.id;
+    drop(reply);
+    core.start_download(id).await.unwrap();
+    let reserved = core
+        .metadata_store
+        .download_job(id)
+        .unwrap()
+        .unwrap()
+        .storage
+        .unwrap();
+    assert!(reserved.identity.is_none());
+    assert_eq!(reserved.path.parent(), Some(work.as_path()));
+    let private_file = reserved.path.join("pieces.bin");
+    // Model the exclusive allocation window before native ID publication.
+    fs::create_dir(&reserved.path).unwrap();
+    assert!(is_internal_download_file(&core.metadata_store, &private_file).unwrap());
+    fs::remove_dir(&reserved.path).unwrap();
+    let (guard, transfer) = core.select_download_execution(id).await.unwrap().unwrap();
+    let token = transfer.job_token();
+    drop(
+        core.ed2k_transfers
+            .store_md4_hashset(token, part_hashes)
+            .await
+            .unwrap(),
+    );
+    core.ed2k_transfers
+        .store_piece_data(token, 0, &part)
+        .await
+        .unwrap();
+    assert!(private_file.is_file());
+    assert!(
+        core.metadata_store
+            .partial_share_for_category_reconciliation(&hash.to_string())
+            .unwrap()
+            .is_some()
+    );
+    let neighboring = work.join("pieces.bin");
+    fs::write(&neighboring, b"ordinary neighboring file").unwrap();
+
+    let scan = scan_shared_files(&core).await.unwrap();
+    assert_eq!(names(scan.files), vec!["pieces.bin"]);
+    let (_, cohort) = scan_initial_publish_cohort(&core).await.unwrap();
+    assert_eq!(names(cohort), vec!["pieces.bin"]);
+    let error = core
+        .ed2k_transfers
+        .ingest_local_file(&private_file, "pieces.bin")
+        .await
+        .unwrap_err();
+    assert!(error.is::<emulebb_ed2k::ed2k_transfer::InternalDownloadFile>());
+    drop(guard);
+    core.drain_persistence().await.unwrap();
+    drop(core);
+
+    let reopened = open();
+    let old_dir = private_file.parent().unwrap();
+    let alias = work
+        .join(".")
+        .join(old_dir.file_name().unwrap())
+        .join("pieces.bin");
+    assert!(is_internal_download_file(&reopened.metadata_store, &alias).unwrap());
+    #[cfg(unix)]
+    {
+        let linked = profile.join("alias");
+        std::os::unix::fs::symlink(old_dir, &linked).unwrap();
+        assert!(
+            is_internal_download_file(&reopened.metadata_store, &linked.join("pieces.bin"))
+                .unwrap()
+        );
+    }
+    // A retained cleanup rename changes the path, but it leaves the directory identity.
+    let moved = work.join(".r-test-owned-storage");
+    fs::rename(old_dir, &moved).unwrap();
+    assert!(
+        is_internal_download_file(&reopened.metadata_store, &moved.join("pieces.bin")).unwrap()
+    );
+    assert!(!is_internal_download_file(&reopened.metadata_store, &neighboring).unwrap());
+    assert_eq!(
+        names(scan_shared_files(&reopened).await.unwrap().files),
+        vec!["pieces.bin"]
+    );
+    reopened.drain_persistence().await.unwrap();
+    drop(reopened);
+    fs::remove_dir_all(profile).unwrap();
+}
+
+#[tokio::test]
 async fn reserved_partial_is_excluded_from_scan_and_direct_share() {
     let root = scratch_dir("reserved-partial");
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();

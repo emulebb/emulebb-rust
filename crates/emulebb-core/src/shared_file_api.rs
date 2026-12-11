@@ -130,7 +130,14 @@ impl EmulebbCore {
                     ignore_revision,
                 }),
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.is::<emulebb_ed2k::ed2k_transfer::InternalDownloadFile>() {
+                    anyhow::Error::new(SharePathIgnored)
+                } else {
+                    error
+                }
+            })?;
         self.queue_ed2k_shared_catalog_publish();
         Ok(local_share_from_summary(summary))
     }

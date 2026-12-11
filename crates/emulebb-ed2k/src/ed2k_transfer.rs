@@ -72,6 +72,10 @@ mod download_coordinator;
 mod download_pick;
 mod download_scheduling;
 pub use download_scheduling::DownloadSchedulingState;
+mod download_storage_exclusion;
+pub use download_storage_exclusion::{
+    DownloadStorageExclusions, InternalDownloadFile, is_internal_download_file,
+};
 mod download_throttle;
 mod duplicate;
 mod fs_durability;
