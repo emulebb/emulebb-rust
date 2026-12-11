@@ -30,6 +30,32 @@ jobs:
         run: python -m pip install -r tools/requirements-ci.txt
       - name: Check cross-repository CI and release policy before compiling
         run: python tools/check_rust_client_policy.py
+      - name: Read pinned REST contract inputs
+        id: rest-pins
+        run: python -B tools/check_rest_contract.py pins
+      - name: Checkout pinned REST validator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ steps.rest-pins.outputs.harness_sha }}
+          path: .ci/emulebb-build-tests
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/check-rust-openapi-routes.py
+            /emule_test_harness/
+      - name: Checkout pinned OpenAPI contract
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ steps.rest-pins.outputs.tooling_sha }}
+          path: .ci/emulebb-tooling
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+      - name: Check pinned REST contract before native tool setup
+        run: python -B tools/check_rest_contract.py check --harness .ci/emulebb-build-tests --tooling .ci/emulebb-tooling
 
       - name: Checkout emulebb-miniupnp (native C source)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

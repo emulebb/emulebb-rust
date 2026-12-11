@@ -783,10 +783,15 @@ def check_required_ci_gates(
             errors.append("CI must call the shared preflight without passing checkout inputs")
     preflight = (yaml.safe_load(preflight_source) or {}).get("jobs", {}).get("preflight", {})
     steps = preflight.get("steps", [])
-    native_refs = {
+    checkout_refs = {
         step.get("with", {}).get("repository"): step.get("with", {}).get("ref")
         for step in steps if step.get("uses", "").startswith("actions/checkout@") and step.get("with", {}).get("repository")
     }
+    rest_inputs = {"emulebb/emulebb-build-tests": "${{ steps.rest-pins.outputs.harness_sha }}",
+                   "emulebb/emulebb-tooling": "${{ steps.rest-pins.outputs.tooling_sha }}"}
+    if {repository: checkout_refs.pop(repository, None) for repository in rest_inputs} != rest_inputs:
+        errors.append("shared preflight must check out the REST inputs from Rust manifest pins")
+    native_refs = checkout_refs
     native_inputs = {"emulebb/emulebb-miniupnp": "MINIUPNP_REF",
                      "emulebb/emulebb-libpcpnatpmp": "PCPNATPMP_REF"}
     if (native_refs.keys() != native_inputs.keys()
@@ -798,11 +803,14 @@ def check_required_ci_gates(
         errors.append("preflight must not waive failed checks")
     source_check = "python tools/ci_environment.py --scope quality --require-native-inputs"
     commands = [step.get("run") for step in steps if step.get("if") is None]
-    checks = ("python tools/check_rust_client_policy.py", source_check, "python tools/test_webui.py --typecheck-only",
-              "python tools/rust_quality_gate.py clippy", source_check)
+    checks = ("python tools/check_rust_client_policy.py", "python -B tools/check_rest_contract.py pins",
+              "python -B tools/check_rest_contract.py check --harness .ci/emulebb-build-tests --tooling .ci/emulebb-tooling",
+              source_check, "python tools/test_webui.py --typecheck-only", "python tools/rust_quality_gate.py clippy",
+              source_check)
     selected = [command for command in commands if command in checks]
     if selected != list(checks):
-        errors.append("preflight must retain unconditional source fences, locked WebUI typecheck and workspace Clippy")
+        errors.append("preflight must retain unconditional source fences, pinned REST validation, "
+                      "locked WebUI typecheck and workspace Clippy")
     aggregate_steps = jobs.get("required-ci", {}).get("steps", [])
     aggregate = aggregate_steps[0] if aggregate_steps else {}
     if aggregate.get("env", {}).get("PREFLIGHT_RESULT") != "${{ needs.preflight.result }}":
