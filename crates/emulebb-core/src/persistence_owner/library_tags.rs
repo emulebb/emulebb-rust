@@ -1,15 +1,15 @@
 //! Tag commands use the existing profile coordinator and blocking SQL worker.
 use super::*;
 use crate::LibraryReply;
+use crate::library_policy::RESULT_BYTES;
 use crate::library_tags::{
-    LibraryTag, LibraryTagAssignment, LibraryTagChange, LibraryTagPage, LibraryTagRequest,
-    LibraryTagValue,
+    LibraryTag, LibraryTagAssignment, LibraryTagChange, LibraryTagPage, LibraryTagReply,
+    LibraryTagRequest, LibraryTagValue, TAG_WIRE_BYTES,
 };
 use emulebb_metadata::{LibraryPolicyCommitUncertain, LibraryTagError};
 
-// Covers 200 names of at most 64 bytes, vector capacity, and response projection.
-// Reserve before SQL so a successful commit never needs another admission wait.
-use crate::library_policy::RESULT_BYTES;
+// Keep the projected value and wire bytes charged together through encoding.
+const REPLY_BYTES: usize = RESULT_BYTES + TAG_WIRE_BYTES;
 pub(super) type Outcome = Result<LibraryTagValue, LibraryTagError>;
 
 fn persistence(error: anyhow::Error) -> PersistenceError {
@@ -111,11 +111,11 @@ impl PersistenceOwner {
     pub(crate) async fn library_tags(
         &self,
         request: &LibraryTagRequest,
-    ) -> Result<Result<LibraryReply<LibraryTagValue>, LibraryTagError>, PersistenceError> {
+    ) -> Result<Result<LibraryTagReply, LibraryTagError>, PersistenceError> {
         let charge = request
             .payload_bytes()
             .and_then(|bytes| bytes.checked_mul(4))
-            .and_then(|bytes| bytes.checked_add(FIXED_CHARGE + RESULT_BYTES))
+            .and_then(|bytes| bytes.checked_add(FIXED_CHARGE + REPLY_BYTES))
             .ok_or(PersistenceError::TooLarge)?;
         match self
             .submit_reserved(charge, || Ok(Command::LibraryTags(request.clone())))
@@ -137,7 +137,7 @@ pub(super) async fn process(
         unreachable!()
     };
     let writing = command.writes();
-    let lease = request.permit.transfer_bytes(RESULT_BYTES)?;
+    let lease = request.permit.transfer_bytes(REPLY_BYTES)?;
     #[cfg(test)]
     let gate = publication_gate.lock().unwrap().clone();
     #[cfg(test)]
@@ -165,9 +165,10 @@ pub(super) async fn process(
             PersistenceError::Worker
         });
     };
-    Ok(Response::LibraryTags(
-        value.map(|value| LibraryReply { value, lease }),
-    ))
+    Ok(Response::LibraryTags(value.map(|value| LibraryTagReply {
+        reply: LibraryReply { value, lease },
+        writing,
+    })))
 }
 
 #[cfg(test)]

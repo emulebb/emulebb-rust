@@ -2,7 +2,8 @@
 
 use super::prelude::*;
 use super::resource::{
-    HashOutcome, decode_cursor, encode_cursor, invalid, invalid_cursor, item, page,
+    HashOutcome, decode_cursor, encode_cursor, invalid, invalid_cursor, item_document,
+    page_document, wire_json,
 };
 use crate::ErrorCode;
 use axum::{
@@ -54,6 +55,17 @@ fn unexpected() -> Response {
     super::persistence::persistence_error(emulebb_core::PersistenceError::Worker.into())
 }
 
+fn tag_json(status: StatusCode, body: Result<Bytes, emulebb_core::PersistenceError>) -> Response {
+    match body {
+        Ok(bytes) => {
+            let mut response = wire_json(bytes);
+            *response.status_mut() = status;
+            response
+        }
+        Err(error) => super::persistence::persistence_error(error.into()),
+    }
+}
+
 pub(crate) async fn create_library_tag(State(state): State<RestState>, body: Bytes) -> Response {
     let request = match parse_required_json_body::<Create>(&body) {
         Ok(value) => value,
@@ -70,17 +82,19 @@ pub(crate) async fn create_library_tag(State(state): State<RestState>, body: Byt
                 return unexpected();
             };
             let location = format!("/api/v1/library/tags/{}", tag.name);
-            let mut response = item(
+            let mut response = tag_json(
                 StatusCode::CREATED,
-                reply.map(|value| match value {
-                    LibraryTagValue::Tag(Some(tag)) => tag,
+                reply.into_json(|value| match value {
+                    LibraryTagValue::Tag(Some(tag)) => item_document(tag),
                     _ => unreachable!(),
                 }),
             );
-            response.headers_mut().insert(
-                header::LOCATION,
-                location.parse().expect("ASCII tag identity"),
-            );
+            if response.status() == StatusCode::CREATED {
+                response.headers_mut().insert(
+                    header::LOCATION,
+                    location.parse().expect("ASCII tag identity"),
+                );
+            }
             response
         }
     }
@@ -93,10 +107,10 @@ pub(crate) async fn library_tag(
         Err(value) => error(value),
         Ok(reply) => match reply.value() {
             LibraryTagValue::Tag(None) => missing("library tag not found"),
-            LibraryTagValue::Tag(Some(_)) => item(
+            LibraryTagValue::Tag(Some(_)) => tag_json(
                 StatusCode::OK,
-                reply.map(|value| match value {
-                    LibraryTagValue::Tag(Some(tag)) => tag,
+                reply.into_json(|value| match value {
+                    LibraryTagValue::Tag(Some(tag)) => item_document(tag),
                     _ => unreachable!(),
                 }),
             ),
@@ -167,13 +181,14 @@ async fn list(state: RestState, hash: Option<String>, raw: Option<String>) -> Re
                 LibraryTagValue::Page(None) => return missing("library file not found"),
                 _ => return unexpected(),
             };
-            page(
-                reply.map(|value| match value {
-                    LibraryTagValue::Page(Some(value)) => value.tags,
+            tag_json(
+                StatusCode::OK,
+                reply.into_json(|value| match value {
+                    LibraryTagValue::Page(Some(value)) => {
+                        page_document(value.tags, next, more, None)
+                    }
                     _ => unreachable!(),
                 }),
-                next,
-                more,
             )
         }
     }
@@ -211,13 +226,13 @@ async fn change(state: RestState, body: Bytes, assigned: bool) -> Response {
             if !matches!(reply.value(), LibraryTagValue::Assignments(_)) {
                 return unexpected();
             }
-            item(
+            tag_json(
                 StatusCode::MULTI_STATUS,
-                reply.map(|value| {
+                reply.into_json(|value| {
                     let LibraryTagValue::Assignments(values) = value else {
                         unreachable!()
                     };
-                    values
+                    let outcomes = values
                         .into_iter()
                         .map(|value| match value.change {
                             LibraryTagChange::Changed => HashOutcome::success(value.hash, true),
@@ -241,7 +256,8 @@ async fn change(state: RestState, body: Bytes, assigned: bool) -> Response {
                                 )
                             }
                         })
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    item_document(outcomes)
                 }),
             )
         }

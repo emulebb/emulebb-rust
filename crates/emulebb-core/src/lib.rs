@@ -153,8 +153,8 @@ pub use library_sharing::{
 };
 mod library_tags;
 pub use library_tags::{
-    LibraryTag, LibraryTagAssignment, LibraryTagChange, LibraryTagPage, LibraryTagRequest,
-    LibraryTagValue,
+    LibraryTag, LibraryTagAssignment, LibraryTagChange, LibraryTagPage, LibraryTagReply,
+    LibraryTagRequest, LibraryTagValue,
 };
 mod download_events;
 pub use download_events::{

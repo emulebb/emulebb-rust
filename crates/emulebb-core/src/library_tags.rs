@@ -1,7 +1,11 @@
 //! Bounded tag resources; public identities are names, never SQL row IDs.
 use crate::{EmulebbCore, LibraryReply, PersistenceError};
 use anyhow::{Result, ensure};
+use bytes::Bytes;
 use serde::Serialize;
+
+// Covers 200 ASCII names and the cursor, or 100 hash-specific outcomes.
+pub(crate) const TAG_WIRE_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum LibraryTagRequest {
@@ -113,12 +117,35 @@ pub enum LibraryTagValue {
     Assignments(Vec<LibraryTagAssignment>),
 }
 
+/// Tag data and its pre-admitted response capacity.
+pub struct LibraryTagReply {
+    pub(crate) reply: LibraryReply<LibraryTagValue>,
+    pub(crate) writing: bool,
+}
+
+impl LibraryTagReply {
+    pub fn value(&self) -> &LibraryTagValue {
+        self.reply.value()
+    }
+
+    pub fn into_json<T: Serialize>(
+        self,
+        project: impl FnOnce(LibraryTagValue) -> T,
+    ) -> Result<Bytes, PersistenceError> {
+        let failure = match (self.writing, self.reply.value()) {
+            (true, LibraryTagValue::Tag(Some(_))) => PersistenceError::CommittedReplyTooLarge,
+            (true, LibraryTagValue::Assignments(_)) => PersistenceError::CommitUnknown,
+            _ => PersistenceError::Worker,
+        };
+        self.reply
+            .into_reserved_json(TAG_WIRE_BYTES, project)
+            .map_err(|_| failure)
+    }
+}
+
 impl EmulebbCore {
     /// Validate before admission; the profile owner completes admitted SQL work.
-    pub async fn library_tags(
-        &self,
-        request: &LibraryTagRequest,
-    ) -> Result<LibraryReply<LibraryTagValue>> {
+    pub async fn library_tags(&self, request: &LibraryTagRequest) -> Result<LibraryTagReply> {
         request.validate()?;
         let owner = self
             .persistence_owner
