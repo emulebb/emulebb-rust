@@ -11,19 +11,22 @@ use super::{
 };
 
 pub(super) fn server_udp_endpoint(server: &ResolvedServerEntry) -> SocketAddr {
-    let port = if should_obfuscate_server_udp(server) {
-        if server.entry.obfuscation_port_udp != 0 {
-            server.entry.obfuscation_port_udp
-        } else if server.entry.port <= u16::MAX - 12 {
-            server.entry.port + 12
-        } else {
-            server.entry.port
-        }
-    } else if server.entry.port <= u16::MAX - 4 {
-        server.entry.port + 4
-    } else {
-        server.entry.port
-    };
+    if !should_obfuscate_server_udp(server) {
+        return server_udp_plain_endpoint(server);
+    }
+    let port = server.entry.obfuscation_port_udp;
+    if port == 0 {
+        return server_udp_crypt_ping_endpoint(server);
+    }
+    SocketAddr::new(IpAddr::V4(server.ip), port)
+}
+
+fn server_udp_plain_endpoint(server: &ResolvedServerEntry) -> SocketAddr {
+    let port = server
+        .entry
+        .port
+        .checked_add(4)
+        .unwrap_or(server.entry.port);
     SocketAddr::new(IpAddr::V4(server.ip), port)
 }
 
@@ -34,6 +37,17 @@ pub(super) fn server_udp_crypt_ping_endpoint(server: &ResolvedServerEntry) -> So
         .checked_add(12)
         .unwrap_or(server.entry.port);
     SocketAddr::new(IpAddr::V4(server.ip), port)
+}
+
+/// Match the ordinary, crypt-ping and advertised UDP endpoints of a detached poll.
+pub(super) fn matches_detached_server_udp_peer(
+    server: &ResolvedServerEntry,
+    peer: SocketAddr,
+) -> bool {
+    peer == server_udp_plain_endpoint(server)
+        || peer == server_udp_crypt_ping_endpoint(server)
+        || (server.entry.obfuscation_port_udp != 0
+            && peer == SocketAddr::new(IpAddr::V4(server.ip), server.entry.obfuscation_port_udp))
 }
 
 pub(super) fn encode_server_udp_crypt_ping(challenge: u32, padding: &[u8]) -> Vec<u8> {
