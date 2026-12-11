@@ -316,7 +316,7 @@ class TestDraftAssetValidation(unittest.TestCase):
                         "state": "uploaded"} for row in self.expected]
 
     def validate(self, **changes):
-        return PUBLISH.validate_draft_assets(**{
+        return PUBLISH.validate_release_assets(**{
             "release": self.release, "assets": self.assets, "expected": self.expected,
             "tag": self.tag, "source_sha": self.source, "prerelease": True, "complete": False, **changes,
         })
@@ -398,7 +398,7 @@ class TestDraftAssetValidation(unittest.TestCase):
             corrupted = {**candidate_asset, "digest": "sha256:" + "0" * 64}
             with mock.patch.object(PUBLISH, "gh_rows", side_effect=[[self.release], [*self.assets, corrupted]]), \
                     mock.patch.object(PUBLISH, "require_publication_source") as gate:
-                with self.assertRaisesRegex(RuntimeError, "Draft asset bytes differ"):
+                with self.assertRaisesRegex(RuntimeError, "Release asset bytes differ"):
                     PUBLISH.verify_release_assets(args, data, candidate)
                 gate.assert_not_called()
 
@@ -434,8 +434,82 @@ class TestDraftAssetValidation(unittest.TestCase):
                     self.assertEqual(args.github_output.read_text(encoding="utf-8"),
                                      f"verified_release_id=42\nmake_latest={str(latest).lower()}\n")
 
+    def test_retry_accepts_published_release_only_with_exact_assets_and_public_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory) / "candidate.json"
+            candidate.write_bytes(b"candidate")
+            candidate_asset = {"name": candidate.name, "size": candidate.stat().st_size,
+                               "digest": "sha256:" + hashlib.sha256(b"candidate").hexdigest(), "state": "uploaded"}
+            version = "1.2.3"
+            release = {**self.release, "tag_name": f"rust-v{version}", "draft": False,
+                       "prerelease": False, "target_commitish": "main"}
+            args = argparse.Namespace(release_version=version, repository="example/project",
+                                      source_sha=self.source, phase="before-upload", release_id=None,
+                                      github_output=Path(directory) / "github-output")
+            data = {"artifacts": self.expected, "channel": "stable"}
+            assets = [*self.assets, candidate_asset]
+            cases = (
+                (assets, self.source, None),
+                (assets[:-1], self.source, "complete verified candidate"),
+                (assets, "2" * 40, "tag differs from the verified candidate source"),
+            )
+            for uploaded, tag_sha, error in cases:
+                with (self.subTest(error=error),
+                      mock.patch.object(PUBLISH, "gh_rows", side_effect=[[release], uploaded]),
+                      mock.patch.object(PUBLISH, "require_publication_source") as source_gate,
+                      mock.patch.object(PUBLISH.subprocess, "check_output", return_value=tag_sha + "\n") as tag_query):
+                    if error:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            PUBLISH.verify_release_assets(args, data, candidate)
+                        self.assertFalse(args.github_output.exists())
+                        source_gate.assert_not_called()
+                    else:
+                        PUBLISH.verify_release_assets(args, data, candidate)
+                        self.assertEqual(args.github_output.read_text(encoding="utf-8"),
+                                         "prerelease=false\npublished_release_id=42\n")
+                        args.github_output.unlink()
+                        source_gate.assert_called_once_with(args.repository, self.source)
+                        tag_query.assert_called_once_with(
+                            ["gh", "api", f"repos/{args.repository}/commits/refs/tags/rust-v{version}", "--jq", ".sha"],
+                            text=True, timeout=120,
+                        )
+
 
 class TestGitHubReleaseRows(unittest.TestCase):
+    def test_nightly_aliases_cannot_move_back_to_an_older_public_release_on_retry(self) -> None:
+        older = "1.2.3-beta.2.nightly.20261209.gabcdef10"
+        newer = "1.2.4-nightly.20261210.gabcdef10"
+        nightly = {"draft": False, "prerelease": True}
+        releases = [
+            {**nightly, "tag_name": f"rust-v{older}", "published_at": "2026-12-09T01:00:00Z", "id": 42},
+            {**nightly, "tag_name": f"rust-v{newer}", "published_at": "2026-12-10T01:00:00Z", "id": 43},
+            {**nightly, "tag_name": "rust-v1.2.4-nightly.20261211.gabcdef10", "draft": True},
+            {**nightly, "tag_name": "rust-v1.2.4", "prerelease": False},
+        ]
+        self.assertFalse(PUBLISH.nightly_release_is_latest(older, releases))
+        self.assertTrue(PUBLISH.nightly_release_is_latest(newer, releases))
+        with self.assertRaisesRegex(RuntimeError, "requires a published GitHub release"):
+            PUBLISH.nightly_release_is_latest("1.2.4-nightly.20261211.gabcdef10", releases)
+
+        sha = "abcdef10" * 5
+        environment = {
+            "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "example/project", "GITHUB_WORKFLOW_SHA": sha,
+            "EMULEBB_SOURCE_REVISION": sha, "DEBIAN_DIGEST": "sha256:" + "a" * 64,
+            "ALPINE_DIGEST": "sha256:" + "b" * 64,
+        }
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(PUBLISH, "checked_checkout"),
+              mock.patch.object(PUBLISH, "require_publication_source"),
+              mock.patch.object(PUBLISH, "require_published_tag") as source_tag,
+              mock.patch.object(PUBLISH, "gh_rows", return_value=releases),
+              mock.patch.object(PUBLISH, "promote_nightly") as promote):
+            self.assertEqual(PUBLISH.main(["promote-nightly", "--release-version", older]), 0)
+            promote.assert_not_called()
+            source_tag.assert_not_called()
+            self.assertEqual(PUBLISH.main(["promote-nightly", "--release-version", newer]), 0)
+            source_tag.assert_called_once_with(environment["GITHUB_REPOSITORY"], f"rust-v{newer}", sha)
+            promote.assert_called_once()
+
     def test_all_pages_are_read_and_errors_are_not_interpreted_as_absence(self) -> None:
         pages = [[], [{"id": 1}], [{"id": 2}]]
         with mock.patch.object(PUBLISH.subprocess, "check_output", return_value=json.dumps(pages)) as query:

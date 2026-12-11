@@ -823,19 +823,21 @@ def gh_rows(endpoint: str) -> list[dict]:
     return [row for page in pages for row in page]
 
 
-def validate_draft_assets(*, release: dict | None, assets: list[dict], expected: list[dict],
-                          tag: str, source_sha: str, prerelease: bool, complete: bool,
-                          release_id: str | None = None) -> int | None:
-    """Allow a draft retry only when existing uploaded bytes match the candidate."""
+def validate_release_assets(*, release: dict | None, assets: list[dict], expected: list[dict],
+                            tag: str, source_sha: str, prerelease: bool, complete: bool,
+                            release_id: str | None = None, published: bool = False) -> int | None:
+    """Verify draft bytes before mutation and require a complete match for published bytes."""
     if release is None:
-        if complete:
+        if complete or published:
             raise RuntimeError("The uploaded draft release is missing")
         return None
     identifier = release.get("id")
+    expected_draft = not published
     if (type(identifier) is not int or identifier <= 0
-            or release.get("draft") is not True or release.get("prerelease") is not prerelease
-            or release.get("tag_name") != tag or release.get("target_commitish") != source_sha):
-        raise RuntimeError("Release version already exists outside the expected source-bound draft and release channel")
+            or release.get("draft") is not expected_draft or release.get("prerelease") is not prerelease
+            or release.get("tag_name") != tag
+            or (expected_draft and release.get("target_commitish") != source_sha)):
+        raise RuntimeError("Release version already exists outside the expected source-bound state and channel")
     if release_id is not None and (re.fullmatch(r"[1-9][0-9]*", release_id) is None or int(release_id) != identifier):
         raise RuntimeError("Uploaded draft identity changed during publication")
     expected_by_name = {item["name"]: item for item in expected}
@@ -845,20 +847,33 @@ def validate_draft_assets(*, release: dict | None, assets: list[dict], expected:
     for asset in assets:
         name = asset.get("name")
         if not isinstance(name, str) or name not in expected_by_name or name in seen:
-            raise RuntimeError("Draft contains an unexpected or repeated asset")
+            raise RuntimeError("Release contains an unexpected or repeated asset")
         seen.add(name)
         record = expected_by_name[name]
         if (type(asset.get("size")) is not int or asset["size"] != record["sizeBytes"]
                 or asset.get("state") != "uploaded"
                 or asset.get("digest") != "sha256:" + record["sha256"]):
-            raise RuntimeError(f"Draft asset bytes differ from the verified candidate: {name}")
-    if complete and seen != set(expected_by_name):
-        raise RuntimeError("Uploaded draft does not contain the complete verified candidate")
+            raise RuntimeError(f"Release asset bytes differ from the verified candidate: {name}")
+    if (complete or published) and seen != set(expected_by_name):
+        raise RuntimeError("Release does not contain the complete verified candidate")
     return identifier
 
 
+def require_published_tag(repository: str, tag: str, source_sha: str) -> None:
+    """Verify the public tag's commit independently of release target_commitish."""
+    if (re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None
+            or not tag.startswith("rust-v") or SEMVER_RE.fullmatch(tag.removeprefix("rust-v")) is None):
+        raise RuntimeError("Published release requires a valid repository and version tag")
+    actual = subprocess.check_output(
+        ["gh", "api", f"repos/{repository}/commits/refs/tags/{tag}", "--jq", ".sha"],
+        text=True, timeout=120,
+    ).strip()
+    if actual != source_sha:
+        raise RuntimeError("Published release tag differs from the verified candidate source")
+
+
 def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path) -> None:
-    """Check existing draft assets before upload and the full set before finalizing."""
+    """Check drafts before mutation, or validate an already-published exact candidate."""
     channel = data.get("channel")
     if channel not in ("beta", "nightly", "stable"):
         raise RuntimeError("release assets require a verified publishing channel")
@@ -878,22 +893,28 @@ def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path)
         raise RuntimeError("Final draft verification requires the uploader's release ID")
     expected = [*data["artifacts"], {"name": candidate.name, "sha256": _sha256(candidate),
                                     "sizeBytes": candidate.stat().st_size}]
-    identifier = validate_draft_assets(
+    published = args.phase == "before-upload" and release is not None and release.get("draft") is False
+    identifier = validate_release_assets(
         release=release, assets=assets, expected=expected, tag=tag,
         source_sha=args.source_sha, prerelease=channel != "stable",
-        complete=args.phase == "after-upload", release_id=args.release_id,
+        complete=args.phase == "after-upload", release_id=args.release_id, published=published,
     )
+    if published:
+        require_published_tag(args.repository, tag, args.source_sha)
     require_publication_source(args.repository, args.source_sha)
     if args.github_output is not None:
         with args.github_output.open("a", encoding="utf-8", newline="\n") as stream:
             if args.phase == "before-upload":
                 stream.write(f"prerelease={str(channel != 'stable').lower()}\n")
-                if identifier is not None and len(assets) == len(expected):
+                if published:
+                    stream.write(f"published_release_id={identifier}\n")
+                elif identifier is not None and len(assets) == len(expected):
                     stream.write(f"complete_draft_id={identifier}\n")
             else:
                 make_latest = channel == "stable" and stable_release_is_newest(args.release_version, releases)
                 stream.write(f"verified_release_id={identifier}\nmake_latest={str(make_latest).lower()}\n")
-    print(json.dumps({"phase": args.phase, "releaseId": identifier, "verifiedAssets": len(assets)}, sort_keys=True))
+    print(json.dumps({"phase": args.phase, "releaseId": identifier, "published": published,
+                      "verifiedAssets": len(assets)}, sort_keys=True))
 
 
 def stable_release_is_newest(version: str, releases: list[dict]) -> bool:
@@ -911,6 +932,28 @@ def stable_release_is_newest(version: str, releases: list[dict]) -> bool:
         if STABLE_VERSION_RE.fullmatch(published) and tuple(int(part) for part in published.split(".")) > candidate:
             return False
     return True
+
+
+def nightly_release_is_latest(version: str, releases: list[dict]) -> bool:
+    """Keep Nightly aliases on the newest published Nightly across Cargo versions."""
+    pattern = re.compile(
+        rf"rust-v(?:{BETA_VERSION_RE.pattern}\.|{STABLE_VERSION_RE.pattern}-){NIGHTLY_SUFFIX_RE.pattern}"
+    )
+    published: dict[str, tuple[str, int]] = {}
+    for release in releases:
+        tag = release.get("tag_name")
+        if (release.get("draft") is not False or release.get("prerelease") is not True
+                or not isinstance(tag, str) or pattern.fullmatch(tag) is None):
+            continue
+        timestamp, identifier = release.get("published_at"), release.get("id")
+        if (not isinstance(timestamp, str) or re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", timestamp) is None
+                or type(identifier) is not int or identifier <= 0 or tag in published):
+            raise RuntimeError(f"GitHub returned invalid published Nightly metadata for {tag}")
+        published[tag] = (timestamp, identifier)
+    tag = "rust-v" + version
+    if tag not in published:
+        raise RuntimeError("Nightly alias promotion requires a published GitHub release")
+    return published[tag] == max(published.values())
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1126,6 +1169,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         digests = {"debian": args.debian_digest, "alpine": args.alpine_digest}
         _image_targets(args.release_version, digests)
         require_publication_source(args.repository, args.source_sha)
+        releases = gh_rows(f"repos/{args.repository}/releases?per_page=100")
+        if not nightly_release_is_latest(args.release_version, releases):
+            print("A newer Nightly is already public. Keeping the current registry aliases.")
+            return 0
+        require_published_tag(args.repository, "rust-v" + args.release_version, args.source_sha)
         promote_nightly(repository="ghcr.io/emulebb/emulebb-rust", version=args.release_version, digests=digests)
         return 0
     raise AssertionError(f"unhandled command: {args.command}")

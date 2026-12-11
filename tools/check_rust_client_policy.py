@@ -1510,7 +1510,10 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
             "release_publish.py release-assets": "verified draft asset preflight",
             "--phase before-upload": "existing draft byte comparison before upload",
             "id: draft-preflight": "verified draft recovery preflight output",
-            "if: steps.draft-preflight.outputs.complete_draft_id == ''": "skip upload only for a fully verified draft",
+            "if: steps.draft-preflight.outputs.published_release_id == '' && steps.draft-preflight.outputs.complete_draft_id == ''":
+                "skip upload for a fully verified public release or draft",
+            "name: Finalize the verified release\n        if: steps.draft-preflight.outputs.published_release_id == ''":
+                "skip publication changes after exact public release readback",
             "RELEASE_ID: ${{ steps.draft-preflight.outputs.complete_draft_id || steps.draft-release.outputs.id }}": "finalize the same verified release ID",
             "--phase after-upload --release-id": "complete uploaded byte comparison before finalization",
             "id: draft-release": "draft release output",

@@ -2225,7 +2225,7 @@ jobs:
         with:
           name: emulebb-rust-release-candidate
           path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
-      - name: Recheck source eligibility and existing draft bytes
+      - name: Recheck source eligibility and existing release bytes
         id: draft-preflight
         env:
           RELEASE_DIR: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
@@ -2236,12 +2236,13 @@ jobs:
             --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-native-build --apk-harness-repo emulebb-apk-tests \
             --verified-candidate-sha256 "$VERIFIED_CANDIDATE_SHA" --phase before-upload --github-output "$GITHUB_OUTPUT"
       - name: Attest the exact native release candidate
+        if: steps.draft-preflight.outputs.published_release_id == ''
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/*
       - name: Upload immutable assets to a draft release
         id: draft-release
-        if: steps.draft-preflight.outputs.complete_draft_id == ''
+        if: steps.draft-preflight.outputs.published_release_id == '' && steps.draft-preflight.outputs.complete_draft_id == ''
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: rust-v${{ env.RELEASE_VERSION }}
@@ -2253,6 +2254,7 @@ jobs:
           body_path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/RELEASE-${{ env.RELEASE_VERSION }}-NOTES.md
           files: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/*
       - name: Verify every uploaded asset before finalizing the draft
+        if: steps.draft-preflight.outputs.published_release_id == ''
         id: verified-draft
         env:
           RELEASE_DIR: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
@@ -2265,6 +2267,7 @@ jobs:
             --verified-candidate-sha256 "$VERIFIED_CANDIDATE_SHA" --phase after-upload --release-id "$RELEASE_ID" \
             --github-output "$GITHUB_OUTPUT"
       - name: Finalize the verified release
+        if: steps.draft-preflight.outputs.published_release_id == ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ steps.verified-draft.outputs.verified_release_id }}
