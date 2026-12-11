@@ -4133,15 +4133,7 @@ async fn publish_kad_due_shared_files(
     }
 
     let network = &runtime.network;
-    let explicit_udp_port = {
-        let firewall = runtime.kad_firewall.lock().await;
-        kad_hello::kad_explicit_udp_port(
-            &runtime.dht,
-            &runtime.reachability,
-            &firewall,
-            runtime.dht.bind_addr()?.port(),
-        )
-    };
+    let internal_udp_port = runtime.dht.bind_addr()?.port();
     let source_publish_identity = source_publish_client_hash(network.user_hash);
     let source_publish_settings = SourcePublishSettings {
         tcp_port: runtime
@@ -4380,14 +4372,9 @@ async fn publish_kad_due_shared_files(
             } else {
                 source_attempted += 1;
                 attempted_this_file = true;
-                let source_tags = build_source_publish_tags(
-                    explicit_udp_port,
-                    source_publish_settings,
-                    entry.file_size,
-                    source_publish_reachability
-                        .expect("source_due implies a usable publish reachability"),
-                    own_kad_id,
-                );
+                let source_reachability = source_publish_reachability
+                    .expect("source_due implies a usable publish reachability");
+                let file_size = entry.file_size;
                 let dht = runtime.dht.clone();
                 let file_hash_text = entry.file_hash.clone();
                 let fanout = network.kad_publish_contact_fanout;
@@ -4404,29 +4391,29 @@ async fn publish_kad_due_shared_files(
                 available_publish_starts = available_publish_starts.saturating_sub(1);
                 active_counts.started(KadSharedPublishKind::Source);
                 let buddy_lease = buddy_publication_lease.clone();
-                let direct_route = if matches!(
-                    source_publish_reachability,
-                    Some(SourcePublishReachability::DirectUdpCallback),
-                ) {
-                    verified_open.map(|verdict| {
-                        (
-                            verdict,
-                            runtime.reachability.clone(),
-                            Arc::clone(&runtime.kad_firewall),
-                        )
-                    })
-                } else {
-                    None
-                };
+                let reachability = runtime.reachability.clone();
+                let firewall = Arc::clone(&runtime.kad_firewall);
                 publish_tasks.spawn(async move {
-                    let route_is_current =
-                        if let Some((verdict, reachability, firewall)) = direct_route {
-                            let firewall = firewall.lock().await;
-                            kad_hello::current_kad_udp_verdict(&dht, &reachability, &firewall)
-                                == Some(verdict)
-                        } else {
-                            true
-                        };
+                    let (current_verdict, explicit_udp_port) = {
+                        let firewall = firewall.lock().await;
+                        kad_hello::kad_source_udp_advertisement(
+                            &dht,
+                            &reachability,
+                            &firewall,
+                            internal_udp_port,
+                        )
+                    };
+                    let route_is_current = !matches!(
+                        source_reachability,
+                        SourcePublishReachability::DirectUdpCallback,
+                    ) || current_verdict == verified_open;
+                    let source_tags = build_source_publish_tags(
+                        explicit_udp_port,
+                        source_publish_settings,
+                        file_size,
+                        source_reachability,
+                        own_kad_id,
+                    );
                     let publish = dht.publish_source_while_relay_is_live(
                         file_hash,
                         source_publish_identity,

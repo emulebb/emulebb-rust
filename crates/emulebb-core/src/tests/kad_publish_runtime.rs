@@ -75,6 +75,68 @@ async fn source_publish_gate_requires_current_udp_binding() {
 }
 
 #[tokio::test]
+async fn source_publish_dispatch_omits_internal_port_after_same_binding_translation() {
+    let mut runtime = publish_loop_fixture("kad-source-publish-translated-port").await;
+    let authority = ReachabilityRuntimeAuthority::new();
+    let reachability = authority.begin_runtime();
+    runtime.reachability = authority.reader();
+    runtime.dht.set_running(true);
+    let ip = Ipv4Addr::new(192, 0, 2, 1);
+    reachability.writer().set_fallback_public_ip(ip);
+    runtime.dht.set_public_ip_for_udp_keys(Some(ip)).await;
+    let binding = runtime.dht.udp_probe_binding();
+    let internal_port = runtime.dht.bind_addr().unwrap().port();
+    let external_port = if internal_port == 53_000 {
+        53_001
+    } else {
+        53_000
+    };
+    let helper = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    let mut firewall = runtime.kad_firewall.lock().await;
+    let mut admitted_verdict = None;
+
+    for (verified_port, expected_explicit_port) in
+        [(internal_port, Some(internal_port)), (external_port, None)]
+    {
+        let now = OffsetDateTime::now_utc();
+        assert!(firewall.begin_udp_check_for_binding(
+            [helper],
+            [internal_port, external_port],
+            now,
+            binding,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ));
+        assert!(matches!(
+            firewall.record_firewall_udp_packet(helper, 0, verified_port, now),
+            FirewallUdpPacketOutcome::Open(_)
+        ));
+        let (verdict, explicit_port) = kad_hello::kad_source_udp_advertisement(
+            &runtime.dht,
+            &runtime.reachability,
+            &firewall,
+            internal_port,
+        );
+        assert!(verdict.is_some_and(|verdict| verdict.open && verdict.binding == binding));
+        assert!(verdict == *admitted_verdict.get_or_insert(verdict));
+        let tags = build_source_publish_tags(
+            explicit_port,
+            SourcePublishSettings {
+                tcp_port: 4662,
+                obfuscation_enabled: true,
+            },
+            1024,
+            SourcePublishReachability::DirectUdpCallback,
+            runtime.dht.own_id(),
+        );
+        let advertised_port = tags.iter().find_map(|tag| match (&tag.name, &tag.value) {
+            (TagName::Short(tag_name::SOURCEUPORT), TagValue::U16(port)) => Some(*port),
+            _ => None,
+        });
+        assert_eq!(advertised_port, expected_explicit_port);
+    }
+}
+
+#[tokio::test]
 async fn kad_hello_does_not_advertise_closed_udp_for_a_previous_binding() {
     let mut runtime = publish_loop_fixture("kad-hello-category-binding").await;
     let authority = ReachabilityRuntimeAuthority::new();

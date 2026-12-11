@@ -169,8 +169,16 @@ pub(crate) fn current_kad_udp_verdict(
     firewall: &KadFirewallState,
 ) -> Option<CurrentKadUdpVerdict> {
     let binding = current_kad_udp_binding(dht, reachability)?;
+    udp_verdict_for_binding(firewall, binding, OffsetDateTime::now_utc())
+}
+
+fn udp_verdict_for_binding(
+    firewall: &KadFirewallState,
+    binding: (Option<Ipv4Addr>, u64),
+    now: OffsetDateTime,
+) -> Option<CurrentKadUdpVerdict> {
     firewall
-        .current_udp_verdict(binding, OffsetDateTime::now_utc())
+        .current_udp_verdict(binding, now)
         .map(|open| CurrentKadUdpVerdict { binding, open })
 }
 
@@ -182,12 +190,39 @@ pub(crate) fn kad_explicit_udp_port(
     firewall: &KadFirewallState,
     internal_port: u16,
 ) -> Option<u16> {
-    let external_only = current_kad_udp_binding(dht, reachability)
-        .and_then(|binding| {
-            firewall.current_udp_peer_verification(binding, OffsetDateTime::now_utc())
-        })
+    explicit_udp_port_for_binding(
+        firewall,
+        current_kad_udp_binding(dht, reachability),
+        OffsetDateTime::now_utc(),
+        internal_port,
+    )
+}
+
+fn explicit_udp_port_for_binding(
+    firewall: &KadFirewallState,
+    binding: Option<(Option<Ipv4Addr>, u64)>,
+    now: OffsetDateTime,
+    internal_port: u16,
+) -> Option<u16> {
+    let external_only = binding
+        .and_then(|binding| firewall.current_udp_peer_verification(binding, now))
         .is_some_and(|proof| proof.external_address.port() != internal_port);
     (!external_only).then_some(internal_port)
+}
+
+/// Sample the source publication verdict and port for the same binding and time.
+pub(crate) fn kad_source_udp_advertisement(
+    dht: &DhtNode,
+    reachability: &ExternalReachability,
+    firewall: &KadFirewallState,
+    internal_port: u16,
+) -> (Option<CurrentKadUdpVerdict>, Option<u16>) {
+    let binding = current_kad_udp_binding(dht, reachability);
+    let now = OffsetDateTime::now_utc();
+    (
+        binding.and_then(|binding| udp_verdict_for_binding(firewall, binding, now)),
+        explicit_udp_port_for_binding(firewall, binding, now, internal_port),
+    )
 }
 
 pub(crate) async fn build_kad_hello_request(
