@@ -1,14 +1,34 @@
 use emulebb_core::{
-    CategoryCreate, DownloadCreate, DownloadCreateSource, EmulebbCore, NullableStringField,
+    CategoryCreate, CategoryUpdate, DownloadCreate, DownloadCreateSource, EmulebbCore,
 };
 use emulebb_index::FileIndex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[test]
+fn category_dtos_preserve_field_presence() {
+    use serde_json::{from_value, json, to_value};
+
+    let patch = json!({"comment": "Example category"});
+    let update = from_value::<CategoryUpdate>(patch.clone()).unwrap();
+    assert_eq!(to_value(update).unwrap(), patch);
+
+    let patch = json!({"tempDir": null, "destinationDir": "Incoming"});
+    let update = from_value::<CategoryUpdate>(patch.clone()).unwrap();
+    assert_eq!(update.temp_dir, Some(None));
+    assert_eq!(to_value(update).unwrap(), patch);
+
+    let create = json!({"name": "Sample", "destinationDir": null});
+    let request = from_value::<CategoryCreate>(create.clone()).unwrap();
+    assert_eq!(to_value(request).unwrap(), create);
+    assert!(from_value::<CategoryUpdate>(json!({"comment": null})).is_err());
+    assert!(from_value::<CategoryCreate>(json!({"name": "Sample", "tempDir": []})).is_err());
+}
+
 async fn category(core: &EmulebbCore, name: &str) -> emulebb_core::Category {
     core.create_category(CategoryCreate {
         name: name.into(),
-        temp_dir: NullableStringField::Missing,
-        destination_dir: NullableStringField::Missing,
+        temp_dir: None,
+        destination_dir: None,
         comment: None,
     })
     .await
@@ -49,8 +69,8 @@ async fn download_category_and_public_identity_survive_restart() {
     let category = core
         .create_category(CategoryCreate {
             name: "Queued-Samples".into(),
-            temp_dir: NullableStringField::Value(temp.into()),
-            destination_dir: NullableStringField::Value(incoming.into()),
+            temp_dir: Some(Some(temp.into())),
+            destination_dir: Some(Some(incoming.into())),
             comment: None,
         })
         .await

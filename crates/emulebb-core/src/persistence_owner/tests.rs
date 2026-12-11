@@ -1429,8 +1429,8 @@ async fn cancelled_queued_category_create_is_committed_and_published_before_drai
         tokio::spawn(async move {
             core.create_category(crate::CategoryCreate {
                 name: "Queued".into(),
-                temp_dir: crate::NullableStringField::Missing,
-                destination_dir: crate::NullableStringField::Missing,
+                temp_dir: None,
+                destination_dir: None,
                 comment: None,
             })
             .await
@@ -1472,8 +1472,8 @@ async fn cancelled_queued_category_delete_publishes_one_bulk_reset_before_drain(
     let category = core
         .create_category(crate::CategoryCreate {
             name: "Assigned".into(),
-            temp_dir: crate::NullableStringField::Missing,
-            destination_dir: crate::NullableStringField::Missing,
+            temp_dir: None,
+            destination_dir: None,
             comment: None,
         })
         .await

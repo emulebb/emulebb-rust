@@ -1,34 +1,13 @@
 use serde::Deserialize;
 
-use crate::rest_model::NullableStringField;
-
-/// Omission is represented by the field default; an explicit value must have
-/// its declared non-null type.
+/// Omission uses the field default. A present value keeps its declared type,
+/// including explicit null when the declared value is an option.
 pub(crate) fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
-}
-
-pub(crate) fn deserialize_nullable_string_field<'de, D>(
-    deserializer: D,
-) -> std::result::Result<NullableStringField, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::Null => Ok(NullableStringField::Null(())),
-        serde_json::Value::String(value) => Ok(NullableStringField::Value(value)),
-        _ => Err(serde::de::Error::custom("path must be a string or null")),
-    }
-}
-
-pub(crate) fn deserialize_nullable_category<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 /// Search carries full-range byte counts across JSON without floating-point rounding.

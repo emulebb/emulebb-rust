@@ -6,7 +6,7 @@ use std::{
 
 use emulebb_core::{
     CategoryCreate, DownloadCreate, DownloadCreateSource, EmulebbCore, FriendCreate,
-    LocalShareCreate, NullableStringField,
+    LocalShareCreate,
 };
 use emulebb_index::FileIndex;
 use emulebb_metadata::{MetadataServerCreate, MetadataServerUpdate};
@@ -34,8 +34,8 @@ async fn profile_state_survives_core_restart() {
         let category = core
             .create_category(CategoryCreate {
                 name: "Samples".to_string(),
-                temp_dir: NullableStringField::Missing,
-                destination_dir: NullableStringField::Missing,
+                temp_dir: None,
+                destination_dir: None,
                 comment: Some("Synthetic category".to_string()),
             })
             .await
@@ -221,8 +221,8 @@ async fn delete_category_resets_referencing_downloads_to_uncategorized() {
     let category = core
         .create_category(CategoryCreate {
             name: "Movies".to_string(),
-            temp_dir: NullableStringField::Missing,
-            destination_dir: NullableStringField::Missing,
+            temp_dir: None,
+            destination_dir: None,
             comment: None,
         })
         .await

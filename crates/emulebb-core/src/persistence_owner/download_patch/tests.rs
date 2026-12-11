@@ -1,6 +1,6 @@
 use super::*;
 use crate::persistence_owner::{MAX_SLOTS, tests as owner_tests};
-use crate::{CategoryCreate, EmulebbCore, FileIndex, NullableStringField};
+use crate::{CategoryCreate, EmulebbCore, FileIndex};
 use emulebb_metadata::{DownloadIntent, DownloadJobRequest};
 
 fn setup(
@@ -34,8 +34,8 @@ fn setup(
 async fn category(core: &EmulebbCore) -> crate::Category {
     core.create_category(CategoryCreate {
         name: "Media".into(),
-        temp_dir: NullableStringField::Missing,
-        destination_dir: NullableStringField::Missing,
+        temp_dir: None,
+        destination_dir: None,
         comment: None,
     })
     .await

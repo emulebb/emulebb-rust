@@ -372,12 +372,12 @@ pub use rest_model::{
     DownloadResidentMemory, DownloadResources, DownloadSource, DownloadSourceMetrics,
     DownloadUpdate, Ed2kNetworkConfig, Friend, FriendCreate, HostNameResolution, IndexingStatus,
     IpFilterStatus, KadNode, LibraryFileUpdate, LocalShare, LocalShareCreate, NetworkStatus,
-    NullableStringField, SEARCH_SIZE_VALUE_DESCRIPTION, Search, SearchCreate, SearchProgress,
-    SearchResult, SearchResultDownloadCreate, SearchResultMedia, SearchResultObservation,
-    SearchSpec, ServerInfo, SharedFileKadKeywordPublish, SharedFilePublicationStatus,
-    SharedFilePublishLane, SharedFilePublishState, Status, Transfer, TransferComment,
-    TransferStats, TransferThroughputStats, Upload, UploadPolicyMetrics, UploadScoreBreakdown,
-    VpnGuardConfig, VpnGuardProbeStatus, VpnGuardStatus, normalize_search_input, parse_search_size,
+    SEARCH_SIZE_VALUE_DESCRIPTION, Search, SearchCreate, SearchProgress, SearchResult,
+    SearchResultDownloadCreate, SearchResultMedia, SearchResultObservation, SearchSpec, ServerInfo,
+    SharedFileKadKeywordPublish, SharedFilePublicationStatus, SharedFilePublishLane,
+    SharedFilePublishState, Status, Transfer, TransferComment, TransferStats,
+    TransferThroughputStats, Upload, UploadPolicyMetrics, UploadScoreBreakdown, VpnGuardConfig,
+    VpnGuardProbeStatus, VpnGuardStatus, normalize_search_input, parse_search_size,
     validate_normalized_search_query,
 };
 use views::{

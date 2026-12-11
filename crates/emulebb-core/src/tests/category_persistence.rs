@@ -3,8 +3,8 @@ use super::*;
 fn category_create(name: &str) -> CategoryCreate {
     CategoryCreate {
         name: name.into(),
-        temp_dir: NullableStringField::Missing,
-        destination_dir: NullableStringField::Missing,
+        temp_dir: None,
+        destination_dir: None,
         comment: None,
     }
 }
@@ -42,8 +42,8 @@ async fn category_root_stays_unavailable_until_a_successful_scan() {
     .unwrap();
     core.create_category(CategoryCreate {
         name: "Media".into(),
-        temp_dir: NullableStringField::Missing,
-        destination_dir: NullableStringField::Value(destination.to_string_lossy().into_owned()),
+        temp_dir: None,
+        destination_dir: Some(Some(destination.to_string_lossy().into_owned())),
         comment: None,
     })
     .await
@@ -114,8 +114,8 @@ async fn category_path_overrides_resolve_relative_to_profile_and_clear() {
     let category = core
         .create_category(CategoryCreate {
             name: "Offline".into(),
-            temp_dir: NullableStringField::Value("temp-offline".into()),
-            destination_dir: NullableStringField::Missing,
+            temp_dir: Some(Some("temp-offline".into())),
+            destination_dir: None,
             comment: None,
         })
         .await
@@ -133,7 +133,7 @@ async fn category_path_overrides_resolve_relative_to_profile_and_clear() {
         .update_category(
             category.id,
             CategoryUpdate {
-                temp_dir: NullableStringField::Null(()),
+                temp_dir: Some(None),
                 ..CategoryUpdate::default()
             },
         )
@@ -177,8 +177,8 @@ async fn stopped_monitor_keeps_one_probe_and_final_kad_can_finish() {
     );
     let category = |name: &str, path: &Path| CategoryCreate {
         name: name.into(),
-        temp_dir: NullableStringField::Missing,
-        destination_dir: NullableStringField::Value(path.to_string_lossy().into_owned()),
+        temp_dir: None,
+        destination_dir: Some(Some(path.to_string_lossy().into_owned())),
         comment: None,
     };
     let a = core.create_category(category("A", &old_a)).await.unwrap();

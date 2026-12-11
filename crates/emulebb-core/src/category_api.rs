@@ -29,15 +29,16 @@ impl EmulebbCore {
     }
 
     pub async fn create_category(&self, request: CategoryCreate) -> Result<Category> {
+        let resolve_path = |value| categories::resolve_category_path(&self.profile_dir, value);
         let draft = Category {
             id: 0,
             name: categories::normalize_category_name(request.name)?,
-            temp_dir: categories::resolve_category_path(&self.profile_dir, request.temp_dir, None)?,
-            destination_dir: categories::resolve_category_path(
-                &self.profile_dir,
-                request.destination_dir,
-                None,
-            )?,
+            temp_dir: request.temp_dir.flatten().map(resolve_path).transpose()?,
+            destination_dir: request
+                .destination_dir
+                .flatten()
+                .map(resolve_path)
+                .transpose()?,
             comment: request.comment.unwrap_or_default(),
         };
         let sharing = self.category_sharing_context();
@@ -58,16 +59,10 @@ impl EmulebbCore {
         id: i64,
         request: CategoryUpdate,
     ) -> Result<Option<Category>> {
-        let path = |value| -> Result<Option<Option<String>>> {
-            if matches!(value, NullableStringField::Missing) {
-                Ok(None)
-            } else {
-                Ok(Some(categories::resolve_category_path(
-                    &self.profile_dir,
-                    value,
-                    None,
-                )?))
-            }
+        let path = |value| match value {
+            Some(Some(value)) => categories::resolve_category_path(&self.profile_dir, value)
+                .map(|resolved| Some(Some(resolved))),
+            unchanged_or_clear => Ok(unchanged_or_clear),
         };
         let sharing = self.category_sharing_context();
         let owner = self

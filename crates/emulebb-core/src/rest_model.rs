@@ -885,7 +885,7 @@ pub struct DownloadUpdate {
     pub name: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::rest_model_serde::deserialize_nullable_category",
+        deserialize_with = "crate::rest_model_serde::deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
     pub category: Option<Option<String>>,
@@ -928,42 +928,46 @@ pub struct CategoryCreate {
     pub name: String,
     #[serde(
         default,
-        deserialize_with = "crate::rest_model_serde::deserialize_nullable_string_field"
+        deserialize_with = "crate::rest_model_serde::deserialize_present",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub temp_dir: NullableStringField,
+    pub temp_dir: Option<Option<String>>,
     #[serde(
         default,
-        deserialize_with = "crate::rest_model_serde::deserialize_nullable_string_field"
+        deserialize_with = "crate::rest_model_serde::deserialize_present",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub destination_dir: NullableStringField,
-    #[serde(default)]
+    pub destination_dir: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::rest_model_serde::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CategoryUpdate {
+    /// Absent leaves the override unchanged. Explicit null clears it.
     #[serde(
         default,
-        deserialize_with = "crate::rest_model_serde::deserialize_nullable_string_field"
+        deserialize_with = "crate::rest_model_serde::deserialize_present",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub temp_dir: NullableStringField,
+    pub temp_dir: Option<Option<String>>,
     #[serde(
         default,
-        deserialize_with = "crate::rest_model_serde::deserialize_nullable_string_field"
+        deserialize_with = "crate::rest_model_serde::deserialize_present",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub destination_dir: NullableStringField,
-    #[serde(default)]
+    pub destination_dir: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::rest_model_serde::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub comment: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum NullableStringField {
-    #[default]
-    Missing,
-    Null(()),
-    Value(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -811,10 +811,8 @@ async fn category_destination_is_shared_and_withdrawn_with_category() {
     let category = core
         .create_category(crate::CategoryCreate {
             name: "Samples".to_string(),
-            temp_dir: crate::NullableStringField::Missing,
-            destination_dir: crate::NullableStringField::Value(
-                category_path.to_string_lossy().into_owned(),
-            ),
+            temp_dir: None,
+            destination_dir: Some(Some(category_path.to_string_lossy().into_owned())),
             comment: None,
         })
         .await

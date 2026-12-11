@@ -1037,10 +1037,8 @@ async fn delivered_job_finalizes_once_after_category_destination_changes() {
     let category = core
         .create_category(crate::CategoryCreate {
             name: "Media".into(),
-            temp_dir: crate::NullableStringField::Missing,
-            destination_dir: crate::NullableStringField::Value(crate::normal_path_display(
-                &original,
-            )),
+            temp_dir: None,
+            destination_dir: Some(Some(crate::normal_path_display(&original))),
             comment: None,
         })
         .await
@@ -1160,9 +1158,7 @@ async fn delivered_job_finalizes_once_after_category_destination_changes() {
     core.update_category(
         category.id,
         crate::CategoryUpdate {
-            destination_dir: crate::NullableStringField::Value(crate::normal_path_display(
-                &replacement,
-            )),
+            destination_dir: Some(Some(crate::normal_path_display(&replacement))),
             ..Default::default()
         },
     )
