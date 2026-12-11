@@ -1,7 +1,9 @@
 //! Immutable root resources and the single retained library scan operation.
 
 use super::prelude::*;
-use super::resource::{decode_cursor, encode_cursor, identity, item, page};
+use super::resource::{
+    decode_cursor, encode_cursor, identity, item, item_document, library_reply_json, page_document,
+};
 use crate::ErrorCode;
 use axum::{
     body::Bytes,
@@ -71,7 +73,8 @@ pub(crate) async fn library_roots(
                 .next_id
                 .map(|id| encode_cursor("library-roots", &id.to_string()));
             let more = next.is_some();
-            page(reply.map(|value| value.roots), next, more)
+            let document = page_document(&reply.value().roots, next, more, None);
+            library_reply_json(&reply, &document)
         }
         Err(error) => super::persistence::persistence_error(error),
     }
@@ -86,11 +89,10 @@ pub(crate) async fn library_root(
         Err(error) => return *error,
     };
     match state.core.library_root(id).await {
-        Ok(reply) if reply.value().is_some() => item(
-            StatusCode::OK,
-            reply.map(|root| root.expect("checked root")),
-        ),
-        Ok(_) => missing(),
+        Ok(reply) => match reply.value() {
+            Some(root) => library_reply_json(&reply, &item_document(root)),
+            None => missing(),
+        },
         Err(error) => super::persistence::persistence_error(error),
     }
 }

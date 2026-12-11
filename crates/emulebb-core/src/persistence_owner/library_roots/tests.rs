@@ -50,7 +50,8 @@ async fn root_reply_keeps_quota_through_projection_and_serialization() {
         }
         _ => panic!("expected root"),
     });
-    let json = serde_json::to_value(&reply).unwrap();
+    let body = reply.serialize_json_ref(reply.value()).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["id"], root.id.to_string());
     assert_eq!(
         json["path"],
@@ -63,12 +64,17 @@ async fn root_reply_keeps_quota_through_projection_and_serialization() {
     let current = owner.read_library_roots(Query::Get(root.id)).await.unwrap();
     assert!(matches!(current.value(), Value::Root(Some(root)) if root.scan_required));
     drop(current);
-    assert_eq!(serde_json::to_value(&reply).unwrap()["scanRequired"], false);
+    assert!(!reply.value().scan_required);
     store.patch_library_root_watch(root.id, true).unwrap();
     // The serialized response is a committed read snapshot, independent of later edits.
-    assert_eq!(serde_json::to_value(&reply).unwrap()["watchEnabled"], false);
-    assert_eq!(usage(&owner), (0, RESULT_BYTES));
+    assert!(!reply.value().watch_enabled);
+    assert_eq!(usage(&owner), (0, RESULT_BYTES + body.len()));
+    let body_size = body.len();
+    let frame = body.slice(0..1);
     drop(reply);
+    drop(body);
+    assert_eq!(usage(&owner), (0, body_size));
+    drop(frame);
     assert_eq!(usage(&owner), (0, 0));
     owner.close_and_drain().await.unwrap();
 }
