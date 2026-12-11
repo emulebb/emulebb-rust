@@ -204,7 +204,7 @@ impl MetadataStore {
         if notes_changed {
             delete_kad_outbound_publish_in(&tx, &hash, &MetadataKadOutboundPublishKey::Notes)?;
         }
-        tx.commit()?;
+        crate::library_policy_store::commit_policy_write(tx)?;
         Ok(Some(MetadataContentEdit {
             token,
             notes_changed,

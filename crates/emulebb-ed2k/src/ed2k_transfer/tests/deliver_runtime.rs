@@ -1482,6 +1482,14 @@ async fn uncertain_finalization_preserves_delivery_and_closes_publication() {
     assert!(!notified.load(Ordering::SeqCst));
     assert!(runtime.share_eligibility.publication_is_faulted());
     assert!(runtime.share_eligibility.requires_revalidation());
+    let follower = runtime
+        .stop_download_job(job.token, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        follower.downcast_ref::<super::super::LocalMutationError>(),
+        Some(super::super::LocalMutationError::Unknown)
+    ));
     assert!(runtime.drain_local_mutations().await.is_err());
     let persisted = runtime
         .metadata

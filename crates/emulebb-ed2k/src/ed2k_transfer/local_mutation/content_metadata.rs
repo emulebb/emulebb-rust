@@ -35,6 +35,7 @@ impl LocalMutationRegistry {
         let queue = Arc::clone(&runtime.upload_queue);
         let failed = Arc::clone(&runtime.share_publication_failed);
         let dirty = Arc::clone(&runtime.category_root_dirty);
+        let mutations = Arc::clone(&runtime.local_mutations);
         let publication =
             super::publication::ContentPublication::new(runtime).with_watch(hash.0, watch);
         let (sender, receipt) = oneshot::channel();
@@ -47,17 +48,18 @@ impl LocalMutationRegistry {
                 let _content =
                     transfer::store::scoped_lock(&locks, hash_text.clone()).blocking_lock_owned();
                 let _stripe = eligibility.begin_mutation(&[hash.0])?;
+                let invalidate_uncertain_commit = |error: &anyhow::Error| {
+                    if error.is::<emulebb_metadata::LibraryPolicyCommitUncertain>() {
+                        // Hold the stripe until cached authority and admission are invalidated.
+                        dirty.store(true, Ordering::Release);
+                        failed.store(true, Ordering::Release);
+                        mutations.record_uncertain_commit();
+                    }
+                };
                 let sharing_change = sharing
                     .map(|enabled| metadata.set_library_sharing_enabled(&hash_text, enabled))
                     .transpose()
-                    .inspect_err(|error| {
-                        if error.is::<emulebb_metadata::LibraryPolicyCommitUncertain>() {
-                            // WHY: invalidate cached authorization before the
-                            // affected stripe is released to other readers.
-                            dirty.store(true, Ordering::Release);
-                            failed.store(true, Ordering::Release);
-                        }
-                    })?
+                    .inspect_err(invalidate_uncertain_commit)?
                     .flatten();
                 if sharing.is_some() && sharing_change.is_none() {
                     return Ok(ContentMetadataOutcome {
@@ -84,11 +86,13 @@ impl LocalMutationRegistry {
                     None
                 };
                 let edit = if mutation {
-                    let updated = metadata.update_shared_content_metadata(
-                        &hash_text,
-                        priority,
-                        comment.as_ref().map(|v| (v.0.as_str(), v.1)),
-                    )?;
+                    let updated = metadata
+                        .update_shared_content_metadata(
+                            &hash_text,
+                            priority,
+                            comment.as_ref().map(|v| (v.0.as_str(), v.1)),
+                        )
+                        .inspect_err(invalidate_uncertain_commit)?;
                     let Some(edit) = updated else {
                         return Ok(ContentMetadataOutcome {
                             accepted: false,
@@ -159,13 +163,13 @@ impl LocalMutationRegistry {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
             let (result, outcome) = match result {
                 Ok(Ok(accepted)) => (Ok(accepted), 0),
+                Ok(Err(error)) if error.is::<emulebb_metadata::LibraryPolicyCommitUncertain>() => {
+                    tracing::error!(%error, "library policy commit outcome is uncertain");
+                    (Err(LocalMutationError::Unknown.into()), 2)
+                }
                 Ok(Err(error)) if committed => {
                     tracing::error!(%error,"shared metadata committed but publication failed");
                     (Err(LocalMutationError::Committed.into()), 1)
-                }
-                Ok(Err(error)) if error.is::<emulebb_metadata::LibraryPolicyCommitUncertain>() => {
-                    tracing::error!(%error, "library sharing commit outcome is uncertain");
-                    (Err(LocalMutationError::Unknown.into()), 2)
                 }
                 Ok(Err(error)) => (Err(error), 0),
                 Err(_) => (Err(LocalMutationError::Unknown.into()), 2),

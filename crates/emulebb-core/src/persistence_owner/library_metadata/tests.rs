@@ -109,3 +109,94 @@ async fn disconnected_copyless_editor_finishes_both_network_publications() {
     owner.close_and_drain().await.unwrap();
     core.ed2k_transfers.drain_local_mutations().await.unwrap();
 }
+
+#[tokio::test]
+async fn uncertain_library_metadata_commit_fences_profile_and_preserves_note_schedule() {
+    let root = crate::unique_runtime_dir("uncertain-library-metadata");
+    let database = root.join("metadata.sqlite");
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::open(&database).unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap();
+    let hash = "62".repeat(16);
+    let (_, job) = core
+        .create_download(DownloadCreate {
+            source: DownloadCreateSource::Content {
+                hash: hash.clone(),
+                name: "Sample.bin".into(),
+                size_bytes: Some(32),
+            },
+            category: None,
+            intent: emulebb_metadata::DownloadIntent::Stopped,
+            redownload: false,
+        })
+        .await
+        .unwrap();
+    let schedule = emulebb_metadata::MetadataKadOutboundPublish {
+        file_hash: hash.clone(),
+        key: emulebb_metadata::MetadataKadOutboundPublishKey::Notes,
+        published_at_s: 100,
+    };
+    core.metadata_store
+        .upsert_kad_outbound_publish(&schedule, 100)
+        .unwrap();
+    let sql = rusqlite::Connection::open(&database).unwrap();
+    sql.execute_batch(
+        "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse_library_metadata AFTER UPDATE OF upload_priority, comment, rating ON known_files
+         BEGIN INSERT INTO fixture_child VALUES(1); END;",
+    )
+    .unwrap();
+    drop(sql);
+    let before = core
+        .metadata_store
+        .download_job_manifest(job.id)
+        .unwrap()
+        .unwrap();
+
+    let error = core
+        .edit_library_file_metadata(
+            &hash,
+            &LibraryFileUpdate {
+                comment: Some("Uncommitted note".into()),
+                rating: Some(4),
+                upload_priority: Some(UploadPriority::High),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<PersistenceError>(),
+        Some(PersistenceError::CommitUnknown)
+    ));
+    let owner = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap();
+    assert!(matches!(
+        owner.add("ab".repeat(16), "Peer".into()).await,
+        Err(PersistenceError::CommitUnknown)
+    ));
+    let stored = core
+        .metadata_store
+        .download_job_manifest(job.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.upload_priority, before.upload_priority);
+    assert_eq!(stored.auto_upload_priority, before.auto_upload_priority);
+    assert_eq!(stored.comment, before.comment);
+    assert_eq!(stored.rating, before.rating);
+    assert_eq!(
+        core.metadata_store
+            .load_kad_outbound_publish_schedule()
+            .unwrap()
+            .publishes,
+        [schedule]
+    );
+    assert!(core.kad_notes_dirty.lock().unwrap().is_empty());
+    assert!(owner.close_and_drain().await.is_err());
+    assert!(core.ed2k_transfers.drain_local_mutations().await.is_err());
+}
