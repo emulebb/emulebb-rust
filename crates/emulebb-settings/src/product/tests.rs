@@ -101,7 +101,7 @@ fn validation_diagnostics_name_all_fields_without_echoing_input_values() {
 }
 
 #[test]
-fn custom_values_and_null_keep_their_modes_across_default_changes() {
+fn re_resolving_defaults_preserves_explicit_values_and_null() {
     let mut saved = SavedSettings::default();
     saved.network.nickname = SavedValue {
         mode: ValueMode::Custom,
@@ -114,13 +114,19 @@ fn custom_values_and_null_keep_their_modes_across_default_changes() {
     let mut release = SettingsValues::default();
     release.network.nickname = "Sample".into();
     release.network.p2p.bind_ip = Some(Ipv4Addr::new(192, 0, 2, 1));
+    release.network.p2p.tcp_port = 21019;
     saved.resolve_with(&release);
     assert_eq!(saved.network.nickname.mode, ValueMode::Custom);
     assert_eq!(saved.network.p2p.bind_ip.value, None);
+    assert_eq!(saved.network.p2p.tcp_port.mode, ValueMode::Default);
+    assert_eq!(saved.network.p2p.tcp_port.value, 21019);
     release.network.p2p.bind_ip = None;
+    release.network.p2p.tcp_port = 22019;
     saved.resolve_with(&release);
     assert_eq!(saved.network.p2p.bind_ip.mode, ValueMode::Custom);
     assert_eq!(saved.network.p2p.bind_ip.value, None);
+    assert_eq!(saved.network.p2p.tcp_port.mode, ValueMode::Default);
+    assert_eq!(saved.network.p2p.tcp_port.value, 22019);
 }
 
 #[test]

@@ -368,18 +368,21 @@ class TestReleaseDocuments(unittest.TestCase):
                 responses = [source, "c" * 40 + "\tfix: preserve verified data",
                              "pub const SCHEMA_VERSION: i64 = 25;", "pub const SCHEMA_VERSION: i64 = 24;"]
                 with (mock.patch.object(NIGHTLY, "release_notes_baseline", return_value=("rust-v0.1.0-beta.1", baseline)),
-                      mock.patch.object(NIGHTLY, "minimum_upgrade_schema_at_ref", return_value=24 if channel == "stable" else None),
+                      mock.patch.object(NIGHTLY, "minimum_upgrade_schema_at_ref",
+                                        return_value=24 if channel in {"stable", "nightly"} else None),
                       mock.patch.object(NIGHTLY, "git_output", side_effect=responses) as git):
                     NIGHTLY.write_release_documents(version=version, channel=channel, source_sha=source,
                                                     source_root=candidate, previous_ref="rust-v0.1.0-beta.1", output_dir=output)
                 notes = (output / f"RELEASE-{version}-NOTES.md").read_text()
                 self.assertIn("Preserve verified data", notes)
                 self.assertIn(f"compare/{baseline}...{source}", notes)
-                if channel == "stable":
+                if channel in {"stable", "nightly"}:
                     self.assertIn("upgrades the previous profile after taking a backup", notes)
                     self.assertIn("Supported source schemas start at `24`", notes)
                 else:
                     self.assertIn("does not migrate, repair, or reset", notes)
+                if channel == "nightly":
+                    self.assertIn("manual recovery requires direct access to private app storage", notes)
                 self.assertEqual(len(list(output.iterdir())), 1 if channel == "nightly" else 2)
                 if channel == "candidate":
                     self.assertIn("Validation candidate", notes)

@@ -25,8 +25,8 @@ const MAX_RECORD_BYTES: u64 = 4096;
 
 struct Migration {
     from: i64,
+    // A step can remap saved overrides in app_settings alongside other SQLite changes.
     database: fn(&Transaction<'_>) -> Result<()>,
-    bootstrap: Option<fn(&mut toml::Table) -> Result<()>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -293,15 +293,9 @@ fn prepare_files(
     sync_directory(&backup)?;
     target.pragma_update(None, "foreign_keys", "ON")?;
     let transaction = target.transaction()?;
-    let mut table: Option<toml::Table> = bootstrap.as_deref().map(parse_bootstrap).transpose()?;
-    let mut changed_bootstrap = false;
     for step in steps {
         (step.database)(&transaction)
             .with_context(|| format!("migration from profile schema {} failed", step.from))?;
-        if let (Some(update), Some(table)) = (step.bootstrap, &mut table) {
-            update(table).context("could not migrate bootstrap settings")?;
-            changed_bootstrap = true;
-        }
         let updated = transaction.execute(
             "UPDATE metadata_schema SET schema_version = ?1 WHERE schema_id = ?2 AND schema_version = ?3",
             (step.from + 1, SCHEMA_ID, step.from),
@@ -321,13 +315,11 @@ fn prepare_files(
     }
     transaction.commit()?;
     verify_integrity(&target)?;
-    let bootstrap = match table.filter(|_| changed_bootstrap) {
-        Some(table) => toml::to_string(&table)?,
-        None => bootstrap.unwrap_or_else(|| crate::DEFAULT_BOOTSTRAP_SETTINGS.to_owned()),
-    };
-    let bootstrap_settings: DaemonBootstrapSettings = parse_bootstrap(&bootstrap)?;
-    host_bootstrap::validate(&bootstrap_settings.rest)?;
-    host_bootstrap::publish(&stage, &bootstrap, host_bootstrap::Publication::Create)?;
+    let bootstrap = bootstrap
+        .as_deref()
+        .unwrap_or(crate::DEFAULT_BOOTSTRAP_SETTINGS);
+    validate_bootstrap(bootstrap)?;
+    host_bootstrap::publish(&stage, bootstrap, host_bootstrap::Publication::Create)?;
     let store = MetadataStore::from_connection(target)
         .context("upgraded database failed current-schema validation")?;
     let settings = load_settings(&store)?;
@@ -351,8 +343,7 @@ fn activate(profile: &Path, pending: &Pending) -> Result<()> {
         "staged upgrade schema does not match its journal"
     );
     let bootstrap = fs::read_to_string(stage.join(PROFILE_SETTINGS_FILE))?;
-    let settings: DaemonBootstrapSettings = parse_bootstrap(&bootstrap)?;
-    host_bootstrap::validate(&settings.rest)?;
+    validate_bootstrap(&bootstrap)?;
     let mut destination = open_existing(profile)?;
     let version = schema_version(&destination)?;
     ensure!(
@@ -489,11 +480,13 @@ fn verify_integrity(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn parse_bootstrap<T: DeserializeOwned>(text: &str) -> Result<T> {
+fn validate_bootstrap(text: &str) -> Result<()> {
     // TOML parser source excerpts can contain the API key.
-    toml::from_str(text).map_err(|error: toml::de::Error| {
-        anyhow::anyhow!("invalid profile bootstrap: {}", error.message())
-    })
+    let settings: DaemonBootstrapSettings =
+        toml::from_str(text).map_err(|error: toml::de::Error| {
+            anyhow::anyhow!("invalid profile bootstrap: {}", error.message())
+        })?;
+    host_bootstrap::validate(&settings.rest)
 }
 
 fn read_record<T: DeserializeOwned>(profile: &Path, filename: &str) -> Result<Option<T>> {

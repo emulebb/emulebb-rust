@@ -500,7 +500,8 @@ def render_notes(
         lines.extend((f"Supported source schemas start at `{minimum_upgrade_schema}`.", ""))
         if channel == "nightly":
             lines.extend(("If this Nightly upgrades a profile previously used for startup or import with Stable, "
-                          "restore the pre-Nightly backup with its matching binary when switching back.", ""))
+                          "restore the pre-Nightly backup with its matching binary when switching back. "
+                          "For the Android APK, manual recovery requires direct access to private app storage.", ""))
     for category in ("Added", "Fixed", "Changed", "Engineering"):
         entries = [change for change in changes if change.category == category]
         if not entries:

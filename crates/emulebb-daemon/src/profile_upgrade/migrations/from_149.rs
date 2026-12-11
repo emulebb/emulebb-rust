@@ -12,5 +12,4 @@ pub(super) const STEP: Migration = Migration {
         )?;
         Ok(())
     },
-    bootstrap: None,
 };

@@ -8,24 +8,17 @@ const ENSURE_COMPATIBILITY_TABLE: &str = "CREATE TABLE IF NOT EXISTS profile_com
     stable_schema INTEGER NOT NULL CHECK(stable_schema > 0),
     nightly_backup_id TEXT CHECK(length(nightly_backup_id) = 36)
 ) STRICT;";
+const BOOTSTRAP: &str =
+    "[rest]\napi_key = '0123456789abcdef0123456789abcdef'\nbind_addr = '127.0.0.1:20018'\n";
 
 fn upgrade_index_and_settings(transaction: &Transaction<'_>) -> Result<()> {
     transaction.execute_batch(ENSURE_COMPATIBILITY_TABLE)?;
     transaction.execute(
         "UPDATE app_settings SET overrides_json = json_set(json_remove(overrides_json, '$.network.oldNickname'),
-         '$.network.nickname', json_extract(overrides_json, '$.network.oldNickname')) WHERE id = 1",
+         '$.network.nickname', json_extract(overrides_json, '$.network.oldNickname'))
+         WHERE id = 1 AND json_type(overrides_json, '$.network.oldNickname') IS NOT NULL",
         [],
     )?;
-    Ok(())
-}
-
-fn upgrade_bootstrap(table: &mut toml::Table) -> Result<()> {
-    let rest = table
-        .get_mut("rest")
-        .and_then(toml::Value::as_table_mut)
-        .unwrap();
-    let old_address = rest.remove("old_address").unwrap();
-    rest.insert("bind_addr".to_owned(), old_address);
     Ok(())
 }
 
@@ -34,12 +27,10 @@ fn migrations() -> [Migration; 2] {
         Migration {
             from: SCHEMA_VERSION - 2,
             database: |transaction| Ok(transaction.execute_batch(ADD_IDENTITY_INDEX)?),
-            bootstrap: None,
         },
         Migration {
             from: SCHEMA_VERSION - 1,
             database: upgrade_index_and_settings,
-            bootstrap: Some(upgrade_bootstrap),
         },
     ]
 }
@@ -47,12 +38,7 @@ fn migrations() -> [Migration; 2] {
 fn old_profile(profile: &Path, version: i64) -> Connection {
     let loaded = crate::DaemonProfile::load(Some(profile.to_owned())).unwrap();
     drop(loaded);
-    host_bootstrap::publish(
-        profile,
-        "[rest]\napi_key = '0123456789abcdef0123456789abcdef'\nold_address = '127.0.0.1:20018'\n",
-        host_bootstrap::Publication::Replace,
-    )
-    .unwrap();
+    host_bootstrap::publish(profile, BOOTSTRAP, host_bootstrap::Publication::Replace).unwrap();
     let database = Connection::open(profile.join(PROFILE_METADATA_FILE)).unwrap();
     database
         .pragma_update(None, "wal_autocheckpoint", 0)
@@ -105,10 +91,13 @@ fn backup_reads_wal_and_applying_a_skipped_version_preserves_settings_and_identi
         )
         .unwrap();
     assert_eq!(stored, "Example Client");
-    assert!(
-        fs::read_to_string(backup.join(PROFILE_SETTINGS_FILE))
-            .unwrap()
-            .contains("old_address")
+    assert_eq!(
+        fs::read_to_string(backup.join(PROFILE_SETTINGS_FILE)).unwrap(),
+        BOOTSTRAP,
+    );
+    assert_eq!(
+        fs::read_to_string(profile.join(PROFILE_SETTINGS_FILE)).unwrap(),
+        BOOTSTRAP
     );
 
     let loaded = crate::DaemonProfile::load_for_import(profile.to_owned()).unwrap();
@@ -151,10 +140,10 @@ fn interrupted_nightly_is_replayed_and_stable_requires_its_original_backup() {
     drop(database);
     let first = prepare_owned(profile, "nightly", source, &migrations()).unwrap();
     let id = first.pending.unwrap().id;
-    // Simulate an interruption between SQLite activation and TOML publication.
+    // Simulate the bootstrap being unavailable until pending activation replays.
     let backup_toml =
         fs::read_to_string(backup_directory(profile, id).join(PROFILE_SETTINGS_FILE)).unwrap();
-    host_bootstrap::publish(profile, &backup_toml, host_bootstrap::Publication::Replace).unwrap();
+    fs::remove_file(profile.join(PROFILE_SETTINGS_FILE)).unwrap();
     assert!(
         prepare_owned(profile, "stable", source, &migrations())
             .err()
@@ -165,10 +154,9 @@ fn interrupted_nightly_is_replayed_and_stable_requires_its_original_backup() {
     let retry = prepare_owned(profile, "nightly", source, &migrations()).unwrap();
     assert_eq!(retry.pending.as_ref().unwrap().id, id);
     retry.finish(profile).unwrap();
-    assert!(
-        fs::read_to_string(profile.join(PROFILE_SETTINGS_FILE))
-            .unwrap()
-            .contains("bind_addr")
+    assert_eq!(
+        fs::read_to_string(profile.join(PROFILE_SETTINGS_FILE)).unwrap(),
+        backup_toml,
     );
     let compatibility = read_compatibility(&existing_database(profile).unwrap().unwrap())
         .unwrap()
@@ -210,7 +198,16 @@ fn database_only_profile_upgrades_with_current_bootstrap_defaults() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
     let source = SCHEMA_VERSION - 1;
-    drop(old_profile(profile, source));
+    let database = old_profile(profile, source);
+    // Leave the renamed setting unset and keep an explicit nullable override.
+    let overrides = r#"{"transfers":{"maxConcurrentDownloads":null}}"#;
+    database
+        .execute(
+            "UPDATE app_settings SET overrides_json = ? WHERE id = 1",
+            [overrides],
+        )
+        .unwrap();
+    drop(database);
     let bootstrap = profile.join(PROFILE_SETTINGS_FILE);
     fs::remove_file(&bootstrap).unwrap();
 
@@ -226,14 +223,27 @@ fn database_only_profile_upgrades_with_current_bootstrap_defaults() {
         crate::DEFAULT_BOOTSTRAP_SETTINGS
     );
     let current = existing_database(profile).unwrap().unwrap();
-    let nickname: String = current
-        .query_row(
-            "SELECT json_extract(overrides_json, '$.network.nickname') FROM app_settings",
-            [],
-            |row| row.get(0),
-        )
+    let migrated: String = current
+        .query_row("SELECT overrides_json FROM app_settings", [], |row| {
+            row.get(0)
+        })
         .unwrap();
-    assert_eq!(nickname, "Example Client");
+    assert_eq!(migrated, overrides);
+    let settings = emulebb_settings::product::SavedSettings::decode_overrides(migrated.as_bytes())
+        .unwrap()
+        .resolved()
+        .unwrap();
+    assert_eq!(
+        settings.network.nickname,
+        emulebb_settings::product::SavedSettings::default()
+            .network
+            .nickname
+    );
+    assert_eq!(
+        settings.transfers.max_concurrent_downloads.mode,
+        emulebb_settings::product::ValueMode::Custom
+    );
+    assert_eq!(settings.transfers.max_concurrent_downloads.value, None);
 }
 
 #[test]
