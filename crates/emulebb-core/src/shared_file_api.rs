@@ -471,7 +471,7 @@ impl EmulebbCore {
         &self,
         path: &str,
         watch_enabled: bool,
-    ) -> Result<Option<emulebb_metadata::MetadataLibraryRoot>> {
+    ) -> Result<Option<LibraryRootWriteReply>> {
         shared_directories::sync_implicit_shared_directory_roots(self).await?;
         let crate::shared_dir_monitor::RootIoResult::Canonical(mut paths) =
             crate::shared_dir_monitor::run_root_io(
@@ -510,7 +510,7 @@ impl EmulebbCore {
         &self,
         id: i64,
         enabled: bool,
-    ) -> Result<Option<emulebb_metadata::MetadataLibraryRoot>> {
+    ) -> Result<Option<LibraryRootWriteReply>> {
         ensure!(id > 0, "root id must be positive");
         let owner = self
             .persistence_owner

@@ -309,7 +309,7 @@ async fn watch_only_update_does_not_reserve_a_library_scan() {
         .await
         .unwrap()
         .unwrap();
-    assert!(result.watch_enabled);
+    assert!(result.value().watch_enabled);
     assert!(!core.shared_reload_running.load(Ordering::Acquire));
     assert!(!core.shared_reload_pending.load(Ordering::Acquire));
     drop(execution);
@@ -1705,17 +1705,23 @@ async fn failed_full_scan_preserves_replacement_and_new_share_but_withdraws_offl
         .create_library_root(original_path.to_str().unwrap(), false)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .value()
+        .clone();
     let sibling = core
         .create_library_root(sibling_path.to_str().unwrap(), false)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .value()
+        .clone();
     let recovered = core
         .create_library_root(recovered_path.to_str().unwrap(), false)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .value()
+        .clone();
     let sibling_file = sibling_path.join("Sample.bin");
     fs::write(&sibling_file, b"retained sibling sample").unwrap();
     let sibling_share = core
@@ -1757,7 +1763,9 @@ async fn failed_full_scan_preserves_replacement_and_new_share_but_withdraws_offl
         .create_library_root(original_path.to_str().unwrap(), false)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .value()
+        .clone();
     assert_ne!(replacement.id, original.id);
     assert_eq!(replacement.path, original.path);
     let replacement_file = original_path.join("Sample.bin");
@@ -1857,12 +1865,14 @@ async fn successful_full_scan_keeps_newer_point_share_and_prunes_only_older_miss
         .await
         .unwrap()
         .unwrap()
+        .value()
         .id;
     let sibling_id = core
         .create_library_root(sibling.to_str().unwrap(), false)
         .await
         .unwrap()
         .unwrap()
+        .value()
         .id;
 
     let missing_path = root.join("Missing.bin");

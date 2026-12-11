@@ -112,6 +112,124 @@ async fn retained_root_replies_exhaust_and_release_the_shared_budget() {
 }
 
 #[tokio::test]
+async fn root_write_replies_encode_at_full_quota_and_charge_the_last_frame() {
+    #[derive(serde::Serialize)]
+    struct Envelope {
+        data: crate::LibraryRoot,
+    }
+
+    let core =
+        crate::EmulebbCore::new_in_memory("test", crate::FileIndex::in_memory().unwrap()).unwrap();
+    let owner = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap();
+    let execution = core.shared_reload_gate.lock().await;
+    let new_path = crate::unique_runtime_dir("root-write-receipt");
+    // The PATCH only reads the persisted path. Exercise maximum expansion
+    // without asking the filesystem to create a 64 KiB native path.
+    #[cfg(unix)]
+    let path = std::path::PathBuf::from(format!("/{}", "\u{1}".repeat(65_535)));
+    #[cfg(windows)]
+    let path = {
+        use std::os::windows::ffi::OsStringExt;
+        let mut units: Vec<_> = "C:\\".encode_utf16().collect();
+        units.resize(32_768, 0xD800);
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(&units))
+    };
+    let root = core
+        .metadata_store
+        .create_library_root(&path, false, false)
+        .unwrap()
+        .unwrap();
+
+    let quota = Arc::clone(&owner.admission.lock().unwrap().quota);
+    let work_bytes =
+        FIXED_CHARGE + super::super::category::CATEGORY_PROBE_BYTES + 4 * new_path.capacity();
+    let held_bytes = MAX_BYTES - work_bytes;
+    quota.lock().unwrap().bytes = held_bytes;
+    let pressure = ByteLease {
+        quota,
+        bytes: held_bytes,
+    };
+    assert!(matches!(
+        owner.create_root(new_path.clone(), false, &core).await,
+        Err(PersistenceError::Busy)
+    ));
+    assert!(matches!(
+        owner
+            .patch_root_watch(root.id, true, core.category_sharing_context())
+            .await,
+        Err(PersistenceError::Busy)
+    ));
+    assert_eq!(
+        core.metadata_store.library_root_page(0, 100).unwrap().total,
+        1
+    );
+    assert!(
+        !core
+            .metadata_store
+            .library_root(root.id)
+            .unwrap()
+            .unwrap()
+            .watch_enabled
+    );
+    drop(pressure);
+
+    let created = owner
+        .create_root(new_path.clone(), false, &core)
+        .await
+        .unwrap()
+        .unwrap();
+    let edited = owner
+        .patch_root_watch(root.id, true, core.category_sharing_context())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage(&owner), (0, 2 * RESULT_BYTES));
+    assert!(edited.value().watch_enabled);
+    let fill = edited
+        .0
+        .lease
+        .reserve_output(MAX_BYTES - 2 * RESULT_BYTES)
+        .unwrap();
+    assert_eq!(usage(&owner), (0, MAX_BYTES));
+    let patch_body = edited
+        .into_json(|value| Envelope {
+            data: core.project_library_root(value),
+        })
+        .unwrap();
+    assert!(patch_body.len() > 256 * 1024);
+    let patch_json: serde_json::Value = serde_json::from_slice(&patch_body).unwrap();
+    let expected_path = emulebb_metadata::NativePath::from(path).display_path();
+    assert!(patch_json["data"]["path"] == expected_path);
+    assert_eq!(patch_json["data"]["id"], root.id.to_string());
+    assert_eq!(patch_json["data"]["watchEnabled"], true);
+
+    let patch_frame = patch_body.slice(0..1);
+    let create_id = created.value().id;
+    let create_body = created
+        .into_json(|value| Envelope {
+            data: core.project_library_root(value),
+        })
+        .unwrap();
+    let create_json: serde_json::Value = serde_json::from_slice(&create_body).unwrap();
+    assert_eq!(create_json["data"]["id"], create_id.to_string());
+    let patch_size = patch_body.len();
+    let create_size = create_body.len();
+    drop(fill);
+    drop(patch_body);
+    assert_eq!(usage(&owner), (0, create_size + patch_size));
+    drop(create_body);
+    assert_eq!(usage(&owner), (0, patch_size));
+    drop(patch_frame);
+    assert_eq!(usage(&owner), (0, 0));
+    drop(execution);
+    core.drain_persistence().await.unwrap();
+    std::fs::remove_dir(new_path).unwrap();
+}
+
+#[tokio::test]
 async fn core_root_reads_preserve_cached_health_and_page_managed_resources() {
     let core =
         crate::EmulebbCore::new_in_memory("test", crate::FileIndex::in_memory().unwrap()).unwrap();

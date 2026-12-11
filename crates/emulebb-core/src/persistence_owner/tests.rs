@@ -307,7 +307,7 @@ async fn managed_root_watch_edit_preserves_ownership_and_missing_id_is_absent() 
         .await
         .unwrap()
         .unwrap();
-    assert!(result.managed && result.watch_enabled);
+    assert!(result.value().managed && result.value().watch_enabled);
     assert_eq!(
         core.delete_library_root(id).await.unwrap(),
         emulebb_metadata::MetadataLibraryRootDelete::Managed
@@ -316,7 +316,10 @@ async fn managed_root_watch_edit_preserves_ownership_and_missing_id_is_absent() 
         core.delete_library_root(i64::MAX).await.unwrap(),
         emulebb_metadata::MetadataLibraryRootDelete::Missing
     );
-    assert_eq!(core.metadata_store.library_root(id).unwrap(), Some(result));
+    assert_eq!(
+        core.metadata_store.library_root(id).unwrap().as_ref(),
+        Some(result.value())
+    );
     assert!(
         core.patch_library_root_watch(i64::MAX, true)
             .await
@@ -364,8 +367,11 @@ async fn canonical_root_creation_rejects_overlap_without_changing_existing_resou
     }
     assert_eq!(core.state.lock().await.shared_directories, before);
     assert_eq!(
-        core.metadata_store.library_root(created.id).unwrap(),
-        Some(created)
+        core.metadata_store
+            .library_root(created.value().id)
+            .unwrap()
+            .as_ref(),
+        Some(created.value())
     );
     assert_eq!(
         core.metadata_store.library_root_page(0, 100).unwrap().total,
@@ -472,7 +478,8 @@ async fn sealed_reload_handoff_reports_committed_root_without_scan() {
         .await
         .unwrap()
         .unwrap()
-        .unwrap_err();
+        .err()
+        .expect("sealed reload must fail the committed reply");
     assert!(matches!(
         error.downcast_ref::<PersistenceError>(),
         Some(PersistenceError::CommittedPublicationFailed)

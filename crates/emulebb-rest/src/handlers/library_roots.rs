@@ -3,6 +3,7 @@
 use super::prelude::*;
 use super::resource::{
     decode_cursor, encode_cursor, identity, item, item_document, library_reply_json, page_document,
+    wire_json,
 };
 use crate::ErrorCode;
 use axum::{
@@ -11,6 +12,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use emulebb_core::{EmulebbCore, LibraryRootWriteReply, PersistenceError};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -39,6 +41,17 @@ fn missing() -> Response {
         "library root not found",
     )
     .into_response()
+}
+
+fn root_write_json(
+    core: &EmulebbCore,
+    reply: LibraryRootWriteReply,
+    status: StatusCode,
+) -> Result<Response, PersistenceError> {
+    let body = reply.into_json(|root| item_document(core.project_library_root(root)))?;
+    let mut response = wire_json(body);
+    *response.status_mut() = status;
+    Ok(response)
 }
 
 pub(crate) async fn library_roots(
@@ -107,9 +120,12 @@ pub(crate) async fn create_library_root(State(state): State<RestState>, body: By
         .create_library_root(&request.path, request.watch_enabled)
         .await
     {
-        Ok(Some(root)) => {
-            let location = format!("/api/v1/library/roots/{}", root.id);
-            let mut response = item(StatusCode::CREATED, state.core.project_library_root(root));
+        Ok(Some(reply)) => {
+            let location = format!("/api/v1/library/roots/{}", reply.value().id);
+            let mut response = match root_write_json(&state.core, reply, StatusCode::CREATED) {
+                Ok(response) => response,
+                Err(error) => return super::persistence::persistence_error(error.into()),
+            };
             response.headers_mut().insert(
                 header::LOCATION,
                 location.parse().expect("decimal root identity"),
@@ -144,7 +160,10 @@ pub(crate) async fn update_library_root(
         .patch_library_root_watch(id, request.watch_enabled)
         .await
     {
-        Ok(Some(root)) => item(StatusCode::OK, state.core.project_library_root(root)),
+        Ok(Some(reply)) => match root_write_json(&state.core, reply, StatusCode::OK) {
+            Ok(response) => response,
+            Err(error) => super::persistence::persistence_error(error.into()),
+        },
         Ok(None) => missing(),
         Err(error) => super::persistence::persistence_error(error),
     }

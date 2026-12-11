@@ -3020,7 +3020,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
-            .unwrap_err();
+            .err()
+            .expect("closed persistence must reject the prepared root");
         assert!(matches!(
             error.downcast_ref::<crate::persistence_owner::PersistenceError>(),
             Some(crate::persistence_owner::PersistenceError::Closing)
@@ -4085,12 +4086,16 @@ mod tests {
             .create_library_root(first_path.to_str().unwrap(), false)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .value()
+            .clone();
         let second = core
             .create_library_root(second_path.to_str().unwrap(), false)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .value()
+            .clone();
         std::fs::rename(&first_path, &first_offline).unwrap();
         let stale = root_availability_snapshot(&core).await.unwrap();
         assert_eq!(stale.roots.get(&original.path), Some(&false));
@@ -4104,7 +4109,9 @@ mod tests {
             .create_library_root(first_path.to_str().unwrap(), false)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .value()
+            .clone();
         assert_ne!(replacement.id, original.id);
         assert_eq!(replacement.path, original.path);
         for (dir, payload) in [(&first_path, b"first"), (&second_path, b"other")] {

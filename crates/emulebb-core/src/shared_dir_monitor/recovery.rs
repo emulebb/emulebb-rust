@@ -393,7 +393,14 @@ mod tests {
         )
         .await;
         release.send(()).unwrap();
-        assert!(!sibling_edit.unwrap().unwrap().unwrap().watch_enabled);
+        assert!(
+            !sibling_edit
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .value()
+                .watch_enabled
+        );
         assert!(
             !store
                 .library_root(sibling_id)

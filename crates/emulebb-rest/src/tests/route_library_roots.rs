@@ -353,6 +353,7 @@ async fn root_resources_preserve_identity_ownership_and_independent_watch_policy
     assert_eq!(status, StatusCode::CREATED);
     let id = created["data"]["id"].as_str().unwrap().to_owned();
     assert_eq!(headers["location"], format!("/api/v1/library/roots/{id}"));
+    assert_eq!(headers["content-type"], "application/json");
     assert_eq!(created["data"]["watchEnabled"], false);
     assert_eq!(created["data"]["scanRequired"], false);
     assert_eq!(created["data"]["managed"], false);
@@ -377,9 +378,12 @@ async fn root_resources_preserve_identity_ownership_and_independent_watch_policy
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(second["data"]["watchEnabled"], true);
     let uri = format!("/api/v1/library/roots/{id}");
-    let (status, _, value) = request(&app, "PATCH", &uri, Some(json!({"watchEnabled":true}))).await;
+    let (status, headers, value) =
+        request(&app, "PATCH", &uri, Some(json!({"watchEnabled":true}))).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/json");
     assert_eq!(value["data"]["id"], id);
+    assert_eq!(value["data"]["path"], created["data"]["path"]);
     assert_eq!(value["data"]["watchEnabled"], true);
 
     let mut cursor = None;

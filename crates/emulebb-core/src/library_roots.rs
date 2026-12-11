@@ -4,6 +4,10 @@ use anyhow::{Result, ensure};
 use emulebb_metadata::{MetadataLibraryRoot, MetadataLibraryRootPage};
 use serde::Serialize;
 
+// The native path is bounded to 64 KiB at row decoding. JSON uses at most six
+// bytes per native byte, with another KiB for the fixed fields and envelope.
+const ROOT_WRITE_WIRE_BYTES: usize = 6 * 64 * 1024 + 1024;
+
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum LibraryRootWatchState {
@@ -52,6 +56,24 @@ pub struct LibraryRootPage {
     pub roots: Vec<LibraryRoot>,
     pub total: u64,
     pub next_id: Option<i64>,
+}
+
+/// A committed root and the pre-admitted capacity for its response.
+pub struct LibraryRootWriteReply(pub(crate) LibraryReply<MetadataLibraryRoot>);
+
+impl LibraryRootWriteReply {
+    pub fn value(&self) -> &MetadataLibraryRoot {
+        self.0.value()
+    }
+
+    pub fn into_json<T: Serialize>(
+        self,
+        project: impl FnOnce(MetadataLibraryRoot) -> T,
+    ) -> Result<bytes::Bytes, crate::PersistenceError> {
+        self.0
+            .into_reserved_json(ROOT_WRITE_WIRE_BYTES, project)
+            .map_err(|_| crate::PersistenceError::CommittedReplyTooLarge)
+    }
 }
 
 #[derive(Serialize)]

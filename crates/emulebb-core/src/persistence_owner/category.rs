@@ -1,6 +1,6 @@
 //! Category mutations serialized with the profile persistence owner.
-use super::*;
-use crate::Category;
+use super::{library_roots::RESULT_BYTES as ROOT_RESULT_BYTES, *};
+use crate::{Category, LibraryReply, LibraryRootWriteReply};
 use emulebb_ed2k::ed2k_transfer::CategoryCacheMutation;
 use emulebb_metadata::{MetadataCategory, MetadataSharedDirectoryRoot};
 use std::path::PathBuf;
@@ -305,11 +305,13 @@ impl PersistenceOwner {
         path: PathBuf,
         watch_enabled: bool,
         core: &crate::EmulebbCore,
-    ) -> Result<Option<emulebb_metadata::MetadataLibraryRoot>, PersistenceError> {
+    ) -> Result<Option<LibraryRootWriteReply>, PersistenceError> {
         let charge = path
             .capacity()
             .checked_mul(4)
-            .and_then(|bytes| bytes.checked_add(FIXED_CHARGE + CATEGORY_PROBE_BYTES))
+            .and_then(|bytes| {
+                bytes.checked_add(FIXED_CHARGE + CATEGORY_PROBE_BYTES + ROOT_RESULT_BYTES)
+            })
             .ok_or(PersistenceError::TooLarge)?;
         match self
             .submit_reserved(charge, || {
@@ -352,9 +354,9 @@ impl PersistenceOwner {
         id: i64,
         enabled: bool,
         sharing: CategorySharingContext,
-    ) -> Result<Option<emulebb_metadata::MetadataLibraryRoot>, PersistenceError> {
-        // Reserve native path and publication workspace before committing the edit.
-        let charge = FIXED_CHARGE + CATEGORY_PROBE_BYTES;
+    ) -> Result<Option<LibraryRootWriteReply>, PersistenceError> {
+        // Reserve the reply as well as the publication workspace before SQL.
+        let charge = FIXED_CHARGE + CATEGORY_PROBE_BYTES + ROOT_RESULT_BYTES;
         match self
             .submit_reserved(charge, || {
                 Ok(Command::Category(CategoryCommand::PatchRootWatch {
@@ -422,6 +424,7 @@ pub(super) async fn process(
             sharing,
             reload,
         } => {
+            let lease = request.permit.transfer_bytes(ROOT_RESULT_BYTES)?;
             let mutation = sharing
                 .runtime
                 .begin_category_root_mutation()
@@ -467,7 +470,9 @@ pub(super) async fn process(
             if let Some(epoch) = mutation.finish() {
                 sharing.runtime.finish_scoped_root_publication(epoch).await;
             }
-            return Ok(Response::RootCreated(root));
+            return Ok(Response::RootCreated(root.map(|value| {
+                LibraryRootWriteReply(LibraryReply { value, lease })
+            })));
         }
         CategoryCommand::DeleteRoot { id, sharing } => {
             let mutation = sharing
@@ -523,6 +528,7 @@ pub(super) async fn process(
             enabled,
             sharing,
         } => {
+            let lease = request.permit.transfer_bytes(ROOT_RESULT_BYTES)?;
             let mutation = sharing
                 .runtime
                 .begin_category_root_mutation()
@@ -561,7 +567,9 @@ pub(super) async fn process(
             if let Some(epoch) = mutation.finish() {
                 sharing.runtime.finish_scoped_root_publication(epoch).await;
             }
-            return Ok(Response::RootWatch(root));
+            return Ok(Response::RootWatch(root.map(|value| {
+                LibraryRootWriteReply(LibraryReply { value, lease })
+            })));
         }
         CategoryCommand::CreateDownload(command) => {
             return Ok(Response::DownloadCreated(
