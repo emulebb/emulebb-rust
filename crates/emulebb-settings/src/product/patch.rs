@@ -87,8 +87,12 @@ impl SettingsEdit {
                 _ => Value::String(input.into()),
             }
         };
+        Self::setting_value(key, &value)
+    }
+
+    pub(super) fn setting_value(key: SettingKey, value: &Value) -> Result<Self, SettingsError> {
         let mut edit = Self::default();
-        if !edit.set.set_key(key, &value)? {
+        if !edit.set.set_key(key, value)? {
             return Err(SettingsError::UnknownKey);
         }
         Ok(edit)

@@ -7,6 +7,13 @@ fn key(value: &str) -> SettingKey {
 fn edit(value: Value) -> SettingsEdit {
     serde_json::from_value(value).unwrap()
 }
+fn apply_value(
+    saved: &SavedSettings,
+    field: &str,
+    value: &Value,
+) -> Result<SavedSettings, SettingsError> {
+    saved.edited(&SettingsEdit::setting_value(key(field), value)?)
+}
 
 #[test]
 fn complete_defaults_and_metadata_have_exactly_the_same_typed_leaves() {
@@ -76,13 +83,9 @@ fn storage_reserve_overrides_survive_lower_automatic_defaults() {
     assert_eq!(resolved.storage.min_free_profile_bytes.value, 1073741824);
     assert_eq!(resolved.storage.min_free_temp_bytes.value, 5368709120);
     assert_eq!(resolved.storage.min_free_incoming_bytes.value, 0);
-    let lowered = resolved
-        .with_value(key("storage.minFreeTempBytes"), &json!(33554432))
-        .unwrap();
+    let lowered = apply_value(&resolved, "storage.minFreeTempBytes", &json!(33554432)).unwrap();
     assert_eq!(lowered.storage.min_free_temp_bytes.value, 33554432);
-    let reset = lowered
-        .with_value(key("storage.minFreeTempBytes"), &json!(0))
-        .unwrap();
+    let reset = apply_value(&lowered, "storage.minFreeTempBytes", &json!(0)).unwrap();
     assert_eq!(reset.storage.min_free_temp_bytes.mode, ValueMode::Default);
 }
 
@@ -123,13 +126,9 @@ fn custom_values_and_null_keep_their_modes_across_default_changes() {
 #[test]
 fn explicit_sets_classify_equality_and_reset_selects_defaults() {
     let initial = SavedSettings::default();
-    let changed = initial
-        .with_value(key("network.nickname"), &json!("Sample"))
-        .unwrap();
+    let changed = apply_value(&initial, "network.nickname", &json!("Sample")).unwrap();
     assert_eq!(changed.network.nickname.mode, ValueMode::Custom);
-    let same = changed
-        .with_value(key("network.nickname"), &json!(DEFAULT_NICKNAME))
-        .unwrap();
+    let same = apply_value(&changed, "network.nickname", &json!(DEFAULT_NICKNAME)).unwrap();
     assert_eq!(same.network.nickname.mode, ValueMode::Default);
     let reset = changed
         .edited(&edit(json!({"reset":["network.nickname"]})))
@@ -140,9 +139,12 @@ fn explicit_sets_classify_equality_and_reset_selects_defaults() {
 
 #[test]
 fn nullable_presence_and_whole_array_replacement_are_preserved() {
-    let initial = SavedSettings::default()
-        .with_value(key("network.p2p.bindInterface"), &json!("Sample Interface"))
-        .unwrap();
+    let initial = apply_value(
+        &SavedSettings::default(),
+        "network.p2p.bindInterface",
+        &json!("Sample Interface"),
+    )
+    .unwrap();
     let untouched = initial
         .edited(&edit(
             json!({"set":{"network":{"nickname":"Sample","p2p":{}}}}),
@@ -163,18 +165,18 @@ fn nullable_presence_and_whole_array_replacement_are_preserved() {
         serde_json::from_value::<SettingsEdit>(json!({"set":{"network":{"ed2kEnabled":null}}}))
             .is_err()
     );
-    let list = initial
-        .with_value(
-            key("network.hostnameLookup.dnsServers"),
-            &json!(["192.0.2.1:53", "192.0.2.2:53"]),
-        )
-        .unwrap();
-    let replaced = list
-        .with_value(
-            key("network.hostnameLookup.dnsServers"),
-            &json!(["192.0.2.3:53"]),
-        )
-        .unwrap();
+    let list = apply_value(
+        &initial,
+        "network.hostnameLookup.dnsServers",
+        &json!(["192.0.2.1:53", "192.0.2.2:53"]),
+    )
+    .unwrap();
+    let replaced = apply_value(
+        &list,
+        "network.hostnameLookup.dnsServers",
+        &json!(["192.0.2.3:53"]),
+    )
+    .unwrap();
     assert_eq!(replaced.network.hostname_lookup.dns_servers.value.len(), 1);
     assert_eq!(
         replaced.network.hostname_lookup.dns_servers.value[0].ip(),
@@ -285,25 +287,21 @@ fn lists_addresses_controls_and_canonical_cidrs_use_current_typed_rules() {
     ] {
         assert!(
             matches!(
-                initial.with_value(key(path), &value),
+                apply_value(&initial, path, &value),
                 Err(SettingsError::Validation(_))
             ),
             "accepted invalid {path}"
         );
     }
     assert!(
-        initial
-            .with_value(
-                key("security.vpnGuard.allowedPublicIpCidrs"),
-                &json!(["8.8.8.0/24"])
-            )
-            .is_ok()
+        apply_value(
+            &initial,
+            "security.vpnGuard.allowedPublicIpCidrs",
+            &json!(["8.8.8.0/24"])
+        )
+        .is_ok()
     );
-    assert!(
-        initial
-            .with_value(key("network.nickname"), &json!("界".repeat(42)))
-            .is_ok()
-    );
+    assert!(apply_value(&initial, "network.nickname", &json!("界".repeat(42))).is_ok());
 }
 
 #[test]
@@ -370,7 +368,11 @@ fn serialized_document_limit_counts_exact_utf8_and_json_escaping() {
     saved.storage.incoming_directory.value.push("x");
     assert_eq!(saved.to_json_bytes(), Err(SettingsError::DocumentTooLarge));
     assert_eq!(
-        SavedSettings::default().with_value(key("storage.incomingDirectory"), &json!(path + "x")),
+        apply_value(
+            &SavedSettings::default(),
+            "storage.incomingDirectory",
+            &json!(path + "x")
+        ),
         Err(SettingsError::DocumentTooLarge)
     );
 }

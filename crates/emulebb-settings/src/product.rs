@@ -675,7 +675,7 @@ impl SavedSettings {
         if !issues.is_empty() {
             return Err(SettingsError::Validation(issues));
         }
-        self.to_json_bytes().map(|_| ())
+        json_size(self, MAX_SAVED_BYTES).map(|_| ())
     }
     /// Apply the whole edit to a private candidate. The receiver never changes
     /// on validation, overlap, or size failure; persistence owns revision CAS.
@@ -702,18 +702,6 @@ impl SavedSettings {
             if !candidate.reset_key(key.0, &defaults) {
                 return Err(SettingsError::UnknownKey);
             }
-        }
-        candidate.check()?;
-        Ok(candidate)
-    }
-    /// Single-key typed input used by offline preparation; it shares validation
-    /// and default classification with partial REST edits.
-    pub fn with_value(&self, key: SettingKey, value: &Value) -> Result<Self, SettingsError> {
-        let defaults = SettingsValues::default();
-        let mut candidate = self.clone();
-        candidate.resolve_with(&defaults);
-        if !candidate.set_key(key.0, value, &defaults)? {
-            return Err(SettingsError::UnknownKey);
         }
         candidate.check()?;
         Ok(candidate)
