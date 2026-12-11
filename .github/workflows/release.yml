@@ -106,13 +106,13 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
-  EMULEBB_BUILD_TESTS_REF: 1eaf081100da61fe6b3c33b528ce2f83d912ae12
+  EMULEBB_BUILD_TESTS_REF: 53247e9638cd91ac3badc8bea3be5a2b71845fb7
   EMULEBB_TOOLING_REF: 6079d84ec5298f16f4c97ee1f56a214427b10637
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: be037eb45f255437c992c82233b0fb336b92c423
   EMULEBB_RELEASE_VALIDATOR_REF: be037eb45f255437c992c82233b0fb336b92c423
   EMULEBB_APK_BUILD_REF: be037eb45f255437c992c82233b0fb336b92c423
-  EMULEBB_APK_BUILD_TESTS_REF: 1eaf081100da61fe6b3c33b528ce2f83d912ae12
+  EMULEBB_APK_BUILD_TESTS_REF: 53247e9638cd91ac3badc8bea3be5a2b71845fb7
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
@@ -542,6 +542,20 @@ jobs:
           EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
         run: python .ci/emulebb-build-tests/scripts/smoke-rust-release-package.py --release-dir "${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}" --release-version ${{ env.RELEASE_VERSION }} --rust-repo .ci/candidate --expected-source-sha "${{ needs.prepare.outputs.source_sha }}" --expected-channel "${{ env.RELEASE_CHANNEL }}" --report-path "${{ runner.temp }}/emulebb-rust-out/evidence/emulebb-rust-v${{ env.RELEASE_VERSION }}-package-smoke-${{ matrix.slug }}.json" --failure-report-path "${{ runner.temp }}/emulebb-rust-out/evidence/package-smoke-${{ matrix.slug }}-failure.json" --target-os ${{ matrix.os }} --platform ${{ matrix.arch }} ${{ matrix.os != 'macos' && '--verify-profile-ownership' || '' }} ${{ matrix.os == 'windows' && matrix.arch == 'x64' && '--render-webui' || '' }}
+      - name: Install pinned Windows profile import test dependency
+        if: &stable-windows-import ${{ needs.prepare.outputs.channel == 'stable' && matrix.slug == 'windows-x64' }}
+        run: python -m pip install pytest==9.1.1
+      - name: Verify stock and MFC upgrade imports with the same Windows ZIP
+        if: *stable-windows-import
+        working-directory: .ci/emulebb-build-tests
+        env:
+          EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          EMULEBB_IMPORT_TEST_WINDOWS_ZIP: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/emulebb-rust-v${{ env.RELEASE_VERSION }}-windows-x64.zip
+        run: >-
+          python -B -m pytest -p no:cacheprovider -m native
+          --basetemp "${{ runner.temp }}/emulebb-rust-out/profile-import"
+          tests/python/test_profile_import_job.py::test_operator_import_upgrades_existing_profile_and_reuses_shareddir_hashes
       - name: Retain package lifecycle evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1781,7 +1795,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
       builder_sha: be037eb45f255437c992c82233b0fb336b92c423
-      harness_sha: 1eaf081100da61fe6b3c33b528ce2f83d912ae12
+      harness_sha: 53247e9638cd91ac3badc8bea3be5a2b71845fb7
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -1801,7 +1815,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
       builder_sha: be037eb45f255437c992c82233b0fb336b92c423
-      harness_sha: 1eaf081100da61fe6b3c33b528ce2f83d912ae12
+      harness_sha: 53247e9638cd91ac3badc8bea3be5a2b71845fb7
       iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ inputs.loongarch_media_run_id }}
