@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     MetadataKadOutboundPublishKey, MetadataStore, MetadataTransferCatalogEntry,
-    NativeFileFingerprint, NativePath,
+    NativeFileFingerprint, NativePath, UploadPriority,
     kad_publish_store::delete_kad_outbound_publish_in,
     native_path::path_from_row,
     store::{decode_fixed_hex, unix_s, upsert_local_path},
@@ -145,46 +145,6 @@ pub struct MetadataContentEdit {
     pub rating_changed: bool,
 }
 
-/// One persisted mode. A stock exchange can supply a separate manual tier
-/// alongside its automatic flag, so choose the mode at intake.
-#[derive(Clone, Copy)]
-enum UploadPriority {
-    Auto,
-    VeryLow,
-    Low,
-    Normal,
-    High,
-    Release,
-}
-
-impl UploadPriority {
-    fn from_input(tier: &str, automatic: bool) -> Result<Self> {
-        if automatic {
-            return Ok(Self::Auto);
-        }
-        match tier {
-            "auto" => Ok(Self::Auto),
-            "verylow" => Ok(Self::VeryLow),
-            "low" => Ok(Self::Low),
-            "normal" => Ok(Self::Normal),
-            "high" => Ok(Self::High),
-            "release" => Ok(Self::Release),
-            _ => anyhow::bail!("invalid upload priority"),
-        }
-    }
-
-    fn token(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::VeryLow => "verylow",
-            Self::Low => "low",
-            Self::Normal => "normal",
-            Self::High => "high",
-            Self::Release => "release",
-        }
-    }
-}
-
 impl MetadataStore {
     /// Update the client hash's persistent presentation independently of copies.
     /// The optional current token fences its active execution cache publication;
@@ -192,12 +152,9 @@ impl MetadataStore {
     pub fn update_shared_content_metadata(
         &self,
         file_hash: &str,
-        priority: Option<(&str, bool)>,
+        priority: Option<UploadPriority>,
         comment_rating: Option<(&str, u8)>,
     ) -> Result<Option<MetadataContentEdit>> {
-        let priority = priority
-            .map(|(tier, automatic)| UploadPriority::from_input(tier, automatic))
-            .transpose()?;
         ensure!(
             comment_rating.is_none_or(|(value, _)| value.len() <= 65_536),
             "share comment exceeds allowance"
@@ -239,7 +196,7 @@ impl MetadataStore {
              comment=coalesce(?3,comment),rating=coalesce(?4,rating) WHERE id=?1",
             params![
                 known_id,
-                priority.map(UploadPriority::token),
+                priority.map(UploadPriority::as_str),
                 comment_rating.map(|v| v.0),
                 comment_rating.map(|v| v.1)
             ],
@@ -527,6 +484,15 @@ impl MetadataStore {
         crate::content_identity::check_accepted_identity(tx, &hash, size, aich_root.as_deref())?;
         let md4_hashset = decode_hashset::<16>(&content.md4_hashset, "MD4 part hash")?;
         let aich_hashset = decode_hashset::<20>(&content.aich_hashset, "AICH part hash")?;
+        // A stock exchange can supply a manual tier with the automatic flag set.
+        let upload_priority = if content.auto_upload_priority {
+            UploadPriority::Auto
+        } else {
+            content
+                .upload_priority
+                .parse()
+                .map_err(anyhow::Error::msg)?
+        };
         tx.execute(
             "INSERT INTO known_files(
                 ed2k_hash, size_bytes, display_name, aich_root, aich_root_origin,
@@ -548,7 +514,7 @@ impl MetadataStore {
                     ELSE excluded.aich_root_origin END,
                 last_seen_at_s = excluded.last_seen_at_s,
                 updated_at_s = excluded.updated_at_s",
-            params![hash, size, content.display_name, aich_root, now, aich_root.as_ref().map(|_| origin), UploadPriority::from_input(&content.upload_priority, content.auto_upload_priority)?.token(), content.comment, content.rating],
+            params![hash, size, content.display_name, aich_root, now, aich_root.as_ref().map(|_| origin), upload_priority.as_str(), content.comment, content.rating],
         )?;
         let (known_file_id, stored_size): (i64, i64) = tx.query_row(
             "SELECT id, size_bytes FROM known_files WHERE ed2k_hash = ?1",

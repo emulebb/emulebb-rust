@@ -13,7 +13,7 @@ fn hash_detail_has_canonical_local_metadata_and_rejects_oversized_text() {
     store
         .update_shared_content_metadata(
             &file_hash,
-            Some(("high", false)),
+            Some(UploadPriority::High),
             Some(("Explicit note", 4)),
         )
         .unwrap();
@@ -21,12 +21,11 @@ fn hash_detail_has_canonical_local_metadata_and_rejects_oversized_text() {
     assert_eq!(detail.file, store.library_file(&hash(1)).unwrap().unwrap());
     assert_eq!(
         (
-            detail.upload_priority.as_str(),
-            detail.auto_upload_priority,
+            detail.upload_priority,
             detail.comment.as_str(),
             detail.rating
         ),
-        ("high", false, "Explicit note", 4)
+        (UploadPriority::High, "Explicit note", 4)
     );
     assert!(detail.aich_root.is_none());
     assert!(

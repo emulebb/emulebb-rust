@@ -304,16 +304,6 @@ pub(crate) fn validate_url_import(url: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-pub(crate) fn validate_library_upload_priority(priority: &str) -> Result<(&str, bool)> {
-    match priority {
-        "auto" => Ok((priority, true)),
-        "verylow" | "low" | "normal" | "high" | "release" => Ok((priority, false)),
-        _ => Err(anyhow::anyhow!(
-            "priority must be one of auto, verylow, low, normal, high, release"
-        )),
-    }
-}
-
 pub(crate) fn validate_shared_file_comment_rating(
     request: &LibraryFileUpdate,
 ) -> Result<Option<(&str, u8)>> {

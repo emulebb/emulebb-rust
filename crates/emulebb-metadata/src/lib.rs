@@ -147,6 +147,7 @@ mod text;
 mod transfer_model;
 mod transfer_store;
 mod transfer_validation;
+mod upload_priority;
 mod upload_wait_store;
 
 pub use aich_recovery_store::MetadataAichRecoverySet;
@@ -222,4 +223,5 @@ pub use transfer_model::{
 };
 
 pub use download_hash_store::MetadataDownloadAichState;
+pub use upload_priority::UploadPriority;
 pub use upload_wait_store::{MAX_UPLOAD_WAIT_OBSERVATIONS, MetadataUploadWaitObservation};

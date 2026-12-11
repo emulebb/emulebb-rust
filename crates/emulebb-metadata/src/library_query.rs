@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params_from_iter, types::Value};
 
-use crate::{MetadataFileUploadStatistics, MetadataFileUploadTotals, MetadataStore};
+use crate::{
+    MetadataFileUploadStatistics, MetadataFileUploadTotals, MetadataStore, UploadPriority,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LibraryFileView {
@@ -141,8 +143,7 @@ pub struct MetadataLibraryFile {
 #[derive(Debug, PartialEq, Eq)]
 pub struct MetadataLibraryFileDetail {
     pub file: MetadataLibraryFile,
-    pub upload_priority: String,
-    pub auto_upload_priority: bool,
+    pub upload_priority: UploadPriority,
     pub comment: String,
     pub rating: u8,
     pub aich_root: Option<[u8; 20]>,
@@ -308,10 +309,10 @@ impl MetadataStore {
             CASE WHEN length(CAST(k.comment AS BLOB))<=65536 THEN k.comment END,
             length(CAST(k.upload_priority AS BLOB)),
             CASE WHEN length(CAST(k.upload_priority AS BLOB))<=64 THEN k.upload_priority END,
-            (k.upload_priority = 'auto'),k.rating,k.aich_root",
+            k.rating,k.aich_root",
             |row| {
                 crate::download_job_store::bounded_row_bytes(row, &[(14, 65_536, 8), (16, 64, 8)])?;
-                let aich_root = match row.get_ref(20)? {
+                let aich_root = match row.get_ref(19)? {
                     rusqlite::types::ValueRef::Null => None,
                     value => Some(
                         value
@@ -323,9 +324,8 @@ impl MetadataStore {
                 Ok(MetadataLibraryFileDetail {
                     file: decode(row)?,
                     upload_priority: row.get(17)?,
-                    auto_upload_priority: row.get(18)?,
                     comment: row.get(15)?,
-                    rating: row.get(19)?,
+                    rating: row.get(18)?,
                     aich_root,
                 })
             },

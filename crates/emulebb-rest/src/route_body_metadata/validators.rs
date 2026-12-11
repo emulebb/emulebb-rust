@@ -2,6 +2,7 @@
 mod search;
 use super::{JsonObject, invalid_body_error};
 use axum::response::Response;
+use emulebb_metadata::UploadPriority;
 
 pub(super) fn validate_search_create_body_fields(object: &JsonObject) -> Result<(), Box<Response>> {
     search::validate_search_create_body_fields(object)
@@ -54,13 +55,11 @@ fn validate_library_upload_priority_body_field(
     let Some(priority) = value.as_str() else {
         return Err(invalid_body_error("uploadPriority must be a string"));
     };
-    if !matches!(
-        priority,
-        "auto" | "verylow" | "low" | "normal" | "high" | "release"
-    ) {
-        return Err(invalid_body_error(
-            "uploadPriority must be one of auto, verylow, low, normal, high, release",
-        ));
+    if priority.parse::<UploadPriority>().is_err() {
+        return Err(invalid_body_error(format!(
+            "uploadPriority must be one of {}",
+            UploadPriority::ALL.map(UploadPriority::as_str).join(", ")
+        )));
     }
     Ok(())
 }

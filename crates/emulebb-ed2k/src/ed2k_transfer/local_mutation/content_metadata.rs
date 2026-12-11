@@ -1,6 +1,7 @@
 //! Shared-content presentation updates use the existing retained publication owner.
 use super::*;
 use crate::ed2k_transfer as transfer;
+use emulebb_metadata::UploadPriority;
 use std::sync::atomic::Ordering;
 const WORKSPACE: usize = PUBLICATION_WORKSPACE + 768 * 1024;
 struct ContentMetadataOutcome {
@@ -13,19 +14,18 @@ impl LocalMutationRegistry {
         &self,
         runtime: &transfer::Ed2kTransferRuntime,
         hash: emulebb_kad_proto::Ed2kHash,
-        priority: Option<(&str, bool)>,
+        priority: Option<UploadPriority>,
         comment: Option<(&str, u8)>,
         watch: Option<(u64, u64)>,
         sharing: Option<bool>,
     ) -> Result<oneshot::Receiver<Result<ContentMetadataOutcome>>> {
         ensure!(
-            priority.is_none_or(|v| v.0.len() <= 64) && comment.is_none_or(|v| v.0.len() <= 65_536),
+            comment.is_none_or(|(value, _)| value.len() <= 65_536),
             LocalMutationError::TooLarge
         );
         let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
         Self::reap(&mut state);
         let lease = Self::reserve_unit(&mut state, WORKSPACE, true, false)?;
-        let priority = priority.map(|(s, b)| (s.to_owned(), b));
         let comment = comment.map(|(s, b)| (s.to_owned(), b));
         let metadata = runtime.metadata.clone();
         let cache = Arc::clone(&runtime.manifest_cache);
@@ -86,7 +86,7 @@ impl LocalMutationRegistry {
                 let edit = if mutation {
                     let updated = metadata.update_shared_content_metadata(
                         &hash_text,
-                        priority.as_ref().map(|v| (v.0.as_str(), v.1)),
+                        priority,
                         comment.as_ref().map(|v| (v.0.as_str(), v.1)),
                     )?;
                     let Some(edit) = updated else {
@@ -117,9 +117,9 @@ impl LocalMutationRegistry {
                         .take()
                         .ok_or_else(|| anyhow!("content cache lacks preadmitted write credit"))?;
                     current.write_with(permit, |current| {
-                        if let Some((value, auto)) = &priority {
-                            current.upload_priority = value.clone();
-                            current.auto_upload_priority = *auto;
+                        if let Some(mode) = priority {
+                            current.upload_priority = mode.as_str().to_owned();
+                            current.auto_upload_priority = mode.is_automatic();
                         }
                         if let Some((value, rating)) = &comment {
                             current.comment = value.clone();
@@ -128,15 +128,18 @@ impl LocalMutationRegistry {
                         Ok(())
                     })?;
                 }
-                if let Some((value, auto)) = &priority {
+                if let Some(mode) = priority {
                     let mut queue = queue.blocking_lock();
                     let count = queue.upload_client_count_for_file(&hash_text);
                     queue.update_file_priority(
                         &hash_text,
-                        transfer::upload_queue::upload_priority_score(value, *auto, count),
+                        transfer::upload_queue::upload_priority_score(
+                            mode.as_str(),
+                            mode.is_automatic(),
+                            count,
+                        ),
                     );
                 }
-                drop(priority);
                 drop(comment);
                 publication.publish(
                     hash,
@@ -183,7 +186,7 @@ impl transfer::Ed2kTransferRuntime {
     pub async fn update_library_file_metadata(
         &self,
         file_hash: &str,
-        priority: Option<(&str, bool)>,
+        priority: Option<UploadPriority>,
         comment: Option<(&str, u8)>,
     ) -> Result<Option<emulebb_metadata::MetadataContentEdit>> {
         ensure!(
@@ -198,7 +201,7 @@ impl transfer::Ed2kTransferRuntime {
     pub(in crate::ed2k_transfer) async fn persist_content_metadata(
         &self,
         hash: emulebb_kad_proto::Ed2kHash,
-        priority: Option<(&str, bool)>,
+        priority: Option<UploadPriority>,
         comment: Option<(&str, u8)>,
     ) -> Result<()> {
         let outcome = self
@@ -234,7 +237,7 @@ impl transfer::Ed2kTransferRuntime {
     async fn publish_content_command(
         &self,
         hash: emulebb_kad_proto::Ed2kHash,
-        priority: Option<(&str, bool)>,
+        priority: Option<UploadPriority>,
         comment: Option<(&str, u8)>,
         watch: Option<(u64, u64)>,
         sharing: Option<bool>,

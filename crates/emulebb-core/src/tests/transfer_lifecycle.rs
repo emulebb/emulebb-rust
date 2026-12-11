@@ -1865,7 +1865,7 @@ async fn update_shared_file_priority_and_comment_do_not_queue_redundant_ed2k_reo
         .edit_library_file_metadata(
             &share.hash,
             &LibraryFileUpdate {
-                upload_priority: Some("high".to_string()),
+                upload_priority: Some(emulebb_metadata::UploadPriority::High),
                 comment: Some("synthetic note".to_string()),
                 rating: Some(0),
             },
@@ -1880,7 +1880,10 @@ async fn update_shared_file_priority_and_comment_do_not_queue_redundant_ed2k_reo
         .unwrap();
 
     // The metadata is still applied over REST.
-    assert_eq!(updated.upload_priority, "high");
+    assert_eq!(
+        updated.upload_priority,
+        emulebb_metadata::UploadPriority::High
+    );
     assert_eq!(updated.comment, "synthetic note");
     assert_eq!(updated.rating, 0);
     // ...but no eD2k re-offer session was queued.

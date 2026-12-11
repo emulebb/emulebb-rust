@@ -132,7 +132,7 @@ fn progress_snapshot_preserves_explicit_shared_presentation() {
         store
             .update_shared_content_metadata(
                 &stale.file_hash,
-                Some(("high", false)),
+                Some(crate::UploadPriority::High),
                 Some(("Current comment", 4))
             )
             .unwrap()
@@ -185,7 +185,7 @@ fn local_note_edit_and_durable_notes_clock_reset_are_atomic() {
     store.upsert_kad_outbound_publish(&publish, 100).unwrap();
     let expected = [publish, source];
     for (priority, comment) in [
-        (Some(("high", false)), None),
+        (Some(crate::UploadPriority::High), None),
         (None, Some(("Local note", 4))),
     ] {
         let edit = store
@@ -214,7 +214,7 @@ fn local_note_edit_and_durable_notes_clock_reset_are_atomic() {
         store
             .update_shared_content_metadata(
                 &job.file_hash,
-                Some(("release", false)),
+                Some(crate::UploadPriority::Release),
                 Some(("Changed", 5))
             )
             .is_err()
@@ -250,7 +250,7 @@ fn hash_presentation_survives_copyless_edit_job_removal_and_reopen() {
         store
             .update_shared_content_metadata(
                 &hash,
-                Some(("high", false)),
+                Some(crate::UploadPriority::High),
                 Some(("First comment", 4))
             )
             .unwrap()
@@ -281,7 +281,7 @@ fn hash_presentation_survives_copyless_edit_job_removal_and_reopen() {
         store
             .update_shared_content_metadata(
                 &hash,
-                Some(("release", false)),
+                Some(crate::UploadPriority::Release),
                 Some(("Copyless comment", 5))
             )
             .unwrap()
@@ -290,7 +290,11 @@ fn hash_presentation_survives_copyless_edit_job_removal_and_reopen() {
     );
     assert_eq!(
         store
-            .update_shared_content_metadata(&"ff".repeat(16), Some(("low", false)), None)
+            .update_shared_content_metadata(
+                &"ff".repeat(16),
+                Some(crate::UploadPriority::Low),
+                None
+            )
             .unwrap(),
         None
     );

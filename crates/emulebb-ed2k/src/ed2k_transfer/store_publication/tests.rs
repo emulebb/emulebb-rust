@@ -159,7 +159,7 @@ async fn stale_progress_publication_keeps_current_operator_presentation() {
         .metadata
         .update_shared_content_metadata(
             &job.file_hash,
-            Some(("high", false)),
+            Some(emulebb_metadata::UploadPriority::High),
             Some(("Current operator comment", 4)),
         )
         .unwrap();

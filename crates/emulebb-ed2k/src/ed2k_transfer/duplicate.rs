@@ -368,7 +368,7 @@ mod tests {
         runtime
             .update_library_file_metadata(
                 &shared.file_hash,
-                Some(("release", false)),
+                Some(emulebb_metadata::UploadPriority::Release),
                 Some(("local copy", 4)),
             )
             .await

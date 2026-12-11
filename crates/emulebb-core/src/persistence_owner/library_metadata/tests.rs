@@ -36,7 +36,7 @@ async fn disconnected_copyless_editor_finishes_both_network_publications() {
             core.edit_library_file_metadata(
                 &hash,
                 &LibraryFileUpdate {
-                    upload_priority: Some("high".into()),
+                    upload_priority: Some(emulebb_metadata::UploadPriority::High),
                     comment: Some("Operator note".into()),
                     rating: Some(4),
                 },
@@ -81,7 +81,7 @@ async fn disconnected_copyless_editor_finishes_both_network_publications() {
             ..Default::default()
         },
         LibraryFileUpdate {
-            upload_priority: Some("low".into()),
+            upload_priority: Some(emulebb_metadata::UploadPriority::Low),
             ..Default::default()
         },
     ] {
@@ -98,7 +98,7 @@ async fn disconnected_copyless_editor_finishes_both_network_publications() {
             .edit_library_file_metadata(
                 &"ff".repeat(16),
                 &LibraryFileUpdate {
-                    upload_priority: Some("normal".into()),
+                    upload_priority: Some(emulebb_metadata::UploadPriority::Normal),
                     ..Default::default()
                 }
             )

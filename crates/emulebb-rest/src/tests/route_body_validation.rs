@@ -320,6 +320,10 @@ async fn library_file_patch_body_uses_canonical_priority_validation() {
         ),
         (r#"{"uploadPriority":1}"#, "uploadPriority must be a string"),
         (
+            r#"{"uploadPriority":null}"#,
+            "uploadPriority must be a string",
+        ),
+        (
             r#"{"uploadPriority":"urgent"}"#,
             "uploadPriority must be one of auto, verylow, low, normal, high, release",
         ),
@@ -343,6 +347,7 @@ async fn library_file_patch_body_uses_canonical_comment_rating_validation() {
     let uri = "/api/v1/library/files/00112233445566778899aabbccddeeff";
     let cases = [
         (r#"{"rating":5}"#, "comment must be a string"),
+        (r#"{"comment":null,"rating":5}"#, "comment must be a string"),
         (r#"{"comment":1,"rating":5}"#, "comment must be a string"),
         (
             r#"{"comment":"verified"}"#,

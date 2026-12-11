@@ -1059,11 +1059,23 @@ pub struct SharedFilePublicationStatus {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LibraryFileUpdate {
-    #[serde(default)]
-    pub upload_priority: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::rest_model_serde::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub upload_priority: Option<emulebb_metadata::UploadPriority>,
+    #[serde(
+        default,
+        deserialize_with = "crate::rest_model_serde::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub comment: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::rest_model_serde::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub rating: Option<u8>,
 }
 

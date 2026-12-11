@@ -15,7 +15,7 @@ async fn copyless_library_metadata_remains_editable_after_job_removal() {
         runtime
             .update_library_file_metadata(
                 &hash.to_string(),
-                Some(("high", false)),
+                Some(emulebb_metadata::UploadPriority::High),
                 Some(("Local note", 4))
             )
             .await
@@ -45,7 +45,7 @@ async fn copyless_library_metadata_remains_editable_after_job_removal() {
         runtime
             .update_library_file_metadata(
                 &hash.to_string(),
-                Some(("release", false)),
+                Some(emulebb_metadata::UploadPriority::Release),
                 Some(("Retained note", 5))
             )
             .await
@@ -69,7 +69,11 @@ async fn copyless_library_metadata_remains_editable_after_job_removal() {
     let unknown = Ed2kHash::from_bytes([0xff; 16]);
     assert!(
         runtime
-            .update_library_file_metadata(&unknown.to_string(), Some(("low", false)), None)
+            .update_library_file_metadata(
+                &unknown.to_string(),
+                Some(emulebb_metadata::UploadPriority::Low),
+                None
+            )
             .await
             .unwrap()
             .is_none()
@@ -105,7 +109,7 @@ async fn cancelled_metadata_writer_finishes_cache_and_catalog_publication() {
             runtime
                 .update_library_file_metadata(
                     &hash.to_string(),
-                    Some(("release", false)),
+                    Some(UploadPriority::Auto),
                     Some(("Edited note", 5)),
                 )
                 .await
@@ -134,21 +138,34 @@ async fn cancelled_metadata_writer_finishes_cache_and_catalog_publication() {
     assert_eq!(
         (
             cached.upload_priority.as_str(),
+            cached.auto_upload_priority,
             cached.comment.as_str(),
             cached.rating
         ),
-        ("release", "Edited note", 5)
+        ("auto", true, "Edited note", 5)
     );
+    let job_id = cached.token.job_id;
     drop(cache);
     let catalog = runtime.shared_catalog.read().await;
     let published = catalog.entry_by_hash(&hash).unwrap();
     assert_eq!(
         (
             published.upload_priority.as_str(),
+            published.auto_upload_priority,
             published.comment.as_str(),
             published.rating
         ),
-        ("release", "Edited note", 5)
+        ("auto", true, "Edited note", 5)
+    );
+    drop(catalog);
+    let stored = runtime
+        .metadata
+        .download_job_manifest(job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (stored.upload_priority.as_str(), stored.auto_upload_priority),
+        ("auto", true)
     );
 }
 
@@ -171,7 +188,7 @@ async fn payload() -> (
         .await
         .unwrap();
     runtime
-        .persist_content_metadata(hash, Some(("high", false)), None)
+        .persist_content_metadata(hash, Some(emulebb_metadata::UploadPriority::High), None)
         .await
         .unwrap();
     (root, runtime, hash)
