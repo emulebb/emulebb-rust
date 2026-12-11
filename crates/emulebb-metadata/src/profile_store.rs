@@ -41,6 +41,24 @@ fn validate_category_paths(temp_dir: Option<&str>, destination_dir: Option<&str>
     Ok(())
 }
 
+fn reclaim_category_temp_path(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
+    // A fixed job, a historical sharing root or another durable owner keeps
+    // this path through its foreign key. Session verification also pins the ID.
+    match tx.execute(
+        "DELETE FROM local_paths WHERE id=?1
+         AND NOT EXISTS (SELECT 1 FROM temp.session_verified_local_paths WHERE path_id=?1)",
+        [id],
+    ) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn seed_host_storage_defaults(
     tx: &rusqlite::Transaction<'_>,
     storage: &crate::InitialProfileStorage,
@@ -174,13 +192,16 @@ impl super::MetadataStore {
         )?;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous: Option<Option<i64>> = tx
+        let Some((previous_temp, previous_destination)): Option<(Option<i64>, Option<i64>)> = tx
             .query_row(
-                "SELECT destination_path_id FROM categories WHERE id=?1",
+                "SELECT temp_path_id, destination_path_id FROM categories WHERE id=?1",
                 [category.id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()?;
+            .optional()?
+        else {
+            return Ok(false);
+        };
         let temp_id = category
             .temp_dir
             .as_deref()
@@ -195,11 +216,17 @@ impl super::MetadataStore {
             "UPDATE categories SET temp_path_id=?1,destination_path_id=?2,comment=?3 WHERE id=?4",
             params![temp_id, destination_id, category.comment, category.id],
         )?;
-        if changed != 0 && previous.flatten() != destination_id {
+        if changed == 0 {
+            return Ok(false);
+        }
+        if previous_destination != destination_id {
             sync_category_roots(&tx, incoming)?;
         }
+        if let Some(previous_temp) = previous_temp.filter(|id| Some(*id) != temp_id) {
+            reclaim_category_temp_path(&tx, previous_temp)?;
+        }
         tx.commit()?;
-        Ok(changed != 0)
+        Ok(true)
     }
 
     /// Delete the category and clear its assignments atomically. Report whether
@@ -208,13 +235,6 @@ impl super::MetadataStore {
         ensure!(id > 0, "invalid category ID");
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous: Option<Option<i64>> = tx
-            .query_row(
-                "SELECT destination_path_id FROM categories WHERE id=?1",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?;
         let affected_downloads: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM download_jobs INDEXED BY download_jobs_category_page_idx
@@ -227,15 +247,29 @@ impl super::MetadataStore {
             "UPDATE download_jobs SET category_id=NULL WHERE category_id=?1",
             [id],
         )?;
-        let changed = tx.execute("DELETE FROM categories WHERE id=?1", [id])?;
-        if changed != 0 && previous.flatten().is_some() {
+        let Some((previous_temp, previous_destination)): Option<(Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "DELETE FROM categories WHERE id=?1 RETURNING temp_path_id, destination_path_id",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(MetadataCategoryDeletion {
+                deleted: false,
+                affected_downloads: false,
+            });
+        };
+        if previous_destination.is_some() {
             sync_category_roots(&tx, incoming)?;
         }
+        if let Some(previous_temp) = previous_temp {
+            reclaim_category_temp_path(&tx, previous_temp)?;
+        }
         tx.commit()?;
-        let deleted = changed != 0;
         Ok(MetadataCategoryDeletion {
-            deleted,
-            affected_downloads: deleted && affected_downloads,
+            deleted: true,
+            affected_downloads,
         })
     }
 
@@ -662,6 +696,132 @@ mod tests {
             .query_row("SELECT count(*) FROM local_paths", [], |row| row.get(0))
             .unwrap();
         assert_eq!(path_count, initial_path_count);
+    }
+
+    #[test]
+    fn category_path_edits_and_deletion_reclaim_only_unowned_temp_paths() {
+        let store = crate::MetadataStore::in_memory().unwrap();
+        let base = std::env::temp_dir().join("category-path-reclamation");
+        let incoming = base.join("incoming");
+        let original_temp = base.join("original-temp");
+        let fixed_temp = base.join("fixed-temp");
+        let shared_temp = base.join("shared-temp");
+        let verified_temp = base.join("verified-temp");
+        let old_destination = base.join("old-destination");
+        let new_destination = base.join("new-destination");
+        let path_id = |path: &Path| {
+            store
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT id FROM local_paths WHERE platform=?1 AND native_path=?2",
+                    params![
+                        NativePath::platform(),
+                        NativePath::from(path).storage_bytes()
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .unwrap()
+        };
+
+        let mut category = store
+            .create_category(
+                "Media",
+                original_temp.to_str(),
+                old_destination.to_str(),
+                "",
+                &incoming,
+            )
+            .unwrap();
+        let old_destination_id = path_id(&old_destination).unwrap();
+        let old_root_id = store
+            .library_root_page(0, 100)
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|root| root.path == old_destination)
+            .unwrap()
+            .id;
+
+        let unwritten_temp = base.join("absent-temp");
+        let unwritten_destination = base.join("absent-destination");
+        let missing = MetadataCategory {
+            id: i64::MAX,
+            temp_dir: Some(unwritten_temp.to_str().unwrap().to_owned()),
+            destination_dir: Some(unwritten_destination.to_str().unwrap().to_owned()),
+            ..category.clone()
+        };
+        assert!(!store.update_category(&missing, &incoming).unwrap());
+        assert!(path_id(&unwritten_temp).is_none());
+        assert!(path_id(&unwritten_destination).is_none());
+
+        category.temp_dir = Some(fixed_temp.to_str().unwrap().to_owned());
+        category.destination_dir = Some(new_destination.to_str().unwrap().to_owned());
+        assert!(store.update_category(&category, &incoming).unwrap());
+        assert!(path_id(&original_temp).is_none());
+        let retired_root_path = store.connection().unwrap().query_row(
+            "SELECT path_id FROM shared_directory_roots WHERE id=?1 AND deleted_at_s IS NOT NULL",
+            [old_root_id],
+            |row| row.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(retired_root_path, old_destination_id);
+        assert_eq!(path_id(&old_destination), Some(old_destination_id));
+        let new_destination_id = path_id(&new_destination).unwrap();
+
+        let download = store
+            .admit_download_job(&crate::DownloadJobRequest {
+                file_hash: "42".repeat(16),
+                display_name: "sample.bin".into(),
+                expected_size_bytes: Some(16),
+                category_id: Some(category.id),
+                intent: crate::DownloadIntent::Started,
+                piece_size: 16,
+            })
+            .unwrap()
+            .job;
+        let download = store
+            .start_download_job(download.token, &base)
+            .unwrap()
+            .unwrap();
+        let fixed_temp_id = path_id(&fixed_temp).unwrap();
+        assert_eq!(
+            download.selected_temp.as_deref(),
+            Some(fixed_temp.as_path())
+        );
+
+        let other = store
+            .create_category("Other", shared_temp.to_str(), None, "", &incoming)
+            .unwrap();
+        let shared_temp_id = path_id(&shared_temp).unwrap();
+        category.temp_dir = Some(shared_temp.to_str().unwrap().to_owned());
+        assert!(store.update_category(&category, &incoming).unwrap());
+        assert_eq!(path_id(&fixed_temp), Some(fixed_temp_id));
+        category.temp_dir = Some(verified_temp.to_str().unwrap().to_owned());
+        assert!(store.update_category(&category, &incoming).unwrap());
+        assert_eq!(path_id(&shared_temp), Some(shared_temp_id));
+        let verified_temp_id = path_id(&verified_temp).unwrap();
+        store.connection().unwrap().execute(
+            "INSERT INTO temp.session_verified_local_paths(path_id, verified_fingerprint) VALUES(?1, x'00')",
+            [verified_temp_id],
+        ).unwrap();
+
+        assert_eq!(
+            store.delete_category(category.id, &incoming).unwrap(),
+            MetadataCategoryDeletion {
+                deleted: true,
+                affected_downloads: true,
+            }
+        );
+        assert_eq!(path_id(&verified_temp), Some(verified_temp_id));
+        assert_eq!(path_id(&new_destination), Some(new_destination_id));
+        let current = store.download_job(download.token.job_id).unwrap().unwrap();
+        assert_eq!(current.token, download.token);
+        assert_eq!(current.category_id, None);
+        assert_eq!(current.selected_temp, download.selected_temp);
+        assert_eq!(current.storage, download.storage);
+        assert!(store.delete_category(other.id, &incoming).unwrap().deleted);
+        assert!(path_id(&shared_temp).is_none());
     }
 
     #[test]
