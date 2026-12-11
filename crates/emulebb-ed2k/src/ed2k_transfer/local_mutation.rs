@@ -33,6 +33,10 @@ pub(super) mod read_result;
 const FALLBACK_WORK_UNITS: usize = 4;
 pub(super) const RESIDENT_WORK_UNITS: usize = 4;
 const FALLBACK_TRANSIENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum UTF-8 byte length of a download admission name.
+pub const MAX_DOWNLOAD_NAME_BYTES: usize = 65_536;
+
 // Potentially slow filesystem work cannot occupy the final publication slot or
 // its byte headroom. These are sublimits of the existing registry, not new pools.
 

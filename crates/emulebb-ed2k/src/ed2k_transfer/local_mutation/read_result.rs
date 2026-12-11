@@ -199,6 +199,13 @@ impl<T> std::ops::Deref for RetainedRead<T> {
         &self.value
     }
 }
+
+impl<T: serde::Serialize> serde::Serialize for RetainedRead<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.value.serialize(serializer)
+    }
+}
+
 impl<'a, T> IntoIterator for &'a RetainedRead<Vec<T>> {
     type Item = &'a T;
     type IntoIter = std::slice::Iter<'a, T>;

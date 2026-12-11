@@ -12,7 +12,6 @@ use std::{
 };
 
 const CONTROL_WORKSPACE: usize = PUBLICATION_WORKSPACE + 1024 * 1024;
-const MAX_DOWNLOAD_NAME_BYTES: usize = 65_536;
 
 enum Control<'a> {
     Admit(

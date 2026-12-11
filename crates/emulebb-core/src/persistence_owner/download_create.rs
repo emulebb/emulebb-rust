@@ -1,8 +1,11 @@
 //! Admission and scheduler publication share the existing profile owner.
 use super::*;
-use crate::{DownloadSummary, download_attempts::DownloadAttemptControl};
+use crate::{
+    DownloadCreateReply, LibraryReply, download_attempts::DownloadAttemptControl,
+    transfer_create_api::DOWNLOAD_CREATE_WIRE_BYTES,
+};
 use anyhow::Context;
-use emulebb_ed2k::ed2k_transfer::{DownloadJobChangeObserver, Ed2kTransferRuntime, RetainedRead};
+use emulebb_ed2k::ed2k_transfer::{DownloadJobChangeObserver, Ed2kTransferRuntime};
 use emulebb_metadata::{DownloadAdmissionEvidence, DownloadJobRequest};
 
 pub(crate) struct DownloadCreateCommand {
@@ -31,12 +34,13 @@ impl PersistenceOwner {
     pub(crate) async fn create_download(
         &self,
         command: DownloadCreateCommand,
-    ) -> anyhow::Result<(bool, RetainedRead<DownloadSummary>)> {
+    ) -> anyhow::Result<(bool, DownloadCreateReply)> {
         command.evidence.payload_bytes()?;
         let charge = command
             .bytes()
             .checked_mul(2)
             .and_then(|bytes| bytes.checked_add(FIXED_CHARGE + 1024 * 1024))
+            .and_then(|bytes| bytes.checked_add(DOWNLOAD_CREATE_WIRE_BYTES))
             .ok_or(PersistenceError::TooLarge)?;
         match self
             .submit_reserved(charge, || {
@@ -55,8 +59,9 @@ impl PersistenceOwner {
 pub(super) async fn process(
     state: &Arc<Mutex<CoreState>>,
     mut command: DownloadCreateCommand,
+    permit: &mut Permit,
     #[cfg(test)] publication_gate: &StdMutex<Option<Arc<PublicationGate>>>,
-) -> anyhow::Result<(bool, RetainedRead<DownloadSummary>)> {
+) -> anyhow::Result<(bool, DownloadCreateReply)> {
     // Category mutations use this same serialized owner. Resolve here so a
     // disconnected caller cannot drop a separate category guard midway.
     command.request.category_id = match command.category.as_deref() {
@@ -77,6 +82,7 @@ pub(super) async fn process(
             )
         }
     };
+    let lease = permit.transfer_bytes(DOWNLOAD_CREATE_WIRE_BYTES)?;
     let response = command
         .runtime
         .reserve_download_admission_response()
@@ -133,7 +139,13 @@ pub(super) async fn process(
             &waiting,
         )
     });
-    Ok((created, projected))
+    Ok((
+        created,
+        DownloadCreateReply(LibraryReply {
+            value: projected,
+            lease,
+        }),
+    ))
 }
 
 #[cfg(test)]

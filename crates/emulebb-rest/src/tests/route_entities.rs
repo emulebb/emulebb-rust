@@ -863,12 +863,17 @@ async fn search_result_download_accepts_stopped_intent() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
+    let location = response.headers()["location"].clone();
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert!(value["data"]["id"].is_string());
     assert_eq!(value["data"]["intent"], "stopped");
     assert_eq!(value["data"]["hash"], "00112233445566778899aabbccddeeff");
     let id = value["data"]["id"].as_str().unwrap();
+    assert_eq!(
+        location.to_str().unwrap(),
+        format!("/api/v1/downloads/{id}")
+    );
     let result_uri = format!("/api/v1/searches/{search_id}/results/{result_id}");
     for cancelled in [false, true] {
         if cancelled {

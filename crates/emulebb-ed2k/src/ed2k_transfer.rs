@@ -98,7 +98,7 @@ impl std::fmt::Debug for DownloadProgressObserver {
 pub use local_mutation::StorageSpaceReservation;
 pub use local_mutation::capacity::{TransferPersistenceLimits, UploadReadPermit};
 pub use local_mutation::{
-    LocalMutationError,
+    LocalMutationError, MAX_DOWNLOAD_NAME_BYTES,
     read_result::{RetainedRead, encode_bounded_json},
 };
 mod manifest;

@@ -173,12 +173,7 @@ enum Response {
     LibraryMetadata(bool),
     Downloads(crate::DownloadControlBatch),
     DownloadPatched(Result<crate::DownloadChange, emulebb_metadata::DownloadPatchError>),
-    DownloadCreated(
-        anyhow::Result<(
-            bool,
-            emulebb_ed2k::ed2k_transfer::RetainedRead<crate::DownloadSummary>,
-        )>,
-    ),
+    DownloadCreated(anyhow::Result<(bool, crate::DownloadCreateReply)>),
     RootWatch(Option<emulebb_metadata::MetadataLibraryRoot>),
     RootCreated(Option<emulebb_metadata::MetadataLibraryRoot>),
     RootDeleted(emulebb_metadata::MetadataLibraryRootDelete),

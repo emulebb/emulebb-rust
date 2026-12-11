@@ -565,6 +565,7 @@ pub(super) async fn process(
                 super::download_create::process(
                     state,
                     command,
+                    &mut request.permit,
                     #[cfg(test)]
                     publication_gate,
                 )

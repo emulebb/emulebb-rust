@@ -1,10 +1,44 @@
 use super::*;
-use emulebb_ed2k::{Ed2kFileLinkSourceHost, ed2k_transfer::RetainedRead};
+use emulebb_ed2k::{Ed2kFileLinkSourceHost, ed2k_transfer::MAX_DOWNLOAD_NAME_BYTES};
 use emulebb_metadata::{
     DownloadAdmissionEvidence, DownloadAichClaim, DownloadDiscoverySource, DownloadJobRequest,
     MAX_DOWNLOAD_HOSTNAME_HINTS, MetadataDownloadHostnameHint, MetadataDownloadInitialPeers,
     MetadataTransferFileNameObservation, MetadataTransferSource,
 };
+
+// A name byte can take six JSON bytes. The remaining fields, including the
+// 64-byte ASCII category, decimal identities and success envelope, fit in 4 KiB.
+pub(crate) const DOWNLOAD_CREATE_WIRE_BYTES: usize = 6 * MAX_DOWNLOAD_NAME_BYTES + 4096;
+
+/// The typed download summary and its pre-admitted public reply capacity.
+pub struct DownloadCreateReply(pub(crate) LibraryReply<RetainedRead<DownloadSummary>>);
+
+impl DownloadCreateReply {
+    pub fn into_json<T: serde::Serialize>(
+        self,
+        project: impl FnOnce(RetainedRead<DownloadSummary>) -> T,
+    ) -> Result<bytes::Bytes, PersistenceError> {
+        self.0
+            .into_reserved_json(DOWNLOAD_CREATE_WIRE_BYTES, project)
+    }
+}
+
+impl std::ops::Deref for DownloadCreateReply {
+    type Target = DownloadSummary;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.value()
+    }
+}
+
+impl std::fmt::Debug for DownloadCreateReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DownloadCreateReply")
+            .field("download", &**self)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Prepared content and peer evidence; no execution state or storage is allocated.
 struct DownloadAdmissionInput {
@@ -19,7 +53,7 @@ impl EmulebbCore {
     pub async fn create_download(
         &self,
         request: DownloadCreate,
-    ) -> Result<(bool, RetainedRead<DownloadSummary>)> {
+    ) -> Result<(bool, DownloadCreateReply)> {
         let input = match request.source {
             DownloadCreateSource::Ed2kLink { link } => {
                 let parsed = parse_ed2k_link(&link)?;
@@ -86,7 +120,7 @@ impl EmulebbCore {
         search_id: &str,
         result_id: &str,
         request: SearchResultDownloadCreate,
-    ) -> Result<Option<(bool, RetainedRead<DownloadSummary>)>> {
+    ) -> Result<Option<(bool, DownloadCreateReply)>> {
         let session_id: i64 = search_id.parse().context("invalid search identity")?;
         let claim_id: i64 = result_id
             .parse()
@@ -176,7 +210,7 @@ impl EmulebbCore {
         category: Option<String>,
         intent: emulebb_metadata::DownloadIntent,
         redownload: bool,
-    ) -> Result<(bool, RetainedRead<DownloadSummary>)> {
+    ) -> Result<(bool, DownloadCreateReply)> {
         let DownloadAdmissionInput {
             hash,
             name,

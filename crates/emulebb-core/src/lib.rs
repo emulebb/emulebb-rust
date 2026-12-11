@@ -245,6 +245,7 @@ pub use peer_browse_api::{
     KnownPeerView, PEER_BROWSE_MAX_OFFSET, SavedBrowseFile, SavedBrowsePage,
 };
 mod transfer_create_api;
+pub use transfer_create_api::DownloadCreateReply;
 mod transfer_state_api;
 mod upload_api;
 pub use emulebb_ed2k::ed2k_transfer::Ed2kUploadQueuePageError;

@@ -146,10 +146,13 @@ async fn shared_owner_refusal_precedes_durable_creation() {
 
 #[tokio::test]
 async fn create_keeps_its_response_capacity_when_pressure_arrives_after_commit() {
+    use super::super::tests::usage;
+    use emulebb_ed2k::ed2k_transfer::MAX_DOWNLOAD_NAME_BYTES;
+
     let (core, owner) = setup();
     let gate = Arc::new(PublicationGate::default());
     *owner.publication_gate.lock().unwrap() = Some(Arc::clone(&gate));
-    let name = "a".repeat(65_536);
+    let name = "\u{1}".repeat(MAX_DOWNLOAD_NAME_BYTES);
     let create = {
         let core = Arc::clone(&core);
         let mut request = request();
@@ -196,7 +199,45 @@ async fn create_keeps_its_response_capacity_when_pressure_arrives_after_commit()
     assert!(created);
     assert_eq!(response.id, jobs[0].token.job_id);
     assert_eq!(response.name, name);
-    drop(response);
+    assert_eq!(usage(&owner), (0, DOWNLOAD_CREATE_WIRE_BYTES));
+    let fill = response
+        .0
+        .lease
+        .reserve_output(MAX_BYTES - DOWNLOAD_CREATE_WIRE_BYTES)
+        .unwrap();
+    assert_eq!(usage(&owner), (0, MAX_BYTES));
+    let mut next = request();
+    if let DownloadCreateSource::Content { hash, .. } = &mut next.source {
+        *hash = "88".repeat(16);
+    }
+    let error = core.create_download(next).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<PersistenceError>(),
+        Some(PersistenceError::Busy)
+    ));
+    let jobs_after_refusal = core
+        .metadata_store
+        .download_job_page(DownloadJobQuery::default())
+        .unwrap()
+        .jobs;
+    assert_eq!(jobs_after_refusal.len(), 1);
+    assert_eq!(jobs_after_refusal[0].token, jobs[0].token);
+
+    let body = response.into_json(|summary| [summary]).unwrap();
+    assert!(body.len() >= 6 * MAX_DOWNLOAD_NAME_BYTES);
+    let frame = body.slice(0..1);
+    let wire_bytes = body.len();
+    drop(body);
+    drop(fill);
+    assert_eq!(usage(&owner), (0, wire_bytes));
+    let released_projection = core
+        .ed2k_transfers
+        .reserve_download_admission_response()
+        .await
+        .unwrap();
+    drop(frame);
+    assert_eq!(usage(&owner), (0, 0));
+    drop(released_projection);
     drop(pressure);
     owner.close_and_drain().await.unwrap();
 }
