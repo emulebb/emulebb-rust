@@ -204,7 +204,7 @@ async fn removed_shared_root_survives_core_restart() {
             .await
             .unwrap();
         let file_hash = share.hash.clone();
-        core.delete_library_root(root.id).await.unwrap();
+        core.delete_library_root(root.value().id).await.unwrap();
         file_hash
     };
 
