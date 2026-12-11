@@ -91,17 +91,39 @@ pub(super) fn prepare(lease: &ProfileLease) -> Result<Prepared> {
     )
 }
 
+pub(super) fn prepare_bootstrap_write(lease: &ProfileLease) -> Result<()> {
+    let prepared = prepare(lease)?;
+    // Android saves bootstrap settings before starting the daemon. Finish any
+    // migration before replacing the settings that belong in its source backup.
+    // A settings-only write leaves a fresh database uninitialized.
+    if prepared.pending.is_some() {
+        prepared.finish(lease.directory())?;
+    }
+    Ok(())
+}
+
 pub(super) fn check_offline(lease: &ProfileLease) -> Result<()> {
     let profile = lease.directory();
     ensure!(
         read_record::<Pending>(profile, PENDING)?.is_none(),
         "a profile upgrade is pending; start the build that began the upgrade to finish it"
     );
-    if BUILD_CHANNEL == "stable"
+    if matches!(BUILD_CHANNEL, "stable" | "nightly")
         && let Some(database) = existing_database(profile)?
     {
-        let backup = read_compatibility(&database)?.and_then(|state| state.stable_backup);
-        check_channel(profile, BUILD_CHANNEL, backup)?;
+        if BUILD_CHANNEL == "stable" {
+            let backup = read_compatibility(&database)?.and_then(|state| state.stable_backup);
+            check_channel(profile, BUILD_CHANNEL, backup)?;
+        }
+        if let Some(version) = existing_schema_version(&database)? {
+            check_supported_schema(version, migrations::MIN_SUPPORTED_SCHEMA)?;
+            // Opening the regular metadata store can change SQLite's journal
+            // mode. Require startup to back up and upgrade the profile first.
+            ensure!(
+                version == SCHEMA_VERSION,
+                "profile schema {version} needs an upgrade to {SCHEMA_VERSION}; start this build before using offline settings"
+            );
+        }
     }
     Ok(())
 }
@@ -199,11 +221,16 @@ fn check_target(profile: &Path, channel: &str, pending: &Pending) -> Result<()> 
     Ok(())
 }
 
-fn upgrade_path(mut from: i64, floor: i64, migrations: &[Migration]) -> Result<Vec<&Migration>> {
+fn check_supported_schema(from: i64, floor: i64) -> Result<()> {
     ensure!(
         (floor..=SCHEMA_VERSION).contains(&from),
         "no supported profile upgrade from schema {from}; supported schemas are {floor} through {SCHEMA_VERSION}"
     );
+    Ok(())
+}
+
+fn upgrade_path(mut from: i64, floor: i64, migrations: &[Migration]) -> Result<Vec<&Migration>> {
+    check_supported_schema(from, floor)?;
     let mut path = Vec::new();
     while from != SCHEMA_VERSION {
         let step = migrations

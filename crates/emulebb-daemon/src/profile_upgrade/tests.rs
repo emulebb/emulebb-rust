@@ -237,6 +237,42 @@ fn database_only_profile_upgrades_with_current_bootstrap_defaults() {
 }
 
 #[test]
+fn offline_settings_leave_incompatible_sqlite_files_in_their_original_journal_mode() {
+    if !matches!(BUILD_CHANNEL, "stable" | "nightly") {
+        return;
+    }
+    for version in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path();
+        let database = old_profile(profile, version);
+        database
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+        drop(database);
+        let before = fs::read(profile.join(PROFILE_METADATA_FILE)).unwrap();
+
+        let error = crate::run_offline_settings(
+            profile.to_owned(),
+            crate::OfflineSettingsOperation::Set {
+                key: "network.nickname".into(),
+                value: "Changed".into(),
+            },
+        )
+        .unwrap_err();
+        let expected = if (migrations::MIN_SUPPORTED_SCHEMA..SCHEMA_VERSION).contains(&version) {
+            "needs an upgrade"
+        } else {
+            "no supported profile upgrade"
+        };
+        assert!(error.to_string().contains(expected), "{error:#}");
+        assert_eq!(
+            fs::read(profile.join(PROFILE_METADATA_FILE)).unwrap(),
+            before
+        );
+    }
+}
+
+#[test]
 fn unsupported_and_failed_upgrade_leave_the_profile_in_its_source_format() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();

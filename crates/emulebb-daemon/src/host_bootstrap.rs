@@ -50,7 +50,7 @@ pub fn validate(rest: &RestBootstrapSettings) -> Result<()> {
 pub fn write(profile_dir: &Path, rest: RestBootstrapSettings) -> Result<()> {
     validate(&rest)?;
     let lease = ProfileLease::acquire(profile_dir, true)?;
-    crate::profile_upgrade::check_offline(&lease)?;
+    crate::profile_upgrade::prepare_bootstrap_write(&lease)?;
     let text = toml::to_string(&DaemonBootstrapSettings { rest })?;
     publish(lease.directory(), &text, Publication::Replace)
 }
@@ -82,6 +82,8 @@ pub(super) fn publish(profile_dir: &Path, text: &str, mode: Publication) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emulebb_metadata::SCHEMA_VERSION;
+    use rusqlite::Connection;
 
     #[test]
     fn host_settings_keep_one_owner_and_do_not_initialize_metadata() {
@@ -115,6 +117,81 @@ mod tests {
         let _lease = ProfileLease::acquire(root.path(), false).unwrap();
         assert!(write(root.path(), rest).is_err());
         assert!(read(root.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn host_settings_back_up_schema_149_before_saving_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path();
+        drop(DaemonProfile::load(Some(profile.to_owned())).unwrap());
+        let settings_file = profile.join(PROFILE_SETTINGS_FILE);
+        let original = std::fs::read(&settings_file).unwrap();
+        let database_file = profile.join(super::super::PROFILE_METADATA_FILE);
+        let database = Connection::open(&database_file).unwrap();
+        database
+            .execute_batch(
+                "DROP TABLE profile_compatibility;
+                 UPDATE metadata_schema SET schema_version = 149;",
+            )
+            .unwrap();
+        drop(database);
+
+        let mut settings = read(profile).unwrap().unwrap();
+        settings.bind_addr = Some("127.0.0.1:20018".parse().unwrap());
+        write(profile, settings.clone()).unwrap();
+        assert_eq!(
+            read(profile).unwrap().unwrap().bind_addr,
+            settings.bind_addr
+        );
+        let database = Connection::open(database_file).unwrap();
+        let schema = |db: &Connection| -> i64 {
+            db.query_row("SELECT schema_version FROM metadata_schema", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        if matches!(crate::BUILD_CHANNEL, "stable" | "nightly") {
+            assert_eq!(schema(&database), SCHEMA_VERSION);
+            let backup = std::fs::read_dir(profile)
+                .unwrap()
+                .map(|entry| entry.unwrap().path().join("backup"))
+                .find(|path| path.is_dir())
+                .unwrap();
+            assert_eq!(
+                std::fs::read(backup.join(PROFILE_SETTINGS_FILE)).unwrap(),
+                original
+            );
+            let saved = Connection::open(backup.join(super::super::PROFILE_METADATA_FILE)).unwrap();
+            assert_eq!(schema(&saved), 149);
+        } else {
+            assert_eq!(schema(&database), 149);
+        }
+    }
+
+    #[test]
+    fn host_settings_refuse_a_newer_schema_before_replacing_bootstrap() {
+        if !matches!(crate::BUILD_CHANNEL, "stable" | "nightly") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path();
+        drop(DaemonProfile::load(Some(profile.to_owned())).unwrap());
+        let settings_file = profile.join(PROFILE_SETTINGS_FILE);
+        let original = std::fs::read(&settings_file).unwrap();
+        let database = Connection::open(profile.join(super::super::PROFILE_METADATA_FILE)).unwrap();
+        database
+            .execute(
+                "UPDATE metadata_schema SET schema_version = ?1",
+                [SCHEMA_VERSION + 1],
+            )
+            .unwrap();
+        drop(database);
+
+        let mut settings = read(profile).unwrap().unwrap();
+        settings.bind_addr = Some("127.0.0.1:20018".parse().unwrap());
+        let error = write(profile, settings).unwrap_err();
+        assert!(error.to_string().contains("no supported profile upgrade"));
+        assert_eq!(std::fs::read(settings_file).unwrap(), original);
     }
 
     #[test]
