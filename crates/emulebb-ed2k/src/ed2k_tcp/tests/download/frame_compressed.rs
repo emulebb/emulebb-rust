@@ -3,12 +3,24 @@ use crate::ed2k_tcp::ED2K_SECURE_IDENT_SIGNATURE_NEEDED;
 
 #[tokio::test]
 async fn download_credits_clear_data_and_split_compressed_data_in_wire_units() {
-    for compressed in [false, true] {
-        assert_small_file_download_credit_bytes(compressed).await;
+    for transfer in [CreditTransfer::Clear, CreditTransfer::SplitCompressed] {
+        assert_small_file_download_credit_bytes(transfer).await;
     }
 }
 
-async fn assert_small_file_download_credit_bytes(use_compression: bool) {
+#[tokio::test]
+async fn download_credits_full_accepted_clear_overlap_and_stores_only_the_new_tail() {
+    assert_small_file_download_credit_bytes(CreditTransfer::ClearOverlap).await;
+}
+
+enum CreditTransfer {
+    Clear,
+    ClearOverlap,
+    SplitCompressed,
+}
+
+async fn assert_small_file_download_credit_bytes(transfer: CreditTransfer) {
+    let use_compression = matches!(transfer, CreditTransfer::SplitCompressed);
     let root = unique_test_dir("ed2k-small-file-split-compressedpart");
     let transfer_runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let payload = vec![0x5A; 8 * 1024];
@@ -77,6 +89,31 @@ async fn assert_small_file_download_credit_bytes(use_compression: bool) {
         assert_eq!(requested_hash, file_hash);
         assert_eq!(ranges, vec![(0, payload_for_server.len() as u64)]);
 
+        if matches!(transfer, CreditTransfer::ClearOverlap) {
+            let first_end = payload_for_server.len() / 2;
+            let overlap_start = first_end / 2;
+            let first = encode_sending_part(
+                &file_hash,
+                0,
+                first_end as u64,
+                &payload_for_server[..first_end],
+                false,
+            )
+            .unwrap();
+            stream.write_all(&first).await.unwrap();
+            // A fully duplicate fragment remains ineligible for credit.
+            stream.write_all(&first).await.unwrap();
+            let overlap = encode_sending_part(
+                &file_hash,
+                overlap_start as u64,
+                payload_for_server.len() as u64,
+                &payload_for_server[overlap_start..],
+                false,
+            )
+            .unwrap();
+            stream.write_all(&overlap).await.unwrap();
+            return (first_end + payload_for_server.len() - overlap_start) as u64;
+        }
         if !use_compression {
             let packet = encode_sending_part(
                 &file_hash,
@@ -158,10 +195,19 @@ async fn assert_small_file_download_credit_bytes(use_compression: bool) {
         .await
         .unwrap();
     assert!(manifest.completed);
-    let expected_credit = server.await.unwrap();
     assert_eq!(
-        transfer_runtime
-            .peer_credit_by_hash([0x42; 16])
+        manifest.verified_ranges,
+        [crate::ed2k_transfer::Ed2kSharedRange {
+            start: 0,
+            end: payload.len() as u64,
+        }]
+    );
+    let expected_credit = server.await.unwrap();
+    transfer_runtime.flush_parked_credit().await;
+    let database = emulebb_metadata::MetadataStore::open(root.join("metadata.sqlite")).unwrap();
+    assert_eq!(
+        database
+            .peer_credit_by_hash(&hex::encode([0x42; 16]))
             .unwrap()
             .unwrap()
             .downloaded_bytes,

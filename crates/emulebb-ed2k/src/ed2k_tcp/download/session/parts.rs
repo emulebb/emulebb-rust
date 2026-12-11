@@ -389,9 +389,10 @@ pub(super) async fn handle_download_part_packet(
                     &bytes[skip..],
                 )?;
                 let request = &mut pending_part_requests[pending_index];
-                request.buffered_credit_bytes = request
-                    .buffered_credit_bytes
-                    .saturating_add(end - received_end);
+                // Stock credits all received file-data bytes. Only the new
+                // tail contributes to the stored payload and useful progress.
+                request.buffered_credit_bytes =
+                    request.buffered_credit_bytes.saturating_add(payload_len);
                 session_state.stale_block_guard.reset();
                 dump_ed2k_tcp_download_meta(
                     peer_addr,
