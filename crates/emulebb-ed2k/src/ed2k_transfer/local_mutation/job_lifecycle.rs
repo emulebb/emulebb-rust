@@ -80,7 +80,9 @@ impl LocalMutationRegistry {
                 let mut observe_commit = true;
                 let changed = match change {
                     LifecycleChange::Complete(token) => {
-                        let outcome = metadata.request_transfer_retirement(token)?;
+                        let outcome = metadata
+                            .request_transfer_retirement(token)
+                            .inspect_err(invalidate_uncertain_commit)?;
                         observe_commit = outcome == TransferRetirementRequestOutcome::Finalized;
                         outcome.accepted()
                     }

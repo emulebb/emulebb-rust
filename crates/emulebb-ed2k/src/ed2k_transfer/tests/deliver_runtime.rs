@@ -1439,6 +1439,70 @@ async fn materialize_verifies_identical_replacement_without_ownership() {
 }
 
 #[tokio::test]
+async fn uncertain_finalization_preserves_delivery_and_closes_publication() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = unique_test_dir("ed2k-finalization-uncertain");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let payload = b"Verified finished file";
+    let job = ingest_completed_bytes(&runtime, "Delivered.bin", payload).await;
+    runtime
+        .materialize_completed_payload(job.token, &root.join("incoming"))
+        .await
+        .unwrap();
+    let (delivered, _) = runtime
+        .register_delivered_local_content(job.token)
+        .await
+        .unwrap();
+    assert!(!runtime.share_eligibility.publication_is_faulted());
+
+    let sql = rusqlite::Connection::open(root.join("metadata.sqlite")).unwrap();
+    sql.execute_batch(
+        "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse_finalization_commit AFTER UPDATE OF finalized_at_s ON download_jobs
+         BEGIN INSERT INTO fixture_child VALUES(1); END;",
+    )
+    .unwrap();
+    drop(sql);
+
+    let notified = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&notified);
+    let error = runtime
+        .complete_download_job(
+            job.token,
+            Some(Arc::new(move |_| flag.store(true, Ordering::SeqCst))),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<super::super::LocalMutationError>(),
+        Some(super::super::LocalMutationError::Unknown)
+    ));
+    assert!(!notified.load(Ordering::SeqCst));
+    assert!(runtime.share_eligibility.publication_is_faulted());
+    assert!(runtime.share_eligibility.requires_revalidation());
+    assert!(runtime.drain_local_mutations().await.is_err());
+    let persisted = runtime
+        .metadata
+        .download_job(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert!(persisted.finalized_at_s.is_none());
+    assert!(
+        !runtime
+            .metadata
+            .transfer_retirement_pending(job.token.job_id)
+            .unwrap()
+    );
+    assert_eq!(
+        persisted.delivery_state,
+        emulebb_metadata::MetadataTransferDeliveryState::Delivered
+    );
+    assert_eq!(fs::read(delivered).unwrap(), payload);
+}
+
+#[tokio::test]
 async fn pending_completed_download_cannot_retire_before_local_content_registration() {
     let root = unique_test_dir("ed2k-deliver-pending-row-removal");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();

@@ -1535,7 +1535,7 @@ impl super::MetadataStore {
             params![job_id, crate::store::unix_s()],
         )?;
         reserve_internal_retirement(&tx, token.job_id)?;
-        tx.commit()?;
+        crate::download_job_store::commit_job_write(tx)?;
         Ok(if newly_finalized {
             TransferRetirementRequestOutcome::Finalized
         } else {
