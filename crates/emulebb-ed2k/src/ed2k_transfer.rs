@@ -79,6 +79,7 @@ pub use download_storage_exclusion::{
 mod download_throttle;
 mod duplicate;
 mod fs_durability;
+pub use fs_durability::sync_directory;
 mod hashset;
 mod ich_salvage;
 mod inbound_admission;

@@ -3,6 +3,7 @@
 use std::{io::Write, path::Path};
 
 use anyhow::{Context, Result};
+use emulebb_ed2k::ed2k_transfer::sync_directory;
 
 use super::{
     DaemonBootstrapSettings, DaemonProfile, PROFILE_SETTINGS_FILE, ProfileLease,
@@ -74,8 +75,7 @@ pub(super) fn publish(profile_dir: &Path, text: &str, mode: Publication) -> Resu
     }
     .map_err(|error| error.error)
     .context("failed to publish bootstrap settings")?;
-    #[cfg(unix)]
-    std::fs::File::open(profile_dir)?.sync_all()?;
+    sync_directory(profile_dir).context("failed to synchronize bootstrap directory")?;
     Ok(())
 }
 

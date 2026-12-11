@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use emulebb_ed2k::ed2k_transfer::sync_directory;
 use emulebb_metadata::{MetadataStore, SCHEMA_ID, SCHEMA_VERSION, validate_settings_storage_paths};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, backup::Backup};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -54,6 +55,11 @@ impl Prepared {
         if let Some(pending) = self.pending {
             fs::remove_file(profile.join(PENDING)).context("could not complete profile upgrade")?;
             sync_directory(profile)?;
+            eprintln!(
+                "Upgraded profile to schema {}. Recovery backup: {}",
+                pending.target,
+                backup_directory(profile, pending.id).display()
+            );
             // The independently usable source backup remains after activation.
             let stage = upgrade_directory(profile, pending.id).join("stage");
             for file in [PROFILE_METADATA_FILE, PROFILE_SETTINGS_FILE] {
@@ -244,6 +250,8 @@ fn prepare_files(
     let stage_db = stage.join(PROFILE_METADATA_FILE);
     let mut target = Connection::open(&stage_db)?;
     copy_database(&backup_connection, &mut target).context("could not stage database upgrade")?;
+    drop(backup_connection);
+    sync_directory(&backup)?;
     target.pragma_update(None, "foreign_keys", "ON")?;
     let transaction = target.transaction()?;
     let mut table: toml::Table = parse_bootstrap(&bootstrap)?;
@@ -286,6 +294,7 @@ fn prepare_files(
     settings.nat.validate()?;
     drop(store);
     OpenOptions::new().write(true).open(&stage_db)?.sync_all()?;
+    sync_directory(&stage)?;
     sync_directory(work.path())?;
     // WHY: after publication the next startup can replay both staged files.
     // Retain the stage even if journal publication returns an indeterminate error.
@@ -474,15 +483,7 @@ fn write_record(profile: &Path, filename: &str, record: &impl Serialize) -> Resu
     file.as_file().sync_all()?;
     file.persist(profile.join(filename))
         .map_err(|error| error.error)?;
-    sync_directory(profile)
-}
-
-fn sync_directory(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    sync_directory(profile).context("could not synchronize the profile upgrade journal")
 }
 
 fn upgrade_directory(profile: &Path, id: Uuid) -> PathBuf {

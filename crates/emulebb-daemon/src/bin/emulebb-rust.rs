@@ -45,6 +45,8 @@ enum CliCommand {
 
 #[derive(Debug, Subcommand)]
 enum ImportCommand {
+    #[command(hide = true)]
+    PrepareProfile,
     #[command(about = "Import a portable MFC profile export (SQLite)")]
     Profile {
         #[arg(value_name = "EXPORT")]
@@ -94,19 +96,24 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if let Some(CliCommand::Import {
-        operation: ImportCommand::Profile {
-            manifest,
-            hashes_only,
-        },
-    }) = cli.command
-    {
+    if let Some(CliCommand::Import { operation }) = cli.command {
         let profile_dir = cli
             .profile
             .context("--profile is required for offline profile operations")?;
         let profile = DaemonProfile::load_for_import(profile_dir)?;
-        let summary = apply_profile_import(&profile, &manifest, hashes_only)?;
-        println!("{}", serde_json::to_string_pretty(&summary)?);
+        match operation {
+            ImportCommand::PrepareProfile => println!(
+                "{}",
+                serde_json::json!({ "metadataSchemaVersion": emulebb_metadata::SCHEMA_VERSION })
+            ),
+            ImportCommand::Profile {
+                manifest,
+                hashes_only,
+            } => {
+                let summary = apply_profile_import(&profile, &manifest, hashes_only)?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            }
+        }
         return Ok(());
     }
     #[cfg(feature = "persistence-qualification")]
