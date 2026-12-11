@@ -670,8 +670,8 @@ fn retirement_creation_is_generation_fenced_and_pending_authority_blocks_job_del
 }
 
 #[test]
-fn retirement_reclaims_only_an_unreferenced_target_path_and_keeps_job_outcome() {
-    for target_has_owner in [false, true] {
+fn retirement_reclaims_unreferenced_internal_paths_and_keeps_job_outcome() {
+    for paths_have_owner in [false, true] {
         let store = MetadataStore::in_memory().unwrap();
         let temp = std::env::temp_dir().join("isolated-retirement-paths");
         let job = completed_download_manifest(&store).token;
@@ -687,12 +687,19 @@ fn retirement_reclaims_only_an_unreferenced_target_path_and_keeps_job_outcome() 
         let target = journal.target_path.unwrap();
         let path_id = |path: &Path| native_path_row_id(&store, path);
         let target_id = path_id(&target).unwrap();
-        let category = target_has_owner.then(|| {
+        let storage_id = path_id(&storage.path).unwrap();
+        let category = paths_have_owner.then(|| {
             store
-                .create_category("Other", Some(target.to_str().unwrap()), None, "", &temp)
+                .create_category(
+                    "Other",
+                    Some(target.to_str().unwrap()),
+                    Some(storage.path.to_str().unwrap()),
+                    "",
+                    &temp,
+                )
                 .unwrap()
         });
-        if !target_has_owner {
+        if !paths_have_owner {
             store
                 .connection()
                 .unwrap()
@@ -714,10 +721,10 @@ fn retirement_reclaims_only_an_unreferenced_target_path_and_keeps_job_outcome() 
 
         assert!(store.finalize_transfer_retirement(job.job_id).unwrap());
         assert!(!store.finalize_transfer_retirement(job.job_id).unwrap());
-        assert_eq!(path_id(&target), target_has_owner.then_some(target_id));
-        assert!(path_id(&storage.path).is_some());
+        assert_eq!(path_id(&target), paths_have_owner.then_some(target_id));
+        assert_eq!(path_id(&storage.path), Some(storage_id));
         assert!(path_id(&temp).is_some());
-        if !target_has_owner {
+        if !paths_have_owner {
             let other = temp.join("scan-failure.bin");
             store
                 .upsert_shared_source_failure(&other, 16, None, "fixture")
@@ -729,16 +736,21 @@ fn retirement_reclaims_only_an_unreferenced_target_path_and_keeps_job_outcome() 
                 other
             );
         }
-        assert_eq!(
-            store.load_categories().unwrap(),
-            category.into_iter().collect::<Vec<_>>()
-        );
         let cleanup = store
             .removed_download_cleanup_snapshot(job.job_id)
             .unwrap()
             .unwrap();
         assert!(store.finalize_removed_download_job(cleanup.token).unwrap());
         assert!(store.download_job(job.job_id).unwrap().is_none());
+        assert_eq!(
+            path_id(&storage.path),
+            paths_have_owner.then_some(storage_id)
+        );
+        assert!(path_id(&temp).is_some());
+        assert_eq!(
+            store.load_categories().unwrap(),
+            category.into_iter().collect::<Vec<_>>()
+        );
         assert_eq!(persisted_job_outcome(&store, job.job_id), "cancelled");
     }
 }

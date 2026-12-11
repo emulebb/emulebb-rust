@@ -250,8 +250,8 @@ impl super::MetadataStore {
         }
         if first_delivery {
             if let Some((staging_path_id, destination_path_id)) = attempt_paths {
-                reclaim_unowned_journal_path(&tx, manifest.token.job_id, Some(staging_path_id))?;
-                reclaim_unowned_journal_path(
+                reclaim_unowned_transfer_path(&tx, manifest.token.job_id, Some(staging_path_id))?;
+                reclaim_unowned_transfer_path(
                     &tx,
                     manifest.token.job_id,
                     Some(destination_path_id),
@@ -1154,8 +1154,8 @@ impl super::MetadataStore {
         let Some((staging_path_id, destination_path_id)) = cleared else {
             return Ok(false);
         };
-        reclaim_unowned_journal_path(&tx, token.job_id, Some(staging_path_id))?;
-        reclaim_unowned_journal_path(&tx, token.job_id, Some(destination_path_id))?;
+        reclaim_unowned_transfer_path(&tx, token.job_id, Some(staging_path_id))?;
+        reclaim_unowned_transfer_path(&tx, token.job_id, Some(destination_path_id))?;
         tx.commit()?;
         Ok(true)
     }
@@ -1366,7 +1366,7 @@ impl super::MetadataStore {
         let Some(tombstone_path_id) = cleared else {
             return Ok(false);
         };
-        reclaim_unowned_journal_path(&tx, id, tombstone_path_id)?;
+        reclaim_unowned_transfer_path(&tx, id, tombstone_path_id)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1404,7 +1404,7 @@ impl super::MetadataStore {
         let Some(tombstone_path_id) = cleared else {
             return Ok(false);
         };
-        reclaim_unowned_journal_path(&tx, token.job_id, tombstone_path_id)?;
+        reclaim_unowned_transfer_path(&tx, token.job_id, tombstone_path_id)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1595,7 +1595,7 @@ impl super::MetadataStore {
         // not require large internal piece/source/hash children after safe cleanup.
         retire_job_children(&tx, id)?;
         tx.execute("DELETE FROM download_retirements WHERE job_id=?1", [id])?;
-        reclaim_unowned_journal_path(&tx, id, target_path_id)?;
+        reclaim_unowned_transfer_path(&tx, id, target_path_id)?;
         tx.execute(
             "UPDATE download_jobs SET internal_storage_retired=1,updated_at_s=?2 WHERE id=?1",
             params![id, crate::store::unix_s()],
@@ -1939,9 +1939,9 @@ fn delivery_attempt_from_row(
     })
 }
 
-// WHY: settled UUID paths can be reclaimed only when the journal no longer
-// owns them. Live job paths, verification markers and other FK owners survive.
-fn reclaim_unowned_journal_path(
+// Reclaim settled UUID paths after removing their original reference. Keep
+// live job paths, session verification markers and all other foreign-key owners.
+fn reclaim_unowned_transfer_path(
     tx: &rusqlite::Transaction<'_>,
     job_id: JobId,
     path_id: Option<i64>,
@@ -1992,8 +1992,15 @@ pub(crate) fn delete_job_row(tx: &rusqlite::Transaction<'_>, id: JobId) -> Resul
         )?,
         "delivery exclusion authority must be settled before job deletion"
     );
-    tx.execute("DELETE FROM download_jobs WHERE id=?1", [id])?;
-    Ok(())
+    let storage_path_id = tx
+        .query_row(
+            "DELETE FROM download_jobs WHERE id=?1 RETURNING storage_path_id",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    reclaim_unowned_transfer_path(tx, id, storage_path_id)
 }
 
 /// One transaction for both removal choices: invalidate callbacks, clear only
