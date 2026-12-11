@@ -166,6 +166,8 @@ def main() -> None:
     parser.add_argument("--validator-sha", required=True)
     parser.add_argument("--channel", choices=("beta", "candidate", "nightly", "stable"), default="candidate")
     args = parser.parse_args()
+    if args.channel == "stable" and args.apk_builder_sha != args.validator_sha:
+        raise RuntimeError("Stable Android shell packages require the same pinned APK Builder and release validator")
     source = checked_checkout(ROOT, args.source_sha, label="Release preflight control")
     builder = checked_checkout(args.builder_repo, args.builder_sha, label="Prepared image Builder")
     tooling = checked_checkout(args.tooling_repo, args.tooling_sha, label="Release OpenAPI Tooling")

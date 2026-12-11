@@ -56,6 +56,12 @@ class ReleasePreflightTests(unittest.TestCase):
         self.assertEqual(receipt["apkBuilderSha"], "4" * 40)
         self.assertEqual(receipt["validatorSha"], "6" * 40)
 
+        with (patch.object(sys, "argv", [*args, "--channel", "stable"]),
+              patch.object(PREFLIGHT, "checked_checkout") as checkout):
+            with self.assertRaisesRegex(RuntimeError, "same pinned APK Builder and release validator"):
+                PREFLIGHT.main()
+            checkout.assert_not_called()
+
     def test_openapi_digest_binds_exact_tooling_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
