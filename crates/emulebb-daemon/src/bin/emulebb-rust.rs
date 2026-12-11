@@ -31,12 +31,18 @@ struct Cli {
 enum CliCommand {
     #[command(hide = true)]
     BuildInfo,
-    #[command(about = "Read or edit one saved application setting while the daemon is stopped")]
+    #[command(
+        about = "Read or edit one saved application setting while the daemon is stopped",
+        after_help = "  emulebb-rust --profile PATH settings get network.nickname"
+    )]
     Settings {
         #[command(subcommand)]
         operation: SettingsCommand,
     },
-    #[command(about = "Import supported external profile data while the daemon is stopped")]
+    #[command(
+        about = "Import supported external profile data while the daemon is stopped",
+        after_help = "  emulebb-rust --profile PATH import profile EXPORT"
+    )]
     Import {
         #[command(subcommand)]
         operation: ImportCommand,
@@ -47,7 +53,10 @@ enum CliCommand {
 enum ImportCommand {
     #[command(hide = true)]
     PrepareProfile,
-    #[command(about = "Import a portable stock eMule or eMuleBB MFC library archive (SQLite)")]
+    #[command(
+        about = "Import a portable stock eMule or eMuleBB MFC library archive (SQLite)",
+        after_help = "  emulebb-rust --profile PATH import profile EXPORT"
+    )]
     Profile {
         #[arg(value_name = "EXPORT", help = "Path to the portable SQLite archive")]
         manifest: PathBuf,
@@ -63,7 +72,10 @@ enum ImportCommand {
 enum SettingsCommand {
     #[command(about = "Print the resolved value of one saved setting")]
     Get { key: String },
-    #[command(about = "Save one setting from text or a JSON array")]
+    #[command(
+        about = "Save one setting from text or a JSON array",
+        after_help = "  emulebb-rust --profile PATH settings set network.nickname \"Sample Client\""
+    )]
     Set { key: String, value: String },
     #[command(about = "Restore the default for one setting")]
     Reset { key: String },
@@ -174,6 +186,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(help.contains("stock eMule or eMuleBB MFC"));
+        assert!(help.contains("--profile PATH import profile EXPORT"));
         assert!(!help.contains("prepare-profile"));
     }
 
