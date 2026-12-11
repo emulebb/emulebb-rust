@@ -5,7 +5,13 @@ const ADD_IDENTITY_INDEX: &str = "CREATE INDEX download_jobs_live_storage_identi
     WHERE storage_directory_identity IS NOT NULL AND internal_storage_retired = 0;";
 
 fn upgrade_index_and_settings(transaction: &Transaction<'_>) -> Result<()> {
-    (migrations::STEPS[0].database)(transaction)?;
+    transaction.execute_batch(
+        "CREATE TABLE profile_compatibility (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            stable_schema INTEGER NOT NULL CHECK(stable_schema > 0),
+            nightly_backup_id TEXT CHECK(length(nightly_backup_id) = 36)
+        ) STRICT;",
+    )?;
     transaction.execute(
         "UPDATE app_settings SET overrides_json = json_set(json_remove(overrides_json, '$.network.oldNickname'),
          '$.network.nickname', json_extract(overrides_json, '$.network.oldNickname')) WHERE id = 1",
@@ -27,12 +33,12 @@ fn upgrade_bootstrap(table: &mut toml::Table) -> Result<()> {
 fn migrations() -> [Migration; 2] {
     [
         Migration {
-            from: 148,
+            from: SCHEMA_VERSION - 2,
             database: |transaction| Ok(transaction.execute_batch(ADD_IDENTITY_INDEX)?),
             bootstrap: None,
         },
         Migration {
-            from: 149,
+            from: SCHEMA_VERSION - 1,
             database: upgrade_index_and_settings,
             bootstrap: Some(upgrade_bootstrap),
         },
@@ -52,7 +58,7 @@ fn old_profile(profile: &Path, version: i64) -> Connection {
     database
         .pragma_update(None, "wal_autocheckpoint", 0)
         .unwrap();
-    if version == 148 {
+    if version == SCHEMA_VERSION - 2 {
         database
             .execute_batch("DROP INDEX download_jobs_live_storage_identity_idx")
             .unwrap();
@@ -76,20 +82,21 @@ fn old_profile(profile: &Path, version: i64) -> Connection {
 fn backup_reads_wal_and_applying_a_skipped_version_preserves_settings_and_identity() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
-    let database = old_profile(profile, 148);
+    let source = SCHEMA_VERSION - 2;
+    let database = old_profile(profile, source);
     let identity = |connection: &Connection| -> String {
         connection
             .query_row("SELECT uuid FROM profile", [], |row| row.get(0))
             .unwrap()
     };
     let expected_identity = identity(&database);
-    let prepared = prepare_owned(profile, "stable", 148, &migrations()).unwrap();
+    let prepared = prepare_owned(profile, "stable", source, &migrations()).unwrap();
     let id = prepared.pending.as_ref().unwrap().id;
     prepared.finish(profile).unwrap();
 
     let backup = backup_directory(profile, id);
     let saved = connect_read_only(&backup.join(PROFILE_METADATA_FILE)).unwrap();
-    assert_eq!(schema_version(&saved).unwrap(), 148);
+    assert_eq!(schema_version(&saved).unwrap(), source);
     assert_eq!(identity(&saved), expected_identity);
     let stored: String = saved
         .query_row(
@@ -119,6 +126,13 @@ fn backup_reads_wal_and_applying_a_skipped_version_preserves_settings_and_identi
         "Example Client"
     );
     assert_eq!(identity(&database), expected_identity);
+    assert_eq!(
+        read_compatibility(&database)
+            .unwrap()
+            .unwrap()
+            .stable_schema,
+        SCHEMA_VERSION
+    );
     assert!(!profile.join(PENDING).exists());
 }
 
@@ -126,21 +140,22 @@ fn backup_reads_wal_and_applying_a_skipped_version_preserves_settings_and_identi
 fn interrupted_nightly_is_replayed_and_stable_requires_its_original_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
-    drop(old_profile(profile, 149));
-    let first = prepare_owned(profile, "nightly", 149, &migrations()).unwrap();
+    let source = SCHEMA_VERSION - 1;
+    drop(old_profile(profile, source));
+    let first = prepare_owned(profile, "nightly", source, &migrations()).unwrap();
     let id = first.pending.unwrap().id;
     // Simulate an interruption between SQLite activation and TOML publication.
     let backup_toml =
         fs::read_to_string(backup_directory(profile, id).join(PROFILE_SETTINGS_FILE)).unwrap();
     host_bootstrap::publish(profile, &backup_toml, host_bootstrap::Publication::Replace).unwrap();
     assert!(
-        prepare_owned(profile, "stable", 149, &migrations())
+        prepare_owned(profile, "stable", source, &migrations())
             .err()
             .unwrap()
             .to_string()
             .contains("restore the pre-nightly stable backup")
     );
-    let retry = prepare_owned(profile, "nightly", 149, &migrations()).unwrap();
+    let retry = prepare_owned(profile, "nightly", source, &migrations()).unwrap();
     assert_eq!(retry.pending.as_ref().unwrap().id, id);
     retry.finish(profile).unwrap();
     assert!(
@@ -148,24 +163,23 @@ fn interrupted_nightly_is_replayed_and_stable_requires_its_original_backup() {
             .unwrap()
             .contains("bind_addr")
     );
-    assert_eq!(
-        read_compatibility(&existing_database(profile).unwrap().unwrap())
-            .unwrap()
-            .unwrap()
-            .stable_backup,
-        Some(id)
-    );
-    assert!(prepare_owned(profile, "stable", 149, &migrations()).is_err());
+    let compatibility = read_compatibility(&existing_database(profile).unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(compatibility.stable_backup, Some(id));
+    assert_eq!(compatibility.stable_schema, source);
+    assert!(prepare_owned(profile, "stable", source, &migrations()).is_err());
 }
 
 #[test]
 fn unsupported_and_failed_upgrade_leave_the_profile_in_its_source_format() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
-    let database = old_profile(profile, 149);
+    let source = SCHEMA_VERSION - 1;
+    let database = old_profile(profile, source);
     let original = fs::read(profile.join(PROFILE_SETTINGS_FILE)).unwrap();
     let before = fs::read_dir(profile).unwrap().count();
-    let unsupported = prepare_owned(profile, "stable", 150, &migrations())
+    let unsupported = prepare_owned(profile, "stable", SCHEMA_VERSION, &migrations())
         .err()
         .unwrap();
     assert!(
@@ -176,11 +190,11 @@ fn unsupported_and_failed_upgrade_leave_the_profile_in_its_source_format() {
     assert_eq!(fs::read_dir(profile).unwrap().count(), before);
     let mut failing = migrations();
     failing[1].database = |transaction| {
-        (migrations::STEPS[0].database)(transaction)?;
+        upgrade_index_and_settings(transaction)?;
         bail!("injected migration failure")
     };
-    assert!(prepare_owned(profile, "stable", 149, &failing).is_err());
-    assert_eq!(schema_version(&database).unwrap(), 149);
+    assert!(prepare_owned(profile, "stable", source, &failing).is_err());
+    assert_eq!(schema_version(&database).unwrap(), source);
     assert_eq!(
         fs::read(profile.join(PROFILE_SETTINGS_FILE)).unwrap(),
         original
@@ -189,7 +203,7 @@ fn unsupported_and_failed_upgrade_leave_the_profile_in_its_source_format() {
 }
 
 #[test]
-fn production_step_preserves_current_settings_and_leaves_a_restorable_backup() {
+fn schema_149_upgrade_preserves_current_settings_and_leaves_a_restorable_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path().join("current");
     let database = old_profile(&profile, 149);
@@ -242,6 +256,17 @@ fn production_step_preserves_current_settings_and_leaves_a_restorable_backup() {
     assert_eq!(
         fs::read_to_string(restored.join(PROFILE_SETTINGS_FILE)).unwrap(),
         original_toml
+    );
+    let current_only = prepare_owned(&profile, "stable", SCHEMA_VERSION, &[]).unwrap();
+    assert!(current_only.pending.is_none());
+    assert!(
+        prepare_owned(&restored, "stable", SCHEMA_VERSION, &[])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains(&format!(
+                "supported schemas are {SCHEMA_VERSION} through {SCHEMA_VERSION}"
+            ))
     );
 }
 

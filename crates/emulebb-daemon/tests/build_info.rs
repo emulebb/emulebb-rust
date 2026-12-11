@@ -23,7 +23,7 @@ fn build_info_reports_linked_sqlite_without_touching_the_profile() {
 }
 
 #[test]
-fn import_prepare_profile_upgrades_before_audit_without_starting_services() {
+fn import_prepare_profile_upgrades_schema_149_before_audit_without_starting_services() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("destination");
     let daemon = emulebb_daemon::DaemonProfile::load_for_import(profile.clone()).unwrap();

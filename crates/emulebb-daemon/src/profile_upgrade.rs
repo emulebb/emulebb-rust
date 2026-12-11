@@ -152,7 +152,11 @@ fn prepare_owned(
         stable_backup: None,
     });
     let compatibility = Compatibility {
-        stable_schema: state.stable_schema,
+        stable_schema: if channel == "stable" {
+            SCHEMA_VERSION
+        } else {
+            state.stable_schema
+        },
         stable_backup: if channel == "nightly" {
             state.stable_backup.or(Some(id))
         } else {
@@ -274,7 +278,8 @@ fn prepare_files(
     }
     transaction.execute(
         "INSERT INTO profile_compatibility (id, stable_schema, nightly_backup_id) VALUES (1, ?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET nightly_backup_id = excluded.nightly_backup_id",
+         ON CONFLICT(id) DO UPDATE SET stable_schema = excluded.stable_schema,
+                                       nightly_backup_id = excluded.nightly_backup_id",
         (compatibility.stable_schema, compatibility.stable_backup.map(|id| id.to_string())),
     )?;
     transaction.commit()?;

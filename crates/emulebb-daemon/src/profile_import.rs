@@ -869,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn import_load_upgrades_a_supported_destination_before_applying_the_archive() {
+    fn import_load_upgrades_schema_149_before_applying_the_archive() {
         let temp = tempfile::tempdir().unwrap();
         let destination = temp.path().join("destination");
         let profile = DaemonProfile::load_for_import(destination.clone()).unwrap();
