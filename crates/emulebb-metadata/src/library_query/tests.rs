@@ -504,6 +504,51 @@ fn idle_reads_do_not_rebuild_names_or_touch_the_projections() {
 }
 
 #[test]
+fn numeric_pages_defer_name_index_work_until_a_query_needs_it() {
+    let store = fixture();
+    let pending_names = || {
+        store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM temp.session_library_files WHERE name_key IS NULL",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(pending_names(), 4);
+    for sort in [
+        LibraryFileSort::SizeBytes,
+        LibraryFileSort::SessionUploadedBytes,
+    ] {
+        let mut request = LibraryFileQuery {
+            sort,
+            limit: 1,
+            count_total: true,
+            ..query(LibraryFileView::AllKnown)
+        };
+        let first = page(&store, &request);
+        assert_eq!(first.total, Some(4));
+        request.after = Some(first.next_after.unwrap());
+        let second = page(&store, &request);
+        assert_eq!(second.total, Some(4));
+        assert_ne!(ids(&first), ids(&second));
+        assert_eq!(pending_names(), 4);
+    }
+    let matches = page(
+        &store,
+        &LibraryFileQuery {
+            sort: LibraryFileSort::SizeBytes,
+            search: Some("alpha".into()),
+            ..query(LibraryFileView::AllKnown)
+        },
+    );
+    assert_eq!(ids(&matches), [hex::encode(hash(2)), hex::encode(hash(3))]);
+    assert_eq!(pending_names(), 0);
+}
+
+#[test]
 fn exact_reads_include_copyless_hashes_without_warming_other_names_or_passive_claims() {
     let store = fixture();
     let copyless = store.library_file(&hash(1)).unwrap().unwrap();

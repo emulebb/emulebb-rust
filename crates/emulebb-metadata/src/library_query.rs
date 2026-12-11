@@ -416,7 +416,9 @@ impl MetadataStore {
             query.sort.ensure_statistics_index(&tx)?;
         }
         let index_ready = Instant::now();
-        crate::library_projection::refresh_names(&tx)?;
+        if query.sort == LibraryFileSort::DisplayName || search.is_some() {
+            crate::library_projection::refresh_names(&tx)?;
+        }
         let names_ready = Instant::now();
         let (source, mut values) = source_and_filters(query, search.as_deref());
         let total = if query.count_total {
