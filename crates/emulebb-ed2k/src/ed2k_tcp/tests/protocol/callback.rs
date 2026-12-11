@@ -1513,6 +1513,76 @@ async fn firewall_udp_reply_ignores_zero_internal_port_like_stock() {
 }
 
 #[tokio::test]
+async fn firewall_udp_reply_uses_only_the_announced_key() {
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some(test_bind_addr()),
+        node_id: NodeId::from_bytes([0x44; 16]),
+        udp_key: 0x1122_3344,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    dht.set_running(true);
+    dht.set_public_ip_for_udp_keys(Some(test_bind_ip())).await;
+    let cached_peer = SocketAddr::from((test_bind_ip(), 1));
+    let cached_key = emulebb_kad_proto::KadUdpKey::new(0x2233_4455);
+    dht.register_peer_key(cached_peer, cached_key.value());
+    assert_eq!(dht.known_peer_key(cached_peer), Some(cached_key));
+
+    let receiver = emulebb_kad_net::ObfuscationLayer::new(NodeId::ZERO, 0x5566_7788, true);
+    let announced_key = receiver.verify_key_for_ip(test_bind_ip());
+    assert_ne!(announced_key, cached_key.value());
+    let internal = tokio::net::UdpSocket::bind((test_bind_ip(), 0))
+        .await
+        .unwrap();
+    let external = tokio::net::UdpSocket::bind((test_bind_ip(), 0))
+        .await
+        .unwrap();
+    let internal_udp_port = internal.local_addr().unwrap().port();
+    let external_udp_port = external.local_addr().unwrap().port();
+
+    for sender_udp_key in [announced_key, 0] {
+        reply_with_firewall_udp(
+            &dht,
+            IpAddr::V4(test_bind_ip()),
+            FirewallCheckUdpRequest {
+                internal_udp_port,
+                external_udp_port,
+                sender_udp_key,
+            },
+            false,
+        )
+        .await;
+
+        for (socket, udp_port) in [
+            (&internal, internal_udp_port),
+            (&external, external_udp_port),
+        ] {
+            let mut datagram = [0; 64];
+            let (len, from) =
+                tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut datagram))
+                    .await
+                    .expect("missing Kad UDP firewall reply")
+                    .unwrap();
+            let decoded = receiver.decrypt(from, &datagram[..len]);
+            assert_eq!(decoded.was_obfuscated, sender_udp_key != 0);
+            assert_eq!(decoded.receiver_verify_key_valid, sender_udp_key != 0);
+            let KadPacket::FirewallUdp(reply) = KadPacket::decode(&decoded.data).unwrap() else {
+                panic!("unexpected Kad firewall reply");
+            };
+            assert_eq!(
+                reply,
+                FirewallUdp {
+                    error_code: 0,
+                    udp_port,
+                }
+            );
+        }
+        assert_eq!(dht.known_peer_key(cached_peer), Some(cached_key));
+    }
+}
+
+#[tokio::test]
 async fn firewall_udp_reply_marks_an_attached_uploader_as_biased() {
     let mut runtime = ListenerTestRuntime::new(
         "kad-fwcheck-upload-relationship",
