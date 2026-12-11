@@ -238,14 +238,25 @@ fn prepare_files(
     fs::create_dir(&backup)?;
     fs::create_dir(&stage)?;
     let settings_path = profile.join(PROFILE_SETTINGS_FILE);
-    crate::validate_profile_settings_permissions(&settings_path)?;
-    let bootstrap =
-        fs::read_to_string(settings_path).context("could not read profile bootstrap for backup")?;
+    let bootstrap = match fs::symlink_metadata(&settings_path) {
+        Ok(_) => {
+            crate::validate_profile_settings_permissions(&settings_path)?;
+            Some(
+                fs::read_to_string(settings_path)
+                    .context("could not read profile bootstrap for backup")?,
+            )
+        }
+        // Offline settings can initialize SQLite before the first daemon start.
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("could not inspect profile bootstrap"),
+    };
     let backup_db = backup.join(PROFILE_METADATA_FILE);
     let mut backup_connection = Connection::open(&backup_db)?;
     copy_database(source, &mut backup_connection).context("could not back up profile database")?;
     verify_integrity(&backup_connection)?;
-    host_bootstrap::publish(&backup, &bootstrap, host_bootstrap::Publication::Create)?;
+    if let Some(text) = &bootstrap {
+        host_bootstrap::publish(&backup, text, host_bootstrap::Publication::Create)?;
+    }
     OpenOptions::new()
         .write(true)
         .open(&backup_db)?
@@ -258,13 +269,13 @@ fn prepare_files(
     sync_directory(&backup)?;
     target.pragma_update(None, "foreign_keys", "ON")?;
     let transaction = target.transaction()?;
-    let mut table: toml::Table = parse_bootstrap(&bootstrap)?;
+    let mut table: Option<toml::Table> = bootstrap.as_deref().map(parse_bootstrap).transpose()?;
     let mut changed_bootstrap = false;
     for step in steps {
         (step.database)(&transaction)
             .with_context(|| format!("migration from profile schema {} failed", step.from))?;
-        if let Some(update) = step.bootstrap {
-            update(&mut table).context("could not migrate bootstrap settings")?;
+        if let (Some(update), Some(table)) = (step.bootstrap, &mut table) {
+            update(table).context("could not migrate bootstrap settings")?;
             changed_bootstrap = true;
         }
         let updated = transaction.execute(
@@ -284,10 +295,9 @@ fn prepare_files(
     )?;
     transaction.commit()?;
     verify_integrity(&target)?;
-    let bootstrap = if changed_bootstrap {
-        toml::to_string(&table)?
-    } else {
-        bootstrap
+    let bootstrap = match table.filter(|_| changed_bootstrap) {
+        Some(table) => toml::to_string(&table)?,
+        None => bootstrap.unwrap_or_else(|| crate::DEFAULT_BOOTSTRAP_SETTINGS.to_owned()),
     };
     let bootstrap_settings: DaemonBootstrapSettings = parse_bootstrap(&bootstrap)?;
     host_bootstrap::validate(&bootstrap_settings.rest)?;

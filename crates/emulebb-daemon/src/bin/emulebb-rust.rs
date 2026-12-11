@@ -20,7 +20,7 @@ use emulebb_daemon::{PersistenceQualification, run_with_persistence_qualificatio
 struct Cli {
     #[arg(
         long,
-        help = "Profile directory; defaults to the executable directory. Relative paths use the caller's working directory."
+        help = "Profile directory. Startup defaults to the executable directory. Required before settings or import. Relative paths use the caller's working directory."
     )]
     profile: Option<PathBuf>,
     #[command(subcommand)]
@@ -31,7 +31,7 @@ struct Cli {
 enum CliCommand {
     #[command(hide = true)]
     BuildInfo,
-    #[command(about = "Read or prepare one saved application setting while the daemon is stopped")]
+    #[command(about = "Read or edit one saved application setting while the daemon is stopped")]
     Settings {
         #[command(subcommand)]
         operation: SettingsCommand,
@@ -49,7 +49,7 @@ enum ImportCommand {
     PrepareProfile,
     #[command(about = "Import a portable stock eMule or eMuleBB MFC library archive (SQLite)")]
     Profile {
-        #[arg(value_name = "EXPORT")]
+        #[arg(value_name = "EXPORT", help = "Path to the portable SQLite archive")]
         manifest: PathBuf,
         #[arg(
             long,
@@ -61,8 +61,11 @@ enum ImportCommand {
 
 #[derive(Debug, Subcommand)]
 enum SettingsCommand {
+    #[command(about = "Print the resolved value of one saved setting")]
     Get { key: String },
+    #[command(about = "Save one setting from text or a JSON array")]
     Set { key: String, value: String },
+    #[command(about = "Restore the default for one setting")]
     Reset { key: String },
 }
 

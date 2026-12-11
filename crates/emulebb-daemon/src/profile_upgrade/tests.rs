@@ -172,6 +172,37 @@ fn interrupted_nightly_is_replayed_and_stable_requires_its_original_backup() {
 }
 
 #[test]
+fn database_only_profile_upgrades_with_current_bootstrap_defaults() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let source = SCHEMA_VERSION - 1;
+    drop(old_profile(profile, source));
+    let bootstrap = profile.join(PROFILE_SETTINGS_FILE);
+    fs::remove_file(&bootstrap).unwrap();
+
+    let prepared = prepare_owned(profile, "stable", source, &migrations()).unwrap();
+    let backup = backup_directory(profile, prepared.pending.as_ref().unwrap().id);
+    prepared.finish(profile).unwrap();
+
+    let original = connect_read_only(&backup.join(PROFILE_METADATA_FILE)).unwrap();
+    assert_eq!(schema_version(&original).unwrap(), source);
+    assert!(!backup.join(PROFILE_SETTINGS_FILE).exists());
+    assert_eq!(
+        fs::read_to_string(bootstrap).unwrap(),
+        crate::DEFAULT_BOOTSTRAP_SETTINGS
+    );
+    let current = existing_database(profile).unwrap().unwrap();
+    let nickname: String = current
+        .query_row(
+            "SELECT json_extract(overrides_json, '$.network.nickname') FROM app_settings",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(nickname, "Example Client");
+}
+
+#[test]
 fn unsupported_and_failed_upgrade_leave_the_profile_in_its_source_format() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
