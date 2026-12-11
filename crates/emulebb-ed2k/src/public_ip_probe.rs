@@ -168,12 +168,34 @@ async fn http_probe_one(
         .await
         .with_context(|| format!("failed to read HTTP probe response from {host}"))?;
 
-    let text = String::from_utf8_lossy(&response);
-    let body = text
+    parse_http_probe_response(&String::from_utf8_lossy(&response))
+        .with_context(|| format!("invalid HTTP probe response from {host}"))
+}
+
+fn parse_http_probe_response(response: &str) -> Result<Ipv4Addr> {
+    let (head, body) = response
         .split_once("\r\n\r\n")
-        .map(|(_, body)| body)
-        .unwrap_or(&text);
-    first_ipv4_in(body).with_context(|| format!("no IPv4 in HTTP probe response from {host}"))
+        .context("incomplete HTTP response headers")?;
+    let status_line = head.split("\r\n").next().unwrap_or_default();
+    let mut status_fields = status_line.splitn(3, ' ');
+    let version = status_fields.next().unwrap_or_default();
+    let code = status_fields.next().unwrap_or_default();
+    let reason = status_fields.next().context("invalid HTTP status line")?;
+    anyhow::ensure!(
+        matches!(version, "HTTP/1.0" | "HTTP/1.1")
+            && code.len() == 3
+            && code.bytes().all(|byte| byte.is_ascii_digit())
+            && reason
+                .bytes()
+                .all(|byte| byte == b'\t' || byte >= b' ' && byte != 0x7f),
+        "invalid HTTP status line"
+    );
+    let code: u16 = code.parse().context("invalid HTTP status code")?;
+    anyhow::ensure!(
+        (200..300).contains(&code),
+        "HTTP probe returned status {code}"
+    );
+    first_ipv4_in(body).context("no IPv4 in HTTP response body")
 }
 
 /// UDP/STUN egress leg: delegate to the bound + egress-pinned STUN probe.
@@ -225,6 +247,40 @@ fn first_ipv4_in(text: &str) -> Option<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_probe_response_uses_ipv4_from_the_successful_body() {
+        for version in ["HTTP/1.0", "HTTP/1.1"] {
+            let response = format!("{version} 200 OK\r\nX-Other-IP: 1.1.1.1\r\n\r\n8.8.4.4\n");
+            assert_eq!(
+                parse_http_probe_response(&response).unwrap(),
+                Ipv4Addr::new(8, 8, 4, 4)
+            );
+        }
+        let header_only = "HTTP/1.1 200 OK\r\nX-Other-IP: 1.1.1.1\r\n\r\n";
+        assert!(parse_http_probe_response(header_only).is_err());
+    }
+
+    #[test]
+    fn http_probe_response_rejects_non_success_status() {
+        for status in ["302 Found", "404 Not Found", "503 Service Unavailable"] {
+            let response = format!("HTTP/1.1 {status}\r\n\r\n8.8.4.4");
+            assert!(parse_http_probe_response(&response).is_err());
+        }
+    }
+
+    #[test]
+    fn http_probe_response_rejects_malformed_status_and_incomplete_headers() {
+        for response in [
+            "HTTP/1.1 200 OK\r\nX-Incomplete: 8.8.4.4",
+            "HTTP/2 200 OK\r\n\r\n8.8.4.4",
+            "HTTP/1.1 +200 OK\r\n\r\n8.8.4.4",
+            "HTTP/1.1 200\tOK\r\n\r\n8.8.4.4",
+            "8.8.4.4",
+        ] {
+            assert!(parse_http_probe_response(response).is_err(), "{response:?}");
+        }
+    }
 
     #[test]
     fn parses_bare_ipv4_body() {
