@@ -106,7 +106,7 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
-  EMULEBB_BUILD_TESTS_REF: 53247e9638cd91ac3badc8bea3be5a2b71845fb7
+  EMULEBB_BUILD_TESTS_REF: b0fb95e7f48fc0916e73a04df77d47c7bd21955d
   EMULEBB_TOOLING_REF: 6079d84ec5298f16f4c97ee1f56a214427b10637
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
@@ -545,7 +545,7 @@ jobs:
       - name: Install pinned Windows profile import test dependency
         if: &stable-windows-import ${{ needs.prepare.outputs.channel == 'stable' && matrix.slug == 'windows-x64' }}
         run: python -m pip install pytest==9.1.1
-      - name: Verify stock and MFC upgrade imports with the same Windows ZIP
+      - name: Verify stock and MFC profile imports with the same Windows ZIP
         if: *stable-windows-import
         working-directory: .ci/emulebb-build-tests
         env:
@@ -555,7 +555,7 @@ jobs:
         run: >-
           python -B -m pytest -p no:cacheprovider -m native
           --basetemp "${{ runner.temp }}/emulebb-rust-out/profile-import"
-          tests/python/test_profile_import_job.py::test_operator_import_upgrades_existing_profile_and_reuses_shareddir_hashes
+          tests/python/test_profile_import_job.py::test_operator_import_reuses_shareddir_hashes_with_existing_profile
       - name: Retain package lifecycle evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1795,7 +1795,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
       builder_sha: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
-      harness_sha: 53247e9638cd91ac3badc8bea3be5a2b71845fb7
+      harness_sha: b0fb95e7f48fc0916e73a04df77d47c7bd21955d
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -1815,7 +1815,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
       builder_sha: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
-      harness_sha: 53247e9638cd91ac3badc8bea3be5a2b71845fb7
+      harness_sha: b0fb95e7f48fc0916e73a04df77d47c7bd21955d
       iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ inputs.loongarch_media_run_id }}

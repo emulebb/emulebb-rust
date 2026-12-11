@@ -30,7 +30,7 @@ class TestPlatformGraph(unittest.TestCase):
         smoke = jobs("release.yml")["native-package-smoke"]
         steps = {step["name"]: step for step in smoke["steps"]}
         install = steps["Install pinned Windows profile import test dependency"]
-        proof = steps["Verify stock and MFC upgrade imports with the same Windows ZIP"]
+        proof = steps["Verify stock and MFC profile imports with the same Windows ZIP"]
         guard = "${{ needs.prepare.outputs.channel == 'stable' && matrix.slug == 'windows-x64' }}"
         self.assertEqual(install["if"], guard)
         self.assertEqual(proof["if"], guard)
@@ -40,7 +40,7 @@ class TestPlatformGraph(unittest.TestCase):
             "${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/"
             "emulebb-rust-v${{ env.RELEASE_VERSION }}-windows-x64.zip",
         )
-        self.assertIn("test_operator_import_upgrades_existing_profile_and_reuses_shareddir_hashes", proof["run"])
+        self.assertIn("test_operator_import_reuses_shareddir_hashes_with_existing_profile", proof["run"])
         self.assertNotIn("continue-on-error", proof)
         self.assertLess(smoke["steps"].index(proof), smoke["steps"].index(steps["Retain package lifecycle evidence"]))
 
