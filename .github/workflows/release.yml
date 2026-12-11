@@ -2183,7 +2183,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     concurrency:
-      group: rust-native-release-${{ needs.prepare.outputs.release_version }}
+      group: rust-native-release-${{ needs.prepare.outputs.channel == 'stable' && 'stable' || needs.prepare.outputs.release_version }}
       cancel-in-progress: false
     permissions:
       contents: write

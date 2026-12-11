@@ -863,11 +863,11 @@ def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path)
     if channel not in ("beta", "nightly", "stable"):
         raise RuntimeError("release assets require a verified publishing channel")
     tag = "rust-v" + args.release_version
-    releases = [row for row in gh_rows(f"repos/{args.repository}/releases?per_page=100")
-                if row.get("tag_name") == tag]
-    if len(releases) > 1:
+    releases = gh_rows(f"repos/{args.repository}/releases?per_page=100")
+    matching = [row for row in releases if row.get("tag_name") == tag]
+    if len(matching) > 1:
         raise RuntimeError("GitHub returned more than one release for the candidate tag")
-    release = releases[0] if releases else None
+    release = matching[0] if matching else None
     assets = []
     if release is not None:
         identifier = release.get("id")
@@ -891,8 +891,26 @@ def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path)
                 if identifier is not None and len(assets) == len(expected):
                     stream.write(f"complete_draft_id={identifier}\n")
             else:
-                stream.write(f"verified_release_id={identifier}\nmake_latest={str(channel == 'stable').lower()}\n")
+                make_latest = channel == "stable" and stable_release_is_newest(args.release_version, releases)
+                stream.write(f"verified_release_id={identifier}\nmake_latest={str(make_latest).lower()}\n")
     print(json.dumps({"phase": args.phase, "releaseId": identifier, "verifiedAssets": len(assets)}, sort_keys=True))
+
+
+def stable_release_is_newest(version: str, releases: list[dict]) -> bool:
+    """Keep the default download on the highest published numbered Rust release."""
+    if STABLE_VERSION_RE.fullmatch(version) is None:
+        raise RuntimeError("Latest selection requires a numbered stable release")
+    candidate = tuple(int(part) for part in version.split("."))
+    for release in releases:
+        if release.get("draft") is not False or release.get("prerelease") is not False:
+            continue
+        tag = release.get("tag_name")
+        if not isinstance(tag, str) or not tag.startswith("rust-v"):
+            continue
+        published = tag.removeprefix("rust-v")
+        if STABLE_VERSION_RE.fullmatch(published) and tuple(int(part) for part in published.split(".")) > candidate:
+            return False
+    return True
 
 
 def build_parser() -> argparse.ArgumentParser:

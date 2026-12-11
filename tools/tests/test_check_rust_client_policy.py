@@ -720,6 +720,17 @@ class TestReleaseImagePromotion(unittest.TestCase):
         self.assertTrue(any("draft-first" in error for error in errors))
         self.assertTrue(any("write-once" in error for error in errors))
 
+    def test_rejects_concurrent_latest_selection_by_numbered_releases(self) -> None:
+        workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        workflow = workflow.replace(
+            "group: rust-native-release-${{ needs.prepare.outputs.channel == 'stable' && 'stable' "
+            "|| needs.prepare.outputs.release_version }}",
+            "group: rust-native-release-${{ needs.prepare.outputs.release_version }}",
+        )
+
+        errors = CHECKER.check_release_image_promotion(workflow)
+        self.assertTrue(any("serialization of stable Latest updates" in error for error in errors))
+
     def test_rejects_advancing_channel_before_release(self) -> None:
         workflow = (CHECKER.ROOT / ".github" / "workflows" / "release.yml").read_text(
             encoding="utf-8"

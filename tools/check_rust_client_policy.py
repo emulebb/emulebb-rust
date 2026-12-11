@@ -1503,6 +1503,8 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
         },
         "publish-native": {
             "needs: [prepare, assemble-candidate, publish-image]": "candidate-and-image-before-release ordering",
+            "group: rust-native-release-${{ needs.prepare.outputs.channel == 'stable' && 'stable' || needs.prepare.outputs.release_version }}":
+                "serialization of stable Latest updates",
             "VERIFIED_CANDIDATE_SHA: ${{ needs.publish-image.outputs.candidate_sha256 }}": "image-publisher candidate binding",
             "needs.prepare.outputs.publish == 'true'": "validated publication intent",
             "release_publish.py release-assets": "verified draft asset preflight",
@@ -1516,7 +1518,7 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
             "prerelease: ${{ steps.draft-preflight.outputs.prerelease == 'true' }}": "verified candidate release channel",
             "overwrite_files: false": "write-once release assets",
             "RELEASE_ID: ${{ steps.verified-draft.outputs.verified_release_id }}": "uploaded-byte verified release ID",
-            "MAKE_LATEST: ${{ steps.verified-draft.outputs.make_latest }}": "stable-only Latest selection",
+            "MAKE_LATEST: ${{ steps.verified-draft.outputs.make_latest }}": "verified Latest selection",
             "gh api --method PATCH": "explicit release finalization",
             "-F draft=false": "draft finalization after asset upload",
             '-f "make_latest=$MAKE_LATEST"': "Latest selection in the verified finalization request",
