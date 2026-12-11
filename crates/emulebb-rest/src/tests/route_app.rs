@@ -61,6 +61,27 @@ fn saved_settings_row(connection: &rusqlite::Connection) -> (i64, String) {
         .unwrap()
 }
 
+fn large_settings_storage(wire_bytes_per_path: usize) -> Value {
+    #[cfg(windows)]
+    let segment = "界界\\";
+    #[cfg(unix)]
+    let segment = "x\\/";
+    let segment_wire_bytes = serde_json::to_string(segment).unwrap().len() - 2;
+    let path = |leaf| {
+        std::path::PathBuf::from(segment.repeat(wire_bytes_per_path / segment_wire_bytes))
+            .join(leaf)
+    };
+    let incoming = path("incoming");
+    let temp = path("temp");
+    emulebb_metadata::validate_settings_storage_paths(
+        std::path::Path::new("profile"),
+        &incoming,
+        &temp,
+    )
+    .unwrap();
+    json!({"incomingDirectory": incoming, "tempDirectory": temp})
+}
+
 #[tokio::test]
 async fn settings_get_captures_complete_saved_effective_and_application_state() {
     let (app, core, _, sql) = atomic_settings_router();
@@ -97,7 +118,7 @@ async fn settings_response_frames_hold_profile_capacity_until_final_drop() {
     let (status, written) = atomic_settings_response(
         &app,
         "PATCH",
-        json!({"expectedRevision":"1","set":{"storage":{"incomingDirectory":"x".repeat(120_000)}}}),
+        json!({"expectedRevision":"1","set":{"storage":large_settings_storage(60_000)}}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{written}");
@@ -157,7 +178,7 @@ async fn settings_patch_reserves_wire_capacity_before_commit() {
     let (status, _) = atomic_settings_response(
         &app,
         "PATCH",
-        json!({"expectedRevision":"1","set":{"storage":{"incomingDirectory":"x".repeat(120_000)}}}),
+        json!({"expectedRevision":"1","set":{"storage":large_settings_storage(60_000)}}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -571,19 +592,71 @@ async fn restart_directory_settings_save_without_probing_or_creating_target_path
 }
 
 #[tokio::test]
-async fn oversized_saved_candidate_returns_http_413_before_any_sql_write() {
+async fn settings_oversized_saved_candidate_returns_http_413_before_any_sql_write() {
     let (app, core, _, sql) = atomic_settings_router();
     let before = saved_settings_row(&sql);
     let effective = core.effective_settings().await.unwrap();
-    let body = json!({"expectedRevision":"1","set":{"storage":{
-        "incomingDirectory":"a".repeat(70000),"tempDirectory":"b".repeat(70000)
-    }}});
+    let body = json!({"expectedRevision":"1","set":{"storage":large_settings_storage(70_000)}});
     assert!(body.to_string().len() < emulebb_settings::product::MAX_PATCH_BYTES);
     let (status, error) = atomic_settings_response(&app, "PATCH", body).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{error}");
     assert_eq!(error["error"]["code"], "PAYLOAD_TOO_LARGE");
     assert_eq!(saved_settings_row(&sql), before);
     assert_eq!(core.effective_settings().await.unwrap(), effective);
+}
+
+#[tokio::test]
+async fn settings_storage_path_bounds_use_the_resolved_profile_and_preserve_the_revision() {
+    use emulebb_metadata::NativePath;
+
+    let (app, _, database, sql) = atomic_settings_router();
+    let relative = "media-e\u{301}";
+    let (status, saved) = atomic_settings_response(
+        &app,
+        "PATCH",
+        json!({"expectedRevision":"1","set":{"storage":{"tempDirectory":relative}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        saved["data"]["saved"]["storage"]["tempDirectory"]["value"],
+        relative
+    );
+    let before = saved_settings_row(&sql);
+    assert_eq!(before.0, 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&before.1).unwrap()["storage"]["tempDirectory"],
+        relative
+    );
+
+    let native_unit_width = if cfg!(windows) { 2 } else { 1 };
+    let path = format!(
+        "{}xx",
+        "d/".repeat(NativePath::STORAGE_BYTE_LIMIT / native_unit_width / 2 - 1)
+    );
+    assert!(NativePath::fits_storage_byte_limit(std::path::Path::new(
+        &path
+    )));
+    assert!(!NativePath::fits_storage_byte_limit(
+        &database.parent().unwrap().join(&path)
+    ));
+    let patch = |revision: &str, key: &str| json!({"expectedRevision":revision,"set":{"storage":{(key):path}}});
+    let (status, stale) =
+        atomic_settings_response(&app, "PATCH", patch("1", "incomingDirectory")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stale["error"]["code"], "SETTINGS_CONFLICT");
+    assert_eq!(stale["error"]["details"]["actualRevision"], "2");
+
+    for key in ["incomingDirectory", "tempDirectory"] {
+        let (status, invalid) = atomic_settings_response(&app, "PATCH", patch("2", key)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid["error"]["code"], "INVALID_ARGUMENT");
+        let issues = invalid["error"]["details"]["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0]["key"], format!("storage.{key}"));
+        assert_eq!(issues[0]["code"], "invalid-value");
+        assert_eq!(saved_settings_row(&sql), before);
+    }
 }
 
 #[tokio::test]

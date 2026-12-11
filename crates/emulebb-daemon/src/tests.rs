@@ -11,6 +11,84 @@ fn metadata_store(profile: &DaemonProfile) -> MetadataStore {
 }
 
 #[test]
+fn settings_storage_path_bounds_apply_to_offline_edits_and_startup_load() {
+    use emulebb_settings::product::SettingsError;
+
+    let directory = tempfile::tempdir().unwrap();
+    let profile = DaemonProfile::load(Some(directory.path().to_path_buf())).unwrap();
+    let database = profile.metadata_path();
+    let profile_dir = profile.profile_io_dir().to_path_buf();
+    let store = metadata_store(&profile);
+    let before = store.load_app_settings().unwrap();
+    drop(store);
+    drop(profile);
+
+    let native_unit_width = if cfg!(windows) { 2 } else { 1 };
+    let relative = format!(
+        "{}xx",
+        "d/".repeat(NativePath::STORAGE_BYTE_LIMIT / native_unit_width / 2 - 1)
+    );
+    let error = run_offline_settings(
+        profile_dir.clone(),
+        OfflineSettingsOperation::Set {
+            key: "storage.tempDirectory".to_owned(),
+            value: relative.clone(),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<SettingsError>(),
+        Some(SettingsError::Validation(issues))
+            if issues.len() == 1 && issues[0].key.as_str() == "storage.tempDirectory"
+    ));
+    let store = MetadataStore::open(&database).unwrap();
+    assert_eq!(store.load_app_settings().unwrap(), before);
+    drop(store);
+
+    // A profile moved under a longer prefix must fail before startup uses its
+    // storage paths. Inject the equivalent saved lexical value directly.
+    let database = rusqlite::Connection::open(database).unwrap();
+    let document = serde_json::json!({"storage":{"incomingDirectory":relative}}).to_string();
+    database
+        .execute(
+            "UPDATE app_settings SET overrides_json=?1 WHERE id=1",
+            [document],
+        )
+        .unwrap();
+    drop(database);
+    let error = DaemonProfile::load(Some(profile_dir)).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<SettingsError>(),
+        Some(SettingsError::Validation(issues))
+            if issues.len() == 1 && issues[0].key.as_str() == "storage.incomingDirectory"
+    ));
+}
+
+#[test]
+fn settings_storage_path_bounds_precede_hosted_storage_creation() {
+    use emulebb_settings::product::SettingsError;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let incoming = root.join("incoming");
+    let shared = root.join("shared");
+    let native_unit_width = if cfg!(windows) { 2 } else { 1 };
+    let temp = root.join("d/".repeat(NativePath::STORAGE_BYTE_LIMIT / native_unit_width / 2));
+    let error = DaemonProfile::load_hosted(
+        root.join("profile"),
+        host_storage(incoming.clone(), temp, shared.clone()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<SettingsError>(),
+        Some(SettingsError::Validation(issues))
+            if issues.len() == 1 && issues[0].key.as_str() == "storage.tempDirectory"
+    ));
+    assert!(!incoming.exists());
+    assert!(!shared.exists());
+}
+
+#[test]
 fn build_identity_is_well_formed() {
     assert!(!BUILD_VERSION.is_empty());
     assert!(matches!(
@@ -231,10 +309,13 @@ fn write_private_settings(path: &std::path::Path, contents: &str) {
 
 fn edit_settings(metadata: &MetadataStore, values: serde_json::Value) {
     metadata
-        .edit_app_settings(&emulebb_settings::product::SettingsEdit {
-            set: serde_json::from_value(values).unwrap(),
-            ..Default::default()
-        })
+        .edit_app_settings(
+            &emulebb_settings::product::SettingsEdit {
+                set: serde_json::from_value(values).unwrap(),
+                ..Default::default()
+            },
+            Path::new("."),
+        )
         .unwrap();
 }
 

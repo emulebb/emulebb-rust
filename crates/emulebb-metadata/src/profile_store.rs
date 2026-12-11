@@ -51,6 +51,11 @@ pub(crate) fn seed_host_storage_defaults(
             && storage.shared_dir.is_absolute(),
         "host folders must be absolute"
     );
+    crate::validate_settings_storage_paths(
+        Path::new(""),
+        &storage.incoming_dir,
+        &storage.temp_dir,
+    )?;
     let now = unix_s();
     let path_id = upsert_local_path(tx, &storage.shared_dir)?;
     tx.execute(

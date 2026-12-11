@@ -19,7 +19,10 @@ use emulebb_ed2k::{
 };
 use emulebb_index::{FileIndex, KadLocalStoreConfig, SnoopQueueConfig};
 pub use emulebb_metadata::InitialProfileStorage;
-use emulebb_metadata::{MetadataLocalIdentity, MetadataStore, SCHEMA_VERSION};
+use emulebb_metadata::{
+    MetadataLocalIdentity, MetadataStore, NativePath, SCHEMA_VERSION,
+    validate_settings_storage_paths,
+};
 use emulebb_rest::{RestServerSettings, router_with_shutdown};
 use emulebb_settings::product::{SecurityIpFilterValues, SettingsValues};
 use serde::{Deserialize, Serialize};
@@ -189,29 +192,37 @@ impl DaemonProfile {
             })?;
         let metadata_path = profile_lease.directory().join(PROFILE_METADATA_FILE);
         let opened = match host_folders {
-            Some(storage) => MetadataStore::open_with_profile_lease_and_storage(
-                metadata_path,
-                profile_lease.guard(),
-                move || {
-                    for path in [
-                        &storage.incoming_dir,
-                        &storage.temp_dir,
-                        &storage.shared_dir,
-                    ] {
-                        anyhow::ensure!(path.is_absolute(), "host folders must be absolute");
-                        fs::create_dir_all(path)?;
-                    }
-                    let canonical = |path: &Path| -> Result<PathBuf> {
-                        let resolved = path.canonicalize()?;
-                        Ok(emulebb_ed2k::long_path::normal_path(&resolved).into_owned())
-                    };
-                    Ok(InitialProfileStorage {
-                        incoming_dir: canonical(&storage.incoming_dir)?,
-                        temp_dir: canonical(&storage.temp_dir)?,
-                        shared_dir: canonical(&storage.shared_dir)?,
-                    })
-                },
-            ),
+            Some(storage) => {
+                let storage_profile = profile_lease.directory().to_path_buf();
+                MetadataStore::open_with_profile_lease_and_storage(
+                    metadata_path,
+                    profile_lease.guard(),
+                    move || {
+                        validate_settings_storage_paths(
+                            &storage_profile,
+                            &storage.incoming_dir,
+                            &storage.temp_dir,
+                        )?;
+                        for path in [
+                            &storage.incoming_dir,
+                            &storage.temp_dir,
+                            &storage.shared_dir,
+                        ] {
+                            anyhow::ensure!(path.is_absolute(), "host folders must be absolute");
+                            fs::create_dir_all(path)?;
+                        }
+                        let canonical = |path: &Path| -> Result<PathBuf> {
+                            let resolved = path.canonicalize()?;
+                            Ok(emulebb_ed2k::long_path::normal_path(&resolved).into_owned())
+                        };
+                        Ok(InitialProfileStorage {
+                            incoming_dir: canonical(&storage.incoming_dir)?,
+                            temp_dir: canonical(&storage.temp_dir)?,
+                            shared_dir: canonical(&storage.shared_dir)?,
+                        })
+                    },
+                )
+            }
             None => MetadataStore::open_with_profile_lease(metadata_path, profile_lease.guard()),
         };
         let metadata = opened.with_context(|| {
@@ -221,6 +232,11 @@ impl DaemonProfile {
             )
         })?;
         let settings = load_settings(&metadata)?;
+        validate_settings_storage_paths(
+            profile_lease.directory(),
+            &settings.incoming_dir,
+            &settings.temp_dir,
+        )?;
         let profile = Self {
             profile_dir,
             temp_dir: settings.temp_dir,
@@ -271,11 +287,7 @@ impl DaemonProfile {
     }
 
     fn product_path(&self, path: &Path) -> PathBuf {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.profile_io_dir().join(path)
-        }
+        NativePath::resolve_profile_relative(self.profile_io_dir(), path)
     }
     pub fn transfer_root(&self) -> PathBuf {
         self.product_path(&self.temp_dir)

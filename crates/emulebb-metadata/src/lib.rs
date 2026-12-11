@@ -7,6 +7,7 @@ mod aich_recovery_store;
 mod app_settings_store;
 pub use app_settings_store::{
     MetadataAppSettings, MetadataSettingsWriteError, PreparedAppSettings,
+    validate_settings_storage_paths,
 };
 mod content_identity;
 mod content_observation_model;

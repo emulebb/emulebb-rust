@@ -2,6 +2,10 @@ use super::*;
 use crate::MetadataStore;
 use emulebb_settings::product::{PartialValue, SettingsError, SettingsRevisionError, ValueMode};
 
+fn test_profile() -> &'static Path {
+    Path::new("profile")
+}
+
 fn nickname(value: &str) -> SettingsEdit {
     let mut edit = SettingsEdit::default();
     edit.set.network.nickname = PartialValue::Set(value.into());
@@ -47,7 +51,9 @@ fn sqlite_and_typed_settings_share_the_document_byte_limit() {
     use emulebb_settings::product::MAX_SAVED_BYTES;
 
     let store = MetadataStore::in_memory().unwrap();
-    let expected = store.edit_app_settings(&nickname("界")).unwrap();
+    let expected = store
+        .edit_app_settings(&nickname("界"), test_profile())
+        .unwrap();
     let (revision, mut document) = raw(&store);
     // JSON whitespace exercises the document bound without changing settings.
     document.push_str(&" ".repeat(MAX_SAVED_BYTES - document.len()));
@@ -108,7 +114,7 @@ fn explicit_reset_can_restore_validity_after_default_resolution() {
         ],
         ..SettingsEdit::default()
     };
-    let fixed = store.edit_app_settings(&edit).unwrap();
+    let fixed = store.edit_app_settings(&edit, test_profile()).unwrap();
     assert_eq!(fixed.revision.get(), 2);
     assert!(!fixed.saved.network.hostname_lookup.enabled.value);
     assert!(
@@ -129,20 +135,28 @@ fn explicit_unchanged_writes_advance_and_stale_cas_changes_nothing() {
         .compare_and_set_app_settings(
             SettingsRevision::INITIAL,
             &nickname(emulebb_settings::product::DEFAULT_NICKNAME),
+            test_profile(),
         )
         .unwrap();
     assert_eq!(first.revision.get(), 2);
     assert_eq!(first.saved.network.nickname.mode, ValueMode::Default);
     let before = raw(&store);
     let error = store
-        .compare_and_set_app_settings(SettingsRevision::INITIAL, &nickname("Sample"))
+        .compare_and_set_app_settings(
+            SettingsRevision::INITIAL,
+            &nickname("Sample"),
+            test_profile(),
+        )
         .unwrap_err();
     assert!(
         matches!(error.downcast_ref::<MetadataSettingsWriteError>(),Some(MetadataSettingsWriteError::Conflict {actual}) if actual==&first.revision)
     );
     assert_eq!(raw(&store), before);
     let second = store
-        .edit_app_settings(&nickname(emulebb_settings::product::DEFAULT_NICKNAME))
+        .edit_app_settings(
+            &nickname(emulebb_settings::product::DEFAULT_NICKNAME),
+            test_profile(),
+        )
         .unwrap();
     assert_eq!(second.revision.get(), 3);
     assert_eq!(second.saved, first.saved);
@@ -156,17 +170,28 @@ fn candidate_failure_and_escaped_size_failure_happen_before_any_sql_write() {
     store.connection().unwrap().execute_batch("CREATE TRIGGER synthetic_settings_write BEFORE UPDATE ON app_settings BEGIN SELECT RAISE(ABORT,'write must not run'); END").unwrap();
     let mut invalid = nickname("Sample");
     invalid.set.network.hostname_lookup.enabled = PartialValue::Set(true);
-    let error = store.edit_app_settings(&invalid).unwrap_err();
+    let error = store
+        .edit_app_settings(&invalid, test_profile())
+        .unwrap_err();
     assert!(matches!(
         error.downcast_ref::<SettingsError>(),
         Some(SettingsError::Validation(_))
     ));
     let mut large = SettingsEdit::default();
-    // Use valid relative path syntax on Windows. The unescaped bytes fit but
-    // the backslash escaping pushes the saved JSON past its size limit.
-    let path = format!("{}leaf", "x\\".repeat(44_000));
-    large.set.storage.incoming_directory = PartialValue::Set(std::path::PathBuf::from(path));
-    let error = store.edit_app_settings(&large).unwrap_err();
+    // Each path fits the native limit. Together their JSON exceeds 128 KiB.
+    #[cfg(windows)]
+    let segment = "界界\\";
+    #[cfg(unix)]
+    let segment = "x\\/";
+    let segment_wire_bytes = serde_json::to_string(segment).unwrap().len() - 2;
+    let path =
+        |leaf| std::path::PathBuf::from(segment.repeat(70_000 / segment_wire_bytes)).join(leaf);
+    let incoming = path("incoming");
+    let temp = path("temp");
+    validate_settings_storage_paths(test_profile(), &incoming, &temp).unwrap();
+    large.set.storage.incoming_directory = PartialValue::Set(incoming);
+    large.set.storage.temp_directory = PartialValue::Set(temp);
+    let error = store.edit_app_settings(&large, test_profile()).unwrap_err();
     assert_eq!(
         error.downcast_ref::<SettingsError>(),
         Some(&SettingsError::DocumentTooLarge)
@@ -180,7 +205,9 @@ fn failed_update_rolls_back_document_and_revision_then_manual_retry_commits_once
     let (path, store) = file_fixture();
     let before = raw(&store);
     store.connection().unwrap().execute_batch("CREATE TRIGGER synthetic_settings_failure BEFORE UPDATE ON app_settings BEGIN SELECT RAISE(ABORT,'synthetic update failure'); END").unwrap();
-    let error = store.edit_app_settings(&nickname("Sample")).unwrap_err();
+    let error = store
+        .edit_app_settings(&nickname("Sample"), test_profile())
+        .unwrap_err();
     assert!(error.downcast_ref::<MetadataSettingsWriteError>().is_none());
     assert_eq!(raw(&store), before);
     store
@@ -189,7 +216,11 @@ fn failed_update_rolls_back_document_and_revision_then_manual_retry_commits_once
         .execute_batch("DROP TRIGGER synthetic_settings_failure")
         .unwrap();
     let committed = store
-        .compare_and_set_app_settings(SettingsRevision::INITIAL, &nickname("Sample"))
+        .compare_and_set_app_settings(
+            SettingsRevision::INITIAL,
+            &nickname("Sample"),
+            test_profile(),
+        )
         .unwrap();
     assert_eq!(committed.revision.get(), 2);
     assert_eq!(committed.saved.network.nickname.mode, ValueMode::Custom);
@@ -210,7 +241,9 @@ fn commit_failure_is_typed_uncertainty_without_a_successful_receipt() {
     store.connection().unwrap().execute_batch("CREATE TABLE synthetic_parent(id INTEGER PRIMARY KEY);
         CREATE TABLE synthetic_child(id INTEGER REFERENCES synthetic_parent(id) DEFERRABLE INITIALLY DEFERRED);
         CREATE TRIGGER synthetic_commit_failure AFTER UPDATE ON app_settings BEGIN INSERT INTO synthetic_child VALUES(1); END;").unwrap();
-    let error = store.edit_app_settings(&nickname("Sample")).unwrap_err();
+    let error = store
+        .edit_app_settings(&nickname("Sample"), test_profile())
+        .unwrap_err();
     assert!(matches!(
         error.downcast_ref::<MetadataSettingsWriteError>(),
         Some(MetadataSettingsWriteError::CommitUncertain(_))
@@ -228,7 +261,7 @@ fn commit_failure_is_typed_uncertainty_without_a_successful_receipt() {
     store.connection().unwrap().execute_batch("DROP TRIGGER synthetic_commit_failure; DROP TABLE synthetic_child; DROP TABLE synthetic_parent;").unwrap();
     assert_eq!(
         store
-            .edit_app_settings(&nickname("Sample"))
+            .edit_app_settings(&nickname("Sample"), test_profile())
             .unwrap()
             .revision
             .get(),
@@ -274,7 +307,7 @@ fn overrides_and_library_survive_reopen_and_preserve_custom_values_matching_defa
 
     let mut edit = SettingsEdit::default();
     edit.set.storage.temp_directory = PartialValue::Set("sample-temp".into());
-    let committed = store.edit_app_settings(&edit).unwrap();
+    let committed = store.edit_app_settings(&edit, test_profile()).unwrap();
     let stored = raw(&store);
     let persisted: serde_json::Value = serde_json::from_str(&stored.1).unwrap();
     assert_eq!(
@@ -292,7 +325,7 @@ fn overrides_and_library_survive_reopen_and_preserve_custom_values_matching_defa
     assert_eq!(raw(&reopened), stored);
     assert_eq!(reopened.table_count("library_files").unwrap(), 1);
     let edited = reopened
-        .edit_app_settings(&nickname(default_nickname))
+        .edit_app_settings(&nickname(default_nickname), test_profile())
         .unwrap();
     assert_eq!(edited.saved.network.nickname.mode, ValueMode::Default);
     let persisted: serde_json::Value = serde_json::from_str(&raw(&reopened).1).unwrap();
@@ -312,13 +345,15 @@ fn revision_exhaustion_and_empty_edits_never_change_the_row() {
         .execute("UPDATE app_settings SET revision=?1", [i64::MAX])
         .unwrap();
     let before = raw(&store);
-    let error = store.edit_app_settings(&nickname("Sample")).unwrap_err();
+    let error = store
+        .edit_app_settings(&nickname("Sample"), test_profile())
+        .unwrap_err();
     assert_eq!(
         error.downcast_ref::<SettingsRevisionError>(),
         Some(&SettingsRevisionError::Exhausted)
     );
     let error = store
-        .edit_app_settings(&SettingsEdit::default())
+        .edit_app_settings(&SettingsEdit::default(), test_profile())
         .unwrap_err();
     assert_eq!(
         error.downcast_ref::<SettingsError>(),
@@ -337,8 +372,11 @@ fn concurrent_independent_connections_commit_only_one_candidate_for_one_revision
         .map(|(store, value)| {
             let barrier = std::sync::Arc::clone(&barrier);
             std::thread::spawn(move || {
-                let prepared =
-                    store.prepare_app_settings(SettingsRevision::INITIAL, &nickname(value));
+                let prepared = store.prepare_app_settings(
+                    SettingsRevision::INITIAL,
+                    &nickname(value),
+                    test_profile(),
+                );
                 barrier.wait();
                 prepared.and_then(|prepared| store.commit_app_settings(&prepared))
             })
@@ -370,7 +408,11 @@ fn prepared_edit_commits_exact_bytes_only_to_its_source_store() {
     let other = MetadataStore::in_memory().unwrap();
     let before = raw(&source);
     let prepared = source
-        .prepare_app_settings(SettingsRevision::INITIAL, &nickname("Sample"))
+        .prepare_app_settings(
+            SettingsRevision::INITIAL,
+            &nickname("Sample"),
+            test_profile(),
+        )
         .unwrap();
     assert_eq!(raw(&source), before);
     assert!(other.commit_app_settings(&prepared).is_err());
