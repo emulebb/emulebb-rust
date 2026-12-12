@@ -149,6 +149,11 @@ jobs:
       release_version: ${{ steps.identity.outputs.version }}
       channel: ${{ steps.identity.outputs.channel }}
       publish: ${{ steps.identity.outputs.publish }}
+      branch_diagnostic: >-
+        ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name != 'main' &&
+            steps.identity.outputs.channel == 'candidate' && steps.identity.outputs.publish == 'false' &&
+            steps.profile.outputs.platform_profile == 'windows-linux' &&
+            (inputs.windows_profile_upgrade || inputs.linux_profile_upgrade || inputs.native_nas_packages) }}
       android: ${{ steps.identity.outputs.android }}
       distributions: ${{ steps.identity.outputs.distributions }}
       port_mode: ${{ steps.ports.outputs.mode }}
@@ -423,7 +428,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_CANDIDATE: ${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal) && github.event_name == 'workflow_dispatch' && needs.prepare.outputs.publish == 'false' && github.ref_type == 'branch' && github.ref_name != 'main' }}
-        run: python tools/nightly_release.py verify-source --sha "${{ needs.prepare.outputs.source_sha }}" --platform-profile "${{ needs.prepare.outputs.platform_profile }}" --allow-pr-platform-checks "$PR_CANDIDATE"
+          BRANCH_DIAGNOSTIC: ${{ needs.prepare.outputs.branch_diagnostic }}
+        run: >-
+          python tools/nightly_release.py verify-source --sha "${{ needs.prepare.outputs.source_sha }}"
+          --platform-profile "${{ needs.prepare.outputs.platform_profile }}" --allow-pr-platform-checks "$PR_CANDIDATE"
+          --branch-diagnostic "$BRANCH_DIAGNOSTIC"
 
   native-package:
     name: ${{ matrix.os }}-${{ matrix.arch }} package
@@ -1722,6 +1731,7 @@ jobs:
     name: Assemble verified application, native and container candidate
     if: >-
       ${{ !cancelled() && !inputs.android_api28_candidate && needs.prepare.result == 'success' &&
+          needs.prepare.outputs.branch_diagnostic != 'true' &&
           needs.native-package-smoke.result == 'success' &&
           needs.musl-package.result == 'success' &&
           (needs.prepare.outputs.channel != 'stable' || needs.native-nas-package.result == 'success') &&

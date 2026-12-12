@@ -1807,6 +1807,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     if assemble.get("needs") != expected_needs:
         errors.append("Candidate assembly must retain every native/image/Android prerequisite")
     expected_condition = """${{ !cancelled() && !inputs.android_api28_candidate && needs.prepare.result == 'success' &&
+        needs.prepare.outputs.branch_diagnostic != 'true' &&
         needs.native-package-smoke.result == 'success' && needs.musl-package.result == 'success' &&
         (needs.prepare.outputs.channel != 'stable' || needs.native-nas-package.result == 'success') &&
         needs.image-native-validation.result == 'success' &&
@@ -1819,7 +1820,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         (needs.android-apk-qualification.result == 'success' ||
          (needs.prepare.outputs.android == 'false' && needs.android-apk-qualification.result == 'skipped')) }}"""
     if " ".join(assemble.get("if", "").split()) != " ".join(expected_condition.split()):
-        errors.append("Candidate assembly must require Android success when the validated inventory includes Android")
+        errors.append("Candidate assembly must require its release proofs and exclude branch diagnostics")
     downloads = [step for step in assemble.get("steps", [])
                  if step.get("with", {}).get("pattern") == "emulebb-rust-android-developer-payload-*"]
     if len(downloads) != 1 or downloads[0].get("if") != android_required:

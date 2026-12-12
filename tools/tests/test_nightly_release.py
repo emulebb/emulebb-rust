@@ -169,7 +169,7 @@ class TestScheduledWorkflowSource(unittest.TestCase):
         self.assertEqual(values["should_build"], "true")
         self.assertEqual(values["skip_reason"], "")
         verify.assert_called_once_with(
-            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, deadline=mock.ANY,
+            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, branch_diagnostic=False, deadline=mock.ANY,
         )
         version.assert_called_once_with("a" * 40)
 
@@ -187,7 +187,7 @@ class TestScheduledWorkflowSource(unittest.TestCase):
         self.assertEqual(values["should_build"], "false")
         self.assertEqual(values["skip_reason"], reason)
         verify.assert_called_once_with(
-            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, deadline=mock.ANY,
+            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, branch_diagnostic=False, deadline=mock.ANY,
         )
         version.assert_called_once_with("a" * 40)
 
@@ -509,6 +509,21 @@ class TestSourceWorkflowEligibility(unittest.TestCase):
         })
         self.assertEqual(len(self.calls), 6)
 
+    def test_branch_diagnostic_requires_the_exact_full_dispatch_and_cannot_qualify_a_release(self):
+        self.runs["ci.yml"] = [{**self.ci, "event": "workflow_dispatch"}]
+        self.jobs["ci.yml"][0]["name"] = "Ad-hoc CI (full)"
+        evidence = NIGHTLY.verify_source_checks("example/project", self.sha, platform_profile="windows-linux",
+                                              branch_diagnostic=True)
+        self.assertEqual(set(evidence), {"Ad-hoc CI (full)", "Required CodeQL"})
+        with self.assertRaises(NIGHTLY.SourceChecksPending):
+            NIGHTLY.verify_source_checks("example/project", self.sha, platform_profile="windows-linux")
+        with self.assertRaisesRegex(RuntimeError, "unpublished Windows and Linux profile"):
+            NIGHTLY.verify_source_checks("example/project", self.sha, branch_diagnostic=True)
+        self.jobs["ci.yml"][0]["name"] = "Ad-hoc CI (preflight)"
+        with self.assertRaisesRegex(RuntimeError, r"Ad-hoc CI \(full\).*aggregate job"):
+            NIGHTLY.verify_source_checks("example/project", self.sha, platform_profile="windows-linux",
+                                         branch_diagnostic=True)
+
     def test_optional_platform_failure_blocks_full_but_not_explicit_scoped_qualification(self):
         self.runs["optional-platforms.yml"] = [{**self.optional, "conclusion": "failure"}]
         with self.assertRaisesRegex(NIGHTLY.SourceChecksNotReady, "Optional Platform CI latest"):
@@ -692,7 +707,7 @@ class TestSourceQualificationWait(unittest.TestCase):
                 mock.patch.object(NIGHTLY.time, "sleep") as sleep:
             self.assertEqual(NIGHTLY.wait_for_source_checks("example/project", "a" * 40), expected)
         self.assertEqual(verify.call_args_list, [mock.call(
-            "example/project", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, deadline=480,
+            "example/project", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, branch_diagnostic=False, deadline=480,
         )] * 2)
         sleep.assert_called_once_with(30)
 

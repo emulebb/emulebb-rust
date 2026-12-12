@@ -685,6 +685,7 @@ def _action_rows(endpoint: str, field: str, *, deadline: float | None = None) ->
 
 def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "full",
                          allow_pr_platform_checks: bool = False,
+                         branch_diagnostic: bool = False,
                          deadline: float | None = None) -> dict[str, dict[str, int]]:
     """Require exact latest workflow attempts for the explicit caller target profile."""
     if (re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None
@@ -692,7 +693,12 @@ def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "
         raise RuntimeError("Source eligibility requires a repository and full lowercase source SHA")
     if platform_profile not in {"full", "windows-linux"}:
         raise RuntimeError("Source eligibility requires an explicit supported platform profile")
+    if branch_diagnostic and (platform_profile != "windows-linux" or allow_pr_platform_checks):
+        raise RuntimeError("Branch diagnostics require the unpublished Windows and Linux profile")
     workflows = dict(REQUIRED_SOURCE_WORKFLOWS)
+    if branch_diagnostic:
+        workflows = {"Ad-hoc CI (full)" if check == "Required CI" else check: workflow
+                     for check, workflow in workflows.items()}
     # WHY: optional failures cannot gate scoped candidates, while default full
     # nightlies/tags retain all existing native and Android qualification.
     if platform_profile == "full":
@@ -716,6 +722,8 @@ def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "
             # WHY: ci.yml dispatches produce Ad-hoc CI checks. Select the latest
             # push or PR invocation that can produce Required CI.
             rows = [row for row in rows if row["event"] in ("push", "pull_request")]
+        elif check == "Ad-hoc CI (full)":
+            rows = [row for row in rows if row.get("event") == "workflow_dispatch"]
         if not rows:
             raise SourceChecksPending(f"No {check} workflow invocation for source {sha}")
         # WHY: an older green check must not mask a newer failed or queued
@@ -769,6 +777,7 @@ def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "
 
 def wait_for_source_checks(repository: str, sha: str, *, platform_profile: str = "full",
                            allow_pr_platform_checks: bool = False,
+                           branch_diagnostic: bool = False,
                            timeout_seconds: float = 480, interval_seconds: float = 30) -> dict[str, dict[str, int]]:
     """Wait within the selected job budget, re-reading exact latest attempts each time."""
     if not 0 <= timeout_seconds <= SCHEDULED_CHECK_WAIT_SECONDS or not 0 < interval_seconds <= 60:
@@ -777,7 +786,8 @@ def wait_for_source_checks(repository: str, sha: str, *, platform_profile: str =
     while True:
         try:
             evidence = verify_source_checks(repository, sha, platform_profile=platform_profile,
-                                            allow_pr_platform_checks=allow_pr_platform_checks, deadline=deadline)
+                                            allow_pr_platform_checks=allow_pr_platform_checks,
+                                            branch_diagnostic=branch_diagnostic, deadline=deadline)
             if time.monotonic() > deadline:
                 raise SourceChecksNotReady("Exact-source qualification timed out after checking Actions")
             return evidence
@@ -882,6 +892,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     verify_parser.add_argument("--repository", default=DEFAULT_REPOSITORY)
     verify_parser.add_argument("--allow-pr-platform-checks", type=parse_bool, default=False)
+    verify_parser.add_argument("--branch-diagnostic", type=parse_bool, default=False)
     verify_parser.add_argument("--sha", required=True)
     verify_parser.add_argument("--platform-profile", choices=("full", "windows-linux"), default="full")
 
@@ -945,7 +956,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "verify-source":
         wait_for_source_checks(args.repository, args.sha, platform_profile=args.platform_profile,
-                               allow_pr_platform_checks=args.allow_pr_platform_checks)
+                               allow_pr_platform_checks=args.allow_pr_platform_checks, branch_diagnostic=args.branch_diagnostic)
         print(f"required source checks passed for {args.sha}")
         return 0
     if args.command == "profile-upgrade-fixture":
