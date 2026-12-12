@@ -322,7 +322,9 @@ fn prepare_files(
     host_bootstrap::publish(&stage, bootstrap, host_bootstrap::Publication::Create)?;
     let store = MetadataStore::from_connection(target)
         .context("upgraded database failed current-schema validation")?;
-    let settings = load_settings(&store)?;
+    let settings = load_settings(&store).context(
+        "upgraded settings failed validation; repair the reported setting with the previous build and retry",
+    )?;
     validate_settings_storage_paths(profile, &settings.incoming_dir, &settings.temp_dir)?;
     settings.nat.validate()?;
     drop(store);

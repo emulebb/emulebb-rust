@@ -106,7 +106,7 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
-  EMULEBB_BUILD_TESTS_REF: b0fb95e7f48fc0916e73a04df77d47c7bd21955d
+  EMULEBB_BUILD_TESTS_REF: 607145f7a9070a59b7fe9ea10e3e31372d2c9b40
   EMULEBB_TOOLING_REF: 6079d84ec5298f16f4c97ee1f56a214427b10637
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
@@ -1795,7 +1795,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
       builder_sha: ae360a78acab963d6404712d7e81931e5925e02c
-      harness_sha: b0fb95e7f48fc0916e73a04df77d47c7bd21955d
+      harness_sha: 607145f7a9070a59b7fe9ea10e3e31372d2c9b40
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -1815,7 +1815,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       exclusive: false
       builder_sha: ae360a78acab963d6404712d7e81931e5925e02c
-      harness_sha: b0fb95e7f48fc0916e73a04df77d47c7bd21955d
+      harness_sha: 607145f7a9070a59b7fe9ea10e3e31372d2c9b40
       iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ inputs.loongarch_media_run_id }}
