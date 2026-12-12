@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/emulebb/emulebb-rust/releases"><strong>📦 Nightly downloads</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://github.com/emulebb/emulebb-rust/releases/latest"><strong>📦 Downloads</strong></a> &nbsp;&middot;&nbsp;
   <a href="https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/"><strong>▶ First launch</strong></a>
 </p>
 <p align="center">
@@ -21,33 +21,33 @@
   <a href="#help-and-security">Help</a>
 </p>
 <p align="center">
-  <a href="https://github.com/emulebb/emulebb-rust/releases"><img src="https://img.shields.io/github/v/release/emulebb/emulebb-rust?include_prereleases&amp;label=nightly" alt="Latest nightly" /></a>
+  <a href="https://github.com/emulebb/emulebb-rust/releases"><img src="https://img.shields.io/github/v/release/emulebb/emulebb-rust?include_prereleases&amp;label=release" alt="GitHub release version" /></a>
   <a href="https://github.com/emulebb/emulebb-rust/actions/workflows/ci.yml"><img src="https://github.com/emulebb/emulebb-rust/actions/workflows/ci.yml/badge.svg?branch=main" alt="Rust CI" /></a>
   <a href="https://github.com/emulebb/emulebb-rust/actions/workflows/codeql.yml"><img src="https://github.com/emulebb/emulebb-rust/actions/workflows/codeql.yml/badge.svg?branch=main" alt="CodeQL workflow" /></a>
   <a href="https://github.com/emulebb/emulebb-rust/releases"><img src="https://img.shields.io/github/downloads/emulebb/emulebb-rust/total?label=release%20asset%20downloads" alt="Release asset downloads" /></a>
 </p>
 
-**Active beta.** Dated nightly prereleases are the current public testing
-channel. Prebuilt packages need no Rust toolchain.
-[GPL-2.0-only](LICENSE)
+Choose a numbered Stable release when available. Dated Nightly prereleases
+are available for public testing. Prebuilt packages need no Rust toolchain.
+[All releases](https://github.com/emulebb/emulebb-rust/releases) · [GPL-2.0-only](LICENSE)
 
 ## Downloads and platforms
 
 Run the same eD2K/Kad daemon on a desktop, Linux server, Raspberry Pi, NAS,
-Android phone or TV. The [Nightly release notes](https://github.com/emulebb/emulebb-rust/releases)
-list the packages included in each build by platform and CPU. Check your
-download against the release's `SHA256SUMS` before installing.
+Android phone or TV. Release notes list the packages included in each build by
+platform and CPU. Check your download against the release's `SHA256SUMS` before
+installing. [Release notes](https://github.com/emulebb/emulebb-rust/releases/latest)
 
 | Where you run it | CPU | What to download |
 | --- | --- | --- |
 | **🖥 Windows (64-bit)** | x64, ARM64 | Portable ZIP or Scoop manifest |
-| **🖥 Windows 10 (32-bit)** | x86 | Portable ZIP when listed in the Nightly release |
+| **🖥 Windows 10 (32-bit)** | x86 | Portable ZIP when listed in the release |
 | **Debian and Ubuntu** | x86_64, ARM64 | DEB and AppImage builds for both CPUs |
 | **Portable Linux** | x86_64, ARM64 | Standalone static musl archive (`.tar.zst`) |
 | **Fedora** | x86_64, ARM64 | RPM |
-| **Arch Linux** | x86_64, ARM64 | Pacman package (`.pkg.tar.zst`), including Arch Linux ARM when listed in the Nightly release |
-| **🖥 IBM Z Linux** | s390x | GNU/Linux portable archive (`.tar.zst`) when listed in the Nightly release |
-| **LoongArch Linux** | LoongArch64 (`loong64`) | GNU/Linux portable archive (`.tar.zst`) when listed in the Nightly release |
+| **Arch Linux** | x86_64, ARM64 | Pacman package (`.pkg.tar.zst`), including Arch Linux ARM when listed in the release |
+| **🖥 IBM Z Linux** | s390x | GNU/Linux portable archive (`.tar.zst`) when listed in the release |
+| **LoongArch Linux** | LoongArch64 (`loong64`) | GNU/Linux portable archive (`.tar.zst`) when listed in the release |
 | **Alpine Linux** | x86_64, ARM64 | Alpine APK package and matching signing key |
 | **OpenWrt routers** | x86_64, ARM64 | OpenWrt APK for `x86/64` or `armsr/armv8` firmware |
 | **macOS** | Intel, Apple Silicon | Thin DMG for either CPU, or one Universal2 DMG |
