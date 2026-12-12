@@ -475,7 +475,23 @@ def render_notes(
         "## Profile compatibility",
         "",
     ]
-    if schema_version == previous_schema_version:
+    if minimum_upgrade_schema is not None and not 1 <= minimum_upgrade_schema <= schema_version:
+        raise ValueError("invalid profile upgrade schema floor")
+    if channel == "stable":
+        if minimum_upgrade_schema is None:
+            raise ValueError("Stable notes require a supported profile schema floor")
+        lines.append(f"This release uses metadata schema `{schema_version}`.")
+        if minimum_upgrade_schema < schema_version:
+            lines.extend((
+                f"Supported profile schemas range from `{minimum_upgrade_schema}` to `{schema_version}`.",
+                "Starting with an older supported profile upgrades it automatically.",
+                "Before an upgrade, the client backs up the database and any existing bootstrap TOML.",
+            ))
+        lines.extend((
+            f"For profiles older than schema `{minimum_upgrade_schema}`, start with a fresh profile and keep the previous profile and build.",
+            "",
+        ))
+    elif schema_version == previous_schema_version:
         lines.extend(
             (
                 f"- Metadata schema: `{schema_version}` (unchanged from `{previous_ref}`).",
@@ -499,9 +515,7 @@ def render_notes(
                 "",
             )
         )
-    if minimum_upgrade_schema is not None:
-        if not 1 <= minimum_upgrade_schema <= schema_version:
-            raise ValueError("invalid profile upgrade schema floor")
+    if minimum_upgrade_schema is not None and channel != "stable":
         lines.extend((f"Supported source schemas start at `{minimum_upgrade_schema}`.", ""))
         if channel == "nightly":
             lines.extend(("If this Nightly upgrades a profile previously used for startup or import with Stable, "

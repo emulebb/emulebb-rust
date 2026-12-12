@@ -376,7 +376,11 @@ class TestReleaseDocuments(unittest.TestCase):
                 notes = (output / f"RELEASE-{version}-NOTES.md").read_text()
                 self.assertIn("Preserve verified data", notes)
                 self.assertIn(f"compare/{baseline}...{source}", notes)
-                if channel in {"stable", "nightly"}:
+                if channel == "stable":
+                    self.assertIn("uses metadata schema `25`", notes)
+                    self.assertIn("Supported profile schemas range from `24` to `25`", notes)
+                    self.assertIn("backs up the database and any existing bootstrap TOML", notes)
+                elif channel == "nightly":
                     self.assertIn("upgrades the previous profile after taking a backup", notes)
                     self.assertIn("Supported source schemas start at `24`", notes)
                 else:
@@ -390,6 +394,16 @@ class TestReleaseDocuments(unittest.TestCase):
                 self.assertTrue(all(call.kwargs.get("root") == candidate for call in git.call_args_list))
                 self.assertEqual(git.call_args_list[1].args[-1], f"{baseline}..{source}")
                 self.assertEqual(git.call_args_list[-1].args[-1], f"{baseline}:{NIGHTLY.METADATA_SCHEMA_PATH}")
+
+    def test_stable_note_uses_the_upgrade_floor_even_with_an_earlier_comparison_baseline(self):
+        notes = NIGHTLY.render_notes(
+            version="0.0.0", channel="stable", previous_ref="rust-v0.1.0-beta.2", source_sha="a" * 40,
+            schema_version=150, previous_schema_version=22, minimum_upgrade_schema=147, changes=(),
+        )
+        self.assertIn("Comparison baseline: `rust-v0.1.0-beta.2`", notes)
+        self.assertIn("Supported profile schemas range from `147` to `150`", notes)
+        self.assertIn("For profiles older than schema `147`, start with a fresh profile", notes)
+        self.assertNotIn("incompatible with the previous build", notes)
 
     def test_nightly_cannot_silently_pick_a_different_baseline(self):
         with mock.patch.object(NIGHTLY, "git_output", return_value="a" * 40):
