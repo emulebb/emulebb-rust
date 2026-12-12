@@ -61,6 +61,19 @@ class TestPlatformGraph(unittest.TestCase):
                     self.assertEqual(run.returncode, 0, run.stderr)
                     self.assertIn(f"mode={expected}", output.read_text().splitlines())
 
+    def test_retained_loongarch_media_preflight_uses_the_same_refs_as_the_guest(self):
+        release = jobs("release.yml")
+        verify_source = release["verify-source"]
+        self.assertIn("prepare", verify_source["needs"])
+        step, = (step for step in verify_source["steps"]
+                 if "check_release_access.py --loongarch-media" in step.get("run", ""))
+        self.assertEqual(step["if"], "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}")
+        for field in ("media_run_id", "media_artifact_id", "media_artifact_digest"):
+            with self.subTest(field=field):
+                output = "${{ needs.prepare.outputs.loongarch_" + field + " }}"
+                self.assertEqual(step["env"][field.upper()], output)
+                self.assertEqual(release["loongarch-guest"]["with"][field], output)
+
     def test_stable_windows_zip_must_pass_profile_import_before_retaining_lifecycle_evidence(self):
         smoke = jobs("release.yml")["native-package-smoke"]
         steps = {step["name"]: step for step in smoke["steps"]}

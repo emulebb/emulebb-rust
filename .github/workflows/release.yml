@@ -313,12 +313,12 @@ jobs:
         with:
           python-version: "3.15.2"
       - name: Check retained LoongArch media access before packaging
-        if: ${{ inputs.loongarch_media_artifact_id != '' }}
+        if: ${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}
         env:
           GH_TOKEN: ${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN || github.token }}
-          MEDIA_RUN_ID: ${{ inputs.loongarch_media_run_id }}
-          MEDIA_ARTIFACT_ID: ${{ inputs.loongarch_media_artifact_id }}
-          MEDIA_ARTIFACT_DIGEST: ${{ inputs.loongarch_media_artifact_digest }}
+          MEDIA_RUN_ID: ${{ needs.prepare.outputs.loongarch_media_run_id }}
+          MEDIA_ARTIFACT_ID: ${{ needs.prepare.outputs.loongarch_media_artifact_id }}
+          MEDIA_ARTIFACT_DIGEST: ${{ needs.prepare.outputs.loongarch_media_artifact_digest }}
         run: >-
           python -B tools/check_release_access.py --loongarch-media
           "$MEDIA_RUN_ID" "$MEDIA_ARTIFACT_ID" "$MEDIA_ARTIFACT_DIGEST"

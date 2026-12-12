@@ -1357,12 +1357,12 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
     commands = [step.get("run", "") for step in steps]
     preflight = next((step for step in steps if "tools/check_release_preflight.py" in step.get("run", "")), {})
     media = [step for step in steps if "tools/check_release_access.py" in step.get("run", "")]
-    if (len(media) != 1 or media[0].get("if") != "${{ inputs.loongarch_media_artifact_id != '' }}"
+    if (len(media) != 1 or media[0].get("if") != "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}"
             or media[0].get("env") != {
                 "GH_TOKEN": "${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN || github.token }}",
-                "MEDIA_RUN_ID": "${{ inputs.loongarch_media_run_id }}",
-                "MEDIA_ARTIFACT_ID": "${{ inputs.loongarch_media_artifact_id }}",
-                "MEDIA_ARTIFACT_DIGEST": "${{ inputs.loongarch_media_artifact_digest }}",
+                "MEDIA_RUN_ID": "${{ needs.prepare.outputs.loongarch_media_run_id }}",
+                "MEDIA_ARTIFACT_ID": "${{ needs.prepare.outputs.loongarch_media_artifact_id }}",
+                "MEDIA_ARTIFACT_DIGEST": "${{ needs.prepare.outputs.loongarch_media_artifact_digest }}",
             } or " ".join(media[0].get("run", "").split()) !=
             'python -B tools/check_release_access.py --loongarch-media '
             '"$MEDIA_RUN_ID" "$MEDIA_ARTIFACT_ID" "$MEDIA_ARTIFACT_DIGEST"'):
