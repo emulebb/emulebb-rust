@@ -69,7 +69,7 @@ env:
   EMULEBB_TOOLING_REF: 6aa32fa25b4789b449eab37f20c010fd12a9417b
   # Pin the native NAT sources linked by the sys crates.
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
-  PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
+  PCPNATPMP_REF: 499af4c4f5c247666b2130120e1ef21cc060551a
 
 jobs:
   rest-replay:
