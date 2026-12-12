@@ -26,6 +26,41 @@ def jobs(name):
 
 
 class TestPlatformGraph(unittest.TestCase):
+    @unittest.skipUnless(BASH, "Bash is required")
+    def test_ports_require_signed_media_before_a_stable_or_full_nightly_run(self):
+        prepare = jobs("release.yml")["prepare"]
+        step, = (step for step in prepare["steps"] if step.get("id") == "ports")
+        self.assertEqual(prepare["outputs"]["port_mode"], "${{ steps.ports.outputs.mode }}")
+        self.assertIn('git -C .ci/candidate merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD', step["run"])
+        defaults = {
+            "VALIDATED_CHANNEL": "stable", "VALIDATED_PUBLISH": "false", "REQUESTED_FULL": "false",
+            "REHEARSE_DISTRIBUTIONS": "false", "GITHUB_REF": "refs/heads/main", "GITHUB_REF_TYPE": "branch",
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "ISO_SHA256": "a" * 64, "CHECKSUMS_SHA256": "b" * 64,
+            "MEDIA_RUN_ID": "", "MEDIA_ARTIFACT_ID": "", "MEDIA_ARTIFACT_DIGEST": "",
+        }
+        cases = (
+            ({}, "full"),
+            ({"ISO_SHA256": ""}, None),
+            ({"GITHUB_REF": "refs/heads/feature"}, None),
+            ({"MEDIA_RUN_ID": "123"}, None),
+            ({"VALIDATED_CHANNEL": "nightly", "VALIDATED_PUBLISH": "true", "REQUESTED_FULL": "true"}, "full"),
+            ({"VALIDATED_CHANNEL": "nightly", "REQUESTED_FULL": "true"}, None),
+            ({"VALIDATED_CHANNEL": "nightly", "REHEARSE_DISTRIBUTIONS": "true",
+              "ISO_SHA256": "", "CHECKSUMS_SHA256": ""}, "rehearsal"),
+            ({"VALIDATED_CHANNEL": "candidate", "ISO_SHA256": "", "CHECKSUMS_SHA256": ""}, "none"),
+        )
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "outputs"
+                run = subprocess.run([BASH, "-c", step["run"]], text=True, capture_output=True, timeout=20,
+                                     env={**os.environ, **defaults, **overrides, "GITHUB_OUTPUT": str(output)})
+                if expected is None:
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn(f"mode={expected}", output.read_text().splitlines())
+
     def test_stable_windows_zip_must_pass_profile_import_before_retaining_lifecycle_evidence(self):
         smoke = jobs("release.yml")["native-package-smoke"]
         steps = {step["name"]: step for step in smoke["steps"]}
@@ -184,8 +219,7 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(guest["permissions"], {"actions": "read", "contents": "read"})
         self.assertEqual(guest["steps"][0]["with"]["ref"], "${{ github.sha }}")
         for guard in (
-            "inputs.require_phase3_ports", "inputs.publish", "inputs.channel == 'nightly'",
-            "github.event_name == 'workflow_dispatch'", "github.ref == 'refs/heads/main'",
+            "github.repository == 'emulebb/emulebb-rust'", "needs.prepare.outputs.port_mode == 'full'",
             "needs.prepare.outputs.source_sha == github.sha",
         ):
             self.assertIn(guard, guest["if"])
@@ -197,24 +231,23 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertLess(stage, admit)
         self.assertLess(admit, require)
         self.assertLess(require, retain)
-        self.assertIn("inputs.require_phase3_ports", stage_step["if"])
-        self.assertIn("inputs.require_phase3_ports", require_step["if"])
-        self.assertIn("needs.prepare.outputs.channel == 'stable'", require_step["if"])
+        self.assertEqual(stage_step["if"], "${{ needs.prepare.outputs.port_mode == 'full' }}")
+        self.assertEqual(require_step["if"], stage_step["if"])
+        self.assertIn('--channel "$RELEASE_CHANNEL"', stage_step["run"])
         for distribution in ("arch-arm", "windows-x86", "gnu-s390x", "gnu-loong64"):
             self.assertIn(f'has("{distribution}")', require_step["run"])
         for job_name, label in (("ibm-z-guest", "IBM Z"), ("loongarch-guest", "LoongArch64")):
             job = release[job_name]
             self.assertEqual(job["needs"], ["prepare", "verify-source"])
             self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
-            for guard in ("!inputs.publish && inputs.rehearse_optional_distributions",
+            for guard in ("needs.prepare.outputs.port_mode != 'none'",
                           "needs.prepare.outputs.source_sha == github.sha"):
                 self.assertIn(guard, job["if"])
-            self.assertIn("inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main'", job["if"])
             if job_name == "ibm-z-guest":
                 self.assertNotIn("loongarch_iso_sha256", job["if"])
             else:
-                self.assertIn("inputs.loongarch_iso_sha256 != ''", job["if"])
-                self.assertIn("inputs.loongarch_checksums_sha256 != ''", job["if"])
+                self.assertIn("needs.prepare.outputs.loongarch_iso_sha256 != ''", job["if"])
+            self.assertEqual(job["with"]["release_channel"], "${{ needs.prepare.outputs.channel }}")
             self.assertRegex(job["with"]["builder_sha"], r"^[0-9a-f]{40}$")
             self.assertEqual(job["uses"].rpartition("@")[2], job["with"]["builder_sha"])
             self.assertEqual(job["with"]["builder_sha"], workflow["env"]["EMULEBB_RELEASE_VALIDATOR_REF"])
@@ -224,21 +257,22 @@ class TestPlatformGraph(unittest.TestCase):
                 index, step = steps[name]
                 self.assertEqual(step["with"]["artifact-ids"], "${{ needs." + job_name + ".outputs." + output + " }}")
                 self.assertLess(index, admit)
-                self.assertIn("inputs.require_phase3_ports", step["if"])
+                self.assertIn("needs.prepare.outputs.port_mode != 'none'", step["if"])
                 self.assertEqual("loongarch_iso_sha256" in step["if"], job_name == "loongarch-guest")
         bind, bind_step = steps["Bind the requested GNU guest receipts to the exact candidate archives"]
         self.assertLess(bind, admit)
         self.assertIn('if [[ "$LOONG_REQUESTED" == true ]]; then', bind_step["run"])
+        self.assertIn('--channel "$RELEASE_CHANNEL"', bind_step["run"])
         rehearsal, rehearsal_step = steps["Require Arch ARM64 and IBM Z in the unpublished rehearsal"]
         self.assertLess(require, rehearsal)
         self.assertLess(rehearsal, retain)
         self.assertIn('has("arch-arm") and has("gnu-s390x")', rehearsal_step["run"])
-        self.assertEqual(release["loongarch-guest"]["with"]["iso_sha256"], "${{ inputs.loongarch_iso_sha256 }}")
+        self.assertEqual(release["loongarch-guest"]["with"]["iso_sha256"], "${{ needs.prepare.outputs.loongarch_iso_sha256 }}")
         self.assertEqual(release["loongarch-guest"]["with"]["checksums_sha256"],
-                         "${{ inputs.loongarch_checksums_sha256 }}")
+                         "${{ needs.prepare.outputs.loongarch_checksums_sha256 }}")
         for field in ("run_id", "artifact_id", "artifact_digest"):
             self.assertEqual(release["loongarch-guest"]["with"][f"media_{field}"],
-                             "${{ inputs.loongarch_media_" + field + " }}")
+                             "${{ needs.prepare.outputs.loongarch_media_" + field + " }}")
         for name in ("optional-macos-package", "optional-macos-smoke"):
             self.assertIn("platform_profile == 'windows-linux'", release[name]["if"])
             self.assertEqual({row["os"] for row in release[name]["strategy"]["matrix"]["include"]}, {"macos"})

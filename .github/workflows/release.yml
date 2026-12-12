@@ -110,8 +110,8 @@ env:
   EMULEBB_TOOLING_REF: 6079d84ec5298f16f4c97ee1f56a214427b10637
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
-  EMULEBB_RELEASE_VALIDATOR_REF: 35d6b9c560d8f4304cd1c0b0b8fd75de17e4fd7e
-  EMULEBB_APK_BUILD_REF: 35d6b9c560d8f4304cd1c0b0b8fd75de17e4fd7e
+  EMULEBB_RELEASE_VALIDATOR_REF: ed0505226386a7b2358e7a348ae568a1fc2fcefa
+  EMULEBB_APK_BUILD_REF: ed0505226386a7b2358e7a348ae568a1fc2fcefa
   EMULEBB_APK_BUILD_TESTS_REF: f23ae6967896e85d21a2aef8c20d149023ab9247
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
@@ -130,6 +130,12 @@ jobs:
       publish: ${{ steps.identity.outputs.publish }}
       android: ${{ steps.identity.outputs.android }}
       distributions: ${{ steps.identity.outputs.distributions }}
+      port_mode: ${{ steps.ports.outputs.mode }}
+      loongarch_iso_sha256: ${{ steps.ports.outputs.iso_sha256 }}
+      loongarch_checksums_sha256: ${{ steps.ports.outputs.checksums_sha256 }}
+      loongarch_media_run_id: ${{ steps.ports.outputs.media_run_id }}
+      loongarch_media_artifact_id: ${{ steps.ports.outputs.media_artifact_id }}
+      loongarch_media_artifact_digest: ${{ steps.ports.outputs.media_artifact_digest }}
       source_sha: ${{ steps.source.outputs.sha }}
       apk_version_code: ${{ steps.android-code.outputs.apk_version_code }}
       apk_build_ref: ${{ steps.apk-authority.outputs.build_ref }}
@@ -222,6 +228,49 @@ jobs:
             --profile "$RELEASE_PLATFORM_PROFILE" --event-name "$GITHUB_EVENT_NAME" \
             --channel "$VALIDATED_CHANNEL" --publish "$VALIDATED_PUBLISH" \
             --github-output "$GITHUB_OUTPUT"
+      - name: Bind the extended ports and signed LoongArch media before any producer runs
+        id: ports
+        env:
+          VALIDATED_CHANNEL: ${{ steps.identity.outputs.channel }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          REQUESTED_FULL: ${{ inputs.require_phase3_ports || false }}
+          VALIDATED_PUBLISH: ${{ steps.identity.outputs.publish }}
+          REHEARSE_DISTRIBUTIONS: ${{ inputs.rehearse_optional_distributions || false }}
+          ISO_SHA256: ${{ steps.identity.outputs.channel == 'stable' && vars.EMULEBB_LOONGARCH_ISO_SHA256 || inputs.loongarch_iso_sha256 }}
+          CHECKSUMS_SHA256: ${{ steps.identity.outputs.channel == 'stable' && vars.EMULEBB_LOONGARCH_CHECKSUMS_SHA256 || inputs.loongarch_checksums_sha256 }}
+          MEDIA_RUN_ID: ${{ steps.identity.outputs.channel == 'stable' && vars.EMULEBB_LOONGARCH_MEDIA_RUN_ID || inputs.loongarch_media_run_id }}
+          MEDIA_ARTIFACT_ID: ${{ steps.identity.outputs.channel == 'stable' && vars.EMULEBB_LOONGARCH_MEDIA_ARTIFACT_ID || inputs.loongarch_media_artifact_id }}
+          MEDIA_ARTIFACT_DIGEST: ${{ steps.identity.outputs.channel == 'stable' && vars.EMULEBB_LOONGARCH_MEDIA_ARTIFACT_DIGEST || inputs.loongarch_media_artifact_digest }}
+        run: |
+          set -euo pipefail
+          mode=none
+          if [[ "$VALIDATED_CHANNEL" == stable ]]; then
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              git -C .ci/candidate fetch --no-tags origin refs/heads/main
+              git -C .ci/candidate merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD
+            elif [[ "$GITHUB_REF" != refs/heads/main ]]; then
+              echo '::error::Full Stable rehearsals require main for the dedicated Windows x86 guest'
+              exit 1
+            fi
+            mode=full
+          elif [[ "$REQUESTED_FULL" == true ]]; then
+            [[ "$VALIDATED_CHANNEL" == nightly && "$VALIDATED_PUBLISH" == true &&
+               "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+            mode=full
+          elif [[ "$REHEARSE_DISTRIBUTIONS" == true && "$VALIDATED_CHANNEL" == nightly ]]; then
+            mode=rehearsal
+          fi
+          if [[ "$mode" == full || -n "$ISO_SHA256$CHECKSUMS_SHA256$MEDIA_RUN_ID$MEDIA_ARTIFACT_ID$MEDIA_ARTIFACT_DIGEST" ]]; then
+            if [[ ! "$ISO_SHA256" =~ ^[0-9a-f]{64}$ || ! "$CHECKSUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo '::error::Select the signed LoongArch ISO and checksum list SHA-256 values. Stable reads EMULEBB_LOONGARCH_ISO_SHA256 and EMULEBB_LOONGARCH_CHECKSUMS_SHA256.'
+              exit 1
+            fi
+          fi
+          if [[ -n "$MEDIA_RUN_ID$MEDIA_ARTIFACT_ID$MEDIA_ARTIFACT_DIGEST" ]]; then
+            [[ "$MEDIA_RUN_ID" =~ ^[1-9][0-9]*$ && "$MEDIA_ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$MEDIA_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          fi
+          printf 'mode=%s\niso_sha256=%s\nchecksums_sha256=%s\nmedia_run_id=%s\nmedia_artifact_id=%s\nmedia_artifact_digest=%s\n' \
+            "$mode" "$ISO_SHA256" "$CHECKSUMS_SHA256" "$MEDIA_RUN_ID" "$MEDIA_ARTIFACT_ID" "$MEDIA_ARTIFACT_DIGEST" >> "$GITHUB_OUTPUT"
       - name: Derive one UTC Android version code for every producer and proof
         id: android-code
         run: python tools/release_publish.py android-version-code --github-output "$GITHUB_OUTPUT"
@@ -573,12 +622,13 @@ jobs:
           retention-days: 30
 
   optional-windows-x86-package:
-    name: Package the Windows 10 x86 Nightly candidate
+    name: Package the Windows 10 x86 release candidate
     needs: [prepare, verify-source]
     if: >-
-      ${{ !inputs.android_api28_candidate && inputs.channel == 'nightly' &&
+      ${{ !inputs.android_api28_candidate &&
           needs.prepare.outputs.platform_profile == 'full' &&
-          (inputs.publish || inputs.rehearse_optional_distributions) }}
+          (needs.prepare.outputs.port_mode == 'full' ||
+           (inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions))) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     continue-on-error: true
@@ -588,7 +638,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: 35d6b9c560d8f4304cd1c0b0b8fd75de17e4fd7e
+      EMULEBB_BUILD_REF: ed0505226386a7b2358e7a348ae568a1fc2fcefa
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -600,11 +650,10 @@ jobs:
     steps: *native-package-steps
 
   windows-x86-guest:
-    name: Verify the exact Nightly ZIP in native Windows 10 x86
+    name: Verify the exact release ZIP in native Windows 10 x86
     needs: [prepare, verify-source, optional-windows-x86-package]
     if: >-
-      ${{ inputs.require_phase3_ports && inputs.publish && inputs.channel == 'nightly' &&
-          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      ${{ github.repository == 'emulebb/emulebb-rust' && needs.prepare.outputs.port_mode == 'full' &&
           needs.prepare.outputs.source_sha == github.sha }}
     runs-on:
       group: rust-release-x86
@@ -616,6 +665,7 @@ jobs:
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EXPECTED_SOURCE: ${{ needs.prepare.outputs.source_sha }}
+      EXPECTED_CHANNEL: ${{ needs.prepare.outputs.channel }}
     steps:
       - name: Checkout the exact Rust candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -659,7 +709,7 @@ jobs:
           $packages = @(Get-ChildItem -LiteralPath (Join-Path $env:EMULEBB_WORKSPACE_OUTPUT_ROOT 'package') -Recurse -File -Filter '*-windows-x86.zip')
           if ($packages.Count -ne 1) { throw 'Expected one Windows x86 ZIP from this run' }
           python -B emulebb-build-tests/scripts/qualify-windows-x86-nightly.py `
-            --package $packages[0].FullName --source-sha $env:EXPECTED_SOURCE `
+            --package $packages[0].FullName --source-sha $env:EXPECTED_SOURCE --channel $env:EXPECTED_CHANNEL `
             --harness-sha $env:EMULEBB_BUILD_TESTS_REF --rust-repo emulebb-rust `
             --contract emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml `
             --report-dir (Join-Path $env:EMULEBB_WORKSPACE_OUTPUT_ROOT 'evidence')
@@ -1695,7 +1745,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@35d6b9c560d8f4304cd1c0b0b8fd75de17e4fd7e
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@ed0505226386a7b2358e7a348ae568a1fc2fcefa
     permissions:
       contents: read
       actions: read
@@ -1703,7 +1753,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
-      builder_ref: 35d6b9c560d8f4304cd1c0b0b8fd75de17e4fd7e
+      builder_ref: ed0505226386a7b2358e7a348ae568a1fc2fcefa
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1782,45 +1832,43 @@ jobs:
     name: Build and independently qualify the IBM Z archive
     needs: [prepare, verify-source]
     if: >-
-      ${{ inputs.channel == 'nightly' && github.event_name == 'workflow_dispatch' &&
-          ((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') ||
-           (!inputs.publish && inputs.rehearse_optional_distributions)) &&
+      ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@35d6b9c560d8f4304cd1c0b0b8fd75de17e4fd7e
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@ed0505226386a7b2358e7a348ae568a1fc2fcefa
     permissions:
       actions: read
       contents: read
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
+      release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 35d6b9c560d8f4304cd1c0b0b8fd75de17e4fd7e
+      builder_sha: ed0505226386a7b2358e7a348ae568a1fc2fcefa
       harness_sha: 57820f4b17e46621cda0e0e56ceb4617a6752089
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
     needs: [prepare, verify-source]
     if: >-
-      ${{ inputs.channel == 'nightly' && github.event_name == 'workflow_dispatch' &&
-          ((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') ||
-           (!inputs.publish && inputs.rehearse_optional_distributions)) &&
-          inputs.loongarch_iso_sha256 != '' && inputs.loongarch_checksums_sha256 != '' &&
+      ${{ needs.prepare.outputs.port_mode != 'none' &&
+          needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@35d6b9c560d8f4304cd1c0b0b8fd75de17e4fd7e
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@ed0505226386a7b2358e7a348ae568a1fc2fcefa
     permissions:
       actions: read
       contents: read
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
+      release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 35d6b9c560d8f4304cd1c0b0b8fd75de17e4fd7e
+      builder_sha: ed0505226386a7b2358e7a348ae568a1fc2fcefa
       harness_sha: 57820f4b17e46621cda0e0e56ceb4617a6752089
-      iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
-      checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}
-      media_run_id: ${{ inputs.loongarch_media_run_id }}
-      media_artifact_id: ${{ inputs.loongarch_media_artifact_id }}
-      media_artifact_digest: ${{ inputs.loongarch_media_artifact_digest }}
+      iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
+      checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
+      media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
+      media_artifact_id: ${{ needs.prepare.outputs.loongarch_media_artifact_id }}
+      media_artifact_digest: ${{ needs.prepare.outputs.loongarch_media_artifact_digest }}
     secrets:
       retained_media_read_token: ${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN }}
 
@@ -1832,9 +1880,9 @@ jobs:
       ${{ !cancelled() && needs.prepare.result == 'success' &&
           needs.assemble-candidate.result == 'success' &&
           needs.gluetun-controlled.result == 'success' &&
-          (!inputs.require_phase3_ports || needs.windows-x86-guest.result == 'success') &&
-          (!(inputs.require_phase3_ports || inputs.rehearse_optional_distributions) || needs.ibm-z-guest.result == 'success') &&
-          (!(inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '')) || needs.loongarch-guest.result == 'success') &&
+          (needs.prepare.outputs.port_mode != 'full' || needs.windows-x86-guest.result == 'success') &&
+          (needs.prepare.outputs.port_mode == 'none' || needs.ibm-z-guest.result == 'success') &&
+          (needs.prepare.outputs.port_mode == 'none' || needs.prepare.outputs.loongarch_iso_sha256 == '' || needs.loongarch-guest.result == 'success') &&
           needs.prepare.outputs.distributions == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1881,19 +1929,19 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/emulebb-rust-out/qualified-distributions
       - name: Download the qualified Windows x86 guest receipt
-        if: ${{ inputs.require_phase3_ports }}
+        if: ${{ needs.prepare.outputs.port_mode == 'full' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: emulebb-rust-windows-x86-guest-proof
           path: ${{ runner.temp }}/emulebb-rust-out/windows-x86-proof
       - name: Download the same-run Windows x86 ZIP
-        if: ${{ inputs.require_phase3_ports }}
+        if: ${{ needs.prepare.outputs.port_mode == 'full' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: emulebb-rust-port-candidate-windows-x86
           path: ${{ runner.temp }}/emulebb-rust-out/windows-x86-package
       - name: Bind the Windows x86 guest receipt to the production ZIP
-        if: ${{ inputs.require_phase3_ports }}
+        if: ${{ needs.prepare.outputs.port_mode == 'full' }}
         working-directory: emulebb-build
         env:
           OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
@@ -1901,16 +1949,17 @@ jobs:
         run: |
           mkdir -p "$OUTPUT_ROOT/qualified-distributions"
           python -B -m emule_workspace stage-rust-windows-x86-distribution-ci \
+            --channel "$RELEASE_CHANNEL" \
             --base-release-dir "$OUTPUT_ROOT/base-candidate" --base-manifest-sha256 "$BASE_MANIFEST_SHA256" \
             --package-dir "$OUTPUT_ROOT/windows-x86-package" --smoke-report "$OUTPUT_ROOT/windows-x86-proof/package-smoke.json" \
             --qualified-dir "$OUTPUT_ROOT/qualified-distributions" --release-version "$RELEASE_VERSION" \
             --source-sha "$EMULEBB_SOURCE_REVISION" --validator-build-sha "$EMULEBB_RELEASE_VALIDATOR_REF"
       - name: Require exact GNU package and verifier artifact IDs
-        if: ${{ inputs.require_phase3_ports || inputs.rehearse_optional_distributions }}
+        if: ${{ needs.prepare.outputs.port_mode != 'none' }}
         env:
           IBM_PACKAGE_ID: ${{ needs.ibm-z-guest.outputs.package_artifact_id }}
           IBM_VERIFIED_ID: ${{ needs.ibm-z-guest.outputs.verified_artifact_id }}
-          LOONG_REQUESTED: ${{ inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '') }}
+          LOONG_REQUESTED: ${{ needs.prepare.outputs.loongarch_iso_sha256 != '' }}
           LOONG_PACKAGE_ID: ${{ needs.loongarch-guest.outputs.package_artifact_id }}
           LOONG_VERIFIED_ID: ${{ needs.loongarch-guest.outputs.verified_artifact_id }}
         run: |
@@ -1920,43 +1969,44 @@ jobs:
             [[ "$LOONG_PACKAGE_ID" =~ ^[1-9][0-9]*$ && "$LOONG_VERIFIED_ID" =~ ^[1-9][0-9]*$ ]]
           fi
       - name: Download the verified IBM Z package
-        if: ${{ inputs.require_phase3_ports || inputs.rehearse_optional_distributions }}
+        if: ${{ needs.prepare.outputs.port_mode != 'none' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.ibm-z-guest.outputs.package_artifact_id }}
           path: ${{ runner.temp }}/emulebb-rust-out/gnu-s390x/package
       - name: Download the independent IBM Z verifier receipt
-        if: ${{ inputs.require_phase3_ports || inputs.rehearse_optional_distributions }}
+        if: ${{ needs.prepare.outputs.port_mode != 'none' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.ibm-z-guest.outputs.verified_artifact_id }}
           path: ${{ runner.temp }}/emulebb-rust-out/gnu-s390x/verification
       - name: Download the verified LoongArch64 package
-        if: ${{ inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '') }}
+        if: ${{ needs.prepare.outputs.port_mode != 'none' && needs.prepare.outputs.loongarch_iso_sha256 != '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.loongarch-guest.outputs.package_artifact_id }}
           path: ${{ runner.temp }}/emulebb-rust-out/gnu-loong64/package
       - name: Download the independent LoongArch64 verifier receipt
-        if: ${{ inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '') }}
+        if: ${{ needs.prepare.outputs.port_mode != 'none' && needs.prepare.outputs.loongarch_iso_sha256 != '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.loongarch-guest.outputs.verified_artifact_id }}
           path: ${{ runner.temp }}/emulebb-rust-out/gnu-loong64/verification
       - name: Bind the requested GNU guest receipts to the exact candidate archives
-        if: ${{ inputs.require_phase3_ports || inputs.rehearse_optional_distributions }}
+        if: ${{ needs.prepare.outputs.port_mode != 'none' }}
         working-directory: emulebb-build
         env:
           OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
           BASE_MANIFEST_SHA256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
           IBM_VERIFIED_SHA: ${{ needs.ibm-z-guest.outputs.verified_receipt_sha }}
-          LOONG_REQUESTED: ${{ inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '') }}
+          LOONG_REQUESTED: ${{ needs.prepare.outputs.loongarch_iso_sha256 != '' }}
           LOONG_VERIFIED_SHA: ${{ needs.loongarch-guest.outputs.verified_receipt_sha }}
         run: |
           set -euo pipefail
           stage() {
             local lane="$1" proof_sha="$2"
             python -B -m emule_workspace stage-rust-gnu-port-distribution-ci \
+              --channel "$RELEASE_CHANNEL" \
               --lane "$lane" --base-release-dir "$OUTPUT_ROOT/base-candidate" \
               --base-manifest-sha256 "$BASE_MANIFEST_SHA256" --package-dir "$OUTPUT_ROOT/$lane/package" \
               --guest-verification "$OUTPUT_ROOT/$lane/verification/verified-guest.json" \
@@ -1983,17 +2033,17 @@ jobs:
             --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests \
             --github-output "$GITHUB_OUTPUT" --summary-output "$GITHUB_STEP_SUMMARY"
       - name: Require all four new platform receipts in the final candidate
-        if: ${{ inputs.require_phase3_ports || needs.prepare.outputs.channel == 'stable' }}
+        if: ${{ needs.prepare.outputs.port_mode == 'full' }}
         env:
           OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
         run: |
           jq -e '.optionalDistributions | has("arch-arm") and has("windows-x86") and has("gnu-s390x") and has("gnu-loong64")' \
             "$OUTPUT_ROOT/release/rust-v$RELEASE_VERSION/emulebb-rust-v$RELEASE_VERSION-candidate-manifest.json"
       - name: Require Arch ARM64 and IBM Z in the unpublished rehearsal
-        if: ${{ !inputs.publish && inputs.rehearse_optional_distributions }}
+        if: ${{ needs.prepare.outputs.port_mode == 'rehearsal' }}
         env:
           OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
-          LOONG_REQUESTED: ${{ inputs.loongarch_iso_sha256 != '' }}
+          LOONG_REQUESTED: ${{ needs.prepare.outputs.loongarch_iso_sha256 != '' }}
         run: |
           jq -e --arg loong "$LOONG_REQUESTED" \
             '.optionalDistributions | has("arch-arm") and has("gnu-s390x") and ($loong != "true" or has("gnu-loong64"))' \
