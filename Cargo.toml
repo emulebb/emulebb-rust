@@ -57,6 +57,8 @@ http-body-util = "0.1"
 hyper = "1.11"
 hyper-util = "0.1.21"
 if-addrs = "0.15"
+# 0.16 excludes DragonFly from the Linux-only netlink notifier.
+if-addrs-dragonfly = { package = "if-addrs", version = "=0.16.0" }
 ipnet = "2"
 ipconfig = "0.3"
 libc = "0.2"
