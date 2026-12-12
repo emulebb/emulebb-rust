@@ -39,6 +39,11 @@ UPGRADE_FLOOR_RE = re.compile(r"^pub\(super\) const MIN_SUPPORTED_SCHEMA: i64 = 
 # Keep the last published schema-147 Windows build while that upgrade path is supported.
 PROFILE_UPGRADE_NIGHTLY_TAG = "rust-v0.1.0-beta.2.nightly.20261210.g808e0c01"
 PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256 = "6f18e29887bf850e260698fdddba3da4c7c01977f119ed95e37490b0ae234b8c"
+PROFILE_UPGRADE_NIGHTLY_LINUX_SHA256 = "aa06c3d81d91d29f7eeee7812cdc8006016b9cfe4c2db4b68063b3fc8cf6f2c6"
+PROFILE_UPGRADE_FIXTURES = {
+    "windows-x64": ("windows-x64.zip", PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256),
+    "linux-amd64-musl": ("linux-amd64-musl.tar.zst", PROFILE_UPGRADE_NIGHTLY_LINUX_SHA256),
+}
 REQUIRED_SOURCE_WORKFLOWS = {"Required CI": "ci.yml", "Required CodeQL": "codeql.yml"}
 REQUIRED_SOURCE_CHECKS = tuple(REQUIRED_SOURCE_WORKFLOWS)
 OPTIONAL_PLATFORM_WORKFLOW = {"Optional Platform CI": "optional-platforms.yml"}
@@ -800,16 +805,17 @@ def nightly_tags_to_prune(releases: Sequence[dict[str, object]], keep: int) -> l
     return [str(release["tagName"]) for release in candidates[keep:]]
 
 
-def download_profile_upgrade_fixture(output: Path) -> None:
-    """Download the published Windows fixture and hand off only verified bytes."""
+def download_profile_upgrade_fixture(output: Path, platform: str = "windows-x64") -> None:
+    """Download the selected published fixture and hand off only verified bytes."""
+    suffix, digest = PROFILE_UPGRADE_FIXTURES[platform]
     output.parent.mkdir(parents=True, exist_ok=True)
-    asset = f"emulebb-{PROFILE_UPGRADE_NIGHTLY_TAG}-windows-x64.zip"
+    asset = f"emulebb-{PROFILE_UPGRADE_NIGHTLY_TAG}-{suffix}"
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         download = Path(directory) / asset
         run(("gh", "release", "download", PROFILE_UPGRADE_NIGHTLY_TAG, "--repo", DEFAULT_REPOSITORY,
              "--pattern", asset, "--output", str(download.resolve())), timeout=120)
         with download.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise RuntimeError("Published profile upgrade fixture does not match the pinned SHA-256")
         download.replace(output)
 
@@ -879,8 +885,9 @@ def build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--sha", required=True)
     verify_parser.add_argument("--platform-profile", choices=("full", "windows-linux"), default="full")
 
-    fixture_parser = subparsers.add_parser("profile-upgrade-fixture", help="Download the verified Windows upgrade fixture.")
+    fixture_parser = subparsers.add_parser("profile-upgrade-fixture", help="Download a verified published upgrade fixture.")
     fixture_parser.add_argument("--output", type=Path, required=True)
+    fixture_parser.add_argument("--platform", choices=PROFILE_UPGRADE_FIXTURES, default="windows-x64")
 
     prune_parser = subparsers.add_parser("prune", help="Keep only the newest immutable nightly releases.")
     prune_parser.add_argument("--repository", default=DEFAULT_REPOSITORY)
@@ -942,7 +949,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"required source checks passed for {args.sha}")
         return 0
     if args.command == "profile-upgrade-fixture":
-        download_profile_upgrade_fixture(args.output)
+        download_profile_upgrade_fixture(args.output, args.platform)
         print(args.output)
         return 0
     if args.command == "prune":

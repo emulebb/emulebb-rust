@@ -2052,8 +2052,8 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
     ]
     script = "smoke-rust-release-package.py"
     # The matrix still expands the regular package smoke once per selected CPU.
-    upgrade_calls = text.count("--upgrade-from-windows-zip")
-    if upgrade_calls > 1 or text.count(script) - upgrade_calls != 1:
+    upgrade_calls = [text.count(option) for option in ("--upgrade-from-windows-zip", "--upgrade-from-linux-archive")]
+    if any(count > 1 for count in upgrade_calls) or text.count(script) - sum(upgrade_calls) != 1:
         errors.append(
             ".github/workflows/release.yml must run smoke-rust-release-package.py "
             "exactly once per native matrix target"

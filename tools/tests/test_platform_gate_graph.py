@@ -174,6 +174,25 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertLess(smoke["steps"].index(proof), smoke["steps"].index(results))
         self.assertLess(smoke["steps"].index(proof), smoke["steps"].index(steps["Retain package lifecycle evidence"]))
 
+    def test_stable_linux_musl_requires_its_published_upgrade_fixture(self):
+        musl = jobs("release.yml")["musl-package"]
+        steps = {step["name"]: step for step in musl["steps"]}
+        baseline = steps["Checkout the published Linux upgrade baseline source"]
+        proof = steps["Resume a verified partial transfer after Linux musl archive replacement"]
+        retained = steps["Retain Linux musl replacement evidence"]
+        guard = ("${{ matrix.architecture == 'amd64' && (needs.prepare.outputs.channel == 'stable' || "
+                 "(inputs.linux_profile_upgrade && needs.prepare.outputs.publish == 'false')) }}")
+        for step in (baseline, proof, retained):
+            self.assertEqual(step["if"], guard)
+            self.assertNotIn("continue-on-error", step)
+        nightly = (ROOT / "tools/nightly_release.py").read_text(encoding="utf-8")
+        self.assertIn(f'PROFILE_UPGRADE_NIGHTLY_LINUX_SHA256 = "{proof["env"]["UPGRADE_BASELINE_SHA256"]}"', nightly)
+        self.assertIn(f'.g{baseline["with"]["ref"][:8]}"', nightly)
+        self.assertIn("--platform linux-amd64-musl", proof["run"])
+        self.assertIn("--upgrade-from-linux-archive", proof["run"])
+        self.assertEqual(retained["with"]["if-no-files-found"], "error")
+        self.assertLess(musl["steps"].index(proof), musl["steps"].index(retained))
+
     def test_fedora_rehearsal_uses_the_release_control_source_and_pins(self):
         release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
         job = jobs("release-fedora.yml")["installed-rpm"]
