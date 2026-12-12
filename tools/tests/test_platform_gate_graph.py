@@ -250,9 +250,21 @@ class TestPlatformGraph(unittest.TestCase):
             "windows-x64", "windows-arm64", "linux-x64", "linux-arm64",
         })
         self.assertEqual(set(release["assemble-candidate"]["needs"]), {
-            "prepare", "native-package-smoke", "musl-package", "image-native-validation", "android-package",
+            "prepare", "native-package-smoke", "musl-package", "native-nas-package", "image-native-validation", "android-package",
             "android-apk-package", "android-apk-admission", "android-apk-qualification",
         })
+        nas = release["native-nas-package"]
+        self.assertEqual(nas["needs"], ["prepare", "musl-package"])
+        self.assertEqual(nas["strategy"]["matrix"]["include"], [
+            {"architecture": "amd64", "target": "x64"}, {"architecture": "arm64", "target": "arm64"},
+        ])
+        self.assertIn("needs.prepare.outputs.channel == 'stable'", nas["if"])
+        self.assertIn("inputs.native_nas_packages && needs.prepare.outputs.publish == 'false'", nas["if"])
+        self.assertIn("needs.native-nas-package.result == 'success'", release["assemble-candidate"]["if"])
+        downloads = [step for step in release["assemble-candidate"]["steps"]
+                     if step.get("with", {}).get("pattern") == "emulebb-rust-native-nas-*"]
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual(downloads[0]["if"], "${{ needs.prepare.outputs.channel == 'stable' }}")
         self.assertNotIn("needs.optional-fedora.result", release["assemble-candidate"]["if"])
         self.assertIn("needs.prepare.outputs.distributions == 'true'", release["optional-fedora"]["if"])
         optional = release["optional-distributions"]

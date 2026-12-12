@@ -1053,6 +1053,7 @@ def check_workflow_job_timeouts(
             "optional-macos-smoke": 30,
             "optional-release-platforms": 5,
             "musl-package": 60,
+            "native-nas-package": 15,
             "android-package": 60,
             "android-apk-admission": 5,
             "image-candidate": 45,
@@ -1801,12 +1802,13 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     if not any(step.get("with", {}).get("path") == ".ci/emulebb-build"
                and step["with"].get("ref") == shell_authority for step in steps):
         errors.append("Android shell packaging must preserve the selected channel's Builder authority")
-    expected_needs = ["prepare", "native-package-smoke", "musl-package", "image-native-validation", "android-package",
+    expected_needs = ["prepare", "native-package-smoke", "musl-package", "native-nas-package", "image-native-validation", "android-package",
                       "android-apk-package", "android-apk-admission", "android-apk-qualification"]
     if assemble.get("needs") != expected_needs:
         errors.append("Candidate assembly must retain every native/image/Android prerequisite")
     expected_condition = """${{ !cancelled() && !inputs.android_api28_candidate && needs.prepare.result == 'success' &&
         needs.native-package-smoke.result == 'success' && needs.musl-package.result == 'success' &&
+        (needs.prepare.outputs.channel != 'stable' || needs.native-nas-package.result == 'success') &&
         needs.image-native-validation.result == 'success' &&
         (needs.android-package.result == 'success' ||
          (needs.prepare.outputs.android == 'false' && needs.android-package.result == 'skipped')) &&
@@ -2028,7 +2030,7 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "${{ runner.temp }}/emulebb-rust-out/release/": "external release assets",
         "assemble-emulebb-rust-release-ci": "verified release assembly",
         "native-package-smoke:": "isolated package lifecycle job",
-        "needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]": "base candidate dependency on native lifecycle and nightly Android evidence",
+        "needs: [prepare, native-package-smoke, musl-package, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]": "base candidate dependency on native lifecycle, Stable NAS and nightly Android evidence",
         "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest]": "sealing waits for Gluetun recovery and optional qualification",
         "stage-rust-windows-x86-distribution-ci": "sealed x86 package requires its native guest receipt",
         "stage-rust-gnu-port-distribution-ci": "sealed GNU ports require independently verified guest receipts",

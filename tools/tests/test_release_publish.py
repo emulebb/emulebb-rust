@@ -773,6 +773,18 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                      "[NVIDIA SHIELD and Fire TV model compatibility]"):
             self.assertIn(text, rendered)
 
+    def test_stable_native_nas_links_describe_static_checks(self) -> None:
+        suffixes = ("synology-dsm-amd64.spk", "synology-dsm-arm64.spk", "qnap-qts-amd64.qpkg", "qnap-qts-arm64.qpkg")
+        data = self.inventory(suffixes)
+        stem = f"emulebb-rust-v{data['releaseVersion']}-"
+        data.update(channel="stable", nativeNasPackages={
+            suffix.rsplit(".", 1)[0]: {"asset": stem + suffix} for suffix in suffixes
+        })
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        for vendor in ("Synology DSM", "QNAP QTS"):
+            for cpu in ("x86-64", "ARM64"):
+                self.assertIn(f"| {vendor} {cpu} · static package checks |", rendered)
+
     def test_nightly_lists_each_admitted_package_above_supporting_files(self) -> None:
         packages = {
             "alpine-x86_64": ("linux-x86_64-alpine.apk",), "alpine-aarch64": ("linux-aarch64-alpine.apk",),

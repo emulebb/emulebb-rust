@@ -451,6 +451,20 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         groups["Android native shell archives"] = [(abi, link(name)) for abi, name in android]
         payloads.update(name for _, name in android)
 
+    native_nas = data.get("nativeNasPackages", {})
+    for vendor, label, extension in (("synology-dsm", "Synology DSM", "spk"), ("qnap-qts", "QNAP QTS", "qpkg")):
+        for cpu, cpu_label in (("amd64", "x86-64"), ("arm64", "ARM64")):
+            lane = f"{vendor}-{cpu}"
+            if lane not in native_nas:
+                continue
+            name = f"{stem}{lane}.{extension}"
+            if name not in names or native_nas[lane].get("asset") != name:
+                raise RuntimeError(f"Verified native NAS lane is missing its download: {name}")
+            groups.setdefault("Additional packages", []).append(
+                (f"{label} {cpu_label} · static package checks", link(name))
+            )
+            payloads.add(name)
+
     distributions = data.get("optionalDistributions", {})
     optional_downloads = {
         "alpine-x86_64": (("Alpine x86_64 · guest smoke", stem + "linux-x86_64-alpine.apk"),),

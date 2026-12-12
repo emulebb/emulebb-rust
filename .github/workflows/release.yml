@@ -27,6 +27,10 @@ on:
         description: "Run the published Windows x64 profile upgrade witness for this unpublished candidate"
         type: boolean
         default: false
+      native_nas_packages:
+        description: "Build the native DSM and QTS packages for this unpublished candidate"
+        type: boolean
+        default: false
       publish_stable:
         description: "Publish an existing approved Stable tag, e.g. rust-v1.2.3, on main; requires the exact source SHA in ref"
         type: string
@@ -119,12 +123,12 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
-  EMULEBB_BUILD_TESTS_REF: e504ee67c96933a1b9b9ffdc4c1581541e15333e
-  EMULEBB_TOOLING_REF: 2f0d4c821cb903925c7fe9b75e4f7bbacbab4e30
+  EMULEBB_BUILD_TESTS_REF: cd92bbb2b7d631a0c94b72924698c2edf4a18c8e
+  EMULEBB_TOOLING_REF: 6aa32fa25b4789b449eab37f20c010fd12a9417b
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
-  EMULEBB_RELEASE_VALIDATOR_REF: 94550066cb2ea6bd0366bf25b3923de310cfd445
-  EMULEBB_APK_BUILD_REF: 94550066cb2ea6bd0366bf25b3923de310cfd445
+  EMULEBB_RELEASE_VALIDATOR_REF: 15d14789456e7153b51067165b1d5792d163b862
+  EMULEBB_APK_BUILD_REF: 15d14789456e7153b51067165b1d5792d163b862
   EMULEBB_APK_BUILD_TESTS_REF: f23ae6967896e85d21a2aef8c20d149023ab9247
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
@@ -728,7 +732,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: 94550066cb2ea6bd0366bf25b3923de310cfd445
+      EMULEBB_BUILD_REF: 15d14789456e7153b51067165b1d5792d163b862
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -800,6 +804,7 @@ jobs:
           if ($packages.Count -ne 1) { throw 'Expected one Windows x86 ZIP from this run' }
           python -B emulebb-build-tests/scripts/qualify-windows-x86-nightly.py `
             --package $packages[0].FullName --source-sha $env:EXPECTED_SOURCE --channel $env:EXPECTED_CHANNEL `
+            --require-mechanical-volume-lease `
             --harness-sha $env:EMULEBB_BUILD_TESTS_REF --rust-repo emulebb-rust `
             --contract emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml `
             --report-dir (Join-Path $env:EMULEBB_WORKSPACE_OUTPUT_ROOT 'evidence')
@@ -987,6 +992,80 @@ jobs:
           name: emulebb-rust-musl-build-logs-${{ matrix.architecture }}
           path: ${{ runner.temp }}/emulebb-rust-out/reports/rust-linux/**/*.log
           if-no-files-found: warn
+          retention-days: 30
+
+  native-nas-package:
+    name: Native NAS packages (${{ matrix.architecture }})
+    if: >-
+      ${{ !inputs.android_api28_candidate && (needs.prepare.outputs.channel == 'stable' ||
+          (inputs.native_nas_packages && needs.prepare.outputs.publish == 'false')) }}
+    needs: [prepare, musl-package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {architecture: amd64, target: x64}
+          - {architecture: arm64, target: arm64}
+    env:
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      ARCHITECTURE: ${{ matrix.architecture }}
+      PACKAGE_TARGET: ${{ matrix.target }}
+    steps:
+      - name: Checkout the exact Rust source for package metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: .ci/candidate
+          persist-credentials: false
+      - name: Checkout the pinned native NAS packager
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}
+          path: .ci/nas-builder
+          persist-credentials: false
+      - name: Checkout the reviewed QNAP Development Kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: qnap-dev/QDK
+          ref: b4defae2a49fb61a1d2eb8705114e65694281ef5
+          path: .ci/qdk
+          persist-credentials: false
+      - name: Download the exact same-run static musl archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emulebb-rust-musl-payload-${{ matrix.architecture }}
+          path: ${{ runner.temp }}/emulebb-rust-out/nas-source
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+      - name: Install packaging dependencies
+        run: python -m pip install click==8.4.1 pydantic==2.14.3
+      - name: Build and read back both native package formats
+        working-directory: .ci/nas-builder
+        shell: bash
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+        run: |
+          set -euo pipefail
+          archive="$EMULEBB_WORKSPACE_OUTPUT_ROOT/nas-source/emulebb-rust-v$RELEASE_VERSION-linux-$ARCHITECTURE-musl.tar.zst"
+          manifest_sha256="$(sha256sum "$archive.manifest.json" | cut -d ' ' -f 1)"
+          python -B -m emule_workspace package-rust-native-nas-ci \
+            --archive "$archive" --archive-manifest-sha256 "$manifest_sha256" --expected-source-sha "$SOURCE_SHA" \
+            --release-version "$RELEASE_VERSION" --architecture "$PACKAGE_TARGET" --package-revision "$GITHUB_RUN_NUMBER" \
+            --rust-repo "$GITHUB_WORKSPACE/.ci/candidate" --qdk-repo "$GITHUB_WORKSPACE/.ci/qdk" \
+            --artifact-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/nas-package"
+      - name: Retain native NAS packages and static receipts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emulebb-rust-native-nas-${{ matrix.architecture }}
+          path: ${{ runner.temp }}/emulebb-rust-out/nas-package/*
+          if-no-files-found: error
           retention-days: 30
 
   android-package:
@@ -1603,6 +1682,7 @@ jobs:
       ${{ !cancelled() && !inputs.android_api28_candidate && needs.prepare.result == 'success' &&
           needs.native-package-smoke.result == 'success' &&
           needs.musl-package.result == 'success' &&
+          (needs.prepare.outputs.channel != 'stable' || needs.native-nas-package.result == 'success') &&
           needs.image-native-validation.result == 'success' &&
           (needs.android-package.result == 'success' ||
            (needs.prepare.outputs.android == 'false' && needs.android-package.result == 'skipped')) &&
@@ -1612,7 +1692,7 @@ jobs:
            (needs.prepare.outputs.android == 'false' && needs.android-apk-admission.result == 'skipped')) &&
           (needs.android-apk-qualification.result == 'success' ||
            (needs.prepare.outputs.android == 'false' && needs.android-apk-qualification.result == 'skipped')) }}
-    needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]
+    needs: [prepare, native-package-smoke, musl-package, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -1739,6 +1819,13 @@ jobs:
           pattern: emulebb-rust-package-smoke-*
           merge-multiple: true
           path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
+      - name: Download all four native NAS packages and receipts
+        if: ${{ needs.prepare.outputs.channel == 'stable' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: emulebb-rust-native-nas-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
       - &candidate-archives
         name: Download both OCI archives separately from public assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1835,7 +1922,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@94550066cb2ea6bd0366bf25b3923de310cfd445
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@15d14789456e7153b51067165b1d5792d163b862
     permissions:
       contents: read
       actions: read
@@ -1843,7 +1930,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
-      builder_ref: 94550066cb2ea6bd0366bf25b3923de310cfd445
+      builder_ref: 15d14789456e7153b51067165b1d5792d163b862
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1924,7 +2011,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@94550066cb2ea6bd0366bf25b3923de310cfd445
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@15d14789456e7153b51067165b1d5792d163b862
     permissions:
       actions: read
       contents: read
@@ -1933,8 +2020,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 94550066cb2ea6bd0366bf25b3923de310cfd445
-      harness_sha: e504ee67c96933a1b9b9ffdc4c1581541e15333e
+      builder_sha: 15d14789456e7153b51067165b1d5792d163b862
+      harness_sha: cd92bbb2b7d631a0c94b72924698c2edf4a18c8e
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -1943,7 +2030,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@94550066cb2ea6bd0366bf25b3923de310cfd445
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@15d14789456e7153b51067165b1d5792d163b862
     permissions:
       actions: read
       contents: read
@@ -1952,8 +2039,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 94550066cb2ea6bd0366bf25b3923de310cfd445
-      harness_sha: e504ee67c96933a1b9b9ffdc4c1581541e15333e
+      builder_sha: 15d14789456e7153b51067165b1d5792d163b862
+      harness_sha: cd92bbb2b7d631a0c94b72924698c2edf4a18c8e
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
