@@ -3,7 +3,13 @@
 use std::collections::{HashMap, HashSet};
 #[cfg(any(target_os = "android", test))]
 use std::net::SocketAddrV4;
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "openbsd",
+))]
 use std::process::Command;
 use std::{net::Ipv4Addr, sync::Arc};
 
@@ -468,7 +474,12 @@ fn platform_default_route_interfaces() -> HashSet<String> {
         .unwrap_or_default()
 }
 
-#[cfg(target_os = "freebsd")]
+#[cfg(any(
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+))]
 fn platform_default_route_interfaces() -> HashSet<String> {
     Command::new("/sbin/route")
         .args(["-n", "get", "-inet", "default"])
@@ -479,7 +490,14 @@ fn platform_default_route_interfaces() -> HashSet<String> {
         .unwrap_or_default()
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd", test))]
+#[cfg(any(
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    test,
+))]
 fn parse_bsd_default_route_interface(route: &str) -> HashSet<String> {
     route
         .lines()
@@ -548,6 +566,9 @@ fn android_route_hint_interfaces(
     target_os = "linux",
     target_os = "macos",
     target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
     target_os = "android"
 )))]
 fn platform_default_route_interfaces() -> HashSet<String> {
