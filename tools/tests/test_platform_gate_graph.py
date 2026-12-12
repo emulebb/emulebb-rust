@@ -26,6 +26,19 @@ def jobs(name):
 
 
 class TestPlatformGraph(unittest.TestCase):
+    def test_loongarch_media_pins_are_explicit_inputs_in_both_release_entry_points(self):
+        release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        events = release[True]
+        dispatch = events["workflow_dispatch"]["inputs"]
+        reusable = events["workflow_call"]["inputs"]
+        ports, = (step for step in release["jobs"]["prepare"]["steps"] if step.get("id") == "ports")
+        for field in ("iso_sha256", "checksums_sha256", "media_run_id", "media_artifact_id", "media_artifact_digest"):
+            key = "loongarch_" + field
+            with self.subTest(key=key):
+                self.assertEqual(dispatch[key], reusable[key])
+                self.assertEqual(dispatch[key]["type"], "string")
+                self.assertEqual(ports["env"][field.upper()], "${{ inputs." + key + " }}")
+
     @unittest.skipUnless(BASH, "Bash is required")
     def test_ports_require_signed_media_before_a_stable_or_full_nightly_run(self):
         prepare = jobs("release.yml")["prepare"]

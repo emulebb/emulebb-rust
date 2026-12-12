@@ -27,6 +27,26 @@ on:
         description: "Publish an existing approved Stable tag, e.g. rust-v1.2.3, on main; requires the exact source SHA in ref"
         type: string
         required: false
+      loongarch_iso_sha256: &loongarch-iso
+        description: "SHA-256 of the selected signed Debian LoongArch64 netinst ISO"
+        type: string
+        default: ""
+      loongarch_checksums_sha256: &loongarch-checksums
+        description: "SHA-256 of the selected ISO's Debian-signed checksum list"
+        type: string
+        default: ""
+      loongarch_media_run_id: &loongarch-media-run
+        description: "Successful Builder main run that retained the signed LoongArch64 media"
+        type: string
+        default: ""
+      loongarch_media_artifact_id: &loongarch-media-artifact
+        description: "Exact short-lived artifact ID from the Builder LoongArch64 media intake"
+        type: string
+        default: ""
+      loongarch_media_artifact_digest: &loongarch-media-digest
+        description: "SHA-256 of the retained LoongArch64 media artifact ZIP"
+        type: string
+        default: ""
   workflow_call:
     inputs:
       platform_profile:
@@ -68,26 +88,11 @@ on:
         description: "Require Arch Linux ARM64, Windows 10 x86, IBM Z and LoongArch64 in this main Nightly"
         type: boolean
         default: false
-      loongarch_iso_sha256:
-        description: "SHA-256 of the selected signed Debian LoongArch64 netinst ISO"
-        type: string
-        default: ""
-      loongarch_checksums_sha256:
-        description: "SHA-256 of the selected ISO's Debian-signed checksum list"
-        type: string
-        default: ""
-      loongarch_media_run_id:
-        description: "Successful Builder main run that retained the signed LoongArch64 media"
-        type: string
-        default: ""
-      loongarch_media_artifact_id:
-        description: "Exact short-lived artifact ID from the Builder LoongArch64 media intake"
-        type: string
-        default: ""
-      loongarch_media_artifact_digest:
-        description: "SHA-256 of the retained LoongArch64 media artifact ZIP"
-        type: string
-        default: ""
+      loongarch_iso_sha256: *loongarch-iso
+      loongarch_checksums_sha256: *loongarch-checksums
+      loongarch_media_run_id: *loongarch-media-run
+      loongarch_media_artifact_id: *loongarch-media-artifact
+      loongarch_media_artifact_digest: *loongarch-media-digest
     secrets:
       EMULEBB_ANDROID_KEYSTORE_BASE64:
         required: false
@@ -244,11 +249,11 @@ jobs:
           APPROVED_SOURCE: ${{ inputs.ref }}
           STABLE_TAG: ${{ inputs.publish_stable }}
           REHEARSE_DISTRIBUTIONS: ${{ inputs.rehearse_optional_distributions || false }}
-          ISO_SHA256: ${{ steps.identity.outputs.channel == 'stable' && vars.EMULEBB_LOONGARCH_ISO_SHA256 || inputs.loongarch_iso_sha256 }}
-          CHECKSUMS_SHA256: ${{ steps.identity.outputs.channel == 'stable' && vars.EMULEBB_LOONGARCH_CHECKSUMS_SHA256 || inputs.loongarch_checksums_sha256 }}
-          MEDIA_RUN_ID: ${{ steps.identity.outputs.channel == 'stable' && vars.EMULEBB_LOONGARCH_MEDIA_RUN_ID || inputs.loongarch_media_run_id }}
-          MEDIA_ARTIFACT_ID: ${{ steps.identity.outputs.channel == 'stable' && vars.EMULEBB_LOONGARCH_MEDIA_ARTIFACT_ID || inputs.loongarch_media_artifact_id }}
-          MEDIA_ARTIFACT_DIGEST: ${{ steps.identity.outputs.channel == 'stable' && vars.EMULEBB_LOONGARCH_MEDIA_ARTIFACT_DIGEST || inputs.loongarch_media_artifact_digest }}
+          ISO_SHA256: ${{ inputs.loongarch_iso_sha256 }}
+          CHECKSUMS_SHA256: ${{ inputs.loongarch_checksums_sha256 }}
+          MEDIA_RUN_ID: ${{ inputs.loongarch_media_run_id }}
+          MEDIA_ARTIFACT_ID: ${{ inputs.loongarch_media_artifact_id }}
+          MEDIA_ARTIFACT_DIGEST: ${{ inputs.loongarch_media_artifact_digest }}
         run: |
           set -euo pipefail
           mode=none
@@ -278,7 +283,7 @@ jobs:
           fi
           if [[ "$mode" == full || -n "$ISO_SHA256$CHECKSUMS_SHA256$MEDIA_RUN_ID$MEDIA_ARTIFACT_ID$MEDIA_ARTIFACT_DIGEST" ]]; then
             if [[ ! "$ISO_SHA256" =~ ^[0-9a-f]{64}$ || ! "$CHECKSUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-              echo '::error::Select the signed LoongArch ISO and checksum list SHA-256 values. Stable reads EMULEBB_LOONGARCH_ISO_SHA256 and EMULEBB_LOONGARCH_CHECKSUMS_SHA256.'
+              echo '::error::Set loongarch_iso_sha256 and loongarch_checksums_sha256 to the signed Debian media SHA-256 values.'
               exit 1
             fi
           fi
