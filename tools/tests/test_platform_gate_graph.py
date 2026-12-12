@@ -271,6 +271,7 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(set(release["assemble-candidate"]["needs"]), {
             "prepare", "native-package-smoke", "musl-package", "native-nas-package", "image-native-validation", "android-package",
             "android-apk-package", "android-apk-admission", "android-apk-qualification",
+            "android-apk-profile-upgrade",
         })
         nas = release["native-nas-package"]
         self.assertEqual(nas["needs"], ["prepare", "musl-package"])

@@ -965,7 +965,7 @@ package-emulebb-rust-ci --release-version 0.1.0-beta.2 --target-os ${{ matrix.os
 validate-emulebb-rust-image-ci
 path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v0.1.0-beta.2
 assemble-emulebb-rust-release-ci
-needs: [prepare, native-package-smoke, musl-package, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]
+needs: [prepare, native-package-smoke, musl-package, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
 needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest]
 stage-rust-gnu-port-distribution-ci
 needs.gluetun-controlled.result == 'success'

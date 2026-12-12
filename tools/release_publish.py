@@ -211,6 +211,7 @@ def resolve_workflow_release(
     *, event_name: str, ref_type: str, ref_name: str, requested_channel: str,
     requested_version: str, publish: bool, stable_rehearsal: bool,
     rehearse_distributions: bool, cargo_version: str, stable_tag: str = "", branch_diagnostic: bool = False,
+    android_profile_upgrade: bool = False,
 ) -> dict[str, str]:
     """Bind build and publication intent to the trusted workflow event and source."""
     if stable_tag:
@@ -241,6 +242,8 @@ def resolve_workflow_release(
     if branch_diagnostic and (event_name != "workflow_dispatch" or ref_type != "branch" or ref_name == "main"
                               or channel != "nightly" or publish or rehearse_distributions):
         raise RuntimeError("Branch diagnostics require an unpublished Nightly on a topic branch")
+    if android_profile_upgrade and not branch_diagnostic:
+        raise RuntimeError("An explicit Android profile upgrade requires an unpublished branch diagnostic")
     version = resolve_release_version(
         requested_version=requested_version, channel=channel, ref_name=ref_name,
         ref_type=ref_type, cargo_version=cargo_version, stable_rehearsal=stable_rehearsal,
@@ -250,7 +253,7 @@ def resolve_workflow_release(
         "version": version,
         "channel": channel,
         "publish": str(publish).lower(),
-        "android": str(not branch_diagnostic and channel in {"stable", "nightly"}).lower(),
+        "android": str(android_profile_upgrade or not branch_diagnostic and channel in {"stable", "nightly"}).lower(),
         "distributions": str(channel == "stable" or (channel == "nightly" and (publish or rehearse_distributions))).lower(),
     }
 
@@ -1034,7 +1037,7 @@ def build_parser() -> argparse.ArgumentParser:
     intent.add_argument("--requested-channel", default="")
     intent.add_argument("--requested-version", default="")
     intent.add_argument("--stable-tag", default="")
-    for flag in ("publish", "stable-rehearsal", "rehearse-distributions", "branch-diagnostic"):
+    for flag in ("publish", "stable-rehearsal", "rehearse-distributions", "branch-diagnostic", "android-profile-upgrade"):
         intent.add_argument(f"--{flag}", choices=("true", "false"), default="false")
     intent.add_argument("--source-root", type=Path, default=ROOT)
     intent.add_argument("--github-output", required=True, type=Path)
@@ -1146,6 +1149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             publish=args.publish == "true", stable_rehearsal=args.stable_rehearsal == "true",
             rehearse_distributions=args.rehearse_distributions == "true", cargo_version=workspace_version(args.source_root),
             stable_tag=args.stable_tag, branch_diagnostic=args.branch_diagnostic == "true",
+            android_profile_upgrade=args.android_profile_upgrade == "true",
         )
         with args.github_output.open("a", encoding="utf-8", newline="\n") as stream:
             for key, value in outputs.items():

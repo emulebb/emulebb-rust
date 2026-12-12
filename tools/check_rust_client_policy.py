@@ -1327,9 +1327,9 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
             or gate.get("permissions") != {"contents": "read", "actions": "read"}):
         errors.append("Release input preflight must be unconditional and read-only after release preparation")
     producers = {
-        "native-package": "${{ !inputs.android_api28_candidate }}",
+        "native-package": "${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}",
         "optional-macos-package": "${{ needs.prepare.outputs.platform_profile == 'windows-linux' }}",
-        "musl-package": "${{ !inputs.android_api28_candidate }}",
+        "musl-package": "${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}",
         "android-package": "${{ needs.prepare.outputs.android == 'true' }}",
         "android-apk-package": "${{ needs.prepare.outputs.android == 'true' }}",
     }
@@ -1803,7 +1803,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
                and step["with"].get("ref") == shell_authority for step in steps):
         errors.append("Android shell packaging must preserve the selected channel's Builder authority")
     expected_needs = ["prepare", "native-package-smoke", "musl-package", "native-nas-package", "image-native-validation", "android-package",
-                      "android-apk-package", "android-apk-admission", "android-apk-qualification"]
+                      "android-apk-package", "android-apk-admission", "android-apk-qualification", "android-apk-profile-upgrade"]
     if assemble.get("needs") != expected_needs:
         errors.append("Candidate assembly must retain every native/image/Android prerequisite")
     expected_condition = """${{ !cancelled() && !inputs.android_api28_candidate && needs.prepare.result == 'success' &&
@@ -1818,7 +1818,9 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         (needs.android-apk-admission.result == 'success' ||
          (needs.prepare.outputs.android == 'false' && needs.android-apk-admission.result == 'skipped')) &&
         (needs.android-apk-qualification.result == 'success' ||
-         (needs.prepare.outputs.android == 'false' && needs.android-apk-qualification.result == 'skipped')) }}"""
+         (needs.prepare.outputs.android == 'false' && needs.android-apk-qualification.result == 'skipped')) &&
+        (needs.android-apk-profile-upgrade.result == 'success' ||
+         (needs.prepare.outputs.channel != 'stable' && needs.android-apk-profile-upgrade.result == 'skipped')) }}"""
     if " ".join(assemble.get("if", "").split()) != " ".join(expected_condition.split()):
         errors.append("Candidate assembly must require its release proofs and exclude branch diagnostics")
     downloads = [step for step in assemble.get("steps", [])
@@ -1939,12 +1941,20 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
                       "emulebb-rust-android-developer-payload-x86_64"]
     if len(peer_downloads) != 1 or peer_downloads[0].get("if") != "${{ !contains(fromJSON('[\"apk28\",\"apk29\",\"apk30\"]'), matrix.image) }}":
         errors.append("Only modern APK guests may consume the same-source x86_64 peer")
-    for job in (package, admission, qualify):
-        if job.get("if") != android_required or "continue-on-error" in job:
+    profile_upgrade = jobs.get("android-apk-profile-upgrade", {})
+    for job, condition in ((package, android_required), (admission, android_required),
+                           (qualify, "${{ needs.prepare.outputs.android == 'true' && !inputs.android_profile_upgrade }}"),
+                           (profile_upgrade, "${{ needs.prepare.outputs.android == 'true' && (inputs.android_profile_upgrade || needs.prepare.outputs.channel == 'stable') }}")):
+        if job.get("if") != condition or "continue-on-error" in job:
             errors.append("APK jobs must follow validated Android inventory without failure waivers")
         if any("continue-on-error" in step for step in job.get("steps", [])):
             errors.append("APK steps must not waive failures")
     for job, command, fragments in (
+        (profile_upgrade, "qualify-rust-android-apk-ci --image apk34 --universal-api28 --profile-upgrade", (
+            '--apk-manifest-sha256 "$APK_MANIFEST_SHA256" --apk-source-sha "$EXPECTED_SOURCE_SHA"',
+            '--expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256" --apk-version-code "$EMULEBB_ANDROID_VERSION_CODE"',
+            '--apk-build-ref "$APK_BUILD_REF" --apk-harness-ref "$APK_HARNESS_REF"',
+        )),
         (package, "package-rust-android-apk-ci", ('--expected-source-sha "$EXPECTED_SOURCE_SHA"',
             '--expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
             '--version-code "$EMULEBB_ANDROID_VERSION_CODE"', '--channel "$RELEASE_CHANNEL"',
@@ -2031,7 +2041,7 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "${{ runner.temp }}/emulebb-rust-out/release/": "external release assets",
         "assemble-emulebb-rust-release-ci": "verified release assembly",
         "native-package-smoke:": "isolated package lifecycle job",
-        "needs: [prepare, native-package-smoke, musl-package, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]": "base candidate dependency on native lifecycle, Stable NAS and nightly Android evidence",
+        "needs: [prepare, native-package-smoke, musl-package, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]": "base candidate dependency on native lifecycle, Stable NAS and Android evidence",
         "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest]": "sealing waits for Gluetun recovery and optional qualification",
         "stage-rust-windows-x86-distribution-ci": "sealed x86 package requires its native guest receipt",
         "stage-rust-gnu-port-distribution-ci": "sealed GNU ports require independently verified guest receipts",

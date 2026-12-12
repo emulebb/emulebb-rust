@@ -35,8 +35,12 @@ on:
         description: "Run the published Linux x64 musl profile upgrade witness for this unpublished candidate"
         type: boolean
         default: false
+      android_profile_upgrade:
+        description: "Exercise the published Android profile upgrade on the owned API 34 emulator"
+        type: boolean
+        default: false
       branch_diagnostic_version:
-        description: "Dated Nightly version for unpublished Windows/Linux profile or NAS diagnostics on a topic branch"
+        description: "Dated Nightly version for an unpublished profile or NAS diagnostic on a topic branch"
         type: string
         default: ""
       publish_stable:
@@ -131,13 +135,13 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
-  EMULEBB_BUILD_TESTS_REF: 2444b3b294e72e984f2f1cfe5acd5d56f3017439
+  EMULEBB_BUILD_TESTS_REF: 0ff3b0fd24696dfdb282f613c8c894ece7156aae
   EMULEBB_TOOLING_REF: 6aa32fa25b4789b449eab37f20c010fd12a9417b
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
-  EMULEBB_RELEASE_VALIDATOR_REF: 6977278bd2da11fdaea016ceb94406a63c385736
-  EMULEBB_APK_BUILD_REF: 6977278bd2da11fdaea016ceb94406a63c385736
-  EMULEBB_APK_BUILD_TESTS_REF: f23ae6967896e85d21a2aef8c20d149023ab9247
+  EMULEBB_RELEASE_VALIDATOR_REF: 6ec3894b67bd8591529d3aa2413b716986385590
+  EMULEBB_APK_BUILD_REF: 6ec3894b67bd8591529d3aa2413b716986385590
+  EMULEBB_APK_BUILD_TESTS_REF: 0ff3b0fd24696dfdb282f613c8c894ece7156aae
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
@@ -237,6 +241,7 @@ jobs:
           STABLE_REHEARSAL: ${{ inputs.stable_rehearsal || false }}
           STABLE_TAG: ${{ inputs.publish_stable }}
           BRANCH_DIAGNOSTIC: ${{ inputs.branch_diagnostic_version && 'true' || 'false' }}
+          ANDROID_UPGRADE: ${{ inputs.android_profile_upgrade || false }}
         run: >-
           python tools/release_publish.py workflow-identity
           --event-name "$GITHUB_EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --ref-type "$GITHUB_REF_TYPE"
@@ -245,6 +250,7 @@ jobs:
           --stable-rehearsal "$STABLE_REHEARSAL"
           --stable-tag "$STABLE_TAG"
           --branch-diagnostic "$BRANCH_DIAGNOSTIC"
+          --android-profile-upgrade "$ANDROID_UPGRADE"
           --github-output "$GITHUB_OUTPUT" --source-root .ci/candidate
       - name: Bind the platform inventory before any producer runs
         id: profile
@@ -252,7 +258,9 @@ jobs:
           VALIDATED_CHANNEL: ${{ steps.identity.outputs.channel }}
           VALIDATED_PUBLISH: ${{ steps.identity.outputs.publish }}
           BRANCH_DIAGNOSTIC_VERSION: ${{ inputs.branch_diagnostic_version }}
-          REQUESTED_BRANCH_DIAGNOSTIC: ${{ inputs.windows_profile_upgrade || inputs.linux_profile_upgrade || inputs.native_nas_packages || false }}
+          REQUESTED_BRANCH_DIAGNOSTIC: ${{ inputs.windows_profile_upgrade || inputs.linux_profile_upgrade || inputs.android_profile_upgrade || inputs.native_nas_packages || false }}
+          ANDROID_UPGRADE: ${{ inputs.android_profile_upgrade || false }}
+          DESKTOP_DIAGNOSTIC: ${{ inputs.windows_profile_upgrade || inputs.linux_profile_upgrade || inputs.native_nas_packages || false }}
         run: |
           set -euo pipefail
           test "$RELEASE_CHANNEL" = "$VALIDATED_CHANNEL"
@@ -263,6 +271,10 @@ jobs:
             test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
             test "$REQUESTED_BRANCH_DIAGNOSTIC" = true
             branch_diagnostic=true
+          fi
+          if [[ "$ANDROID_UPGRADE" == true ]]; then
+            test "$branch_diagnostic" = true
+            test "$DESKTOP_DIAGNOSTIC" = false
           fi
           python tools/release_publish.py platform-profile \
             --profile "$RELEASE_PLATFORM_PROFILE" --event-name "$GITHUB_EVENT_NAME" \
@@ -448,7 +460,7 @@ jobs:
 
   native-package:
     name: ${{ matrix.os }}-${{ matrix.arch }} package
-    if: ${{ !inputs.android_api28_candidate }}
+    if: ${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}
     needs: [prepare, verify-source]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -757,7 +769,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: 6977278bd2da11fdaea016ceb94406a63c385736
+      EMULEBB_BUILD_REF: 6ec3894b67bd8591529d3aa2413b716986385590
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -902,7 +914,7 @@ jobs:
 
   musl-package:
     name: Static musl ${{ matrix.architecture }}
-    if: ${{ !inputs.android_api28_candidate }}
+    if: ${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}
     needs: [prepare, verify-source]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -1445,7 +1457,7 @@ jobs:
 
   android-apk-qualification:
     name: Android application runtime (${{ matrix.image }})
-    if: ${{ needs.prepare.outputs.android == 'true' }}
+    if: ${{ needs.prepare.outputs.android == 'true' && !inputs.android_profile_upgrade }}
     needs: [prepare, android-apk-package, android-apk-admission, android-package]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -1453,7 +1465,7 @@ jobs:
       fail-fast: false
       matrix:
         image: [apk28, apk29, apk30, apk31, apk32, apk33, apk34, apk35, apk36, apk37]
-    env:
+    env: &android-runtime-env
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.apk_version_code }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
@@ -1473,7 +1485,8 @@ jobs:
       - *apk-python-dependencies
       - *apk-docker
       - *apk-buildx
-      - name: Grant this runner access to KVM
+      - &android-runtime-kvm
+        name: Grant this runner access to KVM
         run: |
           test -c /dev/kvm
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
@@ -1525,6 +1538,69 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: emulebb-rust-android-apk-runtime-failure-${{ matrix.image }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/emulebb-rust-out/reports/android-emulator-boot/*/validation.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  android-apk-profile-upgrade:
+    name: Upgrade and restore the signed Android profile (API 34)
+    if: ${{ needs.prepare.outputs.android == 'true' && (inputs.android_profile_upgrade || needs.prepare.outputs.channel == 'stable') }}
+    needs: [prepare, android-apk-package, android-apk-admission, android-package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env: *android-runtime-env
+    steps:
+      - *apk-checkout-source
+      - *apk-checkout-build
+      - *apk-checkout-tooling
+      - *apk-checkout-miniupnp
+      - *apk-checkout-pcp
+      - *apk-checkout-harness
+      - *apk-python
+      - *apk-python-dependencies
+      - *apk-docker
+      - *apk-buildx
+      - *android-runtime-kvm
+      - *apk-download
+      - name: Download the same-source native x86_64 peer archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emulebb-rust-android-developer-payload-x86_64
+          path: ${{ runner.temp }}/emulebb-rust-out/peer-input
+      - name: Exercise in-place upgrade, migration backup restore and verified transfer resume
+        id: qualify
+        working-directory: .ci/emulebb-build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_MANIFEST_SHA256: ${{ needs.android-apk-package.outputs.manifest_sha256 }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
+          EXPECTED_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          APK_BUILD_REF: ${{ needs.prepare.outputs.apk_build_ref }}
+          APK_HARNESS_REF: ${{ needs.prepare.outputs.apk_harness_ref }}
+          PEER_BUILD_REF: ${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.apk_build_ref || env.EMULEBB_BUILD_REF }}
+        run: |
+          set -euo pipefail
+          python -B -m emule_workspace qualify-rust-android-apk-ci --image apk34 --universal-api28 --profile-upgrade \
+            --channel "$RELEASE_CHANNEL" --release-version "$RELEASE_VERSION" \
+            --apk-payload "$EMULEBB_WORKSPACE_OUTPUT_ROOT/apk-input" \
+            --apk-manifest-name "emulebb-rust-v$RELEASE_VERSION-android-universal.apk.manifest.json" \
+            --apk-manifest-sha256 "$APK_MANIFEST_SHA256" --apk-source-sha "$EXPECTED_SOURCE_SHA" \
+            --expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256" --apk-version-code "$EMULEBB_ANDROID_VERSION_CODE" \
+            --peer-artifacts "$EMULEBB_WORKSPACE_OUTPUT_ROOT/peer-input" --peer-build-ref "$PEER_BUILD_REF" \
+            --apk-build-ref "$APK_BUILD_REF" --apk-harness-ref "$APK_HARNESS_REF" --github-output "$GITHUB_OUTPUT"
+      - name: Retain sanitized Android profile upgrade proof
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emulebb-rust-android-profile-upgrade
+          path: ${{ steps.qualify.outputs.qualification_path }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Retain sanitized Android profile upgrade failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emulebb-rust-android-profile-upgrade-failure
           path: ${{ runner.temp }}/emulebb-rust-out/reports/android-emulator-boot/*/validation.json
           if-no-files-found: warn
           retention-days: 30
@@ -1755,8 +1831,10 @@ jobs:
           (needs.android-apk-admission.result == 'success' ||
            (needs.prepare.outputs.android == 'false' && needs.android-apk-admission.result == 'skipped')) &&
           (needs.android-apk-qualification.result == 'success' ||
-           (needs.prepare.outputs.android == 'false' && needs.android-apk-qualification.result == 'skipped')) }}
-    needs: [prepare, native-package-smoke, musl-package, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]
+           (needs.prepare.outputs.android == 'false' && needs.android-apk-qualification.result == 'skipped')) &&
+          (needs.android-apk-profile-upgrade.result == 'success' ||
+           (needs.prepare.outputs.channel != 'stable' && needs.android-apk-profile-upgrade.result == 'skipped')) }}
+    needs: [prepare, native-package-smoke, musl-package, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -1998,7 +2076,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@6977278bd2da11fdaea016ceb94406a63c385736
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@6ec3894b67bd8591529d3aa2413b716986385590
     permissions:
       contents: read
       actions: read
@@ -2006,7 +2084,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
-      builder_ref: 6977278bd2da11fdaea016ceb94406a63c385736
+      builder_ref: 6ec3894b67bd8591529d3aa2413b716986385590
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -2087,7 +2165,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@6977278bd2da11fdaea016ceb94406a63c385736
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@6ec3894b67bd8591529d3aa2413b716986385590
     permissions:
       actions: read
       contents: read
@@ -2096,8 +2174,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 6977278bd2da11fdaea016ceb94406a63c385736
-      harness_sha: 2444b3b294e72e984f2f1cfe5acd5d56f3017439
+      builder_sha: 6ec3894b67bd8591529d3aa2413b716986385590
+      harness_sha: 0ff3b0fd24696dfdb282f613c8c894ece7156aae
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -2106,7 +2184,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@6977278bd2da11fdaea016ceb94406a63c385736
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@6ec3894b67bd8591529d3aa2413b716986385590
     permissions:
       actions: read
       contents: read
@@ -2115,8 +2193,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 6977278bd2da11fdaea016ceb94406a63c385736
-      harness_sha: 2444b3b294e72e984f2f1cfe5acd5d56f3017439
+      builder_sha: 6ec3894b67bd8591529d3aa2413b716986385590
+      harness_sha: 0ff3b0fd24696dfdb282f613c8c894ece7156aae
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
