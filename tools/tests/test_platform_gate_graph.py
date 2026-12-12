@@ -197,7 +197,9 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertLess(stage, admit)
         self.assertLess(admit, require)
         self.assertLess(require, retain)
-        self.assertEqual(stage_step["if"], require_step["if"])
+        self.assertIn("inputs.require_phase3_ports", stage_step["if"])
+        self.assertIn("inputs.require_phase3_ports", require_step["if"])
+        self.assertIn("needs.prepare.outputs.channel == 'stable'", require_step["if"])
         for distribution in ("arch-arm", "windows-x86", "gnu-s390x", "gnu-loong64"):
             self.assertIn(f'has("{distribution}")', require_step["run"])
         for job_name, label in (("ibm-z-guest", "IBM Z"), ("loongarch-guest", "LoongArch64")):
