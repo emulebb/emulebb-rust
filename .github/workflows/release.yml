@@ -127,12 +127,12 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
-  EMULEBB_BUILD_TESTS_REF: 35a25437b2c48760abe72b27494fbc2303c45db5
+  EMULEBB_BUILD_TESTS_REF: a20fdbf090206c91fc0725ac6674756368fa2a2e
   EMULEBB_TOOLING_REF: 6aa32fa25b4789b449eab37f20c010fd12a9417b
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
-  EMULEBB_RELEASE_VALIDATOR_REF: cb8e40d1f6f341c6c1329374fc47ad8d56a20be9
-  EMULEBB_APK_BUILD_REF: cb8e40d1f6f341c6c1329374fc47ad8d56a20be9
+  EMULEBB_RELEASE_VALIDATOR_REF: f9177699d946e7c1a75bc031980f1d16ba88900a
+  EMULEBB_APK_BUILD_REF: f9177699d946e7c1a75bc031980f1d16ba88900a
   EMULEBB_APK_BUILD_TESTS_REF: f23ae6967896e85d21a2aef8c20d149023ab9247
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
@@ -736,7 +736,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: cb8e40d1f6f341c6c1329374fc47ad8d56a20be9
+      EMULEBB_BUILD_REF: f9177699d946e7c1a75bc031980f1d16ba88900a
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -1976,7 +1976,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@cb8e40d1f6f341c6c1329374fc47ad8d56a20be9
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@f9177699d946e7c1a75bc031980f1d16ba88900a
     permissions:
       contents: read
       actions: read
@@ -1984,7 +1984,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
-      builder_ref: cb8e40d1f6f341c6c1329374fc47ad8d56a20be9
+      builder_ref: f9177699d946e7c1a75bc031980f1d16ba88900a
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -2065,7 +2065,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@cb8e40d1f6f341c6c1329374fc47ad8d56a20be9
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@f9177699d946e7c1a75bc031980f1d16ba88900a
     permissions:
       actions: read
       contents: read
@@ -2074,8 +2074,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: cb8e40d1f6f341c6c1329374fc47ad8d56a20be9
-      harness_sha: 35a25437b2c48760abe72b27494fbc2303c45db5
+      builder_sha: f9177699d946e7c1a75bc031980f1d16ba88900a
+      harness_sha: a20fdbf090206c91fc0725ac6674756368fa2a2e
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -2084,7 +2084,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@cb8e40d1f6f341c6c1329374fc47ad8d56a20be9
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@f9177699d946e7c1a75bc031980f1d16ba88900a
     permissions:
       actions: read
       contents: read
@@ -2093,8 +2093,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: cb8e40d1f6f341c6c1329374fc47ad8d56a20be9
-      harness_sha: 35a25437b2c48760abe72b27494fbc2303c45db5
+      builder_sha: f9177699d946e7c1a75bc031980f1d16ba88900a
+      harness_sha: a20fdbf090206c91fc0725ac6674756368fa2a2e
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
