@@ -325,7 +325,7 @@ jobs:
         id: android-code
         run: python tools/release_publish.py android-version-code --github-output "$GITHUB_OUTPUT"
       - name: Generate and preflight immutable-source release documents
-        if: ${{ !inputs.android_api28_candidate }}
+        if: ${{ !inputs.android_api28_candidate && steps.profile.outputs.branch_diagnostic != 'true' }}
         env:
           RELEASE_VERSION: ${{ steps.identity.outputs.version }}
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
@@ -336,7 +336,7 @@ jobs:
           --channel "$RELEASE_CHANNEL" --source-sha "$SOURCE_SHA"
           --source-root .ci/candidate --previous-ref "$PREVIOUS_REF" --output-dir "$RELEASE_DOCS_DIR"
       - name: Retain preflighted release documents
-        if: ${{ !inputs.android_api28_candidate }}
+        if: ${{ !inputs.android_api28_candidate && steps.profile.outputs.branch_diagnostic != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: emulebb-rust-release-documents
