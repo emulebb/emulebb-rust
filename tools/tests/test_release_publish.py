@@ -1002,7 +1002,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             final = root / "release"
             proof = root / "proof"
             owner = mock.Mock()
-            context, archive_identity = object(), object()
+            context, archive_identity = mock.Mock(channel="nightly"), object()
             owner.candidate_path.side_effect = lambda directory, _: directory / manifest
             digest = hashlib.sha256(original).hexdigest()
 

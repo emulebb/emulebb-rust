@@ -306,7 +306,7 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(set(seal["needs"]), {
             "prepare", "assemble-candidate", "optional-distributions", "optional-fedora",
             "optional-nas", "optional-compose", "optional-scoop", "gluetun-controlled",
-            "windows-x86-guest", "ibm-z-guest", "loongarch-guest",
+            "windows-x86-guest", "ibm-z-guest", "loongarch-guest", "bsd-packages",
         })
         for name in ("optional-nas", "optional-compose", "optional-scoop", "gluetun-controlled"):
             job = release[name]

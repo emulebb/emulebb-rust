@@ -85,7 +85,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: 79fd268c0b2f24b8e929eb9d9831500ef374d875
+          ref: 9cfc6bc2975e8af6eac9dcc2ce5d1a2afaeab31c
           path: builder
           persist-credentials: false
       - &fedora-harness-checkout
@@ -93,7 +93,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 5de3e7824ca84aeb6f67af811d47398426d8ae5d
+          ref: 8a5277f44289b6c75ae199dc9f4f58a188ece773
           path: harness
           persist-credentials: false
       - &fedora-tooling-checkout
@@ -101,7 +101,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
-          ref: bb67bacc1d8e4fec732783eac7d905b57d8b3f75
+          ref: 3d7833660e07a87775fd1c32b8ad4aba1fd0c4d2
           path: tooling
           persist-credentials: false
       - name: Download the source-bound GNU payload

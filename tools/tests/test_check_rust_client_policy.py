@@ -966,7 +966,9 @@ validate-emulebb-rust-image-ci
 path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v0.1.0-beta.2
 assemble-emulebb-rust-release-ci
 needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
-needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest]
+needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]
+needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success'
+--native-bsd-artifacts
 stage-rust-gnu-port-distribution-ci
 needs.gluetun-controlled.result == 'success'
 stage-rust-windows-x86-distribution-ci
@@ -981,6 +983,12 @@ name: emulebb-rust-release-documents
 --source-root .ci/candidate
 """
         self.assertEqual(CHECKER.check_release_output_paths(workflow), [])
+
+    def test_requires_native_bsd_qualification_for_stable_sealing(self) -> None:
+        workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        weakened = workflow.replace("needs.bsd-packages.result == 'success'", "true")
+        errors = CHECKER.check_release_output_paths(weakened)
+        self.assertTrue(any("Stable sealing requires successful native BSD qualification" in error for error in errors))
 
     def test_rejects_duplicate_package_smoke_runs(self) -> None:
         workflow = (CHECKER.ROOT / ".github" / "workflows" / "release.yml").read_text(

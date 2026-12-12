@@ -475,6 +475,21 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             )
             payloads.add(name)
 
+    native_bsd = data.get("nativeBsdPackages", {}).get("packages", {})
+    for (family, family_label, suffix) in (
+        ("freebsd", "FreeBSD", "pkg"), ("openbsd", "OpenBSD", "tgz"),
+        ("netbsd", "NetBSD", "tgz"), ("dragonfly", "DragonFly BSD", "pkg"),
+    ):
+        for cpu, cpu_label in (("x64", "x86-64"), ("arm64", "ARM64")):
+            lane = f"{family}-{cpu}"
+            if lane not in native_bsd:
+                continue
+            name = f"{stem}{lane}.{suffix}"
+            if name not in names or native_bsd[lane]["asset"]["name"] != name:
+                raise RuntimeError(f"Verified native BSD lane is missing its download: {name}")
+            groups.setdefault("BSD packages", []).append((f"{family_label} {cpu_label}", link(name)))
+            payloads.add(name)
+
     distributions = data.get("optionalDistributions", {})
     optional_downloads = {
         "alpine-x86_64": (("Alpine x86_64 · guest smoke", stem + "linux-x86_64-alpine.apk"),),
@@ -529,6 +544,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         for heading, title, anchor in (
             ("Portable Linux musl", "Portable Linux archives", "portable-linux-musl"),
             ("Android native shell archives", "Android shell archives", "android-native-shell-archives"),
+            ("BSD packages", "BSD packages", "bsd-packages"),
             ("Additional packages", "Additional packages", "additional-packages"),
         ):
             if groups.get(heading):
@@ -646,7 +662,8 @@ def release_finalization_lock(release_dir: Path):
 
 def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
                                qualified_distributions_dir: Path | None = None,
-                               base_manifest_sha256: str | None = None) -> dict[str, str]:
+                               base_manifest_sha256: str | None = None,
+                               native_bsd_artifacts: Path | None = None) -> dict[str, str]:
     """Serialize validation, final public-byte changes, candidate creation and recovery."""
     result = {}
     with release_finalization_lock(release_dir):
@@ -658,6 +675,10 @@ def finalize_release_candidate(owner, *, release_dir: Path, context, archives_di
             options = {} if base_manifest_sha256 is None else {"base_manifest_sha256": base_manifest_sha256}
             result = owner.admit_optional_distributions(release_dir, qualified_distributions_dir, context, **options)
             print(json.dumps({"optionalDistributions": result}, sort_keys=True))
+        if native_bsd_artifacts is not None:
+            if base_manifest_sha256 is None or native_bsd_artifacts.is_relative_to(release_dir):
+                raise RuntimeError("Native BSD admission requires a separate proof directory and a trusted base")
+            owner.admit_native_bsd(release_dir, native_bsd_artifacts, context, base_manifest_sha256)
         _finalize_release_candidate(
             owner, release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity,
         )
@@ -666,10 +687,13 @@ def finalize_release_candidate(owner, *, release_dir: Path, context, archives_di
 
 def extend_release_candidate(owner, *, base_release_dir: Path, base_manifest_sha256: str,
                              qualified_distributions_dir: Path, release_dir: Path, context,
-                             archives_dir: Path, archive_identity) -> dict[str, str]:
+                             archives_dir: Path, archive_identity,
+                             native_bsd_artifacts: Path | None = None) -> dict[str, str]:
     """Verify and extend a private copy of the base candidate before publication."""
     if SHA256_RE.fullmatch(base_manifest_sha256) is None:
         raise RuntimeError("Release extension requires the exact base candidate manifest SHA-256")
+    if (context.channel == "stable") != (native_bsd_artifacts is not None):
+        raise RuntimeError("Stable release finalization requires the same-run native BSD artifacts")
     if base_release_dir.is_symlink() or not base_release_dir.is_dir():
         raise RuntimeError("Release extension requires a real base candidate directory")
     base_release_dir = base_release_dir.resolve()
@@ -692,6 +716,7 @@ def extend_release_candidate(owner, *, base_release_dir: Path, base_manifest_sha
                 owner, release_dir=staged, context=context, archives_dir=archives_dir,
                 archive_identity=archive_identity, qualified_distributions_dir=qualified_distributions_dir,
                 base_manifest_sha256=base_manifest_sha256,
+                native_bsd_artifacts=native_bsd_artifacts,
             )
             staged.rename(release_dir)
     return result
@@ -1083,6 +1108,7 @@ def build_parser() -> argparse.ArgumentParser:
             candidate.add_argument("--base-release-dir", required=True, type=Path)
             candidate.add_argument("--base-manifest-sha256", required=True)
             candidate.add_argument("--qualified-distributions-dir", required=True, type=Path)
+            candidate.add_argument("--native-bsd-artifacts", type=Path)
             candidate.add_argument("--summary-output", type=Path)
         if command == "publish-images":
             candidate.add_argument("--assembled-candidate-sha256", required=True)
@@ -1178,6 +1204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     owner, **common, base_release_dir=args.base_release_dir,
                     base_manifest_sha256=args.base_manifest_sha256,
                     qualified_distributions_dir=args.qualified_distributions_dir.resolve(),
+                    native_bsd_artifacts=args.native_bsd_artifacts.absolute() if args.native_bsd_artifacts else None,
                 )
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if args.summary_output is not None:
@@ -1197,6 +1224,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise RuntimeError("Image publisher candidate differs from the assembled candidate")
                 require_publication_source(args.repository, args.source_sha)
                 if data.get("channel") == "stable":
+                    if not data.get("nativeBsdPackages"):
+                        raise RuntimeError("Stable publication requires the verified native BSD seal")
                     require_published_tag(args.repository, "rust-v" + args.release_version, args.source_sha)
                 publish_verified_images(
                     repository="ghcr.io/emulebb/emulebb-rust", version=args.release_version,

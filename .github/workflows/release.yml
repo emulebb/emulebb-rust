@@ -135,13 +135,13 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
-  EMULEBB_BUILD_TESTS_REF: 5de3e7824ca84aeb6f67af811d47398426d8ae5d
-  EMULEBB_TOOLING_REF: bb67bacc1d8e4fec732783eac7d905b57d8b3f75
+  EMULEBB_BUILD_TESTS_REF: 8a5277f44289b6c75ae199dc9f4f58a188ece773
+  EMULEBB_TOOLING_REF: 3d7833660e07a87775fd1c32b8ad4aba1fd0c4d2
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
-  EMULEBB_RELEASE_VALIDATOR_REF: 79fd268c0b2f24b8e929eb9d9831500ef374d875
-  EMULEBB_APK_BUILD_REF: 79fd268c0b2f24b8e929eb9d9831500ef374d875
-  EMULEBB_APK_BUILD_TESTS_REF: 5de3e7824ca84aeb6f67af811d47398426d8ae5d
+  EMULEBB_RELEASE_VALIDATOR_REF: 9cfc6bc2975e8af6eac9dcc2ce5d1a2afaeab31c
+  EMULEBB_APK_BUILD_REF: 9cfc6bc2975e8af6eac9dcc2ce5d1a2afaeab31c
+  EMULEBB_APK_BUILD_TESTS_REF: 8a5277f44289b6c75ae199dc9f4f58a188ece773
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: 499af4c4f5c247666b2130120e1ef21cc060551a
@@ -770,7 +770,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: 79fd268c0b2f24b8e929eb9d9831500ef374d875
+      EMULEBB_BUILD_REF: 9cfc6bc2975e8af6eac9dcc2ce5d1a2afaeab31c
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -2105,7 +2105,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@79fd268c0b2f24b8e929eb9d9831500ef374d875
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@9cfc6bc2975e8af6eac9dcc2ce5d1a2afaeab31c
     permissions:
       contents: read
       actions: read
@@ -2113,7 +2113,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
-      builder_ref: 79fd268c0b2f24b8e929eb9d9831500ef374d875
+      builder_ref: 9cfc6bc2975e8af6eac9dcc2ce5d1a2afaeab31c
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -2194,7 +2194,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@79fd268c0b2f24b8e929eb9d9831500ef374d875
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@9cfc6bc2975e8af6eac9dcc2ce5d1a2afaeab31c
     permissions:
       actions: read
       contents: read
@@ -2203,8 +2203,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 79fd268c0b2f24b8e929eb9d9831500ef374d875
-      harness_sha: 5de3e7824ca84aeb6f67af811d47398426d8ae5d
+      builder_sha: 9cfc6bc2975e8af6eac9dcc2ce5d1a2afaeab31c
+      harness_sha: 8a5277f44289b6c75ae199dc9f4f58a188ece773
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -2213,7 +2213,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@79fd268c0b2f24b8e929eb9d9831500ef374d875
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@9cfc6bc2975e8af6eac9dcc2ce5d1a2afaeab31c
     permissions:
       actions: read
       contents: read
@@ -2222,8 +2222,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 79fd268c0b2f24b8e929eb9d9831500ef374d875
-      harness_sha: 5de3e7824ca84aeb6f67af811d47398426d8ae5d
+      builder_sha: 9cfc6bc2975e8af6eac9dcc2ce5d1a2afaeab31c
+      harness_sha: 8a5277f44289b6c75ae199dc9f4f58a188ece773
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
@@ -2232,13 +2232,28 @@ jobs:
     secrets:
       retained_media_read_token: ${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN }}
 
+  bsd-packages:
+    name: Qualify seven native BSD packages
+    needs: [prepare, verify-source]
+    if: ${{ needs.prepare.outputs.channel == 'stable' }}
+    permissions:
+      contents: read
+      actions: read
+    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@9cfc6bc2975e8af6eac9dcc2ce5d1a2afaeab31c
+    with:
+      source_sha: ${{ needs.prepare.outputs.source_sha }}
+      release_version: ${{ needs.prepare.outputs.release_version }}
+      builder_sha: 9cfc6bc2975e8af6eac9dcc2ce5d1a2afaeab31c
+      harness_sha: 8a5277f44289b6c75ae199dc9f4f58a188ece773
+
   seal-distributions:
     name: Seal base candidate and qualified optional packages
-    needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest]
+    needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]
     # The daemon recovery fix ships in every Nightly. Optional bundle lanes qualify independently.
     if: >-
       ${{ !cancelled() && needs.prepare.result == 'success' &&
           needs.assemble-candidate.result == 'success' &&
+          (needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success') &&
           needs.gluetun-controlled.result == 'success' &&
           (needs.prepare.outputs.port_mode != 'full' || needs.windows-x86-guest.result == 'success') &&
           (needs.prepare.outputs.port_mode == 'none' || needs.ibm-z-guest.result == 'success') &&
@@ -2378,6 +2393,65 @@ jobs:
           if [[ "$LOONG_REQUESTED" == true ]]; then
             stage gnu-loong64 "$LOONG_VERIFIED_SHA"
           fi
+      - name: Require the seven distinct native BSD artifact IDs
+        if: ${{ needs.prepare.outputs.channel == 'stable' }}
+        env:
+          FREEBSD_X64_ID: ${{ needs.bsd-packages.outputs.freebsd-x64_artifact_id }}
+          FREEBSD_ARM64_ID: ${{ needs.bsd-packages.outputs.freebsd-arm64_artifact_id }}
+          OPENBSD_X64_ID: ${{ needs.bsd-packages.outputs.openbsd-x64_artifact_id }}
+          OPENBSD_ARM64_ID: ${{ needs.bsd-packages.outputs.openbsd-arm64_artifact_id }}
+          NETBSD_X64_ID: ${{ needs.bsd-packages.outputs.netbsd-x64_artifact_id }}
+          NETBSD_ARM64_ID: ${{ needs.bsd-packages.outputs.netbsd-arm64_artifact_id }}
+          DRAGONFLY_X64_ID: ${{ needs.bsd-packages.outputs.dragonfly-x64_artifact_id }}
+        run: |
+          set -euo pipefail
+          ids=("$FREEBSD_X64_ID" "$FREEBSD_ARM64_ID" "$OPENBSD_X64_ID" "$OPENBSD_ARM64_ID" "$NETBSD_X64_ID" "$NETBSD_ARM64_ID" "$DRAGONFLY_X64_ID")
+          for id in "${ids[@]}"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]]
+          done
+          test "$(printf '%s\n' "${ids[@]}" | sort -u | wc -l)" -eq 7
+      - name: Download the exact freebsd-x64 package and guest evidence
+        if: ${{ needs.prepare.outputs.channel == 'stable' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.bsd-packages.outputs.freebsd-x64_artifact_id }}
+          path: ${{ runner.temp }}/emulebb-rust-out/native-bsd/freebsd-x64
+      - name: Download the exact freebsd-arm64 package and guest evidence
+        if: ${{ needs.prepare.outputs.channel == 'stable' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.bsd-packages.outputs.freebsd-arm64_artifact_id }}
+          path: ${{ runner.temp }}/emulebb-rust-out/native-bsd/freebsd-arm64
+      - name: Download the exact openbsd-x64 package and guest evidence
+        if: ${{ needs.prepare.outputs.channel == 'stable' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.bsd-packages.outputs.openbsd-x64_artifact_id }}
+          path: ${{ runner.temp }}/emulebb-rust-out/native-bsd/openbsd-x64
+      - name: Download the exact openbsd-arm64 package and guest evidence
+        if: ${{ needs.prepare.outputs.channel == 'stable' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.bsd-packages.outputs.openbsd-arm64_artifact_id }}
+          path: ${{ runner.temp }}/emulebb-rust-out/native-bsd/openbsd-arm64
+      - name: Download the exact netbsd-x64 package and guest evidence
+        if: ${{ needs.prepare.outputs.channel == 'stable' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.bsd-packages.outputs.netbsd-x64_artifact_id }}
+          path: ${{ runner.temp }}/emulebb-rust-out/native-bsd/netbsd-x64
+      - name: Download the exact netbsd-arm64 package and guest evidence
+        if: ${{ needs.prepare.outputs.channel == 'stable' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.bsd-packages.outputs.netbsd-arm64_artifact_id }}
+          path: ${{ runner.temp }}/emulebb-rust-out/native-bsd/netbsd-arm64
+      - name: Download the exact dragonfly-x64 package and guest evidence
+        if: ${{ needs.prepare.outputs.channel == 'stable' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.bsd-packages.outputs.dragonfly-x64_artifact_id }}
+          path: ${{ runner.temp }}/emulebb-rust-out/native-bsd/dragonfly-x64
       - name: Admit exact passing packages before sealing the release
         id: candidate
         env:
@@ -2385,9 +2459,13 @@ jobs:
           BASE_MANIFEST_SHA256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
         run: |
           mkdir -p "$OUTPUT_ROOT/qualified-distributions"
+          bsd_args=()
+          if [[ "$RELEASE_CHANNEL" == stable ]]; then
+            bsd_args+=(--native-bsd-artifacts "$OUTPUT_ROOT/native-bsd")
+          fi
           python -B emulebb-rust/tools/release_publish.py extend-candidate \
             --base-release-dir "$OUTPUT_ROOT/base-candidate" --base-manifest-sha256 "$BASE_MANIFEST_SHA256" \
-            --qualified-distributions-dir "$OUTPUT_ROOT/qualified-distributions" \
+            --qualified-distributions-dir "$OUTPUT_ROOT/qualified-distributions" "${bsd_args[@]}" \
             --release-dir "$OUTPUT_ROOT/release/rust-v$RELEASE_VERSION" --archives-dir "$OUTPUT_ROOT/artifacts" \
             --build-repo emulebb-build --producer-build-repo emulebb-native-build \
             --apk-harness-repo emulebb-apk-tests --harness-repo emulebb-build-tests \
