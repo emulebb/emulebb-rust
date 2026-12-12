@@ -496,7 +496,8 @@ jobs:
     needs: [single-active-pr, workflow-lint, preflight, change-scope]
     if: ${{ needs.preflight.result == 'success' && needs.change-scope.outputs.scope == 'full' && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'musl') }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # Match the release budget so cold builds can retain the package after runtime smoke.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
