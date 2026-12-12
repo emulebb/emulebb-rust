@@ -1287,7 +1287,7 @@ def check_release_control_trust(
     errors = []
     for filename, supplied, jobs in (
         ("release.yml", workflow_text, ("prepare", "verify-source", "native-package", "musl-package", "android-package",
-                                       "image-candidate", "native-package-smoke",
+                                       "image-candidate", "native-package-smoke", "linux-profile-upgrade",
                                        "image-native-validation", "assemble-candidate", "seal-distributions", "publish-image",
                                        "publish-native", "publish-nightly-channel", "cleanup-nightlies")),
         ("nightly.yml", nightly_text, ("prepare", "verify-source")),
@@ -1307,6 +1307,13 @@ def check_release_control_trust(
                 checkout.group("options") for checkout in checkouts
                 if not re.search(r"(?m)^\s+repository:", checkout.group("options"))
             ]
+            if job == "linux-profile-upgrade":
+                baseline = [options for options in own_checkouts if re.search(
+                    r"(?m)^\s+path: \.ci/linux-upgrade-baseline\s*$", options)]
+                if (len(baseline) != 1 or not re.search(r"(?m)^\s+ref: [0-9a-f]{40}\s*$", baseline[0])
+                        or "persist-credentials: false" not in baseline[0]):
+                    errors.append("release.yml Linux profile baseline must be an immutable checkout without credentials")
+                own_checkouts = [options for options in own_checkouts if options not in baseline]
             if not own_checkouts or any(
                 not all(fragment in options for fragment in (
                     "ref: ${{ github.workflow_sha }}", "persist-credentials: false",
@@ -1802,13 +1809,14 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     if not any(step.get("with", {}).get("path") == ".ci/emulebb-build"
                and step["with"].get("ref") == shell_authority for step in steps):
         errors.append("Android shell packaging must preserve the selected channel's Builder authority")
-    expected_needs = ["prepare", "native-package-smoke", "musl-package", "native-nas-package", "image-native-validation", "android-package",
+    expected_needs = ["prepare", "native-package-smoke", "musl-package", "linux-profile-upgrade", "native-nas-package", "image-native-validation", "android-package",
                       "android-apk-package", "android-apk-admission", "android-apk-qualification", "android-apk-profile-upgrade"]
     if assemble.get("needs") != expected_needs:
         errors.append("Candidate assembly must retain every native/image/Android prerequisite")
     expected_condition = """${{ !cancelled() && !inputs.android_api28_candidate && needs.prepare.result == 'success' &&
         needs.prepare.outputs.branch_diagnostic != 'true' &&
         needs.native-package-smoke.result == 'success' && needs.musl-package.result == 'success' &&
+        (needs.prepare.outputs.channel != 'stable' || needs.linux-profile-upgrade.result == 'success') &&
         (needs.prepare.outputs.channel != 'stable' || needs.native-nas-package.result == 'success') &&
         needs.image-native-validation.result == 'success' &&
         (needs.android-package.result == 'success' ||
@@ -2041,7 +2049,7 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "${{ runner.temp }}/emulebb-rust-out/release/": "external release assets",
         "assemble-emulebb-rust-release-ci": "verified release assembly",
         "native-package-smoke:": "isolated package lifecycle job",
-        "needs: [prepare, native-package-smoke, musl-package, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]": "base candidate dependency on native lifecycle, Stable NAS and Android evidence",
+        "needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]": "base candidate dependency on native lifecycle, Stable profile upgrades, NAS and Android evidence",
         "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest]": "sealing waits for Gluetun recovery and optional qualification",
         "stage-rust-windows-x86-distribution-ci": "sealed x86 package requires its native guest receipt",
         "stage-rust-gnu-port-distribution-ci": "sealed GNU ports require independently verified guest receipts",

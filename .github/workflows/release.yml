@@ -135,13 +135,13 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
-  EMULEBB_BUILD_TESTS_REF: 0ff3b0fd24696dfdb282f613c8c894ece7156aae
+  EMULEBB_BUILD_TESTS_REF: a659ab341bf61c8e931aec908140de76b5e3dbde
   EMULEBB_TOOLING_REF: 6aa32fa25b4789b449eab37f20c010fd12a9417b
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
-  EMULEBB_RELEASE_VALIDATOR_REF: 6ec3894b67bd8591529d3aa2413b716986385590
-  EMULEBB_APK_BUILD_REF: 6ec3894b67bd8591529d3aa2413b716986385590
-  EMULEBB_APK_BUILD_TESTS_REF: 0ff3b0fd24696dfdb282f613c8c894ece7156aae
+  EMULEBB_RELEASE_VALIDATOR_REF: 88b2b1d188c4c542b9f4e95243c2e098f391399f
+  EMULEBB_APK_BUILD_REF: 88b2b1d188c4c542b9f4e95243c2e098f391399f
+  EMULEBB_APK_BUILD_TESTS_REF: a659ab341bf61c8e931aec908140de76b5e3dbde
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: d6906e75864f7e9c6bb61ded0c4a5e4ce7f398a9
@@ -629,7 +629,8 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           path: .ci/candidate
-      - name: Checkout pinned package smoke harness
+      - &release-smoke-harness
+        name: Checkout pinned package smoke harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -769,7 +770,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: 6ec3894b67bd8591529d3aa2413b716986385590
+      EMULEBB_BUILD_REF: 88b2b1d188c4c542b9f4e95243c2e098f391399f
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -1005,44 +1006,6 @@ jobs:
           --libc musl --architecture ${{ matrix.architecture }} --release-version "$RELEASE_VERSION"
           --test-scope full --smoke
           --smoke-report-path "${{ runner.temp }}/emulebb-rust-out/evidence/emulebb-rust-v${{ env.RELEASE_VERSION }}-package-smoke-${{ matrix.slug }}.json"
-      - name: Checkout the published Linux upgrade baseline source
-        if: &linux-profile-upgrade ${{ matrix.architecture == 'amd64' && (needs.prepare.outputs.channel == 'stable' || (inputs.linux_profile_upgrade && needs.prepare.outputs.publish == 'false')) }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: 808e0c0191e73ca32bcb9abedbdd37c747152968
-          path: .ci/linux-upgrade-baseline
-          persist-credentials: false
-      - name: Resume a verified partial transfer after Linux musl archive replacement
-        if: *linux-profile-upgrade
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
-          EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/.ci/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
-          UPGRADE_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          UPGRADE_CHANNEL: ${{ needs.prepare.outputs.channel }}
-          UPGRADE_BASELINE_SHA256: aa06c3d81d91d29f7eeee7812cdc8006016b9cfe4c2db4b68063b3fc8cf6f2c6
-        run: |
-          set -euo pipefail
-          python -m pip install psutil==7.2.2
-          fixture="$EMULEBB_WORKSPACE_OUTPUT_ROOT/fixtures/published-nightly-linux-amd64-musl.tar.zst"
-          python -B tools/nightly_release.py profile-upgrade-fixture --platform linux-amd64-musl --output "$fixture"
-          python -B .ci/emulebb-build-tests/scripts/smoke-rust-release-package.py \
-            --release-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/packages/rust-linux/$RELEASE_VERSION/musl-amd64" \
-            --release-version "$RELEASE_VERSION" --target-os linux --platform x64 --linux-libc musl \
-            --rust-repo "$EMULEBB_RUST_REPO" --expected-source-sha "$UPGRADE_SOURCE_SHA" \
-            --expected-channel "$UPGRADE_CHANNEL" --expected-harness-sha "$EMULEBB_BUILD_TESTS_REF" \
-            --upgrade-from-linux-archive "$fixture" --upgrade-from-sha256 "$UPGRADE_BASELINE_SHA256" \
-            --upgrade-from-rust-repo .ci/linux-upgrade-baseline \
-            --report-path "$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence/linux-amd64-partial-upgrade.json" \
-            --failure-report-path "$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence/linux-amd64-partial-upgrade-failure.json"
-      - name: Retain Linux musl replacement evidence
-        if: *linux-profile-upgrade
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux-amd64-partial-upgrade
-          path: ${{ runner.temp }}/emulebb-rust-out/evidence/linux-amd64-partial-upgrade.json
-          if-no-files-found: error
-          retention-days: 30
       - name: Retain static musl payload and provenance
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1067,6 +1030,71 @@ jobs:
           name: emulebb-rust-musl-build-logs-${{ matrix.architecture }}
           path: ${{ runner.temp }}/emulebb-rust-out/reports/rust-linux/**/*.log
           if-no-files-found: warn
+          retention-days: 30
+
+  linux-profile-upgrade:
+    name: Upgrade and restore the Linux x64 musl profile
+    needs: [prepare, musl-package]
+    if: ${{ needs.prepare.outputs.channel == 'stable' || (inputs.linux_profile_upgrade && needs.prepare.outputs.publish == 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      EMULEBB_RUST_REPO: ${{ github.workspace }}
+    steps:
+      - name: Checkout trusted release-control source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - *release-smoke-harness
+      - *checkout-release-tooling
+      - name: Checkout the published Linux upgrade baseline source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 808e0c0191e73ca32bcb9abedbdd37c747152968
+          path: .ci/linux-upgrade-baseline
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+      - name: Install pinned package smoke dependencies
+        run: python -m pip install -r tools/requirements-ci.txt psutil==7.2.2
+      - name: Download the exact amd64 musl archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emulebb-rust-musl-payload-amd64
+          path: ${{ runner.temp }}/emulebb-rust-out/upgrade-candidate
+      - name: Resume a verified partial transfer after Linux musl archive replacement
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/.ci/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+          UPGRADE_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          UPGRADE_CHANNEL: ${{ needs.prepare.outputs.channel }}
+          UPGRADE_BASELINE_SHA256: aa06c3d81d91d29f7eeee7812cdc8006016b9cfe4c2db4b68063b3fc8cf6f2c6
+        run: |
+          set -euo pipefail
+          fixture="$EMULEBB_WORKSPACE_OUTPUT_ROOT/fixtures/published-nightly-linux-amd64-musl.tar.zst"
+          python -B tools/nightly_release.py profile-upgrade-fixture --platform linux-amd64-musl --output "$fixture"
+          python -B .ci/emulebb-build-tests/scripts/smoke-rust-release-package.py \
+            --release-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/upgrade-candidate" \
+            --release-version "$RELEASE_VERSION" --target-os linux --platform x64 --linux-libc musl \
+            --rust-repo "$EMULEBB_RUST_REPO" --expected-source-sha "$UPGRADE_SOURCE_SHA" \
+            --expected-channel "$UPGRADE_CHANNEL" --expected-harness-sha "$EMULEBB_BUILD_TESTS_REF" \
+            --upgrade-from-linux-archive "$fixture" --upgrade-from-sha256 "$UPGRADE_BASELINE_SHA256" \
+            --upgrade-from-rust-repo .ci/linux-upgrade-baseline \
+            --report-path "$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence/linux-amd64-partial-upgrade.json" \
+            --failure-report-path "$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence/linux-amd64-partial-upgrade-failure.json"
+      - name: Retain Linux musl replacement evidence
+        if: ${{ success() || failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-amd64-partial-upgrade
+          path: ${{ runner.temp }}/emulebb-rust-out/evidence/linux-amd64-partial-upgrade*.json
+          if-no-files-found: error
           retention-days: 30
 
   native-nas-package:
@@ -1822,6 +1850,7 @@ jobs:
           needs.prepare.outputs.branch_diagnostic != 'true' &&
           needs.native-package-smoke.result == 'success' &&
           needs.musl-package.result == 'success' &&
+          (needs.prepare.outputs.channel != 'stable' || needs.linux-profile-upgrade.result == 'success') &&
           (needs.prepare.outputs.channel != 'stable' || needs.native-nas-package.result == 'success') &&
           needs.image-native-validation.result == 'success' &&
           (needs.android-package.result == 'success' ||
@@ -1834,7 +1863,7 @@ jobs:
            (needs.prepare.outputs.android == 'false' && needs.android-apk-qualification.result == 'skipped')) &&
           (needs.android-apk-profile-upgrade.result == 'success' ||
            (needs.prepare.outputs.channel != 'stable' && needs.android-apk-profile-upgrade.result == 'skipped')) }}
-    needs: [prepare, native-package-smoke, musl-package, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
+    needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -2076,7 +2105,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@6ec3894b67bd8591529d3aa2413b716986385590
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@88b2b1d188c4c542b9f4e95243c2e098f391399f
     permissions:
       contents: read
       actions: read
@@ -2084,7 +2113,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
-      builder_ref: 6ec3894b67bd8591529d3aa2413b716986385590
+      builder_ref: 88b2b1d188c4c542b9f4e95243c2e098f391399f
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -2165,7 +2194,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@6ec3894b67bd8591529d3aa2413b716986385590
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@88b2b1d188c4c542b9f4e95243c2e098f391399f
     permissions:
       actions: read
       contents: read
@@ -2174,8 +2203,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 6ec3894b67bd8591529d3aa2413b716986385590
-      harness_sha: 0ff3b0fd24696dfdb282f613c8c894ece7156aae
+      builder_sha: 88b2b1d188c4c542b9f4e95243c2e098f391399f
+      harness_sha: a659ab341bf61c8e931aec908140de76b5e3dbde
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -2184,7 +2213,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@6ec3894b67bd8591529d3aa2413b716986385590
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@88b2b1d188c4c542b9f4e95243c2e098f391399f
     permissions:
       actions: read
       contents: read
@@ -2193,8 +2222,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 6ec3894b67bd8591529d3aa2413b716986385590
-      harness_sha: 0ff3b0fd24696dfdb282f613c8c894ece7156aae
+      builder_sha: 88b2b1d188c4c542b9f4e95243c2e098f391399f
+      harness_sha: a659ab341bf61c8e931aec908140de76b5e3dbde
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
