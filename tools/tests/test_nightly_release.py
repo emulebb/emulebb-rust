@@ -417,6 +417,8 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
         ]
         releases.extend(
             (
+                {"tagName": NIGHTLY.PROFILE_UPGRADE_NIGHTLY_TAG, "createdAt": "2026-09-30T00:00:00Z",
+                 "isPrerelease": True},
                 {"tagName": "rust-v0.1.0-beta.2", "createdAt": "2026-10-05T00:00:00Z", "isPrerelease": True},
                 {
                     "tagName": "rust-v0.1.0-beta.2.nightly.20261006.gabcdef0",
@@ -432,6 +434,17 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                 "rust-v0.1.0-beta.2.nightly.20261001.g0000001",
             ],
         )
+
+    def test_profile_upgrade_fixture_rejects_substituted_bytes(self) -> None:
+        def download(command, **kwargs):
+            self.assertIn(NIGHTLY.PROFILE_UPGRADE_NIGHTLY_TAG, command)
+            Path(command[-1]).write_bytes(b"different zip bytes")
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(NIGHTLY, "run", side_effect=download):
+            output = Path(directory) / "fixture.zip"
+            with self.assertRaisesRegex(RuntimeError, "pinned SHA-256"):
+                NIGHTLY.download_profile_upgrade_fixture(output)
+            self.assertFalse(output.exists())
 
 
 class TestSourceWorkflowEligibility(unittest.TestCase):

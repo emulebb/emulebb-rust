@@ -610,6 +610,13 @@ jobs:
       - name: Install pinned Windows profile import test dependency
         if: &stable-windows-import ${{ needs.prepare.outputs.channel == 'stable' && matrix.slug == 'windows-x64' }}
         run: python -m pip install pytest==9.1.1
+      - name: Download and verify the published Windows profile upgrade fixture
+        if: *stable-windows-import
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROFILE_UPGRADE_FIXTURE: ${{ runner.temp }}/emulebb-rust-out/fixtures/published-nightly-windows-x64.zip
+        run: python -B tools/nightly_release.py profile-upgrade-fixture --output "$env:PROFILE_UPGRADE_FIXTURE"
       - name: Verify stock and MFC profile imports with the same Windows ZIP
         if: *stable-windows-import
         working-directory: .ci/emulebb-build-tests
@@ -617,6 +624,7 @@ jobs:
           EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
           EMULEBB_IMPORT_TEST_WINDOWS_ZIP: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/emulebb-rust-v${{ env.RELEASE_VERSION }}-windows-x64.zip
+          EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP: ${{ runner.temp }}/emulebb-rust-out/fixtures/published-nightly-windows-x64.zip
         run: >-
           python -B -m pytest -p no:cacheprovider -m native
           --basetemp "${{ runner.temp }}/emulebb-rust-out/profile-import"

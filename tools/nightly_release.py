@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from dataclasses import dataclass
@@ -34,6 +36,9 @@ METADATA_SCHEMA_PATH = "crates/emulebb-metadata/src/schema.rs"
 METADATA_SCHEMA_RE = re.compile(r"^pub const SCHEMA_VERSION: i64 = (?P<version>\d+);$", re.MULTILINE)
 PROFILE_MIGRATION_PATH = "crates/emulebb-daemon/src/profile_upgrade/migrations.rs"
 UPGRADE_FLOOR_RE = re.compile(r"^pub\(super\) const MIN_SUPPORTED_SCHEMA: i64 = (?P<version>\d+);$", re.MULTILINE)
+# Keep the last published schema-147 Windows build while that upgrade path is supported.
+PROFILE_UPGRADE_NIGHTLY_TAG = "rust-v0.1.0-beta.2.nightly.20261210.g808e0c01"
+PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256 = "6f18e29887bf850e260698fdddba3da4c7c01977f119ed95e37490b0ae234b8c"
 REQUIRED_SOURCE_WORKFLOWS = {"Required CI": "ci.yml", "Required CodeQL": "codeql.yml"}
 REQUIRED_SOURCE_CHECKS = tuple(REQUIRED_SOURCE_WORKFLOWS)
 OPTIONAL_PLATFORM_WORKFLOW = {"Optional Platform CI": "optional-platforms.yml"}
@@ -775,9 +780,24 @@ def nightly_tags_to_prune(releases: Sequence[dict[str, object]], keep: int) -> l
         if release.get("isPrerelease") is True
         and isinstance(release.get("tagName"), str)
         and NIGHTLY_TAG_RE.fullmatch(str(release["tagName"]))
+        and release["tagName"] != PROFILE_UPGRADE_NIGHTLY_TAG
     ]
     candidates.sort(key=lambda release: str(release.get("createdAt", "")), reverse=True)
     return [str(release["tagName"]) for release in candidates[keep:]]
+
+
+def download_profile_upgrade_fixture(output: Path) -> None:
+    """Download the published Windows fixture and hand off only verified bytes."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    asset = f"emulebb-{PROFILE_UPGRADE_NIGHTLY_TAG}-windows-x64.zip"
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        download = Path(directory) / asset
+        run(("gh", "release", "download", PROFILE_UPGRADE_NIGHTLY_TAG, "--repo", DEFAULT_REPOSITORY,
+             "--pattern", asset, "--output", str(download.resolve())), timeout=120)
+        with download.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256:
+                raise RuntimeError("Published profile upgrade fixture does not match the pinned SHA-256")
+        download.replace(output)
 
 
 def prune(repository: str, keep: int, *, dry_run: bool) -> list[str]:
@@ -845,6 +865,9 @@ def build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--sha", required=True)
     verify_parser.add_argument("--platform-profile", choices=("full", "windows-linux"), default="full")
 
+    fixture_parser = subparsers.add_parser("profile-upgrade-fixture", help="Download the verified Windows upgrade fixture.")
+    fixture_parser.add_argument("--output", type=Path, required=True)
+
     prune_parser = subparsers.add_parser("prune", help="Keep only the newest immutable nightly releases.")
     prune_parser.add_argument("--repository", default=DEFAULT_REPOSITORY)
     prune_parser.add_argument("--keep", type=int, default=14)
@@ -903,6 +926,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         wait_for_source_checks(args.repository, args.sha, platform_profile=args.platform_profile,
                                allow_pr_platform_checks=args.allow_pr_platform_checks)
         print(f"required source checks passed for {args.sha}")
+        return 0
+    if args.command == "profile-upgrade-fixture":
+        download_profile_upgrade_fixture(args.output)
+        print(args.output)
         return 0
     if args.command == "prune":
         selected = prune(args.repository, args.keep, dry_run=args.dry_run)

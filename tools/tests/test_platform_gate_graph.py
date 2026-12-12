@@ -117,9 +117,11 @@ class TestPlatformGraph(unittest.TestCase):
         smoke = jobs("release.yml")["native-package-smoke"]
         steps = {step["name"]: step for step in smoke["steps"]}
         install = steps["Install pinned Windows profile import test dependency"]
+        fixture = steps["Download and verify the published Windows profile upgrade fixture"]
         proof = steps["Verify stock and MFC profile imports with the same Windows ZIP"]
         guard = "${{ needs.prepare.outputs.channel == 'stable' && matrix.slug == 'windows-x64' }}"
         self.assertEqual(install["if"], guard)
+        self.assertEqual(fixture["if"], guard)
         self.assertEqual(proof["if"], guard)
         self.assertEqual(proof["working-directory"], ".ci/emulebb-build-tests")
         self.assertEqual(
@@ -128,7 +130,11 @@ class TestPlatformGraph(unittest.TestCase):
             "emulebb-rust-v${{ env.RELEASE_VERSION }}-windows-x64.zip",
         )
         self.assertIn("test_operator_import_reuses_shareddir_hashes_with_existing_profile", proof["run"])
+        self.assertIn("tools/nightly_release.py profile-upgrade-fixture", fixture["run"])
+        self.assertEqual(proof["env"]["EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP"], fixture["env"]["PROFILE_UPGRADE_FIXTURE"])
+        self.assertNotIn("continue-on-error", fixture)
         self.assertNotIn("continue-on-error", proof)
+        self.assertLess(smoke["steps"].index(fixture), smoke["steps"].index(proof))
         self.assertLess(smoke["steps"].index(proof), smoke["steps"].index(steps["Retain package lifecycle evidence"]))
 
     def test_fedora_rehearsal_uses_the_release_control_source_and_pins(self):
