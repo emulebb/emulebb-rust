@@ -92,11 +92,15 @@ def resolve_workflow_source(
     return workflow_sha
 
 
-def resolve_platform_profile(profile: str, *, event_name: str, channel: str, publish: str) -> str:
+def resolve_platform_profile(profile: str, *, event_name: str, channel: str, publish: str,
+                             branch_diagnostic: bool = False) -> str:
     """Allow a reduced inventory only for explicitly unpublished manual candidates."""
     if profile not in {"full", "windows-linux"} or publish not in {"true", "false"}:
         raise RuntimeError("Invalid release platform profile or publish assertion")
-    if profile != "full" and (event_name != "workflow_dispatch" or channel != "candidate" or publish != "false"):
+    if branch_diagnostic and (profile != "windows-linux" or channel != "nightly"):
+        raise RuntimeError("Branch diagnostics require the Windows/Linux profile and Nightly migration behavior")
+    reduced_channel = "nightly" if branch_diagnostic else "candidate"
+    if profile != "full" and (event_name != "workflow_dispatch" or channel != reduced_channel or publish != "false"):
         raise RuntimeError("Windows/Linux profile requires an unpublished manual candidate")
     return profile
 
@@ -1007,6 +1011,7 @@ def build_parser() -> argparse.ArgumentParser:
     profile.add_argument("--event-name", required=True)
     profile.add_argument("--channel", required=True)
     profile.add_argument("--publish", required=True)
+    profile.add_argument("--branch-diagnostic", choices=("true", "false"), default="false")
     profile.add_argument("--github-output", type=Path, required=True)
     identity = subparsers.add_parser(
         "release-identity",
@@ -1098,9 +1103,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "platform-profile":
         profile = resolve_platform_profile(args.profile, event_name=args.event_name,
-                                           channel=args.channel, publish=args.publish)
+                                           channel=args.channel, publish=args.publish,
+                                           branch_diagnostic=args.branch_diagnostic == "true")
         with args.github_output.open("a", encoding="utf-8") as stream:
             stream.write(f"platform_profile={profile}\n")
+            stream.write(f"branch_diagnostic={args.branch_diagnostic}\n")
             stream.write("native_matrix=" + json.dumps(native_matrix(profile), separators=(",", ":")) + "\n")
         return 0
     if args.command == "workflow-source":

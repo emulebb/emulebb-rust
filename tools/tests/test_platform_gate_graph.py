@@ -432,6 +432,16 @@ class TestPlatformGraph(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 PUBLISH.resolve_platform_profile(profile, event_name="workflow_dispatch", channel="candidate", publish="false")
 
+    def test_branch_upgrade_diagnostic_requires_unpublished_nightly_migration_behavior(self):
+        profile = PUBLISH.resolve_platform_profile("windows-linux", event_name="workflow_dispatch",
+                                                   channel="nightly", publish="false", branch_diagnostic=True)
+        self.assertEqual(profile, "windows-linux")
+        for profile, channel, publish in (("full", "nightly", "false"), ("windows-linux", "candidate", "false"),
+                                          ("windows-linux", "nightly", "true")):
+            with self.subTest(profile=profile, channel=channel, publish=publish), self.assertRaises(RuntimeError):
+                PUBLISH.resolve_platform_profile(profile, event_name="workflow_dispatch", channel=channel,
+                                                 publish=publish, branch_diagnostic=True)
+
     def test_optional_workflow_has_independent_concurrency_and_retains_pins(self):
         main = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
         optional = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))

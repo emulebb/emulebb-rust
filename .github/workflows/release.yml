@@ -35,6 +35,10 @@ on:
         description: "Run the published Linux x64 musl profile upgrade witness for this unpublished candidate"
         type: boolean
         default: false
+      branch_diagnostic_version:
+        description: "Dated Nightly version for unpublished Windows/Linux profile or NAS diagnostics on a topic branch"
+        type: string
+        default: ""
       publish_stable:
         description: "Publish an existing approved Stable tag, e.g. rust-v1.2.3, on main; requires the exact source SHA in ref"
         type: string
@@ -122,7 +126,7 @@ permissions:
 
 env:
   RELEASE_PLATFORM_PROFILE: ${{ inputs.platform_profile || 'full' }}
-  RELEASE_CHANNEL: ${{ inputs.channel || ((inputs.stable_rehearsal || inputs.publish_stable) && 'stable') || (github.ref_type == 'tag' && 'beta') || 'candidate' }}
+  RELEASE_CHANNEL: ${{ inputs.channel || (inputs.branch_diagnostic_version && 'nightly') || ((inputs.stable_rehearsal || inputs.publish_stable) && 'stable') || (github.ref_type == 'tag' && 'beta') || 'candidate' }}
   EMULEBB_APK_UNIVERSAL_API28: ${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || inputs.publish_stable) && 'true' || 'false' }}
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
@@ -149,12 +153,8 @@ jobs:
       release_version: ${{ steps.identity.outputs.version }}
       channel: ${{ steps.identity.outputs.channel }}
       publish: ${{ steps.identity.outputs.publish }}
-      branch_diagnostic: >-
-        ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name != 'main' &&
-            steps.identity.outputs.channel == 'candidate' && steps.identity.outputs.publish == 'false' &&
-            steps.profile.outputs.platform_profile == 'windows-linux' &&
-            (inputs.windows_profile_upgrade || inputs.linux_profile_upgrade || inputs.native_nas_packages) }}
-      android: ${{ steps.identity.outputs.android }}
+      branch_diagnostic: ${{ steps.profile.outputs.branch_diagnostic }}
+      android: ${{ steps.profile.outputs.branch_diagnostic != 'true' && steps.identity.outputs.android || 'false' }}
       distributions: ${{ steps.identity.outputs.distributions }}
       port_mode: ${{ steps.ports.outputs.mode }}
       loongarch_iso_sha256: ${{ steps.ports.outputs.iso_sha256 }}
@@ -230,8 +230,8 @@ jobs:
       - name: Derive and validate release version
         id: identity
         env:
-          REQUESTED_CHANNEL: ${{ inputs.channel }}
-          REQUESTED_VERSION: ${{ inputs.release_version }}
+          REQUESTED_CHANNEL: ${{ inputs.channel || (inputs.branch_diagnostic_version && 'nightly') || '' }}
+          REQUESTED_VERSION: ${{ inputs.release_version || inputs.branch_diagnostic_version }}
           REQUESTED_PUBLISH: ${{ inputs.publish || false }}
           REHEARSE_DISTRIBUTIONS: ${{ inputs.rehearse_optional_distributions || false }}
           STABLE_REHEARSAL: ${{ inputs.stable_rehearsal || false }}
@@ -249,12 +249,22 @@ jobs:
         env:
           VALIDATED_CHANNEL: ${{ steps.identity.outputs.channel }}
           VALIDATED_PUBLISH: ${{ steps.identity.outputs.publish }}
+          BRANCH_DIAGNOSTIC_VERSION: ${{ inputs.branch_diagnostic_version }}
+          REQUESTED_BRANCH_DIAGNOSTIC: ${{ inputs.windows_profile_upgrade || inputs.linux_profile_upgrade || inputs.native_nas_packages || false }}
         run: |
           set -euo pipefail
           test "$RELEASE_CHANNEL" = "$VALIDATED_CHANNEL"
+          branch_diagnostic=false
+          if [[ -n "$BRANCH_DIAGNOSTIC_VERSION" ]]; then
+            test "$GITHUB_REF_TYPE" = branch
+            test "$GITHUB_REF_NAME" != main
+            test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
+            test "$REQUESTED_BRANCH_DIAGNOSTIC" = true
+            branch_diagnostic=true
+          fi
           python tools/release_publish.py platform-profile \
             --profile "$RELEASE_PLATFORM_PROFILE" --event-name "$GITHUB_EVENT_NAME" \
-            --channel "$VALIDATED_CHANNEL" --publish "$VALIDATED_PUBLISH" \
+            --channel "$VALIDATED_CHANNEL" --publish "$VALIDATED_PUBLISH" --branch-diagnostic "$branch_diagnostic" \
             --github-output "$GITHUB_OUTPUT"
       - name: Bind the extended ports and signed LoongArch media before any producer runs
         id: ports
