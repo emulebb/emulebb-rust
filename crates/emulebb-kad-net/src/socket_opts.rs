@@ -63,7 +63,17 @@ pub fn pin_egress_to_interface(sock: SockRef<'_>, if_index: Option<u32>) -> io::
     Ok(())
 }
 
-#[cfg(all(not(windows), not(target_os = "freebsd")))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "solaris",
+    target_os = "tvos",
+    target_os = "visionos",
+    target_os = "watchos",
+))]
 pub fn pin_egress_to_interface(sock: SockRef<'_>, if_index: Option<u32>) -> io::Result<()> {
     let applied = match if_index.and_then(NonZeroU32::new) {
         None => None,
@@ -84,12 +94,23 @@ pub fn pin_egress_to_interface(sock: SockRef<'_>, if_index: Option<u32>) -> io::
     Ok(())
 }
 
-#[cfg(target_os = "freebsd")]
+#[cfg(not(any(
+    windows,
+    target_os = "android",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "solaris",
+    target_os = "tvos",
+    target_os = "visionos",
+    target_os = "watchos",
+)))]
 pub fn pin_egress_to_interface(sock: SockRef<'_>, if_index: Option<u32>) -> io::Result<()> {
     if if_index.and_then(NonZeroU32::new).is_some() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "IPv4 socket egress pinning is unavailable on FreeBSD",
+            "IPv4 socket egress pinning is unavailable on this platform",
         ));
     }
     egress_audit::record(&sock, None);
@@ -144,12 +165,17 @@ mod tests {
         pin_egress_to_interface(SockRef::from(&sock), Some(0)).expect("zero is noop");
     }
 
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    ))]
     #[test]
-    fn freebsd_rejects_a_requested_interface_pin() {
+    fn bsd_rejects_an_unsupported_interface_pin() {
         let socket = UdpSocket::bind((test_bind_ip(), 0)).expect("bind udp");
         let error = pin_egress_to_interface(SockRef::from(&socket), Some(1))
-            .expect_err("FreeBSD must reject a requested interface pin");
+            .expect_err("an unsupported interface pin must fail closed");
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 }
