@@ -88,17 +88,20 @@ class TestWorkflowSource(unittest.TestCase):
 
 
 class TestReleaseIdentity(unittest.TestCase):
-    def test_workflow_stable_rehearsal_and_tag_use_the_same_full_inventory(self) -> None:
-        options = dict(event_name="workflow_dispatch", ref_type="branch", ref_name="feature/stable",
+    def test_workflow_stable_rehearsal_and_publication_on_main_use_the_same_inventory(self) -> None:
+        options = dict(event_name="workflow_dispatch", ref_type="branch", ref_name="main",
                        requested_channel="", requested_version="", publish=False, stable_rehearsal=True,
                        rehearse_distributions=False, cargo_version="1.2.3")
         rehearsal = PUBLISH.resolve_workflow_release(**options)
         self.assertEqual(rehearsal, {"version": "1.2.3", "channel": "stable", "publish": "false",
                                      "android": "true", "distributions": "true"})
-        tag = options | {"ref_type": "tag", "ref_name": "rust-v1.2.3", "stable_rehearsal": False}
-        self.assertEqual(PUBLISH.resolve_workflow_release(**tag), rehearsal)
-        self.assertEqual(PUBLISH.resolve_workflow_release(**(tag | {"event_name": "push"})),
-                         rehearsal | {"publish": "true"})
+        publication = options | {"stable_tag": "rust-v1.2.3", "stable_rehearsal": False}
+        self.assertEqual(PUBLISH.resolve_workflow_release(**publication), rehearsal | {"publish": "true"})
+        for changes in ({"ref_name": "feature/stable"}, {"event_name": "push"}, {"stable_rehearsal": True},
+                        {"stable_tag": "rust-v1.2.4"}, {"stable_tag": "rust-v1.2.3-beta.1"},
+                        {"stable_tag": "", "ref_type": "tag", "ref_name": "rust-v1.2.3"}):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                PUBLISH.resolve_workflow_release(**(publication | changes))
         for changes in ({"publish": True}, {"requested_channel": "nightly"}, {"event_name": "push"},
                         {"cargo_version": "1.2.3-beta.2"}, {"requested_version": "1.2.4"}):
             with self.subTest(changes=changes), self.assertRaises(RuntimeError):
@@ -428,8 +431,13 @@ class TestDraftAssetValidation(unittest.TestCase):
                                               github_output=Path(temp_dir) / f"{version}-output")
                     data = {"artifacts": self.expected, "channel": channel}
                     with (mock.patch.object(PUBLISH, "gh_rows", side_effect=[[release, *published], [*self.assets, candidate_asset]]),
+                          mock.patch.object(PUBLISH, "require_published_tag") as require_tag,
                           mock.patch.object(PUBLISH, "require_publication_source") as require_source):
                         PUBLISH.verify_release_assets(args, data, candidate)
+                    if channel == "stable":
+                        require_tag.assert_called_once_with(args.repository, f"rust-v{version}", self.source)
+                    else:
+                        require_tag.assert_not_called()
                     require_source.assert_called_once_with(args.repository, self.source)
                     self.assertEqual(args.github_output.read_text(encoding="utf-8"),
                                      f"verified_release_id=42\nmake_latest={str(latest).lower()}\n")

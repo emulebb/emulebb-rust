@@ -1824,8 +1824,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         if re.fullmatch(r"[0-9a-f]{40}", str(authorities.get(key, ""))) is None:
             errors.append(f"APK release requires explicit immutable {key}")
     if authorities.get("EMULEBB_APK_UNIVERSAL_API28") != (
-            "${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || "
-            "(github.ref_type == 'tag' && !contains(github.ref_name, '-beta.'))) && 'true' || 'false' }}"):
+            "${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || inputs.publish_stable) && 'true' || 'false' }}"):
         errors.append("Candidate readers must require the API 28 APK contract for Nightly and stable")
     if re.fullmatch(r"[0-9a-f]{64}", str(authorities.get("EMULEBB_ANDROID_SIGNER_SHA256", ""))) is None:
         errors.append("APK release requires explicit trusted signer identity")

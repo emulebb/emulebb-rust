@@ -206,14 +206,22 @@ def resolve_release_version(
 def resolve_workflow_release(
     *, event_name: str, ref_type: str, ref_name: str, requested_channel: str,
     requested_version: str, publish: bool, stable_rehearsal: bool,
-    rehearse_distributions: bool, cargo_version: str,
+    rehearse_distributions: bool, cargo_version: str, stable_tag: str = "",
 ) -> dict[str, str]:
     """Bind build and publication intent to the trusted workflow event and source."""
-    if event_name in {"push", "workflow_dispatch"} and ref_type == "tag":
+    if stable_tag:
+        if (event_name != "workflow_dispatch" or ref_type != "branch" or ref_name != "main"
+                or publish or stable_rehearsal or rehearse_distributions or requested_channel or requested_version):
+            raise RuntimeError("Stable publication requires a standalone manual run on main")
+        channel = "stable"
+        publish = True
+        ref_name, ref_type = stable_tag, "tag"
+    elif event_name in {"push", "workflow_dispatch"} and ref_type == "tag":
         if publish or stable_rehearsal or rehearse_distributions or requested_channel:
             raise RuntimeError("release tags derive their publication mode without workflow inputs")
-        version = ref_name.removeprefix("rust-v")
-        channel = "stable" if STABLE_VERSION_RE.fullmatch(version) else "beta"
+        if STABLE_VERSION_RE.fullmatch(ref_name.removeprefix("rust-v")):
+            raise RuntimeError("Stable publication requires publish_stable on main")
+        channel = "beta"
         publish = event_name == "push"
     elif event_name == "workflow_dispatch" and ref_type == "branch":
         if stable_rehearsal and (publish or requested_channel or rehearse_distributions):
@@ -905,7 +913,7 @@ def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path)
         source_sha=args.source_sha, prerelease=channel != "stable",
         complete=args.phase == "after-upload", release_id=args.release_id, published=published,
     )
-    if published:
+    if channel == "stable" or published:
         require_published_tag(args.repository, tag, args.source_sha)
     require_publication_source(args.repository, args.source_sha)
     if args.github_output is not None:
@@ -1003,6 +1011,7 @@ def build_parser() -> argparse.ArgumentParser:
     intent.add_argument("--ref-name", required=True)
     intent.add_argument("--requested-channel", default="")
     intent.add_argument("--requested-version", default="")
+    intent.add_argument("--stable-tag", default="")
     for flag in ("publish", "stable-rehearsal", "rehearse-distributions"):
         intent.add_argument(f"--{flag}", choices=("true", "false"), default="false")
     intent.add_argument("--source-root", type=Path, default=ROOT)
@@ -1112,6 +1121,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             requested_channel=args.requested_channel, requested_version=args.requested_version,
             publish=args.publish == "true", stable_rehearsal=args.stable_rehearsal == "true",
             rehearse_distributions=args.rehearse_distributions == "true", cargo_version=workspace_version(args.source_root),
+            stable_tag=args.stable_tag,
         )
         with args.github_output.open("a", encoding="utf-8", newline="\n") as stream:
             for key, value in outputs.items():
@@ -1158,6 +1168,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         or _sha256(path) != args.assembled_candidate_sha256):
                     raise RuntimeError("Image publisher candidate differs from the assembled candidate")
                 require_publication_source(args.repository, args.source_sha)
+                if data.get("channel") == "stable":
+                    require_published_tag(args.repository, "rust-v" + args.release_version, args.source_sha)
                 publish_verified_images(
                     repository="ghcr.io/emulebb/emulebb-rust", version=args.release_version,
                     digests={variant: data["images"][variant]["ociManifestDigest"] for variant in ("debian", "alpine")},

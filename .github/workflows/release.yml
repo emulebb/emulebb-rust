@@ -1,10 +1,10 @@
 name: Release
 
-# Manual runs retain candidate artifacts. Approved tags and the reusable nightly
-# caller may publish the verified result.
+# The protected main workflow publishes approved Stable tags. Beta tags and the
+# reusable Nightly caller may also publish verified results.
 on:
   push:
-    tags: ["rust-v*"]
+    tags: ["rust-v*-beta.*"]
   workflow_dispatch:
     inputs:
       platform_profile:
@@ -23,6 +23,10 @@ on:
         description: "Qualify the full stable package inventory without publication"
         type: boolean
         default: false
+      publish_stable:
+        description: "Publish an existing approved Stable tag, e.g. rust-v1.2.3, on main; requires the exact source SHA in ref"
+        type: string
+        required: false
   workflow_call:
     inputs:
       platform_profile:
@@ -101,8 +105,8 @@ permissions:
 
 env:
   RELEASE_PLATFORM_PROFILE: ${{ inputs.platform_profile || 'full' }}
-  RELEASE_CHANNEL: ${{ inputs.channel || (inputs.stable_rehearsal && 'stable') || (github.ref_type == 'tag' && (contains(github.ref_name, '-beta.') && 'beta' || 'stable')) || 'candidate' }}
-  EMULEBB_APK_UNIVERSAL_API28: ${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || (github.ref_type == 'tag' && !contains(github.ref_name, '-beta.'))) && 'true' || 'false' }}
+  RELEASE_CHANNEL: ${{ inputs.channel || ((inputs.stable_rehearsal || inputs.publish_stable) && 'stable') || (github.ref_type == 'tag' && 'beta') || 'candidate' }}
+  EMULEBB_APK_UNIVERSAL_API28: ${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || inputs.publish_stable) && 'true' || 'false' }}
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
@@ -110,8 +114,8 @@ env:
   EMULEBB_TOOLING_REF: 6079d84ec5298f16f4c97ee1f56a214427b10637
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
-  EMULEBB_RELEASE_VALIDATOR_REF: ed0505226386a7b2358e7a348ae568a1fc2fcefa
-  EMULEBB_APK_BUILD_REF: ed0505226386a7b2358e7a348ae568a1fc2fcefa
+  EMULEBB_RELEASE_VALIDATOR_REF: 241cef612c66b6b84c7b2a7c9d54528bd359c04b
+  EMULEBB_APK_BUILD_REF: 241cef612c66b6b84c7b2a7c9d54528bd359c04b
   EMULEBB_APK_BUILD_TESTS_REF: f23ae6967896e85d21a2aef8c20d149023ab9247
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
@@ -209,12 +213,14 @@ jobs:
           REQUESTED_PUBLISH: ${{ inputs.publish || false }}
           REHEARSE_DISTRIBUTIONS: ${{ inputs.rehearse_optional_distributions || false }}
           STABLE_REHEARSAL: ${{ inputs.stable_rehearsal || false }}
+          STABLE_TAG: ${{ inputs.publish_stable }}
         run: >-
           python tools/release_publish.py workflow-identity
           --event-name "$GITHUB_EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --ref-type "$GITHUB_REF_TYPE"
           --requested-channel "$REQUESTED_CHANNEL" --requested-version "$REQUESTED_VERSION"
           --publish "$REQUESTED_PUBLISH" --rehearse-distributions "$REHEARSE_DISTRIBUTIONS"
           --stable-rehearsal "$STABLE_REHEARSAL"
+          --stable-tag "$STABLE_TAG"
           --github-output "$GITHUB_OUTPUT" --source-root .ci/candidate
       - name: Bind the platform inventory before any producer runs
         id: profile
@@ -235,6 +241,8 @@ jobs:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           REQUESTED_FULL: ${{ inputs.require_phase3_ports || false }}
           VALIDATED_PUBLISH: ${{ steps.identity.outputs.publish }}
+          APPROVED_SOURCE: ${{ inputs.ref }}
+          STABLE_TAG: ${{ inputs.publish_stable }}
           REHEARSE_DISTRIBUTIONS: ${{ inputs.rehearse_optional_distributions || false }}
           ISO_SHA256: ${{ steps.identity.outputs.channel == 'stable' && vars.EMULEBB_LOONGARCH_ISO_SHA256 || inputs.loongarch_iso_sha256 }}
           CHECKSUMS_SHA256: ${{ steps.identity.outputs.channel == 'stable' && vars.EMULEBB_LOONGARCH_CHECKSUMS_SHA256 || inputs.loongarch_checksums_sha256 }}
@@ -245,12 +253,20 @@ jobs:
           set -euo pipefail
           mode=none
           if [[ "$VALIDATED_CHANNEL" == stable ]]; then
-            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-              git -C .ci/candidate fetch --no-tags origin refs/heads/main
-              git -C .ci/candidate merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD
-            elif [[ "$GITHUB_REF" != refs/heads/main ]]; then
-              echo '::error::Full Stable rehearsals require main for the dedicated Windows x86 guest'
+            if [[ "$GITHUB_REF" != refs/heads/main || "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+              echo '::error::Stable qualification requires a manual run on main for the dedicated Windows x86 guest'
               exit 1
+            fi
+            if [[ "$VALIDATED_PUBLISH" == true ]]; then
+              if [[ "$APPROVED_SOURCE" != "$SOURCE_SHA" ]]; then
+                echo '::error::Stable publication requires the exact approved source SHA in the ref input'
+                exit 1
+              fi
+              git -C .ci/candidate fetch --no-tags origin "refs/tags/$STABLE_TAG"
+              if [[ "$(git -C .ci/candidate rev-parse 'FETCH_HEAD^{commit}')" != "$SOURCE_SHA" ]]; then
+                echo '::error::The approved Stable tag does not match this main commit'
+                exit 1
+              fi
             fi
             mode=full
           elif [[ "$REQUESTED_FULL" == true ]]; then
@@ -638,7 +654,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: ed0505226386a7b2358e7a348ae568a1fc2fcefa
+      EMULEBB_BUILD_REF: 241cef612c66b6b84c7b2a7c9d54528bd359c04b
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -1745,7 +1761,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@ed0505226386a7b2358e7a348ae568a1fc2fcefa
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@241cef612c66b6b84c7b2a7c9d54528bd359c04b
     permissions:
       contents: read
       actions: read
@@ -1753,7 +1769,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
-      builder_ref: ed0505226386a7b2358e7a348ae568a1fc2fcefa
+      builder_ref: 241cef612c66b6b84c7b2a7c9d54528bd359c04b
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -1834,7 +1850,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@ed0505226386a7b2358e7a348ae568a1fc2fcefa
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@241cef612c66b6b84c7b2a7c9d54528bd359c04b
     permissions:
       actions: read
       contents: read
@@ -1843,7 +1859,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: ed0505226386a7b2358e7a348ae568a1fc2fcefa
+      builder_sha: 241cef612c66b6b84c7b2a7c9d54528bd359c04b
       harness_sha: 57820f4b17e46621cda0e0e56ceb4617a6752089
 
   loongarch-guest:
@@ -1853,7 +1869,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@ed0505226386a7b2358e7a348ae568a1fc2fcefa
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@241cef612c66b6b84c7b2a7c9d54528bd359c04b
     permissions:
       actions: read
       contents: read
@@ -1862,7 +1878,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: ed0505226386a7b2358e7a348ae568a1fc2fcefa
+      builder_sha: 241cef612c66b6b84c7b2a7c9d54528bd359c04b
       harness_sha: 57820f4b17e46621cda0e0e56ceb4617a6752089
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}

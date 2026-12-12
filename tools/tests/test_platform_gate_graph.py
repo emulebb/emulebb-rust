@@ -31,17 +31,19 @@ class TestPlatformGraph(unittest.TestCase):
         prepare = jobs("release.yml")["prepare"]
         step, = (step for step in prepare["steps"] if step.get("id") == "ports")
         self.assertEqual(prepare["outputs"]["port_mode"], "${{ steps.ports.outputs.mode }}")
-        self.assertIn('git -C .ci/candidate merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD', step["run"])
+        self.assertIn('git -C .ci/candidate fetch --no-tags origin "refs/tags/$STABLE_TAG"', step["run"])
         defaults = {
             "VALIDATED_CHANNEL": "stable", "VALIDATED_PUBLISH": "false", "REQUESTED_FULL": "false",
             "REHEARSE_DISTRIBUTIONS": "false", "GITHUB_REF": "refs/heads/main", "GITHUB_REF_TYPE": "branch",
             "GITHUB_EVENT_NAME": "workflow_dispatch", "ISO_SHA256": "a" * 64, "CHECKSUMS_SHA256": "b" * 64,
             "MEDIA_RUN_ID": "", "MEDIA_ARTIFACT_ID": "", "MEDIA_ARTIFACT_DIGEST": "",
+            "APPROVED_SOURCE": "", "SOURCE_SHA": "c" * 40, "STABLE_TAG": "rust-v1.2.3",
         }
         cases = (
             ({}, "full"),
             ({"ISO_SHA256": ""}, None),
             ({"GITHUB_REF": "refs/heads/feature"}, None),
+            ({"VALIDATED_PUBLISH": "true"}, None),
             ({"MEDIA_RUN_ID": "123"}, None),
             ({"VALIDATED_CHANNEL": "nightly", "VALIDATED_PUBLISH": "true", "REQUESTED_FULL": "true"}, "full"),
             ({"VALIDATED_CHANNEL": "nightly", "REQUESTED_FULL": "true"}, None),
@@ -73,6 +75,43 @@ class TestPlatformGraph(unittest.TestCase):
                 output = "${{ needs.prepare.outputs.loongarch_" + field + " }}"
                 self.assertEqual(step["env"][field.upper()], output)
                 self.assertEqual(release["loongarch-guest"]["with"][field], output)
+
+    @unittest.skipUnless(BASH and shutil.which("git"), "Git and Bash are required")
+    def test_stable_publication_requires_the_exact_remote_tag_commit(self):
+        step, = (step for step in jobs("release.yml")["prepare"]["steps"] if step.get("id") == "ports")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            origin = root / "origin"
+            candidate = root / ".ci/candidate"
+            subprocess.run(["git", "init", "-q", str(origin)], check=True, timeout=30)
+
+            def git(*args):
+                return subprocess.check_output([
+                    "git", "-C", str(origin), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                    "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args,
+                ], text=True, timeout=30).strip()
+
+            git("commit", "-qm", "candidate", "--allow-empty")
+            source = git("rev-parse", "HEAD")
+            git("tag", "-am", "approved", "rust-v1.2.3")
+            git("commit", "-qm", "different", "--allow-empty")
+            git("tag", "rust-v1.2.4")
+            subprocess.run(["git", "clone", "-q", str(origin), str(candidate)], check=True, timeout=30)
+            output = root / "outputs"
+            env = {
+                **os.environ, "GITHUB_OUTPUT": str(output), "APPROVED_SOURCE": source, "SOURCE_SHA": source,
+                "VALIDATED_CHANNEL": "stable", "VALIDATED_PUBLISH": "true", "REQUESTED_FULL": "false",
+                "REHEARSE_DISTRIBUTIONS": "false", "GITHUB_REF": "refs/heads/main",
+                "GITHUB_EVENT_NAME": "workflow_dispatch", "ISO_SHA256": "a" * 64, "CHECKSUMS_SHA256": "b" * 64,
+                "MEDIA_RUN_ID": "", "MEDIA_ARTIFACT_ID": "", "MEDIA_ARTIFACT_DIGEST": "",
+            }
+            for tag in ("rust-v1.2.3", "rust-v1.2.4", "rust-v1.2.5"):
+                with self.subTest(tag=tag):
+                    output.unlink(missing_ok=True)
+                    run = subprocess.run([BASH, "-c", step["run"]], cwd=root, text=True, capture_output=True,
+                                         timeout=30, env={**env, "STABLE_TAG": tag})
+                    self.assertEqual(run.returncode == 0, tag == "rust-v1.2.3", run.stderr)
+                    self.assertEqual(output.exists(), tag == "rust-v1.2.3")
 
     def test_stable_windows_zip_must_pass_profile_import_before_retaining_lifecycle_evidence(self):
         smoke = jobs("release.yml")["native-package-smoke"]
