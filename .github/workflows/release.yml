@@ -23,6 +23,10 @@ on:
         description: "Qualify the full stable package inventory without publication"
         type: boolean
         default: false
+      windows_profile_upgrade:
+        description: "Run the published Windows x64 profile upgrade witness for this unpublished candidate"
+        type: boolean
+        default: false
       publish_stable:
         description: "Publish an existing approved Stable tag, e.g. rust-v1.2.3, on main; requires the exact source SHA in ref"
         type: string
@@ -115,12 +119,12 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
-  EMULEBB_BUILD_TESTS_REF: 57820f4b17e46621cda0e0e56ceb4617a6752089
-  EMULEBB_TOOLING_REF: 912ef9eccb85402bf9ccc751fe2fe106323ff213
+  EMULEBB_BUILD_TESTS_REF: e504ee67c96933a1b9b9ffdc4c1581541e15333e
+  EMULEBB_TOOLING_REF: 2f0d4c821cb903925c7fe9b75e4f7bbacbab4e30
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
   EMULEBB_RELEASE_VALIDATOR_REF: 241cef612c66b6b84c7b2a7c9d54528bd359c04b
-  EMULEBB_APK_BUILD_REF: 241cef612c66b6b84c7b2a7c9d54528bd359c04b
+  EMULEBB_APK_BUILD_REF: 94550066cb2ea6bd0366bf25b3923de310cfd445
   EMULEBB_APK_BUILD_TESTS_REF: f23ae6967896e85d21a2aef8c20d149023ab9247
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
@@ -563,7 +567,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # The harness can spend 19m on one parallel-transfer proof. Linux runs it
     # independently for the .deb and AppImage before retaining diagnostics.
-    timeout-minutes: ${{ matrix.os == 'linux' && 50 || 30 }}
+    timeout-minutes: ${{ (matrix.os == 'linux' || (matrix.slug == 'windows-x64' && (needs.prepare.outputs.channel == 'stable' || inputs.windows_profile_upgrade))) && 50 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -616,12 +620,47 @@ jobs:
         if: &stable-windows-import ${{ needs.prepare.outputs.channel == 'stable' && matrix.slug == 'windows-x64' }}
         run: python -m pip install pytest==9.1.1
       - name: Download and verify the published Windows profile upgrade fixture
-        if: *stable-windows-import
+        if: &windows-profile-upgrade ${{ matrix.slug == 'windows-x64' && (needs.prepare.outputs.channel == 'stable' || (inputs.windows_profile_upgrade && needs.prepare.outputs.publish == 'false')) }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           PROFILE_UPGRADE_FIXTURE: ${{ runner.temp }}/emulebb-rust-out/fixtures/published-nightly-windows-x64.zip
         run: python -B tools/nightly_release.py profile-upgrade-fixture --output "$env:PROFILE_UPGRADE_FIXTURE"
+      - name: Checkout the published Windows upgrade baseline source
+        if: *windows-profile-upgrade
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: 808e0c0191e73ca32bcb9abedbdd37c747152968
+          path: .ci/windows-upgrade-baseline
+      - name: Resume a verified partial transfer after Windows ZIP replacement
+        if: *windows-profile-upgrade
+        shell: pwsh
+        env:
+          EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/.ci/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+          EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          UPGRADE_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          UPGRADE_CHANNEL: ${{ needs.prepare.outputs.channel }}
+          UPGRADE_BASELINE_SHA256: 6f18e29887bf850e260698fdddba3da4c7c01977f119ed95e37490b0ae234b8c
+        run: |
+          python -B .ci/emulebb-build-tests/scripts/smoke-rust-release-package.py `
+            --release-dir (Join-Path $env:EMULEBB_WORKSPACE_OUTPUT_ROOT "release/rust-v$env:RELEASE_VERSION") `
+            --release-version $env:RELEASE_VERSION --target-os windows --platform x64 `
+            --rust-repo .ci/candidate --expected-source-sha $env:UPGRADE_SOURCE_SHA `
+            --expected-channel $env:UPGRADE_CHANNEL --expected-harness-sha $env:EMULEBB_BUILD_TESTS_REF `
+            --upgrade-from-windows-zip (Join-Path $env:EMULEBB_WORKSPACE_OUTPUT_ROOT 'fixtures/published-nightly-windows-x64.zip') `
+            --upgrade-from-sha256 $env:UPGRADE_BASELINE_SHA256 --upgrade-from-rust-repo .ci/windows-upgrade-baseline `
+            --report-path (Join-Path $env:EMULEBB_WORKSPACE_OUTPUT_ROOT 'evidence/windows-x64-partial-upgrade.json') `
+            --failure-report-path (Join-Path $env:EMULEBB_WORKSPACE_OUTPUT_ROOT 'evidence/windows-x64-partial-upgrade-failure.json')
+      - name: Retain Windows ZIP replacement evidence
+        if: *windows-profile-upgrade
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-partial-upgrade
+          path: ${{ runner.temp }}/emulebb-rust-out/evidence/windows-x64-partial-upgrade.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Verify stock and MFC profile imports with the same Windows ZIP
         if: *stable-windows-import
         shell: pwsh
@@ -1895,7 +1934,7 @@ jobs:
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
       builder_sha: 241cef612c66b6b84c7b2a7c9d54528bd359c04b
-      harness_sha: 57820f4b17e46621cda0e0e56ceb4617a6752089
+      harness_sha: e504ee67c96933a1b9b9ffdc4c1581541e15333e
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -1914,7 +1953,7 @@ jobs:
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
       builder_sha: 241cef612c66b6b84c7b2a7c9d54528bd359c04b
-      harness_sha: 57820f4b17e46621cda0e0e56ceb4617a6752089
+      harness_sha: e504ee67c96933a1b9b9ffdc4c1581541e15333e
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}

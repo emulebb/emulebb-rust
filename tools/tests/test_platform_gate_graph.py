@@ -133,9 +133,18 @@ class TestPlatformGraph(unittest.TestCase):
         fixture = steps["Download and verify the published Windows profile upgrade fixture"]
         proof = steps["Verify stock and MFC profile imports with the same Windows ZIP"]
         results = steps["Retain Stable Windows upgrade and import results"]
+        baseline = steps["Checkout the published Windows upgrade baseline source"]
+        upgrade = steps["Resume a verified partial transfer after Windows ZIP replacement"]
+        upgrade_results = steps["Retain Windows ZIP replacement evidence"]
         guard = "${{ needs.prepare.outputs.channel == 'stable' && matrix.slug == 'windows-x64' }}"
+        upgrade_guard = (
+            "${{ matrix.slug == 'windows-x64' && (needs.prepare.outputs.channel == 'stable' || "
+            "(inputs.windows_profile_upgrade && needs.prepare.outputs.publish == 'false')) }}"
+        )
         self.assertEqual(install["if"], guard)
-        self.assertEqual(fixture["if"], guard)
+        for step in (fixture, baseline, upgrade, upgrade_results):
+            self.assertEqual(step["if"], upgrade_guard)
+            self.assertNotIn("continue-on-error", step)
         self.assertEqual(proof["if"], guard)
         self.assertEqual(results["if"], guard)
         self.assertEqual(proof["working-directory"], ".ci/emulebb-build-tests")
@@ -146,6 +155,14 @@ class TestPlatformGraph(unittest.TestCase):
         )
         self.assertIn("test_operator_import_reuses_shareddir_hashes_with_existing_profile", proof["run"])
         self.assertIn("tools/nightly_release.py profile-upgrade-fixture", fixture["run"])
+        nightly = (ROOT / "tools/nightly_release.py").read_text(encoding="utf-8")
+        self.assertIn(f'PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256 = "{upgrade["env"]["UPGRADE_BASELINE_SHA256"]}"', nightly)
+        self.assertIn(f'.g{baseline["with"]["ref"][:8]}"', nightly)
+        self.assertIn("--upgrade-from-rust-repo " + baseline["with"]["path"], upgrade["run"])
+        self.assertIn("--expected-harness-sha $env:EMULEBB_BUILD_TESTS_REF", upgrade["run"])
+        self.assertIn("--expected-source-sha $env:UPGRADE_SOURCE_SHA", upgrade["run"])
+        self.assertEqual(upgrade_results["with"]["if-no-files-found"], "error")
+        self.assertLess(smoke["steps"].index(upgrade), smoke["steps"].index(upgrade_results))
         self.assertEqual(proof["env"]["EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP"], fixture["env"]["PROFILE_UPGRADE_FIXTURE"])
         self.assertEqual(proof["env"]["PROFILE_UPGRADE_REPORT"], results["with"]["path"])
         self.assertEqual(results["with"]["if-no-files-found"], "error")

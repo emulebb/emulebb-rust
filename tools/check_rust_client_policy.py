@@ -1045,7 +1045,10 @@ def check_workflow_job_timeouts(
             "prepare": 10,
             "verify-source": 15,
             "native-package": 45,
-            "native-package-smoke": "${{ matrix.os == 'linux' && 50 || 30 }}",
+            "native-package-smoke": (
+                "${{ (matrix.os == 'linux' || (matrix.slug == 'windows-x64' && "
+                "(needs.prepare.outputs.channel == 'stable' || inputs.windows_profile_upgrade))) && 50 || 30 }}"
+            ),
             "optional-macos-package": 45,
             "optional-macos-smoke": 30,
             "optional-release-platforms": 5,
@@ -2045,8 +2048,10 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         for fragment, description in required.items()
         if fragment not in text
     ]
-    # Each job expands the same anchored recipe once for every selected CPU.
-    if text.count("smoke-rust-release-package.py") != 1:
+    script = "smoke-rust-release-package.py"
+    # The matrix still expands the regular package smoke once per selected CPU.
+    upgrade_calls = text.count("--upgrade-from-windows-zip")
+    if upgrade_calls > 1 or text.count(script) - upgrade_calls != 1:
         errors.append(
             ".github/workflows/release.yml must run smoke-rust-release-package.py "
             "exactly once per native matrix target"
@@ -2063,6 +2068,16 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         )
     else:
         smoke_body = smoke_job.group("body")
+        if workflow_text is None:
+            steps = yaml.safe_load(text)["jobs"]["native-package-smoke"]["steps"]
+            upgrades = [step for step in steps if script in step.get("run", "")
+                        and "--upgrade-from-windows-zip" in step["run"]]
+            upgrade_guard = (
+                "${{ matrix.slug == 'windows-x64' && (needs.prepare.outputs.channel == 'stable' || "
+                "(inputs.windows_profile_upgrade && needs.prepare.outputs.publish == 'false')) }}"
+            )
+            if (len(upgrades) != 1 or upgrades[0].get("if") != upgrade_guard or "continue-on-error" in upgrades[0]):
+                errors.append(".github/workflows/release.yml must require one Windows x64 ZIP upgrade witness for Stable")
         smoke_requirements = {
             "needs: [prepare, native-package]": "depend only on completed native packages",
             "ref: ${{ github.workflow_sha }}": "use trusted release-control source",

@@ -203,9 +203,9 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
         images = self.jobs["image-native-validation"]["strategy"]["matrix"]
         self.assertEqual(images["variant"], ["debian", "alpine"])
         self.assertEqual({row["architecture"] for row in images["include"]}, {"amd64", "arm64"})
-        self.assertEqual(self.text.count("smoke-rust-release-package.py"), 1)
-        smoke = next(step["run"] for step in self.jobs["native-package-smoke"]["steps"]
-                     if "smoke-rust-release-package.py" in step.get("run", ""))
+        smoke, = (step["run"] for step in self.jobs["native-package-smoke"]["steps"]
+                  if "smoke-rust-release-package.py" in step.get("run", "")
+                  and "--upgrade-from-windows-zip" not in step["run"])
         self.assertIn('--expected-channel "${{ env.RELEASE_CHANNEL }}"', smoke)
         self.assertIn('--expected-source-sha "${{ needs.prepare.outputs.source_sha }}"', smoke)
         self.assertIs(self.jobs["native-package-smoke"]["steps"], self.jobs["optional-macos-smoke"]["steps"])
