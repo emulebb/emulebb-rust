@@ -441,6 +441,13 @@ class TestPlatformGraph(unittest.TestCase):
             with self.subTest(profile=profile, channel=channel, publish=publish), self.assertRaises(RuntimeError):
                 PUBLISH.resolve_platform_profile(profile, event_name="workflow_dispatch", channel=channel,
                                                  publish=publish, branch_diagnostic=True)
+        identity = PUBLISH.resolve_workflow_release(event_name="workflow_dispatch", ref_type="branch",
+            ref_name="feature/upgrade-proof", requested_channel="nightly",
+            requested_version="0.1.0-nightly.20261212.g1234abcd", publish=False,
+            stable_rehearsal=False, rehearse_distributions=False, cargo_version="0.1.0", branch_diagnostic=True)
+        self.assertEqual(identity["channel"], "nightly")
+        self.assertEqual(identity["android"], "false")
+        self.assertEqual(identity["publish"], "false")
 
     def test_optional_workflow_has_independent_concurrency_and_retains_pins(self):
         main = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))

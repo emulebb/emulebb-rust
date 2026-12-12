@@ -154,7 +154,7 @@ jobs:
       channel: ${{ steps.identity.outputs.channel }}
       publish: ${{ steps.identity.outputs.publish }}
       branch_diagnostic: ${{ steps.profile.outputs.branch_diagnostic }}
-      android: ${{ steps.profile.outputs.branch_diagnostic != 'true' && steps.identity.outputs.android || 'false' }}
+      android: ${{ steps.identity.outputs.android }}
       distributions: ${{ steps.identity.outputs.distributions }}
       port_mode: ${{ steps.ports.outputs.mode }}
       loongarch_iso_sha256: ${{ steps.ports.outputs.iso_sha256 }}
@@ -236,6 +236,7 @@ jobs:
           REHEARSE_DISTRIBUTIONS: ${{ inputs.rehearse_optional_distributions || false }}
           STABLE_REHEARSAL: ${{ inputs.stable_rehearsal || false }}
           STABLE_TAG: ${{ inputs.publish_stable }}
+          BRANCH_DIAGNOSTIC: ${{ inputs.branch_diagnostic_version && 'true' || 'false' }}
         run: >-
           python tools/release_publish.py workflow-identity
           --event-name "$GITHUB_EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --ref-type "$GITHUB_REF_TYPE"
@@ -243,6 +244,7 @@ jobs:
           --publish "$REQUESTED_PUBLISH" --rehearse-distributions "$REHEARSE_DISTRIBUTIONS"
           --stable-rehearsal "$STABLE_REHEARSAL"
           --stable-tag "$STABLE_TAG"
+          --branch-diagnostic "$BRANCH_DIAGNOSTIC"
           --github-output "$GITHUB_OUTPUT" --source-root .ci/candidate
       - name: Bind the platform inventory before any producer runs
         id: profile
