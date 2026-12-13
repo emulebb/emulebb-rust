@@ -194,7 +194,7 @@ class TestSecurityPolicy(unittest.TestCase):
         self.assertEqual(len(errors), 6)
         self.assertTrue(any("private vulnerability" in error for error in errors))
         self.assertTrue(any("response boundary" in error for error in errors))
-        self.assertTrue(any("supported beta" in error for error in errors))
+        self.assertTrue(any("supported release" in error for error in errors))
 
 
 class TestDependencyUpdateCoverage(unittest.TestCase):
